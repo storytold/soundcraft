@@ -119,6 +119,8 @@ pub(crate) struct PluginSlot {
     pub(crate) impulse: Option<Arc<SourceAudio>>,
     /// The instance was made with its sidechain input on.
     pub(crate) keyed: bool,
+    /// The plugin plays through the audio device ([`Plugin::hardware`]).
+    pub(crate) hardware: bool,
 }
 
 /// What a [`PluginSlot`] keeps in memory next to its plugin. Made on the control thread when it can be, and handed
@@ -165,7 +167,8 @@ impl PluginSlot {
     }
 
     /// Allocates nothing.
-    pub(crate) fn with_room(room: SlotRoom, ch: usize, plugin: Box<dyn Plugin>) -> Self {
+    pub(crate) fn with_room(room: SlotRoom, ch: usize, mut plugin: Box<dyn Plugin>) -> Self {
+        let hardware = plugin.hardware().is_some();
         let SlotRoom { id, applied, lanes, holds, by_id, impulse } = room;
         PluginSlot {
             id,
@@ -183,6 +186,7 @@ impl PluginSlot {
             skipped: false,
             impulse,
             keyed: false,
+            hardware,
         }
     }
 
@@ -204,6 +208,11 @@ impl PluginSlot {
             self.plugin.resume();
         }
         plays
+    }
+
+    /// The part of the audio device that the plugin plays through, if it does.
+    pub(crate) fn hardware(&mut self) -> Option<&mut soundcraft_dsp::plugins::relay::HardwareIo> {
+        if self.hardware { self.plugin.hardware() } else { None }
     }
 
     /// The plugin, and what the slot kept next to it. Frees nothing.
@@ -1105,7 +1114,7 @@ pub(crate) fn loudest(buf: &[Vec<f32>], frames: usize) -> f32 {
 }
 
 /// Run the active inserts in order; records their latency and the first gain reduction.
-fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge) {
+fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge, input: &[Vec<f32>]) {
     let frames = blk.frames;
     let mut gr = 0.0f32;
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
@@ -1123,6 +1132,9 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         let clock = blk.clock(send_age);
         apply_params(slot, ins, t, i, clock.at(0));
         slot.plugin.set_transport(transport);
+        if let Some(io) = slot.hardware() {
+            io.begin(input, frames);
+        }
         let key = strip.keys.get_mut(i).and_then(Option::as_deref_mut).map(|key| (key, send_age));
         let ran = run_plugin(slot, ins, t, i, (clock, frames, transport.playing), key, &mut strip.buf, &mut strip.steps);
         if contain_failure(slot, &mut strip.buf, frames) {
@@ -1300,7 +1312,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             c.iter_mut().take(frames).for_each(|x| *x *= trim);
         }
     }
-    run_inserts(t, strip, blk, &transport, input_age);
+    run_inserts(t, strip, blk, &transport, input_age, live.input);
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));
     }

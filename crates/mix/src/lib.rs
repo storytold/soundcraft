@@ -107,7 +107,7 @@ pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
     instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
 };
-pub use key::{KeySource, can_listen, is_key_param, key_source, makes_a_loop, set_key_source, takes_key, unheard_auxes};
+pub use key::{KeySource, can_listen, is_kept_param, is_key_param, key_source, makes_a_loop, set_key_source, takes_key, unheard_auxes};
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
@@ -130,7 +130,10 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 #[cfg(target_os = "linux")]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{active_vca, processing_order, solo_muted_tracks};
-pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
+pub use routing::{
+    device_inputs_needed, device_outputs_needed, hardware_inserts, hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes,
+    uses_hardware,
+};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -1077,6 +1080,7 @@ impl MixEngine {
         self.render_auxes(s, &order, blk);
         self.order = order;
         self.render_masters(s, blk);
+        self.send_to_hardware();
         self.write_output(s, blk, out);
         // A reverb on an aux or a master rings on after the auditioned track itself is silent.
         if self.auditioning() {
@@ -1382,6 +1386,9 @@ impl MixEngine {
                         let clock = blk.clock(age);
                         apply_params(slot, ins, t, i, clock.at(0));
                         slot.plugin.set_transport(&transport);
+                        if let Some(io) = slot.hardware() {
+                            io.begin(&self.input, frames);
+                        }
                         let key = strip.keys.get_mut(i).and_then(Option::as_deref_mut).map(|key| (key, age));
                         let ran = run_plugin(slot, ins, t, i, (clock, frames, transport.playing), key, &mut strip.buf, &mut strip.steps);
                         if contain_failure(slot, &mut strip.buf, frames) {
@@ -1406,6 +1413,24 @@ impl MixEngine {
                 self.strips.insert(t.id, strip);
             }
         }
+    }
+
+    /// Puts what the inserts send to outboard hardware on the device's outputs.
+    fn send_to_hardware(&mut self) {
+        for slot in self.strips.values_mut().flat_map(|st| st.plugins.iter_mut().flatten()) {
+            if let Some(io) = slot.hardware() {
+                io.add_sends(&mut self.physical);
+            }
+        }
+    }
+
+    /// Measures the round trip of the hardware insert in `slot` of `track` ([`soundcraft_dsp::plugins::relay::Ping`]).
+    /// False when there is none, or it is not in the signal path.
+    pub fn ping(&mut self, s: &Session, track: TrackId, slot: usize, ping: &Arc<soundcraft_dsp::plugins::relay::Ping>) -> bool {
+        let runs =
+            s.track(track).is_some_and(|t| !t.inactive && t.mixer.inserts.get(slot).and_then(Option::as_ref).is_some_and(|i| i.active && !i.bypass));
+        let io = self.strips.get_mut(&track).filter(|_| runs).and_then(|st| st.plugins.get_mut(slot)?.as_mut()?.hardware());
+        io.map(|io| io.start(Arc::clone(ping))).is_some()
     }
 
     /// Add the metronome and copy the main mix to `out`.

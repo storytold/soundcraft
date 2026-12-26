@@ -38,7 +38,44 @@ pub fn plays_live_input(t: &Track) -> bool {
 /// hardware input plays it all the time.
 pub fn hears_audio_input(s: &Session) -> bool {
     let armed_heard = crate::monitors_armed_input(s);
-    s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard) || plays_live_input(t))
+    s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard) || plays_live_input(t)) || uses_hardware(s)
+}
+
+/// The hardware inserts ([`soundcraft_dsp::plugins::relay`]) of `s` that go somewhere and are in the signal path: track,
+/// slot, how wide the track is there and which channels of the audio device it uses.
+pub fn hardware_inserts(s: &Session) -> impl Iterator<Item = (soundcraft_model::TrackId, usize, usize, soundcraft_dsp::plugins::relay::Route)> + '_ {
+    let main = crate::main_channels(s);
+    s.tracks.iter().filter(|t| !t.inactive).flat_map(move |t| {
+        t.mixer.inserts.iter().enumerate().filter_map(move |(i, ins)| {
+            let ins = ins.as_ref().filter(|ins| ins.plugin == soundcraft_dsp::plugins::relay::ID && ins.active && !ins.bypass)?;
+            let route = soundcraft_dsp::plugins::relay::Route::of(|id| ins.params.get(id).copied());
+            (route.send.is_some() || route.ret.is_some()).then(|| (t.id, i, crate::strip::strip_channels(t, main), route))
+        })
+    })
+}
+
+/// Whether a hardware insert of `s` is in use: the audio device's inputs are then read all the time, also while stopped,
+/// and a render faster than real time can't have what comes back.
+pub fn uses_hardware(s: &Session) -> bool {
+    hardware_inserts(s).next().is_some()
+}
+
+/// How many input channels of the audio device `s` listens to: its tracks' hardware inputs and what comes back to its
+/// hardware inserts.
+pub fn device_inputs_needed(s: &Session) -> usize {
+    let tracks = s.tracks.iter().filter(|t| !t.kind.is_midi() && !t.inactive).filter_map(|t| match &t.mixer.input {
+        Route::Hardware(name) => input_channel(name).map(|first| first.saturating_add(t.channels())),
+        _ => None,
+    });
+    let inserts = hardware_inserts(s).map(|(_, _, ch, route)| route.needs(ch).1);
+    tracks.chain(inserts).max().unwrap_or(0)
+}
+
+/// How many output channels of the audio device `s` plays on: the main mix, its output paths and its hardware inserts.
+pub fn device_outputs_needed(s: &Session) -> usize {
+    let paths = s.outputs.iter().map(|p| usize::from(p.first_channel).saturating_add(p.format.channels()));
+    let inserts = hardware_inserts(s).map(|(_, _, ch, route)| route.needs(ch).0);
+    paths.chain(inserts).fold(crate::main_channels(s), usize::max).min(crate::MAX_HARDWARE_CHANNELS)
 }
 
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {

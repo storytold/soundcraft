@@ -1072,6 +1072,9 @@ impl Bounce {
         if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
             return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
         }
+        if soundcraft_mix::uses_hardware(&s) {
+            return Err(bad("RELAY plays through outboard hardware: bounce the mix in real time in the app, or bypass RELAY"));
+        }
         let (source_frames, frames, channels) = bounce_plan(&s, r, fold_stereo, bus, sample_rate)?;
         let (fmt, layout_channels, fold) = bounce_layout(&s, bus, fold_stereo);
         if layout_channels != channels {
@@ -2085,6 +2088,7 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
 fn plays_sound(s: &Session, r: Range, stem: &str, out: &mut Stems) -> Result<bool> {
     let before = soundcraft_mix::read_failures_by_source(s);
     let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+    render.set_stem();
     while let Some((block, n)) = render.next_block(s) {
         if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
             return Ok(true);

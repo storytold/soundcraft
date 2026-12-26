@@ -47,6 +47,343 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "@{}: {} PRs, {} commits, +{} / −{} lines (Δ {}), +{} / −{} binary assets, {} – {}" => {
             "@{} : {} PR, {} commits, +{} / −{} lignes (Δ {}), +{} / −{} ressources binaires, {} – {}"
         }
+        "Opening {name}" => "Ouverture de {name}",
+        "{done} of {all} audio files" => "{done} fichiers audio sur {all}",
+        "Reading the session" => "Lecture de la session",
+        "Another session is being opened: wait for it or cancel it first" => {
+            "Une autre session est en cours d'ouverture : attendez la fin ou annulez-la d'abord"
+        }
+        "Opening the session was cancelled" => "L'ouverture de la session a été annulée",
+        "{vendor} · {format} · {category}" => "{vendor} · {format} · {category}",
+        "The scan stopped early: {count} plugins, {failed} files couldn't be loaded" => {
+            "L'analyse s'est arrêtée avant la fin : {count} plug-ins, {failed} fichiers n'ont pas pu être chargés"
+        }
+        "The scan stopped early: {count} new or changed plugins found, {failed} files couldn't be loaded" => {
+            "L'analyse s'est arrêtée avant la fin : {count} plug-ins nouveaux ou modifiés trouvés, {failed} fichiers n'ont pas pu être chargés"
+        }
+        "Scan finished: {count} new or changed plugins found, {failed} files couldn't be loaded" => {
+            "Analyse terminée : {count} plug-ins nouveaux ou modifiés trouvés, {failed} fichiers n'ont pas pu être chargés"
+        }
+        "Scan for new plugins" => "Rechercher de nouveaux plug-ins",
+        "Plugin Manager…" => "Gestionnaire de plug-ins…",
+        "Formats, extra folders and the files that couldn't be loaded" => {
+            "Formats, dossiers supplémentaires et fichiers qui n'ont pas pu être chargés"
+        }
+        "Scanning isn't available while automation is limited to its own folders." => {
+            "L'analyse n'est pas disponible tant que l'automatisation est limitée à ses propres dossiers."
+        }
+        "CLAP and VST3 are switched off. Switch one on in the Plugin Manager to scan." => {
+            "CLAP et VST3 sont désactivés. Activez-en un dans le Gestionnaire de plug-ins pour lancer l'analyse."
+        }
+        "Not seeing your plugin? Scan for new ones." => "Votre plug-in n'apparaît pas ? Lancez une analyse.",
+        "{command} opens a window: give the keys to `{window}`, which opens it." => {
+            "{command} ouvre une fenêtre : donnez les touches à `{window}`, qui l'ouvre."
+        }
+        "RELAY needs the audio device to bounce: check Setup › Playback Engine" => {
+            "RELAY a besoin du périphérique audio pour le bounce : vérifiez Configuration › Moteur de lecture"
+        }
+        "With RELAY only the main mix can be bounced" => "Avec RELAY, seul le mix principal peut faire l'objet d'un bounce",
+        "The audio device dropped out during the bounce: listen to it, and bounce again with a larger buffer." => {
+            "Le périphérique audio a décroché pendant le bounce : écoutez-le, et recommencez avec un buffer plus grand."
+        }
+        "{} pan {} (drag; double-click centres)" => "{} pan {} (glisser ; double-clic pour centrer)",
+        "{} selected tracks · numbered in session order" => "{} pistes sélectionnées · numérotées dans l'ordre de la session",
+        "The audio file of {name} on {track} is missing, so this was rendered without it." => {
+            "Le fichier audio de {name} sur {track} est manquant : le rendu a été fait sans lui."
+        }
+        "{names} and {count} more" => "{names} et {count} autres",
+        "{count} audio files are missing, so this was rendered without them: {names}." => {
+            "{count} fichiers audio sont manquants : le rendu a été fait sans eux : {names}."
+        }
+        "In real time: RELAY plays through your outboard hardware." => "En temps réel : RELAY passe par vos appareils externes.",
+        "{column}, {order}" => "{column}, {order}",
+        "1 clip was not stretched: its audio file is missing" => "1 clip n'a pas été étiré : son fichier audio est manquant",
+        "{n} clips were not stretched: their audio files are missing" => "{n} clips n'ont pas été étirés : leurs fichiers audio sont manquants",
+        "Scroll the tracks" => "Faire défiler les pistes",
+        "{n} ticks" => "{n} ticks",
+        "Quantize MIDI as it is recorded" => "Quantifier le MIDI pendant l'enregistrement",
+        "Input Quantize" => "Quantification à l'entrée",
+        "Applies to the next recording. Restore Performance brings back what you played." => {
+            "S'applique au prochain enregistrement. Restaurer la performance rend ce que vous avez joué."
+        }
+        "Put MIDI notes on the grid as they are recorded" => "Placer les notes MIDI sur la grille pendant l'enregistrement",
+        "{grid}, Input Quantize settings" => "{grid}, réglages de la quantification à l'entrée",
+        "Input Quantize settings" => "Réglages de la quantification à l'entrée",
+        "Record Safe" => "Enregistrement protégé",
+        "{} output pan {} value" => "Valeur du pan de la sortie de {} n° {}",
+        "On {}" => "Sur {}",
+        "Feeding {}" => "Alimente {}",
+        "{shown} of {all} strips" => "{shown} tranches sur {all}",
+        "{}, stop spilling" => "{}, arrêter le déploiement",
+        "Unavailable" => "Indisponible",
+        "In {}-{}" => "Entrée {}-{}",
+        "Hold {all} while choosing to set all tracks, {selected} the selected ones.\nAdd {count} to count the inputs up from this track." => {
+            "Maintenez {all} en choisissant pour régler toutes les pistes, {selected} pour les pistes sélectionnées.\nAjoutez {count} pour numéroter les entrées à partir de cette piste."
+        }
+        "Hold {all} while choosing to set all tracks, {selected} the selected ones." => {
+            "Maintenez {all} en choisissant pour régler toutes les pistes, {selected} pour les pistes sélectionnées."
+        }
+        "{head}; only hardware inputs count up" => "{head} ; seules les entrées matérielles se numérotent",
+        "Set the input of 1 track" => "Régler l'entrée d'une piste",
+        "Set the input of {n} tracks" => "Régler l'entrée de {n} pistes",
+        "Set the output of 1 track" => "Régler la sortie d'une piste",
+        "Set the output of {n} tracks" => "Régler la sortie de {n} pistes",
+        "{head}: {first} to {last}" => "{head} : de {first} à {last}",
+        "Only a mono track's send has a left/right pan: a wider track's channels keep their places." => {
+            "Seul le départ d'une piste mono a un pan gauche/droite : les canaux d'une piste plus large gardent leur place."
+        }
+        "Type {name}" => "Saisir {name}",
+        "Search outputs and buses…" => "Rechercher des sorties et des bus…",
+        "{section} now shown in the Mix window" => "{section} : maintenant affiché dans la fenêtre Mix",
+        "{section} now shown in the Edit window" => "{section} : maintenant affiché dans la fenêtre Édition",
+        "{section} now shown in the Mix and Edit windows" => "{section} : maintenant affiché dans les fenêtres Mix et Édition",
+        "No clip there: the main playlist stays as it is" => "Aucun clip à cet endroit : la playlist principale reste telle quelle",
+        "Copied 1 clip to the main playlist" => "1 clip copié dans la playlist principale",
+        "Copied {n} clips to the main playlist" => "{n} clips copiés dans la playlist principale",
+        "Trimmed 1 clip" => "1 clip rogné",
+        "Trimmed {n} clips" => "{n} clips rognés",
+        "MusicXML saved to {path}" => "MusicXML enregistré dans {path}",
+        "1 track skipped: it has no Send {which}" => "1 piste ignorée : elle n'a pas de départ {which}",
+        "{n} tracks skipped: they have no Send {which}" => "{n} pistes ignorées : elles n'ont pas de départ {which}",
+        "Merged into stereo. Not kept: {settings}" => "Fusionnées en stéréo. Non conservé : {settings}",
+        "Merged into stereo without the plug-ins. Not kept: {settings}" => "Fusionnées en stéréo sans les plug-ins. Non conservé : {settings}",
+        "1 track in Record Safe was not record-enabled" => "1 piste protégée contre l'enregistrement n'a pas été armée",
+        "{n} tracks in Record Safe were not record-enabled" => "{n} pistes protégées contre l'enregistrement n'ont pas été armées",
+        "Split into mono tracks without its plug-in, which stays on the original track" => {
+            "Séparée en pistes mono sans son plug-in, qui reste sur la piste d'origine"
+        }
+        "Split into mono tracks without the {n} plug-ins, which stay on the original track" => {
+            "Séparée en pistes mono sans les {n} plug-ins, qui restent sur la piste d'origine"
+        }
+        "Headphone mix on {output}: 1 track" => "Mix casque sur {output} : 1 piste",
+        "Headphone mix on {output}: {count} tracks" => "Mix casque sur {output} : {count} pistes",
+        "{output} isn't available right now" => "{output} n'est pas disponible pour le moment",
+        "Left out: {tracks}" => "Laissées de côté : {tracks}",
+        "The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back." => {
+            "La durée supprimée contenait des changements de tempo, de mesure, de tonalité ou de l'automation, qui sont partis avec elle. Annuler les rétablit."
+        }
+        "Recording from “{name}”: “{chosen}” is not connected." => "Enregistrement depuis « {name} » : « {chosen} » n'est pas connecté.",
+        "Recording from “{name}”: the default audio input did not open." => {
+            "Enregistrement depuis « {name} » : l'entrée audio par défaut ne s'est pas ouverte."
+        }
+        "Save the session, then record again." => "Enregistrez la session, puis relancez l'enregistrement.",
+        "Recording stopped: {cause}." => "Enregistrement arrêté : {cause}.",
+        "Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface." => {
+            "Entrée audio « {name} » : {inputs} ne délivre que du silence. Vérifiez le câble ou l'interface."
+        }
+        "Audio input “{name}”: {inputs} deliver only silence. Check the cable or the interface." => {
+            "Entrée audio « {name} » : {inputs} ne délivrent que du silence. Vérifiez le câble ou l'interface."
+        }
+        "{done}, but {inputs} recorded only silence (every sample exactly zero). Check the cable or the interface." => {
+            "{done}, mais {inputs} n'a enregistré que du silence (tous les échantillons à zéro). Vérifiez le câble ou l'interface."
+        }
+        "“{name}” delivers only silence at {rate} (every input exactly zero)." => {
+            "« {name} » ne délivre que du silence à {rate} (toutes les entrées exactement à zéro)."
+        }
+        "The interface may be running at another rate: set it to {rate}, or choose {to} in Setup › Playback Engine." => {
+            "L'interface fonctionne peut-être à une autre fréquence : réglez-la sur {rate}, ou choisissez {to} dans Configuration › Moteur de lecture."
+        }
+        "The interface may be running at another rate or clock: check its rate and clock source, or choose another rate in Setup › Playback Engine." => {
+            "L'interface fonctionne peut-être à une autre fréquence ou sur une autre horloge : vérifiez sa fréquence et sa source d'horloge, ou choisissez une autre fréquence dans Configuration › Moteur de lecture."
+        }
+        "Check that the microphone isn't muted and that Orion-Studio may use it (System Settings › Privacy & Security › Microphone)." => {
+            "Vérifiez que le micro n'est pas coupé et qu'Orion-Studio peut l'utiliser (Réglages Système › Confidentialité et sécurité › Microphone)."
+        }
+        "Recording: {what} {then}" => "Enregistrement : {what} {then}",
+        "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock." => {
+            "{done}, mais l'audio est silencieux : « {name} » n'a délivré que des zéros à {rate} Hz. Vérifiez la fréquence et l'horloge de l'interface."
+        }
+        "“{name}” stopped asking for audio again after Reconnect." => {
+            "« {name} » a de nouveau cessé de demander de l'audio après la reconnexion."
+        }
+        "Unplug the interface and plug it back in (or switch it off and on), then use Reconnect audio device in Setup › Playback Engine." => {
+            "Débranchez puis rebranchez l'interface (ou éteignez-la et rallumez-la), puis utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
+        }
+        "“{name}” stopped asking for audio." => "« {name} » a cessé de demander de l'audio.",
+        "MIDI input {name} was disconnected. Notes held on it were released." => {
+            "L'entrée MIDI {name} a été déconnectée. Les notes tenues ont été relâchées."
+        }
+        "MIDI inputs {names} were disconnected. Notes held on them were released." => {
+            "Les entrées MIDI {names} ont été déconnectées. Les notes tenues ont été relâchées."
+        }
+        "MIDI input {name} is connected again." => "L'entrée MIDI {name} est de nouveau connectée.",
+        "MIDI inputs {names} are connected again." => "Les entrées MIDI {names} sont de nouveau connectées.",
+        "Its place in the session couldn't be autosaved: fix that before you quit Orion-Studio, or the take can't be recovered." => {
+            "Sa place dans la session n'a pas pu être enregistrée automatiquement : réglez cela avant de quitter Orion-Studio, sinon la prise ne pourra pas être récupérée."
+        }
+        "Couldn't keep the open session's unsaved changes, so nothing was recovered. Save the open session, then recover again." => {
+            "Les modifications non enregistrées de la session ouverte n'ont pas pu être conservées : rien n'a été récupéré. Enregistrez la session ouverte, puis recommencez la récupération."
+        }
+        "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. Orion-Studio offers “{name}” again at every start until you discard it." => {
+            "La note sur une prise en cours d'enregistrement est illisible : cette prise n'est donc pas placée. Son audio est peut-être dans {folder}. Orion-Studio propose « {name} » à chaque démarrage jusqu'à ce que vous l'abandonniez."
+        }
+        "A take couldn't be read from its Media Folder." => "Une prise n'a pas pu être lue dans son dossier médias.",
+        "It is waiting to be placed: reconnect the folder, then quit Orion-Studio and open it again to recover the take." => {
+            "Elle attend d'être placée : reconnectez le dossier, puis quittez Orion-Studio et rouvrez-le pour récupérer la prise."
+        }
+        "Previewing {name}" => "Pré-écoute de {name}",
+        "Cannot record: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Enregistrement impossible : « {name} » ne fonctionne pas. Utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
+        }
+        "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Lecture impossible : « {name} » ne fonctionne pas. Utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
+        }
+        "Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed." => {
+            "Enregistrement impossible : la dernière prise n'a pas pu être lue dans son dossier médias et attend encore d'être placée."
+        }
+        "Reconnect the folder, then quit Orion-Studio and open it again to recover that take before recording another." => {
+            "Reconnectez le dossier, puis quittez Orion-Studio et rouvrez-le pour récupérer cette prise avant d'en enregistrer une autre."
+        }
+        "the replacement input “{name}” has too few channels for the track “{track}”: it needs {needed}" => {
+            "l'entrée de remplacement « {name} » n'a pas assez de canaux pour la piste « {track} » : il lui en faut {needed}"
+        }
+        "Nothing could be placed in the session" => "Rien n'a pu être placé dans la session",
+        "The record offset ({offset} samples) moved {count} take(s) outside the range being recorded: nothing was placed from them, and their files were kept: {files}" => {
+            "Le décalage d'enregistrement ({offset} échantillons) a déplacé {count} prise(s) hors de la plage enregistrée : rien n'en a été placé, et leurs fichiers ont été conservés : {files}"
+        }
+        "Copy them somewhere safe: the system may clear this temporary folder." => {
+            "Copiez-les en lieu sûr : le système peut vider ce dossier temporaire."
+        }
+        "Cannot cancel the take while Destructive Record is on" => "Impossible d'annuler la prise quand l'enregistrement destructif est activé",
+        "Loop record cancelled: every take of the pass was discarded" => {
+            "Enregistrement en boucle annulé : toutes les prises de la passe ont été abandonnées"
+        }
+        "Record take cancelled: nothing was kept" => "Prise annulée : rien n'a été conservé",
+        "could not delete {files}" => "impossible de supprimer {files}",
+        "the autosave could not be updated, so the take may come back after a crash" => {
+            "l'enregistrement automatique n'a pas pu être mis à jour : la prise peut revenir après un plantage"
+        }
+        "Stop playback to listen to a file." => "Arrêtez la lecture pour écouter un fichier.",
+        "Preview failed: {error}" => "Échec de la pré-écoute : {error}",
+        "Preview stopped" => "Pré-écoute arrêtée",
+        "Preview ended" => "Pré-écoute terminée",
+        "{channels} (not on this device)" => "{channels} (absent de ce périphérique)",
+        "Outboard unit" => "Appareil externe",
+        "Name of the compressor, reverb…" => "Nom du compresseur, de la réverbe…",
+        "Send to Output" => "Envoi vers la sortie",
+        "Return from Input" => "Retour depuis l'entrée",
+        "Wiring" => "Câblage",
+        "No audio device is open: RELAY needs one with inputs and outputs." => {
+            "Aucun périphérique audio n'est ouvert : RELAY en a besoin, avec des entrées et des sorties."
+        }
+        "This audio device has {outputs} outputs and {inputs} inputs. On Windows, an ASIO driver usually gives all of them (Setup › Playback Engine)." => {
+            "Ce périphérique audio a {outputs} sorties et {inputs} entrées. Sous Windows, un pilote ASIO les donne en général toutes (Configuration › Moteur de lecture)."
+        }
+        "These outputs also play the main mix: choose others, or the unit gets the whole mix back." => {
+            "Ces sorties jouent aussi le mix principal : choisissez-en d'autres, sinon l'appareil reçoit tout le mix."
+        }
+        "Measure the Round Trip" => "Mesurer l'aller-retour",
+        "Plays a short burst of noise through the unit and listens for it. Lower your monitors first." => {
+            "Envoie une courte rafale de bruit dans l'appareil et l'écoute revenir. Baissez d'abord vos écoutes."
+        }
+        "Choose an output and an input first" => "Choisissez d'abord une sortie et une entrée",
+        "Round Trip" => "Aller-retour",
+        "samples · {ms} ms" => "échantillons · {ms} ms",
+        "Measuring…" => "Mesure en cours…",
+        "Not measured yet: until then the return comes late." => "Pas encore mesuré : d'ici là, le retour arrive en retard.",
+        "The audio device or its buffer changed since the last measurement: measure again." => {
+            "Le périphérique audio ou son buffer a changé depuis la dernière mesure : refaites la mesure."
+        }
+        "Found: {samples} samples, level {gain} dB." => "Trouvé : {samples} échantillons, niveau {gain} dB.",
+        "The unit turns the phase over: RELAY turns it back." => "L'appareil inverse la phase : RELAY la remet à l'endroit.",
+        "Nothing came back. Check the cables, the levels and that the unit is on and not muted." => {
+            "Rien n'est revenu. Vérifiez les câbles, les niveaux, et que l'appareil est allumé et n'est pas coupé."
+        }
+        "The measurement did not run: the audio device doesn't answer." => "La mesure n'a pas eu lieu : le périphérique audio ne répond pas.",
+        "Notes on the settings" => "Notes sur les réglages",
+        "Input 5, ratio 4:1, fast release…" => "Entrée 5, ratio 4:1, relâchement rapide…",
+        "Photo of the Settings…" => "Photo des réglages…",
+        "Remove Photo" => "Retirer la photo",
+        "Photo of the unit's settings" => "Photo des réglages de l'appareil",
+        "The photo can't be read: {path}" => "La photo est illisible : {path}",
+        "Show {name}" => "Afficher {name}",
+        " · {place} of {of}" => " · {place} sur {of}",
+        "Response Folder…" => "Dossier de réponses…",
+        "Choose a folder of impulse responses first" => "Choisissez d'abord un dossier de réponses impulsionnelles",
+        "Skipped {file}" => "{file} ignoré",
+        "Skipped {file}, and {n} more" => "{file} ignoré, et {n} autres",
+        "type a name for it first" => "donnez-lui d'abord un nom",
+        "{n} GB" => "{n} Go",
+        "{n} MB" => "{n} Mo",
+        "Memory for files played from disk" => "Mémoire pour les fichiers lus depuis le disque",
+        "{n} MB in use" => "{n} Mo utilisés",
+        "The memory limit applies until Orion-Studio closes. It could not be saved." => {
+            "La limite de mémoire s'applique jusqu'à la fermeture d'Orion-Studio. Elle n'a pas pu être enregistrée."
+        }
+        "Record offset" => "Décalage d'enregistrement",
+        "Moves recorded takes by this many samples: positive places them later, negative earlier." => {
+            "Déplace les prises enregistrées de ce nombre d'échantillons : positif les place plus tard, négatif plus tôt."
+        }
+        "Delete bus {name}" => "Supprimer le bus {name}",
+        "New Output" => "Nouvelle sortie",
+        "Restore the default output paths of the current device" => "Rétablir les chemins de sortie par défaut du périphérique actuel",
+        "First channel" => "Premier canal",
+        "Output path name: {name}" => "Nom du chemin de sortie : {name}",
+        "First channel: {name}" => "Premier canal : {name}",
+        "Delete output {name}" => "Supprimer la sortie {name}",
+        "{count} channels" => "{count} canaux",
+        "This folder can't be read: {reason}" => "Ce dossier est illisible : {reason}",
+        "{name}, folder" => "{name}, dossier",
+        "Can't be read: {reason}" => "Illisible : {reason}",
+        "Orion-Studio Closed Unexpectedly" => "Orion-Studio s'est fermé de façon inattendue",
+        "The plugin may be the cause. If it happens again, check for an update to the plugin." => {
+            "Le plug-in en est peut-être la cause. Si cela se reproduit, cherchez une mise à jour du plug-in."
+        }
+        "Orion-Studio closed unexpectedly while loading “{plugin}” ({format})." => {
+            "Orion-Studio s'est fermé de façon inattendue pendant le chargement de « {plugin} » ({format})."
+        }
+        "Orion-Studio closed unexpectedly while starting “{plugin}” ({format})." => {
+            "Orion-Studio s'est fermé de façon inattendue pendant le démarrage de « {plugin} » ({format})."
+        }
+        "Orion-Studio closed unexpectedly while restoring the settings of “{plugin}” ({format})." => {
+            "Orion-Studio s'est fermé de façon inattendue en rétablissant les réglages de « {plugin} » ({format})."
+        }
+        "Orion-Studio closed unexpectedly while reading the settings of “{plugin}” ({format})." => {
+            "Orion-Studio s'est fermé de façon inattendue en lisant les réglages de « {plugin} » ({format})."
+        }
+        "Orion-Studio closed unexpectedly while opening the window of “{plugin}” ({format})." => {
+            "Orion-Studio s'est fermé de façon inattendue en ouvrant la fenêtre de « {plugin} » ({format})."
+        }
+        "Orion-Studio closed unexpectedly while closing the window of “{plugin}” ({format})." => {
+            "Orion-Studio s'est fermé de façon inattendue en fermant la fenêtre de « {plugin} » ({format})."
+        }
+        "Identify beat beats" => "Temps de l'identification",
+        "beat(s) at" => "temps à",
+        "Identify meter numerator" => "Numérateur de la mesure identifiée",
+        "Identify meter denominator" => "Dénominateur de la mesure identifiée",
+        "Gap (ticks)" => "Écart (ticks)",
+        "Length %" => "Longueur %",
+        "Couldn't delete all of “{name}”." => "Impossible de supprimer entièrement « {name} ».",
+        "{name}: {bpm} BPM, {meter}, {hz} Hz" => "{name} : {bpm} BPM, {meter}, {hz} Hz",
+        "Track name or number" => "Nom ou numéro de la piste",
+        "No track matches." => "Aucune piste ne correspond.",
+        "{playlist}, alternate playlist of {track}" => "{playlist}, playlist alternative de {track}",
+        "Drag across a take to use that part in the main playlist" => "Glissez sur une prise pour utiliser cette partie dans la playlist principale",
+        "Headphone Mix" => "Mix casque",
+        "Make an output path for the headphones first, in Setup > I/O" => {
+            "Créez d'abord un chemin de sortie pour le casque, dans Configuration > E/S"
+        }
+        "Scroll the timeline" => "Faire défiler la timeline",
+        "Return Level" => "Niveau de retour",
+        "Track format" => "Format de la piste",
+        "Mono to stereo" => "Mono vers stéréo",
+        "Measure RELAY's round trip first: its return would be out of time in the bounce" => {
+            "Mesurez d'abord l'aller-retour de RELAY : son retour serait décalé dans le bounce"
+        }
+        "Describe Outboard Unit" => "Décrire l'appareil externe",
+        "Set Measured Round Trip" => "Régler l'aller-retour mesuré",
+        "Inserts K-O" => "Inserts K-O",
+        "Inserts P-T" => "Inserts P-T",
+        "Inserts U-Y" => "Inserts U-Y",
+        "List Impulse Responses" => "Lister les réponses impulsionnelles",
+        "List Unsaved Work" => "Lister le travail non enregistré",
+        "Move Folder Block" => "Déplacer le bloc de dossier",
+        "Plugin Scan Status" => "État de l'analyse des plug-ins",
+        "Plugins Active At Last Crash" => "Plug-ins actifs lors du dernier plantage",
+        "Preview Audio File" => "Pré-écouter un fichier audio",
+        "Remove Automation Breakpoint" => "Supprimer un point d'automation",
+        "Stop Preview" => "Arrêter la pré-écoute",
+        "Trim Folder Block" => "Rogner le bloc de dossier",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",
@@ -3371,6 +3708,8 @@ macro_rules! error_templates {
 }
 
 error_templates! {
+    "RELAY plays through outboard hardware: bounce the mix in real time in the app, or bypass RELAY" => "RELAY passe par des appareils externes : faites le bounce du mix en temps réel dans l'application, ou mettez RELAY en bypass",
+    "`{name}` plays through outboard hardware: record its output, or bypass RELAY" => "`{name}` passe par des appareils externes : enregistrez sa sortie, ou mettez RELAY en bypass",
     "{path} is not valid Unicode" => "{path} n'est pas de l'Unicode valide",
     "unknown command `{c}`" => "commande inconnue `{c}`",
     "`{c}` is not available: {why}" => "`{c}` n'est pas disponible : {why}",

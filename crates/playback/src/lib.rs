@@ -212,6 +212,10 @@ enum Cmd {
     ResetLoudness,
     /// A plugin may have left the session's value of this parameter: it gets that value again.
     ResendParam(TrackId, usize, &'static str),
+    /// Measure the round trip of a hardware insert ([`Player::ping`]).
+    Ping(TrackId, usize, Arc<soundcraft_dsp::plugins::relay::Ping>),
+    /// Give the main mix to this as it plays, without the metronome ([`Player::capture_mix`]).
+    Capture(Option<Arc<record::MixCapture>>),
 }
 
 struct Shared {
@@ -229,6 +233,8 @@ struct Shared {
     heard: latency::HeardStamps,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
     audition: audition::AuditionQueue,
+    /// Dropouts the output device reported: what is sent to outboard hardware comes back at another time after one.
+    dropouts: AtomicU32,
     /// The file being listened to ([`Player::preview`]).
     preview: Arc<preview::PreviewRing>,
 }
@@ -243,6 +249,7 @@ impl Shared {
             output_latency: latency::ReportedLatency::default(),
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
+            dropouts: AtomicU32::new(0),
             preview: Arc::default(),
         })
     }
@@ -289,6 +296,8 @@ pub struct Player {
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
+    /// The most output channels the device can open (0 for the silent clock).
+    pub device_max_channels: u16,
     /// The buffer in frames the device was opened with when one was chosen, which is longer than a
     /// choice too short to run (`None`: the device default).
     pub device_buffer: Option<u32>,
@@ -373,6 +382,7 @@ struct OpenOutput {
     /// For [`Player::device_id`].
     id: String,
     config: cpal::StreamConfig,
+    widest: u16,
     buffer_range: Option<(u32, u32)>,
     running: Option<u32>,
 }
@@ -428,8 +438,8 @@ impl Player {
         devices::candidates(cfg, false)
             .0
             .into_iter()
-            .find_map(|device| record::input_config(&device, cfg).ok())
-            .map_or(0, |config| usize::from(config.channels()))
+            .find_map(|device| record::input_config(&device, cfg, 0).ok().map(|config| record::widest_input(&device, usize::from(config.channels()))))
+            .unwrap_or(0)
     }
 
     /// How much of each device callback's time the render takes, and how many were late
@@ -594,6 +604,7 @@ impl Player {
                 name,
                 id,
                 config,
+                widest: 0,
                 buffer_range: None,
                 running: None,
             }))
@@ -688,7 +699,7 @@ impl Player {
         };
         match tried {
             Tried::Opened(output) => {
-                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running } = *output;
+                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, widest, buffer_range, running } = *output;
                 Player {
                     shared,
                     asked: asked::Asked::new(&tx),
@@ -708,6 +719,7 @@ impl Player {
                     device_id: id,
                     device_rate: config.sample_rate,
                     device_channels: config.channels,
+                    device_max_channels: widest.max(config.channels),
                     device_buffer: match config.buffer_size {
                         cpal::BufferSize::Fixed(n) => Some(n),
                         cpal::BufferSize::Default => None,
@@ -802,6 +814,7 @@ impl Player {
             device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
+            device_max_channels: 0,
             device_buffer: None,
             device_buffer_range: None,
             device_buffer_running: None,
@@ -833,6 +846,7 @@ impl Player {
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
+            device_max_channels: 0,
             device_buffer: None,
             device_buffer_range: None,
             device_buffer_running: None,
@@ -1118,6 +1132,24 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Input(ring));
+    }
+
+    /// Measures how long sound takes through the hardware insert in `slot` of `track`: watch the answer, and hold it until
+    /// it says it is finished. It never does when the insert is out of the signal path.
+    pub fn ping(&self, track: TrackId, slot: usize) -> Arc<soundcraft_dsp::plugins::relay::Ping> {
+        let rate = self.side().rate;
+        let ping = soundcraft_dsp::plugins::relay::Ping::new(rate);
+        let mut side = self.side();
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::Ping(track, slot, Arc::clone(&ping)));
+        ping
+    }
+
+    /// Gives the main mix to `capture` while the transport plays, or ends that. The metronome is silent meanwhile.
+    pub fn capture_mix(&self, capture: Option<Arc<record::MixCapture>>) {
+        let mut side = self.side();
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::Capture(capture));
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
@@ -1433,6 +1465,7 @@ impl LivePlugins for PlayerLive {
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let want = session.sample_rate.hz();
     let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
+    let needed = u16::try_from(soundcraft_mix::device_outputs_needed(session)).unwrap_or(want_ch);
     let shared = Shared::new();
     // The audio system every candidate is found on. It does not depend on the device's own id.
     let host_name = devices::host(cfg).id().name();
@@ -1440,7 +1473,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let opened = first_working(
         candidates,
         |device| {
-            output_config(device, want, want_ch, cfg).inspect_err(|e| {
+            output_config(device, want, (want_ch, needed), cfg).inspect_err(|e| {
                 log::warn!("cannot open audio output {}: {e}", devices::device_name(device).unwrap_or_default());
             })
         },
@@ -1505,7 +1538,8 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
     let id = devices::device_id(&device);
-    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running }))
+    let widest = stream::widest(&device);
+    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, widest, buffer_range, running }))
 }
 
 /// How long a dropped player waits for its stream to hand the audio state back.

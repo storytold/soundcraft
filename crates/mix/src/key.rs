@@ -55,6 +55,12 @@ pub fn is_key_param(name: &str) -> bool {
     name == TRACK_KEY || name == BUS_KEY
 }
 
+/// Whether `name` is kept among an insert's parameters without being one of its plugin's: it belongs to this session, not
+/// to a preset.
+pub fn is_kept_param(name: &str) -> bool {
+    is_key_param(name) || name.starts_with("relay.")
+}
+
 /// Sets the sidechain source of an insert. False, and nothing changed, for an id too large to store.
 pub fn set_key_source(ins: &mut Insert, source: Option<KeySource>) -> bool {
     let (name, id) = match source {

@@ -170,6 +170,7 @@ where
             // losing the stream.
             if gone.note_stream_error(&e) {
                 xruns.note_xrun();
+                lost.dropouts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
@@ -249,12 +250,25 @@ pub(crate) fn first_open<D, C, S>(
 }
 
 /// Channels to ask of the output device. Where one device is a whole multichannel interface
-/// (Core Audio, where an interface's outputs are one device), every channel it offers stays
-/// open, so I/O Setup paths reach their hardware outputs and edits reroute live. Elsewhere a
-/// device is often one pair of an interface (WASAPI lists "Analog (3+4)" apart) or a desktop
-/// output that may upmix, and only the main mix's width opens.
+/// (Core Audio, ASIO), every channel it offers stays open, so I/O Setup paths and RELAY inserts
+/// reach their hardware outputs and edits reroute live. Elsewhere a device is often one pair of an
+/// interface (WASAPI lists "Analog (3+4)" apart) or a desktop output that may upmix, and only what
+/// the session plays on opens: the main mix's width, or more for paths and inserts beyond it.
 pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
-    if host == "CoreAudio" { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
+    if matches!(host, "CoreAudio" | "ASIO") { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
+}
+
+/// Whether audio system `host` calls back for a device's input and output together.
+pub(crate) fn in_step(host: &str) -> bool {
+    matches!(host, "ASIO" | "JACK")
+}
+
+/// The most output channels `device` opens in a format these callbacks write.
+pub(crate) fn widest(device: &cpal::Device) -> u16 {
+    use cpal::traits::DeviceTrait;
+    let configs = device.supported_output_configs().map(|configs| configs.collect::<Vec<_>>()).unwrap_or_default();
+    let widths = configs.iter().filter(|c| devices::format_rank(c.sample_format()).is_some()).map(cpal::SupportedStreamConfigRange::channels);
+    widths.max().unwrap_or(0).min(soundcraft_mix::MAX_HARDWARE_CHANNELS as u16)
 }
 
 /// Configure `device` for output at the chosen rate (else the session rate) if possible, in the
@@ -267,7 +281,7 @@ pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
 pub(crate) fn output_config(
     device: &cpal::Device,
     want_rate: u32,
-    want_ch: u16,
+    (want_ch, needed): (u16, u16),
     cfg: &AudioConfig,
 ) -> Result<(cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
     use cpal::traits::DeviceTrait;
@@ -278,7 +292,7 @@ pub(crate) fn output_config(
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want_rate)).collect();
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
     let current = || device.default_output_config().ok().map(|c| c.sample_rate());
-    let picked = pick_device_output_config(host, &configs, &rates, want_ch.max(2), current);
+    let picked = pick_device_output_config(host, &configs, &rates, (want_ch.max(2), needed), current);
     let want_ch = output_width(host, want_ch.max(2));
     let (config, format, range) = match picked {
         Some((mut c, buffers, format)) => {
@@ -311,9 +325,9 @@ pub(crate) fn output_config(
 }
 
 /// The output configuration to open on audio system `host` (a `cpal::HostId::name()`), or `None`
-/// for the device's default configuration. Where only the main mix's width opens (WASAPI, ALSA,
-/// JACK, ASIO and the others), this is [`pick_output_config`] at the requested `rates`. Where
-/// [`output_width`] opens every channel (Core Audio), the rate stays the one a configuration
+/// for the device's default configuration. Where only what the session plays on opens (WASAPI, ALSA,
+/// JACK and the others), this is [`pick_output_config`] at the requested `rates`, with `needed`
+/// channels where the device has them. Where [`output_width`] opens every channel (Core Audio, ASIO), the rate stays the one a configuration
 /// within `main_width` would have used: such a configuration's rate if the device offers one at
 /// a requested rate, else the rate the device runs at (`current`, read only then), which the mix
 /// resamples to the session rate. So widening the output never switches the hardware rate where
@@ -324,13 +338,17 @@ pub(crate) fn pick_device_output_config(
     host: &str,
     configs: &[cpal::SupportedStreamConfigRange],
     rates: &[u32],
-    main_width: u16,
+    (main_width, needed): (u16, u16),
     current: impl FnOnce() -> Option<u32>,
 ) -> Option<(cpal::StreamConfig, cpal::SupportedBufferSize, cpal::SampleFormat)> {
     let main = pick_output_config(configs, rates, main_width);
     let width = output_width(host, main_width);
     if width == main_width {
-        return main;
+        // The narrowest configuration with all the channels the session plays on, if there is one.
+        let wide = configs.iter().map(cpal::SupportedStreamConfigRange::channels).filter(|c| needed > main_width && *c >= needed);
+        let mut wide: Vec<u16> = wide.collect();
+        wide.sort_unstable();
+        return wide.into_iter().find_map(|w| pick_output_config(configs, rates, w).filter(|(c, ..)| c.channels >= needed)).or(main);
     }
     let rate = match main {
         Some((config, _, _)) => config.sample_rate,

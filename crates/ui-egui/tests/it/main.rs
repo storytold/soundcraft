@@ -113,6 +113,7 @@ mod pro_tools_keys;
 mod rebind_shortcuts;
 mod record_hint;
 mod refusals_heard;
+mod relay_window;
 mod rename_dialog;
 mod route_modifiers;
 mod rtp_window;

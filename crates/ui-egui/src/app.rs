@@ -230,6 +230,7 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            relay: Default::default(),
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -413,6 +414,7 @@ impl SoundApp {
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
+            self.follow_relay(ctx);
             opening::step(self);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]

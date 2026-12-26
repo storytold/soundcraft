@@ -50,6 +50,7 @@ pub mod plugin_manager;
 pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
+pub mod relay;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;
@@ -1089,6 +1090,8 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    /// The outboard hardware inserts' part of the app.
+    pub relay: relay::RelayApp,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     /// The session being read in the background, to open next.

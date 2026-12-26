@@ -358,6 +358,12 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     if end <= 0 {
         return Ok(None);
     }
+    if soundcraft_mix::hardware_inserts(s).any(|(on, ..)| on == t) {
+        return Err(EngineError::BadParams(
+            "track.commit".into(),
+            format!("`{}` plays through outboard hardware: record its output, or bypass RELAY", tr.name),
+        ));
+    }
     let fmt = tr.format;
     if fmt.channels() > soundcraft_mix::MAX_CHANNELS {
         return Err(EngineError::BadParams(

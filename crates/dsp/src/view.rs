@@ -15,6 +15,8 @@ pub enum PluginView {
     /// CleanQ's own editor: up to 24 bands, each with a type, a place in the stereo field and
     /// dynamics, drawn by the UI from CleanQ's parameters.
     CleanQ,
+    /// RELAY's own window: the device's channels, the levels and the round trip.
+    Relay,
 }
 
 /// An equalizer's response and its bands.

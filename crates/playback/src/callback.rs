@@ -299,6 +299,13 @@ pub(crate) struct AudioState {
     /// holds may be older than the device period, so the first callback that reads it again keeps
     /// only the newest input ([`record::InputRing::keep_latest`]).
     input_unread: bool,
+    /// The session plays through outboard hardware: input and output go in step ([`record::HardwareReader`]).
+    hardware: bool,
+    returns: record::HardwareReader,
+    /// [`Shared::dropouts`] when input and output were last put in step.
+    dropouts: u32,
+    /// Where a bounce in real time gets the main mix.
+    capture: Option<Arc<record::MixCapture>>,
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
@@ -468,6 +475,10 @@ impl AudioState {
             pending_beside: None,
             input: None,
             input_unread: false,
+            hardware: false,
+            returns: record::HardwareReader::default(),
+            dropouts: 0,
+            capture: None,
             recording: false,
             punch: None,
             midi: None,
@@ -510,7 +521,10 @@ impl AudioState {
             let Ok(c) = self.rx.try_recv() else { break };
             answered += u64::from(matches!(c, Cmd::Play { .. } | Cmd::Stop | Cmd::Locate(_)));
             match c {
-                Cmd::Input(r) => self.input = Some(r),
+                Cmd::Input(r) => {
+                    self.input = Some(r);
+                    self.returns.unlock();
+                }
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
@@ -584,6 +598,14 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
+                Cmd::Ping(track, slot, ping) => {
+                    self.mix.ping(&self.session, track, slot, &ping);
+                    // Whoever sent it holds it until it is finished, or was not begun for a while.
+                }
+                Cmd::Capture(capture) => {
+                    self.mix.metronome = capture.is_none();
+                    self.capture = capture;
+                }
                 #[cfg(test)]
                 Cmd::Session(s, instances, auditions) => {
                     changed = true;
@@ -631,7 +653,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.midi_stopped = None;
                     self.playing = true;
-                    self.drop_waiting();
+                    self.render_from_playhead();
                     self.mix.reset();
                     self.pass_started = true;
                 }
@@ -644,7 +666,7 @@ impl AudioState {
                     self.playing = false;
                     self.end = None;
                     self.looped = None;
-                    self.drop_waiting();
+                    self.render_from_playhead();
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
@@ -659,7 +681,7 @@ impl AudioState {
                     self.break_heard();
                     self.pos = at;
                     self.heard_from = at;
-                    self.drop_waiting();
+                    self.render_from_playhead();
                     self.mix.reset();
                 }
             }
@@ -1152,8 +1174,29 @@ impl AudioState {
         self.drop_waiting();
     }
 
+    /// Starts to render from the playhead. What was rendered and not played goes, but for the few frames that a filter reads
+    /// ahead while outboard hardware plays: they went out to it, and without them all that follows would be early.
+    fn render_from_playhead(&mut self) {
+        let waiting = self.pending_len as f64 - self.read;
+        if self.hardware && waiting > 0.0 && waiting < 128.0 {
+            self.next = self.pos;
+            self.rounds_ahead = 0;
+        } else {
+            self.drop_waiting();
+        }
+    }
+
     /// Let go of what was rendered and not played: the render goes on from the playhead.
     fn drop_waiting(&mut self) {
+        if self.pending_len as f64 > self.read {
+            self.returns.unlock();
+        }
+        let dropouts = self.shared.dropouts.load(Ordering::Relaxed);
+        if std::mem::replace(&mut self.dropouts, dropouts) != dropouts
+            && let Some(ring) = &self.input
+        {
+            self.returns.slipped(ring);
+        }
         self.pending_len = 0;
         self.former_latency = (0, 0);
         self.read = 0.0;
@@ -1208,7 +1251,8 @@ impl AudioState {
                 self.playing = false;
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
-                n = 0;
+                // The hardware goes on: what comes back is heard, and stays in step.
+                n = if self.hardware { quantum.clamp(1, BLOCK) } else { 0 };
             } else {
                 n = n.min(usize::try_from(e - self.next).unwrap_or(BLOCK));
             }
@@ -1226,7 +1270,9 @@ impl AudioState {
             if self.mix.input.len() != ch {
                 self.mix.input = vec![vec![0.0; BLOCK]; ch];
             }
-            if self.input_unread {
+            if self.hardware {
+                self.returns.read(ring, &mut self.mix.input, n, quantum, self.session.sample_rate.hz());
+            } else if self.input_unread {
                 // Stale input could not be trimmed yet (the device held the lock): silence
                 // rather than old frames, until `keep_latest` succeeds.
                 self.mix.input.iter_mut().for_each(|c| c.iter_mut().take(n).for_each(|x| *x = 0.0));
@@ -1240,6 +1286,9 @@ impl AudioState {
         self.mix.looped = self.looped;
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.next, n, &mut self.pending);
+        if let Some(capture) = self.capture.as_ref().filter(|_| self.playing) {
+            capture.push(&self.pending, n, self.mix.latency);
+        }
         // The block played the auditions.
         self.mix.audition.clear();
         self.mix.audition_lost = false;
@@ -1488,11 +1537,25 @@ impl AudioState {
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
         let audio_monitoring = self.input.is_some() && soundcraft_mix::hears_audio_input(&self.session);
+        // At another speed the frames that go out don't match those that come in.
+        let hardware = audio_monitoring && speed == 1.0 && soundcraft_mix::uses_hardware(&self.session);
+        if std::mem::replace(&mut self.hardware, hardware) != hardware {
+            self.returns.unlock();
+        }
+        let dropouts = self.shared.dropouts.load(Ordering::Relaxed);
+        if std::mem::replace(&mut self.dropouts, dropouts) != dropouts
+            && let Some(ring) = &self.input
+        {
+            self.returns.slipped(ring);
+        }
         if !self.playing && !audio_monitoring {
             // Nothing reads the monitor input now; keep it from piling up into latency.
             if let Some(ring) = &self.input {
                 ring.clear();
             }
+            self.input_unread = true;
+        } else if self.hardware {
+            // Read from where its return is; the queue that monitoring reads waits, and is stale after.
             self.input_unread = true;
         } else if self.input_unread {
             // Reading it again: the input device may have refilled it after the last clear, or
@@ -1919,7 +1982,7 @@ pub(crate) struct Side {
     /// The state generation each slot's instance was made for (see [`StateGenerations`]).
     made_for: HashMap<(TrackId, usize), u64>,
     /// Session sample rate the instances were prepared for.
-    rate: f32,
+    pub(crate) rate: f32,
     /// Editor handles of the live instances.
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
     /// The open editor window that was served last (see [`Side::service_windows`]).

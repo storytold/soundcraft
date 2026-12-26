@@ -451,6 +451,11 @@ pub trait Plugin: Send {
     fn ara(&mut self) -> Option<&mut dyn ara::AraRenderer> {
         None
     }
+    /// The audio device's channels, for an insert that sends the track through outboard hardware ([`plugins::relay`]): the
+    /// mixer hands it the inputs before each block and takes its sends after.
+    fn hardware(&mut self) -> Option<&mut plugins::relay::HardwareIo> {
+        None
+    }
     /// Reads this instance's state from the UI thread (`None` when it has no state of its own).
     fn state_reader(&mut self) -> Option<Box<dyn PluginStateReader>> {
         None
@@ -668,6 +673,10 @@ mod trait_default_tests {
             for param in info.params {
                 let mut p = create(info.id).unwrap();
                 p.prepare(48_000.0, 512, 2);
+                // RELAY has none until it goes somewhere.
+                for id in ["send_to", "return_from", "latency"] {
+                    p.set_param(id, 5.0);
+                }
                 let mut latency = |v| {
                     p.set_param(param.id, v);
                     p.process(&mut vec![vec![0.0; 512]; 2], 512);

@@ -10,6 +10,7 @@ pub mod freq_shifter;
 pub mod harmonic;
 pub mod modulation;
 pub mod pitch;
+pub mod relay;
 pub mod reverb;
 pub mod sampler;
 pub mod strip;
@@ -44,6 +45,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &harmonic::RECT_INFO,
     &harmonic::SUB_INFO,
     &pitch::PITCH_INFO,
+    &relay::INFO,
     &utility::SHIFT_INFO,
     &utility::GAIN_INFO,
     &utility::TRIM_INFO,
@@ -82,6 +84,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "rectifier" => Box::new(harmonic::Rectifier::new()),
         "subharmonic" => Box::new(harmonic::SubHarmonic::new()),
         "pitch_shifter" => Box::new(pitch::PitchShifter::new()),
+        "relay" => Box::new(relay::Relay::new()),
         "time_shift" => Box::new(utility::TimeShift::new()),
         "gain" => Box::new(utility::Gain::new()),
         "trim" => Box::new(utility::Trim::new()),
@@ -102,6 +105,7 @@ pub(crate) fn view(id: &str) -> Option<PluginView> {
         "eq_7band" => PluginView::Eq(&eq::EQ7_VIEW),
         "eq_1band" => PluginView::Eq(&eq::EQ1_VIEW),
         "cleanq" => PluginView::CleanQ,
+        "relay" => PluginView::Relay,
         _ => return None,
     })
 }

@@ -154,7 +154,7 @@ fn key_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId, slot: usize, in
 
 /// The settings of an insert a preset keeps: not the sidechain, which names a track or bus of this session.
 pub(crate) fn preset_params(params: &std::collections::BTreeMap<String, f32>) -> std::collections::BTreeMap<&str, f32> {
-    params.iter().filter(|(k, _)| !soundcraft_mix::is_key_param(k)).map(|(k, v)| (k.as_str(), *v)).collect()
+    params.iter().filter(|(k, _)| !soundcraft_mix::is_kept_param(k)).map(|(k, v)| (k.as_str(), *v)).collect()
 }
 
 /// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
@@ -223,6 +223,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let mut open = true;
         let width = match info.view() {
             Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
+            Some(soundcraft_dsp::PluginView::Relay) => super::relay_window::WIDTH,
             Some(_) => 560.0,
             None => 340.0,
         };
@@ -234,6 +235,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             .open(&mut open)
             .default_width(width)
             .default_pos(clear_of_slot_panel(ctx, first));
+        if info.id == soundcraft_dsp::plugins::relay::ID {
+            // Tall enough for the notes and the photo's buttons.
+            window = window.default_height(480.0_f32.min(ctx.content_rect().height() - 60.0));
+        }
         // EQ 7-Band has every control on show, so its window opens wide enough for them, and stays so when it takes the
         // place of a smaller one; a screen with less room scrolls them.
         if eq {
@@ -412,6 +417,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 // parameter (and `mix.insert_params` does headlessly), so no generic list.
                 Some(soundcraft_dsp::PluginView::CleanQ) if !instrument => {
                     super::cleanq_editor::show(app, ui, tid, slot, &ins);
+                    return;
+                }
+                Some(soundcraft_dsp::PluginView::Relay) if !instrument => {
+                    egui::ScrollArea::vertical().show(ui, |ui| super::relay_window::show(app, ui, tid, slot, info, &ins));
                     return;
                 }
                 // The response with a node per band; the parameter list stays below it.

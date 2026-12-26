@@ -8,7 +8,7 @@ use serde_json::Value;
 /// Starts the bounce `file.bounce_mix` runs for `params`; [`step`] renders it. False when something
 /// else has to finish first, so the Bounce dialog can stay open with its settings.
 pub fn start(app: &mut SoundApp, params: &Value) -> bool {
-    if app.bounce.is_some() {
+    if app.bounce.is_some() || app.relay.bounce.is_some() {
         app.ui.say(crate::localization::text("A bounce is already running").into());
         return false;
     }
@@ -32,6 +32,13 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     // without `run`, which does the same for the command).
     app.settle_take_tail();
     app.take_editor_edits_for_export();
+    if soundcraft_mix::uses_hardware(app.engine.session()) {
+        // Outboard hardware plays in real time only.
+        if let Err(e) = crate::relay::start_live_bounce(app, params) {
+            app.ui.say(e);
+        }
+        return true;
+    }
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
@@ -88,7 +95,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
             // First, so a narrow window doesn't cut it off.
-            [missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+            [app.relay.bounced_with.take().map(str::to_owned), missing_audio(&missing), failed_plugins(&failed), Some(bounced)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
@@ -249,6 +260,25 @@ fn slice() -> impl FnMut() -> bool {
 
 /// Shows how far the running bounce got, with Cancel (or Esc).
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    if let Some(live) = &mut app.relay.bounce {
+        let mut cancel = crate::framework::escape_pressed(ctx);
+        egui::Modal::new(egui::Id::unique("bounce_progress")).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            ui.set_width(320.0);
+            let name = std::path::Path::new(live.path()).file_name().unwrap_or_default().to_string_lossy();
+            ui.label(egui::RichText::new(crate::localized_format!("Bouncing {name}", name = name)).font(bold(13.0)));
+            ui.label(crate::localization::text("In real time: RELAY plays through your outboard hardware."));
+            ui.add(egui::ProgressBar::new(live.progress()));
+            ui.horizontal(|ui| {
+                cancel |= ui.button(crate::localization::text("Cancel")).clicked();
+                ui.label(egui::RichText::new(format!("{:.0}%", live.progress() * 100.0)).color(Tokens::current().text_dim));
+            });
+        });
+        if cancel {
+            live.cancel();
+        }
+        return;
+    }
     let Some(job) = &app.bounce else { return };
     let publishing = job.is_publishing();
     let mut cancel = !publishing && crate::framework::escape_pressed(ctx);

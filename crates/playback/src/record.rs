@@ -132,6 +132,47 @@ impl CaptureRing {
     }
 }
 
+/// The main mix as it is rendered while the transport plays, for a bounce in real time. The audio thread fills it and
+/// another one empties it.
+pub struct MixCapture {
+    ring: CaptureRing,
+    channels: usize,
+    lost: AtomicBool,
+    latency: AtomicUsize,
+}
+
+impl MixCapture {
+    /// For a mix of `channels` at `rate`, with room for five seconds.
+    pub fn new(channels: usize, rate: u32) -> Arc<MixCapture> {
+        let room = (rate as usize).saturating_mul(channels.max(1) * 5);
+        Arc::new(MixCapture { ring: CaptureRing::new(room), channels: channels.max(1), lost: AtomicBool::new(false), latency: AtomicUsize::new(0) })
+    }
+
+    pub(crate) fn push(&self, block: &[Vec<f32>], frames: usize, latency: usize) {
+        self.latency.store(latency, Ordering::Relaxed);
+        let ch = self.channels;
+        let sample = |i: usize| block.get(i % ch).and_then(|c| c.get(i / ch)).copied().unwrap_or(0.0);
+        if self.ring.push(frames * ch, sample) < frames * ch {
+            self.lost.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Moves what came since the last call to the end of `out`, interleaved.
+    pub fn take(&self, out: &mut Vec<f32>) {
+        self.ring.pop_all(out);
+    }
+
+    /// Some of it was lost: nobody took it in time.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// How late the mix is, in frames: the first of them are from before the range.
+    pub fn latency(&self) -> usize {
+        self.latency.load(Ordering::Relaxed)
+    }
+}
+
 /// Whether an input sample is a signal: anything but exact zero. Shifting out the sign bit makes
 /// −0.0 zero too; NaN, infinities and denormals count as a signal.
 fn not_zero(x: f32) -> bool {
@@ -352,6 +393,8 @@ pub struct Recorder {
     pub fell_back: bool,
     pub sample_rate: u32,
     pub channels: usize,
+    /// The most channels the device can open.
+    pub widest: usize,
     /// The buffer it was opened with (`None`: the device default), the range its driver reports
     /// and the size the stream reports it runs at ([`Recorder::buffer_note`]).
     buffer: Option<u32>,
@@ -383,7 +426,7 @@ where
     use cpal::Sample;
     use cpal::traits::DeviceTrait;
     let (sh, errors) = (Arc::clone(shared), Arc::clone(shared));
-    let mon = Arc::clone(monitor);
+    let (mon, slipped) = (Arc::clone(monitor), Arc::clone(monitor));
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
     let chunk = scratch.len();
     let frame = usize::from(config.channels).max(1);
@@ -447,6 +490,9 @@ where
             if crate::latency::rerouted(&e) {
                 moved_by.store(true, Ordering::Relaxed);
             }
+            if e.kind() == cpal::ErrorKind::Xrun {
+                slipped.slip();
+            }
             log::warn!("input stream error: {e}");
         },
         None,
@@ -474,7 +520,39 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
 /// at the chosen rate when the device offers it, so input and output run together (the best
 /// format first, then the most channels); else the device default in a format these callbacks
 /// decode.
-pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<cpal::SupportedStreamConfig, String> {
+/// With `needed` channels where the device has them, else as wide as its default.
+pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig, needed: usize) -> Result<cpal::SupportedStreamConfig, String> {
+    let config = usual_input_config(device, audio)?;
+    let configs = supported_inputs(device);
+    Ok(wider_input_config(&configs, &config, needed).unwrap_or(config))
+}
+
+/// The most input channels `device` opens, given those of the configuration it opens with.
+pub(crate) fn widest_input(device: &cpal::Device, channels: usize) -> usize {
+    let usable = |c: &cpal::SupportedStreamConfigRange| crate::devices::format_rank(c.sample_format()).is_some();
+    supported_inputs(device).iter().filter(|c| usable(c)).map(|c| usize::from(c.channels())).fold(channels, usize::max)
+}
+
+fn supported_inputs(device: &cpal::Device) -> Vec<cpal::SupportedStreamConfigRange> {
+    use cpal::traits::DeviceTrait;
+    device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default()
+}
+
+/// The narrowest configuration with `needed` channels at the rate of `config`, when that one has fewer.
+fn wider_input_config(
+    configs: &[cpal::SupportedStreamConfigRange],
+    config: &cpal::SupportedStreamConfig,
+    needed: usize,
+) -> Option<cpal::SupportedStreamConfig> {
+    if usize::from(config.channels()) >= needed {
+        return None;
+    }
+    let wide = configs.iter().filter(|c| usize::from(c.channels()) >= needed && c.contains_rate(config.sample_rate()));
+    let ranked = wide.filter_map(|c| Some(((c.channels(), crate::devices::format_rank(c.sample_format())?), c)));
+    ranked.min_by_key(|(key, _)| *key).and_then(|(_, c)| c.try_with_sample_rate(config.sample_rate()))
+}
+
+fn usual_input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<cpal::SupportedStreamConfig, String> {
     use cpal::traits::DeviceTrait;
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
     if let Some(config) = audio.sample_rate.and_then(|rate| pick_input_config(&configs, rate)) {
@@ -505,6 +583,9 @@ fn open_input(
     let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
     let shared = Arc::new(Shared::new(ring, channels));
     let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
+    if crate::stream::in_step(crate::devices::host(audio).id().name()) {
+        monitor.set_in_step();
+    }
     let build = |config: cpal::StreamConfig| match format {
         cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
         cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
@@ -546,12 +627,17 @@ impl Recorder {
     /// as it is when the chosen device isn't there and the default opens instead; a chosen device
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
+        Recorder::open_for(audio, 0)
+    }
+
+    /// [`Recorder::open_with`], with at least `needed` channels where the device has them.
+    pub fn open_for(audio: &crate::AudioConfig, needed: usize) -> Result<Recorder, String> {
         use cpal::traits::StreamTrait;
         let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
         let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
             |device| {
-                input_config(device, audio).inspect_err(|e| {
+                input_config(device, audio, needed).inspect_err(|e| {
                     log::warn!("cannot open audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
             },
@@ -570,6 +656,7 @@ impl Recorder {
             log::warn!("{expected} did not open; recording from {name} instead");
         }
         let channels = usize::from(config.channels).max(1);
+        let widest = widest_input(&device, channels);
         let buffer = match config.buffer_size {
             cpal::BufferSize::Fixed(n) => Some(n),
             cpal::BufferSize::Default => None,
@@ -587,6 +674,7 @@ impl Recorder {
             fell_back,
             sample_rate: config.sample_rate,
             channels,
+            widest,
             writer: None,
             seen,
             silent_in_take: Vec::new(),
@@ -754,6 +842,7 @@ impl Recorder {
             buffer_running: None,
             sample_rate,
             channels,
+            widest: channels,
             writer: None,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
@@ -803,6 +892,7 @@ impl Recorder {
             buffer_running: None,
             sample_rate,
             channels,
+            widest: channels,
             writer: None,
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
@@ -1257,6 +1347,7 @@ mod tests {
             fell_back: false,
             sample_rate: 48_000,
             channels: 1,
+            widest: 1,
             buffer: None,
             buffer_range: None,
             buffer_running: None,
@@ -1814,6 +1905,20 @@ pub struct InputRing {
     rate: u32,
     /// Most samples kept: half a second of input, or 24 000 frames when the rate is unknown.
     cap: usize,
+    /// The device calls back for input and output together, so what is here at each output callback is always the same.
+    in_step: std::sync::atomic::AtomicBool,
+    /// When it was made: no other has this.
+    opened: u64,
+    /// The last second of input, for [`HardwareReader`]: written without a lock, whoever reads.
+    recent: Box<[AtomicU32]>,
+    /// Frames ever written there.
+    written: AtomicU64,
+    /// Frames of the last block that came in.
+    block: AtomicUsize,
+    /// How often the device dropped out.
+    slips: AtomicU32,
+    /// How many times input and output were put in step in a way that may differ from the time before.
+    anchors: AtomicU32,
     /// Tests: `keep_latest` acts as if the input callback held the lock.
     #[cfg(test)]
     pub(crate) busy: std::sync::atomic::AtomicBool,
@@ -1828,18 +1933,71 @@ impl InputRing {
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
             cap: frames * ch,
+            in_step: AtomicBool::new(false),
+            opened: std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), rate),
+            recent: (0..rate.max(48_000) as usize * ch).map(|_| AtomicU32::new(0)).collect(),
+            written: AtomicU64::new(0),
+            block: AtomicUsize::new(0),
+            slips: AtomicU32::new(0),
+            anchors: AtomicU32::new(0),
             #[cfg(test)]
             busy: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn push(&self, samples: &[f32]) {
+        self.keep(samples);
         if let Ok(mut s) = self.state.try_lock() {
             s.data.extend(samples.iter().copied().map(finite));
             while s.data.len() > self.cap {
                 s.data.pop_front();
             }
         }
+    }
+
+    /// Writes a block of whole frames to [`InputRing::recent`].
+    fn keep(&self, samples: &[f32]) {
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        let frames = samples.len() / ch;
+        let written = self.written.load(Ordering::Relaxed);
+        let room = (self.recent.len() / ch).max(1) as u64;
+        for (i, frame) in samples.chunks_exact(ch).enumerate() {
+            let at = (written.wrapping_add(i as u64) % room) as usize * ch;
+            for (slot, x) in self.recent.iter().skip(at).zip(frame) {
+                slot.store(finite(*x).to_bits(), Ordering::Relaxed);
+            }
+        }
+        self.block.store(frames, Ordering::Relaxed);
+        self.written.store(written.wrapping_add(frames as u64), Ordering::Release);
+    }
+
+    /// Channel `c` of frame `at`, which must have been written, and not too long ago.
+    fn recent(&self, at: u64, c: usize) -> f32 {
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        let room = (self.recent.len() / ch).max(1) as u64;
+        self.recent.get((at % room) as usize * ch + c).map_or(0.0, |x| f32::from_bits(x.load(Ordering::Relaxed)))
+    }
+
+    /// The input and output callbacks of this device come in step (ASIO, JACK).
+    pub fn set_in_step(&self) {
+        self.in_step.store(true, Ordering::Relaxed);
+    }
+
+    /// A number for how the input's callbacks fell beside the output's: another one means that the time from an output
+    /// frame to its return through a cable may be another. In step it is the same each time the device opens.
+    pub fn timing(&self) -> u64 {
+        let opened = if self.in_step.load(Ordering::Relaxed) { 0 } else { self.opened };
+        opened.wrapping_add(u64::from(self.anchors()))
+    }
+
+    /// Changes when input and output were put in step anew.
+    fn anchors(&self) -> u32 {
+        self.anchors.load(Ordering::Relaxed)
+    }
+
+    /// The device dropped out, so input and output may have moved apart. Where they come in step they did not.
+    fn slip(&self) {
+        self.slips.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Drop everything buffered, so monitoring that starts later begins with fresh input instead
@@ -1902,9 +2060,96 @@ impl InputRing {
     }
 }
 
+/// Reads an [`InputRing`] for outboard hardware: the input frame that goes with an output frame is always the one the same
+/// time later, whatever the callbacks' timing. What comes too late is passed over and heard as silence, not played late.
+#[derive(Default)]
+pub(crate) struct HardwareReader {
+    /// The input frame read next, once input and output are in step.
+    at: Option<f64>,
+    /// Frames kept in reserve so that they arrive in time, on top of the usual ones.
+    reserve: usize,
+    /// Reads that came up short, and those that did not since.
+    short: u32,
+    calm: u32,
+    slips: u32,
+}
+
+impl HardwareReader {
+    /// Puts input and output in step anew at the next read.
+    pub(crate) fn unlock(&mut self) {
+        self.at = None;
+    }
+
+    /// The device dropped out: where its input and output come in step, they still do.
+    pub(crate) fn slipped(&mut self, ring: &InputRing) {
+        if !ring.in_step.load(Ordering::Relaxed) {
+            self.unlock();
+        }
+    }
+
+    /// Fills `out` (planar, at `session_rate`) with `frames` frames. The callback still reads `left`, these included.
+    pub(crate) fn read(&mut self, ring: &InputRing, out: &mut [Vec<f32>], frames: usize, left: usize, session_rate: u32) {
+        let ch = ring.channels.load(Ordering::Relaxed).max(1);
+        let step = if ring.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(ring.rate) / f64::from(session_rate) };
+        let slips = ring.slips.load(Ordering::Relaxed);
+        if std::mem::replace(&mut self.slips, slips) != slips {
+            self.slipped(ring);
+        }
+        let written = ring.written.load(Ordering::Acquire);
+        let block = ring.block.load(Ordering::Relaxed);
+        // A block being written now overwrites the oldest frames.
+        let kept = (ring.recent.len() / ch).saturating_sub(block * 2) as f64;
+        if self.at.is_some_and(|at| written as f64 - at > kept) {
+            self.unlock();
+        }
+        if self.at.is_none() {
+            let in_step = ring.in_step.load(Ordering::Relaxed);
+            // One frame on either side of where it reads. With callbacks that come at their own times, one input block more.
+            let need = (left.max(frames) as f64 * step).ceil() as u64 + 2 + self.reserve as u64 + if in_step { 0 } else { block as u64 };
+            if let Some(at) = written.checked_sub(need) {
+                (self.at, self.short, self.calm) = (Some(at as f64), 0, 0);
+                if !in_step || self.reserve > 0 {
+                    ring.anchors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let Some(from) = self.at else {
+            out.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = 0.0));
+            return;
+        };
+        for (c, o) in out.iter_mut().enumerate() {
+            for (f, x) in o.iter_mut().take(frames).enumerate() {
+                let at = from + f as f64 * step;
+                let whole = at as u64;
+                *x = if c < ch && whole + 1 < written {
+                    let (a, b) = (ring.recent(whole, c), ring.recent(whole + 1, c));
+                    a + (b - a) * (at - whole as f64) as f32
+                } else {
+                    0.0
+                };
+            }
+        }
+        let next = from + frames as f64 * step;
+        self.at = Some(next);
+        if next as u64 + 1 > written {
+            (self.short, self.calm) = (self.short + 1, 0);
+            // Not a single late block, then: with more in reserve they arrive in time.
+            if self.short >= 4 {
+                self.reserve = (self.reserve + block.max(64)).min(kept as usize / 4);
+                self.unlock();
+            }
+        } else {
+            self.calm += 1;
+            if self.calm >= 400 {
+                self.short = 0;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod ring_tests {
-    use super::InputRing;
+    use super::{HardwareReader, InputRing};
 
     /// A 1 kHz sine recorded at 16 kHz must come out as a 1 kHz sine at 48 kHz, across calls.
     #[test]
@@ -1957,6 +2202,48 @@ mod ring_tests {
         let mut out = vec![vec![1.0f32; 16]];
         ring.pop_into(&mut out, 16, 48_000);
         assert!(out[0].iter().all(|v| *v == 0.0));
+    }
+
+    /// The input frame that goes with an output frame stays the same one when blocks come late, unless the ring says so.
+    #[test]
+    fn hardware_returns_keep_their_time_whatever_the_callbacks_do() {
+        for (late_blocks, in_step) in [(0u32, true), (3, false), (12, false)] {
+            let ring = InputRing::new(2, 48_000);
+            if in_step {
+                ring.set_in_step();
+            }
+            let mut next = 0usize;
+            let mut push = |blocks: u32| {
+                for _ in 0..blocks {
+                    let block: Vec<f32> = (0..128).flat_map(|i| [(next + i) as f32, 0.0]).collect();
+                    next += 128;
+                    ring.push(&block);
+                }
+            };
+            let (mut offset, mut anchors, mut held) = (None, 0, 0);
+            let mut out = vec![vec![0.0f32; 64]; 2];
+            let mut reader = HardwareReader::default();
+            for callback in 0..300usize {
+                // Now and then a few input blocks come late, all at once.
+                let late = late_blocks > 0 && callback % 40 >= 20 && callback % 40 < 20 + late_blocks as usize && callback < 200;
+                if !late {
+                    push(if late_blocks > 0 && callback % 40 == 20 + late_blocks as usize && callback < 200 { late_blocks + 1 } else { 1 });
+                }
+                for half in 0..2usize {
+                    reader.read(&ring, &mut out, 64, 128 - half * 64, 48_000);
+                    if ring.anchors() != anchors {
+                        (anchors, offset) = (ring.anchors(), None);
+                    }
+                    for (i, x) in out[0].iter().enumerate().filter(|(_, x)| **x > 0.0) {
+                        let at = (callback * 128 + half * 64 + i) as f32 - x;
+                        assert_eq!(*offset.get_or_insert(at), at, "callback {callback}, frame {i}");
+                        held += 1;
+                    }
+                }
+            }
+            assert!(held > 30_000, "{held} frames of 38400 were heard");
+            assert!(out[0].iter().all(|x| *x > 0.0), "all of them in the end");
+        }
     }
 
     /// NaN and infinities from the device monitor as silence.

@@ -83,6 +83,7 @@ mod tests {
                 output_latency: latency::ReportedLatency::default(),
                 audition: Default::default(),
                 heard: Default::default(),
+                dropouts: Default::default(),
                 preview: Default::default(),
             });
             let (tx, sent) = channel();
@@ -105,6 +106,7 @@ mod tests {
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
+                device_max_channels: 2,
                 device_buffer: None,
                 device_buffer_range: None,
                 device_buffer_running: None,

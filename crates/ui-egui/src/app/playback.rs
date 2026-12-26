@@ -181,7 +181,7 @@ impl SoundApp {
         self.note_pass_at(self.engine.transport.position);
     }
 
-    fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+    pub(crate) fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // Before anything of a start: a refused one leaves the session's pass state alone.
         if self.player.as_ref().is_some_and(soundcraft_playback::Player::lost) {
             self.refuse_start();

@@ -43,6 +43,7 @@ mod plugin_presets;
 mod plugin_state;
 mod plugins;
 mod query;
+pub mod relay;
 mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
@@ -229,6 +230,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(sampler::specs());
         v.extend(impulse::specs());
         v.extend(impulse_library::specs());
+        v.extend(relay::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());

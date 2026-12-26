@@ -11,7 +11,7 @@ impl SoundApp {
     /// How many channels the audio input has, for the input menus; 0 when that isn't known.
     pub(crate) fn available_input_channels(&self) -> usize {
         if let Some(recorder) = &self.recorder {
-            return recorder.channels;
+            return recorder.widest.max(recorder.channels);
         }
         // Not while the output device has not answered: the audio system may be stuck, and this
         // asks it on the UI thread (#2222).
@@ -57,7 +57,7 @@ impl SoundApp {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
-        match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
+        match soundcraft_playback::record::Recorder::open_for(&self.ui.audio, soundcraft_mix::device_inputs_needed(self.engine.session())) {
             Ok(r) => {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
@@ -660,6 +660,8 @@ impl SoundApp {
                     self.ui.status.clear();
                 }
             }
+            // Open for outboard hardware alone: a unit that puts out nothing while nothing plays is no fault.
+            InputSignal::Silent if soundcraft_mix::uses_hardware(self.engine.session()) && !tracks_want_audio_input(self.engine.session()) => {}
             InputSignal::Silent => {
                 let channels = r.channels;
                 self.input_silent(here, channels);
@@ -1038,7 +1040,12 @@ mod tests {
 /// record-enabled or input-monitored, or an aux or folder that plays a hardware input. A MIDI or
 /// instrument track listens to MIDI devices, so arming one does not open an audio device or
 /// complain that there is none.
+/// RELAY needs it for what comes back from the hardware.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
+    tracks_want_audio_input(s) || soundcraft_mix::uses_hardware(s)
+}
+
+fn tracks_want_audio_input(s: &soundcraft_model::Session) -> bool {
     s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
 }
 
