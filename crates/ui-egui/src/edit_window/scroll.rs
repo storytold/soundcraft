@@ -243,7 +243,7 @@ fn pan(app: &mut SoundApp, px: f64) {
 
 /// How far this pass drags a scroll bar. The pass of a press can bring the pointer's way to the bar too, which is no drag.
 pub(super) fn bar_drag(resp: &egui::Response) -> egui::Vec2 {
-    if resp.ctx.input(|i| i.pointer.any_pressed()) { egui::Vec2::ZERO } else { resp.drag_delta() }
+    if resp.drag_started() { egui::Vec2::ZERO } else { resp.drag_delta() }
 }
 
 /// Draw and drag the horizontal timeline scrollbar; its thumb reflects the visible sample range plus trailing space.

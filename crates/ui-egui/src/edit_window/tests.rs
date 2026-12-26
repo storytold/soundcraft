@@ -2876,7 +2876,11 @@ fn a_press_on_a_scroll_bar_scrolls_nothing_wherever_the_mouse_was_left() {
         feed(&mut h, finger(false, 1, Start, at));
         assert_eq!(scroll(&h), before, "{bar}: the press");
         feed(&mut h, finger(false, 1, Move, at + vec2(9.0, 9.0)));
-        assert_ne!(scroll(&h), before, "{bar}: the drag");
+        let dragged = scroll(&h);
+        assert_ne!(dragged, before, "{bar}: the drag");
+        let middle = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+        feed(&mut h, vec![vec![egui::Event::PointerMoved(at + vec2(18.0, 18.0)), middle(true)], vec![middle(false)]]);
+        assert_ne!(scroll(&h), dragged, "{bar}: another button pressed meanwhile");
         feed(&mut h, finger(false, 1, egui::TouchPhase::End, at));
     }
 }
