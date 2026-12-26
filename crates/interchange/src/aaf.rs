@@ -603,20 +603,21 @@ impl<F: Read + Seek> Store<F> {
 // ---------------------------------------------------------------------------------------------
 // Plan construction (same rules and messages as the original pyaaf2 adapter).
 
-/// The identifier a weak reference property names (a definition's AUID), if `pid` is one.
 /// What the gain effect around an edit says of its level.
 enum EditLevel {
     /// Nothing: the edit plays at its source's level.
     Source,
     /// A level envelope: (position in the edit, in its units; gain).
     Envelope(Vec<(Q, f64)>),
-    /// A level this reader does not carry.
+    /// A level this reader does not carry, or can't read.
     LeftOut,
 }
 
 /// What became of the level envelopes of a composition, for its notes.
 #[derive(Default)]
 struct Levels {
+    /// Edits whose envelope is one level throughout, which became the clip's gain.
+    flat: usize,
     /// Edits whose envelope became a gain line.
     lines: usize,
     /// Their control points as read, and the points of the lines.
@@ -635,7 +636,7 @@ struct Levels {
 impl Levels {
     /// The gain line of an edit in `track` from its level. The edit begins at `start` on the timeline, in units of edit
     /// rate `rr`, and plays a recording at `hz`.
-    fn line(&mut self, level: EditLevel, track: &str, start: i64, rr: Q, hz: u32) -> Result<Vec<LevelPoint>> {
+    fn line(&mut self, level: EditLevel, start: i64, rr: Q, hz: u32) -> Result<Vec<LevelPoint>> {
         let points = match level {
             EditLevel::Source => return Ok(Vec::new()),
             EditLevel::LeftOut => {
@@ -651,7 +652,8 @@ impl Levels {
         for &(at, gain) in &points {
             let at = sample(at)? - begins;
             if line.last().is_some_and(|(before, _)| at < *before) {
-                return Err(fail(format!("Level envelope in {track}: control points are out of order")));
+                self.left_out += 1;
+                return Ok(Vec::new());
             }
             line.push((at, gain));
         }
@@ -659,13 +661,18 @@ impl Levels {
             self.too_detailed += 1;
             return Ok(Vec::new());
         };
-        self.lines += 1;
-        self.read += points.len();
-        self.set += drawn.line.len();
         self.coarse += usize::from(drawn.coarse);
         self.limited += usize::from(points.iter().any(|(_, gain)| *gain > 1.0 && level::decibels(*gain).1));
         let point = |(at, db): (i64, f64)| Ok(LevelPoint { at: Q::new(i128::from(at), i128::from(hz))?.plan()?, db: db as f32 });
-        drawn.line.into_iter().map(point).collect()
+        let line: Vec<LevelPoint> = drawn.line.into_iter().map(point).collect::<Result<_>>()?;
+        if crate::one_level(&line).is_some() {
+            self.flat += 1;
+        } else {
+            self.lines += 1;
+            self.read += points.len();
+            self.set += line.len();
+        }
+        Ok(line)
     }
 
     fn notes(&self, warnings: &mut Vec<String>) {
@@ -674,6 +681,9 @@ impl Levels {
                 "Level envelopes became clip gain lines on {} edit(s) (Logic Pro writes volume automation this way): {} control points read, {} set.",
                 self.lines, self.read, self.set
             ));
+        }
+        if self.flat > 0 {
+            warnings.push(format!("Level envelopes at one level throughout became the clip's gain on {} edit(s).", self.flat));
         }
         if self.coarse > 0 {
             warnings.push(format!(
@@ -693,13 +703,14 @@ impl Levels {
         }
         if self.left_out > 0 {
             warnings.push(format!(
-                "Clip levels are not transferred: {} edit(s) carry a level that is not a linear envelope of the Level parameter and play at their source level.",
+                "Clip levels are not transferred: {} edit(s) carry a level that can't be read or is not a linear envelope of the Level parameter, and play at their source level.",
                 self.left_out
             ));
         }
     }
 }
 
+/// The identifier a weak reference property names (a definition's AUID), if `pid` is one.
 fn weak_key(obj: &Obj, pid: u16) -> Option<&[u8]> {
     let (form, d) = obj.props.get(&pid)?;
     if *form != SF_WEAK_REF {
@@ -927,7 +938,9 @@ impl<F: Read + Seek> Builder<'_, F> {
             let of_level = parameter.data(PID_PARAMETER_DEFINITION) == Some(LEVEL_PARAMETER.as_slice());
             let linear = weak_key(&parameter, PID_VARYING_INTERPOLATION) == Some(LINEAR_INTERPOLATION.as_slice());
             level = match level {
-                EditLevel::Source if points.is_some() && of_level && linear => EditLevel::Envelope(self.envelope(&parameter, length, track)?),
+                EditLevel::Source if points.is_some() && of_level && linear => {
+                    self.envelope(&parameter, length).map_or(EditLevel::LeftOut, EditLevel::Envelope)
+                }
                 // A constant, another parameter, steps or a curve, or a second envelope: not read.
                 _ => EditLevel::LeftOut,
             };
@@ -936,28 +949,27 @@ impl<F: Read + Seek> Builder<'_, F> {
     }
 
     /// The control points of a linear level envelope over an edit `length` long: where in the edit (in
-    /// its own units) and the gain there.
-    fn envelope(&mut self, parameter: &Obj, length: i64, track: &str) -> Result<Vec<(Q, f64)>> {
-        let bad = |what: &str| fail(format!("Level envelope in {track}: {what}"));
+    /// its own units) and the gain there. `None` when one of them can't be read: the edit then
+    /// imports without its level.
+    fn envelope(&mut self, parameter: &Obj, length: i64) -> Option<Vec<(Q, f64)>> {
         let mut points = Vec::new();
-        for point in self.store.vector(parameter, PID_VARYING_POINTS, "control points", true)? {
+        for point in self.store.vector(parameter, PID_VARYING_POINTS, "control points", true).ok()? {
             // Time runs from 0 at the start of the edit to 1 at its end.
-            let time = point.rational(PID_CONTROL_TIME, "control point Time")?;
+            let time = point.rational(PID_CONTROL_TIME, "control point Time").ok()?;
             if time.n < 0 || time.n > time.d {
-                return Err(bad("a control point lies outside its edit"));
+                return None;
             }
-            let at = time.n.checked_mul(i128::from(length)).ok_or_else(|| bad("time overflow")).and_then(|n| Q::new(n, time.d))?;
-            let value = point.data(PID_CONTROL_VALUE).and_then(|d| d.strip_prefix(INDIRECT_RATIONAL.as_slice()));
-            let value: [u8; 8] = value.and_then(|d| d.try_into().ok()).ok_or_else(|| bad("a control point's value is not a rational"))?;
-            let [a, b, c, d, e, f, g, h] = value;
+            let at = Q::new(time.n.checked_mul(i128::from(length))?, time.d).ok()?;
+            let value = point.data(PID_CONTROL_VALUE)?.strip_prefix(INDIRECT_RATIONAL.as_slice())?;
+            let [a, b, c, d, e, f, g, h] = *value.as_array()?;
             let (n, d) = (i32::from_le_bytes([a, b, c, d]), i32::from_le_bytes([e, f, g, h]));
             let gain = f64::from(n) / f64::from(d);
             if d == 0 || gain < 0.0 {
-                return Err(bad("a control point's value is not a level"));
+                return None;
             }
             points.push((at, gain));
         }
-        Ok(points)
+        Some(points)
     }
 
     fn file_source(&mut self, mob: &Obj, slot: &Obj, desc: &Obj, key: String, offset: Q) -> Result<(String, Q)> {
@@ -1074,7 +1086,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         sources: Vec::new(),
         missing: Vec::new(),
         warnings: vec![
-            "AAF subset: plugins, routing, automation and metadata are not transferred.".into(),
+            "AAF subset: plugins, routing, metadata and automation other than level envelopes on edits are not transferred.".into(),
             "Fades, transitions, selectors, nested sequences and embedded media are unsupported; encountered editorial structures fail.".into(),
         ],
     };
@@ -1158,7 +1170,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 continue;
             }
             let source = b.sources.iter().find(|s| s.key == sid).ok_or_else(|| fail("source missing"))?;
-            let level = levels.line(level, &name, cursor, rr, source.sample_rate)?;
+            let level = levels.line(level, cursor, rr, source.sample_rate)?;
             if !formats.contains(&source.channels) {
                 formats.push(source.channels);
             }
@@ -1538,7 +1550,7 @@ mod tests {
     /// The line of an edit that begins at `start` and has these points (position in it, gain): samples and decibels.
     fn line(start: i64, rate: i64, hz: u32, points: &[((i128, i128), f64)]) -> Vec<(i64, f32)> {
         let points = points.iter().map(|&((n, d), gain)| (Q::new(n, d).unwrap(), gain)).collect();
-        let line = Levels::default().line(EditLevel::Envelope(points), "Door", start, Q::int(rate), hz).unwrap();
+        let line = Levels::default().line(EditLevel::Envelope(points), start, Q::int(rate), hz).unwrap();
         line.iter().map(|p| (p.at.samples(hz).unwrap(), p.db)).collect()
     }
 
@@ -1558,7 +1570,7 @@ mod tests {
     fn a_level_that_moves_too_much_for_a_gain_line_is_left_out_and_said() {
         let points = (0..10_000).map(|i| (Q::int(i * 48), if i % 2 == 0 { 0.25 } else { 4.0 })).collect();
         let (mut levels, mut notes) = (Levels::default(), Vec::new());
-        assert!(levels.line(EditLevel::Envelope(points), "Door", 0, Q::int(48_000), 48_000).unwrap().is_empty());
+        assert!(levels.line(EditLevel::Envelope(points), 0, Q::int(48_000), 48_000).unwrap().is_empty());
         levels.notes(&mut notes);
         assert!(matches!(notes.as_slice(), [n] if n.contains("not transferred: 1 edit(s)")), "{notes:?}");
     }
@@ -1568,7 +1580,7 @@ mod tests {
         let note = |gain: f64| {
             let (mut levels, mut notes) = (Levels::default(), Vec::new());
             let points = vec![(Q::int(0), 1.0), (Q::int(48_000), gain)];
-            levels.line(EditLevel::Envelope(points), "Door", 0, Q::int(48_000), 48_000).unwrap();
+            levels.line(EditLevel::Envelope(points), 0, Q::int(48_000), 48_000).unwrap();
             levels.notes(&mut notes);
             notes.iter().any(|n| n.contains("were limited to it on 1 edit(s)"))
         };

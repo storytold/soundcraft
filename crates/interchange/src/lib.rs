@@ -274,12 +274,17 @@ fn gain_line(clip: &mut Clip, level: &[LevelPoint], hz: u32) -> Result<()> {
         }
         line.push((at, point.db));
     }
-    match line.as_slice() {
-        [] => {}
-        [(_, first), rest @ ..] if rest.iter().all(|(_, db)| db == first) => clip.gain_db = *first,
-        _ => clip.gain_env = line,
+    match one_level(level) {
+        Some(db) => clip.gain_db = db,
+        None => clip.gain_env = line,
     }
     Ok(())
+}
+
+/// The level of a line that is at one level throughout.
+fn one_level(line: &[LevelPoint]) -> Option<f32> {
+    let (first, rest) = line.split_first()?;
+    rest.iter().all(|point| point.db == first.db).then_some(first.db)
 }
 
 #[cfg(test)]

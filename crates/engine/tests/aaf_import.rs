@@ -376,9 +376,10 @@ fn the_level_envelopes_of_a_logic_pro_export_become_clip_gain_lines() {
     let f = LogicFolder::new();
     let preview = f.preview().unwrap();
     let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    // Three edits a side have an envelope with points: 2, 3 and 101 of them.
-    let note = "Level envelopes became clip gain lines on 6 edit(s) (Logic Pro writes volume automation this way): 212 control points read, ";
+    // Three edits a side have an envelope with points: 2, 101, and 3 at one level.
+    let note = "Level envelopes became clip gain lines on 4 edit(s) (Logic Pro writes volume automation this way): 206 control points read, ";
     assert!(warnings.iter().any(|w| w.starts_with(note)), "{warnings:?}");
+    assert!(warnings.contains(&"Level envelopes at one level throughout became the clip's gain on 2 edit(s)."), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("not transferred: ") && w.contains("edit(s)")), "{warnings:?}");
 
     let mut e = Engine::default();
@@ -430,6 +431,44 @@ fn a_level_envelope_that_is_not_linear_is_left_out_and_said() {
     assert!(clips.len() == 8 && clips.iter().all(|c| c.gain_db == 0.0 && c.gain_env.is_empty()));
 }
 
+/// A level envelope with a control point that makes no sense doesn't refuse the file: its edit comes in at its source
+/// level, the notes say so, and the other edits keep their lines.
+#[test]
+fn a_level_envelope_that_cant_be_read_is_left_out_and_said() {
+    // What stands before a control point's level in the file. The level is two 32-bit integers, and so is the time before.
+    let mark = [0x4c, 0x00, 0x01, 0x01, 0x03, 0, 0, 0, 0, 0x06, 0x0e, 0x2b, 0x34, 0x01, 0x04, 0x01, 0x01];
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logic-pro-shape.aaf")).unwrap();
+    // The first two control points in the file are those of one edit.
+    let mut marks = bytes.windows(mark.len()).enumerate().filter(|(_, w)| *w == mark).map(|(at, _)| at);
+    let [first, second] = [marks.next().unwrap(), marks.next().unwrap()];
+    let (time, value) = (first - 8, first + mark.len());
+    let damages: [(&str, &[(usize, i32)]); 7] = [
+        ("a time after the edit", &[(time, i32::MAX)]),
+        ("a time before the edit", &[(time, -1)]),
+        ("a time over zero", &[(time + 4, 0)]),
+        ("points out of order", &[(time, 1), (time + 4, 1), (second - 8, 1)]),
+        ("a level over zero", &[(value + 4, 0)]),
+        ("a level below silence", &[(value, -1)]),
+        ("a level of another type", &[(value - 4, 0)]),
+    ];
+    for (what, words) in damages {
+        let mut bytes = bytes.clone();
+        for (at, word) in words {
+            bytes[*at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let f = LogicFolder::with(bytes);
+        let preview = f.preview().unwrap_or_else(|e| panic!("{what}: {e}"));
+        let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+        assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 1 edit(s)")), "{what}: {warnings:?}");
+
+        let mut e = Engine::default();
+        e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+        let sloped: Vec<_> = e.session().tracks.iter().map(|t| &t.clips()[1]).collect();
+        assert!(sloped.iter().any(|c| c.gain_db == 0.0 && c.gain_env.is_empty()), "{what}");
+        assert!(sloped.iter().any(|c| !c.gain_env.is_empty()), "{what}: the same edit on the other track keeps its line");
+    }
+}
+
 /// An edit whose recording is missing doesn't play, so its level isn't counted among the lines.
 #[test]
 fn the_gain_lines_of_a_logic_pro_export_are_counted_for_the_edits_that_play() {
@@ -437,8 +476,9 @@ fn the_gain_lines_of_a_logic_pro_export_are_counted_for_the_edits_that_play() {
     std::fs::remove_file(f.dir.join("Synthetic door.R.wav")).unwrap();
     let preview = f.preview().unwrap();
     let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    let note = "Level envelopes became clip gain lines on 3 edit(s) (Logic Pro writes volume automation this way): 106 control points read, ";
+    let note = "Level envelopes became clip gain lines on 2 edit(s) (Logic Pro writes volume automation this way): 103 control points read, ";
     assert!(warnings.iter().any(|w| w.starts_with(note)), "{warnings:?}");
+    assert!(warnings.contains(&"Level envelopes at one level throughout became the clip's gain on 1 edit(s)."), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with("Missing media: ") && w.ends_with("; 4 edit(s) skipped")), "{warnings:?}");
 }
 
