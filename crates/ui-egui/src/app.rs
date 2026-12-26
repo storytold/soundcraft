@@ -14,6 +14,7 @@ mod files;
 mod input;
 mod midi;
 mod playback;
+pub(crate) mod plugin_watch;
 mod plugins;
 
 pub(crate) use audio::{SignalWatch, Stall};
@@ -210,6 +211,7 @@ impl SoundApp {
             instrument_panel_step: None,
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
+            watched_plugins: std::collections::BTreeMap::new(),
             export_edits: Vec::new(),
             #[cfg(test)]
             editor_poll_fixture: None,
@@ -405,6 +407,7 @@ impl SoundApp {
         crate::plugin_browser::follow_scan(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
+        self.watch_plugin_windows();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
