@@ -225,6 +225,30 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, that Write, Trim or Glide to Current left
+    /// lanes alone: it would otherwise look like it worked, or like nothing happened.
+    fn explain_skipped_lanes(&mut self, result: &Value) {
+        let n = result["skipped"].as_u64().unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        self.ui.status = if n == 1 {
+            crate::localization::text("1 plugin automation lane skipped: the session holds no current value for it").into()
+        } else {
+            crate::localized_format!("{n} plugin automation lanes skipped: the session holds no current value for them", n = n)
+        };
+        self.ui.announce_status();
+    }
+
+    /// After command `id` succeeded, say on the status line what its result alone doesn't show.
+    fn explain_result(&mut self, id: &str, result: &Value) {
+        match id {
+            "automation.write_to_current" | "automation.write_to_all" => self.explain_skipped_lanes(result),
+            c if c.starts_with("edit.automation_trim") || c.starts_with("edit.automation_glide") => self.explain_skipped_lanes(result),
+            _ => {}
+        }
+    }
+
     /// Say on the status line, and through its live region, how many of the tracks have no such send. When all have one,
     /// the line is cleared if it still shows how an earlier copy went; any other message stays.
     fn announce_copy_to_send(&mut self, result: &Value) {
@@ -596,7 +620,7 @@ impl SoundApp {
                     "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
                     "track.split_into_mono" => self.report_split(&v),
                     "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
-                    _ => {}
+                    _ => self.explain_result(id, &v),
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
