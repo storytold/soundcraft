@@ -2,22 +2,42 @@
 //! own background scans (in helper processes), and [`PluginScan::status`] says how far it got and what it read. One
 //! runs at a time.
 
+use crate::plugin_catalog::Format;
 use serde::Serialize;
 use soundcraft_clap_host as clap;
 use soundcraft_vst3_host as vst3;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-/// What a finished scan took in, over every format it scanned.
+/// Which files a scan reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanMode {
+    /// The new and changed ones.
+    #[default]
+    New,
+    /// Every one again.
+    All,
+    /// One again, picked by its plugin or by its path.
+    File,
+}
+
+/// What a finished scan took in, over every format it scanned.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PluginScanResult {
+    pub mode: ScanMode,
     /// The plugins in the files read.
     pub scanned: usize,
-    /// The new and changed files read.
+    /// The files read.
     pub files: usize,
     /// How many of those files couldn't be loaded.
     pub failures: usize,
     /// A format's scan ended without a result, so the counts leave its files out.
     pub incomplete: bool,
+    /// Why the file of a [`ScanMode::File`] scan couldn't be loaded. It names the file, so it isn't part of the result
+    /// as every caller gets it: the command adds it for one that may read any file.
+    #[serde(skip)]
+    pub reason: Option<String>,
 }
 
 impl PluginScanResult {
@@ -29,7 +49,7 @@ impl PluginScanResult {
 }
 
 /// Where the background scan is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PluginScanStatus {
     pub running: bool,
     /// Files handled so far, of `total` (0 until the folders are listed).
@@ -69,6 +89,8 @@ enum Answer {
         files: usize,
         plugins: usize,
         failures: usize,
+        /// Why the one file it was asked for couldn't be loaded.
+        reason: Option<String>,
     },
     /// It ended without a result.
     Lost,
@@ -86,11 +108,25 @@ struct Job {
 impl Job {
     /// `told`: where the host sends what it read.
     fn new<R: Send + 'static>(told: Receiver<R>, counts: fn(R) -> (usize, usize, usize), progress: fn() -> Option<(usize, usize)>) -> Self {
+        let read = move |r| {
+            let (files, plugins, failures) = counts(r);
+            Answer::Read { files, plugins, failures, reason: None }
+        };
+        Self::told(told, read, progress)
+    }
+
+    /// The scan of one file, whose host answers with its plugins or why it couldn't be loaded.
+    fn file<E: ToString + Send + 'static>(told: Receiver<Result<usize, E>>, progress: fn() -> Option<(usize, usize)>) -> Self {
+        let read = |r: Result<usize, E>| match r {
+            Ok(plugins) => Answer::Read { files: 1, plugins, failures: 0, reason: None },
+            Err(why) => Answer::Read { files: 1, plugins: 0, failures: 1, reason: Some(why.to_string()) },
+        };
+        Self::told(told, read, progress)
+    }
+
+    fn told<R: Send + 'static>(told: Receiver<R>, read: impl Fn(R) -> Answer + Send + 'static, progress: fn() -> Option<(usize, usize)>) -> Self {
         let ask = move || match told.try_recv() {
-            Ok(r) => {
-                let (files, plugins, failures) = counts(r);
-                Answer::Read { files, plugins, failures }
-            }
+            Ok(r) => read(r),
             Err(TryRecvError::Empty) => Answer::Running,
             Err(TryRecvError::Disconnected) => Answer::Lost,
         };
@@ -108,24 +144,44 @@ impl Job {
 pub struct PluginScan {
     /// The hosts of the running scan, those that answered too; empty when none runs.
     jobs: Vec<Job>,
+    /// What the running scan reads.
+    mode: ScanMode,
     finished: u64,
     last: Option<PluginScanResult>,
 }
 
 impl PluginScan {
-    /// Starts the hosts' background scans for new and changed files. `false`, with nothing started, where a scan loads
-    /// plugins in this process: that stays on the thread that asks. An error when no host got a thread for its scan;
-    /// with one that did, the scan runs and ends `incomplete`. `units` Audio Units, already read, count as its plugins.
-    pub(crate) fn start(&mut self, clap_on: bool, vst3_on: bool, units: usize) -> Result<bool, &'static str> {
+    /// Starts the hosts' background scans, for new and changed files or with `all` for every file. `false`, with
+    /// nothing started, where a scan loads plugins in this process: that stays on the thread that asks. An error when no
+    /// host got a thread for its scan; with one that did, the scan runs and ends `incomplete`.
+    pub(crate) fn start(&mut self, all: bool, clap_on: bool, vst3_on: bool) -> Result<bool, &'static str> {
         if (clap_on && clap::scans_in_process()) || (vst3_on && vst3::scans_in_process()) {
             return Ok(false);
         }
-        let clap =
-            clap_on.then(|| clap::scan_new_in_background().map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), clap::scan_progress)));
-        let vst3 =
-            vst3_on.then(|| vst3::scan_new_in_background().map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), vst3::scan_progress)));
+        let clap = clap_on
+            .then(|| clap::scan_reporting_in_background(all).map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), clap::scan_progress)));
+        let vst3 = vst3_on
+            .then(|| vst3::scan_reporting_in_background(all).map(|told| Job::new(told, |r| (r.files, r.plugins, r.failures), vst3::scan_progress)));
         self.follow([clap, vst3].into_iter().flatten().collect())?;
-        self.jobs.push(Job { answer: Answer::Read { files: 0, plugins: units, failures: 0 }, ..Job::lost() });
+        self.mode = if all { ScanMode::All } else { ScanMode::New };
+        Ok(true)
+    }
+
+    /// Counts `units` Audio Units, read beside the scan that just started, as its plugins.
+    pub(crate) fn count_units(&mut self, units: usize) {
+        self.jobs.push(Job { answer: Answer::Read { files: 0, plugins: units, failures: 0, reason: None }, ..Job::lost() });
+    }
+
+    /// Starts reading one file again on its host's background thread, answered as [`Self::start`] is.
+    pub(crate) fn start_file(&mut self, format: Format, path: &Path) -> Result<bool, &'static str> {
+        let job = match format {
+            Format::Clap if clap::scans_in_process() => return Ok(false),
+            Format::Clap => clap::rescan_file_in_background(path.to_path_buf()).map(|told| Job::file(told, clap::scan_progress)),
+            _ if vst3::scans_in_process() => return Ok(false),
+            _ => vst3::rescan_file_in_background(path.to_path_buf()).map(|told| Job::file(told, vst3::scan_progress)),
+        };
+        self.follow(vec![job])?;
+        self.mode = ScanMode::File;
         Ok(true)
     }
 
@@ -156,10 +212,13 @@ impl PluginScan {
             }
         }
         if !self.jobs.is_empty() && !self.jobs.iter().any(|j| matches!(j.answer, Answer::Running)) {
-            let mut result = PluginScanResult::default();
-            for job in &self.jobs {
-                match job.answer {
-                    Answer::Read { files, plugins, failures } => result.add(files, plugins, failures),
+            let mut result = PluginScanResult { mode: self.mode, ..Default::default() };
+            for job in &mut self.jobs {
+                match &mut job.answer {
+                    Answer::Read { files, plugins, failures, reason } => {
+                        result.add(*files, *plugins, *failures);
+                        result.reason = result.reason.take().or_else(|| reason.take());
+                    }
                     _ => result.incomplete = true,
                 }
             }
@@ -170,14 +229,14 @@ impl PluginScan {
             done: self.jobs.iter().map(|j| j.done).sum(),
             total: self.jobs.iter().map(|j| j.total).sum(),
             finished: self.finished,
-            last: self.last,
+            last: self.last.clone(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, PluginScan};
+    use super::{Job, PluginScan, ScanMode};
     use crate::file_access::{AutomationRoots, confine};
     use serde_json::json;
     use std::sync::mpsc::channel;
@@ -221,6 +280,25 @@ mod tests {
         assert!(!scan.status().running);
     }
 
+    /// A file read again on its own answers with its plugins, or why it couldn't be loaded. That names the file, so a
+    /// call that may not read every file isn't told.
+    #[test]
+    fn a_file_that_cant_be_loaded_says_why_except_under_an_agents_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = AutomationRoots::new(&[dir.path()], &[dir.path()]).unwrap().unwrap();
+        let mut e = crate::Engine::default();
+        let (host, told) = channel::<Result<usize, String>>();
+        e.plugin_scan.jobs.push(Job::file(told, || Some((0, 1))));
+        e.plugin_scan.mode = ScanMode::File;
+        host.send(Err("no plugin in /somewhere/Broken.clap".into())).unwrap();
+        let last = |e: &mut crate::Engine| e.execute("plugins.scan_status", &json!({})).unwrap()["last"].clone();
+        let open = last(&mut e);
+        assert_eq!((&open["mode"], &open["failures"]), (&json!("file"), &json!(1)));
+        assert!(open["reason"].as_str().is_some_and(|r| r.contains("Broken.clap")), "{open}");
+        let confined = confine(Some(&roots), || last(&mut e));
+        assert!(!confined.to_string().contains("Broken.clap") && confined["failures"] == 1, "{confined}");
+    }
+
     /// A scan or a removed folder would wait for the running scan, and the window with it: refused until it ends.
     #[test]
     fn what_would_wait_for_a_running_scan_is_refused() {
@@ -246,7 +324,7 @@ mod tests {
     }
 
     /// A background scan says why it can't start: under an agent's roots, which another thread wouldn't keep to, with
-    /// both formats off, or asked for one file.
+    /// both formats off, or asked for a plugin that has no file.
     #[test]
     fn a_background_scan_that_cant_start_says_why() {
         let dir = tempfile::tempdir().unwrap();
@@ -260,7 +338,7 @@ mod tests {
         assert!(refused(&mut e, background.clone()).contains("switched off"));
         let confined = confine(Some(&roots), || refused(&mut e, background.clone()));
         assert!(confined.contains("automation roots") && !confined.contains("switched off"), "{confined}");
-        assert!(refused(&mut e, json!({"background": true, "plugin": "compressor"})).contains("new and changed files only"));
+        assert!(refused(&mut e, json!({"background": true, "plugin": "compressor"})).contains("no file to scan"));
         assert_eq!(e.plugin_scan_status().finished, 0, "a refused scan isn't one that finished");
     }
 }

@@ -4,6 +4,7 @@ use soundcraft_automation::agents::{self, LiveConfig};
 use soundcraft_automation::{ControlTarget, Headless, Remote, mcp::Server};
 use soundcraft_engine::Engine;
 use soundcraft_engine::file_access::{self, AutomationRoots};
+use soundcraft_engine::recovery::Keeper;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -58,6 +59,7 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
                 // SOUNDCRAFT_CONFIG_DIR names a folder).
                 let mut e = Engine::default();
                 super::session::with_user_settings(&mut e);
+                e.recovery.keeper = Keeper::Commands;
                 Ok(Headless::new(e))
             }),
         );
@@ -71,6 +73,8 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
         // The marks are read and written per command, under the roots: roots that hold the
         // settings folder keep them, roots that leave it out keep them for this run only.
         super::session::with_user_settings(&mut e);
+        // An agent's session can run for hours: a crash or a closed client must not lose its work.
+        e.recovery.keeper = Keeper::Commands;
         let mut h = Headless::new(e);
         if let Some(roots) = roots {
             // Every thread of this process, not only the server's: nothing reaches past the roots.

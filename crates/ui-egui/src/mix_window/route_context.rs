@@ -169,7 +169,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
                 Ok(done) => {
                     let n = done["unreachable"].as_array().map_or(0, Vec::len);
                     if n > 0 {
-                        app.ui.status = crate::localized_format!("{n} track(s) using this path are nested in too many folders to be shown.", n = n);
+                        app.ui.say(crate::localized_format!("{n} track(s) using this path are nested in too many folders to be shown.", n = n));
                     }
                 }
             }

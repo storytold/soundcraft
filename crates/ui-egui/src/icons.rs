@@ -123,6 +123,10 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.line_segment([p(r, 0.5, 0.25), p(r, 0.5, 0.75)], s);
             painter.line_segment([p(r, 0.25, 0.5), p(r, 0.75, 0.5)], s);
         }
+        "search" => {
+            painter.circle_stroke(p(r, 0.43, 0.43), r.width() * 0.24, s);
+            painter.line_segment([p(r, 0.61, 0.61), p(r, 0.84, 0.84)], Stroke::new(s.width * 1.4, c));
+        }
         "minus" => {
             painter.line_segment([p(r, 0.25, 0.5), p(r, 0.75, 0.5)], s);
         }

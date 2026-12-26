@@ -401,15 +401,19 @@ impl EditorLink {
         let mut g = self.lock();
         if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);
-        } else {
-            // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
-            // the transport keeps the queue busy (#1447)
-            if let Some(w) = &g.window {
-                w.service();
-            }
-            if let Some(f) = &g.frame {
-                f.dispatch();
-            }
+        } else if let Some(f) = &g.frame {
+            f.dispatch();
+        }
+    }
+
+    /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
+    /// keeps the message queue busy (#1447). Main thread only.
+    pub fn service_window(&self) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.service();
         }
     }
 

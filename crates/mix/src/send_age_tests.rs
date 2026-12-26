@@ -11,10 +11,10 @@ use super::*;
 #[test]
 fn known_bus_ages_accumulate_and_mixed_ages_keep_the_legacy_clock() {
     let mut bus = SignalAge::Empty;
-    assert_eq!(bus.input(), SignalAge::Known(0));
+    assert_eq!(bus.input(SignalAge::Known(48)), SignalAge::Known(48));
     bus.include(SignalAge::Known(71));
     bus.include(SignalAge::Known(71));
-    assert_eq!(bus, SignalAge::Known(71));
+    assert_eq!(bus.input(SignalAge::Known(48)), SignalAge::Known(71));
     let aux_pre = bus.delayed(23);
     let aux_post = aux_pre.delayed(48);
     assert_eq!(aux_pre, SignalAge::Known(94));
@@ -117,7 +117,10 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     let track = source.track_mut(aux).unwrap();
     track.mixer.input = Route::Bus(bus);
     track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
-    let busses = HashMap::from([(bus, BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.25; 16]], age: SignalAge::Known(u64::MAX) })]);
+    let busses = HashMap::from([(
+        bus,
+        BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.25; 16]], age: SignalAge::Known(u64::MAX), resting_age: SignalAge::Empty, fed: true },
+    )]);
     let mut aux_strip = Strip::new();
     aux_strip.buf = vec![vec![0.0; 16]];
     aux_strip.plugins = vec![Some(slot(1))];

@@ -156,19 +156,24 @@ fn frame(ctx: &egui::Context, audio: &SourceAudio, clip: &Clip, (zoom, scroll, f
     out.shapes.into_iter().map(|c| c.shape).filter(|s| matches!(s, Shape::Path(_) | Shape::Mesh(_))).collect()
 }
 
-/// [`frame`] at first, and once nothing more is being read.
-fn settled(ctx: &egui::Context, audio: &SourceAudio, clip: &Clip, view: (f64, i64, Option<&str>)) -> [Vec<Shape>; 2] {
-    let (mut first, mut last) = (None, Vec::new());
-    // Repaints are asked for as the detail arrives; 200 ms without a change is long after.
-    let mut same = 0;
-    while same < 20 {
-        let shapes = frame(ctx, audio, clip, view);
-        same = if shapes == last { same + 1 } else { 0 };
-        last = shapes;
-        first.get_or_insert_with(|| last.clone());
+/// [`frame`] at first, and as soon as it is `done`. The detail is read on another thread, after any audio other
+/// tests play, so nobody can say how long that takes: what is drawn after half a minute is returned as it is, for
+/// the caller to find wrong.
+fn drawn_until(
+    ctx: &egui::Context,
+    audio: &SourceAudio,
+    clip: &Clip,
+    view: (f64, i64, Option<&str>),
+    done: impl Fn(&[Shape]) -> bool,
+) -> [Vec<Shape>; 2] {
+    let first = frame(ctx, audio, clip, view);
+    let mut last = first.clone();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !done(&last) && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(10));
+        last = frame(ctx, audio, clip, view);
     }
-    [first.unwrap_or_default(), last]
+    [first, last]
 }
 
 /// The top and bottom of what `shapes` draw in each half point across, for each channel's band.
@@ -220,10 +225,14 @@ fn a_take_played_from_disk_draws_like_one_in_memory_when_zoomed_in() {
     for scroll in [0, 32_700, 131_000, 399_000] {
         for (zoom, flag) in [(0.25, None), (1.5, None), (8.0, None), (8.0, Some("waveform.power")), (40.0, Some("waveform.rectified")), (63.0, None)]
         {
-            let ([_, a], [_, b]) = (settled(&ctx, &disk, &clip, (zoom, scroll, flag)), settled(&ctx, &memory, &clip, (zoom, scroll, flag)));
+            let view = (zoom, scroll, flag);
+            let b = frame(&ctx, &memory, &clip, view);
             assert!(!b.is_empty());
-            for (x, (a, b)) in silhouette(&a).into_iter().zip(silhouette(&b)).enumerate() {
-                assert!((a.0 - b.0).abs() < 0.02 && (a.1 - b.1).abs() < 0.02, "zoom {zoom} at {scroll}, {flag:?}: {a:?} not {b:?} at {x}");
+            let b = silhouette(&b);
+            let close = |(a, b): (&(f32, f32), &(f32, f32))| (a.0 - b.0).abs() < 0.02 && (a.1 - b.1).abs() < 0.02;
+            let [_, a] = drawn_until(&ctx, &disk, &clip, view, |a| silhouette(a).iter().zip(&b).all(close));
+            for (x, (a, b)) in silhouette(&a).iter().zip(&b).enumerate() {
+                assert!(close((a, b)), "zoom {zoom} at {scroll}, {flag:?}: {a:?} not {b:?} at {x}");
             }
         }
     }
@@ -239,10 +248,16 @@ fn a_take_played_from_disk_keeps_its_shape_at_middle_zooms() {
     let disk = soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().expect("a WAV plays from disk");
     let clip = Clip::audio(ClipId(1), "c", SourceId(1), 0, 0, frames as i64);
     let ctx = egui::Context::default();
-    let ([overview, detail], [_, exact]) =
-        (settled(&ctx, &disk, &clip, (100.0, 120_000, None)), settled(&ctx, &memory, &clip, (100.0, 120_000, None)));
+    let view = (100.0, 120_000, None);
+    let exact = frame(&ctx, &memory, &clip, view);
     let off = |shapes: &[Shape]| apart(shapes, &exact);
     // The overview is drawn at once, before the detail has been read.
+    let first = std::cell::Cell::new(None);
+    let [overview, detail] = drawn_until(&ctx, &disk, &clip, view, |now| {
+        let overview = first.get().unwrap_or_else(|| off(now));
+        first.set(Some(overview));
+        off(now) * 1.5 < overview
+    });
     assert!(
         !overview.is_empty() && off(&detail) * 1.5 < off(&overview),
         "off by {} points on average, the overview by {}",
@@ -273,15 +288,18 @@ fn a_stretched_clip_draws_what_it_plays() {
             for scroll in [start, 90_000, 170_000] {
                 let view = (zoom, scroll, flag);
                 let want = frame(&ctx, &heard, &played, view);
-                for (from, got) in
-                    [("memory", frame(&ctx, s.pool.get(source).unwrap(), &clip, view)), ("disk", settled(&ctx, &disk, &clip, view)[1].clone())]
-                {
-                    // Each channel is drawn over the same stretch of the view, within a column.
+                // Each channel is drawn over the same stretch of the view, within a column.
+                let near = |a: usize, b: usize| a.abs_diff(b) <= 2;
+                let same = |g: Option<(usize, usize)>, w: Option<(usize, usize)>| {
+                    matches!((g, w), (None, None)) || matches!((g, w), (Some(g), Some(w)) if near(g.0, w.0) && near(g.1, w.1))
+                };
+                let alike = |got: &[Shape]| extent(got).into_iter().zip(extent(&want)).all(|(g, w)| same(g, w)) && apart(got, &want) < 1.0;
+                let [_, disk] = drawn_until(&ctx, &disk, &clip, view, alike);
+                for (from, got) in [("memory", frame(&ctx, s.pool.get(source).unwrap(), &clip, view)), ("disk", disk)] {
                     let (ends_got, ends_want) = (extent(&got), extent(&want));
                     for (band, (g, w)) in ends_got.into_iter().zip(ends_want).enumerate() {
-                        let near = |a: usize, b: usize| a.abs_diff(b) <= 2;
                         assert!(
-                            matches!((g, w), (None, None)) || matches!((g, w), (Some(g), Some(w)) if near(g.0, w.0) && near(g.1, w.1)),
+                            same(g, w),
                             "stretch {stretch}, zoom {zoom} at {scroll}, {flag:?}, from {from}: channel {band} is drawn over {g:?} half points, not {w:?}"
                         );
                     }
