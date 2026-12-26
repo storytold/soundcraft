@@ -285,7 +285,7 @@ mod tests {
         let (mut h, kick) = edit_window_with_io();
         open_kick_and_type_volume(&mut h, "-20");
 
-        h.state_mut().run("session.new", json!({"template": "demo"})).unwrap();
+        h.state_mut().run("session.new", json!({"template": "demo", "replace": true})).unwrap();
         assert_eq!(h.state().engine.session().track_by_name("Kick").unwrap().id, kick, "the new Kick reuses the id");
         let new_kick_db = kick_mixer(&h, kick).volume_db;
         h.run_steps(2);

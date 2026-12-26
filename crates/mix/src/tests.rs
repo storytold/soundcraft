@@ -1446,6 +1446,38 @@ fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
     assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
 }
 
+/// Another response while the track plays: the reverb that takes over has its settings from its first
+/// sample. On the way there from the default Mix, it would let the dry track through.
+#[test]
+fn a_reverb_handed_over_while_the_track_plays_starts_at_its_mix() {
+    let (mut s, t) = session_with_dc(0.5, 48_000 * 4);
+    // Both answer a tenth of a second late: until then a reverb that is all wet is silent.
+    let mut late = vec![0.0; 4801];
+    late[4800] = 1.0;
+    let mut ins = Insert::new("ir_reverb");
+    ins.params.insert("mix".into(), 100.0);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut pos = 0;
+    for id in [SourceId(910), SourceId(911)] {
+        s.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![late.clone()] })));
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(id);
+        let spec = instance_specs(&s).remove(0);
+        let plugin = create_spec_instance(&spec, &s, 48_000.0, 512).unwrap().plugin;
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: spec.id, ch: spec.ch, plugin }]);
+        let mut peaks = Vec::new();
+        for _ in 0..20 {
+            eng.render(&s, pos, 512, &mut out);
+            pos += 512;
+            peaks.push(out[0].iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        }
+        assert!(peaks[..9].iter().all(|p| *p < 1e-4), "the dry track is heard: {peaks:?}");
+        assert!(peaks[10] > 0.3, "then the room answers: {peaks:?}");
+    }
+}
+
 struct Nan(Box<dyn Plugin>);
 
 impl Plugin for Nan {
@@ -1600,9 +1632,9 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo;
     s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
     assert_eq!(failed(&eng, &s, Some(bus)), []);
-    // The mixer plays no send to the main mix.
+    // A send can also go to the main mix, where a bus doesn't hear it.
     send(&mut s, |x| (x.mute, x.target) = (false, Route::Main));
-    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (all.to_vec(), vec![]));
 }
 
 #[test]
@@ -2674,6 +2706,76 @@ fn a_track_with_no_input_monitors_nothing() {
     assert!((out[0][100] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "In 2 is heard: {}", out[0][100]);
 }
 
+/// An aux or folder whose input is a hardware input plays it, stopped or not, without a monitor or record button (#1960):
+/// a stereo one from the channel its input names and the next, a mono one from that channel alone.
+#[test]
+fn an_aux_or_folder_plays_its_hardware_input() {
+    let pan = std::f32::consts::FRAC_1_SQRT_2;
+    for kind in [TrackKind::Aux, TrackKind::Folder] {
+        for (format, want) in [(ChannelFormat::Stereo, [0.3, 0.4]), (ChannelFormat::Mono, [0.3 * pan, 0.3 * pan])] {
+            let mut s = Session::default();
+            s.edit.click = false;
+            let t = s.add_track(kind, format, None);
+            // A script can write the name with spaces around the numbers.
+            for name in ["In 3", "In 3 ", "In 3 - 4"] {
+                s.track_mut(t).unwrap().mixer.input = Route::Hardware(name.into());
+                let mut eng = MixEngine::new(48_000.0, 512);
+                eng.input = [0.1, 0.2, 0.3, 0.4].iter().map(|x| vec![*x; 512]).collect();
+                let mut out = vec![vec![0.0; 512]; 2];
+                for stopped in [true, false] {
+                    eng.monitor_only = stopped;
+                    eng.render(&s, 0, 512, &mut out);
+                    let got = [out[0][100], out[1][100]];
+                    assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-3), "{kind:?} {format:?} on {name:?}, stopped {stopped}: {got:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A session or a command can give an aux or folder a hardware name that is no audio input, such as a MIDI input's.
+#[test]
+fn an_aux_or_folder_on_a_name_that_is_no_audio_input_plays_nothing() {
+    for kind in [TrackKind::Aux, TrackKind::Folder] {
+        for name in ["MIDI:1:*", "Mic", "3 mic", "In 3 mic", "In 3-x"] {
+            let mut s = Session::default();
+            s.edit.click = false;
+            let t = s.add_track(kind, ChannelFormat::Stereo, None);
+            s.track_mut(t).unwrap().mixer.input = Route::Hardware(name.into());
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.input = vec![vec![0.5; 512]; 2];
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, 0, 512, &mut out);
+            assert!(out.iter().flatten().all(|x| *x == 0.0) && !hears_audio_input(&s), "{kind:?} on {name}");
+        }
+    }
+}
+
+/// Live input that delay compensation holds for an aux is heard without gaps while the aux hears it, and is not
+/// played once the aux has another input.
+#[test]
+fn an_aux_given_another_input_does_not_play_out_the_old_one() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Hardware("In 1".into());
+    let latent = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.monitor_only = true;
+    eng.input = vec![vec![0.25; 512]; 2];
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    for _ in 0..4 {
+        eng.render(&s, 0, 512, &mut out);
+    }
+    assert!(eng.latency > 0 && out[0].iter().all(|x| *x > 0.2), "the input is heard through the alignment delay");
+    s.track_mut(aux).unwrap().mixer.input = Route::None;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "the delayed input is not played out");
+}
+
 #[test]
 fn a_punch_plays_the_clips_in_the_pre_and_post_roll() {
     let (mut s, t) = session_with_dc(0.5, 4800);
@@ -3050,6 +3152,11 @@ fn first_edits_of_a_track_need_no_new_buffers_in_realtime_use() {
     assert!(eng.strips[&b].align.len > latency, "the other track waits for the lookahead");
 }
 
+/// A send to the main mix at 0 dB: a new one is silent.
+fn audible_send() -> soundcraft_model::SendSlot {
+    soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Main) }
+}
+
 /// Parts made ahead are the ones the engine would make itself: the same edits sound the same with and without them.
 #[test]
 fn parts_made_ahead_sound_like_the_engines_own() {
@@ -3073,14 +3180,36 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     });
     let mut maker = PartsMaker::default();
     let mut second = None;
-    for step in 0..60_i64 {
+    let third = add(&mut s);
+    let clip = s.track(first).unwrap().clips()[0].id.0;
+    let set = |s: &mut Session, param: &str, value: f64| {
+        s.edit.values.insert(format!("clip_fx.{clip}.{param}"), value);
+    };
+    for step in 0..80_i64 {
         match step {
             10 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("compressor")),
+            // Sends that wait as a track output does: a first one, another next to it, in both widths below, and none.
+            12 => s.track_mut(first).unwrap().mixer.sends[1] = Some(audible_send()),
+            40 => s.track_mut(first).unwrap().mixer.sends[3] = Some(audible_send()),
+            64 => s.track_mut(first).unwrap().mixer.sends[1] = None,
+            68 => s.track_mut(first).unwrap().mixer.sends.truncate(2),
+            74 => s.track_mut(first).unwrap().mixer.sends[1] = Some(audible_send()),
             15 => second = Some(add(&mut s)),
             20 => s.track_mut(first).unwrap().mixer.output = Route::Bus(bus),
             25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
             35 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
             45 => s.tracks.retain(|t| Some(t.id) != second),
+            // Clip effects: a gain, an EQ next to it, a compressor, the EQ gone, all of them gone.
+            50 => set(&mut s, "gain", -6.0),
+            52 => set(&mut s, "eq.output_gain", 6.0),
+            54 => set(&mut s, "comp.threshold", -30.0),
+            56 => s.edit.values.retain(|k, _| !k.contains(".eq.")),
+            // Another width, also of the clip's effects, while the track waits for a later one.
+            58 => s.track_mut(first).unwrap().mixer.inserts[0] = None,
+            60 => s.track_mut(third).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
+            62 => s.track_mut(first).unwrap().format = ChannelFormat::Mono,
+            66 => s.track_mut(first).unwrap().format = ChannelFormat::Stereo,
+            70 => s.edit.values.clear(),
             _ => {}
         }
         if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &[], &[]) {
@@ -3098,6 +3227,154 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     }
     assert_eq!(engines[0].parts_made_here(), 0);
     assert!(engines[1].parts_made_here() > 0);
+}
+
+/// A track made wider and given another send, both before the next block: its first send, which waits for an aux, plays on
+/// with the sound it holds.
+#[test]
+fn a_waiting_send_keeps_its_sound_when_two_edits_come_at_once() {
+    let mut s = Session::default();
+    let noise = (0..48_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
+    s.pool.insert(SourceId(907), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let clip = Clip::audio(s.new_clip_id(), "x", SourceId(907), 0, 0, 48_000);
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(audible_send());
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let aux = s.track_mut(aux).unwrap();
+    aux.mixer.input = Route::Bus(bus);
+    aux.mixer.inserts[0] = Some(Insert::new("pitch_shifter"));
+    let mut wider = s.clone();
+    wider.track_mut(t).unwrap().format = ChannelFormat::Stereo;
+    let mut both = wider.clone();
+    both.track_mut(t).unwrap().mixer.sends[1] = Some(audible_send());
+    let [ahead, own] = [true, false].map(|ahead| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        let mut maker = PartsMaker::default();
+        let mut out = vec![vec![0.0; 512]; 2];
+        for block in 0..13 {
+            let sent = match block {
+                0 => vec![&s],
+                12 => vec![&wider, &both],
+                _ => Vec::new(),
+            };
+            for s in sent.into_iter().filter(|_| ahead) {
+                let (parts, now) = maker.parts(s, 48_000.0, 512, &[], &[]).unwrap();
+                assert!(eng.offer(parts).is_none());
+                maker = now;
+            }
+            eng.render(if block < 12 { &s } else { &both }, block * 512, 512, &mut out);
+            eng.take_offered(&mut offers());
+        }
+        assert!(eng.strips[&t].send_extra[0].len > 0, "the send waits");
+        assert!(!ahead || eng.parts_made_here() == 0);
+        out
+    });
+    assert_eq!(ahead, own);
+}
+
+/// A send that goes from the main mix to a bus while its track gets wider: the audio thread makes nothing for its line,
+/// and back on the main mix it doesn't play what it held before.
+#[test]
+fn a_send_moved_to_a_bus_on_a_wider_track_takes_no_memory_and_forgets_its_sound() {
+    let mut s = Session::default();
+    s.pool.insert(SourceId(908), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 6_144]] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let clip = Clip::audio(s.new_clip_id(), "x", SourceId(908), 0, 0, 6_144);
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(audible_send());
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let aux = s.track_mut(aux).unwrap();
+    aux.mixer.input = Route::Bus(bus);
+    aux.mixer.inserts[0] = Some(Insert::new("pitch_shifter"));
+    let mut on_bus = s.clone();
+    let track = on_bus.track_mut(t).unwrap();
+    track.format = ChannelFormat::Stereo;
+    track.mixer.sends[0] = Some(soundcraft_model::SendSlot { target: Route::Bus(bus), ..audible_send() });
+    let mut back = on_bus.clone();
+    back.track_mut(t).unwrap().mixer.sends[0] = Some(audible_send());
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut rings = Vec::new();
+    // The clip ends as the send moves, and all the rest has rung out by the time it moves back.
+    for block in 0..60 {
+        let now = match block {
+            0..12 => &s,
+            12..40 => &on_bus,
+            _ => &back,
+        };
+        if [0, 12, 40].contains(&block) {
+            let (parts, next) = maker.parts(now, 48_000.0, 512, &[], &[]).unwrap();
+            assert!(eng.offer(parts).is_none());
+            maker = next;
+        }
+        eng.render(now, block * 512, 512, &mut out);
+        eng.take_offered(&mut offers());
+        let line = &eng.strips[&t].send_extra[0];
+        let places: Vec<_> = line.bufs.iter().map(crate::strip::place).collect();
+        match block {
+            11 => {
+                assert!(line.len > 0, "the send waits");
+                rings = places;
+            }
+            12 => assert_eq!(places, rings, "nothing is made for a send that doesn't wait"),
+            40.. => assert!(out.iter().flatten().all(|x| x.abs() < 1e-3), "old sound in block {block}"),
+            _ => {}
+        }
+    }
+    assert_eq!(eng.parts_made_here(), 0);
+}
+
+/// Edits that are taken back before the audio thread sees them change nothing, also not what a clip's effects are in the
+/// middle of.
+#[test]
+fn an_edit_taken_back_within_a_block_leaves_the_clip_effects_playing() {
+    type Edit = fn(&mut Session, TrackId);
+    let edits: [(&str, Edit); 4] = [
+        ("another width", |s, t| s.track_mut(t).unwrap().format = ChannelFormat::Stereo),
+        ("no effects", |s, _| s.edit.values.clear()),
+        ("no clip", |s, t| s.track_mut(t).unwrap().playlist_mut().unwrap().clips.clear()),
+        ("no track", |s, t| s.tracks.retain(|x| x.id != t)),
+    ];
+    for (what, edit) in edits {
+        let mut s = Session::default();
+        s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, 0, 48_000));
+        for (param, value) in [("eq.output_gain", -20.0), ("comp.threshold", -40.0)] {
+            s.edit.values.insert(format!("clip_fx.{}.{param}", clip.0), value);
+        }
+        let mut other = s.clone();
+        edit(&mut other, t);
+        let [plain, edited] = [false, true].map(|with_edit| {
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.set_external_instances(true);
+            let mut maker = PartsMaker::default();
+            let mut out = vec![vec![0.0; 512]; 2];
+            for block in 0..20 {
+                let there_and_back = [&other, &s];
+                let sent = if with_edit && block == 19 { &there_and_back[..] } else { &there_and_back[1..] };
+                for s in sent {
+                    if let Some((parts, now)) = maker.parts(s, 48_000.0, 512, &[], &[]) {
+                        assert!(eng.offer(parts).is_none());
+                        maker = now;
+                    }
+                }
+                eng.render(&s, block * 512, 512, &mut out);
+                eng.take_offered(&mut offers());
+            }
+            assert_eq!(eng.parts_made_here(), 0, "{what}");
+            out
+        });
+        assert!(plain[0].iter().any(|x| *x != 0.0));
+        assert_eq!(edited, plain, "{what}");
+    }
 }
 
 /// An engine that was offered more than it keeps gives the parts back and goes on with its own.
@@ -3609,6 +3886,38 @@ fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
     assert!(r.rendered().end > n as i64, "the render runs on past the range");
     let heard = r.tracks_heard(&s);
     assert!(heard.contains(&late) && !heard.contains(&shut), "{heard:?}");
+}
+
+/// A track that gets into a bounce of the main mix only by a send, or by the main path's name, is heard in it, so its
+/// missing file is named. One that goes to another output path is neither.
+#[test]
+fn a_track_is_heard_in_a_bounce_when_a_send_takes_it_there() {
+    let path = |name: &str, first_channel| soundcraft_model::OutputPath { name: name.into(), format: ChannelFormat::Stereo, first_channel };
+    let named = |name: &str| Route::Hardware(name.into());
+    let routes = [
+        (Route::None, Route::Main),
+        (Route::None, named("speakers")),
+        (named("Speakers"), Route::None),
+        (Route::None, named("Cue")),
+        (named("Cue"), Route::None),
+    ];
+    for (output, sent) in routes {
+        let mut s = Session { outputs: vec![path("Speakers", 0), path("Cue", 2)], ..Session::default() };
+        s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]; 2] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let clip = s.new_clip_id();
+        let track = s.track_mut(t).unwrap();
+        track.playlist_mut().unwrap().clips.push(Clip::audio(clip, "tone", SourceId(903), 0, 0, 4096));
+        track.mixer.output = output.clone();
+        track.mixer.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(sent.clone()) });
+        let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+        let mut sounds = false;
+        while let Some((chunk, n)) = r.next_block(&s) {
+            sounds |= chunk.iter().any(|c| c[..n].iter().any(|x| *x != 0.0));
+        }
+        assert_eq!(r.tracks_heard(&s).contains(&t), sounds, "output {output:?}, send {sent:?}");
+        assert_eq!(sounds, output != named("Cue") && sent != named("Cue"), "output {output:?}, send {sent:?}");
+    }
 }
 
 /// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
@@ -4852,6 +5161,7 @@ fn a_master_or_vca_fader_move_between_blocks_ramps_too() {
         let unity = out[0][511];
         assert!(unity > 0.1, "{kind:?}: {unity}");
         s.track_mut(fader).unwrap().mixer.volume_db = -12.0;
+        mixer.adopt(Vec::new()); // The player hands every edit over like this, and the mixer syncs to it.
         mixer.render(&s, 512, 512, &mut out);
         let quiet = unity * db_to_gain(-12.0);
         assert!((out[0][0] - unity).abs() < 1e-5, "{kind:?}: {}", out[0][0]);
@@ -6940,6 +7250,15 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
 
+/// The bytes of another plugin's state can look like the two parts of a VST3 state.
+#[test]
+fn only_the_state_of_a_vst3_plugin_has_a_part_that_is_not_compared() {
+    let state = |view: u8| [&b"SCV3"[..], &[1, 0, 0, 0, b's', 1, 0, 0, 0, view]].concat();
+    let same = |id: &str| same_settings(id, &state(1), &state(2));
+    assert!(same("vst3:00000000000000000000000000000001"));
+    assert!(!same("clap:a.synth") && !same("au:aumu:syn1:test"));
+}
+
 /// A hosted gain that glides to a new value. Its state is the value it was last given. With `relayed`
 /// a new value only reaches the sound through the main thread.
 struct Glider {
@@ -7153,6 +7472,76 @@ fn a_bounce_sends_a_hosted_instrument_its_controllers_however_many_tracks_there_
     assert_ne!(out[0][100], out[0][4000], "the wheel is heard");
 }
 
+/// A clip plays through its EQ and a compressor with Lookahead while the two other clips of its track lose their
+/// effects within a block. It goes on as if nothing was edited.
+#[test]
+fn edits_of_other_clips_effects_leave_a_running_lookahead_alone() {
+    let mut s = Session::default();
+    let noise = (0..30_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
+    s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for at in [0, 100_000, 200_000] {
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, at, 30_000));
+        for (param, value) in [("eq.low_mid_gain", 9.0), ("comp.threshold", -40.0), ("comp.lookahead", 5.0)] {
+            s.edit.values.insert(format!("clip_fx.{}.{param}", clip.0), value);
+        }
+    }
+    let [plain, edited] = [false, true].map(|with_edits| {
+        let mut s = s.clone();
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        let (mut maker, mut heard) = (PartsMaker::default(), Vec::new());
+        for block in 0..40 {
+            for edit in 0..3 {
+                if with_edits && block == 20 && edit > 0 {
+                    let other = format!("clip_fx.{}.", s.tracks[0].clips()[edit].id.0);
+                    s.edit.values.retain(|k, _| !k.starts_with(&other));
+                }
+                if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &[], &[]) {
+                    assert!(eng.offer(parts).is_none());
+                    maker = now;
+                }
+            }
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, block * 512, 512, &mut out);
+            eng.take_offered(&mut offers());
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    });
+    assert!(plain[10_240..].iter().any(|x| *x != 0.0));
+    assert!(edited == plain, "the clip that plays sounds different after the edits");
+}
+
+/// A track is deleted and comes back without the EQ of its clip, both within a block. An EQ the clip gets later starts
+/// afresh, not with what the old one held.
+#[test]
+fn a_track_back_within_a_block_without_clip_effects_holds_none() {
+    let mut s = Session::default();
+    s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let clip = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, 0, 48_000));
+    let (without_eq, mut without_track) = (s.clone(), s.clone());
+    without_track.tracks.clear();
+    s.edit.values.insert(format!("clip_fx.{}.eq.output_gain", clip.0), -20.0);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut out = vec![vec![0.0; 512]; 2];
+    for (block, sent) in [&[&s][..], &[&without_track, &without_eq]].into_iter().enumerate() {
+        for s in sent {
+            let (parts, now) = maker.parts(s, 48_000.0, 512, &[], &[]).unwrap();
+            assert!(eng.offer(parts).is_none());
+            maker = now;
+        }
+        eng.render(sent[sent.len() - 1], block as i64 * 512, 512, &mut out);
+        eng.take_offered(&mut offers());
+        assert_eq!(eng.strips[&t].clip_fx.len(), 1 - block);
+    }
+}
+
 /// The Master's strip shows how much its dynamics turn the mix down, as a track's does.
 #[test]
 fn the_master_meter_shows_the_gain_reduction_of_its_inserts() {
@@ -7197,6 +7586,30 @@ fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
     assert!(peak > 0.0 && reduction > 0.0, "{peak} {reduction}");
     s.track_mut(master).unwrap().inactive = true;
     assert_eq!(shown(&s), (0.0, 0.0));
+}
+
+/// Playback stops within the few milliseconds before a clip with an EQ. When the clip plays next, its EQ is as after any
+/// other Stop: there from the first sample.
+#[test]
+fn a_stop_just_before_a_clip_leaves_its_eq_ready() {
+    let (mut s, t) = session_with_dc(0.5, 9600);
+    s.edit.click = false;
+    let clip = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+    clip.start = 900;
+    let key = format!("clip_fx.{}.eq.output_gain", clip.id.0);
+    s.edit.values.insert(key, -20.0);
+    let heard = |stops: &[i64]| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0; 512]; 2];
+        for at in stops {
+            eng.render(&s, *at, 512, &mut out);
+            eng.reset();
+        }
+        eng.render(&s, 900, 512, &mut out);
+        out
+    };
+    // Stopped once while the clip played, and once 388 samples before it.
+    assert_eq!(heard(&[0])[0][0], heard(&[1024])[0][0]);
 }
 
 /// An input heard on a bus did not wait, but the aux there still reads its automation with the tracks that did.
