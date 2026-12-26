@@ -682,6 +682,9 @@ struct TakeEnd {
     reached: bool,
     /// Where the transport was.
     stopped_at: Samples,
+    /// Where a loop recording's pass stopped, on the timeline its take is laid out on (see
+    /// `SoundApp::loop_end`): its last round is cut there.
+    loop_end: Option<Samples>,
 }
 
 pub struct SoundApp {

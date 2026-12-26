@@ -6474,6 +6474,44 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
 }
 
+/// With resampling (device 44.1 kHz, or half speed), each callback's
+/// stamp names the session sample of its first frame, also when the frames left waiting span the
+/// loop's wrap, so a sample is projected from the latest stamp to when it is heard.
+#[test]
+fn each_stamp_names_its_first_frame_across_loop_wraps_when_resampling() {
+    use std::time::{Duration, Instant};
+    for (device_rate, speed) in [(44_100.0, 1000u32), (48_000.0, 500), (96_000.0, 1000), (44_100.0, 500)] {
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+        st.device_rate = device_rate;
+        st.shared.speed.store(speed, Ordering::Relaxed);
+        st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
+        let looped = Range::new(1_000, 2_000);
+        tx.send(Cmd::Play { from: 900, end: None, looped: Some(looped) }).unwrap();
+        let step = 48_000.0 / device_rate * f64::from(speed) / 1000.0;
+        let t0 = Instant::now();
+        let at = |k: u32| t0 + Duration::from_secs_f64(f64::from(k) * 256.0 / device_rate);
+        let mut worst = (0.0f64, 0u32, 0.0f64);
+        for k in 0..400u32 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+            // The first frame of this fill, unfolded, then folded into the loop after the pre-roll.
+            let mut s = 900.0 + f64::from(k) * 256.0 * step;
+            if s >= 2_000.0 {
+                s = 1_000.0 + (s - 1_000.0).rem_euclid(1_000.0);
+            }
+            let Some((h, _)) = st.shared.heard.heard_at(s, 48_000.0) else { continue };
+            let want = at(k) + Duration::from_micros(6_750);
+            let err = if h.at >= want { h.at.duration_since(want).as_secs_f64() } else { -want.duration_since(h.at).as_secs_f64() };
+            // Sample error, in session samples.
+            let err = err * 48_000.0 * f64::from(speed) / 1000.0;
+            if err.abs() > worst.0.abs() {
+                worst = (err, k, s);
+            }
+        }
+        assert!(worst.0.abs() < 0.01, "device {device_rate} speed {speed}: worst error {worst:?} (samples, callback, sample)");
+    }
+}
+
 /// Edits that change the session's structure while it plays bring along what the audio thread needs for them, so that
 /// it makes no strip, plugin, bus or processing order itself, and what it no longer needs goes back.
 #[test]
