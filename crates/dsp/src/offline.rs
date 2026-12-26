@@ -5,6 +5,7 @@
 //! channel.
 
 use std::f64::consts::PI;
+use std::ops::Range;
 
 use rustfft::{FftPlanner, num_complex::Complex};
 
@@ -12,6 +13,9 @@ use crate::osc::Osc;
 pub use crate::osc::Waveform;
 use crate::util::sane_sr;
 use crate::{Plugin, db_to_gain, gain_to_db};
+
+mod live;
+pub use live::LiveKernel;
 
 /// Largest number of samples per channel any offline function will produce.
 pub const MAX_OFFLINE_SAMPLES: usize = 1 << 28;
@@ -54,7 +58,24 @@ fn max_len(ch: &[Vec<f32>]) -> usize {
 
 /// The largest finite sample magnitude in any channel.
 pub fn peak(ch: &[Vec<f32>]) -> f32 {
-    ch.iter().flatten().filter(|v| v.is_finite()).fold(0.0f32, |m, v| m.max(v.abs()))
+    ch.iter().map(|c| channel_peak(c)).fold(0.0f32, f32::max)
+}
+
+/// Largest finite absolute sample of one channel (0 for none).
+pub fn channel_peak(x: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 8];
+    let (chunks, rest) = x.as_chunks::<8>();
+    for c in chunks {
+        for (m, v) in lanes.iter_mut().zip(c) {
+            let a = v.abs();
+            *m = if a < f32::INFINITY && a > *m { a } else { *m };
+        }
+    }
+    for (m, v) in lanes.iter_mut().zip(rest) {
+        let a = v.abs();
+        *m = if a < f32::INFINITY && a > *m { a } else { *m };
+    }
+    lanes.into_iter().fold(0.0f32, f32::max)
 }
 
 /// Peak-normalizes to `target_db` dBFS, either all channels together or each on its own.
@@ -110,8 +131,11 @@ pub fn remove_dc(ch: &mut [Vec<f32>]) {
         if c.is_empty() {
             continue;
         }
-        let mean = c.iter().filter(|v| v.is_finite()).map(|&v| f64::from(v)).sum::<f64>() / c.len() as f64;
-        let m = mean as f32;
+        let (sum, n) = c.iter().filter(|v| v.is_finite()).fold((0.0f64, 0usize), |(s, n), &v| (s + f64::from(v), n + 1));
+        if n == 0 {
+            continue;
+        }
+        let m = (sum / n as f64) as f32;
         c.iter_mut().for_each(|s| *s -= m);
     }
 }
@@ -229,6 +253,13 @@ fn resample_ratio(ch: &[Vec<f32>], ratio: f64, out_len: usize) -> Vec<Vec<f32>> 
 /// Most kernel weights a [`Polyphase`] bank may hold (16 MiB of f32).
 const MAX_POLYPHASE_WEIGHTS: usize = 1 << 22;
 
+/// Output samples a [`Polyphase`] bank computes at once.
+const LANES: usize = 16;
+
+/// Most weights a bank may hold for computing [`LANES`] outputs at once (4 MiB of f32). Of the
+/// common rates, 192 to 44.1 kHz needs the most, about four fifths of it.
+const MAX_LANE_WEIGHTS: usize = 1 << 20;
+
 /// The windowed-sinc kernel of [`resample_channel`] precomputed for every phase of a rational
 /// rate change `from` → `to` (reduced to `step` / `phases`). Output sample `n` reads input time
 /// `n * step / phases`: whole part `i`, phase `p`. Its taps are input samples `i + first ..`, one
@@ -243,6 +274,11 @@ struct Polyphase {
     taps: usize,
     /// `phases * taps` weights, phase-major.
     weights: Vec<f32>,
+    /// The same weights laid out for [`LANES`] outputs in a row: for each run of outputs, `lane_taps`
+    /// input samples from the first output's first tap on, each with its weight in every output (0
+    /// where it is none of its taps). Empty when it would be too large.
+    lanes: Vec<[f32; LANES]>,
+    lane_taps: usize,
 }
 
 impl Polyphase {
@@ -266,29 +302,94 @@ impl Polyphase {
                 weights.push(if d.abs() <= hw { table.at(d) } else { 0.0 });
             }
         }
-        Some(Polyphase { phases, step, first, taps, weights })
+        let mut bank = Polyphase { phases, step, first, taps, weights, lanes: Vec::new(), lane_taps: 0 };
+        bank.lay_out_lanes();
+        Some(bank)
     }
 
-    fn run(&self, x: &[f32], out_len: usize) -> Vec<f32> {
-        let len = x.len() as i64;
-        let mut out = Vec::with_capacity(out_len);
-        for n in 0..out_len as u64 {
-            let Some(pos) = n.checked_mul(self.step) else { break };
-            let (i, p) = ((pos / self.phases) as i64, (pos % self.phases) as usize);
-            let w = self.weights.get(p * self.taps..(p + 1) * self.taps).unwrap_or_default();
-            let start = i + self.first;
-            let acc = match usize::try_from(start).ok().and_then(|s| x.get(s..s + self.taps)) {
-                // Inside the signal: a plain dot product.
-                Some(xs) => xs.iter().zip(w).fold(0.0f32, |a, (v, k)| a + v * k),
-                // At the edges, taps outside the signal are skipped, as `resample_channel` does.
-                None => (0..self.taps as i64)
-                    .filter(|k| (0..len).contains(&(start + k)))
-                    .fold(0.0f32, |a, k| a + x.get((start + k) as usize).copied().unwrap_or(0.0) * w.get(k as usize).copied().unwrap_or(0.0)),
-            };
-            out.push(acc);
+    /// Where output `n` reads: the input sample its first tap is at, and its weights.
+    fn taps_of(&self, n: u64) -> Option<(i64, &[f32])> {
+        let pos = n.checked_mul(self.step)?;
+        let p = usize::try_from(pos % self.phases).ok()? * self.taps;
+        Some((i64::try_from(pos / self.phases).ok()? + self.first, self.weights.get(p..p + self.taps)?))
+    }
+
+    /// Runs of [`LANES`] outputs until the phases repeat.
+    fn runs(&self) -> u64 {
+        self.phases / u64::from(gcd(self.phases as u32, LANES as u32))
+    }
+
+    fn lay_out_lanes(&mut self) {
+        let lanes = LANES as u64;
+        // The last output of a run starts at most this many samples after the first.
+        let shift = ((lanes - 1) * self.step).div_ceil(self.phases) as usize;
+        let (taps, runs) = (self.taps + shift, self.runs() as usize);
+        if runs.saturating_mul(taps).saturating_mul(LANES) > MAX_LANE_WEIGHTS {
+            return;
         }
-        out.resize(out_len, 0.0);
-        out
+        let mut laid = vec![[0.0; LANES]; runs * taps];
+        for (run, rows) in laid.chunks_exact_mut(taps).enumerate() {
+            let n = run as u64 * lanes;
+            let Some((from, _)) = self.taps_of(n) else { return };
+            for lane in 0..LANES {
+                let Some((start, weights)) = self.taps_of(n + lane as u64) else { return };
+                for (row, w) in rows.iter_mut().skip((start - from) as usize).zip(weights) {
+                    row[lane] = *w;
+                }
+            }
+        }
+        (self.lanes, self.lane_taps) = (laid, taps);
+    }
+
+    /// Output sample `n` of a signal of which `x` holds the samples from `base` on. Taps outside
+    /// `x` are skipped, as `resample_channel` does.
+    fn one(&self, x: &[f32], base: u64, n: u64) -> f32 {
+        let Some((start, w)) = self.taps_of(n) else { return 0.0 };
+        let held = start - i64::try_from(base).unwrap_or(i64::MAX);
+        match usize::try_from(held).ok().and_then(|s| x.get(s..s.checked_add(self.taps)?)) {
+            // Inside the signal: a plain dot product.
+            Some(xs) => xs.iter().zip(w).fold(0.0f32, |a, (v, k)| a + v * k),
+            None => {
+                let first = usize::try_from(held.saturating_neg()).unwrap_or(0);
+                let xs = x.get(usize::try_from(held).unwrap_or(0)..).unwrap_or_default();
+                w.iter().skip(first).zip(xs).fold(0.0f32, |a, (k, v)| a + v * k)
+            }
+        }
+    }
+
+    /// The [`LANES`] output samples from `n` on, a multiple of [`LANES`], when `x` (from sample
+    /// `base` on) holds all they read. Each is summed in the order [`one`](Self::one) does and the
+    /// weights added are 0, so it is the same sample to the bit.
+    fn run_of(&self, x: &[f32], base: u64, n: u64) -> Option<[f32; LANES]> {
+        let run = usize::try_from(n / LANES as u64 % self.runs()).ok()? * self.lane_taps;
+        let rows = self.lanes.get(run..run + self.lane_taps).filter(|r| !r.is_empty())?;
+        let from = usize::try_from(u64::try_from(self.taps_of(n)?.0).ok()?.checked_sub(base)?).ok()?;
+        let xs = x.get(from..from.checked_add(self.lane_taps)?)?;
+        let mut acc = [0.0f32; LANES];
+        for (v, row) in xs.iter().zip(rows) {
+            for (a, w) in acc.iter_mut().zip(row) {
+                *a += v * w;
+            }
+        }
+        // A sample that is no number, or infinite, would reach outputs it is no tap of.
+        acc.iter().all(|a| a.is_finite()).then_some(acc)
+    }
+
+    /// The output samples `out` of a signal of which `x` holds the samples from `base` on.
+    fn fill(&self, x: &[f32], base: u64, out: Range<u64>) -> Vec<f32> {
+        let mut done = Vec::with_capacity(usize::try_from(out.end.saturating_sub(out.start)).unwrap_or(0));
+        let mut n = out.start;
+        while n < out.end {
+            let whole = n.is_multiple_of(LANES as u64) && out.end - n >= LANES as u64;
+            if let Some(run) = whole.then(|| self.run_of(x, base, n)).flatten() {
+                done.extend_from_slice(&run);
+                n += LANES as u64;
+            } else {
+                done.push(self.one(x, base, n));
+                n += 1;
+            }
+        }
+        done
     }
 }
 
@@ -297,6 +398,23 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
         (a, b) = (b, a % b);
     }
     a.max(1)
+}
+
+/// `len` samples at `from` Hz counted at `to` Hz, to the nearest sample (half upward), uncapped.
+/// In integers: a float product can put an exact half just below it and round it down.
+pub fn converted_len(len: u64, from: u32, to: u32) -> u64 {
+    let from = u128::from(from.max(1));
+    let rounded = (u128::from(len) * u128::from(to) + from / 2) / from;
+    u64::try_from(rounded).unwrap_or(u64::MAX)
+}
+
+/// The number of samples [`resample`] gives for `len` samples converted from `from` to `to` Hz,
+/// so a caller can lay out converted audio before converting it.
+pub fn resampled_len(len: usize, from: u32, to: u32) -> usize {
+    if from == 0 || to == 0 || from == to {
+        return len;
+    }
+    usize::try_from(converted_len(len as u64, from, to)).unwrap_or(usize::MAX).min(MAX_OFFLINE_SAMPLES)
 }
 
 /// High-quality windowed-sinc sample-rate conversion from `from` Hz to `to` Hz.
@@ -310,17 +428,256 @@ pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
     let bank = Polyphase::new(from, to, &table);
     ch.iter()
         .map(|c| {
-            let out_len = ((c.len() as f64 * ratio).round() as usize).min(MAX_OFFLINE_SAMPLES);
+            let out_len = resampled_len(c.len(), from, to);
             match &bank {
-                Some(b) => b.run(c, out_len),
+                Some(b) => b.fill(c, 0, 0..out_len as u64),
                 None => resample_channel(c, ratio, out_len, &table),
             }
         })
         .collect()
 }
 
+/// [`resample`] for an impulse response, which keeps its level against the sound it is played on. A single sample is a
+/// short wave at another rate, and half of that comes before it. A response that opens with its direct sound would lose
+/// that half, and with it 2.5 dB of the direct sound at twice the rate. A reverb can't play it earlier, so it is added to
+/// the first sample.
+pub(crate) fn resample_response(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
+    if from == 0 || to == 0 || from == to {
+        return ch.to_vec();
+    }
+    // Silence in front, longer than the kernel reaches and a whole number of samples at both rates.
+    let common = gcd(from, to);
+    let (step, step_out) = ((from / common) as usize, (to / common) as usize);
+    let steps = (64 * from.div_ceil(to) as usize).div_ceil(step);
+    let padded: Vec<Vec<f32>> = ch.iter().map(|c| [&vec![0.0; steps * step], c.as_slice()].concat()).collect();
+    let mut out = resample(&padded, from, to);
+    for c in &mut out {
+        let early: f32 = c.drain(..(steps * step_out).min(c.len())).sum();
+        if let Some(first) = c.first_mut() {
+            *first += early;
+        }
+    }
+    out
+}
+
+/// The kernel a [`StreamResampler`] applies.
+enum StreamKernel {
+    /// The rates are equal (or one is 0, as [`resample`] treats it): samples pass through.
+    Same,
+    Bank(Polyphase),
+    Table {
+        table: SincTable,
+        ratio: f64,
+    },
+}
+
+impl StreamKernel {
+    fn new(from: u32, to: u32) -> StreamKernel {
+        if from == 0 || to == 0 || from == to {
+            return StreamKernel::Same;
+        }
+        let ratio = f64::from(to) / f64::from(from);
+        let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
+        let table = SincTable::new(cutoff);
+        match Polyphase::new(from, to, &table) {
+            Some(bank) => StreamKernel::Bank(bank),
+            None => StreamKernel::Table { table, ratio },
+        }
+    }
+
+    /// The span of input output `n` reads: (first, last) absolute indices.
+    fn span(&self, n: u64) -> Option<(i64, i64)> {
+        match self {
+            StreamKernel::Same => None,
+            StreamKernel::Bank(b) => b.taps_of(n).map(|(first, w)| (first, first + w.len() as i64 - 1)),
+            StreamKernel::Table { table, ratio } => {
+                let t = n as f64 / ratio;
+                Some(((t - table.half_width).ceil().max(0.0) as i64, (t + table.half_width).floor() as i64))
+            }
+        }
+    }
+
+    /// The output samples `out` of a signal of which `x` holds the samples from `base` on, silence
+    /// outside them. Each sums its taps in the order [`resample`] does.
+    fn fill(&self, x: &[f32], base: u64, out: Range<u64>) -> Vec<f32> {
+        match self {
+            StreamKernel::Same => Vec::new(),
+            StreamKernel::Bank(b) => b.fill(x, base, out),
+            StreamKernel::Table { table, ratio } => {
+                let base = i64::try_from(base).unwrap_or(i64::MAX);
+                let end = base.saturating_add(x.len() as i64);
+                let one = |n: u64| {
+                    let (lo, hi) = self.span(n).unwrap_or((0, -1));
+                    let (t, lo) = (n as f64 / ratio, lo.max(base));
+                    let xs = x.get((lo - base) as usize..).unwrap_or_default();
+                    xs.iter().zip(lo..=hi.min(end - 1)).fold(0.0f32, |a, (v, j)| a + v * table.at(t - j as f64))
+                };
+                out.map(one).collect()
+            }
+        }
+    }
+}
+
+/// [`resample`] for audio that arrives in blocks, such as a long file decoded a block at a time:
+/// it keeps only the input the kernel still needs, so converting any length takes a few thousand
+/// samples of memory. Fed the same audio, it gives the same samples as [`resample`] does for the
+/// whole buffer, except that the output is not capped at [`MAX_OFFLINE_SAMPLES`].
+pub struct StreamResampler {
+    from: u32,
+    to: u32,
+    kernel: StreamKernel,
+    /// Per channel, the input from absolute sample `base` on.
+    buf: Vec<Vec<f32>>,
+    base: u64,
+    received: u64,
+    next_out: u64,
+}
+
+impl StreamResampler {
+    /// Converts `channels` channels from `from` Hz to `to` Hz.
+    pub fn new(channels: usize, from: u32, to: u32) -> StreamResampler {
+        StreamResampler { from, to, kernel: StreamKernel::new(from, to), buf: vec![Vec::new(); channels], base: 0, received: 0, next_out: 0 }
+    }
+
+    /// Adds the next block of input (one slice per channel; a missing channel reads as silence,
+    /// extra ones are ignored) and returns the output it completes.
+    pub fn push(&mut self, block: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let frames = block.iter().take(self.buf.len()).map(Vec::len).max().unwrap_or(0);
+        if let StreamKernel::Same = self.kernel {
+            self.received = self.received.saturating_add(frames as u64);
+            return (0..self.buf.len()).map(|c| fit(block.get(c).map_or(&[][..], Vec::as_slice), frames)).collect();
+        }
+        for (c, b) in self.buf.iter_mut().enumerate() {
+            b.extend_from_slice(&fit(block.get(c).map_or(&[][..], Vec::as_slice), frames));
+        }
+        self.received = self.received.saturating_add(frames as u64);
+        self.produce(false)
+    }
+
+    /// Ends the input and returns the rest of the output, so the whole holds as many samples as
+    /// [`resampled_len`] gives for the input, without its cap.
+    pub fn finish(&mut self) -> Vec<Vec<f32>> {
+        if let StreamKernel::Same = self.kernel {
+            return vec![Vec::new(); self.buf.len()];
+        }
+        self.produce(true)
+    }
+
+    /// Output samples in all for the input so far.
+    fn total_out(&self) -> u64 {
+        converted_len(self.received, self.from, self.to)
+    }
+
+    fn produce(&mut self, last: bool) -> Vec<Vec<f32>> {
+        // Never past the length a whole-buffer conversion of the input so far gives: that only
+        // grows as input arrives, so output held back here comes with later input or at the end.
+        let mut end = self.total_out().max(self.next_out);
+        if !last {
+            // Each output reads no less far than the one before it.
+            let received = i64::try_from(self.received).unwrap_or(i64::MAX);
+            let mut first = self.next_out;
+            while first < end {
+                let mid = first + (end - first) / 2;
+                if self.kernel.span(mid).is_some_and(|(_, hi)| hi < received) { first = mid + 1 } else { end = mid }
+            }
+        }
+        let out = self.buf.iter().map(|x| self.kernel.fill(x, self.base, self.next_out..end)).collect();
+        self.next_out = end;
+        // Drop the input no later output reads.
+        if let Some((lo, _)) = self.kernel.span(self.next_out) {
+            let keep_from = u64::try_from(lo.max(0)).unwrap_or(0).min(self.received);
+            if keep_from > self.base {
+                let drop = usize::try_from(keep_from - self.base).unwrap_or(usize::MAX);
+                for b in &mut self.buf {
+                    b.drain(..drop.min(b.len()));
+                }
+                self.base = keep_from;
+            }
+        }
+        out
+    }
+}
+
+/// `x` cut or padded with silence to `frames` samples.
+fn fit(x: &[f32], frames: usize) -> Vec<f32> {
+    let mut v = x.get(..frames).unwrap_or(x).to_vec();
+    v.resize(frames, 0.0);
+    v
+}
+
 // ---------------------------------------------------------------------------------------------
 // Time stretch (WSOLA) and pitch shift
+
+/// Start position in the guide signal whose `hop` samples best match the natural continuation at
+/// `natural`, searched within `tol` of `nominal` (coarse stride 4, then refined +-3).
+fn best_start(g: &impl Fn(i64) -> f32, nominal: i64, natural: i64, tol: i64, hop: usize) -> i64 {
+    // Similarity of candidate start `p` with the natural continuation (stride 2).
+    let score = |p: i64| -> f32 {
+        let (mut xy, mut yy) = (0.0f32, 1e-9f32);
+        let mut i = 0i64;
+        while i < hop as i64 {
+            let a = g(natural + i);
+            let b = g(p + i);
+            xy += a * b;
+            yy += b * b;
+            i += 2;
+        }
+        xy / yy.sqrt()
+    };
+    let lo = (nominal - tol).max(0);
+    let hi = nominal + tol;
+    let mut best = nominal.max(0);
+    let mut best_s = f32::NEG_INFINITY;
+    let mut p = lo;
+    while p <= hi {
+        let s = score(p);
+        if s > best_s {
+            best_s = s;
+            best = p;
+        }
+        p += 4;
+    }
+    let (rlo, rhi) = ((best - 3).max(lo), (best + 3).min(hi));
+    for p in rlo..=rhi {
+        let s = score(p);
+        if s > best_s {
+            best_s = s;
+            best = p;
+        }
+    }
+    best
+}
+
+/// Add one windowed frame of every channel, read from `at.0`, into `out` at `at.1`, and the window
+/// into `wsum`.
+fn overlap_add(ch: &[Vec<f32>], out: &mut [Vec<f32>], wsum: &mut [f32], window: &[f32], at: (usize, usize)) {
+    let (in_pos, out_pos) = at;
+    for (c, o) in ch.iter().zip(out.iter_mut()) {
+        for (i, w) in window.iter().enumerate() {
+            let v = c.get(in_pos + i).copied().unwrap_or(0.0);
+            if let Some(d) = o.get_mut(out_pos + i) {
+                *d += v * w;
+            }
+        }
+    }
+    for (i, w) in window.iter().enumerate() {
+        if let Some(d) = wsum.get_mut(out_pos + i) {
+            *d += w;
+        }
+    }
+}
+
+/// Divide out the accumulated window weights and cut each channel to `out_len`.
+fn normalise(out: &mut [Vec<f32>], wsum: &[f32], out_len: usize) {
+    for o in out.iter_mut() {
+        for (s, w) in o.iter_mut().zip(wsum) {
+            if *w > 1e-3 {
+                *s /= w;
+            }
+        }
+        o.truncate(out_len);
+    }
+}
 
 /// Pitch-preserving time stretch by WSOLA (waveform-similarity overlap-add).
 /// `ratio` = output length / input length, clamped to 0.1 ..= 10. All channels share the same
@@ -354,72 +711,12 @@ pub fn time_stretch(ch: &[Vec<f32>], ratio: f64, sample_rate: f32) -> Vec<Vec<f3
         if out_pos >= out_len {
             break;
         }
-        let in_pos = if k == 0 {
-            0
-        } else {
-            let nominal = (out_pos as f64 / ratio).round() as i64;
-            let natural = prev_in + hop as i64;
-            // Similarity of candidate start `p` with the natural continuation (stride 2).
-            let score = |p: i64| -> f32 {
-                let (mut xy, mut yy) = (0.0f32, 1e-9f32);
-                let mut i = 0i64;
-                while i < hop as i64 {
-                    let a = g(natural + i);
-                    let b = g(p + i);
-                    xy += a * b;
-                    yy += b * b;
-                    i += 2;
-                }
-                xy / yy.sqrt()
-            };
-            let lo = (nominal - tol).max(0);
-            let hi = nominal + tol;
-            let mut best = nominal.max(0);
-            let mut best_s = f32::NEG_INFINITY;
-            let mut p = lo;
-            while p <= hi {
-                let s = score(p);
-                if s > best_s {
-                    best_s = s;
-                    best = p;
-                }
-                p += 4;
-            }
-            let (rlo, rhi) = ((best - 3).max(lo), (best + 3).min(hi));
-            for p in rlo..=rhi {
-                let s = score(p);
-                if s > best_s {
-                    best_s = s;
-                    best = p;
-                }
-            }
-            best
-        };
-        for (c, o) in ch.iter().zip(out.iter_mut()) {
-            for (i, w) in window.iter().enumerate() {
-                let src = in_pos as usize + i;
-                let v = c.get(src).copied().unwrap_or(0.0);
-                if let Some(d) = o.get_mut(out_pos + i) {
-                    *d += v * w;
-                }
-            }
-        }
-        for (i, w) in window.iter().enumerate() {
-            if let Some(d) = wsum.get_mut(out_pos + i) {
-                *d += w;
-            }
-        }
+        let in_pos = if k == 0 { 0 } else { best_start(&g, (out_pos as f64 / ratio).round() as i64, prev_in + hop as i64, tol, hop) };
+        overlap_add(ch, &mut out, &mut wsum, &window, (in_pos as usize, out_pos));
         prev_in = in_pos;
         k += 1;
     }
-    for o in out.iter_mut() {
-        for (s, w) in o.iter_mut().zip(&wsum) {
-            if *w > 1e-3 {
-                *s /= w;
-            }
-        }
-        o.truncate(out_len);
-    }
+    normalise(&mut out, &wsum, out_len);
     out
 }
 
@@ -450,6 +747,78 @@ pub fn pitch_shift(ch: &[Vec<f32>], semitones: f32, sample_rate: f32) -> Vec<Vec
         o.truncate(c.len());
     }
     out
+}
+
+/// Which way [`speed_ramp`] ramps the playback speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedRampChange {
+    /// From normal speed down to a complete stop.
+    SlowDown,
+    /// From a complete stop up to normal speed.
+    SpeedUp,
+}
+
+/// How much of the input [`speed_ramp`] plays, and how long the result is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedRampSelection {
+    /// The result is as long as the input. Two thirds of the input are played: the first two
+    /// thirds for Slow Down, the last two thirds for Speed Up, so each joins its neighbour
+    /// without a jump.
+    FitTo,
+    /// All of the input is played, and the result is 150 % of its length.
+    Extend,
+}
+
+/// Plays `ch` with the speed ramping between normal speed and a complete stop, so the pitch follows
+/// the speed. The speed is `1 - u²` for Slow Down and `1 - (1 - u)²` for Speed Up, where `u`
+/// runs from 0 to 1 over the result; both curves average 2/3 of normal speed. With `fades`, the
+/// gain follows the same curve: a fade-out for Slow Down and a fade-in for Speed Up. Every channel
+/// is read at the same positions, and a channel shorter than the others is silent past its end.
+pub fn speed_ramp(ch: &[Vec<f32>], change: SpeedRampChange, selection: SpeedRampSelection, fades: bool) -> Vec<Vec<f32>> {
+    let len = max_len(ch) as f64;
+    let (total, first, played) = match selection {
+        SpeedRampSelection::Extend => ((len * 1.5).round(), 0.0, len),
+        SpeedRampSelection::FitTo => {
+            let played = len * 2.0 / 3.0;
+            (len, if change == SpeedRampChange::SlowDown { 0.0 } else { len - played }, played)
+        }
+    };
+    let out_len = (total as usize).min(MAX_OFFLINE_SAMPLES);
+    let table = SincTable::new(0.97);
+    let hw = table.half_width;
+    // The fraction of the played input reached at `u`, and the speed there (0 to 1).
+    let at = |u: f64| -> (f64, f64) {
+        match change {
+            SpeedRampChange::SlowDown => ((3.0 * u - u * u * u) / 2.0, 1.0 - u * u),
+            SpeedRampChange::SpeedUp => {
+                let r = 1.0 - u;
+                (1.0 - (3.0 * r - r * r * r) / 2.0, 1.0 - r * r)
+            }
+        }
+    };
+    // The interpolation reads the first or last sample of the input for taps before or after it.
+    let last = (len as i64 - 1).max(0);
+    ch.iter()
+        .map(|x| {
+            (0..out_len)
+                .map(|n| {
+                    let (pos, speed) = at(n as f64 / total);
+                    let t = first + played * pos;
+                    let lo = (t - hw).ceil() as i64;
+                    let hi = (t + hw).floor() as i64;
+                    let mut acc = 0.0f32;
+                    let mut j = lo;
+                    while j <= hi {
+                        if let Some(&v) = x.get(j.clamp(0, last) as usize) {
+                            acc += v * table.at(t - j as f64);
+                        }
+                        j += 1;
+                    }
+                    if fades { acc * speed as f32 } else { acc }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -741,6 +1110,95 @@ pub fn peak_db(ch: &[Vec<f32>]) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn streamed_resampling_gives_the_samples_of_a_whole_buffer_conversion() {
+        let x: Vec<f32> = (0..9_001).map(|i| ((i as f32 * 0.013).sin() + (i as f32 * 0.31).cos()) * 0.4).collect();
+        let ch = vec![x.clone(), x.iter().map(|v| -v * 0.5).collect()];
+        // 44.1 → 48 kHz and 48 → 44.1 kHz take the polyphase bank; 44 101 → 96 000 Hz is too many
+        // phases for one and takes the table.
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (44_101, 96_000), (48_000, 48_000)] {
+            let whole = resample(&ch, from, to);
+            for chunk in [1, 37, 4_096, 20_000] {
+                let mut r = StreamResampler::new(2, from, to);
+                let mut got = vec![Vec::new(); 2];
+                for part in (0..x.len()).step_by(chunk) {
+                    let block: Vec<Vec<f32>> = ch.iter().map(|c| c[part..(part + chunk).min(c.len())].to_vec()).collect();
+                    for (g, o) in got.iter_mut().zip(r.push(&block)) {
+                        g.extend(o);
+                    }
+                }
+                for (g, o) in got.iter_mut().zip(r.finish()) {
+                    g.extend(o);
+                }
+                assert_eq!(got.len(), whole.len());
+                for (g, w) in got.iter().zip(&whole) {
+                    assert_eq!(g.len(), w.len(), "{from}->{to} in blocks of {chunk}");
+                    assert!(g.iter().zip(w).all(|(a, b)| (a - b).abs() <= 1e-6), "{from}->{to} in blocks of {chunk}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_exact_half_sample_gives_the_same_length_streamed_and_whole() {
+        // 24 000 × 8 001 / 48 000 = 4 000.5, which a float product puts just below the half.
+        let x = vec![0.25f32; 24_000];
+        let mut r = StreamResampler::new(1, 48_000, 8_001);
+        let mut got = r.push(std::slice::from_ref(&x)).remove(0);
+        got.extend(r.finish().remove(0));
+        assert_eq!(got.len(), resample(&[x], 48_000, 8_001)[0].len());
+    }
+
+    #[test]
+    fn streamed_resampling_ignores_channels_past_its_own() {
+        for (from, to) in [(48_000, 48_000), (44_100, 48_000)] {
+            let mut r = StreamResampler::new(1, from, to);
+            let mut got = r.push(&[vec![0.5; 2], vec![0.0; 100]]).remove(0);
+            got.extend(r.finish().remove(0));
+            assert_eq!(got.len(), resampled_len(2, from, to), "{from}->{to}");
+        }
+    }
+
+    #[test]
+    fn streamed_resampling_never_gives_more_than_a_whole_buffer_conversion() {
+        let x = vec![0.25f32; 3_203];
+        let mut r = StreamResampler::new(1, 1_000_000, 1);
+        let mut got = r.push(std::slice::from_ref(&x)).remove(0);
+        got.extend(r.finish().remove(0));
+        assert_eq!(got.len(), resample(&[x], 1_000_000, 1)[0].len());
+    }
+
+    #[test]
+    fn streamed_resampling_keeps_only_what_the_kernel_reads() {
+        let mut r = StreamResampler::new(1, 44_100, 48_000);
+        for _ in 0..200 {
+            r.push(&[vec![0.25; 4_096]]);
+        }
+        assert!(r.buf[0].len() < 2 * 4_096, "held {} samples", r.buf[0].len());
+    }
+
+    #[test]
+    fn outputs_computed_together_are_the_ones_computed_alone() {
+        let mut x: Vec<f32> = (0..5_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 8) as f32 / 8_388_608.0 - 1.0).collect();
+        // What is no number, or infinite, reaches only the outputs that read it.
+        x[1_500] = f32::NAN;
+        x[3_000] = f32::INFINITY;
+        x[4_000] = f32::MAX;
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (88_200, 48_000), (48_000, 192_000), (192_000, 48_000), (32_000, 44_100)] {
+            let StreamKernel::Bank(b) = StreamKernel::new(from, to) else { panic!("{from}->{to} has a bank") };
+            assert!(!b.lanes.is_empty(), "{from}->{to}");
+            for base in [0, 1, 777] {
+                let part = &x[base as usize..];
+                let out = 0..resampled_len(x.len(), from, to) as u64;
+                let runs = (0..out.end / LANES as u64).filter(|r| b.run_of(part, base, r * LANES as u64).is_some());
+                assert!(runs.count() > 0, "{from}->{to} from {base}: none computed together");
+                let together = b.fill(part, base, out.clone());
+                let alone = out.map(|n| b.one(part, base, n));
+                assert!(together.iter().map(|v| v.to_bits()).eq(alone.map(f32::to_bits)), "{from}->{to} from {base}");
+            }
+        }
+    }
+
     /// The polyphase bank gives what the per-tap kernel gives (it only moves where the weights
     /// are computed), at common rate pairs, both directions, and at the signal's edges.
     #[test]
@@ -754,7 +1212,7 @@ mod tests {
             let table = SincTable::new(cutoff);
             let reference = resample_channel(&x, ratio, out_len, &table);
             let bank = Polyphase::new(from, to, &table).expect("small common ratio");
-            let fast = bank.run(&x, out_len);
+            let fast = bank.fill(&x, 0, 0..out_len as u64);
             assert_eq!(fast.len(), reference.len(), "{from}->{to}");
             let worst = fast.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(worst < 1e-5, "{from}->{to}: worst difference {worst}");
@@ -764,7 +1222,7 @@ mod tests {
         let short = [0.5f32, -0.25, 0.75];
         let table = SincTable::new(0.97);
         let reference = resample_channel(&short, 48_000.0 / 44_100.0, 3, &table);
-        let fast = Polyphase::new(44_100, 48_000, &table).expect("bank").run(&short, 3);
+        let fast = Polyphase::new(44_100, 48_000, &table).expect("bank").fill(&short, 0, 0..3);
         assert!(fast.iter().zip(&reference).all(|(a, b)| (a - b).abs() < 1e-6), "{fast:?} {reference:?}");
         // Rates with no small common ratio fall back to the per-tap kernel.
         assert!(Polyphase::new(44_100, 96_001, &table).is_none());
@@ -788,5 +1246,15 @@ mod tests {
         assert_eq!(ch[0][99], 0.0);
         assert_eq!(ch[0][50], 1.0);
         fade(&mut ch, 1000, 1000, FadeShape::SCurve);
+    }
+
+    #[test]
+    fn remove_dc_ignores_non_finite_samples_in_the_mean() {
+        let mut ch = vec![vec![f32::NAN, 1.0, 1.0, 1.0]];
+        remove_dc(&mut ch);
+        assert!(ch[0][1..].iter().all(|x| x.abs() < 1e-6), "left over dc {:?}", ch[0]);
+        let mut all_bad = vec![vec![f32::NAN, f32::INFINITY]];
+        remove_dc(&mut all_bad);
+        assert!(all_bad[0][0].is_nan() && all_bad[0][1].is_infinite());
     }
 }

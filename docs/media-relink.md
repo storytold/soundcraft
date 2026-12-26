@@ -1,66 +1,18 @@
-# Relinking missing audio
+# Relink missing audio
 
-> **Last reviewed:** 2026-10-24 · **Last updated:** 2026-10-24 · **Change:** minor (current loader and Float32 headroom integration)
+On desktop, open **Window → Session Audio Health** and choose **Relink Audio…**
+beside a missing file. Browse to the original, confirm it is the right take and
+select **Relink Audio**. The session will depend on that file at its new location.
+Save the session to retain the link. Undo restores the previous missing references.
 
-The native app's **File > Session Audio Health** report offers **Relink Audio…** for clips whose
-source metadata exists but whose audio is not loaded. Select the original file with Browse or
-enter its path. A successful relink restores every clip and alternate take using that source;
-clip offsets, timeline positions, lengths, source channel count, sample rate and BWF time reference
-remain unchanged. Undo and Redo restore the previous media/path state.
-Audio Health refreshes after relink, Undo or Redo. Successfully creating, opening, closing or
-reverting a session discards an open relink dialog and its consent; failed commands and saves do not.
+SoundCraft checks the number of channels and the length at the session rate,
+using the session reader. A saved file digest must match. Without one, another
+take of the same duration and format can pass these checks. Confirm carefully.
+Matching missing sources with the same stored path, format dimensions and digest
+share the new link. Clips and their source offsets are unchanged. For recordings
+with an embedded Media Folder identity, use the existing Media Folder scan.
 
-Newly imported and saved sources carry an optional `pcm-sha256-v1:` identity. It is SHA-256 over
-exact decoded f32 sample bits in planar channel order, using explicit little-endian dimensions,
-lengths and sample bits. Imported media is compared at the source/session rate, using the same
-offline sample-rate conversion as import. Matching filenames, sizes or durations are insufficient.
-A known content mismatch cannot be accepted by the legacy confirmation option.
-
-Older session JSON may omit `audio_identity`. These sources still load normally when their
-metadata matches. Manual relinking requires an explicit **I have checked that this is the
-original audio** confirmation: matching metadata cannot establish content identity for a legacy
-source. Channel count, frame count and converted sample rate must still match. A successful
-confirmed relink adds an identity for subsequent saves and verification.
-
-The commands `media.relink` and its alias `source.relink` accept:
-
-```json
-{"source": 12, "path": "/absolute/path/original.wav", "allow_unverified": false}
-```
-
-They never open a dialog. An error leaves the document and undo history unchanged. Success
-returns `source`, canonical absolute `path`, `identity_verified`, and `legacy_confirmation`.
-Relinking rejects loaded sources, unknown source IDs, unsupported identity versions, nonregular
-files, files over 1 GiB, empty/corrupt audio, and excessive sample-rate conversion allocations.
-Configured automation read roots also apply to the selected path. Filesystem-path relinking is
-native only; the web command returns an explicit unsupported error.
-
-Save and bundle identities describe the actual encoded-and-decoded saved audio. The current
-Float32 WAV encoder preserves finite samples, including headroom above full scale, and maps
-NaN to zero; infinities become the corresponding endpoint. This feature preserves that codec
-behavior. PCM identity does not establish raw file-byte identity. Decoder or sample-rate conversion
-changes can cause conservative verification failures for an original file; a known mismatch
-still cannot be overridden. Session opening checks a stored identity and reports changed audio
-as unavailable rather than silently loading it.
-
-The background autosaver caches a numbered private audio copy and its encoded PCM identity for
-each source's audio buffer. Reusing that buffer for the same source reuses the same identity. Relinking to a confirmed
-existing file references that file and removes an obsolete private recovery copy through the
-existing cleanup path. The older `io::save_copy` helper compares encoded bytes before reusing a
-source-ID filename and chooses a free filename when bytes differ. Encoding, decoding and hashing
-run outside the audio callback and add save/import work; large-file performance needs separate
-measurement.
-
-This implements user-selected audio relinking. It does not search folders automatically, process
-a batch, repair missing source metadata, relink video/AAF/OMF, or recover an identity absent from
-the session metadata.
-The implementation uses SoundCraft's source/clip model and existing audio decoder and conversion
-paths.
-
-## Revision history
-
-| Date | Change | Summary |
-|---|---|---|
-| 2026-10-24 | minor | Preserve current Float32 headroom behavior and validate each shared bundle source against its own identity |
-| 2026-10-13 | minor | Rebased on the current loader and background autosaver; documented current Float32 WAV behavior |
-| 2026-10-12 | major | Created: user-selected missing-audio validation, legacy consent, identity persistence and document-lifecycle behavior |
+The native command is `media.relink`. Supply `source` (numeric ID) and `path`.
+A source without a saved digest requires `allow_unverified: true`. This cannot
+override a mismatched saved digest. Verification runs synchronously and can take
+time on large files.
