@@ -110,3 +110,44 @@ fn audio_health_opens_relink_and_browse_restores_media_without_stale_report() {
     assert!(h.state().engine.session().pool.contains(id));
     assert_eq!(h.state().audio_health_report.as_ref().unwrap().as_ref().unwrap()["issue_count"], 0);
 }
+
+#[test]
+fn recovery_clears_the_previous_choice_and_consent_even_when_source_ids_match() {
+    use soundcraft_engine::autosave::{Autosaver, leftovers};
+    let f = Fixture::new();
+    let (mut first, id) = app(&f.audio("first.wav", 0.25));
+    let (mut second, reused) = app(&f.audio("second.wav", 0.5));
+    assert_eq!(id, reused);
+    second.engine.session_mut().name = "Recovered take".into();
+    second.engine.session_mut().sources[0].path = "missing.wav".into();
+    let root = f.0.join("Recovery");
+    let writer = Autosaver::new(root.clone());
+    writer.write(second.engine.session_arc(), None, None);
+    writer.flush().unwrap();
+    drop(writer);
+    let left = leftovers(&root).pop().unwrap();
+
+    first.ui.show_audio_health = true;
+    let mut h = harness(first);
+    steps(&mut h);
+    h.get_by_label("Relink Audio…").click();
+    steps(&mut h);
+    h.get_by_label("Browse…").click();
+    steps(&mut h);
+    h.get_by_label("I have checked that this is the original audio").click();
+    steps(&mut h);
+    let current = h.state_mut();
+    // A refused recovery leaves the current document and its dialog intact.
+    current.engine.transport.recording = true;
+    current.recover(&left);
+    assert_eq!(current.dialogs.open_name(), Some("relink_audio"));
+    assert!(current.audio_health_report.is_some());
+    current.engine.transport.recording = false;
+    current.recover(&left);
+    assert_eq!(current.engine.session().name, "Recovered take");
+    assert_eq!(current.engine.session().sources[0].id, id);
+    assert!(current.dialogs.open.is_none());
+    assert!(current.audio_health_report.is_none());
+    enter(&mut h);
+    assert!(!h.state().engine.session().pool.contains(id));
+}
