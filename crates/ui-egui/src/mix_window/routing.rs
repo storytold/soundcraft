@@ -521,12 +521,13 @@ struct Reached {
 
 /// The tracks a pick reaches. The clicked track always takes the pick and comes first, as a new bus
 /// takes the format of the first track; the others follow in session order:
-/// - a hardware input goes to audio tracks and a bus to aux tracks, the kinds that play them;
+/// - a hardware input goes to audio tracks and selected aux tracks. A pick for all tracks
+///   leaves aux returns on their buses. A bus input goes to aux tracks;
 ///   "none" goes to both. An output also goes to instrument tracks, MIDI tracks that play an instrument
 ///   and routing folders. A folder's input stays: it is the bus its members play into, and another
 ///   would silence them;
 /// - a bus skips the tracks it would feed back into, directly or through other tracks;
-/// - inputs counting up go on from the clicked track to the audio tracks below it; those above keep theirs,
+/// - inputs counting up go on from the clicked track to the tracks below it that take the pick; those above keep theirs,
 ///   and so do those out of view, so that the next track in view gets the next input.
 fn route_targets(s: &Session, clicked: TrackId, reach: Reach, pick: Pick, value: &str, count_up: bool) -> Reached {
     let bus = s.bus_by_name(value).filter(|_| pick != Pick::HardwareInput);
@@ -551,7 +552,7 @@ fn targets(s: &Session, clicked: TrackId, reach: Reach, pick: Pick, count_up: bo
         }
         let takes = match t.kind {
             TrackKind::Audio => pick != Pick::BusInput,
-            TrackKind::Aux => pick != Pick::HardwareInput,
+            TrackKind::Aux => pick != Pick::HardwareInput || reach == Reach::Selected,
             TrackKind::Instrument | TrackKind::Folder => !input,
             TrackKind::Midi => !input && t.instrument.is_some(),
             TrackKind::Master | TrackKind::Vca | TrackKind::Video => false,
@@ -970,7 +971,7 @@ mod route_target_tests {
         let mut app = app();
         add(&mut app, "Echo", "aux");
         let all = |app: &SoundApp, clicked, input, value| reached(app, clicked, Reach::All, input, value, false).0;
-        assert_eq!(all(&app, "Gtr", true, "In 2"), ["Gtr", "Vox", "Bass"], "an aux doesn't play a hardware input");
+        assert_eq!(all(&app, "Gtr", true, "In 2"), ["Gtr", "Vox", "Bass"], "a pick for all tracks keeps the return's bus");
         assert_eq!(all(&app, "Echo", true, "Other"), ["Echo", "Verb"], "an audio track doesn't play a bus, so it keeps its input");
         assert_eq!(all(&app, "Gtr", true, "none"), ["Gtr", "Vox", "Verb", "Bass", "Echo"]);
         assert_eq!(all(&app, "Gtr", false, "main"), ["Gtr", "Vox", "Verb", "Keys", "Bass", "Echo"]);
@@ -1076,6 +1077,19 @@ mod route_target_tests {
             ["Verb", "Bass"],
             "the clicked track takes the pick, whatever is below it"
         );
+    }
+
+    #[test]
+    fn a_hardware_input_pick_reaches_another_selected_aux_but_leaves_other_returns_alone() {
+        let mut app = app();
+        add(&mut app, "Echo", "aux");
+        add(&mut app, "Room", "aux");
+        let ids = ["Verb", "Echo"].map(|n| app.engine.session().track_by_name(n).unwrap().id);
+        app.engine.session_mut().edit.selected_tracks = ids.to_vec();
+        let (names, r) = reached(&app, "Verb", Reach::Selected, true, "In 3", false);
+        assert_eq!(names, ["Verb", "Echo"]);
+        assert_eq!(r.unfit, 0);
+        assert_eq!(reached(&app, "Verb", Reach::All, true, "In 3", false).0, ["Verb", "Vox", "Gtr", "Bass"]);
     }
 
     #[test]
