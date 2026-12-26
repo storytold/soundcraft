@@ -854,8 +854,11 @@ pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: 
     if let (Err(verr), Err(aerr)) = (&movie.picture, &movie.audio) {
         return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})")));
     }
+    // The sound can start later than the picture, which starts at `at`.
+    let late = movie.picture.as_ref().map_or(0.0, |info| (info.audio_start * e.session().sample_rate.as_f64()).round());
+    let heard_at = at.saturating_add(late as Samples).min(soundcraft_time::MAX_POSITION);
     // Nothing after this fails, so a file the soundtrack was converted to is kept as soon as its clip is placed.
-    let audio = movie.audio.and_then(|d| place_decoded(e, &soundtrack_name(path), d, Some(path), None, at)).map(|(placed, file)| {
+    let audio = movie.audio.and_then(|d| place_decoded(e, &soundtrack_name(path), d, Some(path), None, heard_at)).map(|(placed, file)| {
         file.keep();
         placed
     });

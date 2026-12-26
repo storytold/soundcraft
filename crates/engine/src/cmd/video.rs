@@ -79,7 +79,7 @@ fn offset(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use crate::Engine;
     use serde_json::json;
-    use soundcraft_model::{ChannelFormat, Clip, ClipContent, SourceId, TrackKind, VideoSource};
+    use soundcraft_model::{ChannelFormat, Clip, ClipContent, Session, SourceId, TrackKind, VideoSource};
 
     fn video_engine() -> (Engine, soundcraft_model::TrackId) {
         let mut e = Engine::default();
@@ -386,6 +386,38 @@ mod tests {
         }
         let videos = e.session().videos.len();
         assert_eq!(videos, 2, "the sound of the last one has no picture");
+    }
+
+    /// Half a second after the picture in the session, too, whatever its rate; a file whose sound has no picture
+    /// beside it starts where it is imported.
+    #[test]
+    fn sound_that_starts_after_the_picture_is_placed_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sound = vec![[8_000i16; 2]; 24_480];
+        let file = |name: &str, movie: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, movie).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let movie = |late| soundcraft_video::synth::h264_mp4_with_late_sound(30, 10, &sound, late, 480).unwrap();
+        let (late, together) = (file("late.mp4", movie(500)), file("together.mp4", movie(0)));
+        let mut alone = movie(500);
+        let picture = alone.windows(4).position(|w| w == b"vide").unwrap();
+        alone[picture..picture + 4].copy_from_slice(b"meta");
+        let alone = file("alone.mp4", alone);
+        for rate in [48_000, 44_100] {
+            for (path, after) in [(&late, i64::from(rate) / 2), (&together, 0), (&alone, 0)] {
+                let mut e = Engine::new(Session::new("Movie", soundcraft_time::SampleRate::new(rate).unwrap()));
+                e.execute("file.import_video", &json!({"path": path, "at": 4_800})).unwrap();
+                let clips = |kind: TrackKind| -> Vec<(i64, i64)> {
+                    let tracks = e.session().tracks.iter().filter(|t| t.kind == kind);
+                    tracks.flat_map(|t| t.clips()).map(|c| (c.start, c.length)).collect()
+                };
+                assert_eq!(clips(TrackKind::Audio), [(4_800 + after, i64::from(rate) / 2)], "{path} at {rate} Hz");
+                let picture: Vec<i64> = clips(TrackKind::Video).iter().map(|c| c.0).collect();
+                assert_eq!(picture, if *path == alone { vec![] } else { vec![4_800] }, "{path}");
+            }
+        }
     }
 
     /// Without a folder to convert into, only a soundtrack that is too long is left out, with the reason.
