@@ -1583,6 +1583,18 @@ fn what_was_rendered_ahead_of_the_playhead_is_not_heard_after_a_stop() {
     tx.send(Cmd::Stop).unwrap();
     st.fill(&mut out, 1);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "{:?}", &out[..40]);
+
+    // Nor when a track is recorded and no input is heard.
+    let mut s = Session::clone(&st.session);
+    s.tracks.iter_mut().for_each(|t| t.mixer.input_monitor = false);
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 1);
+    assert!(out[200].abs() > 0.1, "the clip plays");
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 1);
+    assert!(out.iter().all(|x| x.abs() < 1e-6), "{:?}", &out[..40]);
 }
 
 #[test]
@@ -7017,6 +7029,8 @@ fn a_monitored_input_is_heard_past_the_end_of_a_tail() {
             delay.params.insert(name.into(), value);
         }
         s.tracks[0].mixer.inserts[0] = Some(delay);
+        // Its input isn't heard for that.
+        s.tracks[0].mixer.record_arm = true;
         let input = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let track = s.track_mut(input).unwrap();
         track.mixer.input = Route::Hardware("In 1".into());
@@ -7101,6 +7115,15 @@ fn a_tail_left_on_the_master_is_gone_when_monitoring_starts_again() {
     monitor(&st, false);
     silent_input(&mut st, 10);
     monitor(&st, true);
+    assert_eq!(silent_input(&mut st, 100), 0.0);
+
+    // Cut by hand while the input is still monitored.
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    silent_input(&mut st, 40);
+    tx.send(Cmd::Stop).unwrap();
+    silent_input(&mut st, 3_100);
+    assert!(silent_input(&mut st, 100) > 0.01);
+    tx.send(Cmd::CutTails).unwrap();
     assert_eq!(silent_input(&mut st, 100), 0.0);
 }
 

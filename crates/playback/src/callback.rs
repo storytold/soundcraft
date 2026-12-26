@@ -662,9 +662,9 @@ impl AudioState {
                         self.mix.release_auditions();
                     } else {
                         // What waits for the rate filter is the start of the tail, which jumps without it. Not when
-                        // something is heard live: that would come late.
+                        // something is recorded or heard live: that would come late.
                         let mut at = self.next;
-                        if !stopped || self.live {
+                        if !stopped || self.live || self.recording {
                             self.drop_waiting();
                             at = self.pos;
                         }
@@ -685,7 +685,9 @@ impl AudioState {
                     }
                 }
                 Cmd::CutTails => {
-                    if self.ring.take().is_some() {
+                    // Also what is left where something is heard live, past the longest tail.
+                    let left = std::mem::take(&mut self.tail_left) && !self.playing;
+                    if self.ring.take().is_some() || left {
                         self.drop_waiting();
                         self.mix.reset();
                     }

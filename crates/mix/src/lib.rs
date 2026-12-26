@@ -585,7 +585,14 @@ impl MixEngine {
     /// that nothing of the tail goes on in them. Auxes, folders and masters may carry both, and are left as they are.
     /// Never allocates.
     pub fn end_tail(&mut self, s: &Session) {
-        for t in s.tracks.iter().filter(|t| !matches!(t.kind, TrackKind::Aux | TrackKind::Folder | TrackKind::Master) && !midi_thru(t)) {
+        let armed_heard = monitors_armed_input(s);
+        let heard = |t: &soundcraft_model::Track| match t.kind {
+            TrackKind::Aux | TrackKind::Folder | TrackKind::Master => true,
+            // Record-enable alone doesn't make an input heard.
+            TrackKind::Audio => t.mixer.input_monitor || (t.mixer.record_arm && armed_heard),
+            _ => midi_thru(t),
+        };
+        for t in s.tracks.iter().filter(|t| !heard(t)) {
             if let Some(st) = self.strips.get_mut(&t.id).filter(|st| !st.listening && !st.live.auditioning()) {
                 st.reset();
             }
