@@ -25,6 +25,10 @@ impl Line {
         Line { channels: vec![vec![0.0; frames]; channels], kernel: LiveKernel::shared(), weights: vec![0.0; 2 * REACH], first: REACH, taps: 0 }
     }
 
+    pub(crate) fn width(&self) -> usize {
+        self.channels.len()
+    }
+
     /// Adds the first `n` frames of `block` after the `waiting` ones, and lets go of the first
     /// `played` of those. With none waiting the block starts something new (Play, a move of the
     /// playhead): what was played before is not in front of it.

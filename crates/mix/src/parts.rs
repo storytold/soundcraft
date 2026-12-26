@@ -11,13 +11,16 @@
 
 use super::clips::{ClipFx, clip_fx_modules};
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::lfe::LfeFeeds;
+use super::midi::sample_source;
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::strip::{BusBuf, DelayLine, PluginSlot, SlotRoom, Strip, strip_channels};
-use super::{MAX_CHANNELS, MixEngine, Overlaps, StripMeter, is_live, main_channels, waits_as_output};
-use soundcraft_model::{Bus, BusId, Insert, Session, Track, TrackId};
+use super::{MAX_CHANNELS, MixEngine, Overlaps, SampleSource, StripMeter, is_live, main_channels, waits_as_output};
+use soundcraft_model::{Bus, BusId, Insert, Session, SourceAudio, Track, TrackId};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::Arc;
 
 /// What [`MixEngine::ensure_synced`] tells one session structure from another by.
 pub(crate) type StructureKey = (usize, usize, usize);
@@ -55,6 +58,13 @@ pub struct Parts {
     /// Once placed (the flag): the ones they replaced.
     send_lines: Vec<(TrackId, Vec<DelayLine>, bool)>,
     larger: Option<Larger>,
+    /// The main mix for another main format.
+    main: Option<Vec<Vec<f32>>>,
+    /// Rooms for the LFE low-pass where a track's sends have none yet.
+    lfe: Vec<(TrackId, LfeFeeds)>,
+    /// What the instruments play their new samples from.
+    samples: Vec<(TrackId, Arc<SourceAudio>, Arc<dyn SampleSource>)>,
+    old_samples: Vec<Arc<dyn SampleSource>>,
     old_strips: Vec<Strip>,
     old_meters: Vec<StripMeter>,
     old_busses: Vec<BusBuf>,
@@ -130,6 +140,58 @@ impl Offered {
 
     pub(crate) fn strip(&mut self, t: TrackId) -> Option<(Strip, StripMeter)> {
         self.take(|p| &mut p.strips, |(track, ..)| *track == t).map(|(_, strip, meter)| (strip, meter))
+    }
+
+    pub(crate) fn sample(&mut self, t: TrackId, audio: &Arc<SourceAudio>) -> Option<Arc<dyn SampleSource>> {
+        self.take(|p| &mut p.samples, |(track, a, _)| *track == t && Arc::ptr_eq(a, audio)).map(|(.., source)| source)
+    }
+
+    pub(crate) fn hand_back_sample(&mut self, source: Option<Arc<dyn SampleSource>>) {
+        if let Some(source) = source {
+            keep(&mut self.offers, source, |p| &mut p.old_samples);
+        }
+    }
+
+    pub(crate) fn has_main(&self, ch: usize) -> bool {
+        self.offers.iter().any(|p| p.main.as_ref().is_some_and(|m| m.len() == ch))
+    }
+
+    /// Swaps in a main mix of `ch` channels, when one was made ahead.
+    pub(crate) fn main(&mut self, main: &mut Vec<Vec<f32>>, ch: usize) {
+        if let Some(made) = self.offers.iter_mut().rev().filter_map(|p| p.main.as_mut()).find(|m| m.len() == ch) {
+            std::mem::swap(main, made);
+        }
+    }
+
+    /// Also in the strips made for tracks that went and came back.
+    fn lfe_rooms(&mut self) -> impl Iterator<Item = (TrackId, &mut LfeFeeds)> {
+        self.offers.iter_mut().rev().flat_map(|p| {
+            let strips = p.strips.iter_mut().map(|(track, strip, _)| (*track, &mut strip.lfe));
+            strips.chain(p.lfe.iter_mut().map(|(track, room)| (*track, room)))
+        })
+    }
+
+    /// Room in `feeds` for the LFE low-pass on `sends` sends.
+    pub(crate) fn lfe(&mut self, t: TrackId, feeds: &mut LfeFeeds, sends: usize, max_block: usize) {
+        if feeds.has_room(sends) {
+            return;
+        }
+        for (_, room) in self.lfe_rooms().filter(|(track, _)| *track == t) {
+            feeds.move_to(room);
+        }
+        if !feeds.has_room(sends) {
+            self.made_here();
+            feeds.prepare(sends, max_block);
+        }
+    }
+
+    /// Puts every room for the LFE low-pass in its place, also when it is off again by now: the maker counts on it.
+    pub(crate) fn place_lfe(&mut self, strips: &mut HashMap<TrackId, Strip>) {
+        for (track, room) in self.lfe_rooms() {
+            if let Some(strip) = strips.get_mut(&track) {
+                strip.lfe.move_to(room);
+            }
+        }
     }
 
     pub(crate) fn width(&mut self, t: TrackId, ch: usize) -> Option<Strip> {
@@ -271,9 +333,8 @@ impl MixEngine {
         }
     }
 
-    /// How many main mixes, strips, plugins, clip effects, buses and processing orders this engine made itself (or, of clip
-    /// effects, dropped), because no offer had
-    /// them. In realtime use each is memory taken on the audio thread.
+    /// How many main mixes, strips, plugins, sample sources, clip effects, buses, processing orders and rooms for the
+    /// LFE low-pass this engine made itself (or, of clip effects, dropped), because no offer had them. In realtime use each is memory taken on the audio thread.
     pub fn parts_made_here(&self) -> usize {
         self.strips.values().fold(self.offered.made_here, |n, strip| n.wrapping_add(strip.clip_fx_made))
     }
@@ -290,6 +351,11 @@ pub struct PartsMaker {
     clip_fx: ClipEffects,
     /// Which sends of each track have room to wait.
     send_lines: HashMap<TrackId, Vec<bool>>,
+    main: usize,
+    /// How many sends each track has room for the LFE low-pass on.
+    lfe: HashMap<TrackId, usize>,
+    /// The audio each instrument's sample is, by its place: the engine holds it.
+    samples: HashMap<TrackId, usize>,
     room: Room,
 }
 
@@ -352,9 +418,11 @@ impl PartsMaker {
         self.slots.len()
     }
 
-    /// The engine may not have taken the last parts' larger tables: the next ones bring them again.
+    /// The engine may not have taken the last parts' larger tables and rooms for the LFE low-pass: the next ones bring
+    /// them again.
     pub fn forget_room(&mut self) {
         self.room = Room::default();
+        self.lfe.clear();
     }
 
     /// What an engine at `sample_rate` and blocks of `max_block` needs to go on to `s`, with the plugins the host made
@@ -374,6 +442,8 @@ impl PartsMaker {
         let outputs = Room::larger(self.room.outputs, s.outputs.len());
         // The structure doesn't tell in which slot a send is.
         let send_lines_stay = s.tracks.iter().all(|t| self.send_lines.get(&t.id).is_some_and(|had| had.iter().copied().eq(waiting_sends(t))));
+        let lfe = super::lfe_lowpass_hz(s) > 0.0;
+        let needs_lfe = |had: &PartsMaker, t: &Track| lfe && !t.inactive && had.lfe.get(&t.id).is_none_or(|sends| *sends < t.mixer.sends.len());
         if same_engine
             && key == self.key
             && clip_fx == self.clip_fx
@@ -381,6 +451,7 @@ impl PartsMaker {
             && outputs == self.room.outputs
             && hosted.is_empty()
             && unload.is_empty()
+            && !s.tracks.iter().any(|t| needs_lfe(self, t))
         {
             return None;
         }
@@ -390,7 +461,9 @@ impl PartsMaker {
         let (mut strips, mut slots, mut widths) = (Vec::new(), Vec::new(), Vec::new());
         let (mut new_clip_fx, mut send_lines) = (Vec::new(), Vec::new());
         let main_ch = main_channels(s);
-        let lfe = super::lfe_lowpass_hz(s) > 0.0;
+        now.main = main_ch;
+        let main = (had.main != main_ch).then(|| vec![vec![0.0; max_block]; main_ch]);
+        let (mut new_lfe, mut samples) = (Vec::new(), Vec::new());
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             now.tracks.insert(t.id, ch);
@@ -424,14 +497,33 @@ impl PartsMaker {
                 send_lines.push((t.id, made.collect(), false));
             }
             now.send_lines.insert(t.id, waits);
+            let made_lfe = needs_lfe(had, t).then(|| {
+                let mut feeds = LfeFeeds::new();
+                feeds.prepare(t.mixer.sends.len(), max_block);
+                feeds
+            });
+            if let Some(sends) = made_lfe.as_ref().map(|f| f.sends.len()).or_else(|| had.lfe.get(&t.id).copied().filter(|_| had_ch.is_some())) {
+                now.lfe.insert(t.id, sends);
+            }
+            let audio = t.instrument.as_ref().and_then(|i| i.sample).and_then(|id| s.pool.get(id));
+            if let Some(audio) = audio {
+                let place = Arc::as_ptr(audio) as usize;
+                now.samples.insert(t.id, place);
+                let same_plugin = had.slots.get(&(t.id, INSTRUMENT_SLOT)) == t.instrument.as_ref().map(|i| (i.plugin.clone(), ch.max(2))).as_ref();
+                if had.samples.get(&t.id) != Some(&place) || !same_plugin {
+                    samples.push((t.id, Arc::clone(audio), sample_source(audio)));
+                }
+            }
             if had_ch.is_none() {
                 let mut strip = Strip::new();
                 strip.make_room(ch, max_block);
                 strip.plugins.resize_with(t.mixer.inserts.len(), || None);
-                if lfe && !t.inactive {
-                    strip.lfe.prepare(t.mixer.sends.len(), max_block);
+                if let Some(feeds) = made_lfe {
+                    strip.lfe = feeds;
                 }
                 strips.push((t.id, strip, StripMeter::with_channels(ch)));
+            } else if let Some(feeds) = made_lfe {
+                new_lfe.push((t.id, feeds));
             }
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?, ch)));
             for (idx, ins, ch) in inserts.chain(t.instrument.as_ref().map(|x| (INSTRUMENT_SLOT, x, ch.max(2)))) {
@@ -471,6 +563,11 @@ impl PartsMaker {
             clip_fx_placed: false,
             send_lines,
             larger,
+            main,
+            lfe: new_lfe,
+            // An instrument can go, and another sample come for the same one.
+            old_samples: Vec::with_capacity(had.samples.len().saturating_add(samples.len())),
+            samples,
             old_strips: Vec::with_capacity(had.tracks.len()),
             old_meters: Vec::with_capacity(had.tracks.len()),
             old_busses: Vec::with_capacity(had.busses.len()),
@@ -508,7 +605,8 @@ impl Larger {
             adopt: HashMap::with_capacity(slots),
             work: Vec::with_capacity(tracks),
             solo_muted: Vec::with_capacity(tracks),
-            aux_fed: Vec::with_capacity(busses),
+            // One per aux at most, also for an aux whose bus is gone.
+            aux_fed: Vec::with_capacity(busses.max(tracks)),
             main_outputs: Vec::with_capacity(outputs),
             aux_fed_outputs: Vec::with_capacity(outputs),
             overlaps: Overlaps { spans: Vec::with_capacity(outputs), member: Vec::with_capacity(outputs) },

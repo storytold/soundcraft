@@ -735,7 +735,10 @@ impl MixEngine {
         let fmt = s.main_format();
         let resized = self.main.len() != main_ch;
         if resized {
-            self.main = vec![vec![0.0; self.max_block]; main_ch];
+            self.offered.main(&mut self.main, main_ch);
+            if self.main.len() != main_ch {
+                self.main = vec![vec![0.0; self.max_block]; main_ch];
+            }
         }
         if resized || fmt != self.main_fmt {
             // Another main format is another programme: what was measured no longer applies, and
@@ -753,7 +756,7 @@ impl MixEngine {
         self.start_values = true;
         let mb = self.max_block;
         let main_ch = main_channels(s);
-        if self.external && self.main.len() != main_ch {
+        if self.external && self.main.len() != main_ch && !self.offered.has_main(main_ch) {
             self.offered.made_here();
         }
         self.fit_main(s);
@@ -812,7 +815,7 @@ impl MixEngine {
                 strip.lfe.reset();
                 strip.forget_faders();
             } else if lfe_hz > 0.0 {
-                strip.lfe.prepare(t.mixer.sends.len(), mb);
+                cx.offered.lfe(t.id, &mut strip.lfe, t.mixer.sends.len(), mb);
             }
             // Room for the delays that line this strip up with the others, before a plugin asks for
             // any: the session's latency can then change in a playing block without allocating, and
@@ -862,12 +865,13 @@ impl MixEngine {
                 cx.retire(old);
                 strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
+                cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
                 strip.held.clear();
                 strip.chase = true;
             }
-            sync_sample(strip, want, s);
+            sync_sample(t.id, strip, want, s, cx.offered);
         }
         // Instances nobody claimed (the session changed again before they arrived).
         for (_, p) in cx.adopt.drain() {
@@ -938,6 +942,7 @@ impl MixEngine {
             }
             self.synced = key;
         }
+        self.offered.place_lfe(&mut self.strips);
         self.offered.place_clip_fx(s, &mut self.strips);
         if resynced {
             // Clip effects, like the inserts, are made for a number of channels.
@@ -1004,8 +1009,10 @@ impl MixEngine {
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
-            if self.lfe_lowpass_hz > 0.0 {
-                st.lfe.prepare(s.tracks.get(*i).map_or(0, |t| t.mixer.sends.len()), self.max_block);
+            if self.lfe_lowpass_hz > 0.0
+                && let Some(t) = s.tracks.get(*i)
+            {
+                self.offered.lfe(t.id, &mut st.lfe, t.mixer.sends.len(), self.max_block);
             }
         }
         let busses = std::mem::take(&mut self.busses);
@@ -1240,7 +1247,7 @@ impl MixEngine {
                 st.scratch.resize(self.max_block, 0.0);
             }
             if self.lfe_lowpass_hz > 0.0 {
-                st.lfe.prepare(t.mixer.sends.len(), self.max_block);
+                self.offered.lfe(t.id, &mut st.lfe, t.mixer.sends.len(), self.max_block);
             }
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
