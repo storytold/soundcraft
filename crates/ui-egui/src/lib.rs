@@ -837,8 +837,8 @@ pub struct SoundApp {
     pub extra: extra_windows::ExtraState,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
-    /// Bring the separate Mix window to the front on the next frame.
-    pub(crate) focus_mix: bool,
+    /// The window to bring to the front next, while Mix has a window of its own.
+    pub(crate) forward: Option<mix_window::Forward>,
     /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
     /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
@@ -846,6 +846,9 @@ pub struct SoundApp {
     pub(crate) video_window: video_window::SeparateState,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
+    /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells
+    /// the user Undo brings them back, which holds only while that move is still the next Undo.
+    song_start_warning_doc: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,

@@ -33,6 +33,7 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+use import::soundtrack_name;
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes,
     prepare_movie, relink_videos,
@@ -42,7 +43,6 @@ pub(crate) use import::{ImportLimit, WHOLE_READS};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, stamp_at_rate};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
-use import::{place_soundtrack, prepare_movie_bytes};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeEvent, add_midi_recording, add_midi_recording_from,
@@ -834,22 +834,21 @@ pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
     std::fs::rename(from, to).map_err(|err| EngineError::Io(format!("{}: {err}", from.display())))
 }
 
-/// Import a movie: a Video track clip spanning the picture (the movie is referenced by `path`,
-/// never copied) plus its audio on a new audio track when it has a usable audio stream. Fails
-/// only when the file has neither a readable picture nor audio.
-pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples) -> Result<Value> {
-    let rate = e.session().sample_rate.hz();
-    place_movie(e, path, prepare_movie_bytes(path, bytes, rate), at)
-}
-
-/// Place a movie prepared for this session's rate ([`prepare_movie`]) as [`import_video_bytes`] does.
+/// Place a movie prepared for this session's rate ([`prepare_movie`]): a Video track clip spanning
+/// the picture (the movie is referenced by `path`, never copied) plus its audio on a new audio
+/// track when it has a usable audio stream. Fails only when the file has neither a readable picture
+/// nor audio.
 pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: Samples) -> Result<Value> {
     let stem = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or("Video").to_string();
     // Nothing is placed for a file with neither picture nor audio.
     if let (Err(verr), Err(aerr)) = (&movie.picture, &movie.audio) {
         return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})")));
     }
-    let audio = movie.audio.and_then(|(info, audio)| place_soundtrack(e, path, &info, audio, at));
+    // Nothing after this fails, so a file the soundtrack was converted to is kept as soon as its clip is placed.
+    let audio = movie.audio.and_then(|d| place_decoded(e, &soundtrack_name(path), d, Some(path), None, at)).map(|(placed, file)| {
+        file.keep();
+        placed
+    });
     let info = match (movie.picture, &audio) {
         (Ok(info), _) => info,
         (Err(verr), Ok(a)) => {
@@ -2308,7 +2307,7 @@ type NewFiles = std::collections::HashMap<String, NewFile>;
 
 /// The audio written to a file, and the sources it was written for.
 struct NewFile {
-    /// False when writing it failed partway and it couldn't be removed.
+    /// False when the file couldn't be written whole, whether or not a part of it is still there.
     whole: bool,
     audio: Arc<SourceAudio>,
     sources: Vec<soundcraft_model::SourceId>,
@@ -2316,7 +2315,8 @@ struct NewFile {
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path. `given` gets each audio file as it is made, also one that could
-/// be neither finished nor removed, so a save that fails tells which names it used.
+/// be neither finished nor removed, so a save that fails tells which names it used. It also gets the files
+/// that went away and couldn't be written again.
 fn write_session(session: &Session, path: &str, overwrite: bool, given: &mut NewFiles) -> Result<(Session, usize, PathBuf)> {
     write_session_at(session, session_file(path), overwrite, given)
 }
@@ -2448,23 +2448,35 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         let named = |name: &str| names.get(&fold_case(name)).is_some_and(|by| by.iter().any(|i| !sources.contains(i)));
-        make_dir(&audio_dir)?;
         let ids: Vec<_> = sources.iter().filter_map(|&i| s.sources.get(i)).map(|src| src.id).collect();
         let mut made = |name: &str, whole: bool| {
             given.insert(format!("Audio Files/{name}"), NewFile { whole, audio: Arc::clone(audio), sources: ids.clone() });
         };
-        let (name, new) = match soundcraft_mix::streamed(audio) {
-            // A take played from disk (a long import, a long recording) can be larger than memory:
-            // it is copied a block at a time instead of decoded whole.
-            #[cfg(not(target_arch = "wasm32"))]
-            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), &named, &mut made)?,
-            _ => {
-                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-                let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-                let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-                store_wav(&audio_dir, stem, &bytes, &named, &mut made)?
+        let mut store = || {
+            make_dir(&audio_dir)?;
+            match soundcraft_mix::streamed(audio) {
+                // A take played from disk (a long import, a long recording) can be larger than memory:
+                // it is copied a block at a time instead of decoded whole.
+                #[cfg(not(target_arch = "wasm32"))]
+                Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), &named, &mut made),
+                _ => {
+                    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+                    let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+                    let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
+                    store_wav(&audio_dir, stem, &bytes, &named, &mut made)
+                }
             }
         };
+        let (name, new) = store().inspect_err(|_| {
+            // With the session's whole folder away, its files come back with it.
+            if crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
+                return;
+            }
+            // Its own file went away while the session was open, so for now only memory has this audio.
+            for path in sources.iter().filter_map(|&i| session::saved_here(session.sources.get(i)?, &dir)) {
+                given.insert(path, NewFile { whole: false, audio: Arc::clone(audio), sources: ids.clone() });
+            }
+        })?;
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -2821,7 +2833,7 @@ pub(crate) fn store_wav(
             Ok(mut f) => {
                 let done = f.write_all(bytes).and_then(|()| f.sync_all());
                 #[cfg(test)]
-                let done = done.and_then(|()| disk_still_there());
+                let done = done.and_then(|()| disk_takes_a_file());
                 if let Err(err) = done {
                     if remove_unfinished(&path).is_err() {
                         made(&name, false);
@@ -2923,7 +2935,7 @@ fn store_streamed(
         STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
         let done = write_streamed(f, st, rate);
         #[cfg(test)]
-        let done = done.and_then(|()| disk_still_there().map_err(|err| err.to_string()));
+        let done = done.and_then(|()| disk_takes_a_file().map_err(|err| err.to_string()));
         if let Err(err) = done {
             if remove_unfinished(&path).is_err() {
                 made(&name(k), false);
@@ -2996,6 +3008,8 @@ thread_local! {
     static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many more audio files saves on this thread finish before the disk goes away ([`DiskGoes`]).
     static DISK_GOES_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The disk is there, without room for another file ([`DiskGoes::full`]).
+    static DISK_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
     static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Names [`store_streamed`] on this thread leaves out of a folder's listing.
@@ -3013,13 +3027,25 @@ impl DiskGoes {
         DISK_GOES_AFTER.with(|n| n.set(Some(files)));
         DiskGoes
     }
+
+    /// It stays, with no room left: a file breaks off, and its part can be removed.
+    pub(crate) fn full() -> DiskGoes {
+        DISK_FULL.with(|full| full.set(true));
+        DiskGoes
+    }
 }
 
 #[cfg(test)]
 impl Drop for DiskGoes {
     fn drop(&mut self) {
         DISK_GOES_AFTER.with(|n| n.set(None));
+        DISK_FULL.with(|full| full.set(false));
     }
+}
+
+#[cfg(test)]
+fn disk_takes_a_file() -> std::io::Result<()> {
+    if DISK_FULL.with(std::cell::Cell::get) { Err(std::io::ErrorKind::StorageFull.into()) } else { disk_still_there() }
 }
 
 #[cfg(test)]

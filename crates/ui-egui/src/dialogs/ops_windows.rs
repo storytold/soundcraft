@@ -985,6 +985,69 @@ mod tests {
         assert_eq!([bpm(0), bpm(48_000), bpm(480_000)], [120.0, 60.0, 120.0]);
     }
 
+    /// Moving the song start back from the window says on the status line when changes went with the time, and only then.
+    #[test]
+    fn move_song_start_says_when_changes_went_with_the_time() {
+        use egui_kittest::kittest::Queryable;
+        for tempo_change in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
+            if tempo_change {
+                app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
+            }
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::point(0);
+            app.ops.time_op = "move song start".into();
+            app.ui.show_time_ops = true;
+            app.ui.status = String::new();
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| time_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.session().edit.value("song.start", -1.0), 0.0);
+            assert_eq!(h.state().ui.status.contains("Undo"), tempo_change, "{}", h.state().ui.status);
+            if tempo_change {
+                // Undo brings the changes back: the warning goes, and a status about something else stays.
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                h.state_mut().ui.status = "Something else".into();
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert_eq!(h.state().ui.status, "Something else");
+                // A later move that loses nothing clears the warning.
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                h.state_mut().ui.status = crate::localization::text(
+                    "The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.",
+                )
+                .into();
+                h.state_mut().run("event.move_song_start", json!({"to": 0})).unwrap();
+                assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+            }
+        }
+    }
+
+    /// The changes-lost note says Undo brings them back, so it goes once another edit is the next Undo, and a status
+    /// about something else stays.
+    #[test]
+    fn song_start_warning_goes_when_another_edit_follows_the_move() {
+        for later_edit in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
+            app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
+            app.run("event.move_song_start", json!({"to": 0})).unwrap();
+            assert!(app.ui.status.contains("Undo"), "{}", app.ui.status);
+            if later_edit {
+                app.run("event.tempo", json!({"bpm": 100, "at": 48_000})).unwrap();
+                assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            } else {
+                // Not an edit: the move is still the next Undo.
+                app.run("edit.select_all", json!({})).ok();
+                assert!(app.ui.status.contains("Undo"), "{}", app.ui.status);
+            }
+        }
+    }
+
     /// One control moved: only its property is submitted, so the command cannot overwrite the
     /// target's other Real-Time Properties with the form's values (#444).
     #[test]

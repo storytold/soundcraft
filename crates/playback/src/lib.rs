@@ -934,6 +934,13 @@ impl Player {
         side.editor_edits()
     }
 
+    /// Gives every open editor window its turn, where [`Self::idle`] leaves some for the next frame.
+    /// For just before the last [`Self::idle`] that counts, as when the instances are about to be
+    /// replaced; not for every frame, since slow windows hold SoundCraft up meanwhile.
+    pub fn service_every_window(&self) {
+        self.side().service_every_window();
+    }
+
     /// True when the plugin in this slot has an editor window. Handles without one (Audio Units,
     /// CLAP plugins) stay in the map so text can be read and the plugin serviced, and do not count.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
