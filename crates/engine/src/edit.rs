@@ -2750,6 +2750,8 @@ pub struct FadesMade {
 /// beyond the clip edge (its handle) allows. The crossfade covers the part of the selection both
 /// clips can play: it is shortened on a side whose clip has too little audio, and both clips fade
 /// over that one span. A boundary where neither clip has any is skipped and left as it is.
+/// Two clips that overlap already, as after a first run, keep their overlap when the selection covers it, and it
+/// grows as far as the selection and the handles allow.
 pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> FadesMade {
     let mut out = FadesMade::default();
     if range.is_empty() {
@@ -2782,12 +2784,16 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
     // Crossfades between adjacent clips whose boundary is inside the range.
     for i in 0..n.saturating_sub(1) {
         let (Some(a), Some(b)) = (pl.clips.get(i).cloned(), pl.clips.get(i + 1).cloned()) else { continue };
-        let boundary = a.end();
-        if b.start == boundary && range.start < boundary && range.end > boundary {
+        let butted = b.start == a.end() && range.start < b.start && range.end > b.start;
+        // A clip that lies inside the other is no neighbour. One that ends with it can be, which the fades tell.
+        let overlap = a.end() - b.start;
+        let neighbours = a.start < b.start && (a.end() < b.end() || a.end() == b.end() && a.fade_out.len > 0 && b.fade_in.len > 0);
+        let crossed = overlap > 0 && neighbours && range.start <= b.start && range.end >= a.end();
+        if butted || crossed {
             // `b` keeps starting after `a`: clips with the same start have no order between them, and
             // the crossfade could then be taken for its reverse.
-            let before = boundary - range.start.max(a.start + 1);
-            let after = range.end.min(b.end()) - boundary;
+            let before = b.start - range.start.max(a.start + 1);
+            let after = range.end.min(b.end()) - a.end();
             let a_handle = handles(&a).0;
             let b_handle = handles(&b).1;
             // Extend each clip into the other's territory using its handles, as far as it stays
@@ -2811,14 +2817,14 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             // Neither clip gets a plain fade at this boundary either: that would dip there.
             xfaded.push(a.id);
             xfaded.push(b.id);
-            if ext_a + ext_b == 0 {
+            let len = overlap + ext_a + ext_b;
+            if len == 0 {
                 out.skipped += 1;
                 continue;
             }
             if ext_a < after || ext_b < before {
                 out.shortened += 1;
             }
-            let len = ext_a + ext_b;
             if let Some(ca) = pl.clips.get_mut(i) {
                 ca.length += ext_a;
                 ca.fade_out = Fade { len: len.min(ca.length), shape, curvature: 0.0 };
@@ -2831,16 +2837,24 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             out.made += 1;
         }
     }
-    for c in pl.clips.iter_mut().filter(|c| !xfaded.contains(&c.id)) {
+    out.made += fade_edges(&mut pl.clips, range, shape, &xfaded);
+    out
+}
+
+/// A fade-in on each clip whose start is in `range`, a fade-out on each whose end is, but none on a clip that lies
+/// inside it or is in `except`. The number of fades made.
+pub(crate) fn fade_edges(clips: &mut [Clip], range: Range, shape: FadeShape, except: &[ClipId]) -> usize {
+    let mut made = 0;
+    for c in clips.iter_mut().filter(|c| !except.contains(&c.id)) {
         if range.start <= c.start && range.end > c.start && range.end < c.end() {
             c.fade_in = Fade { len: range.end - c.start, shape, curvature: 0.0 };
-            out.made += 1;
+            made += 1;
         } else if range.end >= c.end() && range.start > c.start && range.start < c.end() {
             c.fade_out = Fade { len: c.end() - range.start, shape, curvature: 0.0 };
-            out.made += 1;
+            made += 1;
         }
     }
-    out
+    made
 }
 
 /// Remove fades on clips touching `range`.

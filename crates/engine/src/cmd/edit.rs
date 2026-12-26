@@ -1332,8 +1332,9 @@ fn fade_to(e: &mut Engine, p: &Value, to_start: bool) -> Result<Value> {
                 .find(|c| c.range().contains(at))
                 .map(|c| if to_start { soundcraft_time::Range::new(c.start, at) } else { soundcraft_time::Range::new(at, c.end()) })
         });
-        if let Some(r) = range {
-            n += ops::create_fades(s, *t, r, FadeShape::EqualPower).made;
+        // Up to one edge of a clip: a crossfade there keeps its length.
+        if let (Some(r), Some(pl)) = (range, s.track_mut(*t).and_then(|t| t.playlist_mut())) {
+            n += ops::fade_edges(&mut pl.clips, r, FadeShape::EqualPower, &[]);
         }
     }
     Ok(json!({"fades": n}))
