@@ -2015,6 +2015,7 @@ impl SoundApp {
                     self.take_tail = None;
                     if let Some(p) = &self.player {
                         p.stop();
+                        p.cut_tails();
                         p.set_recording(false);
                         p.set_speed(1.0);
                         p.locate(self.engine.transport.position);

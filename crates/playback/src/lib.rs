@@ -34,6 +34,7 @@ pub mod latency;
 mod load;
 pub mod midi;
 pub mod record;
+mod ring_out;
 
 pub use devices::AudioConfig;
 pub use load::AudioLoad;
@@ -200,6 +201,8 @@ enum Cmd {
         looped: Option<Range>,
     },
     Stop,
+    /// Cut what rings on after a Stop.
+    CutTails,
     Locate(Samples),
     /// Auditions queued before this place in the audition queue never sound
     /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Play, Stop or Locate, which cancels them.
@@ -1173,7 +1176,14 @@ impl Player {
         let _ = self.tx.send(Cmd::Punch(punch));
     }
 
-    /// Stop. Auditions sent before this never sound after it, even when they reach the audio
+    /// Cut what still rings on after a Stop: what is played next is another programme.
+    pub fn cut_tails(&self) {
+        let mut side = self.side();
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::CutTails);
+    }
+
+    /// Stop. Reverbs, delays and released notes ring out; another Stop cuts them. Auditions sent before this never sound after it, even when they reach the audio
     /// thread in the same callback as the Stop. A preview ends too.
     pub fn stop(&self) {
         self.stop_preview();

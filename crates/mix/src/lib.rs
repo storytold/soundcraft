@@ -284,6 +284,11 @@ pub struct MixEngine {
     pub audition_lost: bool,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
+    /// The transport stopped a moment ago and what sounded rings out: with `monitor_only`, every
+    /// instrument renders too, so the notes it was told to let go of are heard to their end.
+    pub ringing: bool,
+    /// Signal generators on tracks make no sound: a stopped transport only rings out.
+    pub hush_generators: bool,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
     /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
     /// silent where they record with it off (see `punch`).
@@ -358,6 +363,14 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
 }
 
+/// Take `channels` from gain `from` to `to` over their first `frames` frames.
+pub fn fade(channels: &mut [Vec<f32>], from: f32, to: f32, frames: usize) {
+    let step = (to - from) / frames.max(1) as f32;
+    for c in channels {
+        c.iter_mut().take(frames).enumerate().for_each(|(i, x)| *x *= from + step * i as f32);
+    }
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
@@ -398,6 +411,8 @@ impl MixEngine {
             audition: Vec::new(),
             audition_lost: false,
             monitor_only: false,
+            ringing: false,
+            hush_generators: false,
             recording: false,
             punch: None,
             metronome: false,
@@ -543,6 +558,27 @@ impl MixEngine {
     pub fn clear_hardware_output(&mut self, frames: usize) {
         for channel in &mut self.physical {
             channel.iter_mut().take(frames).for_each(|sample| *sample = 0.0);
+        }
+    }
+
+    /// Take the output paths' channels from gain `from` to `to` over the block just rendered.
+    pub fn fade_hardware_output(&mut self, from: f32, to: f32, frames: usize) {
+        fade(&mut self.physical, from, to, frames);
+    }
+
+    /// The loudest sample of the block just rendered, in the main mix or on an output path.
+    pub fn output_peak(&self, frames: usize) -> f32 {
+        strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames))
+    }
+
+    /// Let go of the notes the editor auditions, and leave everything else sounding. Never allocates.
+    pub fn release_auditions(&mut self) {
+        for st in self.strips.values_mut().filter(|st| st.live.auditioning()) {
+            let reset = match &mut st.instrument {
+                Some(i) => st.live.drop_auditions(Some(i.plugin.as_mut())),
+                None => st.live.drop_auditions(None),
+            };
+            st.restore_controllers |= reset;
         }
     }
 
@@ -1032,7 +1068,7 @@ impl MixEngine {
         self.write_output(s, blk, out);
         // A reverb on an aux or a master rings on after the auditioned track itself is silent.
         if self.auditioning() {
-            let peak = strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames));
+            let peak = self.output_peak(frames);
             self.strips.values_mut().filter(|st| st.live.auditioning()).for_each(|st| st.live.hear(peak));
         }
     }
@@ -1074,6 +1110,8 @@ impl MixEngine {
             audition: &self.audition,
             audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
+            ringing: self.ringing,
+            hush_generators: self.hush_generators,
             recording: self.recording,
             armed_input,
         }

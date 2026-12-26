@@ -1543,8 +1543,8 @@ fn playback_on_a_device_at_another_rate_goes_on_to_its_last_frame() {
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 4800);
 }
 
-/// With nothing monitored, what the filter still holds at the end is not played: a converted file has no
-/// frames after its end either.
+/// With nothing monitored too: the end of the filter is heard, as in a converted file that goes on in silence,
+/// and nothing after it.
 #[test]
 fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
     let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
@@ -1559,7 +1559,8 @@ fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
     }
     // The clip of 0.5, centred under the -3 dB pan law.
     let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
-    let converted = soundcraft_dsp::offline::resample(&[vec![level; 4800]], 48_000, 44_100).remove(0);
+    let played = [level; 4800].into_iter().chain([0.0; BLOCK]).collect();
+    let converted = soundcraft_dsp::offline::resample(&[played], 48_000, 44_100).remove(0);
     for (n, (x, expected)) in out.iter().zip(&converted).enumerate() {
         assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
     }
@@ -6775,4 +6776,162 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     let last = side.last_publication().unwrap();
     let last = last.lock().unwrap();
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
+}
+
+/// Half a second of a loud tone through `inserts` (an id and its parameters each), playing.
+fn tone_through(inserts: &[(&str, &[(&str, f32)])]) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
+    use soundcraft_model::{ChannelFormat, Insert};
+    let tone: Vec<f32> = (0..24_000).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin()).collect();
+    audio_output_state_with(ChannelFormat::Stereo, vec![tone.clone(), tone], |s| {
+        for (slot, (id, params)) in s.tracks[0].mixer.inserts.iter_mut().zip(inserts) {
+            let mut insert = Insert::new(*id);
+            for (name, value) in *params {
+                insert.params.insert((*name).into(), *value);
+            }
+            *slot = Some(insert);
+        }
+    })
+}
+
+/// The loudest sample of each of the next `count` tenths of a second.
+fn tenths(st: &mut AudioState, count: usize) -> Vec<f32> {
+    (0..count)
+        .map(|_| {
+            let mut out = vec![0.0f32; 9_600];
+            out.chunks_mut(960).for_each(|c| st.fill(c, 2));
+            out.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+        })
+        .collect()
+}
+
+const PLATE: &[(&str, &[(&str, f32)])] = &[("plate_reverb", &[("mix", 100.0)])];
+
+#[test]
+fn a_reverb_rings_out_after_a_stop_and_then_the_engine_rests() {
+    let (mut st, tx) = tone_through(PLATE);
+    let playing = tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    let tail = tenths(&mut st, 5);
+    assert!(tail[0] > 0.3 * playing[2], "the tail goes on: {playing:?} then {tail:?}");
+    assert!(tail[4] < tail[0], "and dies away: {tail:?}");
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 14_400, "the playhead stands still");
+    assert!(!st.shared.playing.load(Ordering::Relaxed));
+    let rest = tenths(&mut st, 320);
+    assert!(rest[300..].iter().all(|x| *x == 0.0));
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    assert_eq!(tenths(&mut st, 3), second_pass(), "nothing of it is left in the next pass");
+}
+
+#[test]
+fn playing_while_a_tail_rings_starts_without_it() {
+    let (mut st, tx) = tone_through(PLATE);
+    tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    tenths(&mut st, 1);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    assert_eq!(tenths(&mut st, 3), second_pass());
+}
+
+/// What a second pass through [`PLATE`] sounds like when the first one's tail was cut.
+fn second_pass() -> Vec<f32> {
+    let (mut st, tx) = tone_through(PLATE);
+    tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::CutTails).unwrap();
+    tenths(&mut st, 1);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tenths(&mut st, 3)
+}
+
+#[test]
+fn a_tail_goes_on_when_the_playhead_is_moved_and_ends_at_another_stop_or_song() {
+    let (mut st, tx) = tone_through(PLATE);
+    tenths(&mut st, 3);
+    // As the app sends them when a loop recording is ended by a move: both Stops at once.
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Locate(0)).unwrap();
+    tx.send(Cmd::Stop).unwrap();
+    assert!(tenths(&mut st, 1)[0] > 0.01);
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 0);
+    tx.send(Cmd::Locate(96_000)).unwrap();
+    assert!(tenths(&mut st, 1)[0] > 0.01);
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 96_000);
+    tx.send(Cmd::Stop).unwrap();
+    assert_eq!(tenths(&mut st, 2), [0.0, 0.0]);
+
+    let (mut st, tx) = tone_through(PLATE);
+    tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::CutTails).unwrap();
+    assert_eq!(tenths(&mut st, 2), [0.0, 0.0]);
+}
+
+/// The app sees that playback ended by itself, and sends its Stop, some time after.
+#[test]
+fn a_tail_goes_on_past_the_end_of_playback_and_the_stop_that_follows() {
+    let (mut st, tx) = tone_through(PLATE);
+    tx.send(Cmd::Play { from: 0, end: Some(14_400), looped: None }).unwrap();
+    // Playback ends inside a callback, which goes on with the tail.
+    let mut out = vec![0.0f32; 2 * 16_000];
+    st.fill(&mut out, 2);
+    let quietest = out[2 * 14_400..].chunks(400).map(|c| c.iter().fold(0.0f32, |m, x| m.max(x.abs()))).fold(1.0f32, f32::min);
+    assert!(quietest > 0.01, "{quietest}");
+    let before = tenths(&mut st, 1)[0];
+    assert!(before > 0.01);
+    assert!(!st.shared.playing.load(Ordering::Relaxed));
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 14_400);
+    tx.send(Cmd::Stop).unwrap();
+    assert!(tenths(&mut st, 1)[0] > 0.2 * before);
+    tx.send(Cmd::Stop).unwrap();
+    assert_eq!(tenths(&mut st, 1), [0.0]);
+}
+
+#[test]
+fn a_slow_delay_repeats_after_a_stop_until_it_is_not_heard() {
+    let (mut st, tx) = tone_through(&[("mod_delay", &[("mix", 100.0), ("time", 2000.0), ("feedback", 30.0), ("depth", 0.0)])]);
+    tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    let tail = tenths(&mut st, 60);
+    let loudest = |from: usize| tail[from..from + 4].iter().fold(0.0f32, |m, x| m.max(*x));
+    assert!(tail[..15].iter().all(|x| *x < 1e-3), "silent before the first repeat: {tail:?}");
+    assert!(loudest(17) > 0.1, "{tail:?}");
+    assert!(loudest(37) > 0.02, "{tail:?}");
+}
+
+/// Neither ever gets quieter by itself.
+#[test]
+fn a_generator_stops_at_once_and_an_endless_sound_fades_out() {
+    let (mut st, tx) = tone_through(&[("signal_generator", &[])]);
+    assert!(tenths(&mut st, 2)[1] > 0.0);
+    tx.send(Cmd::Stop).unwrap();
+    assert_eq!(tenths(&mut st, 60), [0.0; 60]);
+
+    let mut ring = crate::ring_out::RingOut::new(0, false);
+    let mut gains = Vec::new();
+    while !ring.over {
+        gains.extend(ring.rendered(0.5, 480, 48_000.0, false));
+        assert!(gains.len() <= 50);
+    }
+    assert_eq!((gains.first().unwrap().0, gains.last().unwrap().1), (1.0, 0.0));
+    assert!(gains.windows(2).all(|w| w[0].1 == w[1].0), "in one line: {gains:?}");
+}
+
+#[test]
+fn a_note_that_sounds_at_the_stop_is_let_go_and_rings_out() {
+    use soundcraft_midi::{Note, Sequence};
+    let (mut st, tx, _feed, mut s, t) = keyboard_session();
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 3_840 });
+    let id = s.new_clip_id();
+    let track = s.track_mut(t).unwrap();
+    track.mixer.record_arm = false;
+    track.instrument.as_mut().unwrap().params.insert("amp_release".into(), 800.0);
+    track.playlist_mut().unwrap().clips.push(soundcraft_model::Clip::midi(id, "held", 0, 96_000, seq));
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let playing = tenths(&mut st, 5)[4];
+    tx.send(Cmd::Stop).unwrap();
+    let tail = tenths(&mut st, 100);
+    assert!(tail[0] > 0.3 * playing, "{playing} then {tail:?}");
+    assert!(tail[95..].iter().all(|x| *x == 0.0), "{tail:?}");
 }

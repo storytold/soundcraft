@@ -683,6 +683,9 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) audition: &'a [Audition],
     pub(crate) audition_lost: bool,
     pub(crate) monitor_only: bool,
+    /// See [`crate::MixEngine::ringing`] and [`crate::MixEngine::hush_generators`].
+    pub(crate) ringing: bool,
+    pub(crate) hush_generators: bool,
     pub(crate) recording: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
@@ -1043,7 +1046,7 @@ pub(crate) fn loudest(buf: &[Vec<f32>], frames: usize) -> f32 {
 }
 
 /// Run the active inserts in order; records their latency and the first gain reduction.
-fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge) {
+fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge, hush_generators: bool) {
     let frames = blk.frames;
     let mut gr = 0.0f32;
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
@@ -1051,7 +1054,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     let mut send_age = input_age.delayed(inst_latency);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !slot.plays(ins) {
+        if !slot.plays(ins) || (hush_generators && soundcraft_dsp::is_generator(&slot.id)) {
             continue;
         }
         let clock = blk.clock(send_age);
@@ -1206,9 +1209,11 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             silence_span(strip, 0, frames);
         }
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
-        // doing so, to release its notes), and one the editor auditions a note on.
+        // doing so, to release its notes), and one the editor auditions a note on. Just after the
+        // Stop they all do, to let go of the clips' notes.
         TrackKind::Instrument | TrackKind::Midi
             if live.monitor_only
+                && !live.ringing
                 && !midi_thru(t)
                 && !strip.live.touched()
                 && !strip.live.auditioning()
@@ -1232,7 +1237,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             c.iter_mut().take(frames).for_each(|x| *x *= trim);
         }
     }
-    run_inserts(t, strip, blk, &transport, input_age);
+    run_inserts(t, strip, blk, &transport, input_age, live.hush_generators);
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));
     }

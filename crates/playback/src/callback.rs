@@ -1,3 +1,4 @@
+use super::ring_out::RingOut;
 use super::{
     Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
     Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared, StateGenerations,
@@ -250,6 +251,8 @@ pub(crate) struct AudioState {
     /// Rounds of the loop the render has begun and the playhead has not.
     rounds_ahead: u8,
     playing: bool,
+    /// What sounded when the transport stopped, while it still rings.
+    ring: Option<RingOut>,
     end: Option<Samples>,
     looped: Option<Range>,
     /// The block just rendered (planar, main channels), before it joins `line`.
@@ -299,6 +302,8 @@ pub(crate) struct AudioState {
     /// holds may be older than the device period, so the first callback that reads it again keeps
     /// only the newest input ([`record::InputRing::keep_latest`]).
     input_unread: bool,
+    /// Something but playback and its tail is heard: a monitored input, a keyboard, an audition.
+    live: bool,
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
@@ -447,6 +452,7 @@ impl AudioState {
             next: 0,
             rounds_ahead: 0,
             playing: false,
+            ring: None,
             end: None,
             looped: None,
             pending: vec![vec![0.0; BLOCK]; nch],
@@ -468,6 +474,7 @@ impl AudioState {
             pending_beside: None,
             input: None,
             input_unread: false,
+            live: false,
             recording: false,
             punch: None,
             midi: None,
@@ -631,6 +638,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.midi_stopped = None;
                     self.playing = true;
+                    self.ring = None;
                     self.drop_waiting();
                     self.mix.reset();
                     self.pass_started = true;
@@ -641,11 +649,36 @@ impl AudioState {
                     self.break_heard();
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
-                    self.playing = false;
+                    let stopped = std::mem::replace(&mut self.playing, false);
                     self.end = None;
                     self.looped = None;
-                    self.drop_waiting();
-                    self.mix.reset();
+                    // The Stop that follows playback's own end, or a second one sent along with
+                    // the first, leaves the tail; one that comes while it rings cuts it.
+                    let same = self.ring.as_mut().is_some_and(|r| std::mem::take(&mut r.stop_to_come) || r.is_new());
+                    if same {
+                        self.next = self.pos;
+                        self.mix.release_auditions();
+                    } else {
+                        self.drop_waiting();
+                        if stopped {
+                            self.ring = Some(RingOut::new(self.pos, false));
+                            self.mix.release_auditions();
+                            // The meters go on with the tail, not with the last peak before it.
+                            self.unsent.silence();
+                            if let Ok(mut m) = self.shared.meters.try_lock() {
+                                m.silence();
+                            }
+                        } else {
+                            self.ring = None;
+                            self.mix.reset();
+                        }
+                    }
+                }
+                Cmd::CutTails => {
+                    if self.ring.take().is_some() {
+                        self.drop_waiting();
+                        self.mix.reset();
+                    }
                 }
                 Cmd::Locate(at) => {
                     if rolling {
@@ -659,8 +692,14 @@ impl AudioState {
                     self.break_heard();
                     self.pos = at;
                     self.heard_from = at;
-                    self.drop_waiting();
-                    self.mix.reset();
+                    if self.ring.is_some() {
+                        // Stopped: the tail rings on wherever the playhead goes.
+                        self.next = at;
+                        self.mix.release_auditions();
+                    } else {
+                        self.drop_waiting();
+                        self.mix.reset();
+                    }
                 }
             }
         }
@@ -1117,7 +1156,8 @@ impl AudioState {
             // The frames before the end are all played before the transport stops. The filter reads
             // silence after them.
             let waits = (self.read as usize) < self.pending_len;
-            if (!self.playing && !monitoring) || (waits && self.at_end()) {
+            // Playback may have ended in this very fill, and its tail begun.
+            if (!self.playing && !monitoring && self.ring.is_none()) || (waits && self.at_end()) {
                 break;
             }
             let last = (self.read + step * left as f64) as usize;
@@ -1208,18 +1248,10 @@ impl AudioState {
                 self.playing = false;
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
-                n = 0;
+                self.ring = Some(RingOut::new(e, true));
             } else {
                 n = n.min(usize::try_from(e - self.next).unwrap_or(BLOCK));
             }
-        }
-        if n == 0 {
-            for c in &mut self.pending {
-                c.iter_mut().for_each(|x| *x = 0.0);
-            }
-            self.mix.clear_hardware_output(BLOCK);
-            self.queue(BLOCK);
-            return;
         }
         if let Some(ring) = &self.input {
             let ch = ring.channels.load(Ordering::Relaxed).max(1);
@@ -1238,7 +1270,16 @@ impl AudioState {
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
-        self.mix.render(&self.session, self.next, n, &mut self.pending);
+        self.mix.ringing = self.ring.is_some();
+        self.mix.hush_generators = self.ring.is_some() && !self.live;
+        let at = self.ring.as_ref().map_or(self.next, |r| r.at);
+        self.mix.render(&self.session, at, n, &mut self.pending);
+        if let Some(ring) = &mut self.ring
+            && let Some((from, to)) = ring.rendered(self.mix.output_peak(n), n, self.session.sample_rate.as_f64(), self.live)
+        {
+            soundcraft_mix::fade(&mut self.pending, from, to, n);
+            self.mix.fade_hardware_output(from, to, n);
+        }
         // The block played the auditions.
         self.mix.audition.clear();
         self.mix.audition_lost = false;
@@ -1504,7 +1545,15 @@ impl AudioState {
             let session_frames = (callback_frames as f64 * step).ceil() as usize + ahead;
             self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(session_frames, session_rate));
         }
-        let monitoring = midi_live || auditioning || audio_monitoring;
+        self.live = midi_live || auditioning || audio_monitoring;
+        if self.ring.as_ref().is_some_and(|r| r.over) {
+            self.ring = None;
+            // Left as it is under what else is heard, which a reset would cut.
+            if !self.live {
+                self.mix.reset();
+            }
+        }
+        let monitoring = self.live || self.ring.is_some();
         if !self.playing && !monitoring {
             self.drop_midi();
             // Tracks that were hearing their input drop what their delay compensation still
@@ -1536,7 +1585,7 @@ impl AudioState {
         for (i, frame) in out.chunks_mut(channels).enumerate() {
             self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), monitoring);
             first_latency.get_or_insert(self.waiting_latency());
-            let sounding = self.playing || monitoring;
+            let sounding = self.playing || monitoring || self.ring.is_some();
             if sounding {
                 self.line.aim(self.read, step, ahead);
                 self.read += step;
