@@ -118,7 +118,7 @@ impl Instance {
         self.editor.has_controller().then(|| Arc::clone(&self.editor))
     }
 
-    /// The same link, for state handles.
+    /// The same link, also without an edit controller: for state handles and the latency.
     pub fn state_link(&self) -> Arc<EditorLink> {
         Arc::clone(&self.editor)
     }
@@ -232,9 +232,17 @@ impl Instance {
         self.editor.value_from_text(id, text)
     }
 
+    /// The latency the plugin last gave. Any thread; asks it nothing.
     pub fn latency(&self) -> u32 {
+        self.host.latency.load(Ordering::Relaxed)
+    }
+
+    /// Asks the plugin for its latency: for the owner, outside realtime playback (there, the
+    /// editor handle asks on the main thread).
+    pub fn refresh_latency(&self) {
         // SAFETY: valid processor.
-        self.processor().map_or(0, |p| unsafe { p.getLatencySamples() })
+        let samples = self.processor().map_or(0, |p| unsafe { p.getLatencySamples() });
+        self.host.latency.store(samples, Ordering::Relaxed);
     }
 
     pub fn tail(&self) -> u32 {
@@ -405,12 +413,14 @@ impl Instance {
         #[allow(clippy::unnecessary_cast)]
         let flags = (sv::ProcessContext_::StatesAndFlags_::kTempoValid | sv::ProcessContext_::StatesAndFlags_::kTimeSigValid) as u32;
         self.context.state = flags;
-        self.host.latency_changed.store(false, Ordering::Relaxed);
+        self.refresh_latency();
+        self.editor.set_processor(self.processor.clone());
         Ok(layout)
     }
 
     /// `setProcessing(false)` + `setActive(false)` when needed.
     pub fn shutdown(&mut self) {
+        self.editor.set_processor(None);
         if self.processing {
             if let Some(p) = self.processor() {
                 // SAFETY: valid processor in the processing state.
@@ -455,6 +465,8 @@ impl Instance {
             return Err(Vst3Error::Process("not active".into()));
         }
         let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
+        // The handles leave the plugin alone until it is active again.
+        self.editor.set_processor(None);
         let was_processing = self.processing;
         if was_processing {
             // SAFETY: valid processor in the processing state.
@@ -474,6 +486,8 @@ impl Instance {
             unsafe { p.setProcessing(1) };
             self.processing = true;
         }
+        self.refresh_latency();
+        self.editor.set_processor(Some(p));
         Ok(())
     }
 

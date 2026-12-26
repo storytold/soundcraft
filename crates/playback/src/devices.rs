@@ -139,6 +139,42 @@ pub(crate) fn device_id(d: &cpal::Device) -> String {
     d.id().map(|id| id.id().to_owned()).unwrap_or_default()
 }
 
+/// Whether the id of `d` stands for one interface: not that of a Core Audio aggregate device, which can take its input
+/// from one and its output from another, nor an ALSA device that doesn't name its card (set up by hand, it can do so too).
+pub(crate) fn one_device(d: &cpal::Device) -> bool {
+    use cpal::traits::DeviceTrait;
+    let kind = d.description().map(|about| about.interface_type()).ok();
+    d.id().is_ok_and(|id| names_one_interface(id.host().name(), id.id(), kind))
+}
+
+fn names_one_interface(host: &str, id: &str, kind: Option<cpal::InterfaceType>) -> bool {
+    kind != Some(cpal::InterfaceType::Aggregate) && (host != "ALSA" || id.contains("CARD="))
+}
+
+/// Whether an output and an input, each a name and an id, are known to run on one clock: one
+/// device both ways, or the two sides of one ALSA card or of one Windows interface (its sides have
+/// ids of their own, and are named "Speakers (Interface)" and "Microphone (Interface)"; Windows
+/// numbers a second interface of that name). `false` also where that can't be told: ALSA's own
+/// "default" and the sound servers can be another card each way.
+pub(crate) fn one_clock(output: (&str, &str), input: (&str, &str)) -> bool {
+    /// What a side belongs to.
+    fn interface<'a>((name, id): (&'a str, &'a str)) -> Option<&'a str> {
+        // Only Windows' own endpoint ids have this.
+        if id.contains("{0.0.") {
+            return name.split_once(" (")?.1.strip_suffix(')').filter(|interface| !interface.is_empty());
+        }
+        id.split_once("CARD=").map(|(_, card)| card.split(',').next().unwrap_or(card))
+    }
+    match (interface(output), interface(input)) {
+        (Some(output), Some(input)) => output == input,
+        (None, None) => {
+            let name = output.1.rsplit(':').next().unwrap_or_default();
+            output.1 == input.1 && !matches!(name, "" | "default" | "sysdefault" | "pipewire" | "pulse")
+        }
+        _ => false,
+    }
+}
+
 /// The name and id of `d`, or `None` when it has no readable name.
 fn ident(d: &cpal::Device) -> Option<Ident> {
     Some(Ident { name: device_name(d)?, id: device_id(d) })
@@ -296,9 +332,12 @@ pub fn audio_systems() -> Vec<AudioSystem> {
 /// `HostUnavailable`, `DeviceBusy` and `BackendError` stay log-only until their retry/rebuild
 /// policies exist.
 pub(crate) fn stream_lost(e: &cpal::Error) -> bool {
+    kind_lost(e.kind(), cfg!(any(target_os = "ios", target_os = "android")))
+}
+
+fn kind_lost(kind: cpal::ErrorKind, mobile: bool) -> bool {
     // ErrorKind is non-exhaustive; an equality test avoids a wildcard match arm.
-    let kind = e.kind();
-    kind == cpal::ErrorKind::DeviceNotAvailable || kind == cpal::ErrorKind::StreamInvalidated
+    kind == cpal::ErrorKind::DeviceNotAvailable || (!mobile && kind == cpal::ErrorKind::StreamInvalidated)
 }
 
 /// The device's configuration at `sample_rate` in the best sample format these streams convert.
@@ -655,11 +694,24 @@ mod tests {
 
     /// Only device-not-available and invalidated-stream errors stop playback; other cpal errors are treated as
     /// recoverable.
+    /// cpal's iOS backend raises `StreamInvalidated` for audio-session route changes the app
+    /// causes itself (category change, override, route configuration) while the stream keeps
+    /// running; on mobile only a missing device stops the stream.
+    #[test]
+    fn mobile_keeps_streams_through_invalidation_notices() {
+        assert!(kind_lost(cpal::ErrorKind::DeviceNotAvailable, true));
+        assert!(!kind_lost(cpal::ErrorKind::StreamInvalidated, true));
+        assert!(kind_lost(cpal::ErrorKind::StreamInvalidated, false));
+    }
+
     #[test]
     fn only_a_dead_stream_is_reported() {
         let error = |kind| cpal::Error::with_message(kind, "test");
+        let mobile = cfg!(any(target_os = "ios", target_os = "android"));
         assert!(stream_lost(&error(cpal::ErrorKind::DeviceNotAvailable)));
-        assert!(stream_lost(&error(cpal::ErrorKind::StreamInvalidated)), "the stream must be rebuilt");
+        // The desktop rule (rebuild required) does not hold on mobile, where the
+        // same kind also reports app-caused route changes the stream survives.
+        assert_eq!(stream_lost(&error(cpal::ErrorKind::StreamInvalidated)), !mobile, "the stream must be rebuilt on desktop");
         for kind in [
             cpal::ErrorKind::DeviceChanged,
             cpal::ErrorKind::DeviceBusy,
@@ -937,6 +989,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Low Latency Monitoring leaves an input to the interface only when that interface plays as well.
+    #[test]
+    fn only_a_device_known_to_be_the_same_shares_a_clock() {
+        let ids = |output, input| one_clock(("", output), ("", input));
+        assert!(ids("hw:CARD=USB,DEV=0", "hw:CARD=USB,DEV=0"));
+        assert!(ids("sysdefault:CARD=USB", "plughw:CARD=USB,DEV=0"));
+        assert!(ids("AppleUSBAudioEngine:1", "AppleUSBAudioEngine:1"));
+        assert!(!ids("hw:CARD=USB,DEV=0", "hw:CARD=USB2,DEV=0"));
+        assert!(!ids("AppleUSBAudioEngine:1", "BuiltInMicrophoneDevice"));
+        for unsaid in ["", "default", "pipewire", "pulse"] {
+            assert!(!ids(unsaid, unsaid), "{unsaid}");
+        }
+        let windows = |output, input| one_clock((output, "{0.0.0.00000000}.{a}"), (input, "{0.0.1.00000000}.{b}"));
+        assert!(windows("Speakers (Interface (4 in))", "Line In (Interface (4 in))"));
+        assert!(!windows("Speakers (Interface)", "Microphone (2- Interface)"));
+        assert!(!windows("Speakers (Interface)", "Microphone (Webcam)"));
+        assert!(!windows("Speakers", "Speakers"), "no interface is named");
+    }
+
+    #[test]
+    fn an_id_can_stand_for_several_interfaces() {
+        let one = |host, id, kind| names_one_interface(host, id, Some(kind));
+        assert!(one("CoreAudio", "AppleUSBAudioEngine:1", cpal::InterfaceType::Usb));
+        assert!(!one("CoreAudio", "Desk", cpal::InterfaceType::Aggregate));
+        assert!(one("ALSA", "hw:CARD=USB,DEV=0", cpal::InterfaceType::Unknown));
+        assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
     }
 
     /// Two devices of one name: the window says which one is open, not which one was chosen.

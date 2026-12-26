@@ -199,7 +199,6 @@ pub struct Vst3Plugin {
     held: [bool; 128],
     channels: usize,
     max_block: usize,
-    latency: usize,
     tail: usize,
     position: i64,
     transport: Option<Transport>,
@@ -262,7 +261,6 @@ impl Vst3Plugin {
             held: [false; 128],
             channels: 2,
             max_block: 0,
-            latency: 0,
             tail: 0,
             position: 0,
             transport: None,
@@ -543,13 +541,12 @@ impl Plugin for Vst3Plugin {
                 self.has_output = layout.outputs.first().is_some_and(|&c| c > 0);
                 self.event_input = layout.event_input;
                 self.max_block = mb;
-                self.latency = self.inst.latency() as usize;
                 self.tail = self.inst.tail() as usize;
                 self.midi_map = self.inst.midi_mapping();
             }
             Err(e) => {
                 log::warn!("{}: {e}", self.info.id);
-                self.latency = 0;
+                self.inst.host().latency.store(0, Ordering::Relaxed);
             }
         }
         self.requeue_all_values();
@@ -646,9 +643,6 @@ impl Plugin for Vst3Plugin {
         if frames == 0 || ch == 0 {
             return;
         }
-        if self.inst.host().latency_changed.swap(false, Ordering::Relaxed) {
-            self.latency = self.inst.latency() as usize;
-        }
         let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
         for e in &mut self.notes {
             if e.time() > last {
@@ -696,7 +690,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn latency(&self) -> usize {
-        self.latency
+        self.inst.latency() as usize
     }
 
     fn idle(&mut self) {
@@ -709,8 +703,7 @@ impl Plugin for Vst3Plugin {
         // A new latency is announced with `restartComponent(kLatencyChanged)`, which some plugins
         // send from a timer of their own, long after they started using it (LSP): ask instead.
         if self.inst.is_active() {
-            self.inst.host().latency_changed.store(false, Ordering::Relaxed);
-            self.latency = self.inst.latency() as usize;
+            self.inst.refresh_latency();
         }
     }
 
@@ -794,10 +787,11 @@ impl Plugin for Vst3Plugin {
     }
 
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
-        let link = self.inst.editor()?;
+        let window = self.inst.editor().is_some();
         let mut units: HashMap<u32, String> = self.inst.params().into_iter().map(|p| (p.id, p.units)).collect();
         Some(Box::new(Vst3Editor {
-            link,
+            link: self.inst.state_link(),
+            window,
             host: self.inst.host_ref(),
             info: self.info,
             index: self.info.params.iter().enumerate().map(|(i, p)| (p.id, i)).collect(),
@@ -825,9 +819,12 @@ impl Plugin for Vst3Plugin {
     }
 }
 
-/// A VST3 plugin's editor (`IPlugView` in a host window), driven from the main thread.
+/// A VST3 plugin's editor (`IPlugView` in a host window) and its latency while it plays, both
+/// driven from the main thread.
 struct Vst3Editor {
     link: Arc<EditorLink>,
+    /// Whether there is an edit controller to open an editor with.
+    window: bool,
     host: ComWrapper<HostContext>,
     info: &'static PluginInfo,
     /// Position of each SoundCraft param id in `info.params` (looked up once per row and frame).
@@ -867,6 +864,9 @@ impl Vst3Editor {
 
 impl PluginEditor for Vst3Editor {
     fn open(&mut self) -> Result<(), String> {
+        if !self.window {
+            return Err("this plugin has no editor".into());
+        }
         // Edits reported before the editor opened (e.g. during setup) are stale. One that is only raised can have new ones.
         if !self.is_open() {
             let _ = self.host.take_edits();
@@ -893,6 +893,8 @@ impl PluginEditor for Vst3Editor {
 
     fn idle(&mut self) -> Vec<(String, f32)> {
         self.link.idle();
+        // As in `Vst3Plugin::idle`: a new latency may be announced late, or never.
+        self.link.refresh_latency(&self.host.latency);
         let mut out = Vec::new();
         for (vid, n) in self.host.take_edits() {
             let Some(i) = self.ids.iter().position(|&x| x == vid) else { continue };
@@ -905,6 +907,10 @@ impl PluginEditor for Vst3Editor {
 
     fn shows_host_values(&self) -> bool {
         true
+    }
+
+    fn has_window(&self) -> bool {
+        self.window
     }
 
     fn set_param(&mut self, id: &str, value: f32) {

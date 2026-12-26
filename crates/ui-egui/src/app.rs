@@ -17,7 +17,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{SignalWatch, Stall};
+pub(crate) use audio::{LowLatency, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
@@ -60,6 +60,7 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            low_latency_said: None,
             stop_note: Vec::new(),
             lost_refusal: None,
             stall: None,
@@ -472,11 +473,20 @@ impl SoundApp {
         if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
+        self.say_low_latency_monitoring();
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.
         let editors = self.player.as_ref().is_some_and(Player::any_editor_open);
-        ctx.request_repaint_after_secs(if editors { 0.03 } else { 1.0 });
+        // A covered window gets no other frames, and a playing plugin may change its latency.
+        let plugins_play = self.is_playing() && self.player.as_ref().is_some_and(Player::has_hosted_plugins);
+        ctx.request_repaint_after_secs(if editors {
+            0.03
+        } else if plugins_play {
+            0.1
+        } else {
+            1.0
+        });
         crate::control::drain_screenshots(self, ctx);
         if crate::control::screenshots_need_paint(self) {
             // An admitted capture that has not reached a UI pass needs an explicit hidden paint;
