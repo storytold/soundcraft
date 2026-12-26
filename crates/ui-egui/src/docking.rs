@@ -551,12 +551,18 @@ fn claim_slot_panel(app: &mut crate::SoundApp, edit: bool) {
     }
 }
 
+/// In a browser Mix floats over the main window and both get every key, so only the main window shows the plugin panels.
+fn plugin_panels_elsewhere(app: &crate::SoundApp, edit: bool) -> bool {
+    !edit && app.ui.mix_separate && app.docking_context.as_ref().is_some_and(egui::Context::embed_viewports)
+}
+
 fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Option<egui::ViewportId>) -> Result<(), String> {
+    let elsewhere = plugin_panels_elsewhere(app, edit);
     set_visible(workspace, Panel::Tracks, app.ui.show_tracks_list)?;
     set_visible(workspace, Panel::Memory, app.ui.show_memory_locations)?;
     set_visible(workspace, Panel::History, app.ui.show_undo_history)?;
-    set_visible(workspace, Panel::Plugins, app.ui.show_plugins)?;
-    set_visible(workspace, Panel::PluginBrowser, app.ui.show_plugin_browser)?;
+    set_visible(workspace, Panel::Plugins, app.ui.show_plugins && !elsewhere)?;
+    set_visible(workspace, Panel::PluginBrowser, app.ui.show_plugin_browser && !elsewhere)?;
     if !slot_panel_elsewhere(app, workspace, edit) {
         set_visible(workspace, Panel::PluginSlot, app.ui.show_plugin_slot)?;
     }
@@ -619,8 +625,9 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
         // the user's saved grouping and view, as opening it from the menu does.
         crate::plugin_slot::SlotPanel::put_back(app);
     }
-    app.ui.show_plugins = layout.contains(&Panel::Plugins);
-    app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
+    let elsewhere = plugin_panels_elsewhere(app, edit);
+    app.ui.show_plugins = shown(Panel::Plugins) || elsewhere && app.ui.show_plugins;
+    app.ui.show_plugin_browser = shown(Panel::PluginBrowser) || elsewhere && app.ui.show_plugin_browser;
     if !slot_panel_elsewhere(app, workspace, edit) {
         app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);
     }
@@ -635,10 +642,10 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
             app.plugin_slot.reveal
         };
     }
-    if app.ui.show_plugins {
+    if shown(Panel::Plugins) {
         app.plugin_manager.reveal = false;
     }
-    if app.ui.show_plugin_browser {
+    if shown(Panel::PluginBrowser) {
         app.plugin_browser.reveal = false;
     }
     if edit {
@@ -1051,6 +1058,26 @@ mod tests {
         super::command_for(&mut app, &super::DockCommand::Reset, true).unwrap();
         assert!(!app.ui.docking.layout().contains(&PluginSlot), "a reset Edit layout opens no copy either");
         assert!(app.ui.mix_docking.layout().contains(&PluginSlot) && app.ui.show_plugin_slot);
+    }
+
+    #[test]
+    fn windows_of_their_own_each_show_the_plugin_browser_and_one_page_shows_it_once() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        app.docking_context = Some(ctx.clone());
+        app.ui.mix_separate = true;
+        (app.ui.show_plugin_browser, app.ui.show_plugins) = (true, true);
+        for one_page in [false, true, false] {
+            ctx.set_embed_viewports(one_page);
+            sync_both(&mut app);
+            let shows = [&app.ui.docking, &app.ui.mix_docking].map(|w| w.layout().contains(&super::Panel::PluginBrowser));
+            assert_eq!(shows, [true, !one_page], "(Edit, Mix), on one page: {one_page}");
+            (app.plugin_browser.reveal, app.plugin_manager.reveal) = (true, true);
+            let mix = app.ui.mix_docking.clone();
+            super::publish_visibility(&mut app, &mix, false, None);
+            let asked = (app.plugin_browser.reveal, app.plugin_manager.reveal);
+            assert_eq!(asked, (one_page, one_page), "asked for in Mix, they still have to come to the front in Edit");
+        }
     }
 
     /// With one main window, the panel follows to the layout on screen instead of staying in the hidden one.

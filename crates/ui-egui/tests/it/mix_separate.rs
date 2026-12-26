@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 
 use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportCommand, ViewportId, ViewportInfo, vec2};
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp, mix_window};
 
@@ -371,4 +371,32 @@ fn a_key_runs_once_when_the_mix_window_is_embedded() {
     h.key_press(Key::Space);
     h.run_steps(2);
     assert!(h.state().is_playing(), "Space plays, and doesn't stop at once");
+}
+
+/// Without windows of its own, as in a browser, Mix floats over the main window.
+#[test]
+fn a_plugin_panel_takes_each_letter_once_while_mix_floats_over_the_main_window() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let run = |h: &mut Harness<'_, SoundApp>, id: &str, params| h.state_mut().run(id, params).unwrap();
+    for (command, field) in [("window.plugin_browser", "Search plugins and presets"), ("window.plugins", "Search installed plugins")] {
+        let mut h = crate::plugin_browser::harness(crate::plugin_browser::app(true));
+        let typed = |h: &mut Harness<'_, SoundApp>, letter: &str| {
+            h.run_steps(3);
+            h.event(Event::Text(letter.to_owned()));
+            h.run_steps(3);
+            let app = h.state();
+            if command == "window.plugins" { app.plugin_manager.search.clone() } else { app.plugin_browser.search.clone() }
+        };
+        run(&mut h, "window.mix_separate", json!({"value": true}));
+        run(&mut h, command, json!({"value": true}));
+        assert_eq!(typed(&mut h, "a"), "a", "{command}");
+
+        let title = h.get_by_label_contains("  Mix").rect().center_top() + vec2(0.0, 12.0);
+        h.drag_at(title);
+        h.hover_at(title + vec2(450.0, 240.0));
+        h.drop_at(title + vec2(450.0, 240.0));
+        h.run_steps(3);
+        h.get_by_label(field).click();
+        assert_eq!(typed(&mut h, "b"), "ab", "{command}: a press on Mix covers it, and it's there again once Mix is moved aside");
+    }
 }
