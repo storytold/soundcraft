@@ -42,14 +42,25 @@ impl SoundApp {
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
                 }
-                if id == "edit.paste_merge_markers"
-                    && let Some(skipped) = v["skipped"].as_u64().filter(|n| *n > 0)
-                {
-                    self.ui.status = if skipped == 1 {
-                        crate::localized_format!("1 copied track marker was skipped: its track is gone")
+                if id == "edit.paste_merge_markers" {
+                    let skipped = v["skipped"].as_u64().unwrap_or(0);
+                    if skipped > 0 {
+                        let warning = if skipped == 1 {
+                            crate::localized_format!("1 copied track marker was skipped: its track is gone")
+                        } else {
+                            crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
+                        };
+                        self.ui.status = warning.clone();
+                        self.ui.announcement = warning.clone();
+                        self.ui.announcements += 1;
+                        self.ui.merge_markers_warning = warning;
                     } else {
-                        crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
-                    };
+                        // A later paste that skips nothing takes back its own warning, not another message.
+                        if self.ui.status == self.ui.merge_markers_warning {
+                            self.ui.status.clear();
+                        }
+                        self.ui.merge_markers_warning.clear();
+                    }
                 }
                 if id == "app.quit" {
                     self.quit_requested = true;

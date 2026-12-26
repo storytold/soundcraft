@@ -1828,4 +1828,13 @@ fn merge_markers_status_line_reports_skipped_track_markers() {
     app.ui.status.clear();
     app.run("edit.paste_merge_markers", json!({"at": 100})).unwrap();
     assert!(app.ui.status.contains("skipped"), "status: {}", app.ui.status);
+    assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear it");
+    assert_eq!(app.ui.announcements, 1);
+
+    let track = app.run("track.new", json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap();
+    app.run("markers.add", json!({"name": "Ruler", "at": 10})).unwrap();
+    app.run("edit.select", json!({"tracks": [track], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("edit.paste_merge_markers", json!({"at": 200})).unwrap();
+    assert!(app.ui.status.is_empty(), "a paste that skips nothing takes the warning back: {}", app.ui.status);
 }

@@ -963,19 +963,28 @@ fn paste_merge_markers(e: &mut Engine, p: &Value) -> Result<Value> {
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
     let copied = e.clipboard.markers.clone();
     let mut skipped = e.clipboard.dropped_markers;
+    // A track marker cannot be placed if its track was deleted after copying.
+    let missing_track = |s: &Session, m: &soundcraft_model::MemoryLocation| m.track.is_some_and(|track| s.track(track).is_none());
+    let present = |s: &Session, m: &soundcraft_model::MemoryLocation, start| {
+        s.markers
+            .iter()
+            .any(|x| x.start == start && x.kind == m.kind && x.name == m.name && x.track == m.track && (m.track.is_some() || x.ruler == m.ruler))
+    };
+    let doc = e.session();
+    if !copied.iter().any(|m| !missing_track(doc, m) && !present(doc, m, at.saturating_add(m.start))) {
+        // Nothing to place: leave the document, its history and Redo alone.
+        skipped += copied.iter().filter(|m| missing_track(doc, m)).count();
+        return Ok(json!({"added": 0, "skipped": skipped}));
+    }
     let s = e.session_mut();
     let mut added = 0;
     for m in copied {
         let start = at.saturating_add(m.start);
-        // A track marker cannot be placed if its track was deleted after copying.
-        if m.track.is_some_and(|track| s.track(track).is_none()) {
+        if missing_track(s, &m) {
             skipped += 1;
             continue;
         }
-        if s.markers
-            .iter()
-            .any(|x| x.start == start && x.kind == m.kind && x.name == m.name && x.track == m.track && (m.track.is_some() || x.ruler == m.ruler))
-        {
+        if present(s, &m, start) {
             continue;
         }
         let new = s.add_marker(&m.name, m.kind, start, start.saturating_add(m.end - m.start));
@@ -1075,6 +1084,22 @@ mod tests {
         e.replace_session(Session::default());
         let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
         assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn a_merge_markers_that_places_nothing_keeps_redo() {
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let lane = e.session().tracks[0].id;
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        while e.session().track(lane).is_some() {
+            assert!(e.undo());
+        }
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+        assert!(e.redo(), "the redo branch survives a paste that placed nothing");
     }
 
     #[test]
