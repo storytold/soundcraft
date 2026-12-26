@@ -2468,8 +2468,9 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
             }
         };
         let (name, new) = store().inspect_err(|_| {
-            // With the session's whole folder away, its files come back with it.
-            if crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
+            // With the session's whole folder away, its files come back with it. The empty folder of a bare
+            // file name is the working folder, which is there.
+            if !dir.as_os_str().is_empty() && crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
                 return;
             }
             // Its own file went away while the session was open, so for now only memory has this audio.
