@@ -221,8 +221,13 @@ fn the_tracks_search_filters_only_its_list_and_works_from_the_keyboard() {
     // Escape clears the box.
     search_box(&h, "Find tracks").focus();
     h.run_steps(2);
-    h.key_press(Key::Escape);
-    h.run_steps(3);
+    // Handed to one step as it is: the announcement is gone after the next one.
+    h.input_mut().events.push(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    let rows = h.state().engine.session().tracks.len() - 1;
+    let said = h.query_by_label(&format!("Matching tracks: {rows}")).is_some();
+    h.run_steps(2);
+    assert!(said, "how many rows are back is said too");
     assert!(search_box(&h, "Find tracks").value().unwrap_or_default().is_empty());
     assert_eq!(listed(&h, Role::Button, &list).len(), 4, "every row but the one in the closed folder");
     // Enter selects the first result; nothing found says so and selects nothing.
@@ -256,4 +261,29 @@ fn the_groups_search_filters_and_enter_selects_the_groups_tracks() {
     let s = h.state().engine.session();
     assert_eq!(s.edit.selected_tracks.iter().map(|t| t.0).collect::<Vec<_>>(), ids[1..3]);
     assert!(s.groups.iter().all(|g| g.active), "Enter in the box turns no group off");
+}
+
+/// Enter and Escape in one go with a click or Shift+Tab away from the box are its own only ahead of it.
+#[test]
+fn keys_after_leaving_a_list_search_do_nothing_in_it() {
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    // Shift+Tab goes off the list; after it, Escape is not tried: egui drops the focus on that key before anything is drawn.
+    for (last, first, click) in
+        [(Key::Enter, false, true), (Key::Escape, false, true), (Key::Enter, true, true), (Key::Escape, true, true), (Key::Enter, false, false)]
+    {
+        let mut h = harness();
+        h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+        type_in(&mut h, "Find tracks", "ha");
+        // The list's heading, where a press selects nothing.
+        let pos = search_box(&h, "Find tracks").rect().left_top() - egui::vec2(0.0, 12.0);
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut events = if click { vec![Event::PointerMoved(pos), button(true), button(false)] } else { vec![key(Key::Tab, Modifiers::SHIFT)] };
+        let at = if first { 0 } else { events.len() };
+        events.insert(at, key(last, Modifiers::NONE));
+        h.input_mut().events.extend(events);
+        h.run_steps(4);
+        let selected = !h.state().engine.session().edit.selected_tracks.is_empty();
+        let cleared = search_box(&h, "Find tracks").value().unwrap_or_default().is_empty();
+        assert_eq!((selected, cleared), (first && last == Key::Enter, first && last == Key::Escape), "{last:?}, first: {first}, click: {click}");
+    }
 }
