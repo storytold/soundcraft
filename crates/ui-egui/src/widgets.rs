@@ -1696,6 +1696,44 @@ pub fn context_menu_by_key(resp: &Response) -> bool {
     (resp.has_focus() && ctx.input(|i| i.events.iter().any(menu_key))) || ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false)
 }
 
+/// `Ui::menu_button` for a menu with a text field in it: a click inside leaves the menu open, so the field can be typed
+/// in. Its items close it themselves (`Ui::close`).
+pub fn menu_with_a_field<R>(ui: &mut egui::Ui, label: &str, items: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let stays = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (response, menu) = egui::containers::menu::MenuButton::new(label).config(stays).ui(ui, items);
+    egui::InnerResponse::new(menu.map(|menu| menu.inner), response)
+}
+
+/// The name field of a menu takes the keyboard when the menu opens, also from its button with a key, and whenever nothing
+/// else has it (a click went beside its items), so a key such as Delete never reaches the clips selected behind the menu.
+pub(crate) fn menu_field_has_keys(field: &egui::Response) {
+    let ctx = &field.ctx;
+    let pass = menu_pass(ctx);
+    let drawn = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<(egui::ViewportId, u64)>>(field.id.with("drawn")).replace(pass));
+    let opens = !drawn.is_some_and(|drawn| drawn_last_pass(ctx, drawn));
+    if (opens || ctx.memory(|m| m.focused()).is_none()) && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        field.request_focus();
+    }
+}
+
+/// Whether Enter ended the typing in `field` this pass: it does what the button beside the field does. An Enter still
+/// held down from opening the menu doesn't.
+pub(crate) fn entered(field: &egui::Response) -> bool {
+    let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
+    field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter))
+}
+
+/// The pass that draws a menu with a name field in it, for [`drawn_last_pass`]. Each viewport counts its own passes.
+pub(crate) fn menu_pass(ctx: &egui::Context) -> (egui::ViewportId, u64) {
+    (ctx.viewport_id(), ctx.cumulative_pass_nr())
+}
+
+/// Whether the menu drawn in pass `drawn` is still open now: closed in between, what was typed in it is given up.
+pub(crate) fn drawn_last_pass(ctx: &egui::Context, drawn: (egui::ViewportId, u64)) -> bool {
+    let (viewport, now) = menu_pass(ctx);
+    drawn.0 == viewport && drawn.1 + 1 >= now
+}
+
 /// Whether `id` is a widget of the menu on `layer`, or of a submenu that menu (or one of its submenus) opened.
 fn in_menu(ctx: &egui::Context, layer: egui::LayerId, id: egui::Id) -> bool {
     ctx.viewport(|v| {

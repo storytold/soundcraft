@@ -3791,6 +3791,91 @@ fn clip_gain_to_volume_keeps_what_the_volume_line_cannot_play_as_clip_gain() {
 }
 
 #[test]
+fn clip_gain_to_volume_keeps_an_overlap_where_one_clip_reaches_the_most_a_clip_plays() {
+    for command in CLIP_GAIN_TO_VOLUME {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        let tr = e.session_mut().track_mut(t).unwrap();
+        tr.lane_mut(&AutoParam::Volume).set_point(0, -60.0);
+        let clips = &mut tr.playlist_mut().unwrap().clips;
+        // The first is the loud one, the second goes past 48 dB halfway up and would reach 72.
+        (clips[0].gain_db, clips[1].gain_db) = (36.0, 36.0);
+        clips[0].gain_env = vec![(0, 12.0)];
+        clips[1].gain_env = vec![(0, -12.0), (1999, 36.0)];
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let after = rendered(e.session());
+        for start in (3072..4992).step_by(128) {
+            let delta = rms_db(&before[start..start + 128], &after[start..start + 128]);
+            assert!(delta.abs() < 0.2, "{command}: {start} changed by {delta} dB");
+        }
+    }
+}
+
+/// Two clips that both play 48 dB, one set to just that and one to more: the volume line gets the 48 dB they play.
+#[test]
+fn clip_gain_to_volume_keeps_an_overlap_of_two_clips_at_the_most_a_clip_plays() {
+    for command in CLIP_GAIN_TO_VOLUME {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        let tr = e.session_mut().track_mut(t).unwrap();
+        tr.lane_mut(&AutoParam::Volume).set_point(0, -60.0);
+        let clips = &mut tr.playlist_mut().unwrap().clips;
+        (clips[0].gain_db, clips[1].gain_db) = (36.0, 36.0);
+        (clips[0].gain_env, clips[1].gain_env) = (vec![(0, 12.0)], vec![(0, 27.0)]);
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let delta = rms_db(&before[3072..4992], &rendered(e.session())[3072..4992]);
+        assert!(delta.abs() < 0.2, "{command}: changed by {delta} dB");
+    }
+}
+
+/// What a clip keeps can be more than its gain can be set to: turning it down by 1 dB then still takes 1 dB.
+#[test]
+fn a_clip_that_keeps_a_lot_after_clip_gain_to_volume_can_still_be_turned_down() {
+    for command in CLIP_GAIN_TO_VOLUME {
+        let (mut e, t) = tone_session(&[(0, 12.0)]);
+        let c = &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+        (c.gain_db, c.gain_env) = (36.0, vec![(0, 12.0), (8192, 12.0)]);
+        let id = c.id;
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let before = rendered(e.session());
+        e.execute("clip.gain", &json!({"clips": [id.0], "delta_db": -1.0})).unwrap();
+        let delta = rms_db(&before, &rendered(e.session()));
+        assert!((delta + 1.0).abs() < 0.05, "{command}: changed by {delta} dB");
+    }
+}
+
+/// A muted clip over one that plays: the volume line is the one's that plays, whichever comes first on the track.
+#[test]
+fn clip_gain_to_volume_of_a_muted_clip_leaves_the_one_that_plays_under_it_alone() {
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    for command in CLIP_GAIN_TO_VOLUME {
+        for muted_first in [false, true] {
+            let (mut e, t) = crossfade_on_the_gain_lines();
+            let tr = e.session_mut().track_mut(t).unwrap();
+            tr.lane_mut(&trim).set_point(0, -12.0);
+            let clips = &mut tr.playlist_mut().unwrap().clips;
+            clips.iter_mut().for_each(|c| c.gain_env.clear());
+            (clips[0].length, clips[0].gain_db) = (8192, 3.0);
+            (clips[1].length, clips[1].gain_db, clips[1].muted) = (2000, 18.0, true);
+            if muted_first {
+                clips.swap(0, 1);
+            }
+            e.session_mut().edit.selection = Range::new(0, 8192);
+            let before = rendered(e.session());
+            e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+            let after = rendered(e.session());
+            for start in (0..8192).step_by(256) {
+                let delta = rms_db(&before[start..start + 256], &after[start..start + 256]);
+                assert!(delta.abs() < 0.2, "{command}, muted first {muted_first}: {start} changed by {delta} dB");
+            }
+        }
+    }
+}
+
+#[test]
 fn clip_gain_to_volume_leaves_a_plain_clip_gain_for_the_rest_also_on_muted_and_overlapping_clips() {
     for command in CLIP_GAIN_TO_VOLUME {
         for muted in [false, true] {
