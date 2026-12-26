@@ -72,11 +72,38 @@ fn message_galley(painter: &egui::Painter, message: String, img: Rect) -> std::s
     painter.layout(message, regular(12.0), Color32::from_gray(170), (img.width() - 16.0).max(32.0))
 }
 
-/// The wrapped message over the picture, or `None` when the block would not fit inside it (a
-/// narrow picture, as a portrait movie in a short window is): the reason then gets its own row.
-fn message_over_picture(painter: &egui::Painter, message: &str, img: Rect) -> Option<std::sync::Arc<egui::Galley>> {
+/// The part of the picture a message may use: all of it, or what is above the burn-in's box.
+fn message_area(img: Rect, burn_in: Option<Rect>) -> Rect {
+    let bottom = burn_in.map_or(img.max.y, |b| b.min.y.clamp(img.min.y, img.max.y));
+    Rect::from_min_max(img.min, pos2(img.max.x, bottom))
+}
+
+/// Whether a laid-out message lies inside the area it may use.
+fn message_fits(text: &egui::Galley, area: Rect) -> bool {
+    text.size().x <= area.width() && text.size().y <= area.height()
+}
+
+/// Where a message goes: centred on the picture, moved up as far as it takes to stay in `area`.
+fn message_pos(size: egui::Vec2, img: Rect, area: Rect) -> egui::Pos2 {
+    let top = (img.center().y - size.y / 2.0).min(area.max.y - size.y).max(area.min.y);
+    pos2(img.center().x - size.x / 2.0, top)
+}
+
+/// The wrapped message over the picture, or `None` when the block would not fit inside `area`,
+/// the part of the picture it may use (a narrow picture, as a portrait movie in a short window
+/// is, or no room above the burn-in): the reason then gets its own row.
+fn message_over_picture(painter: &egui::Painter, message: &str, img: Rect, area: Rect) -> Option<std::sync::Arc<egui::Galley>> {
     let text = message_galley(painter, message.to_owned(), img);
-    (text.size().x <= img.width() && text.size().y <= img.height()).then_some(text)
+    message_fits(&text, area).then_some(text)
+}
+
+/// The timecode burned into the foot of the picture: its text, where that goes and the box behind it.
+fn timecode_burn_in(painter: &egui::Painter, timecode: String, img: Rect) -> (std::sync::Arc<egui::Galley>, egui::Pos2, Rect) {
+    let size = (img.height() / 12.0).clamp(10.0, 36.0);
+    let galley = painter.layout_no_wrap(timecode, mono(size), Color32::WHITE);
+    let at = pos2(img.center().x - galley.size().x / 2.0, img.max.y - galley.size().y - size * 0.6);
+    let backing = Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 2.0));
+    (galley, at, backing)
 }
 
 /// Most lines the reason's own row takes: a longer reason ends in an ellipsis, with the full
@@ -131,9 +158,14 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
                 })
                 .inner;
             let surface = video_surface(app, pic.as_ref(), on);
+            let timecode = burn.then(|| s.format_position(pos, TimeFormat::Timecode));
+            // Whether the reason fits over the picture is decided on the area before any reason
+            // row, and above the burn-in's box when the timecode is on.
             let over_picture = match &surface {
                 Surface::Reason(why) => {
-                    message_over_picture(ui.painter(), why, fitted_picture(Rect::from_min_size(egui::Pos2::ZERO, picture_area(ui)), aspect))
+                    let img = fitted_picture(Rect::from_min_size(egui::Pos2::ZERO, picture_area(ui)), aspect);
+                    let area = message_area(img, timecode.as_ref().map(|tc| timecode_burn_in(ui.painter(), tc.clone(), img).2));
+                    message_over_picture(ui.painter(), why, img, area)
                 }
                 _ => None,
             };
@@ -146,27 +178,32 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 _ => None,
             };
-            let (r, _) = ui.allocate_exact_size(picture_area(ui), Sense::hover());
+            let (r, picture) = ui.allocate_exact_size(picture_area(ui), Sense::hover());
             let painter = ui.painter_at(r);
             painter.rect_filled(r, 0.0, Color32::BLACK);
             let img = fitted_picture(r, aspect);
             if let Surface::Frame(tex) = surface {
                 painter.image(tex, img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
+            // Laid out before the message, which stays clear of it.
+            let burn_in = timecode.map(|tc| timecode_burn_in(&painter, tc, img));
+            let status = video_status_text(app, pic.as_ref());
+            let in_status = |why: &str| why == crate::localization::text(&status);
             // Laid out above for this same area: no row was added when the message fits.
-            if let Some(text) = over_picture {
-                painter.galley(img.center() - text.size() / 2.0, text, Color32::from_gray(170));
+            if let (Some(text), Surface::Reason(why)) = (over_picture, &surface) {
+                let area = message_area(img, burn_in.as_ref().map(|(_, _, backing)| *backing));
+                painter.galley(message_pos(text.size(), img, area), text, Color32::from_gray(170));
+                // Painted only, so given to assistive technology here, unless the status row
+                // already reads the same.
+                if !in_status(why) {
+                    picture.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, why));
+                }
             }
-            if burn {
-                let tc = s.format_position(pos, TimeFormat::Timecode);
-                let size = (img.height() / 12.0).clamp(10.0, 36.0);
-                let galley = painter.layout_no_wrap(tc, mono(size), Color32::WHITE);
-                let at = pos2(img.center().x - galley.size().x / 2.0, img.max.y - galley.size().y - size * 0.6);
-                painter.rect_filled(Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 2.0)), 2.0, Color32::from_black_alpha(200));
+            if let Some((galley, at, backing)) = burn_in {
+                painter.rect_filled(backing, 2.0, Color32::from_black_alpha(200));
                 painter.galley(at, galley, Color32::WHITE);
             }
-            let status = video_status_text(app, pic.as_ref());
-            let status = if row_reason.is_some_and(|why| why == crate::localization::text(&status)) { String::new() } else { status };
+            let status = if row_reason.is_some_and(in_status) { String::new() } else { status };
             if !status.is_empty() && status_slot.width() > 0.0 {
                 let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(status_slot).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 slot.add(egui::Label::new(egui::RichText::new(status).font(status_font).color(status_color)).truncate());
@@ -283,7 +320,9 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fitted_picture, message_galley, message_over_picture, strip_position, thumb_xs};
+    use super::{
+        fitted_picture, message_area, message_fits, message_galley, message_over_picture, message_pos, strip_position, thumb_xs, timecode_burn_in,
+    };
     use soundcraft_model::TrackKind;
 
     /// The unsupported-codec reason, as `craft-video` words it for HEVC, fits a narrow picture.
@@ -298,6 +337,33 @@ mod tests {
             assert!(text.size().x <= img.width(), "{} wider than {}", text.size().x, img.width());
             assert!(text.rows.len() > 1, "wrapped onto more than one line");
             assert_eq!(text.text(), message, "nothing is cut");
+            assert!(message_fits(&text, img), "fits the 240 x 135 picture");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// With burn-in on, a message stays above the timecode's box, and one with no room there is
+    /// reported as not fitting even though the whole picture could hold it.
+    #[test]
+    fn a_wrapped_message_stays_clear_of_the_timecode() {
+        let message = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)".to_string();
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            for (width, height, room) in [(160.0, 80.0, false), (160.0, 96.0, true), (240.0, 135.0, true)] {
+                let img = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height));
+                let (.., backing) = timecode_burn_in(painter, "00:00:00:00".into(), img);
+                let area = message_area(img, Some(backing));
+                let text = message_galley(painter, message.clone(), img);
+                assert!(message_fits(&text, img), "the whole {width} x {height} picture holds it");
+                assert_eq!(message_fits(&text, area), room, "{:?} in {area:?}", text.size());
+                assert_eq!(message_over_picture(painter, &message, img, area).is_some(), room, "drawn over the picture only with room");
+                if room {
+                    let at = message_pos(text.size(), img, area);
+                    assert!(at.y >= img.min.y, "its beginning is in the picture");
+                    assert!(at.y + text.size().y <= backing.min.y, "{at:?} {:?} runs under {backing:?}", text.size());
+                }
+            }
         });
         out.textures_delta.clear();
     }
@@ -311,7 +377,7 @@ mod tests {
         assert!(img.width() < 32.0, "narrower than the message's narrowest wrap: {:?}", img.size());
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            assert!(message_over_picture(ui.painter(), message, img).is_none(), "drawn over a {:?} picture", img.size());
+            assert!(message_over_picture(ui.painter(), message, img, img).is_none(), "drawn over a {:?} picture", img.size());
         });
         out.textures_delta.clear();
     }
@@ -323,7 +389,7 @@ mod tests {
         let img = fitted_picture(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 400.0)), 16.0 / 9.0);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let text = message_over_picture(ui.painter(), message, img).expect("fits the picture");
+            let text = message_over_picture(ui.painter(), message, img, img).expect("fits the picture");
             assert!(text.size().x <= img.width() && text.size().y <= img.height());
         });
         out.textures_delta.clear();
