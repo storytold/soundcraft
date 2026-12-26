@@ -108,6 +108,7 @@ thread_local! {
     static FAIL_NEXT_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HIDE_GAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last normalized Freq (12) value the Fixture Gain processor received on this thread,
     /// from the default the parameter starts at.
     static RECEIVED_FREQ: std::cell::Cell<f64> = const { std::cell::Cell::new(0.5) };
@@ -128,6 +129,12 @@ extern "C" fn fixture_set_activation_mode(fail_next_activate: bool, forget_gain:
 #[unsafe(no_mangle)]
 extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
+}
+
+/// Test hook: while `hidden` on this thread, the gain controller reports no usable gain value.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_gain_hidden(hidden: bool) {
+    HIDE_GAIN.with(|c| c.set(hidden));
 }
 
 fn log_call(call: impl Into<String>) {
@@ -744,6 +751,7 @@ impl IEditControllerTrait for GainController {
     unsafe fn getParamNormalized(&self, id: u32) -> f64 {
         check_controller_thread(&self.thread);
         match id {
+            7 if HIDE_GAIN.with(|c| c.get()) => f64::NAN,
             7 => f64::from_bits(self.gain.load(Ordering::Relaxed)),
             12 => f64::from_bits(self.freq.load(Ordering::Relaxed)),
             15 => f64::from_bits(self.shape.load(Ordering::Relaxed)),
