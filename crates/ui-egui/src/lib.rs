@@ -733,6 +733,12 @@ pub struct SoundApp {
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
     /// words that say it), for the status of a stop the app makes on its own.
     stop_note: Vec<(String, String)>,
+    /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
+    /// since the last Stop (a Play then is the same record attempt: Record, then Play).
+    lost_refusal: Option<(String, bool)>,
+    /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
+    /// (see `app::Stall`).
+    stall: Option<app::Stall>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// What the status line was told when the audio output or input device stopped or did not
