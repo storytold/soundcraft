@@ -1136,6 +1136,79 @@ fn a_hidden_midi_event_stays_hidden_in_a_copy_that_rounds_to_another_tick() {
     }
 }
 
+/// The saved performance of a copy, whole or of the clip's end, hides what the clip's end hid too.
+#[test]
+fn a_hidden_event_of_the_performance_stays_hidden_in_every_copy() {
+    // Where the selection starts and ends decides how the copy's start rounds.
+    for (start, end) in (0..60).flat_map(|start| (98..128).map(move |end| (start, end))) {
+        let (mut e, midi, id) = midi_fixture(48_000, 0, 98, &[1]);
+        let ctrl = soundcraft_midi::CtrlEvent { tick: 4, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(1), value: 1 };
+        let sysex = soundcraft_midi::SysExEvent { tick: 4, status: 0xF0, data: vec![0x7D, 1, 0xF7] };
+        let s = e.session_mut();
+        let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
+        let mut played = sequence.clone();
+        played.notes[0].start = 4;
+        played.ctrls.push(ctrl);
+        played.sysex.push(sysex);
+        s.midi_originals.insert(id.0, played);
+        assert!(s.tempo.tick_to_samples(4, s.sample_rate) >= 98, "the case under test: the events are hidden");
+        e.execute("edit.duplicate", &json!({"start": start, "end": end})).unwrap();
+        let s = e.session();
+        let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start >= end).unwrap();
+        let base = s.tempo.samples_to_ticks(copy.start, s.sample_rate);
+        let kept = &s.midi_originals[&copy.id.0];
+        let ticks = [kept.ctrls[0].tick, kept.sysex[0].tick].into_iter().chain(kept.notes.iter().map(|n| n.start));
+        for tick in ticks {
+            assert!(s.tempo.tick_to_samples(base + tick, s.sample_rate) >= copy.end(), "{start} to {end}: tick {tick} would sound");
+        }
+    }
+}
+
+/// A note shown inside the copied piece but played after it is pulled back inside the copy, however the copy's
+/// start rounds.
+#[test]
+fn a_note_of_the_performance_stays_inside_the_copied_piece() {
+    for (start, delay) in (40..100).flat_map(|start| [-1, 0, 1].map(|delay| (start, delay))) {
+        let (mut e, midi, id) = midi_fixture(44_100, 0, 20_000, &[50]);
+        let s = e.session_mut();
+        s.edit.values.insert(format!("rtp.{}.delay", midi.0), delay as f64);
+        let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
+        let mut played = sequence.clone();
+        played.notes[0].start = 600;
+        s.midi_originals.insert(id.0, played);
+        e.execute("edit.duplicate", &json!({"start": start, "end": 10_000 + start / 7})).unwrap();
+        let s = e.session();
+        let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start >= 10_000 && c.id != id).unwrap();
+        let notes = &s.midi_originals[&copy.id.0].notes;
+        assert_eq!(notes.len(), 1);
+        let base = s.tempo.samples_to_ticks(copy.start, s.sample_rate);
+        let plays = base + soundcraft_mix::delayed_tick(notes[0].start, delay);
+        assert!(s.tempo.tick_to_samples(plays, s.sample_rate) < copy.end(), "from {start}, delay {delay}: the note is lost");
+    }
+}
+
+/// A copied piece plays a note of the performance when the original does, after the track's real-time delay, and
+/// a note the clip's end hides stays hidden.
+#[test]
+fn a_note_of_the_performance_plays_in_the_copied_piece_as_in_the_original() {
+    // The clip ends at tick 1000 and the piece at tick 950.
+    for (delay, played, plays) in [(200, 900, None), (-2, 951, Some(949)), (-2, 940, Some(938))] {
+        let (mut e, midi, id) = midi_fixture(48_000, 0, 25_000, &[900]);
+        let s = e.session_mut();
+        s.edit.values.insert(format!("rtp.{}.delay", midi.0), delay as f64);
+        let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
+        let mut performance = sequence.clone();
+        performance.notes[0].start = played;
+        s.midi_originals.insert(id.0, performance);
+        e.execute("edit.duplicate", &json!({"start": 0, "end": 23_750})).unwrap();
+        let s = e.session();
+        let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start == 23_750).unwrap();
+        let tick = soundcraft_mix::delayed_tick(s.midi_originals[&copy.id.0].notes[0].start, delay);
+        let inside = tick * 25 < copy.length;
+        assert_eq!(inside.then_some(tick), plays, "played at {played}, delay {delay}");
+    }
+}
+
 /// The track's real-time delay decides what is hidden, as in playback: with -1 tick the note at
 /// tick 4 plays inside the 98-sample clip and must still play inside the copy; with +1 the note at
 /// tick 3 plays past the end and must stay past the copy's end.
@@ -1329,19 +1402,13 @@ fn empty_automation_lanes_do_not_use_up_the_event_budget() {
 #[test]
 fn a_sysex_event_before_tick_zero_is_refused_like_a_note_or_controller() {
     let sysex = || soundcraft_midi::SysExEvent { tick: -1, status: 0xF0, data: vec![0x7D, 0x01, 0xF7] };
-    // A whole-clip copy and a piece copy of a clip holding the event, and a whole copy of a clip whose saved
-    // performance holds it: each is refused with nothing changed, as a negative note or controller tick is.
-    for (piece, in_performance) in [(false, false), (true, false), (false, true)] {
+    // A whole-clip copy and a piece copy of a clip holding the event: each is refused with nothing changed, as a
+    // negative note or controller tick is. (A saved performance may hold one, which a start trim cut off.)
+    for piece in [false, true] {
         let (mut e, midi, id) = midi_fixture(48_000, 0, 1000, &[10]);
-        if in_performance {
-            let mut original = Sequence::default();
-            original.sysex.push(sysex());
-            e.session_mut().midi_originals.insert(id.0, original);
-        } else {
-            let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
-            let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
-            sequence.sysex.push(sysex());
-        }
+        let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
+        let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
+        sequence.sysex.push(sysex());
         let end = if piece { 500 } else { 1000 };
         assert_refused(e, "edit.duplicate", json!({"start": 0, "end": end}));
     }

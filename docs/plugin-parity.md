@@ -54,12 +54,13 @@ User report #152: a saved instrument level does not reach the bounce.
 | Sidechain / key input | ✅ | ❌ | All three hosts |
 | ARA 2 (pitch/time editors in the timeline) | ✅ | ❌ | Menu leaves Track/Clip/Window ▸ ARA still missing |
 | Crash isolation | in-process (DSP on HDX) | in-process | Out-of-process hosting would beat Pro Tools |
-| Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287). Realtime playback follows built-ins, VST3 plugins (asked on the main thread every UI frame, or ten times a second behind another window, so also those that announce it late or never), and CLAP plugins, which get the restart they ask for while they play (silent for that moment). Not yet: Audio Units |
+| Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 and Audio Units asked between blocks, #1287). Realtime playback follows built-ins, VST3 plugins and Audio Units (asked on the main thread every UI frame, or ten times a second behind another window, so also a VST3 plugin that announces it late or never), and CLAP plugins, which get the restart they ask for while they play (silent for that moment) |
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | trivial | Playback and offline renders follow an Audio Unit's latency when a setting changes it (#3301) |
 | 2026-12-23 | trivial | Playback follows a VST3 plugin's latency change it never announces, and the audio thread no longer asks the plugin for it |
 | 2026-12-23 | trivial | Editors: VST3 (macOS, Windows) and embedded CLAP (Windows) editors no longer close when SoundCraft is deactivated (macOS) or minimized (Windows): a window the system hides no longer counts as closed |
 | 2026-12-23 | trivial | Playback follows a CLAP plugin's latency change, and the other tracks stay lined up through a latency change, without a gap up to 4,095 samples (a jump past that starts with a short silence, and makes a longer line on the audio thread) |
