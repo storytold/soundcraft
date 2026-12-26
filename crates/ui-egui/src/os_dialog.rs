@@ -138,6 +138,9 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
         // ⌘W closes the dialog's window, as its close button does.
         // `|=`: a second pass in the frame sees the key no more.
         closed |= ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::W));
+        if !modal {
+            crate::shortcuts::leave_keys_to_session(ui.ctx());
+        }
         if !open {
             ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
         }

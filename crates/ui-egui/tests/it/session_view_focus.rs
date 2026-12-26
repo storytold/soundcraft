@@ -506,6 +506,16 @@ mod native {
     }
 
     #[test]
+    fn in_front_of_the_edit_window_a_tool_window_leaves_space_to_the_transport() {
+        let (ctx, mut app) = desktop();
+        app.run("window.automation", json!({"value": true})).unwrap();
+        frames(&ctx, &mut app, Vec::new());
+        assert!(app.ui.show_automation);
+        frames(&ctx, &mut app, key_down(Key::Space, Modifiers::NONE));
+        assert!(app.engine.transport.playing, "Space started nothing; window in front: {:?}, main: {}", FRONT.get(), FRONT.get() == ViewportId::ROOT);
+    }
+
+    #[test]
     fn in_front_of_the_edit_window_a_dialogs_field_takes_a_paste() {
         let (ctx, mut app) = desktop();
         app.run("setup.preferences", json!({"value": true})).unwrap();
@@ -543,6 +553,42 @@ mod native {
         }
     }
 
+    #[test]
+    fn in_front_of_the_edit_window_undo_and_save_reach_the_session_once() {
+        let (ctx, mut app) = desktop();
+        let before = app.engine.undo_history();
+        app.run("track.rename", json!({"track": "Kick", "name": "Kick In"})).unwrap();
+        assert_ne!(app.engine.undo_history(), before);
+        app.run("window.automation", json!({"value": true})).unwrap();
+        frames(&ctx, &mut app, Vec::new());
+        frames(&ctx, &mut app, key_tap(Key::Z, Modifiers::COMMAND));
+        assert_eq!(app.engine.undo_history(), before);
+        frames(&ctx, &mut app, key_tap(Key::S, Modifiers::COMMAND));
+        assert!(matches!(&app.dialogs.open, Some(Dialog::PathPrompt { cmd, .. }) if cmd == "session.save_as"));
+    }
+
+    /// The keys that open a tool window close it again from that window, as they do where it is drawn in the main one.
+    #[test]
+    fn in_front_of_the_edit_window_a_tool_window_closes_by_the_keys_that_open_it() {
+        let (ctx, mut app) = desktop();
+        let keys = soundcraft_ui_egui::keymap::default_of("window.automation").expect("Automation has a shortcut");
+        let (modifiers, key) = soundcraft_ui_egui::shortcuts::parse(keys).unwrap();
+        frames(&ctx, &mut app, key_tap(key, modifiers));
+        assert!(app.ui.show_automation, "{keys} opens it from the Edit window");
+        frames(&ctx, &mut app, key_tap(key, modifiers));
+        assert!(!app.ui.show_automation, "{keys} closed nothing; window in front: {:?}", FRONT.get());
+    }
+
+    #[test]
+    fn in_front_of_the_edit_window_a_modal_dialog_keeps_its_keys_from_the_session() {
+        let (ctx, mut app) = desktop();
+        app.run("setup.preferences", json!({"value": true})).unwrap();
+        frames(&ctx, &mut app, Vec::new());
+        frames(&ctx, &mut app, key_tap(Key::Space, Modifiers::NONE));
+        assert!(app.ui.show_preferences);
+        assert!(!app.engine.transport.playing, "Space started the transport from under Preferences");
+    }
+
     /// A dialog's keys are read in the window it is drawn in.
     #[test]
     fn in_front_of_the_edit_window_escape_cancels_a_dialog() {
@@ -551,6 +597,51 @@ mod native {
         frames(&ctx, &mut app, Vec::new());
         frames(&ctx, &mut app, key_tap(Key::Escape, Modifiers::NONE));
         assert!(app.dialogs.open.is_none(), "Escape closed nothing; window in front: {:?}", FRONT.get());
+    }
+
+    /// Where the main window's control named `name` is, from the accessibility tree of its passes.
+    fn in_edit_window(ctx: &egui::Context, app: &mut SoundApp, name: &str) -> Pos2 {
+        ctx.enable_accesskit();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
+        let mut bounds = None;
+        // The tree comes with the pass after the one that asks for it.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(RawInput { screen_rect, ..Default::default() }, |ui| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            });
+            let nodes = out.platform_output.accesskit_update.iter().flat_map(|update| &update.nodes);
+            bounds = nodes.filter(|(_, node)| node.label() == Some(name)).find_map(|(_, node)| node.bounds()).or(bounds);
+            out.textures_delta.clear();
+        }
+        let bounds = bounds.unwrap_or_else(|| panic!("no `{name}` in the Edit window"));
+        Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)
+    }
+
+    /// egui keeps a focus for each window, so a text field of the Edit window still has its own while a tool window is in
+    /// front. The keys that window leaves to the session are not the field's, nor the session's while the field has it.
+    /// Only where the tool window is a window of its own: drawn in the main window, it shares that window's keys.
+    #[test]
+    fn in_front_of_the_edit_window_a_tool_window_leaves_a_field_behind_it_alone() {
+        let (ctx, mut app) = desktop();
+        let at = in_edit_window(&ctx, &mut app, "Find clips");
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frames(&ctx, &mut app, vec![Event::PointerMoved(at), button(true)]);
+        frames(&ctx, &mut app, vec![button(false)]);
+        frames(&ctx, &mut app, vec![Event::Text("kick".into())]);
+        let filter = || ctx.memory(|m| m.data.get_temp::<String>(Id::unique("clip_filter"))).unwrap_or_default();
+        let typed = filter();
+        assert!(!typed.is_empty(), "the Clips filter takes the text");
+        let undo = app.engine.undo_history();
+        app.run("window.automation", json!({"value": true})).unwrap();
+        frames(&ctx, &mut app, Vec::new());
+        assert_ne!(FRONT.get(), ViewportId::ROOT, "Automation is a window of its own");
+        assert!(ctx.text_edit_focused(), "the Clips filter still has the main window's focus");
+        for key in [Key::Backspace, Key::ArrowLeft, Key::Delete] {
+            frames(&ctx, &mut app, key_tap(key, Modifiers::NONE));
+        }
+        assert_eq!(filter(), typed, "the field behind keeps its text");
+        assert_eq!(app.engine.undo_history(), undo, "and the session is as it was");
     }
 
     /// The main window cannot see the focus of a dialog's own window: the dialog says when one of its text fields has the
