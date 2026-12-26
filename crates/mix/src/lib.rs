@@ -123,7 +123,7 @@ use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
+pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, open_streamed,
     open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,

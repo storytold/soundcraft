@@ -138,6 +138,8 @@ impl SoundApp {
         let mut result = copy.execute(id, params).map_err(|error| error.to_string());
         match &mut result {
             Ok(reply) => {
+                // (a copy that had to link an import's lost original says so)
+                self.say_warning(id, reply);
                 crate::bounce::explain_what_is_missing(self, reply);
                 self.report_settings_not_saved(id, &unread, reply);
             }
