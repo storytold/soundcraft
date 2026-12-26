@@ -352,8 +352,8 @@ fn keyboard_key_rect(r: egui::Rect, note: u8) -> egui::Rect {
 fn plays_after_queue(e: &soundcraft_engine::Engine) -> bool {
     use soundcraft_engine::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection | R::HalfSpeed | R::Record => true,
-        R::Stop | R::Pause | R::ResetSession => false,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed | R::Record | R::RecordInto(_) => true,
+        R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,
     })
@@ -2095,12 +2095,16 @@ mod step_entry_tests {
     fn a_play_or_record_waiting_in_this_pass_counts_as_playing() {
         let mut e = Engine::default();
         assert!(!plays_after_queue(&e), "stopped, nothing waiting");
-        for r in [R::Play, R::PlayFrom(480_000), R::PlaySelection, R::HalfSpeed, R::Record, R::TogglePlay] {
+        let range = soundcraft_time::Range::new(0, 48_000);
+        for r in [R::Play, R::PlayFrom(480_000), R::PlaySelection, R::PlayRange(range), R::HalfSpeed, R::Record, R::RecordInto(range), R::TogglePlay]
+        {
             e.transport_requests = vec![r.clone()];
             assert!(plays_after_queue(&e), "{r:?} waiting");
         }
         e.transport_requests = vec![R::Play, R::Stop];
         assert!(!plays_after_queue(&e), "Play then Stop ends stopped");
+        e.transport_requests = vec![R::Record, R::CancelTake];
+        assert!(!plays_after_queue(&e), "Record then Cancel ends stopped");
         e.transport_requests = vec![R::Locate(0)];
         assert!(!plays_after_queue(&e), "a Locate alone does not play");
     }

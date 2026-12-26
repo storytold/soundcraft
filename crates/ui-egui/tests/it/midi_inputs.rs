@@ -802,15 +802,19 @@ fn space_on_a_focused_key_plays_it_while_recording() {
     space(&mut h, false);
     assert_eq!(sent(&h), (before + 2, Some((0x80, 60, 0))));
     assert!(h.state().engine.transport.recording);
-    // Escape takes the focus off the key: Space is the transport's again and stops the pass.
+    // Escape closes the window, as it closes the topmost floating window: no key has the focus,
+    // the pass runs on, and Space is the transport's again and stops the pass.
     press(&mut h, Key::Escape);
+    assert!(!h.state().ui.show_midi_keyboard, "Escape closes the window");
     assert!(!button_focused(&h), "no key has the focus");
     assert!(h.state().engine.transport.recording, "Escape leaves the pass running");
     press(&mut h, Key::Space);
     assert!(!h.state().engine.transport.recording && !h.state().engine.transport.playing, "Space with no key focused stops the pass");
     assert_eq!(sent(&h).0, before + 2, "and plays no key");
     h.run_steps(5);
-    // The pass starts with nothing focused, and Tab reaches the key during it.
+    // The pass starts with nothing focused, and Tab reaches the key of the window opened again.
+    h.state_mut().ui.show_midi_keyboard = true;
+    h.run_steps(3);
     assert!(!button_focused(&h));
     h.state_mut().run("transport.record", serde_json::json!({})).unwrap();
     h.run_steps(3);
