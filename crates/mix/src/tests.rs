@@ -3164,7 +3164,8 @@ fn a_fader_moved_while_the_interface_monitors_does_not_start_from_its_old_level(
         eng.render(s, 0, 512, &mut out);
         [peak(&out[0]), peak(&eng.busses[&bus].buf[0])]
     };
-    assert!(heard(&s).iter().all(|x| *x > 0.1), "both are up");
+    let up = heard(&s);
+    assert!(up.iter().all(|x| *x > 0.1), "both are up");
     s.edit.set_flag("options.low_latency_monitoring", true);
     assert_eq!(heard(&s), [0.0; 2], "the interface monitors");
     let mixer = &mut s.track_mut(live).unwrap().mixer;
@@ -3174,6 +3175,7 @@ fn a_fader_moved_while_the_interface_monitors_does_not_start_from_its_old_level(
     s.edit.set_flag("options.low_latency_monitoring", false);
     let (first, then) = (heard(&s), heard(&s));
     assert!(first.iter().zip(&then).all(|(f, t)| *f > 0.0 && *f < t * 1.1), "{first:?} in the first block, {then:?} after it");
+    assert!(then.iter().zip(&up).all(|(t, u)| *t < u / 50.0), "{then:?} with both down, {up:?} before");
 }
 
 #[test]
