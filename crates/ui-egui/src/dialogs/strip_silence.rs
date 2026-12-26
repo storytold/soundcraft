@@ -154,10 +154,10 @@ pub(super) fn strip_name_fields(ui: &mut egui::Ui, names: &mut StripNames, label
         ui.text_edit_singleline(&mut names.name).labelled_by(name.id);
         ui.end_row();
         let number = ui.label(crate::localization::text(number));
-        ui.add(egui::DragValue::new(&mut names.number).range(0..=StripNames::MAX_NUMBER)).labelled_by(number.id);
+        ui.add(crate::widgets::value_box(egui::DragValue::new(&mut names.number)).range(0..=StripNames::MAX_NUMBER)).labelled_by(number.id);
         ui.end_row();
         let zeros = ui.label(crate::localization::text(zeros));
-        ui.add(egui::DragValue::new(&mut names.zeros).range(0..=StripNames::MAX_ZEROS)).labelled_by(zeros.id);
+        ui.add(crate::widgets::value_box(egui::DragValue::new(&mut names.zeros)).range(0..=StripNames::MAX_ZEROS)).labelled_by(zeros.id);
         ui.end_row();
         let suffix = ui.label(crate::localization::text("Suffix"));
         ui.text_edit_singleline(&mut names.suffix).labelled_by(suffix.id);
