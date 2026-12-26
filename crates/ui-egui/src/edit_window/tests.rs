@@ -2860,6 +2860,27 @@ fn letting_go_past_the_edge_scrolls_the_timeline_no_further() {
     }
 }
 
+/// The press of a finger, or a slow frame, brings the way from where the mouse was left.
+#[test]
+fn a_press_on_a_scroll_bar_scrolls_nothing_wherever_the_mouse_was_left() {
+    use egui::TouchPhase::{Move, Start};
+    let mut h = harness(20);
+    h.state_mut().run("view.scroll", json!({"to": 480_000})).unwrap();
+    h.state_mut().edit_layout.scroll_y = 300.0;
+    h.run_steps(2);
+    let scroll = |h: &Harness<SoundApp>| (h.state().engine.session().edit.zoom.scroll, h.state().edit_layout.scroll_y);
+    for bar in ["Scroll the timeline", "Scroll the tracks"] {
+        let at = h.get_by_label(bar).rect().center();
+        feed(&mut h, vec![vec![egui::Event::PointerMoved(at - vec2(90.0, 90.0))]]);
+        let before = scroll(&h);
+        feed(&mut h, finger(false, 1, Start, at));
+        assert_eq!(scroll(&h), before, "{bar}: the press");
+        feed(&mut h, finger(false, 1, Move, at + vec2(9.0, 9.0)));
+        assert_ne!(scroll(&h), before, "{bar}: the drag");
+        feed(&mut h, finger(false, 1, egui::TouchPhase::End, at));
+    }
+}
+
 /// A pass redrawn by egui must still contribute one frame-time sample, measured from the host clock rather than
 /// UI input time.
 #[test]
