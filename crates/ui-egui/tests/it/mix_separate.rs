@@ -393,7 +393,27 @@ fn native_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
 /// The input of each pass, and which window gets it. The main one shows Edit.
 type Inputs = Vec<(MainWindow, Vec<Event>)>;
 
-fn tracks_and_panels(inputs: &dyn Fn(&dyn Fn(MainWindow, &str) -> Pos2) -> Inputs) -> [serde_json::Value; 3] {
+/// One finger in the Mix window. The system can take it back, as Wayland does for a gesture of its own: no release comes then.
+fn finger(id: u64, phase: TouchPhase, pos: Pos2) -> (MainWindow, Vec<Event>) {
+    let touch = Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos, force: None };
+    let events = match phase {
+        TouchPhase::Start => vec![touch, Event::PointerMoved(pos), button(pos, true)],
+        TouchPhase::Move => vec![touch, Event::PointerMoved(pos)],
+        TouchPhase::End => vec![touch, button(pos, false), Event::PointerGone],
+        TouchPhase::Cancel => vec![touch, Event::PointerGone],
+    };
+    (MainWindow::Mix, events)
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+}
+
+fn finger_drag(id: u64, from: Pos2, to: Pos2) -> Inputs {
+    vec![finger(id, TouchPhase::Start, from), finger(id, TouchPhase::Move, to), finger(id, TouchPhase::Move, to)]
+}
+
+fn tracks_and_panels(commands: &[(&str, serde_json::Value)], inputs: &dyn Fn(&dyn Fn(MainWindow, &str) -> Pos2) -> Inputs) -> [serde_json::Value; 3] {
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
     ctx.enable_accesskit();
@@ -401,7 +421,11 @@ fn tracks_and_panels(inputs: &dyn Fn(&dyn Fn(MainWindow, &str) -> Pos2) -> Input
     egui::Context::set_immediate_viewport_renderer(native_mix);
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("window.mix_separate", json!({"value": true})).unwrap();
+    for (command, params) in commands {
+        app.run(command, params.clone()).unwrap();
+    }
     let pass = |app: &mut SoundApp, (window, events)| {
+        app.advance_test_clock(std::time::Duration::from_millis(50));
         let [in_main, in_mix] = if window == MainWindow::Edit { [events, Vec::new()] } else { [Vec::new(), events] };
         MIX_EVENTS.set(in_mix);
         shown(ctx.run_ui(input(ViewportId::ROOT, in_main), |ui| {
@@ -422,24 +446,11 @@ fn tracks_and_panels(inputs: &dyn Fn(&dyn Fn(MainWindow, &str) -> Pos2) -> Input
     [json!(app.engine.session().tracks), json!(app.ui.mix_docking), json!(app.ui.docking)]
 }
 
-/// The system takes a finger back for a gesture of its own, as Wayland can, and no release comes.
 #[test]
 fn a_drag_whose_finger_the_system_takes_back_drops_nothing_in_the_separate_window() {
     use MainWindow::{Edit, Mix};
-    use TouchPhase::{Cancel, End, Move, Start};
+    use TouchPhase::{Cancel, End, Start};
     let moved = Event::PointerMoved;
-    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    let finger = |id, phase, pos| {
-        let touch = Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos, force: None };
-        let events = match phase {
-            Start => vec![touch, moved(pos), button(pos, true)],
-            Move => vec![touch, moved(pos)],
-            End => vec![touch, button(pos, false), Event::PointerGone],
-            Cancel => vec![touch, Event::PointerGone],
-        };
-        (Mix, events)
-    };
-    let drag = |id, from, to| vec![finger(id, Start, from), finger(id, Move, to), finger(id, Move, to)];
     for (window, changes, [what, to, next]) in [
         (Mix, 0, ["Insert A for Kick", "Insert C for Snare", "Insert C for Hats"]),
         (Mix, 1, ["Move tab group", "Insert C for Snare", "Kick level"]),
@@ -447,7 +458,7 @@ fn a_drag_whose_finger_the_system_takes_back_drops_nothing_in_the_separate_windo
         (Edit, 2, ["Move tab group", "Hats track name", "Insert C for Hats"]),
     ] {
         let after = |inputs: &dyn Fn(Pos2, Pos2, Pos2) -> Inputs| {
-            tracks_and_panels(&|at| inputs(at(window, what), at(window, to), at(Mix, next)))[changes].take()
+            tracks_and_panels(&[], &|at| inputs(at(window, what), at(window, to), at(Mix, next)))[changes].take()
         };
         let untouched = after(&|_, _, _| Vec::new());
         let dropped = |palm: bool| {
@@ -468,11 +479,30 @@ fn a_drag_whose_finger_the_system_takes_back_drops_nothing_in_the_separate_windo
             let taken_back = after(&|from, to, next| {
                 let next_press = [finger(1, Cancel, to), finger(2, Start, next)];
                 let next_press = if slow { vec![(Mix, next_press.map(|(_, events)| events).concat())] } else { next_press.to_vec() };
-                [drag(1, from, to), next_press, vec![finger(2, End, next)]].concat()
+                [finger_drag(1, from, to), next_press, vec![finger(2, End, next)]].concat()
             });
             assert!(taken_back == untouched, "{what}: the next tap drops nothing, pressed in the input of the cancel: {slow}");
         }
-        let again = after(&|from, to, _| [drag(1, from, to), vec![finger(1, Cancel, to)], drag(2, from, to), vec![finger(2, End, to)]].concat());
+        let again = after(&|from, to, _| {
+            [finger_drag(1, from, to), vec![finger(1, Cancel, to)], finger_drag(2, from, to), vec![finger(2, End, to)]].concat()
+        });
         assert!(again == by_mouse, "{what}: the next finger can drag it again");
     }
+}
+
+/// Touch writes a fader while it is held.
+#[test]
+fn touch_writes_no_more_for_a_fader_whose_finger_the_system_takes_back() {
+    let written = |end| {
+        let ride = [("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "touch"})), ("transport.play", json!({"from": 0}))];
+        let [tracks, ..] = tracks_and_panels(&ride, &|at| {
+            let (fader, mute) = (at(MainWindow::Mix, "Kick level"), at(MainWindow::Mix, "Mute for Snare"));
+            let down = fader + vec2(0.0, 40.0);
+            let next = [vec![finger(1, end, down), finger(2, TouchPhase::Start, mute)], vec![(MainWindow::Mix, Vec::new()); 10]].concat();
+            [finger_drag(1, fader, down), next].concat()
+        });
+        let kick = serde_json::from_value::<Vec<soundcraft_model::Track>>(tracks).unwrap().remove(0);
+        kick.lane(&soundcraft_model::AutoParam::Volume).expect("Touch writes the drag").points.len()
+    };
+    assert_eq!(written(TouchPhase::Cancel), written(TouchPhase::End), "the next finger holds Snare's Mute");
 }
