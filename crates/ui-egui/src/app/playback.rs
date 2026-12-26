@@ -1089,6 +1089,9 @@ impl SoundApp {
             // While what was played rings out, this is the second Stop, which cuts it.
             if self.is_playing() || self.player.as_ref().is_some_and(soundcraft_playback::Player::tail_rings) {
                 self.stop_play();
+            } else if let Some(p) = &self.player {
+                // A Stop still on its way to the player may start one.
+                p.cut_tails();
             }
             return;
         }

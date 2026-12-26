@@ -655,9 +655,8 @@ impl AudioState {
                     let stopped = std::mem::replace(&mut self.playing, false);
                     self.end = None;
                     self.looped = None;
-                    // The Stop that follows playback's own end, or a second one sent along with
-                    // the first, leaves the tail; one that comes while it rings cuts it.
-                    let same = self.ring.as_mut().is_some_and(|r| std::mem::take(&mut r.stop_to_come) || r.is_new());
+                    // The Stop that follows playback's own end leaves the tail; any other that comes while it rings cuts it.
+                    let same = self.ring.as_mut().is_some_and(|r| std::mem::take(&mut r.stop_to_come));
                     if same {
                         self.next = self.pos;
                         self.mix.release_auditions();

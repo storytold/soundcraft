@@ -6874,10 +6874,8 @@ fn second_pass() -> Vec<f32> {
 fn a_tail_goes_on_when_the_playhead_is_moved_and_ends_at_another_stop_or_song() {
     let (mut st, tx) = tone_through(PLATE);
     tenths(&mut st, 3);
-    // As the app sends them when a loop recording is ended by a move: both Stops at once.
     tx.send(Cmd::Stop).unwrap();
     tx.send(Cmd::Locate(0)).unwrap();
-    tx.send(Cmd::Stop).unwrap();
     assert!(tenths(&mut st, 1)[0] > 0.01);
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 0);
     tx.send(Cmd::Locate(96_000)).unwrap();
@@ -6886,11 +6884,14 @@ fn a_tail_goes_on_when_the_playhead_is_moved_and_ends_at_another_stop_or_song() 
     tx.send(Cmd::Stop).unwrap();
     assert_eq!(tenths(&mut st, 2), [0.0, 0.0]);
 
-    let (mut st, tx) = tone_through(PLATE);
-    tenths(&mut st, 3);
-    tx.send(Cmd::Stop).unwrap();
-    tx.send(Cmd::CutTails).unwrap();
-    assert_eq!(tenths(&mut st, 2), [0.0, 0.0]);
+    // Also when both come before anything of the tail was rendered.
+    for second in [Cmd::Stop, Cmd::CutTails] {
+        let (mut st, tx) = tone_through(PLATE);
+        tenths(&mut st, 3);
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(second).unwrap();
+        assert_eq!(tenths(&mut st, 2), [0.0, 0.0]);
+    }
 }
 
 /// The app sees that playback ended by itself, and sends its Stop, some time after.

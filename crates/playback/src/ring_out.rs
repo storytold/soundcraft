@@ -40,11 +40,6 @@ impl RingOut {
         Self { at, stop_to_come, over: false, frames: 0, quiet: 0, stretch: 0, loudest: 0.0, before: f32::INFINITY, faded: None }
     }
 
-    /// Whether nothing was rendered since the transport stopped.
-    pub(crate) fn is_new(&self) -> bool {
-        self.frames == 0
-    }
-
     /// Take in a block of `frames` whose loudest sample is `peak`; the gains to take it from and to
     /// when it is to fade. With `live` something else is heard too (a monitored input, a keyboard):
     /// that is not to fade, and hides how loud the tail is.
