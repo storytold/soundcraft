@@ -29,6 +29,129 @@ enum Mapping {
     Linear,
 }
 
+/// Points sampled for a [`Mapping::Plain`] parameter's plain curve. `set_param` runs on the
+/// audio thread, which must never call the plugin's edit controller (real controllers are not
+/// internally synchronised: a call racing the UI thread's crashes the plugin), so the mapping is
+/// a snapshot taken when the instance is created and inverted in `normalized_from_plain`.
+const CURVE_SAMPLES: usize = 129;
+
+/// `normalizedParamToPlain` sampled at [`CURVE_SAMPLES`] points over the range `min..=max`,
+/// for a parameter with `steps` steps (0 when it is continuous).
+fn plain_curve(inst: &Instance, id: u32, min: f64, max: f64, steps: i32) -> Curve {
+    let c: Vec<f64> = (0..CURVE_SAMPLES).map(|i| inst.to_plain(id, i as f64 / (CURVE_SAMPLES - 1) as f64).unwrap_or(f64::NAN)).collect();
+    curve_from_samples(&c, min, max, steps)
+}
+
+/// The curve to store for samples of a parameter whose range is `min..=max`. Empty when the
+/// samples are unusable (non-finite or not monotonic) or already lie on the line from `min` to
+/// `max`, which is what `normalized_from_plain` falls back to: a linear parameter then costs no
+/// memory (most plugins map every parameter linearly). So may the samples of a parameter with
+/// `steps` steps, up to one step off: `step / steps` on that line is a value VST3 reads as exactly
+/// that step, while a curve through the sampled staircase can land on the one beside it.
+fn curve_from_samples(c: &[f64], min: f64, max: f64, steps: i32) -> Curve {
+    let monotonic = c.windows(2).all(|w| w[0] <= w[1]) || c.windows(2).all(|w| w[0] >= w[1]);
+    if !monotonic || !c.iter().all(|v| v.is_finite()) {
+        return Curve::default();
+    }
+    let span = max - min;
+    let last = c.len().saturating_sub(1).max(1) as f64;
+    // Within a millionth of the span, so the fallback answers within a millionth of the curve:
+    // below what an f32 plain value resolves.
+    let step = if steps > 0 { 1.0 / f64::from(steps) } else { 0.0 };
+    let linear = span > 0.0 && c.iter().enumerate().all(|(i, &v)| (v - (min + span * i as f64 / last)).abs() <= (step + 1e-6) * span);
+    if linear { Curve::default() } else { Curve::new(c) }
+}
+
+/// A sampled plain curve, ready to invert. Everything the inverse needs is worked out here, on
+/// the creating thread, so [`Curve::normalized`] runs on the audio thread without calling the
+/// controller or allocating.
+#[derive(Default)]
+struct Curve {
+    /// The samples, negated when the curve falls, so they grow with the normalized value.
+    xs: Vec<f64>,
+    /// `1.0`, or `-1.0` when the samples were negated.
+    sign: f64,
+    /// Fritsch–Carlson slopes at each sample; empty when two samples are equal or a slope is not
+    /// finite (such a curve is interpolated linearly).
+    slopes: Vec<f64>,
+}
+
+impl Curve {
+    fn new(samples: &[f64]) -> Curve {
+        let Some(last) = samples.len().checked_sub(1).filter(|&l| l > 0) else { return Curve::default() };
+        let sign = if samples[last] >= samples[0] { 1.0 } else { -1.0 };
+        let xs: Vec<f64> = samples.iter().map(|p| sign * p).collect();
+        let slopes = if last >= 2 && xs.windows(2).all(|w| w[1] > w[0]) { Self::slopes(&xs, last as f64) } else { Vec::new() };
+        // Extreme but finite samples can still overflow a slope (its denominator underflows), and
+        // an infinite slope turns the cubic into NaN at a knot; such a curve is interpolated
+        // linearly instead.
+        let slopes = if slopes.iter().all(|d| d.is_finite()) { slopes } else { Vec::new() };
+        Curve { xs, sign, slopes }
+    }
+
+    /// Fritsch–Carlson slopes of the samples `(xs, j/last)` at each node, for the monotone cubic
+    /// in [`Curve::normalized`]. `xs` must be strictly increasing and hold at least three samples.
+    fn slopes(xs: &[f64], last: f64) -> Vec<f64> {
+        let n = xs.len() - 1;
+        let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+        let del: Vec<f64> = h.iter().map(|&h| 1.0 / (last * h)).collect();
+        let mut d = vec![0.0; xs.len()];
+        // Interior nodes: the weighted harmonic mean of the neighbouring secant slopes.
+        for k in 1..n {
+            let (w1, w2) = (2.0 * h[k] + h[k - 1], h[k] + 2.0 * h[k - 1]);
+            d[k] = (w1 + w2) / (w1 / del[k - 1] + w2 / del[k]);
+        }
+        // The ends: a one-sided estimate through the first/last three nodes, limited so the cubic
+        // stays monotone (a slope against the secant's direction is zeroed, an oversized one cut).
+        let end = |d0: f64, d1: f64, d2: f64| {
+            if d0 * d1 <= 0.0 {
+                0.0
+            } else if d1 * d2 < 0.0 && d0.abs() > 3.0 * d1.abs() {
+                3.0 * d1
+            } else {
+                d0
+            }
+        };
+        d[0] = end(((2.0 * h[0] + h[1]) * del[0] - h[0] * del[1]) / (h[0] + h[1]), del[0], del[1]);
+        d[n] = end(((2.0 * h[n - 1] + h[n - 2]) * del[n - 1] - h[n - 1] * del[n - 2]) / (h[n - 1] + h[n - 2]), del[n - 1], del[n - 2]);
+        d
+    }
+
+    /// The normalized value for plain `v`. Out-of-range values clamp to the ends, as
+    /// `plainParamToNormalized`'s result is clamped anyway.
+    fn normalized(&self, v: f64) -> Option<f64> {
+        let xs = &self.xs;
+        let last = xs.len().checked_sub(1)?;
+        if last == 0 || !v.is_finite() {
+            return None;
+        }
+        let v = self.sign * v;
+        if v <= xs[0] {
+            return Some(0.0);
+        }
+        if v >= xs[last] {
+            return Some(1.0);
+        }
+        // The segment holding `v` (`v` is strictly inside, so `pos` is 1..=last).
+        let j = xs.partition_point(|&x| x <= v) - 1;
+        let h = xs[j + 1] - xs[j];
+        if h <= 0.0 {
+            // A flat in the curve has no slope to interpolate along; take its start.
+            return Some(j as f64 / last as f64);
+        }
+        let t = ((v - xs[j]) / h).clamp(0.0, 1.0);
+        let (Some(&d0), Some(&d1)) = (self.slopes.get(j), self.slopes.get(j + 1)) else {
+            return Some((j as f64 + t) / last as f64);
+        };
+        // Monotone cubic (Fritsch–Carlson) through the samples, evaluated in the segment; far
+        // more accurate than linear on curved mappings (log knobs) for the same sample count.
+        let (t2, t3) = (t * t, t * t * t);
+        let y = |k: usize| k as f64 / last as f64;
+        let n = (2.0 * t3 - 3.0 * t2 + 1.0) * y(j) + (t3 - 2.0 * t2 + t) * h * d0 + (-2.0 * t3 + 3.0 * t2) * y(j + 1) + (t3 - t2) * h * d1;
+        Some(n.clamp(0.0, 1.0))
+    }
+}
+
 /// A hosted VST3 plugin. Parameter ids are VST3 `ParamID`s as decimal strings ("0", "17", …);
 /// values are plain (display) values with their names and ranges in `info().params`.
 pub struct Vst3Plugin {
@@ -39,7 +162,15 @@ pub struct Vst3Plugin {
     /// The plugin's own unit label of each param (same order as `ids`), read once.
     units: Vec<String>,
     maps: Vec<Mapping>,
+    /// Sampled plain curves of the [`Mapping::Plain`] params (same order as `ids`; empty for the
+    /// others), so `normalized_from_plain` never calls the controller off the creating thread.
+    curves: Vec<Curve>,
     values: Vec<f32>,
+    /// The normalized value behind each of `values` (same order): what the controller said when
+    /// the value was read from it, or what `set_param` last sent. Kept because a plain value may
+    /// not lead back to it: a stretch where the curve is flat has one plain value for many
+    /// settings.
+    normalized: Vec<Option<f64>>,
     /// Values waiting for the next block: (param id, normalized value, call order). Coalesced per
     /// id; bounded.
     pending: Vec<(u32, f64, u64)>,
@@ -98,11 +229,24 @@ impl Vst3Plugin {
                 }
             })
             .collect();
+        // Sampled on the creating thread: `set_param`/`prepare` may run on the audio thread,
+        // which must not call the edit controller (see `plain_curve`).
         let reported = inst.params();
+        let steps = |id: u32| reported.iter().find(|p| p.id == id).map_or(0, |p| p.step_count);
+        let curves: Vec<Curve> = ids
+            .iter()
+            .zip(&maps)
+            .zip(info.params.iter())
+            .map(|((&id, m), p)| match m {
+                Mapping::Plain => plain_curve(&inst, id, f64::from(p.min), f64::from(p.max), steps(id)),
+                _ => Curve::default(),
+            })
+            .collect();
         let units: Vec<String> = ids.iter().map(|id| reported.iter().find(|p| p.id == *id).map(|p| p.units.clone()).unwrap_or_default()).collect();
         let mut p = Vst3Plugin {
             info,
-            values: Vec::with_capacity(ids.len()),
+            values: info.params.iter().map(|p| p.default).collect(),
+            normalized: vec![None; ids.len()],
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             written: vec![0; ids.len()],
@@ -125,15 +269,12 @@ impl Vst3Plugin {
             ids,
             units,
             maps,
+            curves,
             inst: Hosted::new(inst),
         };
-        let values: Vec<f32> = (0..p.ids.len())
-            .map(|i| {
-                let (Some(pi), Some(&id)) = (p.info.params.get(i), p.ids.get(i)) else { return 0.0 };
-                p.inst.normalized_value(id).and_then(|n| p.plain_from_normalized(i, n)).map_or(pi.default, |v| pi.clamp(v))
-            })
-            .collect();
-        p.values = values;
+        for i in 0..p.ids.len() {
+            p.read_value(i);
+        }
         p.inst.size_param_queues(p.ids.len());
         p
     }
@@ -175,16 +316,35 @@ impl Vst3Plugin {
 
     fn normalized_from_plain(&self, i: usize, v: f32) -> Option<f64> {
         let pi = self.info.params.get(i)?;
-        let id = *self.ids.get(i)?;
-        let span = f64::from(pi.max - pi.min);
+        let span = f64::from(pi.max) - f64::from(pi.min);
         let linear = if span > 0.0 { (f64::from(v) - f64::from(pi.min)) / span } else { 0.0 };
         let n = match self.maps.get(i)? {
             Mapping::Stepped(steps) if *steps > 0.0 => f64::from(v) / steps,
             Mapping::Stepped(_) => 0.0,
-            Mapping::Plain => self.inst.to_normalized(id, f64::from(v)).unwrap_or(linear),
+            // The sampled curve, never the controller: this runs on the audio thread.
+            Mapping::Plain => self.curves.get(i).and_then(|c| c.normalized(f64::from(v))).unwrap_or(linear),
             Mapping::Linear => linear,
         };
         n.is_finite().then(|| n.clamp(0.0, 1.0))
+    }
+
+    /// The normalized value to send for plain `v`: the one `v` was read from while the parameter
+    /// still has that value, else the curve's inverse. Never calls the controller.
+    fn normalized_for(&self, i: usize, v: f32) -> Option<f64> {
+        let kept = if self.values.get(i) == Some(&v) { self.normalized.get(i).copied().flatten() } else { None };
+        kept.or_else(|| self.normalized_from_plain(i, v))
+    }
+
+    /// Reads one parameter's value from the controller. It stays as it is when the controller has
+    /// no usable one.
+    fn read_value(&mut self, i: usize) {
+        let (Some(pi), Some(&id)) = (self.info.params.get(i), self.ids.get(i)) else { return };
+        let Some(n) = self.inst.normalized_value(id) else { return };
+        let Some(v) = self.plain_from_normalized(i, n) else { return };
+        if let (Some(value), Some(normalized)) = (self.values.get_mut(i), self.normalized.get_mut(i)) {
+            *value = pi.clamp(v);
+            *normalized = Some(n);
+        }
     }
 
     /// The editor's size in pixels without opening it (creates and releases a view). For
@@ -207,12 +367,7 @@ impl Vst3Plugin {
     /// changes still queued from before it.
     fn refresh_values(&mut self) {
         for i in 0..self.ids.len() {
-            let (Some(pi), Some(&id)) = (self.info.params.get(i), self.ids.get(i)) else { continue };
-            if let Some(v) = self.inst.normalized_value(id).and_then(|n| self.plain_from_normalized(i, n))
-                && let Some(slot) = self.values.get_mut(i)
-            {
-                *slot = pi.clamp(v);
-            }
+            self.read_value(i);
         }
         self.pending.clear();
         // A controller point queued before the load would overwrite the loaded value.
@@ -232,7 +387,7 @@ impl Vst3Plugin {
     fn requeue_all_values(&mut self) {
         self.pending.clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
-            if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
+            if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_for(i, v))) {
                 let order = self.written.get(i).copied().unwrap_or(0);
                 self.pending.push((id, n, order));
             }
@@ -426,7 +581,9 @@ impl Plugin for Vst3Plugin {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
         let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return ParamAdmission::Rejected };
         let v = pi.clamp(value);
-        let normalized = self.normalized_from_plain(i, v);
+        // The mixer sends every stored value again after a state load. One that changes nothing
+        // keeps the exact setting the state restored.
+        let normalized = self.normalized_for(i, v);
         let order = self.calls.wrapping_add(1);
         let admission = queue_param(&mut self.pending, vid, normalized, order);
         if admission == ParamAdmission::Accepted {
@@ -436,6 +593,9 @@ impl Plugin for Vst3Plugin {
             }
             if let Some(slot) = self.values.get_mut(i) {
                 *slot = v;
+            }
+            if let Some(slot) = self.normalized.get_mut(i) {
+                *slot = normalized;
             }
             if let (Some(u), Some(n)) = (self.unsynced.get(i), normalized) {
                 u.store(n.to_bits(), Ordering::Relaxed);
@@ -458,7 +618,7 @@ impl Plugin for Vst3Plugin {
             return None;
         }
         let vid = *self.ids.get(i)?;
-        let text = self.inst.value_text(vid, self.normalized_from_plain(i, value)?)?;
+        let text = self.inst.value_text(vid, self.normalized_for(i, value)?)?;
         let units = self.units.get(i).map_or("", |u| u.trim());
         if units.is_empty() || text.trim_end().to_lowercase().ends_with(&units.to_lowercase()) { Some(text) } else { Some(format!("{text} {units}")) }
     }
@@ -693,7 +853,7 @@ impl Vst3Editor {
     fn normalized(&self, i: usize, v: f32) -> Option<f64> {
         let pi = self.info.params.get(i)?;
         let id = *self.ids.get(i)?;
-        let span = f64::from(pi.max - pi.min);
+        let span = f64::from(pi.max) - f64::from(pi.min);
         let linear = if span > 0.0 { (f64::from(v) - f64::from(pi.min)) / span } else { 0.0 };
         let n = match self.maps.get(i)? {
             Mapping::Stepped(steps) if *steps > 0.0 => f64::from(v) / steps,
@@ -707,8 +867,10 @@ impl Vst3Editor {
 
 impl PluginEditor for Vst3Editor {
     fn open(&mut self) -> Result<(), String> {
-        // Edits reported before the editor opened (e.g. during setup) are stale.
-        let _ = self.host.take_edits();
+        // Edits reported before the editor opened (e.g. during setup) are stale. One that is only raised can have new ones.
+        if !self.is_open() {
+            let _ = self.host.take_edits();
+        }
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name)
     }
@@ -792,6 +954,131 @@ impl PluginEditor for Vst3Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sampled curve inverts curved (log) and falling mappings tightly, stays inside
+    /// 0..=1 and clamps out-of-range values.
+    #[test]
+    fn param_curves_invert() {
+        // A log mapping like a frequency knob: plain = 20 * 1000^n over n in 0..=1.
+        let log: Vec<f64> = (0..CURVE_SAMPLES).map(|i| 20.0 * 1000f64.powf(i as f64 / (CURVE_SAMPLES - 1) as f64)).collect();
+        let curve = Curve::new(&log);
+        for i in 0..=64 {
+            let n = i as f64 / 64.0;
+            let plain = 20.0 * 1000f64.powf(n);
+            let got = curve.normalized(plain).unwrap();
+            assert!((got - n).abs() < 1e-4, "n {n}: got {got}");
+        }
+        assert_eq!(curve.normalized(-1.0), Some(0.0));
+        assert_eq!(curve.normalized(1e9), Some(1.0));
+        assert_eq!(curve.normalized(f64::NAN), None);
+        assert_eq!(Curve::default().normalized(1.0), None);
+        // A falling mapping inverts the same way.
+        let fall = Curve::new(&log.iter().map(|p| 20_020.0 - p).collect::<Vec<_>>());
+        for i in 0..=16 {
+            let n = i as f64 / 16.0;
+            let plain = 20_020.0 - 20.0 * 1000f64.powf(n);
+            let got = fall.normalized(plain).unwrap();
+            assert!((got - n).abs() < 1e-4, "n {n}: got {got}");
+        }
+        // Between the samples, where the cubic does the work, both still invert within the
+        // normalized distance of a tenth of a cent on the log knob (straight lines between the
+        // samples would not).
+        let tenth_cent = 2f64.ln() / 12_000.0 / 1000f64.ln();
+        let last = (CURVE_SAMPLES - 1) as f64;
+        let chord = Curve { slopes: Vec::new(), ..Curve::new(&log) };
+        let mut chord_worst = 0.0f64;
+        for k in 0..CURVE_SAMPLES - 1 {
+            for f in [0.13, 0.37, 0.5, 0.71, 0.93] {
+                let n = (k as f64 + f) / last;
+                let plain = 20.0 * 1000f64.powf(n);
+                let got = curve.normalized(plain).unwrap();
+                assert!((got - n).abs() < tenth_cent, "log, off-grid n {n}: got {got}");
+                let got = fall.normalized(20_020.0 - plain).unwrap();
+                assert!((got - n).abs() < tenth_cent, "falling, off-grid n {n}: got {got}");
+                chord_worst = chord_worst.max((chord.normalized(plain).unwrap() - n).abs());
+            }
+        }
+        assert!(chord_worst > tenth_cent, "the off-grid points are where interpolation matters");
+        // A flat in the curve does not produce a slope; the value before it is kept monotone.
+        let mut flat = log.clone();
+        flat[40] = flat[39];
+        let n = Curve::new(&flat).normalized(flat[40]).unwrap();
+        assert!((0.0..=1.0).contains(&n));
+        // The result never leaves the sampled range, even mid-curve.
+        let mut prev = -1.0;
+        for i in 0..=256 {
+            let v = 20.0 + (20_000.0 - 20.0) * i as f64 / 256.0;
+            let n = curve.normalized(v).unwrap();
+            assert!(n >= prev - 1e-9, "not monotone at {v}");
+            prev = n;
+        }
+    }
+
+    /// A parameter that maps linearly over its range stores no curve, so the linear fallback
+    /// answers, and agrees with what the sampled curve would have said; a curved one keeps its
+    /// curve and converts as before.
+    #[test]
+    fn linear_params_store_no_curve() {
+        let (min, max) = (-48.0, 12.0);
+        let line: Vec<f64> = (0..CURVE_SAMPLES).map(|i| min + (max - min) * i as f64 / (CURVE_SAMPLES - 1) as f64).collect();
+        assert!(curve_from_samples(&line, min, max, 0).xs.is_empty());
+        let sampled = Curve::new(&line);
+        for i in 0..=100 {
+            let v = min + (max - min) * f64::from(i) / 100.0;
+            let fallback = (v - min) / (max - min);
+            let n = sampled.normalized(v).unwrap();
+            assert!((n - fallback).abs() < 1e-9, "plain {v}: curve {n}, fallback {fallback}");
+        }
+        // f32 rounding of the samples still counts as linear.
+        let rounded: Vec<f64> = line.iter().map(|&v| f64::from(v as f32)).collect();
+        assert!(curve_from_samples(&rounded, min, max, 0).xs.is_empty());
+        // A log mapping, and a line over another range, keep their curves.
+        let log: Vec<f64> = (0..CURVE_SAMPLES).map(|i| 20.0 * 1000f64.powf(i as f64 / (CURVE_SAMPLES - 1) as f64)).collect();
+        let kept = curve_from_samples(&log, 20.0, 20_000.0, 0);
+        assert!(!kept.xs.is_empty());
+        let fresh = Curve::new(&log);
+        for i in 0..=64 {
+            let v = 20.0 * 1000f64.powf(f64::from(i) / 64.0);
+            assert_eq!(kept.normalized(v), fresh.normalized(v));
+        }
+        assert!(!curve_from_samples(&line, min, max + 1.0, 0).xs.is_empty());
+    }
+
+    /// Every step of a parameter with more steps than the curve has samples reaches the plugin as
+    /// itself, by VST3's rule for steps; steps that aren't evenly spaced keep their curve.
+    #[test]
+    fn a_parameter_with_many_steps_gets_the_step_it_was_set_to() {
+        let last = (CURVE_SAMPLES - 1) as f64;
+        for steps in [129, 1_000, 5_000] {
+            let max = f64::from(steps);
+            let step_at = |n: f64| (n * (max + 1.0)).floor().min(max);
+            let samples: Vec<f64> = (0..CURVE_SAMPLES).map(|i| step_at(i as f64 / last)).collect();
+            let curve = curve_from_samples(&samples, 0.0, max, steps);
+            for set in 0..=steps {
+                let v = f64::from(set);
+                let n = curve.normalized(v).unwrap_or(v / max);
+                assert_eq!(step_at(n), v, "{steps} steps");
+            }
+        }
+        let squares: Vec<f64> = (0..CURVE_SAMPLES).map(|i| (i as f64 / last).powi(2) * 1_000.0).collect();
+        assert!(!curve_from_samples(&squares, 0.0, 1_000.0, 1_000).xs.is_empty());
+    }
+
+    /// A curve so steep that a Fritsch–Carlson slope overflows still inverts every knot: the
+    /// value at the knot is not lost to a NaN.
+    #[test]
+    fn param_curve_with_an_overflowing_slope_still_inverts() {
+        // plain = (2n - 1)^91: the samples beside n = 0.5 differ by about 4e-165, so the slope
+        // there divides by an underflowed zero.
+        let steep: Vec<f64> = (0..CURVE_SAMPLES).map(|i| (2.0 * i as f64 / (CURVE_SAMPLES - 1) as f64 - 1.0).powi(91)).collect();
+        let curve = Curve::new(&steep);
+        let mid = curve.normalized(0.0).expect("the knot at plain 0 inverts");
+        assert!(mid.is_finite() && (mid - 0.5).abs() < 1e-9, "got {mid}");
+        for (i, &p) in steep.iter().enumerate() {
+            let n = curve.normalized(p).expect("every knot inverts");
+            assert!(n.is_finite() && (0.0..=1.0).contains(&n), "knot {i}: got {n}");
+        }
+    }
 
     #[test]
     fn normalized_targets_distinguish_an_invalid_mapping_from_a_full_queue() {

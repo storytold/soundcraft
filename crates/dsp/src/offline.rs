@@ -437,6 +437,29 @@ pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// [`resample`] for an impulse response, which keeps its level against the sound it is played on. A single sample is a
+/// short wave at another rate, and half of that comes before it. A response that opens with its direct sound would lose
+/// that half, and with it 2.5 dB of the direct sound at twice the rate. A reverb can't play it earlier, so it is added to
+/// the first sample.
+pub(crate) fn resample_response(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
+    if from == 0 || to == 0 || from == to {
+        return ch.to_vec();
+    }
+    // Silence in front, longer than the kernel reaches and a whole number of samples at both rates.
+    let common = gcd(from, to);
+    let (step, step_out) = ((from / common) as usize, (to / common) as usize);
+    let steps = (64 * from.div_ceil(to) as usize).div_ceil(step);
+    let padded: Vec<Vec<f32>> = ch.iter().map(|c| [&vec![0.0; steps * step], c.as_slice()].concat()).collect();
+    let mut out = resample(&padded, from, to);
+    for c in &mut out {
+        let early: f32 = c.drain(..(steps * step_out).min(c.len())).sum();
+        if let Some(first) = c.first_mut() {
+            *first += early;
+        }
+    }
+    out
+}
+
 /// The kernel a [`StreamResampler`] applies.
 enum StreamKernel {
     /// The rates are equal (or one is 0, as [`resample`] treats it): samples pass through.

@@ -425,7 +425,7 @@ impl DelayLine {
 
     /// Goes on in the rings of `other`, empty ones for another number of channels, with what this line holds. Rings
     /// that grew stay: `reserve` gives them the channels then. Allocates and frees nothing.
-    fn move_to(&mut self, other: &mut DelayLine) {
+    pub(crate) fn move_to(&mut self, other: &mut DelayLine) {
         let ring = |line: &DelayLine| line.bufs.first().map_or(0, Vec::len);
         if ring(self) != ring(other) {
             return;
