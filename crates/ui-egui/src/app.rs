@@ -117,7 +117,7 @@ impl SoundApp {
             extra: extra_windows::ExtraState::default(),
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
-            focus_mix: false,
+            forward: None,
             text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),

@@ -837,8 +837,8 @@ pub struct SoundApp {
     pub extra: extra_windows::ExtraState,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
-    /// Bring the separate Mix window to the front on the next frame.
-    pub(crate) focus_mix: bool,
+    /// The window to bring to the front next, while Mix has a window of its own.
+    pub(crate) forward: Option<mix_window::Forward>,
     /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
     /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.

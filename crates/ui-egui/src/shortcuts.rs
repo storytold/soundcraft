@@ -292,8 +292,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // window open: a click or arrow key would reach both the widget and its shortcut, a text field
     // takes letters as text, and Delete must not clear the selection behind a focused readout.
     let in_window = floating && focus_in_floating_window(app, ctx);
-    app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
-    app.dialogs.focus_before = ctx.memory(|m| m.focused());
+    // The dialogs are in the main window, so only its focus tells whose Enter one is.
+    if root {
+        app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
+        app.dialogs.focus_before = ctx.memory(|m| m.focused());
+    }
     if shortcuts_held(app) {
         if app.opening.busy() && !app.ui.show_preferences && app.dialogs.open.as_ref().is_none_or(Dialog::floats) {
             stop_or_quit(app, ctx);
@@ -940,7 +943,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // Pro Tools' Delete (Backspace on a Mac laptop) is Clear, as Edit › Clear (Cmd+B) is. In the
         // Edit window only (the one actually drawn), and not while the MIDI editor has a valid target
         // with notes selected: it deletes those.
-        Key::Delete | Key::Backspace if plain && (app.ui.mix_separate || app.ui.window == MainWindow::Edit) => {
+        Key::Delete | Key::Backspace if plain && edit_has_keys(app) => {
             if crate::panels::midi_editor::target_clip(app).is_none() {
                 // No MIDI target can consume the notes any more: drop the stale selection.
                 app.midi.selected.clear();
@@ -961,7 +964,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // I and O set the range's ends while the pointer is over the piano roll.
         Key::I | Key::O if plain && midi_editor_drawn(app) && roll_has_pointer(app) => true,
         // Shift+=/- step the Grid value and Alt+Shift+=/- the Nudge value; macOS sends Alt+Shift+= as =, not +.
-        Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && app.ui.window == MainWindow::Edit => {
+        Key::Plus | Key::Equals | Key::Minus if m.shift && !m.command && !m.ctrl && edit_has_keys(app) => {
             let step = if key == Key::Minus { -1 } else { 1 };
             let _ = app.run(if m.alt { "view.nudge" } else { "view.grid" }, json!({"step": step}));
             true
@@ -1011,7 +1014,7 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // `=` is what a bare press of the unlabeled +/- key reports (it has no shift held, so it
         // can never be `Key::Plus`); `Key::Plus` is kept for a keyboard that does send it (e.g. a
         // numpad +). `!m.alt` leaves Alt+= to `window.event_list`'s registered shortcut.
-        Key::Plus | Key::Equals | Key::Minus if !m.command && !m.alt && app.ui.window == MainWindow::Edit => {
+        Key::Plus | Key::Equals | Key::Minus if !m.command && !m.alt && edit_has_keys(app) => {
             let dir = if key == Key::Minus { -1 } else { 1 };
             let _ = app.run("edit.nudge", json!({"direction": dir}));
             true
@@ -1059,14 +1062,14 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         }
         // With an edit selection (a selected clip makes one), Left/Right centre the Edit window on its start/end.
         // Over the piano roll the arrows move its notes instead.
-        Key::ArrowLeft | Key::ArrowRight if plain && app.ui.window == MainWindow::Edit && !piano_roll_has_pointer(app) => {
+        Key::ArrowLeft | Key::ArrowRight if plain && edit_has_keys(app) && !piano_roll_has_pointer(app) => {
             centre_on_selection(app, key == Key::ArrowRight)
         }
         // Commands Keyboard Focus: single-key editing (Edit window only).
         k if !m.command
             && !m.alt
             && !m.ctrl
-            && app.ui.window == MainWindow::Edit
+            && edit_has_keys(app)
             && app.engine.session().edit.keyboard_focus == "commands"
             && commands_focus(app, k, m.shift) =>
         {
@@ -1287,6 +1290,12 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
     f64::from((x1 - x0).max(0.0)) / 2.0
 }
 
+/// Whether a key pressed now is the Edit window's: it comes from the main window, showing Edit, as it always does beside
+/// a Mix window of its own. The keys that change what only Edit shows (Delete, nudge, the single keys) go by this.
+fn edit_has_keys(app: &SoundApp) -> bool {
+    !crate::mix_window::pass_is_separate(app) && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
+}
+
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
 /// records its rect only when it draws the body (shortcuts run before the panels draw), and a
 /// layout change since, such as a tab moved over it, has not redrawn the dock yet. Open behind
@@ -1294,8 +1303,9 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
     piano_roll_shown(app)
-        // The Mix window has no MIDI Editor, and leaves the rect as it was.
-        && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
+        // The Mix window has no MIDI Editor, and leaves the rect as it was. A key pressed in one of its own never
+        // reaches the editor.
+        && edit_has_keys(app)
         && midi_dock_drawn(app)
 }
 
@@ -1400,9 +1410,11 @@ fn piano_roll_has_pointer(app: &SoundApp) -> bool {
     piano_roll_shown(app) && midi_dock_has_pointer(app)
 }
 
-/// Whether the pointer is over the docked MIDI editor, in any of its views.
+/// Whether the pointer is over the docked MIDI editor, in any of its views. The dock is in the main window, and so not
+/// under a pointer in a Mix window of its own.
 fn midi_dock_has_pointer(app: &SoundApp) -> bool {
     app.ui.show_midi_editor
+        && !crate::mix_window::pass_is_separate(app)
         && app.docking_context.as_ref().is_some_and(|c| {
             let body = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
             c.pointer_hover_pos().zip(body).is_some_and(|(p, r)| r.contains(p))
