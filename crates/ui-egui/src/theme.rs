@@ -1079,7 +1079,7 @@ fn readable_strips(strips: [Color32; 3], ink: Color32, panel: Color32) -> [Color
 }
 
 /// `ours`, or `text` where `ours` does not read on one of `surfaces` and `text` reads better there.
-fn caption(ours: Color32, text: Color32, surfaces: &[Color32]) -> Color32 {
+pub(crate) fn caption(ours: Color32, text: Color32, surfaces: &[Color32]) -> Color32 {
     let worst = |ink: Color32| surfaces.iter().map(|bg| contrast_ratio(ink, *bg)).fold(f32::MAX, f32::min);
     if worst(ours) < 4.5 && worst(text) > worst(ours) { text } else { ours }
 }
