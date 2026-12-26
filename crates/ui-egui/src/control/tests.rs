@@ -587,6 +587,52 @@ fn a_request_its_sender_gave_up_on_is_skipped() {
     }
 }
 
+/// Whatever ends a take (Stop, Record again, a locate) and a command that waits for the take, sent together: the
+/// command runs once the take has ended, instead of being refused.
+#[test]
+fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
+    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    for (ends, params) in
+        [("transport.stop", json!({})), ("transport.toggle", json!({})), ("transport.record", json!({})), ("transport.locate", json!({"at": 0}))]
+    {
+        let mut a = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        a.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = a.engine.session().tracks[0].id;
+        a.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        a.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        a.run("transport.record", json!({})).unwrap();
+        a.handle_transport(0.0);
+        assert!(a.engine.transport.recording);
+        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        a.handle_transport(0.5);
+
+        let (tx, rx) = channel();
+        a.control_rx = Some(rx);
+        let send = |cmd: &str, params: Value| {
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command": cmd, "params": params}));
+            tx.send(req).unwrap();
+            reply
+        };
+        let refused = send("track.new", json!({"name": "Too early", "kind": "audio", "format": "mono"}));
+        let ended = send(ends, params);
+        let made = send("track.new", json!({"name": "After", "kind": "audio", "format": "mono"}));
+        for _ in 0..3 {
+            let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+        }
+        let refused = refused.try_recv().unwrap();
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("stop recording first")), "{ends}: before it, still refused: {refused}");
+        assert_eq!(ended.try_recv().unwrap()["ok"], true, "{ends}");
+        let made = made.try_recv().unwrap();
+        assert_eq!(made["ok"], true, "{ends}: {made}");
+        assert!(!a.engine.transport.recording, "{ends}");
+        assert_eq!(a.engine.session().track(keys).map(|t| t.clips().len()), Some(1), "{ends}: the take is placed");
+        assert!(a.engine.session().track_by_name("After").is_some(), "{ends}");
+    }
+}
+
 /// A gesture that started and is answered after a later UI pass can still apply, so a sender that stops waiting for
 /// it is not told that it did not run.
 #[test]

@@ -2,13 +2,15 @@
 //! send bypass subsets, MIDI real-time properties, trim/VCA coalescing and target playlists.
 use super::{CommandSpec, bad, has_selection, has_tracks, range_param, str_param, tracks_param, tracks_required};
 
+use super::insert_sections::{FURTHER_SECTIONS, SECTION_SLOTS};
 use super::more_util::{activate_playlist, target_playlist, track_key};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::Category;
 use soundcraft_midi::CtrlKind;
 use soundcraft_model::{
-    AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, SourceId, Track, TrackId, TrackKind,
+    AutoParam, AutomationLane, AutomationMode, AutomationPoint, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, SourceId,
+    Track, TrackId, TrackKind,
 };
 use soundcraft_time::Samples;
 
@@ -20,8 +22,25 @@ pub fn trim_param() -> AutoParam {
 
 const PRESET_FORMAT: &str = "soundcraft-track-preset";
 
+/// Bypass Inserts for the insert sections after F-J, as many as the insert slots fill.
+fn further_bypass_sections() -> impl Iterator<Item = CommandSpec> {
+    [
+        cmd!("track.bypass_inserts_ko", "Inserts K-O", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 2)
+        }),
+        cmd!("track.bypass_inserts_pt", "Inserts P-T", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 3)
+        }),
+        cmd!("track.bypass_inserts_uy", "Inserts U-Y", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 4)
+        }),
+    ]
+    .into_iter()
+    .take(FURTHER_SECTIONS)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
-    vec![
+    let mut specs = vec![
         cmd!(
             "track.object",
             "Object / Bed",
@@ -168,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce Trim Automation",
             ["Track"],
             None,
-            "{tracks?} — adds trim automation into volume automation and removes the trim",
+            "{tracks?} — adds trim automation into the volume automation, or into the fader where that is what plays, and removes the trim; a trim that never moves goes into the fader of a track playing volume automation too, for when that is off; a VCA Master or Master keeps its trim, which the mixer does not play; refused when only those have trim, when a fader would have to follow a trim that moves, or the volume would go over 12 dB",
             has_selection,
             coalesce_trim
         ),
@@ -177,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce VCA Controller Automation",
             ["Track"],
             None,
-            "{tracks?} — for selected VCA masters: folds VCA level/automation into every member's volume automation, then resets the VCA",
+            "{tracks?} — for selected VCA masters: folds what plays on the VCA, its volume automation or its fader, into every member's volume, then resets the VCA fader; a member playing volume automation also gets the level of the VCA on its own fader, for when the automation is off, unless that level moves; automation that is off stays on the VCA; refused when a member in Off or Write would have to follow automation that moves, or a volume would go over 12 dB",
             has_tracks,
             coalesce_vca
         ),
@@ -208,7 +227,9 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             toggle_recent
         ),
-    ]
+    ];
+    specs.extend(further_bypass_sections());
+    specs
 }
 
 fn convert_aux(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -312,6 +333,10 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
     e.wrote_other_session(std::path::Path::new(&path));
+    // The preset finds an IR Reverb's response only while a session has its audio, so that stays in this
+    // one when a step replaces it.
+    let plays: Vec<_> = e.session().track(first).into_iter().flat_map(crate::plugin_sources).collect();
+    e.impulses_tried.retain(|id, _| !plays.contains(id));
     let mut notes = Vec::new();
     if !incomplete.is_empty() {
         notes.push(format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", ")));
@@ -521,7 +546,7 @@ fn find_source(e: &Engine, saved: &Value) -> Option<FoundAudio> {
     let frames = usize::try_from(size(saved, "frames")?).ok()?;
     let want = saved.get("audio").and_then(Value::as_str)?;
     // Not the same samples at this session's rate: the same file, decoded at its own rate.
-    find_audio(e.session(), want, frames, channels).or_else(|| {
+    find_audio(e, want, frames, channels).or_else(|| {
         let file = saved.get("file")?;
         let rate = u32::try_from(size(file, "sample_rate")?).ok()?;
         find_file_audio(e, file.get("audio").and_then(Value::as_str)?, size(file, "frames")?, rate, channels)
@@ -557,23 +582,51 @@ fn sources_of_size(s: &Session, channels: usize, fits: impl Fn(usize) -> bool) -
     found
 }
 
-/// The source in `s` whose audio, as the session plays it, has fingerprint `want`. Only audio of
+/// The source in `e`'s session whose audio, as the session plays it, has fingerprint `want`. Only audio of
 /// the same length and channel count is fingerprinted, so a long session isn't read through.
-fn find_audio(s: &Session, want: &str, frames: usize, channels: usize) -> Option<FoundAudio> {
-    sources_of_size(s, channels, |n| n == frames).into_iter().find_map(|(id, a)| {
-        let a = soundcraft_mix::whole(a).ok()?;
-        (audio_fingerprint(&a.buffer.channels, a.buffer.sample_rate) == want).then_some((id, a))
-    })
+fn find_audio(e: &Engine, want: &str, frames: usize, channels: usize) -> Option<FoundAudio> {
+    sources_of_size(e.session(), channels, |n| n == frames).into_iter().find_map(|(id, a)| whole_if(e, id, a, want))
+}
+
+/// `a`, source `id`'s audio, in memory if it has fingerprint `want`. Audio the session streams is read for it, and
+/// read again only when it is the one: its fingerprint is kept (`Engine::streamed_audio`).
+fn whole_if(e: &Engine, id: SourceId, a: &std::sync::Arc<soundcraft_model::SourceAudio>, want: &str) -> Option<FoundAudio> {
+    let streamed = soundcraft_mix::streamed(a).is_some();
+    if streamed && e.streamed_audio.borrow().get(&id).and_then(|k| k.of(a)).is_some_and(|k| k != want) {
+        return None;
+    }
+    let all = soundcraft_mix::whole(a).ok()?;
+    let got = audio_fingerprint(&all.buffer.channels, all.buffer.sample_rate);
+    let found = got == want;
+    if streamed {
+        e.streamed_audio.borrow_mut().insert(id, Known::new(a, got));
+    }
+    found.then_some((id, all))
+}
+
+/// Something found out about a source's audio, which stands only while the pool still holds that
+/// same audio. The weak reference keeps the audio from being changed in place or its memory reused,
+/// and doesn't keep the samples alive.
+pub(crate) struct Known<T> {
+    played: std::sync::Weak<soundcraft_model::SourceAudio>,
+    what: T,
+}
+
+impl<T> Known<T> {
+    fn new(audio: &std::sync::Arc<soundcraft_model::SourceAudio>, what: T) -> Known<T> {
+        Known { played: std::sync::Arc::downgrade(audio), what }
+    }
+
+    /// What is known, if it is about `audio`.
+    fn of(&self, audio: &std::sync::Arc<soundcraft_model::SourceAudio>) -> Option<&T> {
+        std::ptr::eq(self.played.as_ptr(), std::sync::Arc::as_ptr(audio)).then_some(&self.what)
+    }
 }
 
 /// A source's file as decoded at the file's own rate ([`file_fingerprint`]), kept in
 /// `Engine::file_audio` for the audio the session plays from it: the fingerprint, length in frames
-/// and rate stand only while the pool still holds that same audio. The weak reference keeps the
-/// audio from being changed in place or its memory reused, and doesn't keep the samples alive.
-pub(crate) struct FileAudio {
-    played: std::sync::Weak<soundcraft_model::SourceAudio>,
-    id: (String, u64, u32),
-}
+/// and rate.
+pub(crate) type FileAudio = Known<(String, u64, u32)>;
 
 /// The identity [`file_fingerprint`] gives a file that decodes, at its own rate `rate`, to `channels`.
 pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u32) {
@@ -582,10 +635,20 @@ pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u
 
 /// Keeps `identity` ([`file_identity`]) for source `id`'s file: that of the audio a sampler decoded
 /// from it before resampling it to the session's rate into the pool, as the pool holds it now. A
-/// preset saved later needs no second decode of the file.
+/// preset saved later needs no second decode of the file. What was kept for audio that Undo can
+/// still bring back stays.
 pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, identity: (String, u64, u32)) {
     let Some(played) = e.session().pool.get(id) else { return };
-    e.file_audio.borrow_mut().insert(id, FileAudio { played: std::sync::Arc::downgrade(played), id: identity });
+    let mut kept = e.file_audio.borrow_mut();
+    let kept = kept.entry(id).or_default();
+    kept.retain(|k| k.played.strong_count() > 0 && k.of(played).is_none());
+    kept.push(Known::new(played, identity));
+}
+
+/// The identity kept for source `id`'s file, if it is about the audio the pool holds now.
+fn known_file_audio(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
+    let played = e.session().pool.get(id)?;
+    e.file_audio.borrow().get(&id)?.iter().find_map(|k| k.of(played)).cloned()
 }
 
 /// A fingerprint of the audio in source `id`'s file, decoded at the file's own rate and not
@@ -603,12 +666,6 @@ fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(Strin
     let found = read_file_fingerprint(e, id)?;
     remember_file_audio(e, id, found.clone());
     Some(found)
-}
-
-/// What [`file_fingerprint`] found before for the audio source `id` has in the pool now.
-fn known_file_audio(e: &Engine, id: SourceId) -> Option<(String, u64, u32)> {
-    let played = std::sync::Arc::downgrade(e.session().pool.get(id)?);
-    e.file_audio.borrow().get(&id).filter(|k| std::sync::Weak::ptr_eq(&k.played, &played)).map(|k| k.id.clone())
 }
 
 /// [`file_fingerprint`], reading and decoding the file.
@@ -658,13 +715,11 @@ fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usi
     let s = e.session();
     let at_rate = s.sample_rate.hz();
     sources_of_size(s, channels, |n| same_length(frames, rate, n as u64, at_rate)).into_iter().find_map(|(id, a)| {
-        let audio = soundcraft_mix::whole(a).ok()?;
-        let got = if soundcraft_mix::streamed(a).is_some() {
-            audio_fingerprint(&audio.buffer.channels, audio.buffer.sample_rate)
-        } else {
-            file_fingerprint(e, id)?.0
-        };
-        (got == want).then_some((id, audio))
+        if soundcraft_mix::streamed(a).is_some() {
+            return whole_if(e, id, a, want);
+        }
+        (file_fingerprint(e, id)?.0 == want).then_some(())?;
+        Some((id, soundcraft_mix::whole(a).ok()?))
     })
 }
 
@@ -779,7 +834,7 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
                     c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
                 }
             }
-            sequence.sort();
+            super::midi::sort_tracked(sequence);
         }
         let pre = format!("rtp.{}.", t.0);
         s.edit.values.retain(|k, _| !k.starts_with(&pre));
@@ -804,38 +859,151 @@ fn trim_write(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"db": db}))
 }
 
-/// Add an offset curve (dB) to a track's volume automation (creating it from the fader level).
-fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
+/// Whether playback follows the track's volume automation. In Off and Write it plays the fader.
+fn reads_volume(t: &Track) -> bool {
+    !matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write)
+}
+
+/// Whether `offset` can be added to the track's volume with nothing changing in what is heard: a fader that plays can't
+/// follow one that moves.
+fn can_take(tr: &Track, offset: &AutomationLane) -> bool {
+    reads_volume(tr) || is_flat(offset)
+}
+
+/// Whether the lane stays at one level.
+fn is_flat(lane: &AutomationLane) -> bool {
+    lane.points.windows(2).all(|p| p[0].value == p[1].value)
+}
+
+/// The part of a trim or a VCA's automation that a fader that isn't playing takes: all of one that never moves, none of
+/// one that does.
+fn flat_level(lane: &AutomationLane) -> f32 {
+    lane.points.first().filter(|_| is_flat(lane)).map_or(0.0, |p| p.value)
+}
+
+/// What [`add_to_volume`] adds to the fader. A fader that plays takes what is heard now. One that volume automation
+/// overrides takes `standing`, for when the automation is off: the level of a VCA's fader that plays,
+/// or of a trim or VCA automation that never moves.
+fn fader_gain(tr: &Track, offset: &AutomationLane, standing: f32) -> f32 {
+    let automated = !offset.points.is_empty() || tr.lane(&AutoParam::Volume).is_some_and(|l| !l.points.is_empty());
+    let heard = offset.points.first().map_or(standing, |p| p.value);
+    if reads_volume(tr) && automated { standing } else { heard }
+}
+
+/// The most a fader or a point of volume automation holds, in dB. The mixer adds the fader, the trim and the VCA before it
+/// stops at this level, so one that would go higher can't hold what is heard.
+fn volume_top() -> f32 {
+    AutoParam::Volume.range().1
+}
+
+/// Whether the track's volume with `offset` added stays within what its fader and automation can hold, also the ones
+/// that don't play now. `lowered`: something else turns the track down, so a fader over the top is heard.
+fn has_room(tr: &Track, offset: &AutomationLane, standing: f32, lowered: bool) -> bool {
+    let fader = tr.mixer.volume_db;
+    let vol = tr.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty());
+    let points = offset.points.iter().chain(vol.iter().flat_map(|l| &l.points));
+    !(lowered && fader + fader_gain(tr, offset, standing) > volume_top())
+        && points.map(|p| vol.map_or(fader, |l| l.value_at(p.at, fader)) + offset.value_at(p.at, standing)).all(|level| level <= volume_top())
+}
+
+/// Whether the lane turns anything down.
+fn lowers(lane: &AutomationLane) -> bool {
+    lane.points.iter().any(|p| p.value < 0.0)
+}
+
+fn no_room(t: &Track, what: &str) -> String {
+    format!("with {what} `{}` would go over {} dB, the most its volume can hold: turn it down first", t.name, volume_top())
+}
+
+/// Whether the mixer plays the track's trim automation. On a VCA Master or a Master it doesn't, so there it would be
+/// heard for the first time in the fader or the volume automation.
+fn plays_trim(t: &Track) -> bool {
+    !matches!(t.kind, TrackKind::Vca | TrackKind::Master)
+}
+
+/// The breakpoints of a volume curve, as volume automation holds them. Where the curve goes below the lowest level, a
+/// breakpoint is added at the crossing, so that the part above it keeps its level.
+fn volume_points(curve: &[(Samples, f32)]) -> Vec<AutomationPoint> {
+    let (floor, top, _) = AutoParam::Volume.range();
+    let mut out = Vec::with_capacity(curve.len());
+    let mut last: Option<(Samples, f32)> = None;
+    for &(at, value) in curve {
+        if let Some((from, was)) = last
+            && (was - floor) * (value - floor) < 0.0
+        {
+            let span = (i128::from(at) - i128::from(from)) as f64;
+            let (was, rise) = (f64::from(was), f64::from(value) - f64::from(was));
+            let cross = (f64::from(floor) - was) / rise * span;
+            // The first sample above the floor on the way up, the last one on the way down.
+            let off = if rise > 0.0 { cross.ceil() } else { cross.floor() };
+            if off > 0.0
+                && off < span
+                && let Ok(at) = Samples::try_from(i128::from(from) + off as i128)
+            {
+                out.push(AutomationPoint { at, value: ((was + rise * off / span) as f32).clamp(floor, top) });
+            }
+        }
+        out.push(AutomationPoint { at, value: value.max(floor).min(top) });
+        last = Some((at, value));
+    }
+    out
+}
+
+/// Add an offset curve (dB) to a track's volume automation (creating it from the fader level) and to its fader, see
+/// [`fader_gain`]. `standing` is also the offset where the curve has no points. See [`can_take`].
+fn add_to_volume(tr: &mut Track, offset: &AutomationLane, standing: f32) {
     let fader = tr.mixer.volume_db;
     let vol = tr.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty()).cloned();
     let mut times: Vec<Samples> = offset.points.iter().map(|p| p.at).collect();
     if let Some(v) = &vol {
         times.extend(v.points.iter().map(|p| p.at));
     }
+    tr.mixer.volume_db = (fader + fader_gain(tr, offset, standing)).clamp(-144.0, 12.0);
     if times.is_empty() {
-        tr.mixer.volume_db = (fader + offset_default).clamp(-144.0, 12.0);
         return;
     }
     times.sort_unstable();
     times.dedup();
     let base = |at: Samples| vol.as_ref().map_or(fader, |l| l.value_at(at, fader));
-    let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, base(at) + offset.value_at(at, offset_default))).collect();
-    let lane = tr.lane_mut(&AutoParam::Volume);
-    lane.points.clear();
-    for (at, v) in pts {
-        lane.set_point(at, v);
-    }
+    let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, base(at) + offset.value_at(at, standing))).collect();
+    tr.lane_mut(&AutoParam::Volume).points = volume_points(&pts);
 }
 
 fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "track.coalesce_trim", p)?;
+    let id = "track.coalesce_trim";
+    let tracks = tracks_required(e, id, p)?;
+    let s = e.session();
+    let (heard, unheard): (Vec<&Track>, Vec<&Track>) = tracks
+        .iter()
+        .filter_map(|t| s.track(*t))
+        .filter(|t| t.lane(&trim_param()).is_some_and(|trim| !trim.points.is_empty()))
+        .partition(|t| plays_trim(t));
+    if heard.is_empty()
+        && let Some(t) = unheard.first()
+    {
+        return Err(bad(id, format!("the mixer does not play the trim on `{}`, so it cannot go into the volume", t.name)));
+    }
+    let stuck = |t: &Track| t.lane(&trim_param()).is_some_and(|trim| !can_take(t, trim));
+    if let Some(t) = heard.iter().find(|t| stuck(t)) {
+        return Err(bad(
+            id,
+            format!("the volume automation of `{}` is not playing, so it cannot take in the trim: set the track to Read first", t.name),
+        ));
+    }
+    for t in &heard {
+        let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
+        let lowered = vca.is_some_and(|v| v.mixer.volume_db < 0.0 || v.lane(&AutoParam::Volume).is_some_and(lowers));
+        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, flat_level(trim), lowered)) {
+            return Err(bad(id, no_room(t, "the trim")));
+        }
+    }
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
+        let Some(tr) = s.track_mut(*t).filter(|t| plays_trim(t)) else { continue };
         let Some(trim) = tr.lane(&trim_param()).cloned() else { continue };
         if !trim.points.is_empty() {
-            add_to_volume(tr, &trim, 0.0);
+            add_to_volume(tr, &trim, flat_level(&trim));
             n += 1;
         }
         tr.automation.retain(|l| l.param != trim_param());
@@ -875,20 +1043,65 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     if vcas.is_empty() {
         return Err(bad(id, "select an active VCA master"));
     }
+    // What moves the members: the automation where it plays, else nothing but the fader.
+    let playing = |vca: &Track| vca.lane(&AutoParam::Volume).filter(|l| reads_volume(vca) && !l.points.is_empty()).cloned();
+    // The mixer moves neither a VCA Master nor a Master with the VCA it is on.
+    let member_of = |t: &Track, v: TrackId| t.mixer.vca == Some(v.0) && !matches!(t.kind, TrackKind::Vca | TrackKind::Master);
+    // For the members' faders that automation overrides: the VCA's fader where it is heard, else what its automation holds.
+    let standing = |vca: &Track| playing(vca).map_or(vca.mixer.volume_db, |lane| flat_level(&lane));
+    let s = e.session();
+    for vca in vcas.iter().filter_map(|v| s.track(*v)) {
+        if let Some(lane) = playing(vca)
+            && let Some(t) = s.tracks.iter().find(|t| member_of(t, vca.id) && !can_take(t, &lane))
+        {
+            return Err(bad(
+                id,
+                format!("the volume automation of `{}` is not playing, so it cannot take in `{}`'s: set the track to Read first", t.name, vca.name),
+            ));
+        }
+        let level = vca.mixer.volume_db;
+        // Automation that is off goes on without the fader's level, which can take it over the top.
+        if playing(vca).is_none() && vca.lane(&AutoParam::Volume).is_some_and(|l| l.points.iter().any(|p| p.value - level > volume_top())) {
+            return Err(bad(
+                id,
+                format!(
+                    "the volume automation of `{}` is not playing, and without its fader's level it would go over {} dB: set it to Read first",
+                    vca.name,
+                    volume_top()
+                ),
+            ));
+        }
+        let lane = playing(vca).unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
+        // The VCA's automation that is off turns the track down too, once it is on again.
+        let later = playing(vca).is_none() && vca.lane(&AutoParam::Volume).is_some_and(|l| l.points.iter().any(|p| p.value < level));
+        let lowered = |t: &Track| later || t.lane(&trim_param()).is_some_and(lowers);
+        if let Some(t) = s.tracks.iter().find(|t| member_of(t, vca.id) && !has_room(t, &lane, standing(vca), lowered(t))) {
+            return Err(bad(id, no_room(t, &format!("the level of `{}`", vca.name))));
+        }
+    }
     let s = e.session_mut();
     let mut out = Vec::new();
     for v in vcas {
         let Some(vca) = s.track(v).cloned() else { continue };
-        let lane = vca.lane(&AutoParam::Volume).cloned().unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
+        let standing = standing(&vca);
+        let playing = playing(&vca);
+        let plays = playing.is_some();
+        let lane = playing.unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
         let level = vca.mixer.volume_db;
-        let members: Vec<TrackId> = s.tracks.iter().filter(|t| t.mixer.vca == Some(v.0)).map(|t| t.id).collect();
+        let members: Vec<TrackId> = s.tracks.iter().filter(|t| member_of(t, v)).map(|t| t.id).collect();
         for m in &members {
             if let Some(tr) = s.track_mut(*m) {
-                add_to_volume(tr, &lane, level);
+                add_to_volume(tr, &lane, standing);
             }
         }
         if let Some(tr) = s.track_mut(v) {
-            tr.automation.retain(|l| l.param != AutoParam::Volume);
+            if plays {
+                tr.automation.retain(|l| l.param != AutoParam::Volume);
+            } else if let Some(kept) = tr.automation.iter_mut().find(|l| l.param == AutoParam::Volume) {
+                // Automation that is off stays. The members have the fader's level now, so it goes without it.
+                let curve: Vec<(Samples, f32)> = kept.points.iter().map(|p| (p.at, p.value - level)).collect();
+                kept.points = volume_points(&curve);
+            }
             tr.mixer.volume_db = 0.0;
         }
         out.push(json!({"vca": v, "members": members}));

@@ -204,6 +204,26 @@ fn fades_and_sync_point_stay_within_a_clip_at_another_sample_rate() {
 }
 
 #[test]
+fn env_lookup_reads_the_gain_line_as_the_clip_does() {
+    let (mut s, t) = session_with_clip();
+    let c = s.track_mut(t).and_then(|t| t.playlist_mut()).and_then(|p| p.clips.first_mut()).unwrap();
+    let lines: [Vec<(Samples, f32)>; 4] = [
+        Vec::new(),
+        vec![(500, -6.0)],
+        vec![(0, 3.0), (100, -6.0), (100, 6.0), (700, -12.0), (3999, 0.0)],
+        // Not in time order: read the way the clip reads it.
+        vec![(700, -12.0), (100, -6.0), (3999, 0.0)],
+    ];
+    for line in lines {
+        c.gain_env = line;
+        let env_at = env_lookup(c);
+        for at in (-5..4010).step_by(7).chain([99, 100, 101, 700, 3999, 4000]) {
+            assert_eq!(env_at(at), c.env_db_at(at), "at {at} on {:?}", c.gain_env);
+        }
+    }
+}
+
+#[test]
 fn copy_range_resets_fades_at_cut_edges() {
     let (mut s, t) = session_with_clip();
     if let Some(c) = s.track_mut(t).and_then(|t| t.playlist_mut()).and_then(|p| p.clips.first_mut()) {

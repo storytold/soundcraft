@@ -8,6 +8,7 @@ rust-version = "1.95"
 repository.workspace = true
 
 [dependencies]
+craft-i18n.workspace = true
 craft-mime.workspace = true
 craft-ui.workspace = true
 craft-behavior.workspace = true
@@ -32,8 +33,10 @@ soundcraft-playback.workspace = true
 soundcraft-video.workspace = true
 # 0.37 makes the bundled faces opt-in; the app's own font loader starts from
 # `FontDefinitions::default()`, and kittest never supplies fonts to this root.
-egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
+# `experimental` makes the text field's style public (`theme::FieldStyle`).
+egui = { workspace = true, features = ["default_fonts", "experimental", "monochrome_emoji_fonts"] }
 egui_extras = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
 web-time.workspace = true
 serde.workspace = true
 serde_json.workspace = true
