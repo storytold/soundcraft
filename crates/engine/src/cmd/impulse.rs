@@ -83,7 +83,7 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
     }
     // As for a sampler's sample: a track preset finds the same file by this in a session at another rate.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
+    let buf = crate::io::response_at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
@@ -207,6 +207,49 @@ mod tests {
         wav(&nearer, 48_000, vec![click(4800, 2400, 1.0)]);
         e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": nearer.to_string_lossy()})).unwrap();
         assert_eq!(loudest(&e, 1).0, 3400);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A response that opens with its direct sound, as a trimmed one does, keeps that sound's level against the rest at
+    /// every rate, and in a session that is saved and opened again.
+    #[test]
+    fn a_response_that_opens_with_its_direct_sound_is_as_loud_in_a_session_at_every_rate() {
+        let d = dir("level");
+        let echo = -0.3;
+        // Tone and echo take whole turns of 10 ms, so the echo comes straight off the direct sound.
+        let want = 20.0 * ((1.0 + echo) / (1.0f32 + echo * echo).sqrt()).log10();
+        for session in [44_100u32, 48_000, 96_000, 192_000] {
+            let tone = d.join(format!("tone{session}.wav"));
+            wav(&tone, session, vec![(0..session / 5).map(|i| 0.25 * (std::f32::consts::TAU * 1000.0 * i as f32 / session as f32).sin()).collect()]);
+            // How loud the second half of the tone is, in dB.
+            let level = |e: &Engine| {
+                let out = soundcraft_mix::render_range(e.session(), Range::new(0, i64::from(session / 5)), 512);
+                let steady = &out[0][session as usize / 10..];
+                10.0 * (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).log10()
+            };
+            for rate in [44_100u32, 48_000, 96_000] {
+                let room = d.join(format!("room{rate}.wav"));
+                let mut response = click(rate as usize / 10, 0, 0.9);
+                response[rate as usize / 100] = 0.9 * echo;
+                wav(&room, rate, vec![response]);
+                let mut e = Engine::default();
+                e.execute("session.new", &json!({"sample_rate": session})).unwrap();
+                e.execute("file.import_audio", &json!({"path": tone.to_string_lossy()})).unwrap();
+                let t = e.session().tracks.last().unwrap().id.0;
+                let dry = level(&e);
+                e.execute("mix.insert", &json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+                e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "mix", "value": 100.0})).unwrap();
+                e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+                let loaded = level(&e) - dry;
+                assert!((loaded - want).abs() < 0.7, "a {rate} Hz response in a session at {session} Hz: {loaded} dB, not {want}");
+                let path = d.join(format!("{session}-{rate}.scraft")).to_string_lossy().into_owned();
+                e.execute("session.save_as", &json!({"path": path})).unwrap();
+                let mut again = Engine::default();
+                again.execute("session.open", &json!({"path": path})).unwrap();
+                let opened = level(&again) - dry;
+                assert!((opened - loaded).abs() < 0.05, "a {rate} Hz response in a session at {session} Hz: {opened} dB once opened, not {loaded}");
+            }
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
