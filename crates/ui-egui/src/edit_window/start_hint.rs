@@ -56,12 +56,18 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
     if !room.is_positive() {
         return;
     }
-    let exists = app.recent_exists();
+    let title = crate::localization::text("This session is empty");
+    // Once each time it comes up, so when the last frame didn't show it: a screen reader isn't told of it otherwise.
+    let frame = ui.ctx().cumulative_frame_nr();
+    if app.start_hint_frame.replace(frame).is_none_or(|last| last.saturating_add(1) < frame) {
+        craft_ui::runtime::access::announce(ui.ctx(), title, craft_ui::runtime::access::Politeness::Polite);
+    }
+    let exists = app.recent_exists(Some(ui.ctx()));
     let actions = actions(&app.ui.recent_sessions, &exists);
     let mut notice = Notice::new(Tone::Neutral, crate::localization::text("Add a track, bring in audio or record to begin."))
         .layout(NoticeLayout::Centred)
         .centred_actions(CentredActions::Column)
-        .title(crate::localization::text("This session is empty"));
+        .title(title);
     for action in &actions {
         notice = notice.action(NoticeAction::new(label(action)));
     }

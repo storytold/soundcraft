@@ -9,7 +9,8 @@
 //! from the commands themselves, so every way a session gets a path (menu, control channel, MCP,
 //! a file dropped on the window) is covered by one rule. A file that has gone missing is shown
 //! greyed out instead of failing on click; whether each one exists is checked at most every few
-//! seconds while the menu is open, because a session on a network share costs a round trip.
+//! seconds while the menu is open, on a thread of its own: a session on a network share costs a round
+//! trip, and on one that can't be reached the answer can take minutes.
 
 use crate::SoundApp;
 use serde_json::json;
@@ -20,6 +21,9 @@ use std::path::Path;
 pub const MAX_RECENT: usize = 10;
 /// How long an existence check stays fresh while the menu is open.
 const EXISTS_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long a frame waits for the first answer about a path. A local disk answers well within it, so a missing session
+/// isn't shown as there first.
+const FIRST_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The same file? On Windows paths are case-insensitive and take either separator.
 fn same(a: &str, b: &str) -> bool {
@@ -76,17 +80,83 @@ impl SoundApp {
     /// Whether each recent session still exists, re-checked at most every [`EXISTS_TTL`]. Timed by
     /// the app's monotonic clock, not egui's input time, which stands still on the logic-only
     /// ticks of a hidden window, when the macOS menu bar still reads this.
-    pub(crate) fn recent_exists(&mut self) -> Vec<bool> {
+    ///
+    /// Until a check answers, the last answer stands, and a path without one counts as there. The latest `ctx`
+    /// given, by this call or an earlier one, is repainted (its viewport as read here) when the answer is in; with none
+    /// given yet, the next frame takes the answer in.
+    pub(crate) fn recent_exists(&mut self, ctx: Option<&egui::Context>) -> Vec<bool> {
+        // Before the answer is looked for, so an answer sent meanwhile is either repainted for or taken just below. The
+        // viewport is read here, on the UI thread: from the worker it would be whichever one is drawing then.
+        if let Some(ctx) = ctx
+            && let Ok(mut repaint) = self.recent_repaint.lock()
+        {
+            *repaint = Some((ctx.clone(), ctx.viewport_id()));
+        }
+        self.take_recent_check(std::time::Duration::ZERO);
+        if self.ui.recent_sessions.is_empty() {
+            self.recent_checked = None;
+            return Vec::new();
+        }
         let now = self.clock_now();
         let stale = self
             .recent_checked
             .as_ref()
             .is_none_or(|(at, list, _)| now.saturating_duration_since(*at) > EXISTS_TTL || *list != self.ui.recent_sessions);
-        if stale {
-            let exists = self.ui.recent_sessions.iter().map(|p| Path::new(p).is_file()).collect();
-            self.recent_checked = Some((now, self.ui.recent_sessions.clone(), exists));
+        // One check at a time: a share that doesn't answer holds one thread, not one more every few seconds.
+        if stale && self.recent_checking.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (list, repaint) = (self.ui.recent_sessions.clone(), self.recent_repaint.clone());
+            let work = move || {
+                let exists = list.iter().map(|p| Path::new(p).is_file()).collect();
+                let _ = tx.send((list, exists));
+                // After the send, and read now: a caller that came while the check ran has given its context since.
+                let target = repaint.lock().ok().and_then(|r| r.clone());
+                if let Some((ctx, viewport)) = target {
+                    ctx.request_repaint_of(viewport);
+                }
+            };
+            self.recent_checking = Some(rx);
+            // Without a thread to spare (the browser has none) it is checked on this one.
+            if std::thread::Builder::new().name("recent-sessions".into()).spawn(work.clone()).is_err() {
+                work();
+                self.take_recent_check(std::time::Duration::ZERO);
+            } else if self.ui.recent_sessions.iter().any(|p| self.recent_answer(p).is_none()) {
+                self.take_recent_check(FIRST_ANSWER_WAIT);
+            }
         }
-        self.recent_checked.as_ref().map(|(_, _, e)| e.clone()).unwrap_or_default()
+        self.ui.recent_sessions.iter().map(|p| self.recent_answer(p).unwrap_or(true)).collect()
+    }
+
+    /// What the last check said of `path`, if it looked for it.
+    fn recent_answer(&self, path: &str) -> Option<bool> {
+        let (_, list, exists) = self.recent_checked.as_ref()?;
+        exists.get(list.iter().position(|p| p == path)?).copied()
+    }
+
+    /// Take in the running check's answer if it comes within `wait`.
+    fn take_recent_check(&mut self, wait: std::time::Duration) {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let Some(rx) = &self.recent_checking else { return };
+        let answer = if wait.is_zero() {
+            rx.try_recv().map_err(|e| e == TryRecvError::Empty)
+        } else {
+            rx.recv_timeout(wait).map_err(|e| e == RecvTimeoutError::Timeout)
+        };
+        match answer {
+            Ok((list, exists)) => self.recent_checked = Some((self.clock_now(), list, exists)),
+            Err(running) if running => return,
+            Err(_) => {}
+        }
+        self.recent_checking = None;
+    }
+
+    /// Test hook: check the list if that is due, and wait for the answer however long it takes.
+    #[cfg(test)]
+    pub(crate) fn finish_recent_check(&mut self) {
+        self.recent_exists(None);
+        self.take_recent_check(std::time::Duration::from_secs(60));
+        assert!(self.recent_checking.is_none(), "the check answered");
+        assert!(self.recent_checked.as_ref().is_some_and(|(_, list, _)| *list == self.ui.recent_sessions), "for the list as it is");
     }
 }
 
@@ -97,7 +167,7 @@ pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.add_enabled(false, egui::Button::new(crate::localization::text("No Recent Sessions")));
             return;
         }
-        let exists = app.recent_exists();
+        let exists = app.recent_exists(Some(ui.ctx()));
         let waits = app.engine.blocked_while_recording("session.open");
         let mut open = None;
         for (i, path) in app.ui.recent_sessions.iter().enumerate() {
@@ -132,7 +202,7 @@ pub(crate) fn entries(app: &mut SoundApp) -> Vec<crate::menus::dynamic::Entry> {
     if app.ui.recent_sessions.is_empty() {
         return vec![Entry::disabled(crate::localization::text("No Recent Sessions"))];
     }
-    let exists = app.recent_exists();
+    let exists = app.recent_exists(None);
     let waits = app.engine.blocked_while_recording("session.open");
     let mut out: Vec<Entry> = app
         .ui
@@ -171,6 +241,33 @@ pub(crate) fn open_session(app: &mut SoundApp, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A share that doesn't answer doesn't hold the window: the last answer stands, a new path counts as there, and no
+    /// second check starts meanwhile. The answer is used when it comes, and checks go on after it.
+    #[test]
+    fn a_check_that_does_not_answer_leaves_the_last_answer_standing() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let paths = |names: &[&str]| names.iter().map(|n| format!("/nowhere/{n}.scraft")).collect::<Vec<_>>();
+        app.ui.recent_sessions = paths(&["a", "b"]);
+        app.finish_recent_check();
+        assert_eq!(app.recent_exists(None), [false, false]);
+
+        let (answer, hung) = std::sync::mpsc::channel();
+        app.recent_checking = Some(hung);
+        app.advance_test_clock(std::time::Duration::from_secs(60));
+        app.ui.recent_sessions = paths(&["new", "a", "b"]);
+        for _ in 0..3 {
+            assert_eq!(app.recent_exists(None), [true, false, false]);
+        }
+        answer.send((paths(&["new", "a", "b"]), vec![true, true, false])).expect("the check is still the one waited for");
+        assert_eq!(app.recent_exists(None), [true, true, false], "the late answer counts");
+        app.advance_test_clock(std::time::Duration::from_secs(60));
+        app.finish_recent_check();
+        assert_eq!(app.recent_exists(None), [false; 3], "and the next check runs as before");
+        app.ui.recent_sessions.clear();
+        assert!(app.recent_exists(None).is_empty() && app.recent_checking.is_none(), "nothing to look for, no check");
+    }
 
     #[test]
     fn newest_first_without_duplicates_and_capped() {

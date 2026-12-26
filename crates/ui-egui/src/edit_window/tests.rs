@@ -9516,3 +9516,35 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
 }
+
+/// The empty session's hint is announced when it comes up, once, and again when the session is empty again.
+#[test]
+fn the_empty_session_hint_is_announced_once_each_time_it_comes_up() {
+    const TITLE: &str = "This session is empty";
+    let mut h = harness_with(soundcraft_engine::Engine::default());
+    // How often the title was announced over `frames` frames: every announcement a frame makes, repeats included. The
+    // status node is not looked at: it carries an announcement for several frames.
+    let heard = |h: &mut Harness<SoundApp>, frames: usize| {
+        let mut said = 0;
+        for _ in 0..frames {
+            h.run_steps(1);
+            said += craft_ui::runtime::frame::take_output(&h.ctx).announcements.iter().filter(|text| *text == TITLE).count();
+        }
+        said
+    };
+    // The first frames can have passed while the harness was built, so the hint is brought up here.
+    h.state_mut().run("track.new", serde_json::json!({})).unwrap();
+    heard(&mut h, 60);
+    for _ in 0..2 {
+        h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(heard(&mut h, 60), 1, "said once when it comes up, not again while it stays");
+        h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
+        assert_eq!(heard(&mut h, 60), 0, "nothing to say with a track there");
+    }
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    assert_eq!(heard(&mut h, 60), 1, "empty again");
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    assert_eq!(heard(&mut h, 60), 0, "the Mix window has no hint");
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    assert_eq!(heard(&mut h, 60), 1, "back in the Edit window, it comes up again");
+}
