@@ -59,8 +59,9 @@ pub struct AgentScope {
 pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
 /// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
-/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set"];
+/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders; what
+/// `ui.shortcut` changes, the person's next key press runs with their own rights.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
@@ -98,10 +99,10 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         _ => None,
     };
     if let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(&id.as_str())) {
-        let reason = if id == "ui.set" {
-            "can change UI paths outside the agent's folder confinement; only the person may set UI state"
-        } else {
-            "changes what agents may do; only the person can change it, in Preferences › AI Agents"
+        let reason = match id.as_str() {
+            "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
+            "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
+            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));
     }
@@ -474,9 +475,9 @@ fn err(e: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": e.to_string()})
 }
 
-/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered so later
-/// requests observe its result. A request its sender gave up on is dropped without running. A panicking handler still
-/// gets one error reply.
+/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered, or a
+/// take is about to end, so later requests observe its result. A request its sender gave up on is dropped without
+/// running. A panicking handler still gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
     #[cfg(not(target_arch = "wasm32"))]
@@ -489,6 +490,12 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
         // Do not let a request behind an undelivered gesture observe or mutate the state the
         // gesture is about to change. The request stays in the bounded transport queue.
         if gesture_pending(app) {
+            break;
+        }
+        // A Stop, or whatever else ends the take, runs after the drain. What follows it waits for the next frame, so a
+        // command that waits for the take to end is not refused.
+        if app.engine.take_is_ending() {
+            ctx.request_repaint();
             break;
         }
         let req = match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -621,7 +628,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
-            match app.run(id, params) {
+            match app.run(id, params.clone()) {
+                Ok(v) if id == "app.quit" => ok(quit_unasked(app, &params, v)),
                 Ok(v) => ok(v),
                 Err(e) => err(e),
             }
@@ -634,9 +642,37 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "audio.health" => match &app.player {
             Some(player) => {
                 let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
+                // Whether the input delivered a signal since it opened ("waiting", "heard", "silent"), its
+                // callbacks and frames since then (never reset), and, while a take records, each recorded
+                // input with how long it has delivered only exact zeros.
+                let input = app.recorder.as_ref().map(|r| {
+                    // One reading of the recorder gives both lists, so `silent_inputs` is always the
+                    // subset of `recorded` at `SILENT_AFTER` or more, even as the callback runs on.
+                    let silence = r.input_silence();
+                    let recorded: Vec<_> = silence
+                        .iter()
+                        .map(|(channel, silent)| json!({"input": format!("In {}", channel + 1), "silent_ms": silent.as_millis() as u64}))
+                        .collect();
+                    let silent_inputs: Vec<_> = silence
+                        .iter()
+                        .filter(|(_, silent)| *silent >= soundcraft_playback::record::SILENT_AFTER)
+                        .map(|(channel, _)| format!("In {}", channel + 1))
+                        .collect();
+                    json!({
+                        "signal": r.signal().name(),
+                        "callbacks": r.input_callbacks(),
+                        "frames": r.input_frames(),
+                        "channels": r.channels,
+                        "recorded": recorded,
+                        "silent_inputs": silent_inputs,
+                    })
+                });
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
+                    // The device has not answered yet; the silent clock runs until it does.
+                    "pending": player.output_pending(),
+                    "input": input,
                     "sample_rate": player.device_rate,
                     // On the device default, the size the open stream runs at.
                     "buffer_frames": player.device_buffer.or(player.device_buffer_running),
@@ -649,6 +685,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);
+            // Where a drive is mounted can be outside the folders an agent may read.
+            if req.agent.is_some()
+                && let Some(settings) = v.pointer_mut("/ui/media_catalog").and_then(Value::as_object_mut)
+            {
+                settings.remove("mounts");
+            }
             ok(v)
         }
         "ui.menu.list" => ok(json!(
@@ -670,6 +712,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
                 Some(id) => {
+                    if let Some(result) = crate::bounce::publication_command(app, &id) {
+                        return Some(match result {
+                            Ok(v) => ok(v),
+                            Err(e) => err(e),
+                        });
+                    }
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
@@ -766,11 +814,31 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.quit" => {
-            app.quit_requested = true;
-            ok(json!({}))
+            // The caller receives a terminal refusal, not an accepted quit that may never
+            // close the window. It can inspect the publication and retry explicitly.
+            if crate::bounce::refuse_during_publication(app) {
+                err(app.ui.status.clone())
+            } else {
+                app.request_quit();
+                ok(quit_unasked(app, p, json!({})))
+            }
         }
         other => err(format!("unknown method `{other}`")),
     })
+}
+
+/// What a quit sent by a request leaves behind. Nobody was asked to save, so unsaved work stays in its
+/// autosave for the next launch, unless the request says to `discard` it. Adds to `reply` whether there
+/// is any to keep. The quit itself is asked for by the caller, or by the command that ran.
+fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
+    let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
+    app.quit_keeps_work = !discard;
+    // A take stays whatever the request says (`close_autosave`).
+    let take = app.take_at_quit || app.engine.transport.recording || app.take_plan.is_some();
+    let keep = take || (!discard && app.has_unsaved_changes());
+    // Written now, so `true` is only said of work that is on disk.
+    reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
+    reply
 }
 
 /// Admit a `ui.screenshot` request with a checked byte reservation.
@@ -779,6 +847,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
 /// failure. Admission is rejected before a capture is issued when the queue, the per-image bound or
 /// the aggregate bound would be exceeded; a rejected request writes no file.
 fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Result<(), String> {
+    // A file-backed screenshot is another writer; a memory-only screenshot remains available
+    // during the publication modal for status inspection.
+    if req.params.get("path").and_then(Value::as_str).is_some() && crate::bounce::refuse_during_publication(app) {
+        return Err(app.ui.status.clone());
+    }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if app.pending_shots.len() >= MAX_PENDING_SHOTS {
         return Err("screenshot queue full".into());
@@ -969,6 +1042,16 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if let Some(ImageProblem::Malformed(why)) = problem {
             shot.fail(why);
+            continue;
+        }
+        // Only a file the publication is writing is held off: the frame is captured and can't be
+        // taken again, so one bound for any other file is written.
+        // The comparison runs outside the client's folders: inside them a path beyond its read
+        // folders counts as the same file, which would hold off its capture whatever the path.
+        let meets_publication =
+            shot.path.as_deref().is_some_and(|p| file_access::unconfined(|| crate::bounce::publishing_to(app, std::path::Path::new(p))));
+        if meets_publication {
+            shot.fail("Wait for the bounce to finish publishing");
             continue;
         }
         let reply = file_access::confine(shot.roots.as_ref(), || encode(&image, shot.path.as_deref(), shot.token));

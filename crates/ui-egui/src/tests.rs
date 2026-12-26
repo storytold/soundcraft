@@ -61,6 +61,32 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
+/// The status line says how many of the tracks have no send for the volume's curve, and screen readers hear it. When all
+/// have one, it says nothing, not even what an earlier copy left out, and leaves an unrelated message alone.
+#[test]
+fn copy_to_send_says_how_many_tracks_it_left_out() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    for (tracks, said) in [
+        (json!(["Snare", "Kick"]), "1 track skipped: it has no Send A"),
+        (json!(["Snare"]), ""),
+        (json!(["Snare", "Kick", "Bass"]), "2 tracks skipped: they have no Send A"),
+        (json!(["Kick", "Bass"]), "none of the tracks has a send in slot A"),
+    ] {
+        let before = app.ui.announcements;
+        let _ = app.run("automation.copy_to_send", json!({"tracks": tracks}));
+        assert!(app.ui.status.ends_with(said) && app.ui.status.is_empty() == said.is_empty(), "{said:?}: {}", app.ui.status);
+        assert_eq!(app.ui.announcements > before, !said.is_empty(), "{said:?}: heard when there is something to say");
+        if !said.is_empty() {
+            assert_eq!(app.ui.announcement, app.ui.status);
+        }
+    }
+
+    // A message that has nothing to do with the copy stays when no track is skipped.
+    app.ui.status = "Recording stopped: the disk is full".into();
+    let _ = app.run("automation.copy_to_send", json!({"tracks": ["Snare"]}));
+    assert_eq!(app.ui.status, "Recording stopped: the disk is full");
+}
+
 /// Opening a session, or going back to the saved one, says how many of its files are missing or cut off, if any are
 /// (#2920).
 #[test]
@@ -234,6 +260,45 @@ fn play_from_while_looping_drops_the_selection_loop() {
     assert_eq!(app.engine.transport.position, 480_000 + 24_000);
 }
 
+/// Loop Playback with Pre/Post-Roll on starts at the pre-roll point, plays it once, and then
+/// goes round the selection alone: no post-roll after the end and no pre-roll on each round.
+#[test]
+fn loop_playback_plays_the_pre_roll_once_then_loops_the_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let (start, end) = (144_000, 240_000);
+    // Set directly: these lengths have no UI path yet, and naming their commands here would hide that
+    // from `command_reachability`.
+    let edit = &mut app.engine.session_mut().edit;
+    (edit.pre_roll, edit.post_roll) = (48_000, 48_000);
+    app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": start, "end": end})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    let first = app.engine.transport.position;
+    assert_eq!(first, start - 48_000, "playback starts at the pre-roll point");
+    // Each step plays 0.1 s.
+    let step = i64::from(app.engine.session().sample_rate.hz()) / 10;
+    let mut wrapped = false;
+    let mut last = first;
+    for _ in 0..40 {
+        app.handle_transport(0.1);
+        let pos = app.engine.transport.position;
+        assert!(pos < end, "no post-roll: the loop goes round at the selection end ({pos})");
+        if pos < last {
+            wrapped = true;
+            assert!(last + step >= end, "each round plays up to the selection end before it goes round ({last})");
+            assert!(pos >= start, "each round starts at the selection, not at the pre-roll point ({pos})");
+        }
+        if wrapped {
+            assert!(pos >= start, "after the first round playback stays inside the selection ({pos})");
+        }
+        last = pos;
+    }
+    assert!(wrapped, "the selection loops");
+}
+
 #[test]
 fn record_with_nothing_armed_says_what_to_do() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -267,6 +332,8 @@ fn a_hidden_window_still_autosaves() {
     let hidden = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
     let raw = egui::RawInput { viewports: [(egui::ViewportId::ROOT, hidden)].into_iter().collect(), ..Default::default() };
     let _ = egui::Context::default().run_logic(&raw, |ctx| app.logic(ctx));
+    // Written on a thread of its own, which finishes before it goes.
+    drop(app.autosaver.take());
     assert!(app.latest_autosave().is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -291,6 +358,7 @@ fn an_open_plugin_editor_gesture_is_autosaved() {
         let (mut app, dir) = app_with_editor_gesture("gesture-autosave", gesture);
         app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
         app.autosave();
+        drop(app.autosaver.take());
         assert_eq!(app.latest_autosave().is_some(), gesture);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -304,6 +372,23 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
         assert_eq!(app.latest_autosave().is_some(), gesture);
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// The recovery copy kept at the end has what was changed in a plugin's editor since the last poll.
+#[test]
+fn the_final_autosave_includes_an_edit_waiting_in_the_editor() {
+    let (mut app, dir) = app_with_editor_gesture("gesture-last-edit", true);
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    app.editor_poll_due = false;
+    app.editor_poll_fixture =
+        Some(Box::new(move |_| (vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, "cutoff".into(), 660.0)], Vec::new(), Vec::new())));
+    app.close_autosave();
+    let mut recovered = soundcraft_engine::Engine::default();
+    soundcraft_engine::io::open_session(&mut recovered, app.latest_autosave().unwrap()).unwrap();
+    let instrument = recovered.session().track(keys).unwrap().instrument.as_ref().unwrap();
+    assert_eq!(instrument.params.get("cutoff"), Some(&660.0));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Play Edit (`transport.play_selection`) plays a range once, and plays on from an insertion
@@ -374,6 +459,7 @@ fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     assert_eq!(app.engine.session().edit.selection, selection);
     assert_eq!(app.position(), selection.start);
     assert_eq!(app.engine.session().edit.zoom.scroll, 0);
+    assert!(app.edit_layout.stopped.is_none());
     assert!(!app.engine.is_dirty());
 }
 
@@ -523,6 +609,162 @@ fn a_write_pass_replaces_the_automation_it_plays_over() {
     // Stop writes the last point, at 9q.
     assert_eq!(values(8 * q, 9 * q), [fader; 2]);
     assert_eq!(lane.value_at(10 * q, 0.0), -30.0);
+}
+
+/// What a late plugin still holds when playback starts, comes round a loop or jumps was played before that. It gets the
+/// value from there, so that is where the pass begins, and nothing before it is written.
+#[test]
+fn a_pass_behind_a_plugin_that_is_late_begins_where_playback_does() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    // The old ride: a point every 10 ms for 2 s.
+    for at in (0..96_000).step_by(480) {
+        app.run("automation.set_point", json!({"track": "Kick", "at": at, "value": -30.0})).unwrap();
+    }
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 24_000, "end": 72_000})).unwrap();
+    app.meter_snapshot.tracks.entry(kick).or_default().late.fader = 6_000;
+    let write = |app: &mut SoundApp, at, db| {
+        app.run("mix.volume", json!({"track": "Kick", "db": db})).unwrap();
+        app.engine.transport.position = at;
+        app.write_automation();
+    };
+    let level = |app: &SoundApp, at| app.engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().value_at(at, 0.0);
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    write(&mut app, 24_500, -3.0);
+    assert_eq!(level(&app, 24_000), -3.0, "started");
+    write(&mut app, 71_000, -6.0);
+    write(&mut app, 24_500, -9.0);
+    assert_eq!(level(&app, 24_000), -9.0, "came round");
+    app.run("transport.locate", json!({"at": 48_000})).unwrap();
+    app.handle_transport(0.0);
+    write(&mut app, 48_500, -12.0);
+    assert_eq!(level(&app, 48_000), -12.0, "jumped");
+    app.run("transport.play", json!({"from": 60_000})).unwrap();
+    app.handle_transport(0.0);
+    write(&mut app, 60_500, -15.0);
+    assert_eq!(level(&app, 60_000), -15.0, "played on from elsewhere");
+    assert_eq!([level(&app, 23_520), level(&app, 72_000)], [-30.0; 2], "outside the loop");
+}
+
+/// A VCA Master's fader acts on its members' sound: on the earliest where they differ. An inactive one has none.
+#[test]
+fn a_written_point_is_where_the_sound_is_that_the_control_acts_on() {
+    use soundcraft_mix::{Late, StripMeter};
+    use soundcraft_model::{AutoParam, Route, SendSlot};
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count": 3})).unwrap();
+    app.run("track.new", json!({"kind": "vca"})).unwrap();
+    let s = app.engine.session_mut();
+    let [vox, keys, parked, vca] = s.tracks.iter().map(|t| t.id).collect::<Vec<_>>()[..] else { panic!("four tracks") };
+    s.track_mut(parked).unwrap().inactive = true;
+    for (slot, pre_fader) in [(0, true), (1, false)] {
+        let mut send = SendSlot::new(Route::None);
+        send.pre_fader = pre_fader;
+        s.track_mut(vox).unwrap().mixer.sends[slot] = Some(send);
+    }
+    let fader = |fader| Late { fader, ..Late::default() };
+    for (track, late) in [(vox, Late { fader: 300, pre_fader_sends: 100, post_fader_sends: 500 }), (keys, fader(200)), (parked, fader(100))] {
+        s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
+        app.meter_snapshot.tracks.insert(track, StripMeter { late, ..StripMeter::default() });
+    }
+    app.run("mix.automation_mode", json!({"tracks": [vox.0, keys.0, vca.0], "mode": "write"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    for _ in 0..3 {
+        app.handle_transport(0.1);
+        app.write_automation();
+    }
+    let behind = |track, param| {
+        let lane = app.engine.session().track(track).unwrap().lane(&param).unwrap();
+        app.engine.transport.position - lane.points.last().unwrap().at
+    };
+    assert_eq!(behind(vox, AutoParam::Volume), 300);
+    assert_eq!(behind(vox, AutoParam::SendLevel(0)), 100);
+    assert_eq!(behind(vox, AutoParam::SendLevel(1)), 500);
+    assert_eq!(behind(keys, AutoParam::Volume), 200);
+    assert_eq!(behind(vca, AutoParam::Volume), 200);
+}
+
+/// A member the meters don't know yet (added since the last poll) is not late, so a VCA Master is written on its sound.
+#[test]
+fn a_vca_master_is_written_at_a_member_the_meters_do_not_know_yet() {
+    use soundcraft_mix::{Late, StripMeter};
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count": 2})).unwrap();
+    app.run("track.new", json!({"kind": "vca"})).unwrap();
+    let s = app.engine.session_mut();
+    let [late, new, vca] = s.tracks.iter().map(|t| t.id).collect::<Vec<_>>()[..] else { panic!("three tracks") };
+    for track in [late, new] {
+        s.track_mut(track).unwrap().mixer.vca = Some(vca.0);
+    }
+    let meter = StripMeter { late: Late { fader: 6_000, ..Late::default() }, ..StripMeter::default() };
+    app.meter_snapshot.tracks.insert(late, meter);
+    app.run("mix.automation_mode", json!({"tracks": [vca.0], "mode": "write"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    for _ in 0..3 {
+        app.handle_transport(0.1);
+        app.write_automation();
+    }
+    let lane = app.engine.session().track(vca).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert_eq!(app.engine.transport.position - lane.points.last().unwrap().at, 0);
+}
+
+/// A fader moved during playback behind plugins that make the sound late is heard at once, and comes back with the same
+/// sound.
+#[test]
+fn a_fader_ride_behind_plugins_that_are_late_comes_back_with_the_same_sound() {
+    const BLOCK: usize = 512;
+    for mode in ["write", "touch"] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Vox"})).unwrap();
+        let s = app.engine.session_mut();
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 60_000]] };
+        let source = soundcraft_model::SourceId(902);
+        s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "steady", source, 0, 0, 60_000);
+        let track = s.tracks.first_mut().unwrap();
+        let vox = track.id;
+        track.playlist_mut().unwrap().clips.push(clip);
+        // Eight times 10 ms: four steps of the pass.
+        for slot in &mut track.mixer.inserts[..8] {
+            let mut late = soundcraft_model::Insert::new("compressor");
+            late.params.insert("ratio".into(), 1.0);
+            late.params.insert("lookahead".into(), 10.0);
+            *slot = Some(late);
+        }
+        // The first frame that is quiet. A ride pulls the fader down after 20 blocks.
+        let quiet_from = |app: &mut SoundApp, ride: bool| {
+            let mut mixer = soundcraft_mix::MixEngine::new(48_000.0, BLOCK);
+            let mut out = vec![vec![0.0; BLOCK]; 2];
+            let mut heard: Vec<f32> = Vec::new();
+            app.engine.transport.playing = ride;
+            app.pointer_down = ride;
+            app.gesture = ride.then_some(super::Gesture::Fader { track: vox, start_db: 0.0 });
+            for block in 0..60 {
+                if ride && block == 20 {
+                    app.run("mix.volume", json!({"track": vox.0, "db": -60.0})).unwrap();
+                }
+                mixer.render(app.engine.session(), (block * BLOCK) as i64, BLOCK, &mut out);
+                heard.extend(&out[0]);
+                if ride {
+                    app.meter_snapshot.tracks.clone_from(&mixer.meters);
+                    app.engine.transport.position = ((block + 1) * BLOCK) as i64;
+                    app.write_automation();
+                }
+            }
+            let loud = heard.iter().position(|x| *x > 0.1).unwrap();
+            loud + heard[loud..].iter().position(|x| *x < 0.1).unwrap()
+        };
+        app.run("mix.automation_mode", json!({"tracks": ["Vox"], "mode": mode})).unwrap();
+        let ridden = quiet_from(&mut app, true);
+        assert!(ridden.abs_diff(20 * BLOCK) < 1_536, "{mode}: pulled down at {}, heard at {ridden}", 20 * BLOCK);
+        app.run("mix.automation_mode", json!({"tracks": ["Vox"], "mode": "read"})).unwrap();
+        let played = quiet_from(&mut app, false);
+        assert!(ridden.abs_diff(played) < 1_024, "{mode}: ridden at {ridden}, played at {played}");
+    }
 }
 
 /// Automation pass writes and the fader ride driving them collapse into one undo step.
@@ -776,6 +1018,48 @@ fn exporting_tracks_as_a_session_takes_an_edit_the_editor_had_not_yet_handed_ove
     let cutoff = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap();
     let stored = part.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
     assert_eq!(stored, Some(660.0f32.clamp(cutoff.min, cutoff.max)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save Copy, Bounce Mix and Bounce Stems run on a detached copy, which takes an edit still
+/// waiting in a plugin's editor first, like any other save: the copy holds it, not an older
+/// queued value.
+#[test]
+fn a_detached_export_takes_an_edit_the_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-export-detached-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for id in ["session.save_copy", "file.bounce_mix", soundcraft_engine::io::BOUNCE_STEMS_ID, "bounce dialog"] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+        push_queued_param(&mut app, keys, "cutoff", 440.0);
+        let reports = Rc::new(RefCell::new(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, "cutoff".to_string(), 660.0)]));
+        let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+        app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+        app.editor_poll_due = false;
+        let params = match id {
+            "session.save_copy" => json!({"path": dir.join("Copy.scraft")}),
+            "file.bounce_mix" => json!({"path": dir.join("Mix.wav"), "start": 0, "end": 32}),
+            "bounce dialog" => json!({"path": dir.join("Dialog.wav"), "start": 0, "end": 32}),
+            _ => json!({"dir": dir.join("Stems"), "start": 0, "end": 32}),
+        };
+        if id == "bounce dialog" {
+            crate::bounce::start(&mut app, &params);
+            assert!(app.bounce.is_some());
+        } else {
+            app.run(id, params).unwrap();
+        }
+        assert_eq!(polls.get(), 1, "{id} polled the editors before the copy was made");
+        if id == "session.save_copy" {
+            let mut copy = soundcraft_engine::Engine::default();
+            soundcraft_engine::io::open_session(&mut copy, dir.join("Copy.scraft")).unwrap();
+            let cutoff = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap();
+            let stored = copy.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
+            assert_eq!(stored, Some(660.0f32.clamp(cutoff.min, cutoff.max)));
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2378,6 +2662,139 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// The whole window in a headless harness. `hold` moves the app's clock and egui's input time on
+/// together, so a press can be held as long as a person would.
+fn transport_harness(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.input_mut().time = Some(0.0);
+    h.run_steps(4);
+    h
+}
+
+/// Press the primary button at `at`, keep it down `secs` seconds, then let go there. Returns
+/// whether a pass was still recording just before the release.
+fn hold(h: &mut egui_kittest::Harness<'static, SoundApp>, at: egui::Pos2, secs: f64) -> bool {
+    use egui::{Event, Modifiers, PointerButton};
+    let tick = 0.1;
+    let step = |h: &mut egui_kittest::Harness<'static, SoundApp>, event: Option<Event>| {
+        let t = h.input().time.unwrap_or(0.0) + tick;
+        h.input_mut().time = Some(t);
+        h.state_mut().advance_test_clock(std::time::Duration::from_secs_f64(tick));
+        if let Some(e) = event {
+            h.event(e);
+        }
+        h.step();
+    };
+    step(h, Some(Event::PointerMoved(at)));
+    step(h, Some(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }));
+    for _ in 0..(secs / tick).round() as usize {
+        step(h, None);
+    }
+    let recording = h.state().engine.transport.recording;
+    step(h, Some(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }));
+    for _ in 0..3 {
+        step(h, None);
+    }
+    recording
+}
+
+/// The centre of the toolbar key named `label`.
+fn toolbar_key(h: &egui_kittest::Harness<'static, SoundApp>, label: &str) -> egui::Pos2 {
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label(label).rect().center()
+}
+
+/// The toolbar's Rewind and Fast Forward held down for two seconds act once when let go: stopped
+/// at 4 s, the insertion moves one step, and does not move again.
+#[test]
+fn holding_rewind_or_fast_forward_steps_once_on_release() {
+    for (label, step) in [("Rewind", -48_000), ("Fast Forward", 48_000)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("transport.locate", json!({"at": 192_000})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        let mut h = transport_harness(app);
+        let at = toolbar_key(&h, label);
+        hold(&mut h, at, 2.0);
+        assert_eq!(h.state().position(), 192_000 + step, "{label}: one step on release");
+        h.run_steps(10);
+        assert_eq!(h.state().position(), 192_000 + step, "{label}: no repeat");
+        assert!(!h.state().is_playing());
+    }
+}
+
+/// The toolbar's Rewind or Fast Forward held down during a record pass leaves the pass running
+/// while held; the release ends the take there and stops a step away.
+#[test]
+fn holding_rewind_or_fast_forward_during_a_pass_ends_the_take_on_release() {
+    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    for (label, step) in [("Rewind", -48_000), ("Fast Forward", 48_000)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.locate", json!({"at": 192_000})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0 });
+        let mut h = transport_harness(app);
+        assert!(h.state().engine.transport.recording);
+        let at = toolbar_key(&h, label);
+        assert!(hold(&mut h, at, 2.0), "{label}: the pass goes on while the key is held");
+        let app = h.state();
+        assert!(!app.engine.transport.recording && !app.is_playing(), "{label}: the release ends the pass and stops");
+        let clips: Vec<_> = app.engine.session().tracks[0].clips().iter().map(|c| (c.range().start, c.range().end)).collect();
+        assert_eq!(clips.len(), 1, "{label}: one take");
+        let released = clips[0].1;
+        assert!(released >= 192_000 + 96_000, "{label}: the take runs through the hold, to {released}");
+        assert_eq!(app.position(), released + step, "{label}: a step from the release");
+    }
+}
+
+/// #1702: a MIDI import that replaces the session's tempo says so on the status line; one that keeps it doesn't.
+#[test]
+fn midi_import_that_replaces_the_tempo_says_so_on_the_status_line() {
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Keys".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        tempos: vec![(0, 100.0)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-import-midi-tempo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keys.mid");
+    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    for (tempo_map, announced) in [(true, true), (false, false)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("event.tempo", json!({"bpm": 60.0})).unwrap();
+        app.ui.status.clear();
+        let heard = app.ui.announcements;
+        app.run("file.import_midi", json!({"path": path, "tempo_map": tempo_map})).unwrap();
+        assert_eq!(app.ui.status.contains("tempo"), announced, "tempo_map {tempo_map}: {:?}", app.ui.status);
+        // The notice is also heard through the status line's live region, not only seen.
+        assert_eq!(app.ui.announcements > heard, announced, "tempo_map {tempo_map}: heard as well as seen");
+        if announced {
+            assert_eq!(app.ui.announcement, app.ui.status);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A short stereo tone on disk for the file-drop tests.
 fn drop_tone(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("sc-ui-file-drop-{}", std::process::id()));
@@ -2462,6 +2879,48 @@ fn an_audio_file_dropped_on_a_lane_lands_on_that_track_at_the_pointer() {
     assert_eq!(s.tracks.len(), 2, "no track was made");
     let clips = s.track(audio).unwrap().clips();
     assert_eq!(clips.iter().map(|c| c.start).collect::<Vec<_>>(), vec![land.at]);
+}
+
+/// Beside the question about unsaved work, a file still shows its ghost and lands where it is let go. One dragged away
+/// again leaves the question as it was.
+#[test]
+fn an_audio_file_dropped_beside_the_recovery_question_lands_at_the_pointer() {
+    use crate::edit_window::file_drop::landing;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.leftovers = vec![soundcraft_engine::autosave::Leftover {
+        dir: std::env::temp_dir().join("no-such-autosave"),
+        name: "Song".into(),
+        origin: None,
+        saved: std::time::SystemTime::now(),
+        recording: false,
+    }];
+    let wav = drop_tone("beside-recovery.wav");
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    let p = (0..900)
+        .rev()
+        .step_by(8)
+        .map(|y| egui::pos2(900.0, y as f32))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.at > 48_000))
+        .expect("the timeline takes files");
+    let at = landing(&app, p, false).unwrap().at;
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    }
+    drop_frame(&mut app, &ctx, None, &[], &[]);
+    assert!(crate::framework::modal_open(&ctx), "the file went away: the question holds the keyboard again");
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    }
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty(), "the Edit window took the file");
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    assert_eq!(s.tracks.iter().flat_map(|t| t.clips()).map(|c| c.start).collect::<Vec<_>>(), vec![at]);
+    assert_eq!(app.leftovers.len(), 1, "and the question stays");
 }
 
 /// Released below the last track, the file makes its own track and still lands at the pointer;
@@ -2621,6 +3080,34 @@ fn a_file_dropped_on_a_window_over_a_lane_is_left_to_the_shell() {
     assert_eq!(app.take_dropped_files().len(), 1, "left to the shell");
     assert!(!app.imports.busy());
     assert!(app.engine.session().track(audio).unwrap().clips().is_empty());
+}
+
+/// A movie released over a lane does not go onto that track: it is left to the shell, whose import reads it on a worker,
+/// never on this thread, and puts its sound on a track of its own at the edit selection. It gets no ghost.
+#[test]
+fn a_movie_dropped_on_a_lane_is_read_in_the_background_and_its_sound_lands_at_the_selection() {
+    let (ctx, mut app, audio) = drop_app();
+    let sound: Vec<[i16; 2]> = (0..24_000).map(|i| [((i as f32 * 0.05).sin() * 8_000.0) as i16; 2]).collect();
+    let mp4 = drop_tone("dropped-movie.wav").with_extension("mp4");
+    std::fs::write(&mp4, soundcraft_video::synth::h264_mp4_with_sound(30, 10, &sound).unwrap()).unwrap();
+    app.run("edit.select", serde_json::json!({"start": 4_800, "end": 4_800})).unwrap();
+    let p = drop_lane_point(&app, audio);
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&mp4], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0, "no ghost, so nothing is decoded for one");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&mp4]);
+    let left = app.take_dropped_files();
+    assert_eq!(left.len(), 1, "left to the shell");
+    // What the shell does with it.
+    crate::dialogs::open_path(&mut app, left[0].path());
+    assert!(app.imports.busy() && app.engine.session().sources.is_empty(), "it waits for a worker: nothing was read here");
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.imports.spawned, 1, "{}", app.ui.status);
+    let s = app.engine.session();
+    assert!(s.track(audio).unwrap().clips().is_empty(), "not on the track it was released over");
+    let sound: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio).flat_map(|t| t.clips()).map(|c| c.start).collect();
+    assert_eq!(sound, vec![4_800], "{}", app.ui.status);
 }
 
 /// A file dropped on a track is not placed in another session opened before its audio was read, even when that
@@ -2814,6 +3301,58 @@ fn stop_pass(app: &mut SoundApp) -> soundcraft_time::Samples {
 
 fn kick_volume(app: &SoundApp, at: soundcraft_time::Samples) -> f32 {
     app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().value_at(at, 0.0)
+}
+
+/// Stop cuts off what is still on its way to a fader behind a late plugin: the ride ends with the sound it was heard on
+/// last, and the old curve goes on from there.
+#[test]
+fn a_ride_behind_a_plugin_that_is_late_ends_with_the_sound_heard_last() {
+    const LATE: i64 = 4_000;
+    for mode in ["latch", "touch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.meter_snapshot.tracks.entry(kick).or_default().late.fader = LATE;
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 40);
+        let last = stop_pass(&mut app) - LATE;
+        assert_eq!([kick_volume(&app, last), kick_volume(&app, last + 1)], [-30.0, -10.0], "{mode}");
+    }
+}
+
+/// Stop so soon after the start that the late plugin still holds all that was played: a fader let go of before it leaves
+/// what one held up to it leaves.
+#[test]
+fn a_ride_that_ends_before_its_sound_is_heard_leaves_the_same_let_go_or_held() {
+    let left = [true, false].map(|held| {
+        let (mut app, kick, sec) = kick_ride("touch");
+        app.meter_snapshot.tracks.entry(kick).or_default().late.fader = sec;
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 2);
+        if !held {
+            let_go(&mut app);
+        }
+        play_frames(&mut app, 2);
+        stop_pass(&mut app);
+        [sec - 1, sec, sec + 1].map(|at| kick_volume(&app, at))
+    });
+    assert_eq!(left, [[-10.0, -30.0, -10.0]; 2]);
+}
+
+/// What is on its way to a fader behind a late plugin when a loop comes round is heard after that: the round is written
+/// up to the loop's end.
+#[test]
+fn a_round_behind_a_plugin_that_is_late_is_written_up_to_the_loops_end() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.meter_snapshot.tracks.entry(kick).or_default().late.fader = 4_000;
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": sec, "end": 3 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 45);
+    assert_eq!([kick_volume(&app, 3 * sec - 1), kick_volume(&app, 3 * sec)], [-30.0, -10.0]);
 }
 
 /// Latch writes up to the stop point and then steps straight back to the curve that was there,
@@ -3149,6 +3688,65 @@ fn undoing_the_step_after_a_locate_keeps_the_first_rides_ending() {
     }
 }
 
+/// As for a locate: the points that close the ride where Fast Forward or a marker recall leaves it
+/// are in the undo step before the move.
+#[test]
+fn undoing_the_step_after_a_move_keeps_the_first_rides_ending() {
+    for (mode, recall) in [("latch", false), ("touch", false), ("latch", true), ("touch", true)] {
+        let case = if recall { format!("{mode}, marker recall") } else { format!("{mode}, fast forward") };
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.run("markers.add", json!({"number": 99, "at": sec * 7})).unwrap();
+        let steps = app.engine.undo_history().len();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 40); // to 5 s
+        if mode == "latch" {
+            let_go(&mut app);
+        }
+        let left = app.engine.transport.position;
+        if recall {
+            app.run("markers.recall", json!({"number": 99})).unwrap();
+        } else {
+            app.run("transport.fast_forward", json!({"seconds": 2})).unwrap();
+        }
+        play_frames(&mut app, 10); // the ride goes on from the new place, to 7.5 s
+        let_go(&mut app);
+        play_frames(&mut app, 2);
+        stop_pass(&mut app);
+        assert_eq!(app.engine.undo_history().len(), steps + 2, "{case}: one undo step each side of the move");
+        app.run("edit.undo", json!({})).unwrap();
+        let (held, back) = (kick_volume(&app, left - 1), kick_volume(&app, left));
+        assert!((held - -30.0).abs() < 0.5, "{case}: the first ride holds to where the playhead left ({held})");
+        assert!((back - -10.0).abs() < 0.5, "{case}: and steps back there, not into a slope ({back})");
+    }
+}
+
+/// Fast Forward ends a record pass and stops: a fader ride made during the pass ends where the
+/// playhead left, and nothing is written over the stretch that was skipped.
+#[test]
+fn a_ride_ends_where_fast_forward_ends_the_record_pass() {
+    for mode in ["latch", "touch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        app.engine.transport.recording = true;
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 40); // to 5 s
+        let left = app.engine.transport.position;
+        app.run("transport.fast_forward", json!({"seconds": 2})).unwrap();
+        app.handle_transport(0.0);
+        app.write_automation();
+        assert!(!app.is_playing() && !app.engine.transport.recording, "{mode}: the pass ends and the transport stops");
+        assert_eq!(app.position(), left + 2 * sec, "{mode}");
+        let (held, skipped) = (kick_volume(&app, left - 1), kick_volume(&app, left + sec));
+        assert!((held - -30.0).abs() < 0.5, "{mode}: the ride holds to where the playhead left ({held})");
+        assert!((skipped - -10.0).abs() < 0.5, "{mode}: the skipped stretch keeps its curve ({skipped})");
+    }
+}
+
 /// A locate right after a writing frame: the ride holds its value to the sample before the playhead
 /// leaves and steps back there, instead of ramping back from the write before.
 #[test]
@@ -3235,6 +3833,44 @@ fn a_locate_back_while_touch_is_held_or_in_write_keeps_the_ride() {
         assert!((v - fader).abs() < 1e-3, "write: {v} at {at} instead of the fader's {fader}");
     }
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+/// Writing on from another place, after a locate or a loop wrap, leaves what plays before that place
+/// as it was: nobody heard it, and nothing was written over it.
+#[test]
+fn a_write_pass_leaves_the_curve_before_a_landing_point_alone() {
+    for jump_to in [1, 12] {
+        let (mut app, _, sec) = kick_ride("write");
+        app.run("transport.locate", json!({"at": 3 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 5 s
+        let skipped = [sec / 2, sec * 9 / 10, 10 * sec, sec * 119 / 10];
+        let before = skipped.map(|at| kick_volume(&app, at));
+        app.run("transport.locate", json!({"at": jump_to * sec})).unwrap();
+        play_frames(&mut app, 20);
+        stop_pass(&mut app);
+        for (at, was) in skipped.into_iter().zip(before).filter(|(at, _)| *at < jump_to * sec) {
+            let v = kick_volume(&app, at);
+            assert!((v - was).abs() < 0.1, "a locate to {jump_to} s: {v} at {at} instead of {was}");
+        }
+    }
+
+    // Switched to Write in the middle of a round: the next one starts before anything it wrote.
+    let (mut app, _, sec) = kick_ride("read");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    play_frames(&mut app, 80); // past the wrap, 1 s into the second round
+    // The lane goes on being written in the second round: a level changed without a fader gesture is recorded.
+    app.run("mix.volume", json!({"track": "Kick", "db": -3.0})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    let v = kick_volume(&app, sec * 19 / 10);
+    assert!((v - -10.0).abs() < 0.1, "a loop wrap: {v} before the loop instead of -10 dB");
+    let v = kick_volume(&app, sec * 7 / 2);
+    assert!((v - -3.0).abs() < 0.1, "a loop wrap: {v} written in the second round instead of -3 dB");
 }
 
 /// Latch on a fader and a send of one track, then a locate back and Stop: both lanes keep their
@@ -3796,6 +4432,35 @@ fn a_moved_plugin_takes_the_edit_its_editor_had_not_yet_handed_over() {
     assert_eq!(threshold, Some(-12.0));
 }
 
+/// Undo right after a knob was turned in a plugin's own editor, before the (throttled) poll took it, takes back that
+/// turn and not the step before it, and Redo turns the knob again.
+#[test]
+fn undo_takes_back_the_edit_a_plugin_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
+    e.execute("mix.volume", &json!({"track": "Vox", "db": -3.0})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let held = |app: &SoundApp| {
+        let mixer = &app.engine.session().track(vox).unwrap().mixer;
+        (mixer.inserts[0].as_ref().and_then(|i| i.params.get("threshold").copied()), mixer.volume_db)
+    };
+    let before = held(&app);
+    let reports = Rc::new(RefCell::new(vec![(vox, 0, "threshold".to_string(), -12.0)]));
+    let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+    app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+    app.editor_poll_due = false;
+    app.run("edit.undo", json!({})).unwrap();
+    app.editor_poll_due = true;
+    app.apply_editor_edits();
+    assert_eq!(held(&app), before, "only the knob went back");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(held(&app), (Some(-12.0), before.1), "Redo is still there");
+}
+
 /// A window queued to open on a slot once the player has its new plugin opens only for that
 /// plugin: an Undo, or another plugin given the slot, before it opens drops it.
 #[test]
@@ -3916,6 +4581,118 @@ fn assert_held_parameter_undo(app: &SoundApp, held: &[String], undo: usize, jour
     assert_eq!(&app.engine.journal, journal, "plugin-state blobs are not journaled");
 }
 
+/// Drags the Kick fader over eight frames, with Mix in the main window or in a native window of its own that may cover
+/// the main one, while a Touch pass plays or while stopped. With `again` it is let go, grabbed again within one frame
+/// and dragged back. Returns how many undo steps that made and how many volume points it wrote.
+fn drag_the_kick_fader(separate: bool, covered: bool, play: bool, again: bool) -> (usize, usize) {
+    use egui::{Event, Rect, ViewportId, ViewportInfo, pos2, vec2};
+    use std::cell::{Cell, RefCell};
+    // The renderer of the native window is a plain function: what it needs and what it finds go through here.
+    thread_local! {
+        static MIX_EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static TIME: Cell<f64> = const { Cell::new(0.0) };
+        static KICK: Cell<Option<Rect>> = const { Cell::new(None) };
+        static COVERED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn input(viewport_id: ViewportId, focused: ViewportId, events: Vec<Event>) -> egui::RawInput {
+        let mix = crate::mix_window::separate_viewport();
+        let info = |id, parent, occluded| ViewportInfo {
+            parent,
+            focused: Some(id == focused),
+            minimized: Some(false),
+            occluded: Some(occluded),
+            ..Default::default()
+        };
+        egui::RawInput {
+            viewport_id,
+            viewports: [(ViewportId::ROOT, info(ViewportId::ROOT, None, COVERED.get())), (mix, info(mix, Some(ViewportId::ROOT), false))]
+                .into_iter()
+                .collect(),
+            focused: viewport_id == focused,
+            time: Some(TIME.get()),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 1000.0))),
+            events,
+            ..Default::default()
+        }
+    }
+    fn finish(mut output: egui::FullOutput) {
+        output.textures_delta.clear();
+        let nodes = output.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes);
+        for (_, node) in nodes.filter(|(_, n)| n.role() == egui::accesskit::Role::Slider && n.label() == Some("Kick level")) {
+            KICK.set(node.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))));
+        }
+    }
+    fn render_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
+        let raw = input(viewport.ids.this, viewport.ids.this, MIX_EVENTS.with_borrow_mut(std::mem::take));
+        finish(ctx.run_ui(raw, viewport.viewport_ui_cb));
+    }
+
+    KICK.set(None);
+    COVERED.set(covered);
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.enable_accesskit();
+    ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(render_mix);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.window = crate::MainWindow::Mix;
+    app.run("window.mix_separate", json!({"value": separate})).unwrap();
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "touch"})).unwrap();
+    if play {
+        app.run("transport.play", json!({"from": 0})).unwrap();
+    }
+    let frame = |app: &mut SoundApp, mut events: Vec<Event>| {
+        TIME.set(TIME.get() + 0.05);
+        app.advance_test_clock(std::time::Duration::from_millis(50));
+        let mut focused = ViewportId::ROOT;
+        if separate {
+            focused = crate::mix_window::separate_viewport();
+            MIX_EVENTS.set(std::mem::take(&mut events));
+        }
+        finish(ctx.run_ui(input(ViewportId::ROOT, focused, events), |ui| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        }));
+    };
+    let points = |app: &SoundApp| {
+        let kick = app.engine.session().track_by_name("Kick").unwrap();
+        kick.lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len())
+    };
+    for _ in 0..4 {
+        frame(&mut app, Vec::new());
+    }
+    let start = KICK.get().expect("the Kick fader is on screen").center();
+    let (steps, written) = (app.engine.undo_history().len(), points(&app));
+    frame(&mut app, vec![Event::PointerMoved(start)]);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, vec![button(start, true)]);
+    let at = |i: usize| start + vec2(0.0, 6.0 * i as f32);
+    for i in 1..=8 {
+        frame(&mut app, vec![Event::PointerMoved(at(i))]);
+    }
+    if again {
+        frame(&mut app, vec![button(at(8), false), button(at(8), true)]);
+        for i in (0..8).rev() {
+            frame(&mut app, vec![Event::PointerMoved(at(i))]);
+        }
+    }
+    (app.engine.undo_history().len() - steps, points(&app) - written)
+}
+
+/// The main window's pass doesn't see the pointer of a separate Mix window: a fader dragged there made an undo step for
+/// every movement, and Touch wrote nothing. The same when the Mix window covers the main one, which is then hidden.
+#[test]
+fn a_fader_dragged_in_the_separate_mix_window_is_one_undo_step_and_writes_touch() {
+    for (separate, covered) in [(false, false), (true, false), (true, true)] {
+        let what = format!("separate window: {separate}, covering the main one: {covered}");
+        let (steps, points) = drag_the_kick_fader(separate, covered, true, false);
+        assert_eq!(steps, 1, "undo steps while playing, {what}");
+        assert!(points > 0, "Touch writes the drag, {what}");
+        assert_eq!(drag_the_kick_fader(separate, covered, false, false), (1, 0), "(undo steps, points) while stopped, {what}");
+        assert_eq!(drag_the_kick_fader(separate, covered, false, true), (2, 0), "the same for two drags in quick succession, {what}");
+    }
+}
+
 /// An export of tracks as a session holds what was last set in a plugin's own window, as a save does.
 #[test]
 fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
@@ -3933,4 +4710,498 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
         |e: &soundcraft_engine::Engine| e.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Send To picks the folder itself, so the status line says where the score went.
+#[test]
+fn sending_the_score_says_where_the_file_is() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let path = std::env::temp_dir().join(format!("soundcraft-ui-send-score-{}.musicxml", std::process::id()));
+    app.run("file.send_to_sibelius", json!({"path": path, "replace": true})).unwrap();
+    assert!(app.ui.status.contains(path.to_str().unwrap()), "{}", app.ui.status);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Recover replaces the open session only once its unsaved changes are in an autosave.
+#[test]
+fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let edited = |name: &str| {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono", "name": name})).unwrap();
+        app
+    };
+    let has = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).is_some();
+    let mut earlier = edited("Earlier");
+    earlier.autosave_dir = Some(root.clone());
+    earlier.close_autosave();
+    let left = soundcraft_engine::autosave::leftovers(&root);
+    assert_eq!(left.len(), 1, "{left:?}");
+
+    let mut app = edited("Mine");
+    let blocked = dir.path().join("a file, not a folder");
+    std::fs::write(&blocked, b"x").unwrap();
+    app.autosave_dir = Some(blocked);
+    app.recover(&left[0]);
+    assert!(has(&app, "Mine") && !has(&app, "Earlier"), "{}", app.ui.status);
+    assert!(app.ui.status.contains("nothing was recovered"), "{}", app.ui.status);
+    assert_eq!(app.ui.announcement, app.ui.status, "heard as well as seen");
+    assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1, "the work to recover is still there");
+    assert_eq!(app.leftovers, left, "and it is offered again");
+    // The autosave isn't tried again by itself: another failure would take the place of what to do now.
+    // (longer than the autosaver waits between two writes)
+    let refused = app.ui.status.clone();
+    for _ in 0..30 {
+        app.autosave_changes();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(app.ui.status, refused);
+
+    let mut app = edited("Mine");
+    let other = dir.path().join("Other");
+    app.autosave_dir = Some(other.clone());
+    app.recover(&left[0]);
+    assert!(has(&app, "Earlier"), "{}", app.ui.status);
+    drop(app);
+    let kept = soundcraft_engine::autosave::leftovers(&other);
+    let mine = kept.iter().any(|l| {
+        let mut next = soundcraft_engine::Engine::default();
+        soundcraft_engine::autosave::recover_with_status(&mut next, l).is_ok() && next.session().track_by_name("Mine").is_some()
+    });
+    assert!(mine, "{kept:?}");
+}
+
+/// Riding one fader of a group in Touch or Latch writes the ride of every member, each from the level its own curve
+/// plays, so the group keeps its balance on the next play. A member in Read keeps its curve.
+#[test]
+fn a_group_ride_is_written_for_every_member() {
+    let volume = soundcraft_model::AutoParam::Volume;
+    for mode in ["touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let id = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().id;
+        let (snare, bass) = (id(&app, "Snare"), id(&app, "Bass"));
+        for (name, mode) in [("Snare", mode), ("Bass", "read")] {
+            app.run("automation.clear", json!({"track": name, "param": "volume"})).unwrap();
+            // The stored fader stands somewhere else than the curve.
+            app.run("mix.volume", json!({"tracks": [name], "db": 3.0})).unwrap();
+            app.run("automation.set_point", json!({"track": name, "at": 0, "value": -20.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [name], "mode": mode})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0, bass.0], "attributes": ["volume"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        app.pointer_down = true;
+        for db in [-15.0, -25.0] {
+            let shown = |t| crate::mix_window::mixer_display_volume_db(&app, app.engine.session().track(t).unwrap(), t);
+            let start = shown(kick);
+            crate::mix_window::move_track_fader(&mut app, kick, start, db);
+            play_frames(&mut app, 10);
+        }
+        let ridden = app.engine.transport.position - sec / 10;
+        let shown = crate::mix_window::mixer_display_volume_db(&app, app.engine.session().track(snare).unwrap(), snare);
+        assert!((shown - -35.0).abs() < 0.5, "{mode}: the Snare's fader shows its ride ({shown})");
+        let_go(&mut app);
+        play_frames(&mut app, 20);
+        let stop = stop_pass(&mut app);
+        let level = |t, at| app.engine.session().track(t).unwrap().lane(&volume).unwrap().value_at(at, 0.0);
+        for (t, at, db) in [(kick, ridden, -25.0), (snare, ridden, -35.0), (bass, ridden, -20.0), (snare, 2 * sec, -20.0), (snare, stop + sec, -20.0)]
+        {
+            assert!((level(t, at) - db).abs() < 0.5, "{mode}: {t:?} plays {} at {at}, not {db}", level(t, at));
+        }
+    }
+}
+
+/// A linked send level rides with its group as well.
+#[test]
+fn a_linked_send_ride_is_written_for_every_member() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+    for (t, db) in [(kick, -10.0), (snare, -20.0)] {
+        app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": db})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40);
+    app.pointer_down = true;
+    crate::mix_window::move_send_fader(&mut app, kick, 5, -16.0);
+    play_frames(&mut app, 20);
+    let ridden = app.engine.transport.position - sec / 10;
+    let_go(&mut app);
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    let send = soundcraft_model::AutoParam::SendLevel(5);
+    for (t, db) in [(kick, -16.0), (snare, -26.0)] {
+        let level = app.engine.session().track(t).unwrap().lane(&send).unwrap().value_at(ridden, 0.0);
+        assert!((level - db).abs() < 0.5, "{t:?} plays {level}, not {db}");
+    }
+    assert!(app.engine.session().track(snare).unwrap().lane(&soundcraft_model::AutoParam::Volume).is_none_or(|l| l.points.len() < 2));
+}
+
+/// The ride of a held send belongs to that send: with it removed or replaced while the pointer is still down, the linked
+/// sends are not written on, also after a stopped move and a Play. Undo brings the send, and the ride, back.
+#[test]
+fn a_linked_send_ride_ends_with_the_held_send() {
+    let send = soundcraft_model::AutoParam::SendLevel(5);
+    for replace in [false, true] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": -10.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        // Held and moved while stopped.
+        app.pointer_down = true;
+        crate::mix_window::move_send_fader(&mut app, kick, 5, -16.0);
+        app.run("mix.send_remove", json!({"track": kick.0, "slot": 5})).unwrap();
+        if replace {
+            app.run("mix.send", json!({"track": kick.0, "slot": 5, "bus": "Ride", "level_db": -10.0})).unwrap();
+        }
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 20);
+        let_go(&mut app);
+        play_frames(&mut app, 20);
+        stop_pass(&mut app);
+        let written = app.engine.session().track(snare).unwrap().lane(&send).is_some_and(|l| !l.points.is_empty());
+        assert!(!written, "replaced: {replace}: nothing is written for the linked send");
+    }
+}
+
+/// What was chosen for a send set by hand while stopped is not chosen for the send that takes its slot: that one's
+/// curve still counts at the next move.
+#[test]
+fn a_send_that_replaces_one_set_by_hand_while_stopped_rides_from_its_curve() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+    for t in [kick, snare] {
+        app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    crate::mix_window::move_send_fader(&mut app, snare, 5, -3.0); // the kick follows to -3 dB
+    let_go(&mut app);
+    app.run("mix.send_remove", json!({"track": snare.0, "slot": 5})).unwrap();
+    app.run("mix.send", json!({"track": snare.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+    app.run("automation.set_point", json!({"track": snare.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+    app.pointer_down = true;
+    crate::mix_window::move_send_fader(&mut app, kick, 5, -5.0);
+    let level = app.engine.session().track(snare).unwrap().mixer.sends[5].as_ref().unwrap().level_db;
+    assert!((level - -32.0).abs() < 0.01, "the new send moves from its curve, not from its stored level: {level}");
+}
+
+/// A linked send whose curve plays another level than the one stored rides from its curve, so grabbing one send doesn't
+/// make the others jump.
+#[test]
+fn a_linked_send_rides_from_the_level_its_curve_plays() {
+    let send = soundcraft_model::AutoParam::SendLevel(5);
+    for mode in ["touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        }
+        app.run("mix.automation_mode", json!({"tracks": [snare.0], "mode": mode})).unwrap();
+        app.run("automation.set_point", json!({"track": snare.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40);
+        // Grabbed twice: the second ride goes on from where the first one left a send in Latch.
+        for (dbs, plays) in [([-1.0, -2.0], -32.0), ([-3.0, -4.0], if mode == "latch" { -34.0 } else { -32.0 })] {
+            app.pointer_down = true;
+            for db in dbs {
+                crate::mix_window::move_send_fader(&mut app, kick, 5, db);
+                play_frames(&mut app, 10);
+            }
+            let ridden = app.engine.transport.position - sec / 10;
+            let_go(&mut app);
+            let level = app.engine.session().track(snare).unwrap().lane(&send).unwrap().value_at(ridden, 0.0);
+            assert!((level - plays).abs() < 0.5, "{mode}: the linked send plays {level}, not {plays}");
+            play_frames(&mut app, 40);
+        }
+        stop_pass(&mut app);
+    }
+}
+
+/// A VCA master ridden with its group, and a member in Write, keep the balance as well.
+#[test]
+fn a_group_ride_with_a_vca_master_and_a_member_in_write_keeps_the_balance() {
+    let volume = soundcraft_model::AutoParam::Volume;
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("track.new", json!({"count": 1, "name": "V", "kind": "vca"})).unwrap();
+    let id = |name: &str| app.engine.session().track_by_name(name).unwrap().id;
+    let (vca, snare) = (id("V"), id("Snare"));
+    for (t, db, mode) in [(vca, -4.0, "touch"), (snare, -20.0, "write")] {
+        app.run("automation.clear", json!({"track": t.0, "param": "volume"})).unwrap();
+        app.run("mix.volume", json!({"tracks": [t.0], "db": db})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": mode})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, vca.0, snare.0], "attributes": ["volume"]})).unwrap();
+    for (lead, start, db) in [(kick, -10.0, -16.0), (vca, -4.0, -10.0)] {
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [snare.0], "mode": "write"})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, lead, start, db);
+        play_frames(&mut app, 20);
+        let ridden = app.engine.transport.position - sec / 10;
+        let_go(&mut app);
+        stop_pass(&mut app);
+        for (t, db) in [(kick, -16.0), (vca, -10.0), (snare, -26.0)] {
+            let level = app.engine.session().track(t).unwrap().lane(&volume).unwrap().value_at(ridden, 0.0);
+            assert!((level - db).abs() < 0.5, "with {lead:?} ridden, {t:?} plays {level}, not {db}");
+        }
+        app.engine.undo();
+        app.engine.end_merge();
+    }
+}
+
+/// A grouped fader held before Play is pressed starts the ride of every member from the level it shows.
+#[test]
+fn a_group_held_before_play_keeps_its_balance() {
+    for mode in ["touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride(mode); // its curve plays -10 dB
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("automation.clear", json!({"track": "Snare", "param": "volume"})).unwrap();
+        app.run("mix.volume", json!({"tracks": ["Snare"], "db": 3.0})).unwrap();
+        app.run("automation.set_point", json!({"track": "Snare", "at": 0, "value": -20.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": ["Snare"], "mode": mode})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["volume"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        // Moved once and let go, then moved again and held into Play.
+        for (from, to) in [(-10.0, -12.0), (-12.0, -15.0)] {
+            let_go(&mut app);
+            app.pointer_down = true;
+            crate::mix_window::move_track_fader(&mut app, kick, from, to);
+        }
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40);
+        let ridden = app.engine.transport.position - sec / 10;
+        let_go(&mut app);
+        stop_pass(&mut app);
+        let volume = soundcraft_model::AutoParam::Volume;
+        let plays = [kick, snare].map(|t| app.engine.session().track(t).unwrap().lane(&volume).unwrap().value_at(ridden, 0.0));
+        assert_eq!(plays.map(|db| db.round()), [-15.0, -25.0], "{mode}");
+    }
+}
+
+/// A linked send held before Play is pressed starts the ride of the others from the level their curves play.
+#[test]
+fn a_linked_send_held_before_play_keeps_its_balance() {
+    for mode in ["touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        }
+        app.run("mix.automation_mode", json!({"tracks": [snare.0], "mode": mode})).unwrap();
+        app.run("automation.set_point", json!({"track": snare.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        // Moved once and let go, then moved again and held into Play.
+        for db in [-5.0, -10.0] {
+            let_go(&mut app);
+            app.pointer_down = true;
+            crate::mix_window::move_send_fader(&mut app, kick, 5, db);
+        }
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 20);
+        crate::mix_window::move_send_fader(&mut app, kick, 5, -12.0);
+        play_frames(&mut app, 20);
+        let ridden = app.engine.transport.position - sec / 10;
+        let_go(&mut app);
+        stop_pass(&mut app);
+        let level = app.engine.session().track(snare).unwrap().lane(&soundcraft_model::AutoParam::SendLevel(5)).unwrap().value_at(ridden, 0.0);
+        assert!((level - -42.0).abs() < 0.5, "{mode}: the linked send plays {level}");
+    }
+}
+
+/// A send moved by hand while stopped goes on from there when a linked one is moved next, not from its curve.
+#[test]
+fn a_linked_send_moved_by_hand_while_stopped_keeps_its_level() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+    for t in [kick, snare] {
+        app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        app.run("automation.set_point", json!({"track": t.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    let level = |app: &SoundApp, t| app.engine.session().track(t).unwrap().mixer.sends[5].as_ref().unwrap().level_db;
+    let mut grab = |t, db| {
+        let_go(&mut app);
+        app.pointer_down = true;
+        crate::mix_window::move_send_fader(&mut app, t, 5, db);
+        (level(&app, kick), level(&app, snare))
+    };
+    let (kick_before, snare_before) = grab(snare, -40.0);
+    let (kick_after, snare_after) = grab(kick, kick_before + 5.0);
+    assert!((snare_after - snare_before - (kick_after - kick_before)).abs() < 0.01, "{snare_before} went to {snare_after}");
+}
+
+/// Undo of a move made while stopped gives the group members back to their curves: they show them, and the next move
+/// starts from them, not from the level the stopped move held them at.
+#[test]
+fn undo_of_a_stopped_group_move_returns_the_members_to_their_curves() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+    app.run("mix.volume", json!({"tracks": ["Snare"], "db": 3.0})).unwrap();
+    for t in [kick, snare] {
+        app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        app.run("automation.set_point", json!({"track": t.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+    }
+    app.run("automation.clear", json!({"track": "Snare", "param": "volume"})).unwrap();
+    app.run("automation.set_point", json!({"track": "Snare", "param": "volume", "at": 0, "value": -20.0})).unwrap();
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["volume", "send_f_level"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    let shown = |app: &SoundApp| {
+        let track = app.engine.session().track(snare).unwrap();
+        crate::mix_window::mixer_display_volume_db(app, track, snare)
+    };
+    let send = |app: &SoundApp| app.engine.session().track(snare).unwrap().mixer.sends[5].as_ref().unwrap().level_db;
+    let volume = |app: &SoundApp| app.engine.session().track(snare).unwrap().mixer.volume_db;
+    let drag = |app: &mut SoundApp| {
+        let_go(app);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(app, kick, -10.0, -12.0);
+        crate::mix_window::move_send_fader(app, kick, 5, -5.0);
+        let_go(app);
+    };
+
+    drag(&mut app);
+    let (volume_after_drag, send_after_drag) = (volume(&app), send(&app));
+    assert!((volume_after_drag - -22.0).abs() < 0.01 && (send_after_drag - -35.0).abs() < 0.01, "{volume_after_drag}, {send_after_drag}");
+    // One Undo per control: the send, then the fader.
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((volume(&app), send(&app)), (3.0, 0.0), "Undo brings the stored levels back");
+    assert!((shown(&app) - -20.0).abs() < 0.01, "the member shows its curve again, not {}", shown(&app));
+    assert!(!app.stopped_send_overrides.contains(&(snare, 5, app.engine.send_generation(snare, 5))));
+
+    drag(&mut app);
+    assert!((volume(&app) - volume_after_drag).abs() < 0.01, "the next move starts from the curve: {}", volume(&app));
+    assert!((send(&app) - send_after_drag).abs() < 0.01, "the next move starts from the curve: {}", send(&app));
+}
+
+/// A member that joins while the fader or send is held keeps its curve until the next move, which takes it on from the
+/// level the curve plays, not from its stored one.
+#[test]
+fn a_member_that_joins_a_held_ride_starts_from_its_curve_at_the_next_move() {
+    use soundcraft_model::AutoParam;
+    for (param, lane) in [("volume", AutoParam::Volume), ("send_f_level", AutoParam::SendLevel(5))] {
+        let send = lane == AutoParam::SendLevel(5);
+        let (mut app, kick, sec) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        }
+        app.run("automation.clear", json!({"track": "Snare", "param": param})).unwrap();
+        app.run("automation.set_point", json!({"track": snare.0, "param": param, "at": 0, "value": -30.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [snare.0], "mode": "touch"})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40);
+        app.pointer_down = true;
+        let grab = |app: &mut SoundApp, db| {
+            if send {
+                crate::mix_window::move_send_fader(app, kick, 5, db);
+            } else {
+                crate::mix_window::move_track_fader(app, kick, -10.0, db);
+            }
+            play_frames(app, 10);
+            app.engine.transport.position - sec / 10
+        };
+        let plays = |app: &SoundApp, at| app.engine.session().track(snare).unwrap().lane(&lane).unwrap().value_at(at, 0.0);
+        grab(&mut app, -12.0);
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": [param]})).unwrap();
+        play_frames(&mut app, 10);
+        let joined = app.engine.transport.position - sec / 10;
+        assert!((plays(&app, joined) - -30.0).abs() < 0.5, "{param}: held still, it plays {}", plays(&app, joined));
+        let moved = grab(&mut app, -15.0);
+        assert!((plays(&app, moved) - -33.0).abs() < 0.5, "{param}: moved, it plays {}", plays(&app, moved));
+        let_go(&mut app);
+        stop_pass(&mut app);
+    }
+}
+
+/// Undo of a group move made while stopped gives every member back to its curve: that is what its fader shows, and what
+/// the next move starts from. A level set before that move stays, and Redo brings the moved one back.
+#[test]
+fn undo_of_a_stopped_group_move_gives_the_members_back_to_their_curves() {
+    use soundcraft_model::AutoParam;
+    for (param, send) in [("volume", false), ("send_f_level", true)] {
+        let lane = if send { AutoParam::SendLevel(5) } else { AutoParam::Volume };
+        let (mut app, kick, sec) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 3.0})).unwrap();
+            app.run("mix.volume", json!({"tracks": [t.0], "db": 3.0})).unwrap();
+            app.run("automation.clear", json!({"track": t.0, "param": param})).unwrap();
+            app.run("automation.set_point", json!({"track": t.0, "param": param, "at": 0, "value": -20.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": [param]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        let stored = |app: &SoundApp, t| {
+            let mixer = &app.engine.session().track(t).unwrap().mixer;
+            if send { mixer.sends[5].as_ref().unwrap().level_db } else { mixer.volume_db }
+        };
+        let shown = |app: &SoundApp, t| crate::mix_window::mixer_display_volume_db(app, app.engine.session().track(t).unwrap(), t);
+        let drag = |app: &mut SoundApp, t, db| {
+            app.pointer_down = true;
+            if send {
+                crate::mix_window::move_send_fader(app, t, 5, db);
+            } else {
+                let start = shown(app, t);
+                crate::mix_window::move_track_fader(app, t, start, db);
+            }
+            let_go(app);
+            app.engine.end_merge();
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+
+        // Undone, then moved again: by the same amount as the first time, from the curve.
+        drag(&mut app, kick, -22.0);
+        let first = stored(&app, snare);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(near(stored(&app, snare), 3.0), "{param}: Undo restores the stored level");
+        assert!(send || near(shown(&app, snare), -20.0), "{param}: after Undo the Snare shows {}", shown(&app, snare));
+        drag(&mut app, kick, -22.0);
+        assert!(near(stored(&app, snare), first), "{param}: moved again, the Snare is at {}, not {first}", stored(&app, snare));
+
+        // Only the second move undone: the first one's levels stay, and the next move goes on from them.
+        drag(&mut app, kick, -25.0);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(send || near(shown(&app, snare), first), "{param}: the Snare keeps the first move, not {}", shown(&app, snare));
+        drag(&mut app, kick, -24.0);
+        assert!(near(stored(&app, snare), first - 2.0), "{param}: from the first move, the Snare goes to {}", stored(&app, snare));
+
+        // Undone all the way and redone: the moved levels are held again.
+        for _ in 0..2 {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        app.run("edit.redo", json!({})).unwrap();
+        assert!(send || near(shown(&app, snare), first), "{param}: redone, the Snare shows {}", shown(&app, snare));
+        drag(&mut app, kick, -23.0);
+        assert!(near(stored(&app, snare), first - 1.0), "{param}: after Redo, the Snare goes to {}", stored(&app, snare));
+        assert_eq!(app.engine.session().track(snare).unwrap().lane(&lane).unwrap().points.len(), 1, "{param}: nothing is written while stopped");
+    }
 }

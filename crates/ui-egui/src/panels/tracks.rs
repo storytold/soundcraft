@@ -1,7 +1,8 @@
 use super::{
-    Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Ui, bold, gutter_scroll, json, panel_header, pos2, regular, rgb, vec2,
-    with_pending_offset,
+    Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Ui, bold, gutter_scroll, json, panel_header, panel_header_before, pos2, regular, rgb,
+    vec2, with_pending_offset,
 };
+use crate::widgets::show_focus;
 
 use crate::track_reorder::{self, View};
 use soundcraft_model::TrackId;
@@ -34,9 +35,7 @@ fn reference_toggle(app: &mut SoundApp, ui: &Ui, row: Rect, id: u64, name: &str,
     let note = Rect::from_center_size(area.center(), vec2(10.0, 5.0));
     let ink = if on || resp.hovered() || resp.has_focus() { t.text } else { t.text_dim };
     ui.painter().rect(note, 1.5, if on { ink } else { Color32::TRANSPARENT }, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(area, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-    }
+    show_focus(ui.painter(), area, &resp);
     if resp.on_hover_text(&label).clicked() {
         let _ = app.run("midi.reference_tracks", json!({"tracks": [id]}));
     }
@@ -61,7 +60,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
     panel_header(ui, "TRACKS");
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
-    let tip = crate::localized_format!("New Tracks… ({})", crate::shortcuts::display_shortcut("Cmd+Shift+N", ui.ctx().os().is_mac()));
+    let keys = crate::keymap::shown("track.new", ui.ctx().os().is_mac());
+    let tip =
+        if keys.is_empty() { crate::localization::text("New Tracks…").to_owned() } else { crate::localized_format!("New Tracks… ({})", keys) };
     if crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip).clicked() {
         let _ = crate::dialogs::open_or_refuse(app, "track.new");
     }
@@ -117,6 +118,12 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             let dot = Rect::from_center_size(pos2(x + 10.0, r.center().y), vec2(8.0, 8.0));
             let dresp = ui.interact(dot.expand(3.0), ui.scope_id().with(("vis", id)), Sense::click());
             ui.painter().circle(dot.center(), 3.5, if shown { t.visible_dot } else { Color32::TRANSPARENT }, Stroke::new(1.0, t.text_dim));
+            dresp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), shown, crate::localized_format!("Show {name}", name = name))
+            });
+            if dresp.has_focus() {
+                crate::widgets::focus_ring(ui.painter(), dot.expand(1.0));
+            }
             if dresp.clicked() {
                 let _ = app.run("track.hide", json!({"tracks": [id], "hidden": shown}));
             }
@@ -132,9 +139,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                     aresp.ctx.accesskit_node_builder(aresp.id, |node| node.set_description(name.clone()));
                     let ink = if aresp.hovered() || aresp.has_focus() { t.text } else { t.text_dim };
                     crate::edit_window::arrow(ui.painter(), arrow.center(), open, ink);
-                    if aresp.has_focus() {
-                        ui.painter().rect_stroke(arrow, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-                    }
+                    show_focus(ui.painter(), arrow, &aresp);
                     if aresp.on_hover_text(what).clicked() {
                         let _ = app.run("track.folder_toggle", json!({"track": id}));
                     }
@@ -157,9 +162,13 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 regular(11.5),
                 if shown { t.text } else { t.text_dim },
             );
-            if resp.clicked() {
+            show_focus(ui.painter(), r, &resp);
+            if resp.clicked() && !crate::widgets::context_menu_by_key(&resp) {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
+            crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
+                crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id);
+            });
             track_reorder::begin(app, &resp, TrackId(id), view);
         }
         rows
@@ -182,15 +191,19 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             "all"
         }
     };
-    // A list that leaves groups out says so in its title.
-    panel_header(
+    // 2 px left of the Groups Menu button, as that one is of the New Group button.
+    let focus = Rect::from_center_size(pos2(header.max.x - 58.0, header.center().y), vec2(28.0, 18.0));
+    // A list that leaves groups out says so in its title, which stops short of the buttons in a narrow column.
+    panel_header_before(
         ui,
         match display {
             "edit" => "EDIT GROUPS",
             "mix" => "MIX GROUPS",
             _ => "GROUPS",
         },
+        focus.min.x,
     );
+    super::list_focus::button(app, ui, focus, super::list_focus::List::Groups);
     let plus = Rect::from_center_size(pos2(header.max.x - 13.0, header.center().y), vec2(18.0, 18.0));
     // Drawn before the New Group button, which it sits left of, so Tab follows the same order.
     let menu = Rect::from_center_size(plus.center() - vec2(20.0, 0.0), plus.size());
@@ -203,7 +216,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
     );
     menu.ctx.accesskit_node_builder(menu.id, |node| node.set_has_popup(egui::accesskit::HasPopup::Menu));
     crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), |ui| groups_menu(app, ui, display, menu.id));
-    let tip = crate::localized_format!("New Group… ({})", crate::shortcuts::display_shortcut("Cmd+G", ui.ctx().os().is_mac()));
+    let keys = crate::keymap::shown("track.group", ui.ctx().os().is_mac());
+    let tip =
+        if keys.is_empty() { crate::localization::text("New Group…").to_owned() } else { crate::localized_format!("New Group… ({})", keys) };
     let new_group = crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip);
     if new_group.clicked() {
         let selected = app.engine.session().edit.selected_tracks.clone();
@@ -218,6 +233,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, crate::localization::text("<ALL>"), regular(11.5).clone(), t.text);
         let all = ui.interact(r, ui.scope_id().with("group_all"), Sense::click());
         all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("<ALL>")));
+        show_focus(ui.painter(), r, &all);
         if all.double_clicked() {
             let _ = app.run("edit.select_all", json!({}));
         }

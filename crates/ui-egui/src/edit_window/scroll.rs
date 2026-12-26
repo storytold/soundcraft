@@ -1,4 +1,4 @@
-use super::layout::{GUTTER, gutters, rect, track_height};
+use super::layout::{GUTTER, gutters, rect, track_height, x_of};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
 use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
@@ -109,7 +109,9 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         swipe += delta.abs();
     }
     app.edit_layout.swipe = swipe;
-    let Some(p) = pointer.filter(|_| tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
+    // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
+    let still = ui.input(|i| i.pointer.any_pressed());
+    let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
     if zoom != 1.0 {
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
@@ -146,7 +148,9 @@ pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     let frac = (vis / total).clamp(0.02, 1.0) as f32;
     let off = (s.edit.zoom.scroll as f64 / total).clamp(0.0, 1.0) as f32;
     let thumb = Rect::from_min_size(pos2(sb.min.x + sb.width() * off, sb.min.y + 3.0), vec2((sb.width() * frac).max(24.0), sb.height() - 6.0));
-    let resp = ui.interact(sb, ui.scope_id().with("hscroll"), Sense::drag());
+    // The pointer only: a key did nothing on it, so Tab goes past it, as past the vertical one.
+    let resp = ui.interact(sb, ui.scope_id().with("hscroll"), Sense::DRAG);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the timeline")));
     ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
     if resp.dragged() {
         let dx = resp.drag_delta().x / sb.width();
@@ -228,6 +232,24 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
             (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
         }
         _ => {}
+    }
+}
+
+/// After Playback never scrolls while playing: once stopped, this brings the playhead into view (only if it is off-screen),
+/// when no button is held on the timeline and unless you have scrolled along it or located elsewhere meanwhile.
+/// Every other mode keeps its view.
+pub(crate) fn show_stopped(app: &mut SoundApp, ui: &Ui) {
+    let (s, at) = (app.engine.session(), app.engine.transport.position);
+    let due = app.edit_layout.stopped == Some((s.edit.zoom.scroll, at)) && s.edit.scrolling == "after_playback" && !app.is_playing();
+    if due && (app.edit_layout.press_view.is_some() || ui.input(|i| i.pointer.any_released())) {
+        return;
+    }
+    app.edit_layout.stopped = None;
+    let (tl, at) = (rect(app.edit_layout.timeline), at.max(0));
+    if due && !tl.x_range().contains(x_of(s, tl, at)) {
+        let _ = app.engine.execute("view.scroll", &json!({"to": at}));
+        // The Universe has been drawn with the old view.
+        ui.request_repaint();
     }
 }
 

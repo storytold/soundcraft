@@ -4,8 +4,8 @@ use super::module::Bundle;
 use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChanges};
 use super::{
     Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
-    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, QUEUE_POINTS,
-    STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
+    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, ManuallyDrop, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND,
+    PoisonError, QUEUE_POINTS, STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
 
 // ---- instances -----------------------------------------------------------------------------
@@ -200,17 +200,6 @@ impl Instance {
         // SAFETY: valid controller.
         let v = unsafe { c.normalizedParamToPlain(id, normalized.clamp(0.0, 1.0)) };
         v.is_finite().then_some(v)
-    }
-
-    /// Plain → normalized, clamped to 0..1.
-    pub fn to_normalized(&self, id: u32, plain: f64) -> Option<f64> {
-        let c = self.controller.as_ref()?;
-        if !plain.is_finite() {
-            return None;
-        }
-        // SAFETY: valid controller.
-        let v = unsafe { c.plainParamToNormalized(id, plain) };
-        v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 
     pub fn normalized_value(&self, id: u32) -> Option<f64> {
@@ -577,18 +566,88 @@ pub(crate) struct ProcessInput<'a> {
     pub transport: Option<&'a Transport>,
 }
 
+/// The plugin's [`Instance`]. Dropped on another thread, it waits for the UI thread if it was made there or has its
+/// editor open there: VST3 terminates a plugin there, and what the plugin still has waiting there needs it alive.
+/// Otherwise it goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
+pub(crate) struct Hosted {
+    inst: ManuallyDrop<Instance>,
+    /// Made on the UI thread.
+    made_on_ui: bool,
+}
+
+/// Let go of on another thread, until the UI thread comes by ([`release_dropped`]).
+static DROPPED: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
+
+fn dropped() -> std::sync::MutexGuard<'static, Vec<Instance>> {
+    DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets go of the plugins that were dropped on other threads. UI thread only (no-op elsewhere).
+pub(crate) fn release_dropped() {
+    if super::window::on_main_thread() {
+        // Not under the lock: a plugin may take its time.
+        let gone = std::mem::take(&mut *dropped());
+        // One whose own nested event loop got here goes the next time, once its call returned.
+        let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.editor.busy());
+        dropped().extend(busy);
+        drop(gone);
+    }
+}
+
+impl Hosted {
+    pub fn new(inst: Instance) -> Hosted {
+        Hosted { inst: ManuallyDrop::new(inst), made_on_ui: super::window::on_main_thread() }
+    }
+}
+
+impl std::ops::Deref for Hosted {
+    type Target = Instance;
+    fn deref(&self) -> &Instance {
+        &self.inst
+    }
+}
+
+impl std::ops::DerefMut for Hosted {
+    fn deref_mut(&mut self) -> &mut Instance {
+        &mut self.inst
+    }
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and `self.inst` is not used again.
+        let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
+        // (else it goes here and now)
+        if !super::window::on_main_thread() && inst.editor.leave_for_main(self.made_on_ui) {
+            dropped().push(inst);
+        }
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.bundle.deliver_waiting_messages();
         // Close any editor and cut its handles off before the controller goes away.
+        let conn = self.editor.take_conn();
         if self.editor.kill() {
             self.bundle.mark_leaked();
         }
         self.shutdown();
-        if let Some((a, b)) = self.connections.take() {
-            // SAFETY: the pair was connected in `instantiate`; disconnect before terminating.
+        // Stopping can make it post more; it is still whole here.
+        #[cfg(windows)]
+        self.bundle.deliver_waiting_messages();
+        if let Some((a, b)) = self.connections.take()
+            && let Some((pa, pb)) =
+                conn.as_ref().and_then(|(x, y)| x.as_com_ref::<sv::IConnectionPoint>().zip(y.as_com_ref::<sv::IConnectionPoint>()))
+        {
+            // SAFETY: the four endpoints were connected in `instantiate`; each link is
+            // disconnected before either side terminates.
             unsafe {
-                a.disconnect(b.as_ptr());
-                b.disconnect(a.as_ptr());
+                a.disconnect(pa.as_ptr());
+                b.disconnect(pb.as_ptr());
+                pa.disconnect(b.as_ptr());
+                pb.disconnect(a.as_ptr());
             }
         }
         if let Some(c) = self.controller.take() {
@@ -610,11 +669,14 @@ impl Drop for Instance {
 
 /// Splits a state blob into (component, controller) parts. A blob without SoundCraft's container
 /// header is taken as a bare component state.
-pub(super) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    if data.len() > MAX_STATE_BYTES.saturating_mul(2) {
+pub(crate) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let Some(rest) = data.strip_prefix(STATE_MAGIC) else {
+        return (!data.is_empty() && data.len() <= MAX_STATE_BYTES.saturating_mul(2)).then_some((data, &[][..]));
+    };
+    // The two sections, each with its 4-byte length: the magic is not counted against their limit.
+    if rest.len() > MAX_STATE_BYTES.saturating_mul(2).saturating_add(8) {
         return None;
     }
-    let Some(rest) = data.strip_prefix(STATE_MAGIC) else { return (!data.is_empty()).then_some((data, &[][..])) };
     let take = |b: &[u8]| -> Option<(usize, usize)> {
         let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
         (n <= MAX_STATE_BYTES && b.len() >= 4 + n).then_some((4, 4 + n))

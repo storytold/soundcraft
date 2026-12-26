@@ -1,12 +1,13 @@
 use super::events::ostream_write;
-use super::host::HostState;
+use super::host::{GUI_CLOSED, GUI_DESTROYED, HostState};
 use super::sizer::{GuiSizer, SizeTarget};
 use super::{
-    Arc, CStr, CString, Mutex, Ordering, PoisonError, c_char, c_void, clap_ostream, clap_plugin, clap_plugin_gui, clap_plugin_params,
-    clap_plugin_state, clap_window, hostwin, read_name,
+    Arc, CStr, CString, Mutex, Ordering, PoisonError, c_char, c_void, clap_ostream, clap_plugin, clap_plugin_audio_ports, clap_plugin_gui,
+    clap_plugin_latency, clap_plugin_params, clap_plugin_state, clap_window, hostwin, read_name,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{clap_plugin_posix_fd_support, clap_plugin_timer_support};
+use soundcraft_dsp::plugin_activity::{Action, note};
 
 // ---- editor (clap.gui) ---------------------------------------------------------------------
 
@@ -47,6 +48,9 @@ pub(super) struct GuiInner {
     /// instance renders. Null when the plugin has no params extension.
     pub(super) params: *const clap_plugin_params,
     pub(super) state: *const clap_plugin_state,
+    /// `clap.audio-ports` and `clap.latency` (null without them), for a restart while playing.
+    pub(super) ports: *const clap_plugin_audio_ports,
+    pub(super) latency: *const clap_plugin_latency,
     /// The plugin instance exists (cleared by `Instance::drop` before it destroys the plugin).
     pub(super) alive: bool,
     pub(super) created: bool,
@@ -58,6 +62,8 @@ pub(super) struct GuiInner {
     /// The editor was closed while the plugin was inside a call negotiating a user resize: its
     /// GUI is destroyed once that call returns (by the next `idle`).
     pub(super) closing: bool,
+    /// The plugin's name, for the note that its editor is being freed.
+    pub(super) title: String,
     /// The plugin's `clap.timer-support` and `clap.posix-fd-support` (null without them).
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(super) timer: *const clap_plugin_timer_support,
@@ -84,12 +90,15 @@ impl Default for GuiLink {
                 gui: std::ptr::null(),
                 params: std::ptr::null(),
                 state: std::ptr::null(),
+                ports: std::ptr::null(),
+                latency: std::ptr::null(),
                 alive: false,
                 created: false,
                 visible: false,
                 window: None,
                 sizer: None,
                 closing: false,
+                title: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: std::ptr::null(),
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -129,6 +138,7 @@ impl GuiLink {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
+        g.title = title.to_owned();
         if g.closing {
             GuiLink::close_gui(&mut g);
             if g.closing {
@@ -138,22 +148,23 @@ impl GuiLink {
         let vt = GuiLink::vt(&g).ok_or_else(|| "this plugin has no editor".to_string())?;
         // The user closed the editor's host window since the last `idle` (which took the plugin
         // off resizes): free it and open a fresh one rather than reviving a closed window.
-        if g.created && g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+        if g.created && g.window.as_ref().is_some_and(|w| !w.is_open()) {
             GuiLink::close_gui(&mut g);
             if g.closing {
                 return Err("the editor is still closing".into());
             }
         }
         if g.created {
-            if let Some(show) = vt.show {
-                // SAFETY: live plugin with a created GUI; main thread (checked).
-                unsafe { show(g.plugin) };
+            if self.bring_forward(&mut g, vt) {
+                return if g.visible { Ok(()) } else { Err("the plugin could not show its editor".into()) };
             }
-            if let Some(w) = &g.window {
-                w.raise();
+            // The plugin declined to be hidden, so it can't be raised, and it can't be told whether
+            // it is on screen: a fresh editor is in front either way, and `show` is still called
+            // once on each.
+            GuiLink::close_gui(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
             }
-            g.visible = true;
-            return Ok(());
         }
         let api = window_api().ok_or_else(|| "plugin editors are not supported on this platform".to_string())?;
         let (Some(supported), Some(create)) = (vt.is_api_supported, vt.create) else { return Err("incomplete clap.gui extension".into()) };
@@ -165,8 +176,8 @@ impl GuiLink {
             }
             return Err("this plugin offers only an embedded editor, which SoundCraft hosts on Windows and X11 (Linux, BSDs) only".into());
         }
-        self.host.gui_closed.store(false, Ordering::Relaxed);
-        self.host.gui_destroyed.store(false, Ordering::Relaxed);
+        self.host.gui_closed.store(0, Ordering::Relaxed);
+        self.host.gui_hide.store(false, Ordering::Relaxed);
         // SAFETY: as above; no GUI exists yet.
         if !unsafe { create(g.plugin, api.as_ptr(), true) } {
             return Err("the plugin could not create its editor".into());
@@ -191,15 +202,62 @@ impl GuiLink {
             GuiLink::destroy(&mut g);
             return Err("the plugin could not show its editor".into());
         }
+        self.host.gui_show.store(false, Ordering::Relaxed); // asked for from inside `show`
         g.visible = true;
         Ok(())
+    }
+
+    /// Shows a created editor that is hidden, or brings one that is on screen to the front. `show` is
+    /// never called twice in a row: some plugins start their editor's thread in it, and then crash when
+    /// the editor closes because only one of the two is stopped. A floating window belongs to the
+    /// plugin, so hiding it first is the only way to raise it. Returns `false`, having done nothing
+    /// more, when a floating editor declined to be hidden: it may be on screen, or it may have hidden
+    /// itself and have nothing left to hide, and `show` would be a second call in the first case.
+    /// Also when the plugin lost its GUI, over `hide` or before: `show` is never called on it.
+    /// Main thread only.
+    fn bring_forward(&self, g: &mut GuiInner, vt: clap_plugin_gui) -> bool {
+        if g.visible
+            && g.window.is_none()
+            && let Some(hide) = vt.hide
+        {
+            // SAFETY: live plugin with a created GUI; main thread.
+            let hidden = unsafe { hide(g.plugin) };
+            // What the plugin asks for or reports from inside `hide` is this very hide.
+            self.host.gui_hide.store(false, Ordering::Relaxed);
+            if !hidden {
+                return false;
+            }
+            // A reported close goes with the hide. A lost GUI, maybe told from another thread, stays for the
+            // next idle, which frees it, unless the caller does.
+            if self.host.gui_closed.compare_exchange(GUI_CLOSED, 0, Ordering::Relaxed, Ordering::Relaxed) == Err(GUI_DESTROYED) {
+                return false;
+            }
+            g.visible = false;
+        }
+        if !g.visible {
+            // A GUI the plugin said is gone, now or since the last idle, is only to be destroyed: no `show`.
+            if self.host.gui_closed.load(Ordering::Relaxed) == GUI_DESTROYED {
+                return false;
+            }
+            g.visible = match vt.show {
+                // SAFETY: as above.
+                Some(show) => unsafe { show(g.plugin) },
+                None => true,
+            };
+            // A request from inside `show` is met; kept, it would hide and show the editor at every idle.
+            self.host.gui_show.store(false, Ordering::Relaxed);
+        }
+        if let Some(w) = &g.window {
+            w.raise();
+        }
+        true
     }
 
     /// Embeds the editor in a host window of ours (plugins that offer no floating editor).
     fn open_embedded(&self, g: &mut GuiInner, vt: clap_plugin_gui, api: &CStr, title: &str) -> Result<(), String> {
         let (Some(create), Some(set_parent)) = (vt.create, vt.set_parent) else { return Err("incomplete clap.gui extension".into()) };
-        self.host.gui_closed.store(false, Ordering::Relaxed);
-        self.host.gui_destroyed.store(false, Ordering::Relaxed);
+        self.host.gui_closed.store(0, Ordering::Relaxed);
+        self.host.gui_hide.store(false, Ordering::Relaxed);
         self.host.gui_resize.store(0, Ordering::Relaxed);
         // SAFETY: live plugin; `api` is a static NUL-terminated string; main thread; no GUI yet.
         if !unsafe { create(g.plugin, api.as_ptr(), false) } {
@@ -243,6 +301,7 @@ impl GuiLink {
             GuiLink::destroy(g);
             return Err("the plugin could not show its editor".into());
         }
+        self.host.gui_show.store(false, Ordering::Relaxed); // asked for from inside `show`
         // The window follows `can_resize`: a sizing border, with user resizes negotiated through
         // `adjust_size` and `set_size`.
         // SAFETY: live plugin with a created, parented GUI; main thread.
@@ -286,15 +345,18 @@ impl GuiLink {
     }
 
     fn destroy(g: &mut GuiInner) {
+        let _activity = g.created.then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the plugin once its GUI is going.
         if let Some(s) = g.sizer.take() {
             s.set_target(None, false);
         }
+        // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
+        // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
         if g.created
-            && let Some(f) = GuiLink::vt(g).and_then(|v| v.destroy)
+            && let Some(f) = unsafe { g.gui.as_ref() }.and_then(|v| v.destroy)
         {
-            // SAFETY: live plugin with a created GUI; destroyed exactly once.
+            // SAFETY: the plugin exists and has a created GUI; destroyed exactly once.
             unsafe { f(g.plugin) };
         }
         g.created = false;
@@ -331,10 +393,36 @@ impl GuiLink {
 
     pub fn is_open(&self) -> bool {
         let g = self.lock();
-        g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)
+        g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_open)
     }
 
-    /// Main-thread housekeeping: runs a requested `on_main_thread`, follows the plugin's
+    /// Hides the host window of an embedded editor while SoundCraft asks something, or shows it
+    /// again. A floating editor's window is the plugin's own: nothing keeps it above SoundCraft's.
+    /// Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.set_aside(aside);
+        }
+    }
+
+    /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
+    /// keeps the message queue busy (#1447). Main thread only.
+    pub fn service_window(&self) {
+        let g = self.lock();
+        if g.alive
+            && g.created
+            && !g.closing
+            && let Some(w) = &g.window
+        {
+            w.service();
+        }
+    }
+
+    /// Main-thread housekeeping: runs a requested `on_main_thread`, restarts a plugin that asked
+    /// for it (its new latency counts from there), follows the plugin's
     /// show/hide/closed requests, and returns the parameter edits reported since the last call.
     pub fn idle(&self) -> Vec<(u32, f64)> {
         if !on_main_thread() {
@@ -351,19 +439,18 @@ impl GuiLink {
                 unsafe { f(g.plugin) };
             }
         }
+        // SAFETY: live plugin (`alive`, under the lock) with its own extensions and host state, on
+        // the main thread.
+        unsafe { super::activation::service_restart(g.plugin, g.ports, g.latency, &self.host) };
         #[cfg(all(unix, not(target_os = "macos")))]
         self.dispatch(&g);
         if g.closing {
             GuiLink::close_gui(&mut g);
         } else if g.created {
-            // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
-            // the transport keeps the queue busy (#1447)
-            if let Some(w) = &g.window {
-                w.service();
-            }
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
+            // An editor whose window the user closed is freed below: it is not told a size any more.
             if resize != 0
-                && let Some(win) = &g.window
+                && let Some(win) = g.window.as_ref().filter(|w| w.is_open())
             {
                 let (w, h) = ((resize >> 32) as u32, resize as u32);
                 // The window notifications this resize causes are not user resizes.
@@ -382,26 +469,26 @@ impl GuiLink {
                     self.host.tell_size(w, h, false, || unsafe { f(g.plugin, w, h) });
                 }
             }
-            if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+            if g.window.as_ref().is_some_and(|w| !w.is_open()) {
                 // The user closed the embedded editor's host window: free the editor.
                 GuiLink::close_gui(&mut g);
-            } else if self.host.gui_closed.swap(false, Ordering::Relaxed) {
+            } else if self.host.gui_closed.swap(0, Ordering::Relaxed) != 0 {
                 // The user closed the floating window (or the plugin lost its GUI): free it.
-                self.host.gui_destroyed.store(false, Ordering::Relaxed);
                 GuiLink::close_gui(&mut g);
             } else if let Some(vt) = GuiLink::vt(&g) {
-                if self.host.gui_show.swap(false, Ordering::Relaxed)
-                    && let Some(f) = vt.show
-                {
-                    // SAFETY: live plugin with a created GUI, main thread.
-                    g.visible = unsafe { f(g.plugin) };
+                // A floating editor on screen is where the plugin wants it: hidden and shown again, it would
+                // blink for as long as a plugin asks each time its window comes up.
+                if self.host.gui_show.swap(false, Ordering::Relaxed) && (!g.visible || g.window.is_some()) {
+                    self.bring_forward(&mut g, vt);
                 }
                 if self.host.gui_hide.swap(false, Ordering::Relaxed)
                     && let Some(f) = vt.hide
                 {
-                    // SAFETY: as above.
-                    unsafe { f(g.plugin) };
-                    g.visible = false;
+                    // SAFETY: as above. One that declines leaves the editor as it was: a hide
+                    // never puts an editor on screen, so an already hidden one stays hidden.
+                    g.visible &= !unsafe { f(g.plugin) };
+                    // Asked for again from inside `hide`: kept, it would hide the editor the next click opens.
+                    self.host.gui_hide.store(false, Ordering::Relaxed);
                 }
             }
         }
@@ -463,6 +550,32 @@ impl GuiLink {
         // SAFETY: live plugin, main thread; `text` is NUL-terminated and `value` is writable.
         let ok = unsafe { f(g.plugin, id, text.as_ptr(), &mut value) };
         (ok && value.is_finite()).then_some(value)
+    }
+
+    /// The instance was dropped on another thread. Whether it must wait for the main thread to be
+    /// destroyed: it was made there, or has its GUI there. If so, its handles find it gone from now on.
+    pub(super) fn leave_for_main(&self, made_on_main: bool) -> bool {
+        let mut g = self.lock();
+        let wait = made_on_main || g.created;
+        if wait {
+            g.alive = false;
+            g.closing = g.created;
+            if let Some(s) = &g.sizer {
+                s.revoke();
+            }
+        }
+        wait
+    }
+
+    /// Whether a call into the plugin is still going, so it can't be destroyed yet: this thread negotiates
+    /// a user resize with it, or its editor is in use (the plugin can run a nested event loop while its
+    /// GUI is destroyed, and that can get here: waiting for the lock would never end).
+    pub(super) fn busy(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(g) => g.sizer.as_ref().is_some_and(|s| s.negotiating_here()),
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().sizer.as_ref().is_some_and(|s| s.negotiating_here()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
     }
 
     /// Called by the instance before it destroys the plugin.
@@ -636,6 +749,20 @@ mod tests {
         assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked, or the drop never waited for the sizer");
     }
 
+    /// `gui.destroy` runs under the link's lock, and a nested event loop in it can ask whether the plugin may go.
+    #[test]
+    fn a_plugin_whose_editor_is_in_use_is_busy() {
+        let link = Arc::new(GuiLink::default());
+        assert!(!link.busy());
+        let (tx, answer) = std::sync::mpsc::channel();
+        let held = link.lock();
+        let asked = link.clone();
+        std::thread::spawn(move || tx.send(asked.busy()));
+        assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "it doesn't wait for the lock");
+        drop(held);
+        assert!(!link.busy());
+    }
+
     #[test]
     fn a_close_during_adjust_size_waits_for_it_to_return() {
         // `clap.gui` calls are main-thread only, and the link checks.
@@ -668,5 +795,34 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("test thread");
+    }
+
+    static LET_GO: Mutex<Option<Arc<GuiLink>>> = Mutex::new(None);
+    static ADJUSTS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Another thread lets go of the plugin while it is in here.
+    unsafe extern "C" fn adjust_while_let_go(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
+        ADJUSTS.fetch_add(1, Ordering::Relaxed);
+        if let Some(link) = LET_GO.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let other = Arc::clone(&link);
+            let waits = std::thread::spawn(move || other.leave_for_main(true)).join();
+            assert!(waits.is_ok_and(|w| w) && link.busy(), "it can't be destroyed in here");
+        }
+        true
+    }
+
+    /// A plugin let go while it negotiates a user resize waits until that call returned, and takes no resize after it.
+    #[test]
+    fn a_plugin_let_go_during_a_user_resize_waits_and_takes_no_more() {
+        let plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+        let link = Arc::new(GuiLink::default());
+        let sizer = Arc::new(GuiSizer::new(400, 300));
+        sizer.set_target(Some(SizeTarget { plugin, adjust_size: Some(adjust_while_let_go), set_size: Some(accept_size) }), true);
+        link.lock().sizer = Some(Arc::clone(&sizer));
+        *LET_GO.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&link));
+        sizer.user_resized(500.0, 350.0, |_, _| {});
+        assert!(!link.busy(), "the next pass takes it");
+        sizer.user_resized(600.0, 450.0, |_, _| {});
+        assert_eq!(ADJUSTS.load(Ordering::Relaxed), 1, "a resize still reaches it");
     }
 }

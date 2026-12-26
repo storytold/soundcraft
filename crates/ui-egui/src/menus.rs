@@ -4,9 +4,11 @@
 //! ([`catalog::PLACEHOLDERS`]): they are never interactive and say so on hover, as the Preferences
 //! placeholders do.
 
+use crate::widgets::show_focus;
 use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
 use soundcraft_engine::catalog;
+use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{Session, TrackId};
 
 pub mod dynamic;
@@ -36,6 +38,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
     ("file.import_audio.cancel", "Cancel Import", "", None),
+    ("session.open.cancel", "Cancel Opening Session", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
@@ -88,13 +91,16 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.tempo_ops", "Tempo Operations", "", None),
     ("window.time_ops", "Time Operations", "", None),
     ("window.midi_ops", "MIDI Operations", "", None),
+    ("window.input_quantize", "Input Quantize", "", None),
     ("window.rtp", "MIDI Real-Time Properties", "", None),
+    ("window.midi_track_offsets", "MIDI Track Offsets", "", None),
     ("window.import_aaf", "Import Session Data (AAF)", "", None),
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
+    ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
@@ -121,33 +127,29 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v.extend(mix_view_aliases().iter().copied());
     v.extend(AUDIOSUITE.iter().map(|(p, _)| (*p, "audiosuite.process")));
     v.extend(MENU_WINDOWS.iter().copied());
+    v.extend(RULER_ITEMS.iter().copied());
     v
 }
 
+/// The items for the rulers whose own name is a submenu of the reference menu.
+const RULER_ITEMS: &[(&str, &str)] =
+    &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
+
 /// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
 /// Compensation are left out: their menu items stay disabled until the behaviour exists.
-const MIX_VIEW_LABELS: &[&str] = &[
-    "Inserts A-E",
-    "Inserts F-J",
-    "Sends A-E",
-    "Sends F-J",
-    "I/O",
-    "Track Color",
-    "Comments",
-    "EQ Curve",
-    "Meters and Faders",
-    "All",
-    "Minimal",
-    "Mic Preamps",
-    "Instruments",
-];
+/// The insert sections come from [`INSERT_SECTIONS`]; [`mix_view_labels`] lists both.
+const MIX_VIEW_LABELS: &[&str] =
+    &["Sends A-E", "Sends F-J", "I/O", "Track Color", "Comments", "EQ Curve", "Meters and Faders", "All", "Minimal", "Mic Preamps", "Instruments"];
+
+fn mix_view_labels() -> impl Iterator<Item = &'static str> {
+    INSERT_SECTIONS.iter().map(|s| s.label).chain(MIX_VIEW_LABELS.iter().copied())
+}
 
 /// Mix-view menu paths, allocated once. Rebuilding them on every menu draw leaked a copy per frame.
 fn mix_view_aliases() -> &'static [(&'static str, &'static str)] {
     static ALIASES: std::sync::OnceLock<Vec<(&str, &str)>> = std::sync::OnceLock::new();
     ALIASES.get_or_init(|| {
-        MIX_VIEW_LABELS
-            .iter()
+        mix_view_labels()
             .map(|sec| {
                 let path: &'static str = Box::leak(format!("View > Mix Window Views > {sec}").into_boxed_str());
                 (path, "view.mix_section")
@@ -196,6 +198,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
+    "track.batch_rename",
     "file.bounce_mix",
     "session.new",
     "file.import_audio",
@@ -210,12 +213,16 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "setup.current_timecode",
+    "setup.current_feet_frames",
+    "setup.video_sync_offset",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
     "clip.auto_rename",
     "clip.rename",
     "clip.loop",
+    "clip.elastic_properties",
 ];
 
 /// Shared menu hierarchy for egui and native desktop hosts.
@@ -288,6 +295,7 @@ pub fn tree() -> Vec<MenuNode> {
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
+    insert_path(&mut roots, "Track > Batch Rename Tracks");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
@@ -334,10 +342,40 @@ pub fn tree() -> Vec<MenuNode> {
         let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
         track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
     }
+    // Not in the observed catalog: these two rulers share their name with a submenu, so the ruler's
+    // own item leads it.
+    if let Some(rulers) = roots.iter_mut().find(|n| n.path == "View").and_then(|n| n.children.iter_mut().find(|n| n.path == "View > Rulers")) {
+        for (path, _) in RULER_ITEMS {
+            let Some((menu, label)) = path.rsplit_once(" > ") else { continue };
+            if let Some(menu) = rulers.children.iter_mut().find(|n| n.path == menu) {
+                menu.children.insert(0, MenuNode { label: label.into(), path: path.to_string(), children: Vec::new() });
+            }
+        }
+    }
+    add_insert_sections(&mut roots);
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
     }
     roots
+}
+
+/// The observed catalog ends at Inserts F-J: the sections for the slots after it follow that item, in each menu that
+/// lists the sections.
+fn add_insert_sections(roots: &mut [MenuNode]) {
+    for (menu, submenu) in [("View", "View > Mix Window Views"), ("View", "View > Edit Window Views"), ("Track", "Track > Bypass Inserts")] {
+        let Some(node) = roots.iter_mut().find(|n| n.path == menu).and_then(|n| n.children.iter_mut().find(|n| n.path == submenu)) else { continue };
+        let mut at = node.children.len();
+        for section in INSERT_SECTIONS {
+            let path = format!("{submenu} > {}", section.label);
+            match node.children.iter().position(|n| n.path == path) {
+                Some(i) => at = i + 1,
+                None => {
+                    node.children.insert(at, MenuNode { label: section.label.into(), path, children: Vec::new() });
+                    at += 1;
+                }
+            }
+        }
+    }
 }
 
 pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
@@ -348,7 +386,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui,
         |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button(crate::localization::text("SoundCraft"), |ui| {
+                let app_menu = ui.menu_button(crate::localization::text("SoundCraft"), |ui| {
                     ui.add_enabled_ui(menu_entries_enabled, |ui| {
                         if ui.button(crate::localization::text("About SoundCraft")).clicked() {
                             app.ui.show_about = true;
@@ -372,9 +410,10 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
+                show_focus(ui.painter(), app_menu.response.rect, &app_menu.response);
                 let extra = ui_aliases();
                 for root in tree() {
-                    ui.menu_button(crate::localization::text(&root.label), |ui| {
+                    let menu = ui.menu_button(crate::localization::text(&root.label), |ui| {
                         scrolling(ui, |ui| {
                             ui.add_enabled_ui(menu_entries_enabled, |ui| {
                                 for c in &root.children {
@@ -419,6 +458,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                             })
                         });
                     });
+                    show_focus(ui.painter(), menu.response.rect, &menu.response);
                 }
                 let title = format!(
                     "{}{}  —  {}",
@@ -489,8 +529,8 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let (enabled, checked) = item_state(app, &n.path, id.as_deref());
     let label = live_label(app, id.as_deref()).unwrap_or_else(|| crate::localization::text(&n.label).to_string());
     let label = if checked { format!("✔ {label}") } else { label };
-    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
-    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
+    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or_default();
+    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(&shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
     let response = if says_not_available_yet(&n.path, id.as_deref()) {
         response.on_disabled_hover_text(crate::localization::text("Not available yet."))
@@ -585,6 +625,23 @@ fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'stati
         .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
 }
 
+/// What is missing for engine command `id`, which [`NOT_IMPLEMENTED`] lists.
+pub(crate) fn not_implemented(id: &str) -> Option<&'static str> {
+    NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| *why)
+}
+
+/// The `window.*` command that opens the window of engine command `id`, when only its menu item opens one: the engine
+/// command, run by itself, returns the window's state (or, for Beat Analysis, runs without its window). Found by the
+/// menu item's path, the command's menu and label; Beat Analysis is "Event > Beat Detective" in the menu. The item is
+/// one of [`MENU_WINDOWS`] or a window command's own (Undo History).
+pub(crate) fn window_command_of(id: &str) -> Option<&'static str> {
+    let command = soundcraft_engine::find_command(id)?;
+    let path =
+        if id == "event.beat_detective" { "Event > Beat Detective".to_owned() } else { format!("{} > {}", command.menu.join(" > "), command.label) };
+    let own = UI_COMMANDS.iter().map(|c| (c.2, c.0));
+    MENU_WINDOWS.iter().copied().chain(own).find(|(p, w)| *p == path && w.starts_with("window.")).map(|(_, w)| w)
+}
+
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
 pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
     catalog::implemented_by(path, extra).or_else(|| MENU_WINDOWS.iter().find(|(p, _)| *p == path).map(|(_, w)| w.to_string()))
@@ -598,6 +655,8 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
             Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
+            // Chosen with nothing selected it says "Select an audio clip." (see `menu_only`), as with some other clips selected.
+            Some(i @ "clip.elastic_properties") => !app.engine.blocked_while_recording(i),
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
@@ -655,7 +714,9 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("window.ui_customization") => app.extra.show_ui_customization,
         Some("window.config_auto_update") => app.extra.auto_update_config,
         Some("view.mix_section") => path.rsplit(" > ").next().map(mix_section_id).is_some_and(|s| app.ui.mix_views.iter().any(|v| v == s)),
-        _ => false,
+        // Edit Window Views: `view.edit_io` shows the column of the flag `edit_view.io`. All and Minimal have no flag.
+        Some(id) => id.strip_prefix("view.edit_").is_some_and(|view| e.flag(&format!("edit_view.{view}"))),
+        None => false,
     }
 }
 
@@ -666,19 +727,20 @@ fn ruler_id(label: &str) -> &'static str {
         "Timecode" => "timecode",
         "Feet+Frames" => "feet_frames",
         "Samples" => "samples",
-        "Tempo" => "tempo",
+        "Tempo" | "Tempo Ruler" => "tempo",
         "Meter" => "meter",
         "Markers" => "markers",
-        "Key Signature" => "key",
+        "Key Signature" | "Key Signature Ruler" => "key",
         "Chord Symbols" => "chords",
         _ => "",
     }
 }
 
 fn mix_section_id(label: &str) -> &'static str {
+    if let Some(section) = INSERT_SECTIONS.iter().find(|s| s.label == label) {
+        return section.id;
+    }
     match label {
-        "Inserts A-E" => "inserts_ae",
-        "Inserts F-J" => "inserts_fj",
         "Sends A-E" => "sends_ae",
         "Sends F-J" => "sends_fj",
         "I/O" => "io",
@@ -704,7 +766,7 @@ fn unavailable_solo_mode(path: &str) -> bool {
 }
 
 /// Parameters implied by the menu item a command was reached through.
-fn params_for(path: &str, id: &str) -> Value {
+pub(crate) fn params_for(path: &str, id: &str) -> Value {
     let leaf = path.rsplit(" > ").next().unwrap_or("");
     match id {
         "view.ruler" => json!({"ruler": ruler_id(leaf)}),
@@ -760,7 +822,7 @@ fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
 }
 
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
-const MENU_WINDOWS: &[(&str, &str)] = &[
+pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
     ("File > Import > Session Data...", "file.import_aaf"),
     ("Setup > Hardware...", "window.playback_engine"),
@@ -773,13 +835,15 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Tempo Operations > Tempo Operations Window", "window.tempo_ops"),
     ("Event > Time Operations > Time Operations Window", "window.time_ops"),
     ("Event > MIDI Operations > MIDI Operations Window", "window.midi_ops"),
+    ("Event > MIDI Operations > Input Quantize...", "window.input_quantize"),
     ("Event > MIDI Real-Time Properties", "window.rtp"),
+    ("Event > MIDI Track Offsets", "window.midi_track_offsets"),
     ("Event > Step Sequencer", "window.step_grid"),
 ];
 
-/// The shortcut of an engine or window command.
-pub fn shortcut_for(id: &str) -> Option<&'static str> {
-    soundcraft_engine::find_command(id).map_or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
+/// The shortcut an engine or window command has now: the one the person set, else its default.
+pub fn shortcut_for(id: &str) -> Option<String> {
+    crate::keymap::shortcut_of(id)
 }
 
 pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterator<Item = TrackId>) -> &'static str {
@@ -811,7 +875,7 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 pub(crate) fn invoke_clip_gain_dialog(app: &mut SoundApp) -> Result<(), &'static str> {
     let Some(clip) = crate::dialogs::selected_audio_clip(&app.engine) else {
         let message = app.ui.language.text("Select an audio clip.");
-        app.ui.status = message.to_owned();
+        app.ui.say(message.to_owned());
         return Err(message);
     };
     app.dialogs.open_clip_gain(app.engine.session(), clip);
@@ -836,8 +900,16 @@ pub fn refuse_while_recording(app: &mut SoundApp, id: &str) -> Option<String> {
 /// Menu-style invocation: may open a dialog. A command that waits for the take being recorded is refused
 /// ([`refuse_while_recording`]); a caller that reports to someone checks that first.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    // The native application menu is still accessible during publication. Treat its
+    // Quit like a window close, deferring the ordinary save decision until success.
+    if id == "app.quit" && crate::bounce::defer_close(app) {
+        return;
+    }
+    if crate::bounce::publication_command(app, id).is_some() {
+        return;
+    }
     if let Some((item, why)) = unavailable_parts(id, path) {
-        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
+        app.ui.say(crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why)));
         return;
     }
     // A command that waits for the take is greyed out in its menu, but Search and `ui.menu.invoke` reach it all
@@ -853,7 +925,10 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
-    if let Some((_, w)) = MENU_WINDOWS.iter().find(|(p, _)| *p == path)
+    // A caller with no menu path (Search, for the UI rows) opens a window by its own id, and an open one stays open. A
+    // real menu item keeps its own behaviour: Window › UI Customization, a path of no `MENU_WINDOWS` entry, toggles.
+    if let Some((_, w)) =
+        MENU_WINDOWS.iter().find(|(p, _)| *p == path).or_else(|| path.is_empty().then(|| MENU_WINDOWS.iter().find(|(_, w)| *w == id)).flatten())
         && w.starts_with("window.")
     {
         let _ = app.run(w, json!({"value": true}));
@@ -864,59 +939,106 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
-    if id == CLIP_GAIN_DIALOG_COMMAND {
-        let _ = invoke_clip_gain_dialog(app);
-        return;
-    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
-    if id == "track.playlist_delete_unused" {
-        crate::dialogs::delete_playlists::say_none(app);
-        return;
-    }
-    // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
-    if id == "ui.new_tracks_dialog" {
-        let _ = app.dialogs.open_for_command(&app.engine, "track.new");
-        return;
-    }
-    if id == "ui.bounce_dialog" {
-        let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
-        return;
-    }
-    if id == "view.zoom_toggle" {
-        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
-        crate::edit_window::zoom_toggle_to_track_area(app);
+    if menu_only(app, id) {
         return;
     }
     let params = params_for(path, id);
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
 
-/// Keyboard shortcut for a dialog command, or one that would close a modified session: open its
-/// dialog. Returns true when handled; false for a command that must wait for the take being recorded.
+/// The Time Operations window on `op`: nothing changes until Apply is pressed.
+fn open_time_op(app: &mut SoundApp, op: &str) {
+    app.ops.time_op = op.into();
+    app.ui.show_time_ops = true;
+}
+
+/// What a menu item does that [`SoundApp::run`] cannot do for it, for a shortcut the person gave its command as well.
+/// Returns true when handled.
+fn menu_only(app: &mut SoundApp, id: &str) -> bool {
+    match id {
+        CLIP_GAIN_DIALOG_COMMAND => {
+            let _ = invoke_clip_gain_dialog(app);
+        }
+        // Where the song starts, or how much time to insert, is chosen in the Time Operations window. A selection
+        // already says how much, so Insert Time takes that.
+        "event.move_song_start" => open_time_op(app, "move song start"),
+        "event.insert_time" if app.engine.session().edit.selection.is_empty() => open_time_op(app, "insert"),
+        // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
+        "ui.new_tracks_dialog" => {
+            let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+        }
+        "ui.bounce_dialog" => {
+            let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
+        }
+        // The tempo is chosen in the Tempo Operations window.
+        "event.tempo_constant" => open_tempo_op(app, "constant"),
+        "event.tempo_linear" => open_tempo_op(app, "linear"),
+        "event.tempo_parabolic" => open_tempo_op(app, "parabolic"),
+        "event.tempo_s_curve" => open_tempo_op(app, "s-curve"),
+        "event.tempo_scale" => open_tempo_op(app, "scale"),
+        "event.tempo_stretch" => open_tempo_op(app, "stretch"),
+        "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        // Shows what the command returns in the Session Info window.
+        "file.get_info" => app.ui.show_session_info = true,
+        // Its dialog had no clip to show, and without one the command would reset the clips.
+        "clip.elastic_properties" => app.ui.say(app.ui.language.text("Select an audio clip.").to_owned()),
+        // The amount is chosen in the MIDI Operations window.
+        "event.change_velocity" => {
+            app.ops.midi_op = "change velocity".into();
+            app.ui.show_midi_ops = true;
+        }
+        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
+        "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
+        // How the lengths change is chosen in the MIDI Operations window.
+        "event.change_duration" => {
+            app.ops.midi_op = "change duration".into();
+            app.ui.show_midi_ops = true;
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The Tempo Operations window on `curve`: nothing changes until Apply is pressed.
+fn open_tempo_op(app: &mut SoundApp, curve: &str) {
+    app.ops.tempo_curve = curve.into();
+    app.ui.show_tempo_ops = true;
+}
+
+/// Keyboard shortcut for a dialog command, one that would close a modified session, or one only its menu item can do:
+/// open its dialog, or do it. Returns true when handled, also when the command must wait for the take being recorded.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
+    // Cmd+Q waits for a publication, as the menu's Quit does.
+    if id == "app.quit" && crate::bounce::defer_close(app) {
+        return true;
+    }
+    // Keys saved for one of these before it was refused (or typed into the state): the menu item says it is not available.
+    if let Some(why) = not_implemented(id) {
+        app.ui.say(crate::localized_format!("`{item}` isn't available yet: {why}", item = id, why = crate::localization::text(why)));
+        return true;
+    }
+    // The command of an item that opens a window does so from the window command, as the menu item does.
+    if let Some(window) = window_command_of(id) {
+        let _ = app.run(window, json!({"value": true}));
+        return true;
+    }
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    // A command that waits for the take is greyed out in its menu; its shortcut runs it so the engine refuses it
-    // with the reason, and never reaches the save question, which would stop the take.
-    if app.engine.blocked_while_recording(id) {
-        return false;
-    }
-    if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+    // A command that waits for the take is greyed out in its menu; its shortcut has the engine refuse it with the
+    // reason, and never reaches a dialog or the save question, which would stop the take.
+    if refuse_while_recording(app, id).is_some() {
         return true;
     }
-    if id == "track.playlist_delete_unused" {
-        crate::dialogs::delete_playlists::say_none(app);
-        return true;
-    }
-    crate::dialogs::ask_to_save(app, id, &json!({}))
+    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.
-fn wants_dialog(id: &str) -> bool {
+pub(crate) fn wants_dialog(id: &str) -> bool {
     DIALOG_COMMANDS.contains(&id) || id == "file.score_setup" || crate::dialogs::takes_path(id)
 }
 
@@ -952,10 +1074,24 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window, and the Video window. `None` for
-/// any other id.
+/// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
+/// Shortcuts with `ui.shortcut`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    crate::plugin_windows::command(app, id, p).or_else(|| crate::video_window::command(app, id, p))
+    crate::plugin_windows::command(app, id, p)
+        .or_else(|| crate::video_window::command(app, id, p))
+        .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
+        .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
+}
+
+/// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset is in range.
+fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
+    crate::docking::validate(&ns.docking)?;
+    crate::docking::validate_mix(&ns.mix_docking)?;
+    let limit = crate::RECORD_OFFSET_LIMIT;
+    if !(-limit..=limit).contains(&ns.record_offset) {
+        return Err(format!("`record_offset` must be a whole number of samples within ±{limit}"));
+    }
+    Ok(())
 }
 
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
@@ -1018,7 +1154,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             // reporting a check that will never run.
             if !app.update_services_allowed() {
                 let message = "SoundCraft Nightly is updated by ArtCraft Launcher; this build has no update check".to_owned();
-                app.ui.status = message.clone();
+                app.ui.say(message.clone());
                 return Some(Err(message));
             }
             crate::updates_ui::check(app);
@@ -1026,26 +1162,27 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.mix" => {
             app.ui.window = MainWindow::Mix;
-            app.focus_mix = app.ui.mix_separate;
+            crate::mix_window::bring_forward(app, MainWindow::Mix);
             json!({"window": "mix"})
         }
         "window.mix_separate" => {
             let v = toggle(&mut app.ui.mix_separate);
-            app.focus_mix = app.ui.mix_separate;
+            crate::mix_window::bring_forward(app, MainWindow::Mix);
             v
         }
         "window.edit" => {
             app.ui.window = MainWindow::Edit;
+            crate::mix_window::bring_forward(app, MainWindow::Edit);
             json!({"window": "edit"})
         }
         "window.toggle_mix_edit" => {
-            if app.ui.mix_separate {
-                // Both are on screen: bring the Mix window forward instead.
-                app.focus_mix = true;
-            } else {
-                app.ui.window = if app.ui.window == MainWindow::Edit { MainWindow::Mix } else { MainWindow::Edit };
+            let other = if crate::mix_window::in_front(app) { MainWindow::Edit } else { MainWindow::Mix };
+            // With both on screen the main window keeps Edit, and the other one comes forward instead.
+            if !app.ui.mix_separate {
+                app.ui.window = other;
             }
-            json!({"window": app.ui.window})
+            crate::mix_window::bring_forward(app, other);
+            json!({"window": other})
         }
         "window.transport" => toggle(&mut app.ui.show_transport),
         "window.big_counter" => toggle(&mut app.ui.show_big_counter),
@@ -1075,6 +1212,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             crate::import::cancel_imports(app);
             json!({"cancelled": busy})
         }
+        "session.open.cancel" => json!({"cancelled": crate::opening::cancel(app)}),
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;
@@ -1103,7 +1241,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.tempo_ops" => toggle(&mut app.ui.show_tempo_ops),
         "window.time_ops" => toggle(&mut app.ui.show_time_ops),
         "window.midi_ops" => toggle(&mut app.ui.show_midi_ops),
+        "window.input_quantize" => toggle(&mut app.ui.show_input_quantize),
         "window.rtp" => toggle(&mut app.ui.show_rtp),
+        "window.midi_track_offsets" => toggle(&mut app.ui.show_midi_offsets),
         "window.playback_engine" => toggle(&mut app.ui.show_playback_engine),
         // The engine catalog already exposes this command. Handling it here keeps the menu,
         // control channel and scripted callers on the same public command id.
@@ -1115,7 +1255,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             result
         }
         "window.io_setup" => toggle(&mut app.ui.show_io_setup),
-        "window.shortcuts" => toggle(&mut app.ui.show_shortcuts),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
         "window.color_palette_hold" => {
             let was = app.ui.color_palette_hold;
@@ -1151,10 +1290,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.workspace" | "window.workspace_presets" | "window.workspace_sounds" | "window.workspace_front" => {
             app.ui.show_workspace = true;
+            crate::panels::workspace::after_command(app);
             json!({"value": true})
         }
         "window.workspace_close" => {
             app.ui.show_workspace = false;
+            crate::panels::workspace::after_command(app);
             json!({"value": false})
         }
         "window.configurations" => toggle(&mut app.ui.show_configurations),
@@ -1178,7 +1319,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.arrange_tile" | "window.arrange_tile_h" | "window.arrange_tile_v" | "window.arrange_cascade" => {
             if let Err(error) = crate::docking::arrange(app) {
-                app.ui.status = crate::localized_format!("Panel windows could not be arranged: {error}", error = error);
+                app.ui.say(crate::localized_format!("Panel windows could not be arranged: {error}", error = error));
             }
             app.arrange_request = true;
             json!({})
@@ -1198,6 +1339,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_preferences = false;
             crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
+            app.ui.show_midi_offsets = false;
+            app.ui.show_input_quantize = false;
             app.extra.show_loudness = false;
             app.close_all_plugin_windows();
             app.ui.output_window = None;
@@ -1209,12 +1352,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             match sec {
                 // Every view in the menu that is available; All and Minimal are actions, not views.
                 "all" => {
-                    app.ui.mix_views = MIX_VIEW_LABELS
-                        .iter()
-                        .map(|label| mix_section_id(label))
-                        .filter(|id| !matches!(*id, "all" | "minimal" | ""))
-                        .map(ToString::to_string)
-                        .collect()
+                    app.ui.mix_views =
+                        mix_view_labels().map(mix_section_id).filter(|id| !matches!(*id, "all" | "minimal" | "")).map(ToString::to_string).collect()
                 }
                 "minimal" => app.ui.mix_views.clear(),
                 "" => return Some(Err("`section` required".into())),
@@ -1305,25 +1444,34 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                     }
                 }
                 match serde_json::from_value::<crate::UiState>(cur) {
-                    Ok(ns) => {
-                        if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
+                    Ok(mut ns) => {
+                        if let Err(error) =
+                            validate_ui(&ns).and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
+                        {
                             return Some(Err(error));
                         }
                         #[cfg(any(unix, windows))]
                         if ns.media_catalog != app.engine.media_catalog {
-                            if let Err(error) = ns.media_catalog.validate() {
-                                return Some(Err(error.to_string()));
+                            match ns.media_catalog.clone().replacing(&app.engine.media_catalog) {
+                                Ok(settings) => app.engine.set_media_catalog(settings),
+                                Err(error) => return Some(Err(error.to_string())),
                             }
-                            app.engine.media_catalog = ns.media_catalog.clone();
                             app.media.forget();
+                            // Also a drive it learned: saved now, as `media.configure` does.
+                            app.recent_changed = true;
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
-                        app.ui = ns;
+                        crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
+                        #[cfg(any(unix, windows))]
+                        {
+                            app.ui.media_catalog = app.engine.media_catalog.clone();
+                        }
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
+                        crate::panels::workspace::after_command(app);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
@@ -1561,7 +1709,7 @@ mod tests {
         assert!(std::ptr::eq(a, b));
         assert_eq!(
             first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(),
-            13,
+            11 + INSERT_SECTIONS.len(),
             "every Mix Window View but the unavailable Object view"
         );
     }
@@ -1616,6 +1764,23 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(!app.engine.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change saved for the engine twin of a window command (the keys were given before they were refused) opens the
+    /// window, as the menu item does; one for a command whose feature is not built says so and runs nothing.
+    #[test]
+    fn keys_saved_for_a_windows_twin_open_the_window_and_for_an_unbuilt_feature_say_so() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(!app.ui.show_playback_engine && !app.ui.show_time_ops && !app.ui.show_beat_detective);
+        for id in ["setup.hardware", "event.time_ops_window", "event.beat_detective"] {
+            assert!(invoke_shortcut_dialog(&mut app, id), "{id}");
+        }
+        assert!(app.ui.show_playback_engine && app.ui.show_time_ops && app.ui.show_beat_detective);
+
+        let before = app.engine.session().edit.flag("options.midi_live_mode");
+        assert!(invoke_shortcut_dialog(&mut app, "options.midi_live_mode"));
+        assert!(app.ui.status.contains("isn't available yet"), "{}", app.ui.status);
+        assert_eq!(app.engine.session().edit.flag("options.midi_live_mode"), before, "nothing ran");
     }
 
     #[test]

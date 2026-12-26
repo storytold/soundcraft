@@ -7,7 +7,7 @@ mod linked;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_model::{ClipContent, ClipId, MAX_NAME_CHARS, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
     collections::{HashMap, HashSet},
@@ -17,6 +17,12 @@ use std::{
 
 fn bad(message: impl Into<String>) -> EngineError {
     EngineError::Io(message.into())
+}
+
+/// Whether an import with these parameters brings in the composition's markers.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_markers(params: &Value) -> Result<bool> {
+    params.get("markers").map_or(Ok(true), |v| v.as_bool().ok_or_else(|| bad("`markers` must be true or false")))
 }
 
 pub fn preview(engine: &Engine, path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
@@ -142,11 +148,30 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         linked += usize::from(src.media_identity.is_some());
         target.sources.push(src);
     }
-    let mut track_ids = Vec::new();
+    let (mut track_ids, mut renamed) = (Vec::new(), Vec::new());
+    // The names in the session and in the file: a number must not make a name that another of its tracks has.
+    let mut taken: HashSet<String> = target.tracks.iter().chain(&incoming.tracks).map(|t| t.name.clone()).collect();
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
-        track.name = target.unique_track_name(&track.name);
-        let name = track.name.clone();
+        let unique = |base: &str| {
+            let name = target.unique_track_name(base);
+            if name == track.name || !taken.contains(&name) {
+                return name;
+            }
+            (1u64..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n)).unwrap_or(name)
+        };
+        let mut name = unique(&track.name);
+        if name.chars().nth(MAX_NAME_CHARS).is_some() {
+            // Its number makes it too long, and cut back it would be the taken name again.
+            let mut base = track.name.clone();
+            soundcraft_model::truncate_chars(&mut base, MAX_NAME_CHARS - 8);
+            name = unique(&base);
+        }
+        taken.insert(name.clone());
+        if name != track.name {
+            renamed.push(format!("Track {} is renamed to {name}", track.name));
+        }
+        track.name.clone_from(&name);
         for playlist in &mut track.playlists {
             playlist.name = name.clone();
             for clip in &mut playlist.clips {
@@ -159,8 +184,31 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         track_ids.push(track.id);
         target.tracks.push(track);
     }
+    let mut warnings = built.report.warnings;
+    warnings.append(&mut renamed);
+    let (mut markers, mut outside) = (0usize, 0usize);
+    // Numbers after the highest one in use, then any free one below it.
+    let used: HashSet<u32> = target.markers.iter().map(|m| m.number).collect();
+    let highest = used.iter().copied().max().unwrap_or(0);
+    let mut free = (highest.saturating_add(1)..=u32::MAX).chain(1..=highest).filter(|n| !used.contains(n));
+    for mut marker in incoming.markers {
+        let place = |at: i64| at.checked_add(shift).filter(|n| (0..=MAX_POSITION).contains(n));
+        let Some((start, end)) = place(marker.start).zip(place(marker.end)) else {
+            outside += 1;
+            continue;
+        };
+        (marker.start, marker.end) = (start, end);
+        marker.number = free.next().ok_or_else(|| bad("the session has no marker number left"))?;
+        marker.id = MarkerId(target.alloc());
+        target.markers.push(marker);
+        markers += 1;
+    }
+    target.markers.sort_by_key(|m| m.start);
+    if outside > 0 {
+        warnings.push(format!("Markers before the session start or past its time limit were left out ({outside} occurrences)"));
+    }
     let first_clip = target.tracks.iter().filter(|t| track_ids.contains(&t.id)).flat_map(|t| t.clips()).map(|c| c.start).min();
-    let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"warnings":built.report.warnings,"handles":built.report.handles,"mapping":mapping,"shift_samples":shift,"media":media,"linked":linked,"offline":offline});
+    let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"markers":markers,"warnings":warnings,"handles":built.report.handles,"mapping":mapping,"shift_samples":shift,"media":media,"linked":linked,"offline":offline});
     Ok((target, report))
 }
 
@@ -231,7 +279,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
             .filter(|n| *n <= 1 << 27)
             .ok_or_else(|| bad("selected media exceeds the decoded import memory limit (512 MiB)"))?;
-        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
+        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
     }
     let media_dir = media_dir.to_owned();
     #[cfg(any(unix, windows))]
@@ -249,7 +297,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
                 continue;
             }
             // Confined again right before the read, in case the folder changed since the check above.
-            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir))?;
+            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir), true)?;
             let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
             let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
             if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)

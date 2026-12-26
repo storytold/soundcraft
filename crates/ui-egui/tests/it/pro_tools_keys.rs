@@ -60,7 +60,7 @@ fn control_n_toggles_insertion_only_on_mac_and_leaves_new_session_available() {
     for (os, cmd) in OSES {
         let (ctx, mut app) = rig(os);
         let mac = os == OperatingSystem::Mac;
-        assert_eq!(shortcuts::shortcut_label(shortcut, mac), if mac { "Ctrl+N" } else { "" });
+        assert_eq!(shortcuts::shortcut_label(&shortcut, mac), if mac { "Ctrl+N" } else { "" });
         app.run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
         let follows = app.engine.session().edit.insertion_follows_playback;
         press(&ctx, &mut app, Key::N, Modifiers::NONE);
@@ -398,6 +398,21 @@ fn a_host_cmd_shift_period_turns_all_notes_off_and_does_not_nudge() {
         app.engine.transport_requests.clear();
         host_pass(&ctx, &mut app, host_chord(os, cmd, Key::Period, Key::Period));
         assert_eq!(app.engine.transport_requests, [TransportRequest::AllNotesOff], "{os:?}");
+        assert_eq!(start(&app), 48_000, "{os:?}: the chord nudged the selection");
+    }
+}
+
+/// Cmd+. (Ctrl+. off macOS) cancels the record take, also under Commands Keyboard
+/// Focus, where a bare `.` nudges.
+#[test]
+fn cmd_period_cancels_the_take_and_does_not_nudge() {
+    for (os, cmd) in OSES {
+        let (ctx, mut app) = rig(os);
+        app.run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
+        app.engine.transport_requests.clear();
+        press(&ctx, &mut app, Key::Period, cmd);
+        assert_eq!(app.engine.transport_requests, [TransportRequest::CancelTake], "{os:?}");
         assert_eq!(start(&app), 48_000, "{os:?}: the chord nudged the selection");
     }
 }
