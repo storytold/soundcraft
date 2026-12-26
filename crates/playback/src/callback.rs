@@ -5,9 +5,10 @@ use super::{
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
+use soundcraft_dsp::ParamAdmission;
 use soundcraft_dsp::offline::LiveKernel;
 use soundcraft_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
-use soundcraft_model::TrackKind;
+use soundcraft_model::{TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
 /// How the audio output is doing, for the UI.
@@ -1826,6 +1827,68 @@ fn out_sample(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
+/// An instance that refused its stored state.
+pub(crate) enum Refused {
+    /// Its editor has not been open. The ids of its parameters.
+    Unopened(Vec<&'static str>),
+    /// Settings to compare with a save. Some plugins finish updating their state as the first window
+    /// settles, or write its size when the view goes away. Neither is an edit.
+    Opened {
+        state: Vec<u8>,
+        params: HashMap<&'static str, f32>,
+        /// Whether its editor has reported another value of a parameter since. Then the part of a VST3 state for what the
+        /// editor shows counts too: some plugins keep a parameter only there.
+        edited: bool,
+        /// `state` from before the last close. An edit can reach the plugin with the close and be reported only after it.
+        before_close: Option<Vec<u8>>,
+    },
+}
+
+impl Refused {
+    fn unchanged_since_open(&self, plugin: &str, live: &[u8]) -> bool {
+        let Self::Opened { state, edited, .. } = self else { return false };
+        state == live || !edited && soundcraft_mix::same_settings(plugin, state, live)
+    }
+
+    /// Only the close itself may have changed the settings. Keep the old comparison if either read fails.
+    fn note_close(&mut self, plugin: &str, before: &[u8], reader: &mut dyn PluginStateReader) {
+        if self.unchanged_since_open(plugin, before)
+            && let Self::Opened { state, edited: false, before_close, .. } = self
+            && let Some(after) = reader.save_state()
+        {
+            *before_close = Some(std::mem::replace(state, after));
+        }
+    }
+
+    /// The editor reported these values. One that moved ends what the last close was taken for.
+    fn note_edits(&mut self, edits: &[(String, f32)]) {
+        if let Self::Opened { state, params, edited, before_close } = self
+            && edits.iter().any(|(id, v)| params.get(id.as_str()) != Some(v))
+        {
+            *edited = true;
+            if let Some(before) = before_close.take() {
+                *state = before;
+            }
+        }
+    }
+}
+
+/// Gives a plugin that refused its stored state the parameters stored beside it, before the audio thread has it. CLAP and
+/// VST3 plugins take them with a block only, and only so many with one. So its state is the one it plays with before its
+/// editor can open, before the user has had a chance to change it.
+pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &soundcraft_mix::InstanceSpec) {
+    let slot = u8::try_from(spec.slot).unwrap_or(soundcraft_model::INSTRUMENT_AUTO_SLOT);
+    let mut left: Vec<_> = s.track(spec.track).and_then(|t| t.plugin_at(slot)).into_iter().flat_map(|ins| &ins.params).collect();
+    loop {
+        let before = left.len();
+        left.retain(|(id, value)| plugin.admit_param(id, **value) == ParamAdmission::Retry);
+        plugin.process(&mut vec![vec![0.0; BLOCK]; spec.ch], BLOCK);
+        if left.is_empty() || left.len() == before {
+            break; // It has them all, or takes no more of them.
+        }
+    }
+}
+
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
@@ -1845,9 +1908,9 @@ pub(crate) struct Side {
     pub(crate) heard: HashMap<(TrackId, usize), Heard>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
-    /// Instances that refused their stored state: saves keep that state until the plugin's editor
-    /// is opened.
-    pub(crate) refused: HashSet<(TrackId, usize)>,
+    /// Saves keep the refused settings until the live ones change. The comparison follows the plugin's
+    /// own changes on first opening and on closing an unchanged editor (see [`Refused`]).
+    pub(crate) refused: HashMap<(TrackId, usize), Refused>,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     #[cfg(test)]
     old_sessions: Option<Receiver<Arc<Session>>>,
@@ -1889,6 +1952,8 @@ pub(crate) struct Heard {
     pub(crate) opened: Option<std::time::Instant>,
     was_open: bool,
     was_settled: bool,
+    /// This opening supplied the state in `Refused::Opened`. A later one could hide a state-only edit.
+    first_open: bool,
     pub(crate) set: Option<std::time::Instant>,
     /// A value was set and nothing was read since: a frame can come later than `AFTER_SET`, and
     /// where the plugin hands its edits over with a block, so can the first one while stopped.
@@ -1943,7 +2008,7 @@ impl Side {
             served: None,
             heard: HashMap::new(),
             states: BTreeMap::new(),
-            refused: HashSet::new(),
+            refused: HashMap::new(),
             garbage,
             #[cfg(test)]
             old_sessions: None,
@@ -2044,13 +2109,47 @@ impl Side {
 
     fn read_states(&mut self, wanted: impl Fn(&(TrackId, usize)) -> bool) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
-        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k) && wanted(k)) {
+        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !matches!(self.refused.get(*k), Some(Refused::Unopened(_))) && wanted(k)) {
             match r.save_state() {
                 Some(data) => read.push((t, slot, data)),
                 None => failed.push((t, slot)),
             }
         }
+        self.leave_out_refused(&mut read);
         (read, failed)
+    }
+
+    pub(crate) fn close_editor(&mut self, key: (TrackId, usize)) {
+        let Some(e) = self.editors.get_mut(&key) else { return };
+        if e.is_open()
+            && let Some(refused @ Refused::Opened { .. }) = self.refused.get_mut(&key)
+            && let Some(reader) = self.states.get_mut(&key)
+            && let Some(before) = reader.save_state()
+        {
+            e.close();
+            let plugin = self.shadow.get(&key).map_or("", |(id, _, _)| id.as_str());
+            refused.note_close(plugin, &before, reader.as_mut());
+        } else {
+            e.close();
+        }
+    }
+
+    fn unchanged_since_open(&self, key: (TrackId, usize), live: &[u8]) -> bool {
+        let Some(refused) = self.refused.get(&key) else { return false };
+        let plugin = self.shadow.get(&key).map_or("", |(id, _, _)| id.as_str());
+        refused.unchanged_since_open(plugin, live)
+    }
+
+    /// Leave the stored settings in place until the first save with different settings.
+    fn leave_out_refused(&mut self, read: &mut PluginStates) {
+        read.retain(|(t, slot, state)| {
+            let key = (*t, *slot);
+            if self.unchanged_since_open(key, state) {
+                return false;
+            }
+            self.refused.remove(&key);
+            true
+        });
     }
 
     /// Lets the open editor windows run their timers and paint, in turn: once [`WINDOWS_FOR`] is used
@@ -2081,10 +2180,16 @@ impl Side {
     pub(crate) fn editor_edits(&mut self) -> Vec<super::EditorEdit> {
         let mut out = Vec::new();
         for (&key, e) in &mut self.editors {
+            let heard = self.heard.entry(key).or_default();
+            // The user closed the window, or its close was deferred. The view is still attached until idle.
+            let before = if heard.was_open && matches!(self.refused.get(&key), Some(Refused::Opened { .. })) && !e.is_open() {
+                self.states.get_mut(&key).and_then(|r| r.save_state())
+            } else {
+                None
+            };
             // Before the reports are read: those of every block counted here are among them.
             let blocks = e.blocks_run();
             let mut edits = e.idle();
-            let heard = self.heard.entry(key).or_default();
             let read_nothing = edits.is_empty();
             let now = std::time::Instant::now();
             // Not `playing`: a monitored input or a MIDI keyboard runs blocks while stopped.
@@ -2098,6 +2203,7 @@ impl Side {
             heard.drop_start_values(&mut edits);
             let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
             let is_open = e.is_open();
+            let note_open = is_open && settled && std::mem::take(&mut heard.first_open);
             if is_open && settled {
                 // On the first look after `OPENING`: a block can run before the next one.
                 heard.note_start(e.as_ref());
@@ -2124,7 +2230,25 @@ impl Side {
             let due = from_window && (unread.is_some() || !is_open) && read_nothing && e.edits_come_with_a_block();
             heard.closed_unread = due.then(|| unread.unwrap_or(blocks)).filter(|&at| at == blocks);
             if from_window || set_here {
+                // Values the plugin reports while its window opens don't get here: they are not the user's work.
+                if let Some(refused) = self.refused.get_mut(&key) {
+                    refused.note_edits(&edits);
+                }
                 out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
+            }
+            // Count any last edits from idle before comparing the state from just before it.
+            if let Some(before) = before
+                && let Some(refused) = self.refused.get_mut(&key)
+                && let Some(reader) = self.states.get_mut(&key)
+            {
+                let plugin = self.shadow.get(&key).map_or("", |(id, _, _)| id.as_str());
+                refused.note_close(plugin, &before, reader.as_mut());
+            }
+            if note_open
+                && let Some(Refused::Opened { state, edited: false, .. }) = self.refused.get_mut(&key)
+                && let Some(live) = self.states.get_mut(&key).and_then(|r| r.save_state())
+            {
+                *state = live;
             }
             heard.was_open = is_open;
         }
@@ -2161,6 +2285,8 @@ impl Side {
         if let Some(e) = self.editors.get(&key) {
             let heard = self.heard.entry(key).or_default();
             heard.note_start(e.as_ref());
+            // A change made here can reach the state before its report arrives.
+            heard.first_open = false;
             (heard.set, heard.set_unread) = (Some(std::time::Instant::now()), Some(e.blocks_run()));
         }
     }
@@ -2169,6 +2295,18 @@ impl Side {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
         let was_open = e.is_open();
         e.open()?;
+        // Not every plugin says when its state changes, so a later state is compared with this one.
+        let mut first_open = false;
+        if let Some(Refused::Unopened(ids)) = self.refused.get(&key) {
+            if let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state()) {
+                let params = ids.iter().filter_map(|&id| Some((id, e.param(id)?))).collect();
+                self.refused.insert(key, Refused::Opened { state, params, edited: false, before_close: None });
+                first_open = true;
+            } else {
+                // Without it, what the user does can't be told from the plugin's defaults: saves read it from now on.
+                self.refused.remove(&key);
+            }
+        }
         if !was_open {
             let heard = self.heard.entry(key).or_default();
             // An edit made before the window closed can still be on its way while no blocks run. Playing, it has come,
@@ -2176,9 +2314,9 @@ impl Side {
             if self.playing {
                 heard.closed_unread = None;
             }
+            heard.first_open = first_open;
             (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
         }
-        self.refused.remove(&key);
         Ok(())
     }
 
@@ -2377,8 +2515,9 @@ impl Side {
             let rewidened = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch != spec.ch)
                 && self.made_for.get(&key).copied().unwrap_or(0) == gens.get(&key).copied().unwrap_or(0);
             if rewidened
-                && !self.refused.contains(&key)
+                && !matches!(self.refused.get(&key), Some(Refused::Unopened(_)))
                 && let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state())
+                && !self.unchanged_since_open(key, &state)
             {
                 stored.insert(key, spec.state.replace(state));
             }
@@ -2426,7 +2565,7 @@ impl Side {
                 impulse: impulse.map(Arc::downgrade),
                 editor: None,
                 state: None,
-                refused: false,
+                refused: None,
                 active: made.is_some(),
             };
             if made.is_none() && was_live {
@@ -2434,9 +2573,12 @@ impl Side {
             }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
+                if refused_state {
+                    play_stored_params(&mut *plugin, s, &spec);
+                    slot.refused = Some(Refused::Unopened(plugin.info().params.iter().map(|p| p.id).collect()));
+                }
                 slot.editor = plugin.editor();
                 slot.state = plugin.state_reader();
-                slot.refused = refused_state;
                 plan.instances.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
             }
             plan.handles.push(slot);
@@ -2462,8 +2604,8 @@ impl Side {
             if let Some(state) = slot.state {
                 self.states.insert(slot.key, state);
             }
-            if slot.refused {
-                self.refused.insert(slot.key);
+            if let Some(refused) = slot.refused {
+                self.refused.insert(slot.key, refused);
             }
         }
     }
@@ -2485,7 +2627,7 @@ struct PreparedSlot {
     impulse: Option<Weak<soundcraft_model::SourceAudio>>,
     editor: Option<Box<dyn PluginEditor>>,
     state: Option<Box<dyn PluginStateReader>>,
-    refused: bool,
+    refused: Option<Refused>,
     active: bool,
 }
 

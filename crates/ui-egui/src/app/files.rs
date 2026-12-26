@@ -270,6 +270,8 @@ impl SoundApp {
         self.settle_take_tail();
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested || self.quit_keeps_work));
         if keep {
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
             self.capture_plugin_states();
             self.write_autosave();
         }

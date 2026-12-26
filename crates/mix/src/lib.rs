@@ -99,7 +99,7 @@ use automation::{
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
-    instance_specs, is_third_party, made_outside, param_text_on_this_thread,
+    instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{

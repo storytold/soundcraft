@@ -7112,6 +7112,15 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
 
+/// The bytes of another plugin's state can look like the two parts of a VST3 state.
+#[test]
+fn only_the_state_of_a_vst3_plugin_has_a_part_that_is_not_compared() {
+    let state = |view: u8| [&b"SCV3"[..], &[1, 0, 0, 0, b's', 1, 0, 0, 0, view]].concat();
+    let same = |id: &str| same_settings(id, &state(1), &state(2));
+    assert!(same("vst3:00000000000000000000000000000001"));
+    assert!(!same("clap:a.synth") && !same("au:aumu:syn1:test"));
+}
+
 /// A hosted gain that glides to a new value. Its state is the value it was last given. With `relayed`
 /// a new value only reaches the sound through the main thread.
 struct Glider {

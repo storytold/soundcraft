@@ -882,9 +882,9 @@ impl Player {
         self.side().states.contains_key(&(track, slot))
     }
 
-    /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
+    /// Whether this slot's live instance refused its stored state, which saves keep until the plugin has other settings.
     pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
-        self.side().refused.contains(&(track, slot))
+        self.side().refused.contains_key(&(track, slot))
     }
 
     /// Whether the player keeps its instance in this slot when it takes a session that needs
@@ -955,7 +955,7 @@ impl Player {
 
     #[doc(hidden)]
     pub fn set_state_refused(&self, track: TrackId, slot: usize) {
-        self.side().refused.insert((track, slot));
+        self.side().refused.insert((track, slot), callback::Refused::Unopened(Vec::new()));
     }
 
     /// Opens the plugin's own editor window. Main thread only.
@@ -964,16 +964,15 @@ impl Player {
     }
 
     pub fn close_editor(&self, track: TrackId, slot: usize) {
-        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
-            e.close();
-        }
+        self.side().close_editor((track, slot));
     }
 
     /// Closes every plugin editor window (main thread). Call before replacing the player: its
     /// instances may be dropped on the audio thread, where editor windows cannot be closed.
     pub fn close_editors(&self) {
-        for e in self.side().editors.values_mut() {
-            e.close();
+        let mut side = self.side();
+        for key in side.editors.keys().copied().collect::<Vec<_>>() {
+            side.close_editor(key);
         }
     }
 

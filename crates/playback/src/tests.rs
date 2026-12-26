@@ -1,4 +1,5 @@
 use super::*;
+use soundcraft_dsp::ParamAdmission;
 
 #[path = "../../clap-host/tests/common/mod.rs"]
 mod clap_fixture;
@@ -2036,16 +2037,321 @@ fn opened_a_while_ago(side: &mut Side, k: (TrackId, usize)) {
     side.editor_edits();
 }
 
+/// Its editor opens by itself with the plugin's window, so having been open says nothing (#3034).
 #[test]
-fn a_refused_state_is_kept_until_the_editor_opens() {
+fn a_refused_state_is_kept_until_the_plugin_changes_after_its_editor_opened() {
     let mut side = Side::new(48_000.0, channel().1);
     let k = (TrackId(1), 0);
-    side.states.insert(k, Box::new(|| Some(b"defaults".to_vec())));
+    let state = Arc::new(Mutex::new(b"defaults".to_vec()));
+    let live = Arc::clone(&state);
+    side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
     side.editors.insert(k, Box::new(Window));
-    side.refused.insert(k);
+    side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
     assert!(side.capture_states().is_empty());
+    for _ in 0..2 {
+        side.open_editor(k).unwrap();
+        assert!(side.capture_states().is_empty() && side.capture_states_of(&[k]).is_empty(), "only opened");
+    }
+    for made in ["the user's", "defaults"] {
+        *state.lock().unwrap() = made.as_bytes().to_vec();
+        side.open_editor(k).unwrap();
+        assert_eq!(side.capture_states(), vec![(TrackId(1), 0, made.as_bytes().to_vec())]);
+    }
+}
+
+/// The plugin saves the window size with a setting it never reports as a parameter.
+#[derive(Default)]
+struct WindowState {
+    visible: bool,
+    size: u8,
+    tone: u8,
+}
+
+struct SavesWindowSize {
+    state: Arc<Mutex<WindowState>>,
+    attached: bool,
+}
+
+impl PluginEditor for SavesWindowSize {
+    fn open(&mut self) -> Result<(), String> {
+        self.state.lock().unwrap().visible = true;
+        self.attached = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        if self.attached {
+            let mut state = self.state.lock().unwrap();
+            state.visible = false;
+            state.size = 1;
+            self.attached = false;
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.state.lock().unwrap().visible
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        if !self.is_open() {
+            self.close();
+        }
+        Vec::new()
+    }
+}
+
+fn refused_window(size: u8) -> (Player, Arc<Mutex<WindowState>>) {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let p = Player::silent_clock(Shared::new(), tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx);
+    let state = Arc::new(Mutex::new(WindowState { size, ..Default::default() }));
+    let live = Arc::clone(&state);
+    p.set_state_reader(
+        TrackId(1),
+        0,
+        Box::new(move || {
+            let s = live.lock().unwrap();
+            Some(vec![s.size, s.tone])
+        }),
+    );
+    p.set_editor(TrackId(1), 0, Box::new(SavesWindowSize { state: Arc::clone(&state), attached: false }));
+    p.set_state_refused(TrackId(1), 0);
+    p.open_editor(TrackId(1), 0).unwrap();
+    (p, state)
+}
+
+#[test]
+fn a_refused_state_survives_the_host_closing_the_editor() {
+    for all in [false, true] {
+        let (p, state) = refused_window(0);
+        opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+        if all {
+            p.close_editors();
+        } else {
+            p.close_editor(TrackId(1), 0);
+        }
+        assert_ne!(state.lock().unwrap().size, 0);
+        assert!(p.capture_states().is_empty(), "only the window size changed, all {all}");
+    }
+}
+
+#[test]
+fn a_refused_state_survives_the_user_closing_the_window() {
+    let (p, state) = refused_window(0);
+    opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+    state.lock().unwrap().visible = false;
+    p.idle();
+    assert_ne!(state.lock().unwrap().size, 0);
+    assert!(p.capture_states().is_empty(), "idle removed the view");
+}
+
+#[test]
+fn a_refused_state_survives_a_change_that_lasts_only_while_open() {
+    let (p, state) = refused_window(1);
+    state.lock().unwrap().size = 2;
+    opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+    assert!(p.capture_states().is_empty(), "the window finished opening");
+    p.close_editor(TrackId(1), 0);
+    assert!(p.capture_states().is_empty(), "the change went away");
+}
+
+fn edit_after_opening() -> Player {
+    let (p, state) = refused_window(0);
+    state.lock().unwrap().size = 2;
+    opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+    assert!(p.capture_states().is_empty(), "no edit yet");
+    state.lock().unwrap().tone = 7;
+    p.idle();
+    p
+}
+
+#[test]
+fn a_state_only_edit_after_a_refused_state_survives_closing() {
+    let p = edit_after_opening();
+    p.close_editor(TrackId(1), 0);
+    assert_eq!(p.capture_states(), vec![(TrackId(1), 0, vec![1, 7])]);
+}
+
+#[test]
+fn a_state_only_edit_after_a_refused_state_survives_reopening() {
+    let p = edit_after_opening();
+    p.close_editor(TrackId(1), 0);
+    p.open_editor(TrackId(1), 0).unwrap();
+    opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+    assert_eq!(p.capture_states(), vec![(TrackId(1), 0, vec![1, 7])]);
+}
+
+/// An editor that reports these parameter edits, once.
+struct ReportsOnce(bool, Arc<Mutex<Vec<(String, f32)>>>);
+
+impl PluginEditor for ReportsOnce {
+    fn open(&mut self) -> Result<(), String> {
+        self.0 = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.0 = false;
+    }
+    fn is_open(&self) -> bool {
+        self.0
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        (id == "tone").then_some(0.25)
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut self.1.lock().unwrap())
+    }
+}
+
+/// A VST3 state has two parts: the settings, and what the editor shows.
+fn vst3_state(settings: &[u8], view: &[u8]) -> Vec<u8> {
+    let part = |bytes: &[u8]| [&u32::try_from(bytes.len()).unwrap().to_le_bytes(), bytes].concat();
+    [b"SCV3".to_vec(), part(settings), part(view)].concat()
+}
+
+/// A VST3 plugin that refused its stored state, with its editor open.
+struct RefusedVst3 {
+    side: Side,
+    state: Arc<Mutex<Vec<u8>>>,
+    reports: Arc<Mutex<Vec<(String, f32)>>>,
+}
+
+impl RefusedVst3 {
+    const SLOT: (TrackId, usize) = (TrackId(1), 0);
+
+    fn new() -> RefusedVst3 {
+        let mut side = Side::new(48_000.0, channel().1);
+        let state = Arc::new(Mutex::new(vst3_state(b"defaults", b"page 1")));
+        let (live, reports) = (Arc::clone(&state), Arc::default());
+        side.shadow.insert(Self::SLOT, ("vst3:00000000000000000000000000000001".into(), 2, true));
+        side.states.insert(Self::SLOT, Box::new(move || Some(live.lock().unwrap().clone())));
+        side.editors.insert(Self::SLOT, Box::new(ReportsOnce(false, Arc::clone(&reports))));
+        side.refused.insert(Self::SLOT, callback::Refused::Unopened(vec!["tone"]));
+        side.open_editor(Self::SLOT).unwrap();
+        opened_a_while_ago(&mut side, Self::SLOT);
+        RefusedVst3 { side, state, reports }
+    }
+
+    /// What a save takes from the plugin once it holds `state`, and its editor has reported a parameter if it `reports`.
+    fn saved(&mut self, state: Vec<u8>, reports: bool) -> Option<Vec<u8>> {
+        *self.state.lock().unwrap() = state;
+        if reports {
+            self.reports.lock().unwrap().push(("tone".into(), 0.5));
+            assert_eq!(self.side.editor_edits(), vec![(TrackId(1), 0, "tone".into(), 0.5)]);
+        }
+        self.side.capture_states().pop().map(|(_, _, state)| state)
+    }
+}
+
+#[test]
+fn a_refused_state_is_kept_while_only_the_view_of_the_editor_changes() {
+    let mut plugin = RefusedVst3::new();
+    assert_eq!(plugin.saved(vst3_state(b"defaults", b"page 2"), false), None, "only looked at");
+    let made = vst3_state(b"the user's", b"page 2");
+    assert_eq!(plugin.saved(made.clone(), false), Some(made));
+}
+
+/// Some plugins keep a parameter only in the part for what the editor shows.
+#[test]
+fn a_parameter_that_a_plugin_keeps_with_the_view_ends_a_refused_state() {
+    let mut plugin = RefusedVst3::new();
+    let made = vst3_state(b"defaults", b"page 1, tone 0.5");
+    assert_eq!(plugin.saved(made.clone(), true), Some(made));
+}
+
+#[test]
+fn a_refused_state_is_kept_when_the_editor_reports_a_parameter_that_has_not_changed() {
+    let mut plugin = RefusedVst3::new();
+    assert_eq!(plugin.saved(vst3_state(b"defaults", b"page 1"), true), None);
+}
+
+/// The editor reports the value a parameter has already, and then the user only turns its page.
+#[test]
+fn a_refused_state_is_kept_when_another_page_follows_a_report_of_the_same_value() {
+    let mut plugin = RefusedVst3::new();
+    plugin.reports.lock().unwrap().push(("tone".into(), 0.25));
+    assert_eq!(plugin.side.editor_edits(), vec![(TrackId(1), 0, "tone".into(), 0.25)]);
+    assert_eq!(plugin.saved(vst3_state(b"defaults", b"page 2"), false), None);
+}
+
+/// An editor whose plugin writes the size of its window into its settings as the window goes. `edit` is a change the user
+/// made that reaches the plugin only then, and is reported at the next poll.
+struct SizeAtClose {
+    shown: Arc<AtomicBool>,
+    there: bool,
+    state: Arc<Mutex<Vec<u8>>>,
+    edit: Arc<Mutex<Option<f32>>>,
+    reports: Vec<(String, f32)>,
+}
+
+impl PluginEditor for SizeAtClose {
+    fn open(&mut self) -> Result<(), String> {
+        self.shown.store(true, Ordering::Relaxed);
+        self.there = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.shown.store(false, Ordering::Relaxed);
+        if std::mem::take(&mut self.there) {
+            let mut state = self.state.lock().unwrap();
+            state.extend(b", 640 x 480");
+            if let Some(tone) = self.edit.lock().unwrap().take() {
+                state.extend(b", tone");
+                self.reports.push(("tone".into(), tone));
+            }
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.shown.load(Ordering::Relaxed)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        (id == "tone").then_some(0.25)
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        if !self.is_open() {
+            self.close(); // The user closed its window.
+        }
+        std::mem::take(&mut self.reports)
+    }
+}
+
+#[test]
+fn an_edit_that_arrives_as_the_editor_closes_ends_a_refused_state() {
+    for own_button in [false, true] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let k = (TrackId(1), 0);
+        let (state, shown, edit) = (Arc::new(Mutex::new(b"defaults".to_vec())), Arc::new(AtomicBool::new(false)), Arc::default());
+        let live = Arc::clone(&state);
+        side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
+        let editor = SizeAtClose { shown: Arc::clone(&shown), there: false, state, edit: Arc::clone(&edit), reports: Vec::new() };
+        side.editors.insert(k, Box::new(editor));
+        side.refused.insert(k, callback::Refused::Unopened(vec!["tone"]));
+        side.open_editor(k).unwrap();
+        opened_a_while_ago(&mut side, k);
+        side.editor_edits();
+        side.editor_edits();
+        *edit.lock().unwrap() = Some(0.5);
+        if own_button {
+            shown.store(false, Ordering::Relaxed);
+        } else {
+            side.close_editor(k);
+        }
+        assert_eq!(side.editor_edits().len(), 1);
+        assert!(!side.capture_states().is_empty(), "own button: {own_button}");
+    }
+}
+
+/// Nothing is there to compare later states with, so the user's work must not be left out of saves as unchanged.
+#[test]
+fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    let state = Arc::new(Mutex::new(None));
+    let live = Arc::clone(&state);
+    side.states.insert(k, Box::new(move || live.lock().unwrap().clone()));
+    side.editors.insert(k, Box::new(Window));
+    side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
     side.open_editor(k).unwrap();
-    assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"defaults".to_vec())]);
+    assert_eq!(side.capture_states_checked(), (Vec::new(), vec![k]), "a save says that it could not be read");
+    *state.lock().unwrap() = Some(b"the user's".to_vec());
+    assert_eq!(side.capture_states(), vec![(TrackId(1), 0, b"the user's".to_vec())]);
 }
 
 /// An editor whose plugin said its state changed (CLAP `state.mark_dirty`).
@@ -2079,7 +2385,7 @@ fn changed_states_are_reported_once_and_read_for_the_session() {
     side.editors.insert((a, 0), Box::new(Dirty(true)));
     side.editors.insert((a, 1), Box::new(Dirty(false)));
     side.editors.insert((b, 0), Box::new(Dirty(true)));
-    side.refused.insert((b, 0));
+    side.refused.insert((b, 0), callback::Refused::Unopened(Vec::new()));
     let mut changed = side.changed_states();
     changed.sort();
     assert_eq!(changed, vec![(a, 0), (b, 0)]);
@@ -2170,6 +2476,95 @@ fn gain_of(plugin: &mut dyn soundcraft_dsp::Plugin) -> f32 {
     io[0][32]
 }
 
+/// A CLAP or VST3 plugin gets the parameters stored beside its state with a block. That is no change by the user either.
+#[test]
+fn a_refused_state_is_kept_when_playing_gives_the_plugin_its_stored_parameters() {
+    use soundcraft_model::Insert;
+    clap_fixture::fixture_dir();
+    let (_, mut audio, tx) = tone_session();
+    let mut s = (*audio.session).clone();
+    let t = s.tracks[0].id;
+    let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+    ins.set_state_bytes(&[0xff; 16]);
+    ins.params.insert("7".into(), 0.5);
+    s.tracks[0].mixer.inserts[0] = Some(ins);
+    let mut side = Side::new(48_000.0, channel().1);
+    let made = side.prepare(&s, &StateGenerations::new());
+    side.editors.insert((t, 0), Box::new(Window));
+    side.open_editor((t, 0)).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
+    audio.fill(&mut [0.0; 1_024], 2);
+    assert_eq!(side.states.get_mut(&(t, 0)).unwrap().save_state(), Some(gain_state(0.5)));
+    assert!(side.capture_states().is_empty(), "only played");
+    side.states.insert((t, 0), Box::new(|| Some(gain_state(1.5))));
+    assert_eq!(side.capture_states(), vec![(t, 0, gain_state(1.5))], "the user's");
+}
+
+/// A plugin that takes this many parameter changes with one block, as a hosted one does when its queue is full.
+struct FewAtOnce {
+    plugin: Box<dyn Plugin>,
+    room: usize,
+    queue: Vec<(String, f32)>,
+    blocks: usize,
+}
+
+impl Plugin for FewAtOnce {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.plugin.info()
+    }
+    fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
+        self.plugin.prepare(rate, block, channels);
+    }
+    fn reset(&mut self) {
+        self.plugin.reset();
+    }
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.admit_param(id, value) == ParamAdmission::Accepted
+    }
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        if self.param(id).is_none() {
+            return ParamAdmission::Rejected;
+        }
+        if self.queue.len() == self.room {
+            return ParamAdmission::Retry;
+        }
+        self.queue.push((id.to_string(), value));
+        ParamAdmission::Accepted
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.plugin.param(id)
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {
+        self.blocks += 1;
+        assert!(self.blocks < 10, "one block after another, for ever");
+        for (id, value) in self.queue.drain(..) {
+            self.plugin.set_param(&id, value);
+        }
+    }
+}
+
+/// What came with a later block looked like the user's work, and the next save replaced the stored state. A big synth
+/// reports hundreds of parameters when a preset is picked in its window.
+#[test]
+fn a_plugin_that_refused_its_state_gets_all_stored_parameters_when_one_block_takes_only_some() {
+    use soundcraft_model::Insert;
+    // With no room at all it gets none, and is not asked for ever.
+    for room in [0, 1, 2] {
+        let (_, audio, _tx) = tone_session();
+        let mut s = (*audio.session).clone();
+        let mut ins = Insert::new("compressor");
+        let stored = [("threshold", -30.0), ("ratio", 7.0), ("attack", 20.0)];
+        ins.params.extend(stored.map(|(id, value)| (id.to_string(), value)));
+        ins.params.insert("of an older version".into(), 1.0);
+        s.tracks[0].mixer.inserts[0] = Some(ins);
+        let spec = soundcraft_mix::InstanceSpec { track: s.tracks[0].id, slot: 0, id: "compressor".into(), ch: 2, state: None, impulse: None };
+        let mut plugin = FewAtOnce { plugin: soundcraft_dsp::create("compressor").unwrap(), room, queue: Vec::new(), blocks: 0 };
+        callback::play_stored_params(&mut plugin, &s, &spec);
+        let has = stored.iter().filter(|(id, value)| plugin.param(id) == Some(*value)).count();
+        assert_eq!(has, if room == 0 { 0 } else { stored.len() }, "{room} at once");
+    }
+}
+
 /// FredApps' case on #659: a slot's instance held state A, was edited to B (read back and stored),
 /// and then another insert's state A is copied onto the slot. The copy must win: the slot gets an
 /// instance playing A, and the next read stores A, not B, though A is a state it held before.
@@ -2253,6 +2648,35 @@ fn a_plugin_made_again_at_another_width_keeps_the_settings_it_plays_with() {
     }
 }
 
+/// What the user changed in a plugin that had refused its stored state goes on when the track's width changes, though no
+/// save has read it yet. A plugin nobody changed gets the stored state again.
+#[test]
+fn a_width_change_keeps_what_was_changed_in_a_plugin_that_refused_its_state() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    for edited in [false, true] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(&[0xff; 16]);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let gens = StateGenerations::new();
+        let mut live = side.prepare(&s, &gens).pop().unwrap().plugin;
+        side.editors.insert((t, 0), Box::new(Window));
+        side.open_editor((t, 0)).unwrap();
+        if edited {
+            assert!(live.set_param("7", 1.5));
+            gain_of(live.as_mut());
+        }
+        s.track_mut(t).unwrap().format = ChannelFormat::Mono;
+        let made = side.prepare(&s, &gens);
+        assert_eq!(made.len(), 1);
+        let expected = edited.then(|| (t, 0, gain_state(1.5)));
+        assert_eq!(side.capture_states().pop(), expected, "edited: {edited}");
+    }
+}
+
 /// The settings of now go to the plugin made again for another width; when it refuses them, it
 /// starts from what the session holds, as it would have without them: that state, or its defaults.
 #[test]
@@ -2274,7 +2698,7 @@ fn a_plugin_that_refuses_its_settings_of_now_at_another_width_starts_from_the_st
         s.track_mut(t).unwrap().format = ChannelFormat::Mono;
         let made = side.prepare(&s, &gens);
         assert_eq!(made.len(), 1, "it is made again for the new width");
-        assert!(!side.refused.contains(&(t, 0)), "what the session holds was accepted: {stored:?}");
+        assert!(!side.refused.contains_key(&(t, 0)), "what the session holds was accepted: {stored:?}");
         assert_eq!(side.capture_states(), started_with, "{stored:?}");
     }
 }
