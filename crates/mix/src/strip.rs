@@ -431,6 +431,26 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.held = 0;
     }
+    /// How many of the latest input frames the line still holds.
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+    /// Copy `frames` of the input that came `back` frames before the newest, oldest first, into `dst`
+    /// (each channel is cleared first). Stays within what the line holds and what `dst` has room for.
+    pub(crate) fn read_back(&self, dst: &mut [Vec<f32>], back: usize, frames: usize) {
+        for (ring, out) in self.bufs.iter().zip(dst) {
+            out.clear();
+            let cap = ring.len();
+            if cap == 0 || back > self.held.min(cap) || frames > back {
+                out.resize(frames, 0.0);
+                continue;
+            }
+            let start = (self.idx % cap + cap - back) % cap;
+            let first = frames.min(cap - start);
+            out.extend_from_slice(ring.get(start..start + first).unwrap_or(&[]));
+            out.extend_from_slice(ring.get(..frames - first).unwrap_or(&[]));
+        }
+    }
 
     /// Whether it has rings to hold anything in.
     pub(crate) fn has_rings(&self) -> bool {

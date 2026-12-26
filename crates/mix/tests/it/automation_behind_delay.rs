@@ -239,9 +239,13 @@ fn a_curve_of_a_return_acts_where_it_is_drawn_when_a_mute_lane_of_the_track_let_
         // Nothing is sent or played into the return, as with the track silent from the start.
         let mut nothing = m.session.clone();
         let mixer = &mut nothing.track_mut(m.vox).unwrap().mixer;
-        mixer.output = Route::None;
-        if let Some(send) = &mut mixer.sends[0] {
-            send.mute = true;
+        // Leave the late track on Main in the send case. Removing that
+        // route changes the generator's output delay when the Aux disconnects.
+        if by_output {
+            mixer.output = Route::None;
+        } else {
+            mixer.mute = true;
+            mixer.sends[0].as_mut().unwrap().mute = true;
         }
         let mut by_lane = m.session.clone();
         by_lane.track_mut(m.vox).unwrap().lane_mut(&AutoParam::Mute).set_point(0, 1.0);
@@ -460,19 +464,88 @@ fn the_meters_tell_how_late_the_sound_is_at_the_fader_and_at_the_sends() {
     for id in [m.vox, m.aux, m.master] {
         s.track_mut(id).unwrap().mixer.inserts[0] = Some(delay(LATE));
     }
-    let mut eng = MixEngine::new(48_000.0, BLOCK);
-    let mut out = vec![vec![0.0f32; BLOCK]; 2];
-    for block in 0..2 {
-        eng.render(s, (block * BLOCK) as i64, BLOCK, &mut out);
+    // Path compensation waits after the dry taps, at the destination.
+    // Strip fallback delays the dry audio before evaluating the sends.
+    for fallback in [false, true] {
+        let mut eng = MixEngine::new(48_000.0, BLOCK);
+        if fallback {
+            eng.set_path_pdc_controlled();
+        }
+        let mut out = vec![vec![0.0f32; BLOCK]; 2];
+        for block in 0..=LATE / BLOCK {
+            eng.render(s, (block * BLOCK) as i64, BLOCK, &mut out);
+            let late = |id| {
+                let late = eng.meters[&id].late;
+                [late.fader, late.pre_fader_sends, late.post_fader_sends]
+            };
+            let delay = LATE as i64;
+            assert_eq!(late(m.vox), [delay; 3]);
+            assert_eq!(late(dry), if fallback { [0, delay, delay] } else { [0; 3] });
+            // The return follows its bus plus its own insert even during preroll.
+            assert_eq!(late(m.aux)[0], 2 * delay);
+            assert_eq!(late(m.master)[0], 3 * delay);
+        }
     }
-    let late = |id| {
-        let late = eng.meters[&id].late;
-        [late.fader, late.pre_fader_sends, late.post_fader_sends].map(|x| x / LATE as i64)
-    };
-    assert_eq!(late(m.vox), [1, 1, 1]);
-    assert_eq!(late(dry), [0, 1, 1]);
-    assert_eq!(late(m.aux)[0], 2);
-    assert_eq!(late(m.master)[0], 3);
+}
+
+#[test]
+fn return_tails_and_their_folder_follow_the_drawn_cut() {
+    const ECHO: usize = 12_000;
+    const CUT: usize = 18_000;
+    let mut s = Session::default();
+    s.edit.click = false;
+    let input = s.add_bus("Echo input", ChannelFormat::Stereo);
+    let group = s.add_bus("Group", ChannelFormat::Stereo);
+    let [source, other, voice] = ["Source", "Latency", "Voice"].map(|name| s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some(name)));
+    for (id, key, ch, len) in [(source, SourceId(901), 0, ECHO), (voice, SourceId(902), 1, 2 * ECHO)] {
+        let mut channels = vec![vec![0.; len]; 2];
+        channels[ch].fill(0.25);
+        s.pool.insert(key, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+        let clip = s.new_clip_id();
+        s.track_mut(id).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "steady", key, 0, 0, len as i64));
+    }
+    for id in [source, other] {
+        let mixer = &mut s.track_mut(id).unwrap().mixer;
+        mixer.output = Route::None;
+        mixer.sends[0] = Some(SendSlot { level_db: 0., ..SendSlot::new(Route::Bus(input)) });
+    }
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Echo"));
+    let mut echo = Insert::new("mod_delay");
+    echo.params.insert("feedback".into(), 90.);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    mixer.input = Route::Bus(input);
+    mixer.inserts[0] = Some(echo);
+    // The left channel carries only the echo after frame 12,000. The right
+    // carries a steady voice whose clock must survive a join with that tail.
+    for (folder, param, count, pdc) in [
+        (false, AutoParam::Mute, 0, true),
+        (false, AutoParam::Mute, 1, false),
+        (false, AutoParam::Mute, 1, true),
+        (false, AutoParam::Volume, 5, true),
+        (true, AutoParam::Mute, 1, true),
+    ] {
+        let mut doc = s.clone();
+        doc.edit.delay_compensation = pdc;
+        for slot in &mut doc.track_mut(other).unwrap().mixer.inserts[..count] {
+            *slot = Some(delay(480));
+        }
+        let target = if folder {
+            for id in [aux, voice] {
+                doc.track_mut(id).unwrap().mixer.output = Route::Bus(group);
+            }
+            let id = doc.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Group"));
+            doc.track_mut(id).unwrap().mixer.input = Route::Bus(group);
+            id
+        } else {
+            aux
+        };
+        let lane = doc.track_mut(target).unwrap().lane_mut(&param);
+        lane.set_point(CUT as i64 - 1, 0.);
+        lane.set_point(CUT as i64, if param == AutoParam::Mute { 1. } else { -90. });
+        let out = render_range(&doc, Range::new(0, 2 * ECHO as i64), BLOCK);
+        let ends = [0, 1].map(|ch| out[ch].iter().rposition(|x| x.abs() > 0.02));
+        assert_eq!(ends, [Some(CUT - 1), Some(if folder { CUT - 1 } else { 2 * ECHO - 1 })], "{folder} {param:?} {count} {pdc}");
+    }
 }
 
 /// The track and its return in a folder, whose volume jumps.
@@ -517,8 +590,15 @@ fn a_curve_of_a_folder_acts_where_it_is_drawn_also_with_a_return_in_it_that_gets
 }
 
 /// Plays `s` from the start, block by block. Before each block, `edit` gets its position and may change the session.
-fn play(mut s: Session, edit: impl Fn(usize, &mut Session)) -> Vec<Vec<f32>> {
+fn play(s: Session, edit: impl Fn(usize, &mut Session)) -> Vec<Vec<f32>> {
+    play_with_fallback(s, false, edit)
+}
+
+fn play_with_fallback(mut s: Session, fallback: bool, edit: impl Fn(usize, &mut Session)) -> Vec<Vec<f32>> {
     let mut eng = MixEngine::new(48_000.0, BLOCK);
+    if fallback {
+        eng.set_path_pdc_controlled();
+    }
     let mut heard = vec![Vec::new(); 2];
     for at in (0..LEN).step_by(BLOCK) {
         edit(at, &mut s);
@@ -564,14 +644,18 @@ fn a_curve_of_a_folder_acts_where_it_is_drawn_when_only_a_return_that_gets_nothi
     (vox.output, vox.mute) = (Route::Main, true);
     let aux = &mut m.session.track_mut(m.aux).unwrap().mixer;
     (aux.inserts[0], aux.inserts[1]) = (Some(Insert::new("signal_generator")), Some(delay(LATE)));
-    // The folder waits as long as its slowest return.
-    let [want, got] = [(LEN, 0), (2 * LATE, 2 * LATE)].map(|(late_from, by)| {
-        let heard = play(m.session.clone(), |at, s| {
-            s.track_mut(m.aux).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = at < late_from;
+    // The prepared path counts this single insert once. The legacy
+    // renderer also waits at the folder. Compare the entire waveform in both.
+    for (fallback, wait) in [(false, LATE), (true, 2 * LATE)] {
+        // The folder waits as long as its slowest return.
+        let [want, got] = [(LEN, 0), (2 * LATE, wait)].map(|(late_from, by)| {
+            let heard = play_with_fallback(m.session.clone(), fallback, |at, s| {
+                s.track_mut(m.aux).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = at < late_from;
+            });
+            heard.iter().map(|c| c[by + JUMP - BLOCK..by + LEN - 2 * LATE].to_vec()).collect::<Vec<_>>()
         });
-        heard.iter().map(|c| c[by + JUMP - BLOCK..by + LEN - 2 * LATE].to_vec()).collect::<Vec<_>>()
-    });
-    let loudest = |sound: &[f32]| sound.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-    assert!(loudest(&want[0][BLOCK..]) > loudest(&want[0][..BLOCK]) + 0.05, "the jump is heard");
-    assert_eq!(differs(&want, &got), None);
+        let loudest = |sound: &[f32]| sound.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(loudest(&want[0][BLOCK..]) > loudest(&want[0][..BLOCK]) + 0.05, "the jump is heard");
+        assert_eq!(differs(&want, &got), None);
+    }
 }

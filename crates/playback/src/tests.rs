@@ -6776,3 +6776,426 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     let last = last.lock().unwrap();
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
 }
+
+fn pdc_session(right: Vec<f32>) -> (Session, TrackId, TrackId, soundcraft_model::BusId) {
+    use craft_audio::AudioBuffer;
+    use soundcraft_model::{ChannelFormat, Clip, Insert, Route, SourceAudio, SourceId, TrackKind};
+    let mut session = Session::default();
+    let vox = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Synthetic left"));
+    let reference = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Synthetic right"));
+    let frames = right.len();
+    session.pool.insert(SourceId(801), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames], right] })));
+    let clip = session.new_clip_id();
+    session.track_mut(reference).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(
+        clip,
+        "Synthetic right",
+        SourceId(801),
+        0,
+        0,
+        frames as i64,
+    ));
+    let b0 = session.add_bus("First", ChannelFormat::Stereo);
+    let b1 = session.add_bus("Second", ChannelFormat::Stereo);
+    session.track_mut(vox).unwrap().mixer.output = Route::Bus(b0);
+    let first = session.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("First"));
+    let first = &mut session.track_mut(first).unwrap().mixer;
+    first.input = Route::Bus(b0);
+    first.output = Route::Bus(b1);
+    let second = session.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Second"));
+    let second = &mut session.track_mut(second).unwrap().mixer;
+    second.input = Route::Bus(b1);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    comp.params.insert("ratio".into(), 1.0);
+    second.inserts[0] = Some(comp.clone());
+    let effects = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    session.track_mut(effects).unwrap().mixer.inserts[0] = Some(comp);
+
+    (session, vox, reference, b0)
+}
+
+#[test]
+fn prepared_path_pdc_retains_the_playing_reference_and_returns_old_storage() {
+    use soundcraft_model::{ChannelFormat, Route, SendSlot};
+    let (mut session, vox, reference, b0) = pdc_session(vec![0.125; 8192]);
+    let shared = test_shared();
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let start = Arc::new(session.clone());
+    let mut state = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&start), 48_000.0, gtx);
+    let mut side = Side::new(48_000.0, grx);
+    assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * BLOCK];
+    for _ in 0..3 {
+        state.fill(&mut out, 2);
+    }
+    assert!(state.mix.latency > 0, "the sustained observation is really delayed");
+    assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4));
+
+    let unused = session.add_bus("Unused", ChannelFormat::Stereo);
+    let mut muted = SendSlot::new(Route::Bus(unused));
+    muted.mute = true;
+    session.track_mut(reference).unwrap().mixer.sends[0] = Some(muted);
+    assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+    state.fill(&mut out, 2);
+    assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4), "the callback did not erase delayed audio");
+    assert!(side.last_publication().unwrap().lock().unwrap().retains_path());
+
+    for output in [Route::Main, Route::Bus(b0)] {
+        session.track_mut(vox).unwrap().mixer.output = output;
+        assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+        state.fill(&mut out, 2);
+        assert_eq!(state.mix.latency, 240);
+        assert!(out.iter().skip(1).step_by(2).all(|s| (*s - 0.125).abs() < 1e-4));
+        assert!(side.last_publication().unwrap().lock().unwrap().retains_path());
+        side.collect_garbage();
+    }
+}
+
+#[test]
+fn path_pdc_transport_reset_requires_real_preroll() {
+    for order in ["before play", "after play", "before locate", "after locate"] {
+        let mut right = vec![0.0; 8192];
+        right[0] = 0.125;
+        let (mut s, _, _, _) = pdc_session(right);
+        let shared = test_shared();
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let mut side = Side::new(48_000.0, grx);
+        let mut state = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, gtx);
+        let mut out = vec![0.0f32; 2 * BLOCK];
+        let mut publish = |s: &Session| {
+            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        };
+        if order.contains("locate") {
+            publish(&s);
+            tx.send(Cmd::Play { from: 1024, end: None, looped: None }).unwrap();
+            state.fill(&mut out, 2);
+            s.add_bus("Edit", soundcraft_model::ChannelFormat::Stereo);
+        }
+        if order.starts_with("before") {
+            publish(&s);
+        }
+        let command = if order.contains("locate") { Cmd::Locate(0) } else { Cmd::Play { from: 0, end: None, looped: None } };
+        tx.send(command).unwrap();
+        if order.starts_with("after") {
+            publish(&s);
+        }
+        state.fill(&mut out, 2);
+        let peaks: Vec<_> = out.as_chunks::<2>().0.iter().enumerate().filter_map(|(i, x)| (x[1].abs() > 0.01).then_some(i)).collect();
+        assert_eq!(peaks, [240], "{order}");
+    }
+}
+
+#[test]
+fn path_pdc_replacements_do_not_wait_for_previous_retirement() {
+    let (mut s, _, _, _) = pdc_session(vec![0.125; 8192]);
+    let shared = test_shared();
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut state = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, gtx);
+    let mut out = vec![0.0f32; 2 * BLOCK];
+    let mut slots = Vec::new();
+    for n in 0..3 {
+        s.add_bus(&format!("Edit {n}"), soundcraft_model::ChannelFormat::Stereo);
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        slots.push(side.last_publication().unwrap());
+        if n == 1 {
+            // Coalesce both a new graph and a same-shape edit into the pending
+            // publication. The latter must preserve the replacement graph.
+            s.add_bus("Coalesced", soundcraft_model::ChannelFormat::Stereo);
+            for _ in 0..2 {
+                assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+                assert!(Arc::ptr_eq(&slots[n], &side.last_publication().unwrap()));
+            }
+        }
+        if n == 0 {
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        }
+        state.fill(&mut out, 2);
+        assert_eq!(state.mix.latency, 240, "edit {n}");
+        if n != 0 {
+            assert!(out.as_chunks::<2>().0.iter().all(|x| (x[1] - 0.125).abs() < 1e-4));
+        }
+    }
+    assert!(slots[1..].iter().all(|slot| slot.lock().unwrap().retains_path()));
+    let previous = Arc::downgrade(&slots[1]);
+    drop(slots);
+    side.collect_garbage();
+    assert!(previous.upgrade().is_none());
+}
+
+#[test]
+fn live_path_edits_preserve_pending_and_incoming_transients() {
+    use soundcraft_model::{Route, SendSlot, TrackKind};
+    for moving in [false, true] {
+        let mut right = vec![0.; 8192];
+        right[2 * BLOCK - 32] = 0.125;
+        right[2 * BLOCK + 16] = 0.25;
+        let (mut s, _, reference, _) = pdc_session(right);
+        if moving {
+            s.tracks[2].mixer.inserts[0] = s.tracks[3].mixer.inserts[0].take();
+            let mut send = SendSlot::new(Route::Bus(s.busses[1].id));
+            send.level_db = -6.0;
+            s.track_mut(reference).unwrap().mixer.sends[0] = Some(send);
+        }
+        let run = |edit, contend, copy| {
+            let (tx, rx) = channel();
+            let (gtx, grx) = channel();
+            let mut side = Side::new(48_000.0, grx);
+            let start = Arc::new(s.clone());
+            let mut state = AudioState::new(rx, test_shared(), Arc::clone(&start), 48_000.0, gtx);
+            assert!(side.publish_session(&tx, Arc::clone(&start), &StateGenerations::new(), None));
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            let mut out = vec![0.0f32; 2 * BLOCK];
+            state.fill(&mut out, 2);
+            state.fill(&mut out, 2);
+            if edit {
+                let mut changed = s.clone();
+                if moving {
+                    let sends = &mut changed.track_mut(reference).unwrap().mixer.sends;
+                    if copy {
+                        sends[1] = sends[0].clone();
+                    } else {
+                        sends.swap(0, 1);
+                    }
+                } else {
+                    changed.tracks.retain(|t| t.kind != TrackKind::Aux);
+                }
+                assert!(side.publish_session(&tx, Arc::new(changed), &StateGenerations::new(), None));
+            }
+            side.seal_publication();
+            tx.send(Cmd::Recording(false, 0)).unwrap();
+            if edit && !moving {
+                assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
+            }
+            let slot = side.last_publication().unwrap();
+            if contend {
+                // Drain commands without requesting a render. The UI then
+                // briefly holds the consumed slot while the callback plays.
+                state.fill(&mut [], 2);
+                let guard = slot.lock().unwrap();
+                state.fill(&mut out, 2);
+                assert!(!guard.retains_path());
+            } else {
+                state.fill(&mut out, 2);
+            }
+            let mut samples = out.clone();
+            state.fill(&mut out, 2);
+            samples.extend(out);
+            if edit {
+                assert!(slot.lock().unwrap().retains_path());
+            }
+            samples.as_chunks::<2>().0.iter().enumerate().filter_map(|(i, x)| (x[1].abs() > 1e-4).then_some((i, x[1]))).collect::<Vec<_>>()
+        };
+        let control = run(false, false, false);
+        assert_eq!(control.iter().map(|p| p.0).collect::<Vec<_>>(), [208, 256]);
+        for contend in [false, true] {
+            assert_eq!(run(true, contend, false), control, "moving={moving}, contend={contend}");
+        }
+        if moving {
+            let copied = run(true, false, true);
+            assert_eq!(copied.len(), 2);
+            assert_eq!(copied[0], control[0], "a copy cannot take the original's pending pulse");
+            assert_eq!(copied[1].0, control[1].0);
+            assert!(copied[1].1 > control[1].1, "the new send contributes exactly on time");
+        }
+    }
+}
+
+#[test]
+fn a_muted_send_resizing_path_history_keeps_both_pending_pulses() {
+    use soundcraft_model::{ChannelFormat, Route, SendSlot, TrackKind};
+    let mut signal = vec![0.; 6 * BLOCK];
+    for n in [2, 4] {
+        signal[n * BLOCK - 32] = 0.125;
+        signal[n * BLOCK + 16] = 0.25;
+    }
+    let (mut s, _, reference, _) = pdc_session(signal);
+    s.tracks[2].mixer.inserts[0] = s.tracks[3].mixer.inserts[0].take();
+    let mut send = SendSlot::new(Route::Bus(s.busses[1].id));
+    send.level_db = -6.;
+    s.track_mut(reference).unwrap().mixer.sends[0] = Some(send);
+    // Five stereo outputs, one stereo send and 249 more stereo outputs.
+    // With scratch reserved, 510 channels fit 16,384 frames, 512 fit 8,192.
+    for _ in 0..249 {
+        s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    }
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let run = |edit| {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let mut side = Side::new(48_000., grx);
+        let mut state = AudioState::new(rx, test_shared(), Arc::new(s.clone()), 48_000., gtx);
+        let mut session = s.clone();
+        let mut out = vec![0.0f32; 2 * BLOCK];
+        let mut peaks = Vec::new();
+        for n in 0..6 {
+            if n == 0 || (edit && matches!(n, 2 | 4)) {
+                let mut muted = SendSlot::new(Route::Bus(unused));
+                muted.mute = true;
+                session.tracks[5].mixer.sends[0] = (n == 2).then_some(muted);
+                assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+            }
+            if n == 0 {
+                tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            }
+            state.fill(&mut out, 2);
+            side.collect_garbage();
+            peaks.extend(out.as_chunks::<2>().0.iter().enumerate().filter_map(|(i, x)| (x[1].abs() > 1e-4).then_some((n * BLOCK + i, x[1]))));
+        }
+        peaks
+    };
+    let control = run(false);
+    let edited = run(true);
+    assert_eq!(control.len(), 4);
+    assert_eq!(edited, control);
+}
+
+#[test]
+fn first_folder_and_undo_keep_the_playing_reference_continuous() {
+    use soundcraft_model::{Route, TrackKind};
+    let signal: Vec<_> = (0..10 * BLOCK).map(|i| 0.125 + (i % 251) as f32 / 4096.).collect();
+    let (mut folder, vox, _, _) = pdc_session(signal.clone());
+    folder.tracks[0].mixer.inserts[0] = folder.tracks[3].mixer.inserts[0].take();
+    folder.tracks.truncate(3);
+    folder.tracks[2].kind = TrackKind::Folder;
+    folder.tracks[2].mixer.output = Route::Main;
+    let mut plain = folder.clone();
+    plain.tracks.pop();
+    plain.track_mut(vox).unwrap().mixer.output = Route::Main;
+    let mut inactive = folder.clone();
+    inactive.tracks[2].inactive = true;
+    inactive.track_mut(vox).unwrap().mixer.output = Route::Main;
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000., grx);
+    let mut state = AudioState::new(rx, test_shared(), Arc::new(plain.clone()), 48_000., gtx);
+    let mut wrong = Vec::new();
+    for (n, session) in [&plain, &folder, &plain, &folder, &inactive, &folder, &plain].into_iter().enumerate() {
+        assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+        if n == 0 {
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        }
+        let mut out = vec![0.; 2 * BLOCK];
+        state.fill(&mut out, 2);
+        side.collect_garbage();
+        let misses = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| {
+                let expected = (n * BLOCK + i).checked_sub(240).map_or(0., |at| signal[at]);
+                (x[1] - expected).abs() > 1e-5
+            })
+            .count();
+        if misses != 0 {
+            wrong.push((n, misses));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong reference samples by block {wrong:?}");
+}
+
+#[test]
+fn changing_the_send_tap_preserves_audio_already_in_flight() {
+    use soundcraft_model::{Route, SendSlot};
+    let (mut session, _, reference, bus) = pdc_session(vec![0.25; 8 * BLOCK]);
+    session.tracks[0].mixer.inserts[0] = session.tracks[3].mixer.inserts[0].take();
+    session.tracks.truncate(4);
+    let source = &mut session.track_mut(reference).unwrap().mixer;
+    source.output = Route::None;
+    source.volume_db = -6.;
+    let mut send = SendSlot::new(Route::Bus(bus));
+    send.level_db = 0.;
+    source.sends[0] = Some(send);
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000., grx);
+    let mut state = AudioState::new(rx, test_shared(), Arc::new(session.clone()), 48_000., gtx);
+    let mut wrong = Vec::new();
+    for n in 0..6 {
+        if n % 2 == 0 {
+            session.track_mut(reference).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = n == 2;
+            assert!(side.publish_session(&tx, Arc::new(session.clone()), &StateGenerations::new(), None));
+        }
+        if n == 0 {
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        }
+        let mut out = vec![0.; 2 * BLOCK];
+        state.fill(&mut out, 2);
+        side.collect_garbage();
+        let misses = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| {
+                let at = n * BLOCK + i;
+                let expected = if at < 240 {
+                    0.
+                } else if (2 * BLOCK..4 * BLOCK).contains(&(at - 240)) {
+                    0.25
+                } else {
+                    0.25 * 10f32.powf(-6. / 20.)
+                };
+                (x[1] - expected).abs() > 1e-5
+            })
+            .count();
+        if misses != 0 {
+            wrong.push((n, misses));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong send samples by block {wrong:?}");
+}
+
+#[test]
+fn a_main_send_and_a_named_send_keep_their_samples_across_live_edits() {
+    use soundcraft_model::{ChannelFormat, OutputPath, Route, SendSlot};
+    let signal: Vec<_> = (0..8 * BLOCK).map(|i| 0.125 + (i % 251) as f32 / 4096.).collect();
+    let (mut s, _, reference, _) = pdc_session(signal.clone());
+    s.tracks.truncate(4);
+    s.outputs.push(OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    let phones = Route::Hardware("phones".into());
+    // The second return adds 240 samples to both destinations. The reference
+    // reaches each by send only, so a missing edge or a second delay is audible.
+    s.tracks[3].mixer.sends[0] = Some(SendSlot::new(phones.clone()));
+    let source = &mut s.track_mut(reference).unwrap().mixer;
+    source.output = Route::None;
+    source.volume_db = -6.;
+    for (i, target) in [Route::Main, phones].into_iter().enumerate() {
+        source.sends[i] = Some(SendSlot { level_db: 0., ..SendSlot::new(target) });
+    }
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000., grx);
+    let mut state = AudioState::new(rx, test_shared(), Arc::new(s.clone()), 48_000., gtx);
+    state.set_hardware_channels(4);
+    let mut out = vec![0.; 4 * BLOCK];
+    for n in 0..6 {
+        if n % 2 == 0 {
+            let alias = s.outputs[0].name.clone();
+            let sends = &mut s.track_mut(reference).unwrap().mixer.sends;
+            sends[0].as_mut().unwrap().target = if n == 2 { Route::Hardware(alias) } else { Route::Main };
+            for send in sends.iter_mut().flatten() {
+                send.pre_fader = n == 2;
+            }
+            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        }
+        if n == 0 {
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        }
+        state.fill(&mut out, 4);
+        side.collect_garbage();
+        for (i, frame) in out.as_chunks::<4>().0.iter().enumerate() {
+            let at = n * BLOCK + i;
+            let expected = at.checked_sub(240).map_or(0., |j| {
+                let gain = if (2 * BLOCK..4 * BLOCK).contains(&j) { 1. } else { 10f32.powf(-6. / 20.) };
+                signal[j] * gain
+            });
+            assert!((frame[1] - expected).abs() < 1e-5 && (frame[3] - expected).abs() < 1e-5, "frame {at}: {frame:?} vs {expected}");
+        }
+    }
+}

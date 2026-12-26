@@ -139,6 +139,50 @@ fn a_send_of_a_monitored_input_has_one_level_while_stopped() {
     assert!(out[0].iter().all(|x| *x == out[0][0]), "{} at the start, {} at the end of the block", out[0][0], out[0][511]);
 }
 
+/// Samplewise send level applies before a prepared route's compensation delay. It must not
+/// revert to blockwise gain (or alter the LFE filter's input) when a parallel Aux graph is active.
+#[test]
+fn a_delayed_parallel_send_keeps_samplewise_level() {
+    for kind in [Send::Mono, Send::Stereo, Send::PreFader, Send::PanLane, Send::MuteLane, Send::LowPass] {
+        let (mut s, t) = session(kind);
+        let width = s.main_format();
+        let first = s.tracks[0].id;
+        let first_bus = s.busses[0].id;
+        let joined = s.add_bus("Joined return", width);
+        s.track_mut(first).unwrap().mixer.output = Route::Bus(joined);
+        let next = s.add_track(TrackKind::Aux, width, Some("Joined return"));
+        s.track_mut(next).unwrap().mixer.input = Route::Bus(joined);
+
+        // A silent independent root with a real insert latency makes the original send's edge
+        // wait on this bus, then both signals run through two Aux strips.
+        let latent = s.add_track(TrackKind::Audio, width, Some("Latency reference"));
+        let mixer = &mut s.track_mut(latent).unwrap().mixer;
+        mixer.output = Route::Bus(first_bus);
+        let mut compressor = soundcraft_model::Insert::new("compressor");
+        compressor.params.insert("lookahead".into(), 5.0);
+        compressor.params.insert("ratio".into(), 1.0);
+        mixer.inserts[0] = Some(compressor);
+        assert!(soundcraft_mix::PreparedPathPdc::prepare(&s, 512).is_some());
+        // Pan/mute automation is separately evaluated on its age clock and remains unchanged;
+        // compare only the level lane against the same graph with unity send gain.
+        let whole = Range::new(0, LEN);
+        let unity = render_range(&s, whole, 256);
+        let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0));
+        lane.points = points(&[(100, -24.0), (700, 0.0), (701, -12.0), (1000, -24.0), (3000, 6.0)]);
+        let lane = lane.clone();
+        for block in [16, 100, 512] {
+            let out = render_range(&s, whole, block);
+            assert_eq!(out.len(), unity.len());
+            for (c, (out, unity)) in out.iter().zip(&unity).enumerate() {
+                for (i, (heard, unity)) in out.iter().zip(unity).enumerate() {
+                    let drawn = unity * 10f32.powf(lane.value_at(i as i64, 0.0) / 20.0);
+                    assert!((heard - drawn).abs() < 1e-4, "{kind:?}, block {block}, channel {c}, sample {i}: {heard}, not {drawn}");
+                }
+            }
+        }
+        assert!(unity.iter().flatten().any(|x| x.abs() > 0.05), "{kind:?}: send is heard");
+    }
+}
 const BLOCK: usize = 512;
 
 /// Something done to the session.

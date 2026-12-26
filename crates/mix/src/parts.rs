@@ -459,9 +459,11 @@ impl PartsMaker {
         };
         now.clip_fx = clip_fx;
         let larger = Larger::new(had.room, now.room);
+        let mut order = Vec::new();
+        processing_order(s, &mut order);
         let parts = Parts {
             key,
-            order: processing_order(s),
+            order,
             strips,
             busses,
             slots,
