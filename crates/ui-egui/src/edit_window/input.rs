@@ -1,6 +1,6 @@
 use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
 use super::clips::fade_control_position;
-use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
+use super::drag::{ClipDrag, crossfade_drag_span, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
 use super::layout::{sample_at, x_of};
 use super::{
@@ -276,7 +276,8 @@ fn crossfade_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(ClipId, Cli
     // Only the lowest fifth: above it the edges still trim.
     let low = origin.y > lane.max.y - lane.height() * 0.2;
     let taken = hits.point_hit.is_some() || hits.fade_handle.is_some() || hits.curve_handle.is_some();
-    if inp.tool != Tool::Smart || inp.auto_view.is_some() || !low || taken {
+    // In Spot mode an edge asks for exact positions, which a crossfade has no dialog for.
+    if inp.tool != Tool::Smart || s.edit.edit_mode == EditMode::Spot || inp.auto_view.is_some() || !low || taken {
         return None;
     }
     let edge = |c: &Clip| near_edge(inp, c);
@@ -607,8 +608,17 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     if (curve_handle.is_some() || matches!(gain, Some(GainHit::Line { .. })) || gain_icon_at(p).is_some()) && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    if crossfade.is_some() && resp.hovered() && app.gesture.is_none() {
-        crate::icons::crossfade_cursor(ui.ctx(), p);
+    if let Some(clips) = crossfade
+        && resp.hovered()
+        && app.gesture.is_none()
+    {
+        // The least pull tells whether either clip has audio past the boundary.
+        let boundary = track.clips().iter().find(|c| c.id == clips.1).map_or(0, |c| c.start);
+        if crossfade_drag_span(&s, track.id, clips, boundary.saturating_add(1)).is_some() {
+            crate::icons::crossfade_cursor(ui.ctx(), p);
+        } else {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        }
     }
     // Ctrl/Cmd-click on a clip in the Clip Gain view adds a gain breakpoint, unless a clip control is there.
     let gain_lane = GainLane { s: &then, track, tl, lane };

@@ -9900,6 +9900,50 @@ fn an_edit_locked_clip_is_not_crossfaded() {
     }
 }
 
+/// Spot mode asks for the exact place of an edge first, also at the foot of a boundary.
+#[test]
+fn spot_mode_keeps_its_dialog_at_the_foot_of_a_boundary() {
+    let (mut h, track, _, _, foot) = cut_clip();
+    h.state_mut().engine.execute("edit.mode", &json!({"mode": "spot"})).unwrap();
+    let before = h.state().engine.session().track(track).cloned();
+    h.hover_at(foot);
+    h.step();
+    assert!(!crossfade_pointer(&h));
+    h.drag_at(foot);
+    h.hover_at(foot + vec2(30.0, 0.0));
+    h.run_steps(2);
+    assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })), "{:?}", h.state().gesture);
+    h.drop_at(foot + vec2(30.0, 0.0));
+    h.step();
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::Spot(_))));
+    assert_eq!(h.state().engine.session().track(track).cloned(), before);
+}
+
+/// Where neither file goes on past the boundary, the pointer says so already before the drag.
+#[test]
+fn a_boundary_without_audio_past_it_says_it_cannot_be_crossfaded() {
+    let (mut h, track, a, b, foot) = cut_clip();
+    let source = soundcraft_model::SourceId(9_999);
+    let rate = a.length as usize;
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; rate]] };
+    let s = h.state_mut().engine.session_mut();
+    s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+    let mut whole = s.sources.iter().find(|x| Some(x.id) == a.source()).unwrap().clone();
+    (whole.id, whole.frames) = (source, rate as _);
+    s.sources.push(whole);
+    for (id, start) in [(a.id, a.start), (b.id, b.start)] {
+        let length = if id == a.id { a.length } else { b.length.min(a.length) };
+        *s.find_clip_mut(id).unwrap() = Clip::audio(id, "Whole", source, 0, start, length);
+    }
+    h.hover_at(foot);
+    h.step();
+    assert!(!crossfade_pointer(&h));
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::NotAllowed);
+    let before = h.state().engine.session().track(track).cloned();
+    drag(&mut h, foot, foot + vec2(30.0, 0.0));
+    assert_eq!(h.state().engine.session().track(track).cloned(), before);
+}
+
 #[test]
 fn a_pulled_crossfade_keeps_clear_of_other_fades_and_clips() {
     let (h, track, a, b, _) = cut_clip();
