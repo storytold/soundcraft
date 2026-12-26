@@ -1,10 +1,11 @@
 //! Renders longer than one offline buffer holds are refused, rather than cut short and kept.
 
+use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
-use soundcraft_audio_io::{AudioBuffer, FileFormat};
 use soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES;
 use soundcraft_engine::Engine;
 use soundcraft_mix::MAX_RENDER_SAMPLES;
+use soundcraft_model::FileFormat;
 use soundcraft_model::{ChannelFormat, Clip, ClipId, Session, TrackKind};
 
 /// A stereo track "Talk" with one clip `frames` long. Its source is one second: the commands
@@ -45,6 +46,21 @@ fn audiosuite_refuses_results_longer_than_one_render() {
     let fourfold = [("time_stretch", json!({"ratio": 4.0})), ("pitch_shift", json!({"semitones": 24.0})), ("varispeed", json!({"speed": 0.25}))];
     for (process, params) in fourfold {
         refused(&mut e, "audiosuite.process", &json!({"process": process, "params": params, "clips": [id.0]}));
+    }
+}
+
+#[test]
+fn speed_ramp_refuses_mono_clips_longer_than_one_render() {
+    // A mono clip may be longer than one offline buffer, so the speed ramp must refuse it rather than cut it short.
+    for (frames, selection) in [(MAX_OFFLINE_SAMPLES + 1, 0), (MAX_OFFLINE_SAMPLES * 2 / 3 + 1, 1)] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Talk"));
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+        let src = soundcraft_engine::io::add_source(&mut s, "talk", buf, None, FileFormat::Wav);
+        let id = s.new_clip_id();
+        soundcraft_engine::edit::place_clip(&mut s, t, Clip::audio(id, "Talk", src, 0, 0, frames as i64));
+        let mut e = Engine::new(s);
+        refused(&mut e, "audiosuite.process", &json!({"process": "speed_ramp", "params": {"selection": selection}, "clips": [id.0]}));
     }
 }
 
