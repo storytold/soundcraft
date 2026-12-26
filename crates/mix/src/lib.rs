@@ -465,6 +465,22 @@ impl MixEngine {
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
     }
 
+    /// Sends the value `s` stores for a parameter to its plugin again in the next block. A plugin that
+    /// changed it by itself may not have it any more, though the session didn't change. Does not
+    /// allocate.
+    pub fn resend_param(&mut self, s: &Session, track: TrackId, slot: usize, id: &str) {
+        let (Some(t), Some(strip)) = (s.track(track), self.strips.get_mut(&track)) else { return };
+        let (ins, live) = if slot == INSTRUMENT_SLOT {
+            (t.instrument.as_ref(), strip.instrument.as_mut())
+        } else {
+            (t.mixer.inserts.get(slot).and_then(Option::as_ref), strip.plugins.get_mut(slot).and_then(Option::as_mut))
+        };
+        let (Some(ins), Some(live)) = (ins, live) else { return };
+        if ins.params.contains_key(id) {
+            live.send_again(id);
+        }
+    }
+
     /// Instances taken out of service since the last call (drop them off the audio thread).
     /// Does not allocate.
     pub fn take_retired(&mut self) -> Vec<Box<dyn Plugin>> {

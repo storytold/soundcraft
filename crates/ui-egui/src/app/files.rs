@@ -10,6 +10,9 @@ impl SoundApp {
         self.editor_instrument_params.clear();
         self.replaced_states.clear();
         self.export_edits.clear();
+        // What Undo changed, and where the last edit went, was the old session's too.
+        self.history_moves.clear();
+        self.instrument_panel_step = None;
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();

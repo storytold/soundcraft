@@ -145,6 +145,14 @@ impl SlotRoom {
 }
 
 impl PluginSlot {
+    /// Forgets that the value of `id` was sent, so that the next block sends it again.
+    pub(crate) fn send_again(&mut self, id: &str) {
+        let name = name_key(id);
+        if let Some((_, sent)) = self.applied.iter_mut().find(|(n, _)| *n == name) {
+            *sent = f32::NAN;
+        }
+    }
+
     pub(crate) fn new(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
         let room = SlotRoom::new(id, plugin.as_ref());
         Self::with_room(room, ch, plugin)

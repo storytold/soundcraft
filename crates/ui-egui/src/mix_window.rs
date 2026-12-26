@@ -92,6 +92,10 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::shortcuts::handle(app, ui.ctx());
             }
         }
+        // As the main window does for a press of its own, which it sees also when Mix is shown inside it.
+        if ui.ctx().viewport_id() == id && ui.input(|i| i.pointer.any_pressed()) {
+            app.end_plugin_turn();
+        }
         show(app, ui);
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();

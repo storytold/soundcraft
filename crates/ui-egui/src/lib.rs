@@ -1041,6 +1041,12 @@ pub struct SoundApp {
     replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
+    /// The plugins whose values Undo or Redo just changed, one entry per plugin and step.
+    history_moves: Vec<app::HistoryMove>,
+    /// The turn of a plugin's knob that its newest undo step holds.
+    plugin_turn: Option<app::PluginTurn>,
+    /// The instrument last set in its own panel in SoundCraft, with the undo step that edit is in.
+    instrument_panel_step: Option<(TrackId, u64)>,
     /// Source controls updated by the panel since the last editor poll.
     panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
@@ -1051,6 +1057,9 @@ pub struct SoundApp {
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests read which plugin values were sent again.
+    #[cfg(test)]
+    resent_params: Vec<(TrackId, usize, &'static str)>,
     /// Tests stand in for the player's live instances: the state generation they were made for.
     #[cfg(test)]
     live_generation_fixture: Option<u64>,
