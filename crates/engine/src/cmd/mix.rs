@@ -2771,6 +2771,9 @@ fn bends(ats: &[i64], past: impl Fn(i64) -> bool) -> Vec<i64> {
 /// Playback stops a clip's gain here, in dB.
 const CLIP_GAIN_MAX_DB: f32 = 48.0;
 
+/// The most `clip.gain` sets, in dB.
+pub(super) const CLIP_GAIN_SET_MAX_DB: f32 = 36.0;
+
 /// Refuses to move the clip gain in `range` to the volume line of a track that doesn't play that line: the gain would
 /// be gone until the track reads its automation.
 pub(super) fn require_volume_line_plays(s: &Session, cmd: &str, tracks: &[TrackId], range: soundcraft_time::Range) -> Result<()> {
@@ -2844,17 +2847,17 @@ fn share_gain_among(
             let mut ats: Vec<i64> = [from, to].into_iter().chain(inside()).chain(fader.points(from, to)).collect();
             ats.sort_unstable();
             ats.dedup();
-            let mut turns = bends(&ats, |at| fader.room(at) < 0.0);
-            for line in &playing {
-                turns.extend(bends(&ats, |at| set(line, at) > CLIP_GAIN_MAX_DB));
-            }
-            ats.extend(turns);
+            // What a clip keeps bends where its gain stops, also where the shared level goes on straight.
+            let stops: Vec<i64> = playing.iter().flat_map(|line| bends(&ats, |at| set(line, at) > CLIP_GAIN_MAX_DB)).collect();
+            ats.extend(bends(&ats, |at| fader.room(at) < 0.0));
+            ats.extend(&stops);
             ats.sort_unstable();
             ats.dedup();
             if playing.len() < 2 || !([from, to].into_iter().chain(inside()).any(differs)) {
                 let Some(one) = playing.first().filter(|_| !stays) else { continue };
                 let points: Vec<(i64, f32)> = ats.into_iter().map(|at| (at, fader.hold(db(one, at), at))).collect();
-                if points.iter().any(|&(at, held)| (held - set(one, at)).abs() > 1e-3) {
+                // Clips that play the same can be set apart: one at 48 dB, and one past it that stops there.
+                if points.iter().any(|&(at, held)| playing.iter().any(|line| (held - set(line, at)).abs() > 1e-3)) {
                     overlaps.push((from, to, points));
                 }
                 continue;
@@ -2873,7 +2876,7 @@ fn share_gain_among(
             let points: Vec<(i64, f32)> = ats
                 .into_iter()
                 .map(|at| (at, fader.hold(lifted(at), at)))
-                .filter(|&(at, db)| at == from || at == to || held || db > line(at))
+                .filter(|&(at, db)| at == from || at == to || held || db > line(at) || stops.contains(&at))
                 .collect();
             overlaps.push((from, to, points));
         }
@@ -2929,8 +2932,8 @@ pub(super) fn keep_gain_in_overlaps(tr: &mut soundcraft_model::Track, kept: Vec<
     for c in tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten() {
         let Some(line) = kept.remove(&c.id) else { continue };
         match line.first() {
-            // The same all through: that is the clip's gain, no line.
-            Some(&(_, db)) if line.iter().all(|p| (p.1 - db).abs() < 1e-3) => c.gain_db = db,
+            // The same all through: that is the clip's gain, no line. More than a clip's gain can be set to stays on the line.
+            Some(&(_, db)) if (-144.0..=CLIP_GAIN_SET_MAX_DB).contains(&db) && line.iter().all(|p| (p.1 - db).abs() < 1e-3) => c.gain_db = db,
             _ => c.gain_env = line,
         }
     }
@@ -2967,10 +2970,10 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
             for c in pl.clips.iter_mut().filter(|c| c.range().overlaps(&r)) {
                 // Pin the unchanged level just outside the clip so the neighbouring segments keep their shape, but not
                 // inside another one that plays there, whose gain goes on the line too.
-                if c.start > 0 && (c.muted || !plays(c.start - 1)) {
+                if c.start > 0 && !plays(c.start - 1) {
                     pins.push((c.start - 1, level(c.start - 1)));
                 }
-                if c.muted || !plays(c.end()) {
+                if !plays(c.end()) {
                     pins.push((c.end(), level(c.end())));
                 }
                 // The clip edges always get a point, so the envelope's first and last values hold out to them.
@@ -2981,7 +2984,8 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
                     ats.extend(l.points.iter().map(|pt| pt.at).filter(|&at| at > c.start && at < c.end() - 1));
                 }
                 let env = EnvLookup::new(&c.gain_env);
-                for at in ats {
+                // Where another clip plays, the line is that one's, not a muted clip's.
+                for at in ats.into_iter().filter(|&at| !c.muted || !plays(at)) {
                     pts.push((at, level(at) + c.gain_db + env.db(at - c.start)));
                 }
                 c.gain_db = 0.0;
