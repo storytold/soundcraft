@@ -63,9 +63,14 @@ pub(crate) fn active(app: &SoundApp) -> bool {
     app.ui.show_midi_keyboard && app.ui.midi_keyboard_computer_keys
 }
 
-/// Whether the computer keys play now: they are on, and no widget or dialog has the keyboard.
+/// Whether the computer keys play now: they are on, no widget or dialog has the keyboard, and the
+/// pass is the main window's. The window plays from the main window's keys only, so a key pressed
+/// in another window of the app (the separate Mix or Video window) keeps its shortcut.
 pub(crate) fn listening(app: &SoundApp, ctx: &egui::Context) -> bool {
-    active(app) && !crate::framework::widget_has_keyboard(ctx) && !crate::shortcuts::shortcuts_held(app)
+    active(app)
+        && ctx.viewport_id() == egui::ViewportId::ROOT
+        && !crate::framework::widget_has_keyboard(ctx)
+        && !crate::shortcuts::shortcuts_held(app)
 }
 
 /// Whether the MIDI Keyboard window, while it is [`listening`], takes this key press instead of a

@@ -92,7 +92,8 @@ letters are not drawn on the keys.
   same on any keyboard.
 - While the switch is on, these keys play instead of running their single-key shortcuts (T's Zoom
   In, and the Commands Keyboard Focus keys among them, such as Z for Undo); keys with Cmd, Ctrl, Alt or Shift, and every other key (Space,
-  Return), still run theirs. Switch it off to give the letters back to the shortcuts.
+  Return), still run theirs. Switch it off to give the letters back to the shortcuts. The keys play
+  from the main window: in the separate Mix or Video window the letters keep their shortcuts.
 - Held notes end when the switch goes off, the window closes, a text field or dialog takes the
   keyboard, or SoundCraft loses focus. A key held with the mouse also ends when SoundCraft loses
   focus, and the rest of that press plays nothing.
