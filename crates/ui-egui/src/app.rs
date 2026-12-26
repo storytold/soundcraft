@@ -230,6 +230,7 @@ impl SoundApp {
             bounce: None,
             relay: Default::default(),
             audio_advice: Default::default(),
+            suite: None,
             #[cfg(not(target_arch = "wasm32"))]
             unmix: Default::default(),
             imports: import::Imports::default(),

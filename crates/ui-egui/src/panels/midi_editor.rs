@@ -16,6 +16,7 @@ use soundcraft_model::{ClipContent, ClipId, Session, Tool, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 const KEY_W: f32 = 48.0;
+/// A pitch's row before any zoom, in points.
 const ROW_H: f32 = 9.0;
 const VEL_H: f32 = 64.0;
 /// Roll rows for white and black keys.
@@ -28,12 +29,14 @@ mod clip_edges;
 mod note_actions;
 mod properties;
 mod range;
+pub(crate) mod zoom;
 
 #[derive(Debug, Clone, Default)]
 pub struct MidiEditorState {
     pub selected: Vec<usize>,
     pub drag: Option<NoteDrag>,
     pub scroll: f32,
+    pub(crate) zoom: zoom::Zoom,
     /// When the wheel last moved in a run that began beside the notes, and where the pointer was beside them.
     pub(crate) wheel_beside: Option<(f64, egui::Pos2)>,
     pub clip: Option<ClipId>,
@@ -146,6 +149,7 @@ impl MidiEditorState {
             self.open_menu = false;
             self.edge_drag = None;
             self.properties = None;
+            self.zoom.show_all();
         }
         self.clip = Some(id);
     }
@@ -662,6 +666,9 @@ struct Roll<'a> {
     scroll: f32,
     grid_ticks: i64,
     rows: i32,
+    /// How far the notes are scrolled to the left, in points.
+    left: f32,
+    row_h: f32,
 }
 
 impl<'a> Roll<'a> {
@@ -674,15 +681,20 @@ impl<'a> Roll<'a> {
     }
 
     fn x_of(&self, tick: i64) -> f32 {
-        self.roll.min.x + tick as f32 * self.px_per_tick
+        self.roll.min.x - self.left + (tick as f64 * f64::from(self.px_per_tick)) as f32
     }
 
     fn y_of(&self, pitch: i32) -> f32 {
-        self.roll.min.y + (127 - pitch) as f32 * ROW_H - self.scroll
+        self.roll.min.y + (127 - pitch) as f32 * self.row_h - self.scroll
+    }
+
+    /// The tick at the screen's `x`, not rounded.
+    fn tick_at(&self, x: f32) -> f32 {
+        (x - self.roll.min.x + self.left) / self.px_per_tick
     }
 
     fn pitch_at(&self, y: f32) -> i32 {
-        127 - ((y - self.roll.min.y + self.scroll) / ROW_H).floor() as i32
+        127 - ((y - self.roll.min.y + self.scroll) / self.row_h).floor() as i32
     }
 
     /// The pitches whose rows are at least partly in view.
@@ -693,7 +705,7 @@ impl<'a> Roll<'a> {
     /// The rectangle a note of `pitch` from `start` for `length` ticks takes, at least 3 points wide.
     fn note_rect(&self, start: i64, length: i64, pitch: i32) -> Rect {
         let y = self.y_of(pitch);
-        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + ROW_H))
+        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + self.row_h))
     }
 
     /// The note under `pos`, and the end it trims when `pos` is in that end's zone ([`trim_zone`]).
@@ -737,6 +749,10 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().rect_filled(full, 0.0, t.panel_bg);
     let header = Rect::from_min_size(full.min, vec2(full.width(), HEADER_H));
     ui.painter().rect_filled(header, 0.0, t.panel_bg2);
+    if zoom::close_button(ui, header) {
+        let _ = app.run("window.midi_editor", json!({"value": false}));
+    }
+    let header = header.with_max_x(header.max.x - zoom::CLOSE_W);
     let title = ui.painter().text(
         pos2(header.min.x + 8.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -855,15 +871,17 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let bottom = full.max.y - zoom::BAR_H;
+    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, bottom - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
-    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
+    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, bottom - 2.0));
     // Vertical range: centre on a clip's notes the first time the roll shows it.
-    let rows = (roll.height() / ROW_H).floor() as i32;
+    let row_h = app.midi.zoom.row_height();
+    let rows = (roll.height() / row_h).floor() as i32;
     if app.midi.centred.replace(cid) != Some(cid) {
         let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
         let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
-        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
+        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * row_h;
     }
     // Other tracks shown or hidden from the Tracks list, a command or automation change the roll
     // away from focus: say so once, through the live region.
@@ -880,6 +898,9 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         |e: &egui::Event| matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Trackpad, .. });
     let (now, moves, begins, pointer) = ui.input(|i| (i.time, i.smooth_scroll_delta.y != 0.0, i.events.iter().any(swipe), i.pointer.latest_pos()));
     let over_notes = ui.rect_contains_pointer(roll);
+    zoom::wheel(app, ui, roll, len_ticks);
+    let row_h = app.midi.zoom.row_height();
+    let rows = (roll.height() / row_h).floor() as i32;
     // The run lasts while the wheel moves on and the pointer rests where it began: then the panel has moved the notes
     // under it. A pointer taken to the notes, or a new swipe, starts a run of its own. The momentum of the last swipe,
     // which has a start too, goes on with that.
@@ -892,10 +913,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let at = app.midi.wheel_beside.filter(|_| over_notes).map(|(_, at)| at).or(pointer);
         app.midi.wheel_beside = at.map(|at| (now, at));
     }
-    app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
+    app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * row_h - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
-    let px_per_tick = roll.width() / len_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
+    // The playhead's tick from the clip's start, while it plays inside the clip.
+    let playhead =
+        if app.is_playing() { playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) } else { None };
+    app.midi.zoom.follow(playhead, roll.width(), len_ticks);
+    let (px_per_tick, left) = app.midi.zoom.place(roll.width(), len_ticks);
+    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, left, row_h };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // Other tracks' notes behind the edited ones; they take no part in editing.
@@ -905,9 +930,6 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     range::draw(app, &painter, &g, cid);
     draw_notes(app, &painter, &g, base);
     let tool = MidiEditorTool::current(&s);
-    // The playhead's tick from the clip's start, while it plays inside the clip.
-    let playhead =
-        if app.is_playing() { playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) } else { None };
     note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, (&roll_label, playhead));
     piano_keys(app, ui, &g, track);
     // A gesture or key that edits re-sorts the notes and remaps the selection, so each handler reads the notes as the
@@ -919,6 +941,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
     clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
+    zoom::row(app, ui, Rect::from_min_max(pos2(roll.min.x, bottom), pos2(roll.max.x, full.max.y - 1.0)), len_ticks);
     // The playhead, over the roll and the velocity lane, while it is inside the clip.
     if let Some(tick) = playhead {
         let x = g.x_of(tick);
@@ -1340,17 +1363,20 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
     width
 }
 
+/// Ticks in a bar of the editor's grid.
+const BAR: i64 = TICKS_PER_QUARTER * 4;
+
 /// Background rows, piano keys and the grid.
 fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
-    let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
+    let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, row_h, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
     for r in 0..=rows + 1 {
         let pitch = top - r;
         let y = g.y_of(pitch);
-        let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), ROW_H));
+        let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), row_h));
         painter.rect_filled(row, 0.0, if is_black(pitch) { ROW_BLACK } else { ROW_WHITE });
-        let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, ROW_H - 1.0));
+        let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, row_h - 1.0));
         painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
         if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
             painter.text(
@@ -1360,20 +1386,45 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
                 regular(8.0),
                 Color32::from_rgb(40, 40, 40),
             );
-            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+            painter.line_segment([pos2(roll.min.x, y + row_h), pos2(roll.max.x, y + row_h)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
         }
     }
     // Grid.
     let step = grid_stride(grid_ticks, px_per_tick);
-    let mut tick = 0;
-    while tick <= len_ticks {
-        let bar = tick % (TICKS_PER_QUARTER * 4) == 0;
+    // Only the lines in view; they go on past the clip's end, where the pencil makes it longer.
+    let last = g.tick_at(roll.max.x).ceil() as i64;
+    let mut tick = (g.tick_at(roll.min.x).max(0.0) as i64 / step) * step;
+    let painter = &painter.with_clip_rect(painter.clip_rect().intersect(roll));
+    let bar_width = BAR as f32 * px_per_tick;
+    // Every how many bars one has its number, so that the numbers don't touch; beats have theirs once there is room.
+    let numbered = [1, 2, 4, 8, 16, 32, 64, 128].into_iter().find(|n| *n as f32 * bar_width >= 34.0).unwrap_or(256);
+    let beats = bar_width >= 160.0;
+    while tick <= last {
+        let (bar, beat) = (tick % BAR == 0, tick % TICKS_PER_QUARTER == 0);
         let x = g.x_of(tick);
-        painter.line_segment(
-            [pos2(x, roll.min.y), pos2(x, roll.max.y)],
-            Stroke::new(1.0, if bar { Color32::from_rgb(80, 80, 86) } else { Color32::from_rgb(50, 50, 54) }),
+        let (number, shade) = (
+            tick / BAR + 1,
+            if bar {
+                104
+            } else if beat {
+                78
+            } else {
+                60
+            },
         );
+        if bar && (number - 1) % numbered == 0 {
+            painter.text(pos2(x + 3.0, roll.min.y + 1.0), Align2::LEFT_TOP, number.to_string(), regular(10.0), Color32::from_rgb(190, 190, 196));
+        } else if beat && !bar && beats {
+            let label = format!("{number}.{}", tick % BAR / TICKS_PER_QUARTER + 1);
+            painter.text(pos2(x + 3.0, roll.min.y + 1.0), Align2::LEFT_TOP, label, regular(8.0), Color32::from_rgb(140, 140, 146));
+        }
+        painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, Color32::from_rgb(shade, shade, shade + 5)));
         tick = tick.saturating_add(step);
+    }
+    // Past the clip's end it is darker.
+    let end = g.x_of(len_ticks);
+    if end < roll.max.x - 0.5 {
+        painter.rect_filled(Rect::from_min_max(pos2(end, roll.min.y), roll.max), 0.0, Color32::from_black_alpha(110));
     }
 }
 
@@ -1494,7 +1545,7 @@ fn note_pointer(
     edit_pencil: bool,
     (label, playhead): (&str, Option<i64>),
 ) {
-    let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
+    let Roll { sequence, roll, px_per_tick, grid_ticks, row_h, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
     note_actions::menu(app, &resp, g, cid);
@@ -1552,7 +1603,7 @@ fn note_pointer(
                 .filter(|(_, n)| {
                     let r = Rect::from_min_max(
                         pos2(g.x_of(n.start), g.y_of(i32::from(n.pitch))),
-                        pos2(g.x_of(n.start + n.length), g.y_of(i32::from(n.pitch)) + ROW_H),
+                        pos2(g.x_of(n.start + n.length), g.y_of(i32::from(n.pitch)) + row_h),
                     );
                     r.intersects(band)
                 })
@@ -1565,7 +1616,7 @@ fn note_pointer(
         && let (Some(d), Some(p)) = (&mut app.midi.drag, resp.interact_pointer_pos())
     {
         d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
-        d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
+        d.dy_semi = -((p.y - d.start.y) / row_h).round() as i64;
         d.copy = ui.input(|i| i.modifiers.alt);
     }
     // egui ends the drag on Escape as on a release: drop it first, so it isn't committed.
@@ -1629,7 +1680,12 @@ fn note_pointer(
             }
             None if pencil => {
                 let pitch = g.pitch_at(p.y).clamp(0, 127);
-                let start = (((p.x - roll.min.x) / px_per_tick) as i64 / grid_ticks) * grid_ticks;
+                let start = (g.tick_at(p.x) as i64 / grid_ticks) * grid_ticks;
+                // Past its end the clip grows to the end of the bar the note is in.
+                let end = start.max(0).saturating_add(grid_ticks);
+                if start >= g.len_ticks {
+                    clip_edges::trim(app, cid, false, (end + BAR - 1) / BAR * BAR);
+                }
                 let _ = app.run(
                     "midi.note_add",
                     json!({"clip": cid.0, "pitch": pitch, "start_ticks": start.max(0), "length_ticks": grid_ticks, "velocity": 100}),
@@ -1853,8 +1909,8 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
             let y = g.y_of(next);
             if y < g.roll.min.y {
                 app.midi.scroll -= g.roll.min.y - y;
-            } else if y + ROW_H > g.roll.max.y {
-                app.midi.scroll += y + ROW_H - g.roll.max.y;
+            } else if y + g.row_h > g.roll.max.y {
+                app.midi.scroll += y + g.row_h - g.roll.max.y;
             }
             announce(app, soundcraft_midi::note_name(u8::try_from(next).unwrap_or(60)));
         }
@@ -1879,7 +1935,7 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
     }
     // Light the key that sounds, and ring the chosen one while the keys have the focus.
     let painter = ui.painter().with_clip_rect(g.keys);
-    let key_rect = |pitch: u8| Rect::from_min_size(pos2(g.keys.min.x, g.y_of(i32::from(pitch))), vec2(KEY_W - 2.0, ROW_H - 1.0));
+    let key_rect = |pitch: u8| Rect::from_min_size(pos2(g.keys.min.x, g.y_of(i32::from(pitch))), vec2(KEY_W - 2.0, g.row_h - 1.0));
     if let Some(pitch) = app.midi.audition.sounding(track) {
         painter.rect_filled(key_rect(pitch), 1.0, t.mode_on);
     }
@@ -1950,12 +2006,13 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
     ui.painter().text(pos2(label_x, vel.center().y), Align2::LEFT_CENTER, crate::localization::text("Velocity"), regular(10.0), t.text_dim);
     let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::click_and_drag());
+    let lane = ui.painter().with_clip_rect(vel.expand(3.0).intersect(ui.clip_rect()));
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
         let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
-        ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
-        ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
+        lane.line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
+        lane.circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
     if let Some(down) = ui.input(|i| primary_press(&i.events)) {
         app.midi.vel_press = Some(down).filter(|(p, _)| vel.contains(*p));

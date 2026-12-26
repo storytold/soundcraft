@@ -99,6 +99,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    ("ui.audiosuite", "AudioSuite with a Plugin", "", None),
+    ("ui.midi_zoom", "MIDI Editor Zoom", "", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("window.unmix", "Unmix to Tracks...", "Clip > Unmix to Tracks...", None),
     #[cfg(not(target_arch = "wasm32"))]
@@ -423,6 +425,10 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                     let menu = ui.menu_button(crate::localization::text(&root.label), |ui| {
                         scrolling(ui, |ui| {
                             ui.add_enabled_ui(menu_entries_enabled, |ui| {
+                                if root.path == "AudioSuite" {
+                                    audiosuite_menu(app, ui, &root, &extra);
+                                    return;
+                                }
                                 for c in &root.children {
                                     menu_node(app, ui, c, &extra);
                                     if c.path == "File > Open" {
@@ -431,12 +437,6 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                     if c.path == "Track > New..." {
                                         instrument_menu(app, ui);
                                     }
-                                }
-                                if root.path == "AudioSuite" {
-                                    ui.separator();
-                                    ui.label(
-                                        egui::RichText::new(crate::localization::text("Processes selected clips offline")).small().color(t.text_dim),
-                                    );
                                 }
                                 if root.path == "Window" {
                                     ui.separator();
@@ -483,6 +483,30 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
             });
         },
     );
+}
+
+/// The parts of the AudioSuite menu no plugin does: they turn, level or stretch the clip itself.
+const CLIP_PROCESSES: [&str; 2] = ["AudioSuite > Other", "AudioSuite > Pitch Shift"];
+
+/// The AudioSuite menu: the person's own plugins first, then what changes the clip itself, and the built-in effects in a
+/// submenu of their own.
+fn audiosuite_menu(app: &mut SoundApp, ui: &mut egui::Ui, root: &MenuNode, extra: &[(&str, &str)]) {
+    let small = |s: &str| egui::RichText::new(crate::localization::text(s)).small().color(crate::theme::Tokens::current().text_dim);
+    ui.label(small("My Plugins"));
+    crate::suite::menu(app, ui);
+    ui.separator();
+    let (own, built_in): (Vec<&MenuNode>, Vec<&MenuNode>) = root.children.iter().partition(|n| CLIP_PROCESSES.contains(&n.path.as_str()));
+    for n in own {
+        menu_node(app, ui, n, extra);
+    }
+    ui.separator();
+    ui.menu_button(crate::localization::text("Built-in Plugins"), |ui| {
+        for n in built_in {
+            menu_node(app, ui, n, extra);
+        }
+    });
+    ui.separator();
+    ui.label(small("Processes selected clips offline"));
 }
 
 /// A menu taller than the window scrolls instead of running off its bottom edge (#1482).
@@ -1096,6 +1120,8 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.audio_device" => crate::windows::audio_device_command,
         "ui.audio_load" => crate::windows::audio_load_command,
         "ui.language" => language_command,
+        "ui.audiosuite" => crate::suite::command,
+        "ui.midi_zoom" => crate::panels::midi_editor::zoom::command,
         #[cfg(not(target_arch = "wasm32"))]
         "ui.unmix" => crate::unmix::command,
         #[cfg(not(target_arch = "wasm32"))]

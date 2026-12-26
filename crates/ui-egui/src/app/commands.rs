@@ -6,7 +6,7 @@ use soundcraft_model::Session;
 fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
-        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+        || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce" | "audiosuite.insert")
 }
 
 /// Which insert section opened for a plugin, and in which windows, from the reply of `mix.insert`; `None` when none did.

@@ -26,9 +26,11 @@ are tried by hand: [plugin-matrix.md](plugin-matrix.md).
 | **Total** | **≈ 80 processors and instruments** (estimate from Avid's bundle documentation) | **28 processors + 3 instruments** | |
 
 AudioSuite: every catalog AudioSuite leaf maps to one of our processes (`AUDIOSUITE` in
-`crates/ui-egui/src/menus.rs`), so the AudioSuite menu is 100 % present. Depth: no preview,
-handles, "clip by clip / entire selection" and multi-input modes beyond the basics; hosted
-plugins can't be used offline as AudioSuite yet.
+`crates/ui-egui/src/menus.rs`), so the AudioSuite menu is 100 % present. Hosted
+plugins lead that menu: one goes into a free insert of the clip's track, is set and heard there, and
+`audiosuite.insert` puts its sound into the selected clips (`crates/ui-egui/src/suite.rs`). The
+built-in effects are in a submenu of their own; the macOS system menu bar still lists only those.
+Depth: no handles, "clip by clip / entire selection" or multi-input modes beyond the basics.
 
 Fidelity: **unmeasured.** Nothing compares a SoundCraft processor's frequency response, gain
 reduction curve or reverb tail with the Pro Tools equivalent (G-07 in [`gaps.md`](gaps.md)).

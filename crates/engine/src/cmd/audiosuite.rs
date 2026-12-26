@@ -8,18 +8,23 @@ use serde_json::{Value, json};
 use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampSelection};
 #[cfg(test)]
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, TrackId, TrackKind};
+
+mod insert;
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![cmd!(
-        "audiosuite.process",
-        "AudioSuite Process",
-        [],
-        None,
-        "{process: <built-in plugin id (engine.plugins)> | normalize | reverse | invert | gain | duplicate | time_stretch | pitch_shift | varispeed | speed_ramp | signal_generator, params?: {..}, clips?, tracks?, start?, end?} — signal_generator fills start..end (default: the selection) with a new clip on each audio track in `tracks` (default: the selected tracks); speed_ramp takes change (0 slow down, 1 speed up), selection (0 fit to, 1 extend) and fades (1 on, 0 off)",
-        has_selection,
-        process
-    )]
+    vec![
+        insert::spec(),
+        cmd!(
+            "audiosuite.process",
+            "AudioSuite Process",
+            [],
+            None,
+            "{process: <built-in plugin id (engine.plugins)> | normalize | reverse | invert | gain | duplicate | time_stretch | pitch_shift | varispeed | speed_ramp | signal_generator, params?: {..}, clips?, tracks?, start?, end?} — signal_generator fills start..end (default: the selection) with a new clip on each audio track in `tracks` (default: the selected tracks); speed_ramp takes change (0 slow down, 1 speed up), selection (0 fit to, 1 extend) and fades (1 on, 0 off)",
+            has_selection,
+            process
+        ),
+    ]
 }
 
 /// How many times longer than its input a process's output can be.
@@ -67,7 +72,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
                 | "dc_offset_removal"
         );
     if !known && soundcraft_mix::is_third_party(&name) {
-        return Err(bad("audiosuite.process", format!("`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)")));
+        return Err(bad("audiosuite.process", format!("`{name}` is a hosted plugin: put it on an insert and run audiosuite.insert")));
     }
     if !known {
         return Err(bad("audiosuite.process", format!("unknown process `{name}`")));
@@ -177,26 +182,33 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         if frames == 0 {
             continue;
         }
-        let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
-        let new_name = format!("{}-{}", clip.name, short(&name));
-        let folder = crate::io::RenderFolder::for_session(e);
-        let s = e.session_mut();
-        let src = crate::io::add_rendered(s, folder.as_ref(), &new_name, buf);
-        let mut nc: Clip = clip.clone();
-        nc.name = new_name;
-        nc.content = ClipContent::Audio { source: src, offset: 0 };
-        nc.length = i64::try_from(frames).unwrap_or(nc.length);
-        nc.clamp_fades();
-        // The render already has the clip's stretch applied; keeping it would stretch the new file again.
-        nc.stretch = 1.0;
-        if !keeps_gain {
-            nc.gain_db = 0.0;
-            nc.gain_env.clear();
-        }
-        super::more_util::replace_clip(s, track, id, nc);
+        replace(e, (track, id), &clip, &short(&name), out, keeps_gain);
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))
+}
+
+/// Puts `out` in the place of `clip` as a new source, its fades and its effects kept. `keeps_gain` keeps its gain too:
+/// it is not in `out` then.
+fn replace(e: &mut Engine, (track, id): (TrackId, ClipId), clip: &Clip, by: &str, out: Vec<Vec<f32>>, keeps_gain: bool) {
+    let frames = out.first().map_or(0, Vec::len);
+    let new_name = format!("{}-{by}", clip.name);
+    let folder = crate::io::RenderFolder::for_session(e);
+    let s = e.session_mut();
+    let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: out };
+    let src = crate::io::add_rendered(s, folder.as_ref(), &new_name, buf);
+    let mut nc: Clip = clip.clone();
+    nc.name = new_name;
+    nc.content = ClipContent::Audio { source: src, offset: 0 };
+    nc.length = i64::try_from(frames).unwrap_or(nc.length);
+    nc.clamp_fades();
+    // The render already has the clip's stretch applied; keeping it would stretch the new file again.
+    nc.stretch = 1.0;
+    if !keeps_gain {
+        nc.gain_db = 0.0;
+        nc.gain_env.clear();
+    }
+    super::more_util::replace_clip(s, track, id, nc);
 }
 
 /// Fill `r` on each selected audio track with a new clip from the generator `name`, over
@@ -279,7 +291,7 @@ mod tests {
         let (mut e, id) = gained_clip();
         for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:dely:appl"] {
             let err = e.execute("audiosuite.process", &json!({"process": plugin, "clips": [id.0]})).unwrap_err().to_string();
-            assert!(err.contains("built-in"), "{plugin}: {err}");
+            assert!(err.contains("audiosuite.insert"), "{plugin}: {err}");
         }
         let spec = specs().into_iter().find(|s| s.id == "audiosuite.process").unwrap();
         assert!(spec.params.contains("<built-in plugin id"), "the help says which ids it takes: {}", spec.params);

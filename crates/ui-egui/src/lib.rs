@@ -51,6 +51,7 @@ pub mod plugin_windows;
 pub mod preferences;
 pub mod relay;
 pub mod shortcuts;
+mod suite;
 pub mod theme;
 pub mod toolbar;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1107,6 +1108,8 @@ pub struct SoundApp {
     pub relay: relay::RelayApp,
     /// The search for the shortest buffer, and the ASIO drivers installed.
     pub audio_advice: audio_advice::AudioAdvice,
+    /// The plugin being tried on the selected clips.
+    pub suite: Option<suite::Suite>,
     /// The clip being unmixed to tracks.
     #[cfg(not(target_arch = "wasm32"))]
     pub unmix: unmix::Unmix,

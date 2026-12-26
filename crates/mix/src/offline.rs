@@ -362,7 +362,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
     if s.track(track).is_some_and(|t| strip_channels(t, 2) == 1)
         && let Some(l) = audio.first().cloned()
     {
-        let g = std::f32::consts::SQRT_2;
+        // (the engine's own centre gain: -3 dB is not quite 1/√2)
+        let g = 1.0 / super::gains(0.0, super::PanLaw::Minus3).0;
         audio = vec![l.iter().map(|x| x * g).collect()];
     }
     PreFader { audio, late, failed }

@@ -55,10 +55,7 @@ fn commit_keeps_every_renderable_exact_format_and_processed_channel_order() {
         let audio = committed_audio(&e, committed);
         assert_eq!(audio.channels.len(), format.channels(), "{}", format.label());
         assert_eq!(audio.frames(), SIGNAL_FRAMES + 16_000);
-        // Existing mono rendering uses a -3 dB center pan followed by SQRT_2 compensation.
-        // Model that small baseline gain explicitly, retaining the same strict signal tolerance.
-        let gain = if format == ChannelFormat::Mono { 10.0_f32.powf(-3.0 / 20.0) * std::f32::consts::SQRT_2 } else { 1.0 };
-        let expected: Vec<Vec<f32>> = signal.iter().map(|ch| ch.iter().map(|sample| -sample * gain).collect()).collect();
+        let expected: Vec<Vec<f32>> = signal.iter().map(|ch| ch.iter().map(|sample| -sample).collect()).collect();
         let head: Vec<Vec<f32>> = audio.channels.iter().map(|ch| ch[..SIGNAL_FRAMES].to_vec()).collect();
         assert_audio_eq(&head, &expected);
         assert!(audio.channels.iter().all(|ch| ch[SIGNAL_FRAMES..].iter().all(|sample| sample.abs() < 1e-6)));

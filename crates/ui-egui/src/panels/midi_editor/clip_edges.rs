@@ -45,8 +45,12 @@ fn key_steps(ui: &Ui, id: egui::Id) -> Option<i64> {
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let color = crate::theme::Tokens::current().text;
     let ends =
-        [(true, g.roll.min.x, 1.0, crate::localization::text("Clip Start")), (false, g.roll.max.x, -1.0, crate::localization::text("Clip End"))];
+        [(true, g.x_of(0), 1.0, crate::localization::text("Clip Start")), (false, g.x_of(g.len_ticks), -1.0, crate::localization::text("Clip End"))];
     for (start, x, inward, name) in ends {
+        // Scrolled out of view.
+        if x < g.roll.min.x - 1.0 || x > g.roll.max.x + 1.0 {
+            continue;
+        }
         let rect = Rect::from_two_pos(pos2(x, g.roll.min.y), pos2(x + inward * GRIP.x, g.roll.min.y + GRIP.y));
         let resp = ui.interact(rect, ui.scope_id().with(("clip-edge", cid.0, start)), Sense::drag());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));

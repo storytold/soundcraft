@@ -269,6 +269,18 @@ fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String
     picked
 }
 
+/// The effects a person can process clips with: a search over every plugin, then the favorites and the plugins of
+/// each format. Returns the one picked.
+pub(crate) fn own_effects(app: &mut SoundApp, ui: &mut Ui) -> Option<String> {
+    let mut search = MenuSearch::show(ui, egui::Id::unique("audiosuite-plugin-search"), crate::localization::text("Search plugins…"));
+    let marks = MenuMarks::for_menu(app, ui, search.id, search.opened);
+    if search.typing() {
+        return plugin_search(ui, &mut search, false, &marks);
+    }
+    let picked = favorites(ui, &marks, false);
+    hosted_menus(ui, false, &marks).or(picked)
+}
+
 /// `Move to` and `Copy to`: each lists the tracks the Mix window shows, and each track its insert
 /// slots, so the moves a drag makes (see `insert_drag`) are there without a pointer.
 fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
