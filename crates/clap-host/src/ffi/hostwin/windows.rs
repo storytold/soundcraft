@@ -356,7 +356,7 @@ impl HostWindow {
         }
     }
 
-    /// Per-frame service on the main thread (#1447): while the transport plays eframe always keeps a
+    /// Regular service on the main thread (#1447): while the transport plays eframe always keeps a
     /// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
     /// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
     /// timers (thread-wide on purpose: nothing else on this thread uses Win32 timers, and a timer
@@ -473,10 +473,19 @@ fn dispatch(hwnd: HWND, only: u32, limit: usize) -> bool {
     true
 }
 
-/// Dispatches up to 32 `WM_TIMER`s pending on this thread (main thread only). The cap keeps a timer
-/// that re-arms on every dispatch from starving the frame; leftovers are served next tick.
+/// The longest [`pump_timers`] goes on to a next timer.
+const PUMP_FOR: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Dispatches the `WM_TIMER`s pending on this thread (main thread only), up to 32 and only for
+/// [`PUMP_FOR`]. Timers that re-arm while the others run are always pending again, and would hold the
+/// frame up for as long as they are served; leftovers are served next tick.
 fn pump_timers() {
-    dispatch(std::ptr::null_mut(), WM_TIMER, 32);
+    let started = std::time::Instant::now();
+    for _ in 0..32 {
+        if !dispatch(std::ptr::null_mut(), WM_TIMER, 1) || started.elapsed() >= PUMP_FOR {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -810,6 +819,40 @@ mod tests {
                 // SAFETY: `GetUpdateRect` accepts any window; false means the paint was flushed.
                 assert_eq!(unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) }, 0, "the timer's paint is still pending");
                 unsafe { KillTimer(h, 1) };
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    unsafe extern "system" fn on_slow_timer(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+        SLOW.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(PUMP_FOR);
+    }
+    static SLOW: AtomicUsize = AtomicUsize::new(0);
+
+    /// Timers whose handlers take longer than their period are due again at once: serving them until
+    /// none is left would hold up the app for good.
+    #[test]
+    fn slow_timers_leave_the_app_its_time() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let window = HostWindow::new("slow timers", 120.0, 80.0).expect("host window");
+                let h = window.raw() as HWND;
+                for id in 1..=4 {
+                    // SAFETY: live window of this thread; proc outlives the timers (killed below).
+                    unsafe { SetTimer(h, id, 10, Some(on_slow_timer)) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                window.service();
+                let served = SLOW.load(Ordering::Relaxed);
+                assert!(served > 0 && served < 4, "served {served} of 4 slow timers at once");
+                for id in 1..=4 {
+                    // SAFETY: as above.
+                    unsafe { KillTimer(h, id) };
+                }
                 window.close();
             })
             .expect("spawn")
