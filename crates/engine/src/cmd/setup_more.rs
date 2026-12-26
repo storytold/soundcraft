@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, and `pending: true` while an output that has not answered yet may still be taken up. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset but keeps only the device and buffer size, and returns applied: false and record_offset: null, with a note saying so when one was given; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Playback Engine...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, delay_compensation?: bool} — device, buffer and record offset as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Session Data...",
             ["File", "Import"],
             Some("Alt+Shift+I"),
-            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, and the groups that link them) from another session",
+            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, movies, and the groups that link them) from another session",
             always,
             import_session_data
         ),
@@ -208,12 +208,25 @@ fn device_param<'a>(id: &str, p: &'a Value) -> Result<Option<Option<&'a str>>> {
     }
 }
 
+/// `record_offset` as the desktop app takes it: whole samples within ±[`crate::RECORD_OFFSET_LIMIT`].
+fn record_offset_param(id: &str, p: &Value) -> Result<()> {
+    let limit = crate::RECORD_OFFSET_LIMIT;
+    match p.get("record_offset") {
+        None => Ok(()),
+        Some(v) if v.as_i64().is_some_and(|n| (-limit..=limit).contains(&n)) => Ok(()),
+        Some(_) => Err(bad(id, format!("`record_offset` must be a whole number of samples within ±{limit}"))),
+    }
+}
+
 /// Headless `setup.hardware` / `setup.playback_engine`. Playback never reads `engine.device` or
 /// `engine.buffer_size` (only this command does); they are kept so a later call can report the
 /// request. The result says `applied: false` and leaves `buffer_size` null until one was stored.
+/// A `record_offset` is checked as the desktop app checks it, but there is no recorder to place
+/// takes with it, so it is not kept and is reported as null.
 fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     let buffer = buffer_param(id, p)?;
     let device = device_param(id, p)?;
+    record_offset_param(id, p)?;
     if id == "setup.playback_engine"
         && let Some(on) = p.get("delay_compensation").and_then(Value::as_bool)
     {
@@ -237,14 +250,20 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         let n = v as u64;
         (v.is_finite() && (n as f64) == v).then_some(n)
     });
-    Ok(json!({
+    let mut r = json!({
         "applied": false,
         "device": text(&s.edit, "engine.device"),
         "buffer_size": buffer_size,
         "sample_rate": s.sample_rate.hz(),
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
-    }))
+        "record_offset": Value::Null,
+    });
+    // A record offset that was asked for and is in range: say in so many words that it was not kept.
+    if p.get("record_offset").is_some() {
+        r["note"] = json!("record_offset is not stored headless: only the desktop app records, so it is the only one that places takes with it");
+    }
+    Ok(r)
 }
 
 fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -904,6 +923,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         map.insert(src.id.0, ns.id);
         s.sources.push(ns);
     }
+    let (movies, gone) = import_movies(s, &mut other, Path::new(&path), &picked);
+    missing.extend(gone);
     let mut out = Vec::new();
     // Times count samples: a session at another rate has other numbers for the same places.
     let from = other.sample_rate.hz();
@@ -932,6 +953,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                     && let Some(n) = map.get(&source.0)
                 {
                     *source = *n;
+                }
+                if let ClipContent::Video { source, .. } = &mut c.content {
+                    // A movie that the donor doesn't list gets a new id too: the old one can be that of a movie here.
+                    *source = movies.get(&source.0).copied().unwrap_or_else(|| SourceId(s.alloc()));
                 }
                 crate::edit::clip_at_rate(c, from, s);
                 c.auto_name = c.auto_name.and_then(|k| {
@@ -985,7 +1010,36 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
-    Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
+    Ok(json!({"tracks": out, "sources": map.len() + movies.len(), "missing": missing}))
+}
+
+/// Adds the movies that `tracks` show to this session, under ids of their own. `donor` is the session they come from, read
+/// from `path`. A movie stays where it is: only its path comes along. Returns the new ids by the donor's, which can be those
+/// of its audio too, and the movies that aren't found.
+fn import_movies(
+    s: &mut Session,
+    donor: &mut Session,
+    path: &Path,
+    tracks: &[soundcraft_model::Track],
+) -> (std::collections::BTreeMap<u64, SourceId>, Vec<String>) {
+    let shown: Vec<SourceId> =
+        tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.video_source()))).collect();
+    donor.videos.retain(|v| shown.contains(&v.id));
+    // The place of a movie found beside the donor is then a whole path too, not one to be read from the donor's folder.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let missing = crate::io::relink_videos(donor, &path);
+    let mut map = std::collections::BTreeMap::new();
+    for mut movie in donor.videos.drain(..) {
+        let id = SourceId(s.alloc());
+        map.insert(movie.id.0, id);
+        movie.id = id;
+        // One that isn't found has its path as stored, and that can be relative to the donor's folder.
+        if let Ok(file) = crate::io::stored_path(&movie.path, &path) {
+            movie.path = file.to_string_lossy().into_owned();
+        }
+        s.videos.push(movie);
+    }
+    (map, missing)
 }
 
 /// A donor track's route to the output path `name` in this session, as Import Session Data
@@ -1620,6 +1674,25 @@ mod tests {
         assert_eq!(r["applied"], false);
         assert!(r["buffer_size"].is_null());
         assert!(r["device"].is_null());
+    }
+
+    #[test]
+    fn headless_checks_the_record_offset_and_says_it_was_not_applied() {
+        let mut e = Engine::default();
+        for id in ["setup.hardware", "setup.playback_engine"] {
+            for wrong in [json!(crate::RECORD_OFFSET_LIMIT + 1), json!(-crate::RECORD_OFFSET_LIMIT - 1), json!(1.5), json!("64")] {
+                let err = e.execute(id, &json!({"record_offset": wrong, "buffer_size": 300})).unwrap_err();
+                assert!(err.to_string().contains("record_offset"), "{id} {wrong}: {err}");
+                assert!(!e.session().edit.values.contains_key("engine.buffer_size"), "{id} {wrong}: a refused offset changes nothing");
+            }
+            let r = e.execute(id, &json!({"record_offset": -crate::RECORD_OFFSET_LIMIT})).unwrap();
+            assert_eq!(r["applied"], false, "{id}");
+            assert!(r.get("record_offset").is_some_and(Value::is_null), "{id}: reported as not set headless: {r}");
+            let r = e.execute(id, &json!({"record_offset": 100})).unwrap();
+            assert!(r["note"].as_str().is_some_and(|n| n.contains("record_offset is not stored")), "{id}: the result says it wasn't kept: {r}");
+            let r = Engine::default().execute(id, &json!({"buffer_size": 256})).unwrap();
+            assert!(r.get("note").is_none(), "{id}: no note without a record offset: {r}");
+        }
     }
 
     #[test]

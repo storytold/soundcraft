@@ -53,6 +53,10 @@ impl SoundApp {
             punch: None,
             selection_cued: false,
             record_selection: None,
+            midi_punch: None,
+            pass_moved: false,
+            pass_ended: false,
+            play_end: None,
             punch_reached: false,
             recorder_failed: false,
             stop_note: Vec::new(),
@@ -70,6 +74,7 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            take_tail: None,
             take_unread: false,
             take_notice: None,
             take_just_ended: false,
@@ -113,10 +118,11 @@ impl SoundApp {
             extra: extra_windows::ExtraState::default(),
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
-            focus_mix: false,
+            forward: None,
             text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),
+            song_start_warning_doc: None,
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
             synthetic: Vec::new(),
@@ -181,6 +187,7 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            take_at_quit: false,
             quit_keeps_work: false,
             bounce_close_pending: false,
             bounce_close_decided: false,
@@ -224,6 +231,8 @@ impl SoundApp {
             captured_generation_for_test: None,
             #[cfg(test)]
             synthetic_applied_batches: 0,
+            #[cfg(test)]
+            take_finished_at_speed: None,
         };
         // Loading a hosted plugin to read parameter text would stall the window: the app reads
         // text only through the running instance.
@@ -320,6 +329,10 @@ impl SoundApp {
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // Saved preferences are read as they are: a record offset out of range would place every
+        // take that far off, and a punch would wait that long for it.
+        self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
+        self.follow_record_offset();
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
@@ -340,7 +353,11 @@ impl SoundApp {
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
         // or hold a transient fader gesture (loss of visibility cancels a Touch drag by design).
         // `ui` (the known UI phase) caches this pass's real state for the next `logic` call.
-        let hidden = !ctx.input(|i| i.viewport().visible()).unwrap_or(true);
+        // Behind a separate Mix window that can be seen, the main window still gets its UI passes: Mix is drawn in them.
+        let mix_seen = |i: &egui::InputState| {
+            self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
+        };
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
@@ -400,11 +417,20 @@ impl SoundApp {
                 self.end_idle_merge();
             }
         }
+        // A punch's tail ends on a frame of its own: the input took in all the punch needs.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         self.watch_output();
         self.watch_input();
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
+        // idle or hidden window would finish the take only at the next idle tick, up to a second on.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.update_player_session();
@@ -550,20 +576,7 @@ impl SoundApp {
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
         self.pointer_down = ctx.input(|i| i.pointer.any_down());
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
-        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
-        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
-        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
-        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
-        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
-        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
-        // step ends before them, and theirs stays open for what is typed next.
-        let typed_after = drag_over && ctx.input(typed_after_release);
-        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
-        // its own step at its release, after writing what the pointer crossed before it.
-        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
-            self.end_idle_merge();
-        }
-        if drag_over && !typed_after {
+        if self.end_step_at_new_gesture(&ctx) {
             self.wants_keyboard = false;
         }
         // The integration creates this Ui before logic resolves the current frame's palette.
@@ -757,6 +770,26 @@ impl SoundApp {
                 p.set_auditions(self.engine.auditions());
             }
         }
+    }
+
+    /// Ends the open undo step when this pass of a window (the main one or the separate Mix window, each with a pointer
+    /// of its own) starts another one, before its widgets run. Returns whether a drag ended in this pass and nothing was
+    /// typed after it.
+    pub(crate) fn end_step_at_new_gesture(&mut self, ctx: &egui::Context) -> bool {
+        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
+        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
+        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
+        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
+        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
+        // step ends before them, and theirs stays open for what is typed next.
+        let typed_after = drag_over && ctx.input(typed_after_release);
+        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
+        // its own step at its release, after writing what the pointer crossed before it.
+        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
+            self.end_idle_merge();
+        }
+        drag_over && !typed_after
     }
 }
 

@@ -258,21 +258,33 @@ impl SoundApp {
         }
     }
 
+    /// SoundCraft's Quit, from the command or the control channel: the window closes without
+    /// asking. A take still recording or in its punch tail then is noted, so it stays (see
+    /// `close_autosave`) even when its tail ends before the window closes.
+    pub(crate) fn request_quit(&mut self) {
+        self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some();
+        self.quit_requested = true;
+    }
+
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
     /// launch, unless the user quit with SoundCraft's Quit (one a script sent asks nobody, so it
-    /// keeps them, see `control`); a take still recording is finished and always stays. The plan of a take Stop couldn't read always stays too, Quit or not:
-    /// without it nothing knows where to place the take. So does work a command recovered, until it is
-    /// saved. (With no autosave folder nothing stays:
-    /// Stop and a session switch drop that plan, [`Self::drop_plan_without_autosave`].)
+    /// keeps them, see `control`); a take still recording, or still taking in its punch tail (when
+    /// Quit was asked for, or now), is finished and always stays.
+    /// The plan of a take Stop couldn't read always stays too, Quit or not: without it nothing
+    /// knows where to place the take. So does work a command recovered, until it is saved. (With no
+    /// autosave folder nothing stays: Stop and a session switch drop that plan,
+    /// [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
-        let recording = self.engine.transport.recording;
-        if recording {
+        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some();
+        if self.engine.transport.recording {
             self.stop_play_unasked();
         }
-        // (work a command recovered stays until it is saved, as its autosave is the only copy)
+        self.settle_take_tail();
         let asked_to_drop = self.quit_requested && !self.quit_keeps_work && !self.recovered_by_command;
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !asked_to_drop));
         if keep {
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
             self.capture_plugin_states();
             self.write_autosave();
         }
@@ -305,6 +317,10 @@ impl SoundApp {
     pub(super) fn run_recovery(&mut self, id: &str, params: &serde_json::Value) -> Option<Result<serde_json::Value, String>> {
         if !matches!(id, "session.recovery.open" | "session.recovery.discard") {
             return None;
+        }
+        // A punch still in its tail is unsaved work too: placed before anything asks for that.
+        if id == "session.recovery.open" {
+            self.settle_take_tail();
         }
         let left = soundcraft_engine::recovery::target(&self.engine, id, params, self.has_unsaved_changes());
         let done = left.map_err(|e| e.to_string()).and_then(|left| {
@@ -346,6 +362,7 @@ impl SoundApp {
             self.ui.say(status.clone());
             status
         })?;
+        self.settle_take_tail();
         let (mut keep_current, take_note) = self.preserve_unplaced_take()?;
         if !keep_current && self.autosave_dir.is_some() && self.has_unsaved_changes() {
             self.capture_plugin_states();
@@ -503,7 +520,8 @@ mod tests {
         std::fs::write(&blocked, b"x").unwrap();
         let mut app = edited(&blocked);
         let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1 };
-        app.take_plan = Some(io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        app.take_plan =
+            Some(io::Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);
         assert_eq!(app.leftovers, left);

@@ -6,6 +6,7 @@ mod fretboard;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 
 use crate::SoundApp;
+use crate::shortcuts::{Press, deletes_notes, pressed_for_itself};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
@@ -1895,29 +1896,26 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         return;
     }
     let Roll { sequence, roll, grid_ticks, .. } = *g;
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
     if ui.rect_contains_pointer(roll) && !note_keys_held(app, ui) {
-        let (all, up, down, left, right, shift) = ui.input(|i| {
-            let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
+        let (all, up, down, left, right) = ui.input(|i| {
+            let press = |key, fits: fn(Modifiers) -> bool| pressed_for_itself(i, key, mac, fits);
+            let arrow = |m: Modifiers| !m.alt && !m.command && !m.ctrl;
+            let plain = |m: Modifiers| m.is_none();
             (
-                i.modifiers.command && i.key_pressed(egui::Key::A),
-                arrows && i.key_pressed(egui::Key::ArrowUp),
-                arrows && i.key_pressed(egui::Key::ArrowDown),
-                arrows && !i.modifiers.shift && i.key_pressed(egui::Key::ArrowLeft),
-                arrows && !i.modifiers.shift && i.key_pressed(egui::Key::ArrowRight),
-                i.modifiers.shift,
+                crate::keymap::keeps_default("edit.select_all") && press(egui::Key::A, |m| m.command).is_some(),
+                press(egui::Key::ArrowUp, arrow),
+                press(egui::Key::ArrowDown, arrow),
+                press(egui::Key::ArrowLeft, plain).is_some(),
+                press(egui::Key::ArrowRight, plain).is_some(),
             )
         });
         if all {
             app.midi.selected = (0..sequence.notes.len()).collect();
         }
-        let semi = if up {
-            1
-        } else if down {
-            -1
-        } else {
-            0
-        } * if shift { 12 } else { 1 };
+        let step = |m: Modifiers| if m.shift { 12 } else { 1 };
+        let semi = up.map(step).or(down.map(|m| -step(m))).unwrap_or(0);
         let ticks = if right {
             grid_ticks
         } else if left {
@@ -1937,12 +1935,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     if !app.midi.selected.is_empty()
         && app.midi.drag.is_none()
         && !note_keys_held(app, ui)
-        && ui.input(|i| {
-            // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none())
-            })
-        })
+        && ui.input(|i| i.events.iter().filter_map(Press::of).any(|(press, _)| deletes_notes(press, mac)))
     {
         let _ = app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();

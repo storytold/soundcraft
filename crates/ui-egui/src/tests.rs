@@ -374,6 +374,23 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// The recovery copy kept at the end has what was changed in a plugin's editor since the last poll.
+#[test]
+fn the_final_autosave_includes_an_edit_waiting_in_the_editor() {
+    let (mut app, dir) = app_with_editor_gesture("gesture-last-edit", true);
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    app.editor_poll_due = false;
+    app.editor_poll_fixture =
+        Some(Box::new(move |_| (vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, "cutoff".into(), 660.0)], Vec::new(), Vec::new())));
+    app.close_autosave();
+    let mut recovered = soundcraft_engine::Engine::default();
+    soundcraft_engine::io::open_session(&mut recovered, app.latest_autosave().unwrap()).unwrap();
+    let instrument = recovered.session().track(keys).unwrap().instrument.as_ref().unwrap();
+    assert_eq!(instrument.params.get("cutoff"), Some(&660.0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Play Edit (`transport.play_selection`) plays a range once, and plays on from an insertion
 /// point instead of playing a single sample and stopping.
 #[test]
@@ -2878,6 +2895,48 @@ fn an_audio_file_dropped_on_a_lane_lands_on_that_track_at_the_pointer() {
     assert_eq!(clips.iter().map(|c| c.start).collect::<Vec<_>>(), vec![land.at]);
 }
 
+/// Beside the question about unsaved work, a file still shows its ghost and lands where it is let go. One dragged away
+/// again leaves the question as it was.
+#[test]
+fn an_audio_file_dropped_beside_the_recovery_question_lands_at_the_pointer() {
+    use crate::edit_window::file_drop::landing;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.leftovers = vec![soundcraft_engine::autosave::Leftover {
+        dir: std::env::temp_dir().join("no-such-autosave"),
+        name: "Song".into(),
+        origin: None,
+        saved: std::time::SystemTime::now(),
+        recording: false,
+    }];
+    let wav = drop_tone("beside-recovery.wav");
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    let p = (0..900)
+        .rev()
+        .step_by(8)
+        .map(|y| egui::pos2(900.0, y as f32))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.at > 48_000))
+        .expect("the timeline takes files");
+    let at = landing(&app, p, false).unwrap().at;
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    }
+    drop_frame(&mut app, &ctx, None, &[], &[]);
+    assert!(crate::framework::modal_open(&ctx), "the file went away: the question holds the keyboard again");
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    }
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty(), "the Edit window took the file");
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    assert_eq!(s.tracks.iter().flat_map(|t| t.clips()).map(|c| c.start).collect::<Vec<_>>(), vec![at]);
+    assert_eq!(app.leftovers.len(), 1, "and the question stays");
+}
+
 /// Released below the last track, the file makes its own track and still lands at the pointer;
 /// released over a track that takes no audio, it is left to the shell as before.
 #[test]
@@ -4534,6 +4593,118 @@ fn assert_held_parameter_undo(app: &SoundApp, held: &[String], undo: usize, jour
     assert_eq!(app.engine.undo_history(), held, "a held parameter is one undo step with the state");
     assert_eq!(app.engine.undo_history().len(), undo);
     assert_eq!(&app.engine.journal, journal, "plugin-state blobs are not journaled");
+}
+
+/// Drags the Kick fader over eight frames, with Mix in the main window or in a native window of its own that may cover
+/// the main one, while a Touch pass plays or while stopped. With `again` it is let go, grabbed again within one frame
+/// and dragged back. Returns how many undo steps that made and how many volume points it wrote.
+fn drag_the_kick_fader(separate: bool, covered: bool, play: bool, again: bool) -> (usize, usize) {
+    use egui::{Event, Rect, ViewportId, ViewportInfo, pos2, vec2};
+    use std::cell::{Cell, RefCell};
+    // The renderer of the native window is a plain function: what it needs and what it finds go through here.
+    thread_local! {
+        static MIX_EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static TIME: Cell<f64> = const { Cell::new(0.0) };
+        static KICK: Cell<Option<Rect>> = const { Cell::new(None) };
+        static COVERED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn input(viewport_id: ViewportId, focused: ViewportId, events: Vec<Event>) -> egui::RawInput {
+        let mix = crate::mix_window::separate_viewport();
+        let info = |id, parent, occluded| ViewportInfo {
+            parent,
+            focused: Some(id == focused),
+            minimized: Some(false),
+            occluded: Some(occluded),
+            ..Default::default()
+        };
+        egui::RawInput {
+            viewport_id,
+            viewports: [(ViewportId::ROOT, info(ViewportId::ROOT, None, COVERED.get())), (mix, info(mix, Some(ViewportId::ROOT), false))]
+                .into_iter()
+                .collect(),
+            focused: viewport_id == focused,
+            time: Some(TIME.get()),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 1000.0))),
+            events,
+            ..Default::default()
+        }
+    }
+    fn finish(mut output: egui::FullOutput) {
+        output.textures_delta.clear();
+        let nodes = output.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes);
+        for (_, node) in nodes.filter(|(_, n)| n.role() == egui::accesskit::Role::Slider && n.label() == Some("Kick level")) {
+            KICK.set(node.bounds().map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))));
+        }
+    }
+    fn render_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
+        let raw = input(viewport.ids.this, viewport.ids.this, MIX_EVENTS.with_borrow_mut(std::mem::take));
+        finish(ctx.run_ui(raw, viewport.viewport_ui_cb));
+    }
+
+    KICK.set(None);
+    COVERED.set(covered);
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.enable_accesskit();
+    ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(render_mix);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.window = crate::MainWindow::Mix;
+    app.run("window.mix_separate", json!({"value": separate})).unwrap();
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "touch"})).unwrap();
+    if play {
+        app.run("transport.play", json!({"from": 0})).unwrap();
+    }
+    let frame = |app: &mut SoundApp, mut events: Vec<Event>| {
+        TIME.set(TIME.get() + 0.05);
+        app.advance_test_clock(std::time::Duration::from_millis(50));
+        let mut focused = ViewportId::ROOT;
+        if separate {
+            focused = crate::mix_window::separate_viewport();
+            MIX_EVENTS.set(std::mem::take(&mut events));
+        }
+        finish(ctx.run_ui(input(ViewportId::ROOT, focused, events), |ui| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        }));
+    };
+    let points = |app: &SoundApp| {
+        let kick = app.engine.session().track_by_name("Kick").unwrap();
+        kick.lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len())
+    };
+    for _ in 0..4 {
+        frame(&mut app, Vec::new());
+    }
+    let start = KICK.get().expect("the Kick fader is on screen").center();
+    let (steps, written) = (app.engine.undo_history().len(), points(&app));
+    frame(&mut app, vec![Event::PointerMoved(start)]);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, vec![button(start, true)]);
+    let at = |i: usize| start + vec2(0.0, 6.0 * i as f32);
+    for i in 1..=8 {
+        frame(&mut app, vec![Event::PointerMoved(at(i))]);
+    }
+    if again {
+        frame(&mut app, vec![button(at(8), false), button(at(8), true)]);
+        for i in (0..8).rev() {
+            frame(&mut app, vec![Event::PointerMoved(at(i))]);
+        }
+    }
+    (app.engine.undo_history().len() - steps, points(&app) - written)
+}
+
+/// The main window's pass doesn't see the pointer of a separate Mix window: a fader dragged there made an undo step for
+/// every movement, and Touch wrote nothing. The same when the Mix window covers the main one, which is then hidden.
+#[test]
+fn a_fader_dragged_in_the_separate_mix_window_is_one_undo_step_and_writes_touch() {
+    for (separate, covered) in [(false, false), (true, false), (true, true)] {
+        let what = format!("separate window: {separate}, covering the main one: {covered}");
+        let (steps, points) = drag_the_kick_fader(separate, covered, true, false);
+        assert_eq!(steps, 1, "undo steps while playing, {what}");
+        assert!(points > 0, "Touch writes the drag, {what}");
+        assert_eq!(drag_the_kick_fader(separate, covered, false, false), (1, 0), "(undo steps, points) while stopped, {what}");
+        assert_eq!(drag_the_kick_fader(separate, covered, false, true), (2, 0), "the same for two drags in quick succession, {what}");
+    }
 }
 
 /// An export of tracks as a session holds what was last set in a plugin's own window, as a save does.

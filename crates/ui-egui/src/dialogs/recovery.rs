@@ -25,7 +25,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         aside = true;
         set_aside(ctx, aside_id, layer);
     }
-    let holds = !aside;
+    // Nor does it hold it while a file is dragged over the window: the Edit window takes no file from under a modal layer,
+    // so it would land at the edit selection instead of where it is let go.
+    let holds = !aside && ctx.input(|i| i.raw.hovered_files.is_empty());
     // Escape closes the question for now, as the window's close button does: the autosave stays for the next run.
     if holds && crate::framework::escape_pressed(ctx) {
         open = false;
