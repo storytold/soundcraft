@@ -1238,7 +1238,10 @@ impl Bounce {
                     if let Some(conversion) = &mut self.conversion {
                         self.block = conversion.finish();
                         self.consume_delivery()?;
-                        if self.done != self.source_frames || self.delivered_at != self.frames {
+                        let source_frames = self.source_frames.saturating_add(self.render.grown());
+                        let frames =
+                            soundcraft_dsp::offline::converted_len(source_frames as u64, self.session.sample_rate.hz(), self.sample_rate.hz());
+                        if self.done != source_frames || usize::try_from(frames).ok() != Some(self.delivered_at) {
                             return Err(bounce_error("resampler did not deliver the planned frame count"));
                         }
                     }

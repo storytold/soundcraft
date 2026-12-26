@@ -65,7 +65,10 @@ fn far_apart(a: &Engine, b: &Engine) -> bool {
 
 fn far_apart_in_blocks(a: &Engine, b: &Engine, block: usize) -> bool {
     let mix = |e: &Engine| {
-        let mix = soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block).concat();
+        let mut mix = soundcraft_mix::render_range(e.session(), Range::new(0, FRAMES as i64), block);
+        // It goes on past the range for a delay that went up on the way.
+        mix.iter_mut().for_each(|channel| channel.truncate(FRAMES));
+        let mix = mix.concat();
         assert!(mix.iter().all(|x| x.is_finite()), "a sample that is no number differs from nothing");
         mix
     };

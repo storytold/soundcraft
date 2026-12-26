@@ -3860,6 +3860,34 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
     }
 }
 
+/// The Compressor's lookahead goes up from nothing halfway, by its automation: from there on every track is held back
+/// by 240 samples, and the last click of the other one is still in the render, which goes on that much longer.
+#[test]
+fn a_render_goes_on_for_a_delay_that_goes_up_on_the_way() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let n = 8192;
+    let mut clicks = vec![0.0f32; n];
+    for at in [100, 8000] {
+        clicks[at] = 0.25;
+    }
+    s.pool.insert(SourceId(902), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clicks.clone(), clicks] })));
+    let other = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let cid = s.new_clip_id();
+    s.track_mut(other).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "clicks", SourceId(902), 0, 0, n as i64));
+    let slow = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let track = s.track_mut(slow).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new("compressor"));
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: "lookahead".into() });
+    lane.set_point(4095, 0.0);
+    lane.set_point(4096, 5.0);
+    track.automation.push(lane);
+    for block in [512, 1000] {
+        let out = render_range(&s, Range::new(0, n as i64), block);
+        assert_eq!((out[0].len(), impulse_at(&out[0])), (n + 240, vec![100, 8240]), "blocks of {block}");
+    }
+}
+
 /// A fader that opens only after the range ends doesn't make its track heard in the range, even when another
 /// track's latency makes the render run on past the range's end.
 #[test]

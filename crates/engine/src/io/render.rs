@@ -391,7 +391,9 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         render.audio
     })?;
     note_failed_plugins(failed, s, &slots);
-    if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
+    // Longer than the range when the delay of the plugins went up on the way: the end of the sound came that much later.
+    let rendered = audio.first().map_or(0, Vec::len);
+    if audio.len() != fmt.channels() || rendered < frames || audio.iter().any(|channel| channel.len() != rendered) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
     let name = format!("{}.cm", tr.name);
@@ -425,7 +427,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         ntr.mixer = Mixer { input, record_arm, input_monitor, trim_db, phase_invert, inserts, ..mixer };
         ntr.automation = automation;
         if let Some(pl) = ntr.playlist_mut() {
-            pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
+            pl.clips.push(Clip::audio(cid, name, src, 0, 0, rendered as i64));
         }
     }
     // What moves the other tracks of a group moves the new track in place of the old one, which is hidden now.

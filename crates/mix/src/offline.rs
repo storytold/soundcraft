@@ -78,8 +78,12 @@ pub struct RangeRender {
     tmp: Vec<Vec<f32>>,
     start: Samples,
     done: usize,
+    /// The range and the flush of the longest latency so far.
     total: usize,
+    /// The first block's latency, which is trimmed off the head.
     latency: usize,
+    /// How much longer than that the latency has been since.
+    grown: usize,
 }
 
 impl RangeRender {
@@ -99,7 +103,7 @@ impl RangeRender {
     pub fn tracks_heard(&self, s: &Session) -> std::collections::HashSet<TrackId> {
         let delivered = Range::new(
             self.start,
-            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency))).unwrap_or(i64::MAX)),
+            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency + self.grown))).unwrap_or(i64::MAX)),
         );
         self.eng.tracks_heard(s, self.bus, delivered)
     }
@@ -111,7 +115,13 @@ impl RangeRender {
         eng.set_offline(true);
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
-        RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
+        RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0, grown: 0 }
+    }
+
+    /// How many samples the render delivers past the range's length, so far: what tracks held back for a latency that
+    /// went up on the way still have to play.
+    pub fn grown(&self) -> usize {
+        self.grown
     }
 
     /// The engine, for tests that hand it fake hosted plugins.
@@ -184,13 +194,18 @@ impl RangeRender {
                 log::warn!("a plugin's latency kept changing on the first block; the render may not line up with the timeline");
             }
         }
+        let latency = match self.bus {
+            Some(b) => self.eng.bus_latency(b),
+            None => self.eng.latency,
+        };
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.
-            self.latency = match self.bus {
-                Some(b) => self.eng.bus_latency(b),
-                None => self.eng.latency,
-            };
-            self.total = self.total.saturating_add(self.latency);
+            self.latency = latency;
+            self.total = self.total.saturating_add(latency);
+        } else if let Some(more) = latency.checked_sub(self.latency + self.grown) {
+            // From this block on every track is held back that much further: go on until they are through.
+            self.grown += more;
+            self.total = self.total.saturating_add(more);
         }
         let skip = self.latency.saturating_sub(self.done).min(n);
         self.done += n;
