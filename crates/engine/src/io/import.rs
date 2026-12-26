@@ -113,7 +113,22 @@ impl RateError {
 /// `buf` converted to `rate`, unless it would then hold more than `limit` samples, be longer than
 /// the in-memory conversion gives ([`resample_cap`]: it would be cut short), or grow more than
 /// [`MAX_RATE_EXPANSION`]-fold: a file with a tiny sample rate grows by orders of magnitude.
-pub(crate) fn at_rate(mut buf: AudioBuffer, rate: u32, limit: usize) -> std::result::Result<AudioBuffer, RateError> {
+pub(crate) fn at_rate(buf: AudioBuffer, rate: u32, limit: usize) -> std::result::Result<AudioBuffer, RateError> {
+    converted(buf, rate, limit, soundcraft_dsp::offline::resample)
+}
+
+/// [`at_rate`] for an impulse response, whose direct sound keeps its level when the response opens with it
+/// ([`soundcraft_dsp::offline::resample_response`]).
+pub(crate) fn response_at_rate(buf: AudioBuffer, rate: u32, limit: usize) -> std::result::Result<AudioBuffer, RateError> {
+    converted(buf, rate, limit, soundcraft_dsp::offline::resample_response)
+}
+
+fn converted(
+    mut buf: AudioBuffer,
+    rate: u32,
+    limit: usize,
+    convert: fn(&[Vec<f32>], u32, u32) -> Vec<Vec<f32>>,
+) -> std::result::Result<AudioBuffer, RateError> {
     let from = buf.sample_rate.max(1);
     // widened integers: dividing first would truncate 128.86-fold down to 128
     if u64::from(rate) > u64::from(from) * u64::from(MAX_RATE_EXPANSION) {
@@ -123,7 +138,7 @@ pub(crate) fn at_rate(mut buf: AudioBuffer, rate: u32, limit: usize) -> std::res
         return Err(RateError::TooLarge);
     }
     if from != rate {
-        buf.channels = soundcraft_dsp::offline::resample(&buf.channels, from, rate);
+        buf.channels = convert(&buf.channels, from, rate);
         buf.sample_rate = rate;
     }
     Ok(buf)
