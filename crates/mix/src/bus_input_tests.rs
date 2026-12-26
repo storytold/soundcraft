@@ -220,6 +220,35 @@ fn a_recording_track_hears_the_bus_in_the_punch_and_its_clip_around_it() {
     }
 }
 
+/// Before the punch, the clip sets the clock of the folder even when the input bus is empty and a silent return
+/// also plays into the folder. With compensation off, only the clip is late.
+#[test]
+fn a_clip_before_the_punch_sets_the_folder_clock_even_when_the_input_bus_is_empty() {
+    let Setup { mut s, rec, source, .. } = setup();
+    s.edit.delay_compensation = false;
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    s.track_mut(source).unwrap().mixer.output = Route::None;
+    let group = s.add_bus("Group", ChannelFormat::Stereo);
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+    s.track_mut(folder).unwrap().mixer.input = Route::Bus(group);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.output = Route::Bus(group);
+    add_ramp(&mut s, rec, 0.5);
+    let mixer = &mut s.track_mut(rec).unwrap().mixer;
+    (mixer.record_arm, mixer.input_monitor) = (true, false);
+    mixer.inserts[0] = delay();
+    mixer.output = Route::Bus(group);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    (eng.recording, eng.punch) = (true, Some(Range::new(900, 1300)));
+    let mut out = vec![vec![0.0; 512]; 2];
+    for at in [0, 512] {
+        eng.render(&s, at, 512, &mut out);
+        let clip = &eng.meters[&rec];
+        assert!(clip.peak[0] > 0.1 && clip.late.fader > 0);
+        assert_eq!(eng.meters[&folder].late.fader, clip.late.fader, "block at {at}");
+    }
+}
+
 /// Commit prints what is on the track.
 #[test]
 fn committing_a_track_that_hears_a_bus_renders_its_clips() {

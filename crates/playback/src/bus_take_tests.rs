@@ -56,14 +56,7 @@ struct Pass {
 
 impl Pass {
     fn new(name: &str, s: &Session, bus: BusId, format: ChannelFormat) -> Pass {
-        let shared = Arc::new(Shared {
-            position: AtomicI64::new(0),
-            playing: AtomicBool::new(false),
-            speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
-            output_latency: Default::default(),
-            audition: Default::default(),
-        });
+        let shared = Shared::new();
         let (tx, rx) = channel();
         let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
         let input = InputRing::new(2, 48_000);

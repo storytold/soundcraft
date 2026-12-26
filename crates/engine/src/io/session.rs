@@ -42,7 +42,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
 
 /// The path from the session's folder `dir` of the saved file `src` has in there, if it has one. A
 /// take names its file by its full path until the next save.
-fn saved_here(src: &Source, dir: &Path) -> Option<String> {
+pub(super) fn saved_here(src: &Source, dir: &Path) -> Option<String> {
     if src.unsaved || linked(src) {
         return None;
     }
@@ -1015,13 +1015,74 @@ mod save_tests {
             let gone = crate::io::DiskGoes::after(0);
             assert!(e.execute("session.save", &json!({})).is_err());
             drop(gone);
+            assert!(e.is_dirty(), "the take is still to be written");
             let left = std::fs::File::options().write(true).open(&file).unwrap();
             left.set_len(left.metadata().unwrap().len() / 2).unwrap();
             e.execute("session.save", &json!({})).unwrap();
+            assert!(!e.is_dirty(), "a save settles it");
             let s = reopen(&path);
             let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
             assert_eq!(frames(&s), frames(&e), "streamed: {streamed}");
         }
+    }
+
+    /// The disk is full while a clip's missing file is written again, and the part written is removed: only
+    /// memory has the audio, also when the clip has another name than its file.
+    #[test]
+    fn a_song_whose_audio_found_no_room_counts_as_changed() {
+        for (streamed, renamed) in [(false, false), (true, false), (false, true)] {
+            let dir = Scratch::new(&format!("disk-full-{streamed}-{renamed}"));
+            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let mut e = with_take(0.5);
+            save_session(&mut e, &path).unwrap();
+            if renamed {
+                e.session_mut().sources[0].name = "Lead".into();
+                save_session(&mut e, &path).unwrap();
+            }
+            let id = e.session().sources[0].id;
+            let file = dir.0.join("Song").join(&e.session().sources[0].path);
+            let kept = dir.0.join("kept.wav");
+            std::fs::rename(&file, &kept).unwrap();
+            if streamed {
+                let _threshold = StreamThreshold::set(1);
+                e.session_mut().pool.insert(id, stream_file(&kept, 48_000, None).unwrap().unwrap());
+            }
+            e.mark_clean();
+            let full = crate::io::DiskGoes::full();
+            assert!(e.execute("session.save", &json!({})).is_err());
+            drop(full);
+            assert!(!file.exists() && e.is_dirty(), "streamed: {streamed}, renamed: {renamed}");
+            e.execute("session.save", &json!({})).unwrap();
+            assert!(!e.is_dirty(), "a save settles it");
+            let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+            assert_eq!(frames(&reopen(&path)), frames(&e));
+        }
+    }
+
+    /// The same for a song saved by its bare file name, which goes into the working folder. The test runs again in a
+    /// process of its own for that, as the working folder is the whole process's.
+    #[test]
+    fn a_song_saved_by_a_bare_name_counts_as_changed_when_its_audio_found_no_room() {
+        const CHILD: &str = "SOUNDCRAFT_TEST_BARE_NAME";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = Scratch::new("bare-name");
+            let test = "io::session::save_tests::a_song_saved_by_a_bare_name_counts_as_changed_when_its_audio_found_no_room";
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe).args([test, "--exact"]).env(CHILD, "1").current_dir(&dir.0).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let mut e = with_take(0.5);
+        e.execute("session.save_as", &json!({"path": "Song.scraft"})).unwrap();
+        std::fs::remove_file(&e.session().sources[0].path).unwrap();
+        let full = crate::io::DiskGoes::full();
+        assert!(e.execute("session.save", &json!({})).is_err());
+        drop(full);
+        assert!(e.is_dirty(), "only memory has the audio");
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(!e.is_dirty(), "a save settles it");
+        reopen("Song.scraft");
     }
 
     /// With the disk away, nothing tells that `vox.wav` and `Vox.wav` are one file on it.
@@ -1412,6 +1473,41 @@ mod save_tests {
         let r = Range::new(0, frames as i64);
         let bounce = crate::io::Bounce::new(e.session_arc(), &out, r, &craft_audio::EncodeOptions::default(), None, false, false).unwrap();
         let err = bounce.run().unwrap_err().to_string();
+        assert!(err.contains("could not be read"), "{err}");
+    }
+    /// The stem of a muted track is left out when its send plays nothing, but not when its audio can't be read.
+    #[test]
+    fn stems_fail_when_the_audio_of_a_muted_tracks_send_cannot_be_read() {
+        let dir = Scratch::new("stream-stems");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let end = frames as i64 - 5_000;
+        let r = Range::new(end - 1_024, end);
+        // Opened anew each time, so nothing of the take is in memory yet.
+        let open = || {
+            let mut e = reopen(&path);
+            let s = e.session_mut();
+            let verb = soundcraft_model::Route::Bus(s.add_bus("Verb", ChannelFormat::Stereo));
+            let ret = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+            s.track_mut(ret).unwrap().mixer.input = verb.clone();
+            let mut send = soundcraft_model::SendSlot::new(verb);
+            (send.pre_fader, send.level_db) = (true, 0.0);
+            let take = s.tracks.iter_mut().find(|t| !t.clips().is_empty()).unwrap();
+            take.mixer.mute = true;
+            take.mixer.sends[0] = Some(send);
+            e
+        };
+        let stems = |e: &Engine, name: &str| {
+            let out = dir.0.join(name);
+            std::fs::create_dir_all(&out).unwrap();
+            crate::io::bounce_stems(e, &out.to_string_lossy(), r, &craft_audio::EncodeOptions::default())
+        };
+        assert_eq!(stems(&open(), "whole").unwrap().len(), 1, "the send is heard");
+        let e = open();
+        let file = dir.0.join("Long").join(&e.session().sources[0].path);
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 16).unwrap();
+        let err = stems(&e, "cut").unwrap_err().to_string();
         assert!(err.contains("could not be read"), "{err}");
     }
     #[test]

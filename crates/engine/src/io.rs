@@ -33,34 +33,38 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+pub(crate) use import::RenderFolder;
+use import::soundtrack_name;
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes,
     prepare_movie, relink_videos,
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, stamp_at_rate};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
-use import::{place_soundtrack, prepare_movie_bytes};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
-    records_midi,
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeEvent, add_midi_recording, add_midi_recording_from,
+    midi_record_inputs, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
-pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
+pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, TakePlan, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder,
-    refused_takes, take_file_samples, take_header, take_into, take_part,
+    PlacedRecording, Recording, Take, TakePlan, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span, place_recording,
+    record_folder, refused_takes, take_file_samples, take_header, take_into, take_part,
 };
-pub(crate) use record::{place_recording_reporting, take_file, take_names};
+pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
-    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain,
-    render_limit, sanitize_name,
+    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
+    render_clip_gain, render_limit, sanitize_name,
 };
-pub(crate) use render::{missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio};
+pub(crate) use render::{
+    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins,
+    report_missing_audio, with_ending,
+};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
@@ -274,12 +278,25 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// Whether `folder` can be listed and holds a file or folder other than the lock publishing a take
+/// leaves there, even in the mount point of a drive that is away.
+pub(crate) fn folder_holds_other_files(folder: &Path) -> bool {
+    const PUBLISH_LOCK: &str = ".craft-bwf-pending-publish.lock";
+    std::fs::read_dir(folder).is_ok_and(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != PUBLISH_LOCK)))
+}
+
 /// Is there anything at `path` (a file, a folder, a link) inside the automation write root? A
 /// command about to write there asks this, not [`file_found`]: a file the read root hides is still
 /// written over. Outside the write root nothing is written, so nothing is probed.
 pub fn writable_entry_found(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     crate::file_access::check_write(path).is_ok() && std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Is there nothing at `path` any more (no file, folder or link)? False when that can't be told, as in a folder that
+/// can't be searched.
+pub(crate) fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Is there a folder at `path` the automation read root lets us see? Like [`file_found`], a path outside the root
@@ -293,21 +310,29 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
 /// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
 /// entries, is an error rather than a shorter list.
 pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    Ok(folder_contents(folder)?.0)
+}
+
+/// [`folder_files`], and the folders directly in `folder`. Links are neither.
+pub(crate) fn folder_contents(folder: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     crate::file_access::check_read(folder).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((files, folders)),
         Err(e) => return Err(err(e)),
     };
-    let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(err)?;
-        if entry.file_type().map_err(err)?.is_file() {
+        let kind = entry.file_type().map_err(err)?;
+        if kind.is_file() {
             files.push(entry.path());
+        } else if kind.is_dir() {
+            folders.push(entry.path());
         }
     }
-    Ok(files)
+    Ok((files, folders))
 }
 
 /// A search of folders for files: what it left out, and how many more entries it may look at.
@@ -475,6 +500,209 @@ pub(crate) fn mount_of(_: &Path) -> Option<PathBuf> {
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;
 
+/// Whether a file's content is kept online (OneDrive, iCloud), so reading it would download it.
+#[cfg(windows)]
+pub fn kept_online(m: &std::fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    std::os::windows::fs::MetadataExt::file_attributes(m) & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// Whether a file's content is kept online (OneDrive, iCloud), so reading it would download it.
+#[cfg(target_os = "macos")]
+pub fn kept_online(m: &std::fs::Metadata) -> bool {
+    const SF_DATALESS: u32 = 0x4000_0000;
+    std::os::macos::fs::MetadataExt::st_flags(m) & SF_DATALESS != 0
+}
+
+/// Whether a file's content is kept online, so reading it would download it: not known here.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn kept_online(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// An audio file to be listened to without importing it (`file.preview_audio`). Nothing of it is
+/// read before [`PreviewSource::decoder`], which can take long: some formats are read from end to
+/// end to tell their length.
+#[derive(Debug)]
+pub struct PreviewSource {
+    /// `None` until the decoder opens it.
+    file: Option<std::fs::File>,
+    path: PathBuf,
+    /// The largest file of a format that is read whole, in bytes.
+    most: u64,
+    /// Whether one kept online may be downloaded.
+    download: bool,
+}
+
+/// Why a preview that may not download leaves a file alone.
+#[cfg(not(target_arch = "wasm32"))]
+const LEFT_ONLINE: &str = "this file is kept online";
+#[cfg(not(target_arch = "wasm32"))]
+const TOO_LARGE: &str = "too large to look into";
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SOUND: &str = "no sound in this movie";
+/// What craft-audio says of a WAV or AIFF header that is wrong in itself, however much of the file it
+/// is shown. A chunk it says is missing may only be further in than was looked.
+#[cfg(not(target_arch = "wasm32"))]
+const WRONG_HEADER: [&str; 7] =
+    ["WAV declares", "bits per sample", "fmt chunk too short", "WAVE_FORMAT_EXTENSIBLE", "AIFF declares zero", "AIFF sample", "invalid sample rate"];
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreviewSource {
+    /// Opens the file at `path`, once the read roots allow it.
+    pub fn open(path: &Path) -> Result<PreviewSource> {
+        Ok(PreviewSource { file: Some(open_read(path)?), path: path.to_owned(), most: u64::MAX, download: true })
+    }
+
+    /// The file at `path`, not looked at before the decoder opens it on whatever thread asks for
+    /// that: a sleeping drive takes seconds to answer. The read roots in force there apply, so this
+    /// is not for a path automation named.
+    pub fn later(path: &Path) -> PreviewSource {
+        PreviewSource { file: None, path: path.to_owned(), most: u64::MAX, download: true }
+    }
+
+    /// Refuses the file if it is larger than `bytes` and not of a format read a block at a time
+    /// (WAV, AIFF), for what is only looked into and not worth the memory.
+    #[must_use]
+    pub fn at_most(self, bytes: u64) -> PreviewSource {
+        PreviewSource { most: bytes, ..self }
+    }
+
+    /// Refuses the file if it is kept online and `download` is false.
+    #[must_use]
+    pub fn downloading(self, download: bool) -> PreviewSource {
+        PreviewSource { download, ..self }
+    }
+
+    /// Whether `error`, from [`PreviewSource::decoder`], only says that the file was left online.
+    pub fn left_online(error: &str) -> bool {
+        error.ends_with(LEFT_ONLINE)
+    }
+
+    /// Whether `error`, from [`PreviewSource::decoder`], only says that the file is larger than
+    /// [`PreviewSource::at_most`] allows, or a movie without sound: nothing is wrong with it.
+    pub fn sound_file(error: &str) -> bool {
+        error.ends_with(TOO_LARGE) || error.ends_with(NO_SOUND)
+    }
+
+    pub fn downloads(&self) -> bool {
+        self.download
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file's headers. Returns its audio, from the start, and the speakers its channels
+    /// are for: those of the track an import would make. Reading fails once `wanted` says no.
+    pub fn decoder(
+        self,
+        wanted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> std::result::Result<(craft_audio::Decoder<'static>, soundcraft_model::ChannelFormat), String> {
+        let ext = self.path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+        let left_online = || format!("{}: {LEFT_ONLINE}", self.path.display());
+        let file = match self.file {
+            Some(file) => file,
+            None => {
+                // Not even opened where its name says it is online, which is asked only where it may be read.
+                let may_look = || crate::file_access::check_read(&self.path).is_ok();
+                if !self.download && may_look() && std::fs::metadata(&self.path).is_ok_and(|m| kept_online(&m)) {
+                    return Err(left_online());
+                }
+                open_read(&self.path).map_err(|e| e.to_string())?
+            }
+        };
+        // What is read is what was opened: a sync client may have put another file under the name since.
+        if !self.download && file.metadata().is_ok_and(|m| kept_online(&m)) {
+            return Err(left_online());
+        }
+        // The others may have to be held in memory whole only to be opened.
+        let in_blocks = matches!(ext.as_deref(), Some("wav" | "wave" | "bwf" | "rf64" | "aif" | "aiff" | "aifc"));
+        let large = craft_audio::ByteSource::len(&file) > self.most;
+        let too_large = || format!("{}: {TOO_LARGE}", self.path.display());
+        if large && !in_blocks {
+            return Err(too_large());
+        }
+        let source = std::sync::Arc::new(WhileWanted { file, wanted });
+        let mut form = [0; 12];
+        // (a file too short for it is not large; where it can't be read, opening the file says why)
+        let _ = craft_audio::ByteSource::read_at(&*source, 0, &mut form);
+        let aiff = form.starts_with(b"FORM");
+        if large && !(aiff && form.ends_with(b"AIFF")) {
+            // Compressed samples (ADPCM, A-law) are read whole in these formats too, plain AIFF aside: the header tells.
+            let start = FileStart(std::sync::Arc::clone(&source));
+            let plays = craft_audio::Decoder::open(start, ext.as_deref(), &craft_audio::DecodeOptions::default());
+            match plays.map(|dec| dec.info().codec == craft_audio::CodecId::Pcm) {
+                Ok(true) => {}
+                Ok(false) => return Err(too_large()),
+                // An AIFF-C may have its header at the end, and a WAV long chunks before the one that tells.
+                Err(e) if (aiff || form.ends_with(b"WAVE")) && !WRONG_HEADER.iter().any(|w| e.to_string().contains(w)) => {
+                    return Err(too_large());
+                }
+                Err(e) => return Err(format!("{}: {e}", self.path.display())),
+            }
+        }
+        // A movie says in its header that it has no sound; the decoder would read all of it to find out.
+        let movie = matches!(ext.as_deref(), Some("mov" | "mp4" | "mkv" | "webm"));
+        if movie {
+            // A damaged one was read whole to learn that, so once is enough.
+            let tracks = craft_audio::tracks_of(std::sync::Arc::clone(&source), ext.as_deref());
+            if tracks.map_err(|e| format!("{}: {e}", self.path.display()))?.is_empty() {
+                return Err(format!("{}: {NO_SOUND}", self.path.display()));
+            }
+        }
+        let dec = craft_audio::Decoder::open(source, ext.as_deref(), &craft_audio::DecodeOptions::default())
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let format = import::new_track_format(usize::from(dec.info().channels));
+        Ok((dec, format))
+    }
+}
+
+/// A file that can be read only while `wanted` says yes, so reading a long one can be given up.
+#[cfg(not(target_arch = "wasm32"))]
+struct WhileWanted<F> {
+    file: std::fs::File,
+    wanted: F,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<F: Fn() -> bool> craft_audio::ByteSource for WhileWanted<F> {
+    fn len(&self) -> u64 {
+        craft_audio::ByteSource::len(&self.file)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        // Some formats are read whole in one call.
+        const PIECE: usize = 1 << 20;
+        let mut at = offset;
+        for piece in buf.chunks_mut(PIECE) {
+            if !(self.wanted)() {
+                return Err(std::io::Error::other("no longer wanted"));
+            }
+            self.file.read_at(at, piece)?;
+            at += piece.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The first part of a file, as if there were no more: enough for its header.
+struct FileStart<S>(std::sync::Arc<S>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: craft_audio::ByteSource> craft_audio::ByteSource for FileStart<S> {
+    fn len(&self) -> u64 {
+        self.0.len().min(16 << 20)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a
 /// time. Only a regular file qualifies, as for [`read_file`]: the type is checked before the open
@@ -616,29 +844,21 @@ pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
     std::fs::rename(from, to).map_err(|err| EngineError::Io(format!("{}: {err}", from.display())))
 }
 
-/// Write `bytes` to the file at `path`, inside the automation write root when there is one.
-pub(crate) fn write_path(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
-    let path = path.as_ref();
-    crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    std::fs::write(path, bytes).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
-}
-
-/// Import a movie: a Video track clip spanning the picture (the movie is referenced by `path`,
-/// never copied) plus its audio on a new audio track when it has a usable audio stream. Fails
-/// only when the file has neither a readable picture nor audio.
-pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples) -> Result<Value> {
-    let rate = e.session().sample_rate.hz();
-    place_movie(e, path, prepare_movie_bytes(path, bytes, rate), at)
-}
-
-/// Place a movie prepared for this session's rate ([`prepare_movie`]) as [`import_video_bytes`] does.
+/// Place a movie prepared for this session's rate ([`prepare_movie`]): a Video track clip spanning
+/// the picture (the movie is referenced by `path`, never copied) plus its audio on a new audio
+/// track when it has a usable audio stream. Fails only when the file has neither a readable picture
+/// nor audio.
 pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: Samples) -> Result<Value> {
     let stem = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or("Video").to_string();
     // Nothing is placed for a file with neither picture nor audio.
     if let (Err(verr), Err(aerr)) = (&movie.picture, &movie.audio) {
         return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})")));
     }
-    let audio = movie.audio.and_then(|(info, audio)| place_soundtrack(e, path, &info, audio, at));
+    // Nothing after this fails, so a file the soundtrack was converted to is kept as soon as its clip is placed.
+    let audio = movie.audio.and_then(|d| place_decoded(e, &soundtrack_name(path), d, Some(path), None, at)).map(|(placed, file)| {
+        file.keep();
+        placed
+    });
     let info = match (movie.picture, &audio) {
         (Ok(info), _) => info,
         (Err(verr), Ok(a)) => {
@@ -1465,6 +1685,129 @@ fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> st
 mod bounce_publication_tests {
     use super::*;
 
+    /// A group that can't be kept only matters when it could do something the others can't.
+    #[test]
+    fn a_group_with_no_more_access_than_others_may_be_dropped() {
+        assert!(!group_has_more_than_others(0o644));
+        assert!(!group_has_more_than_others(0o600));
+        assert!(!group_has_more_than_others(0o666));
+        assert!(group_has_more_than_others(0o664));
+        assert!(group_has_more_than_others(0o640));
+        assert!(group_has_more_than_others(0o660));
+    }
+    /// A file of another account that is replaced keeps that account as its owner where the exporting
+    /// account may give files away. Only such an account (root) can make one to test with.
+    #[test]
+    fn replacing_another_accounts_file_keeps_its_owner_where_it_can() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder made here is this account's.
+        if std::fs::metadata(tmp.path()).unwrap().uid() != 0 {
+            return;
+        }
+        let path = tmp.path().join("theirs.scgrp");
+        std::fs::write(&path, b"old group").unwrap();
+        std::os::unix::fs::chown(&path, Some(65534), Some(65534)).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        let result = write_file(path.to_str().unwrap(), b"new");
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((after.uid(), after.gid()), (65534, 65534));
+        if result.is_err() {
+            assert_eq!(std::fs::read(&path).unwrap(), b"old group");
+            assert_eq!(after.ino(), before.ino());
+        } else {
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        }
+    }
+
+    /// A copy beside a file that belongs to another account is not one this account's save kept: it
+    /// is refused and left as it is, as is the file. Only root can give the copy to another account.
+    #[test]
+    fn a_saving_copy_of_another_account_is_refused_and_left() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder made here is this account's.
+        if std::fs::metadata(tmp.path()).unwrap().uid() != 0 {
+            return;
+        }
+        let path = tmp.path().join("drums.scgrp");
+        std::fs::write(&path, "the old").unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        let record = encode_saving_copy(m.dev(), m.ino(), b"the old group", b"a new group");
+        let backup = saving_backup(&path);
+        std::fs::write(&backup, &record).unwrap();
+        check_in_place_target(&path).unwrap();
+        std::os::unix::fs::chown(&backup, Some(65534), Some(65534)).unwrap();
+        assert!(check_in_place_target(&path).is_err());
+        assert!(recover_interrupted_save(path.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&backup).unwrap(), record);
+        assert_eq!(std::fs::read(&path).unwrap(), b"the old");
+    }
+
+    /// An export that writes other files first learns beforehand what the in-place writer refuses:
+    /// a file it may not read, a copy beside it that is no copy of a save. Nothing is changed.
+    #[test]
+    fn the_in_place_check_refuses_what_the_writer_refuses_and_changes_nothing() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("drums.scgrp");
+        std::fs::write(&path, "the old group").unwrap();
+        check_in_place_target(&path).unwrap();
+        let backup = saving_backup(&path);
+        // A copy that is whole is no reason to refuse; it stays for the save to settle.
+        let m = std::fs::metadata(&path).unwrap();
+        let record = encode_saving_copy(m.dev(), m.ino(), b"the old group", b"a new group");
+        std::fs::write(&backup, &record).unwrap();
+        check_in_place_target(&path).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), record);
+        // A file of the user's under that name, a folder, or a second name of the copy.
+        std::fs::write(&backup, "mine").unwrap();
+        assert!(check_in_place_target(&path).is_err());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"mine");
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(check_in_place_target(&path).is_err());
+        std::fs::remove_dir(&backup).unwrap();
+        std::fs::write(dir.join("other"), &record).unwrap();
+        std::fs::hard_link(dir.join("other"), &backup).unwrap();
+        assert!(check_in_place_target(&path).is_err());
+        std::fs::remove_file(&backup).unwrap();
+        // A copy that others may write is not the private one a save kept, unless they may write the file
+        // too, as on a volume that reports one mode for every file.
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(&path, 0o600);
+        std::fs::write(&backup, &record).unwrap();
+        for others in [0o620, 0o602] {
+            mode(&backup, others);
+            assert!(check_in_place_target(&path).is_err());
+            assert!(recover_interrupted_save(&path).is_err());
+        }
+        assert_eq!(std::fs::read(&backup).unwrap(), record);
+        mode(&path, 0o666);
+        mode(&backup, 0o666);
+        check_in_place_target(&path).unwrap();
+        std::fs::remove_file(&backup).unwrap();
+        // Written but not read: the writer opens the file for both.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::File::open(&path).is_err() {
+            assert!(check_in_place_target(&path).is_err());
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the old group");
+    }
+
+    /// Asking beforehand whether a file can be replaced leaves it as it was, with nothing beside it.
+    #[test]
+    fn the_export_check_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("drums.scgrp");
+        std::fs::write(&path, "the old group").unwrap();
+        check_export_target(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the old group");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn fallback_only_for_unsupported_no_replace_operation() {
         use rustix::io::Errno;
@@ -1698,6 +2041,51 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
 
 /// Command ID for bulk file export, shared by non-UI dispatchers.
 pub const BOUNCE_STEMS_ID: &str = "file.bounce_stems";
+/// Whether the mix may still play a send of the muted track `t` from `start` on: one before the fader that is on at
+/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. Only a
+/// first look, before [`plays_sound`]: the two may never be so at the same time, or only after what is bounced.
+fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples) -> bool {
+    use soundcraft_model::{AutoParam, Route};
+    let lane = |param| t.lane(&param).filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty());
+    t.mixer.sends.iter().zip(0u8..).any(|(send, slot)| {
+        let Some(send) = send.as_ref().filter(|send| send.pre_fader) else { return false };
+        let Route::Bus(bus) = send.target else { return false };
+        // The mixer doesn't follow a send's mute automation from or to an ambisonic format.
+        let ambisonic = t.format.is_ambisonic() || s.bus(bus).is_some_and(|b| b.format.is_ambisonic());
+        let mute = lane(AutoParam::SendMute(slot)).filter(|_| !ambisonic);
+        let level = lane(AutoParam::SendLevel(slot));
+        // Between two points a mute stays as it is and a level only rises or falls: the start and the points after it
+        // show all there is.
+        let ever = |l: &soundcraft_model::AutomationLane, base: f32, is: fn(f32) -> bool| {
+            is(l.value_at(start, base)) || l.points.iter().any(|p| p.at >= start && is(p.value))
+        };
+        let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
+        let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
+        mute.map_or(!send.mute, |l| ever(l, 0.0, |v| v < 0.5))
+            && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
+            && s.tracks.iter().any(heard)
+    })
+}
+
+/// Whether the main mix of `s` plays anything at all over `r`. Renders it up to the first sound. A part that can't be
+/// read plays as silence, so silence with a failed read is an error, which names `stem`. Silence for want of a missing
+/// file or of a plugin that dropped out is noted in `out`, as there is no stem to name them with.
+fn plays_sound(s: &Session, r: Range, stem: &str, out: &mut Stems) -> Result<bool> {
+    let before = soundcraft_mix::read_failures_by_source(s);
+    let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+    while let Some((block, n)) = render.next_block(s) {
+        if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+            return Ok(true);
+        }
+    }
+    if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
+        return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
+    }
+    note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
+    out.missing_audio.extend(missing_audio(s, &render.tracks_heard(s), r));
+    Ok(false)
+}
+
 /// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
 /// there is no such file. Compare two right away: some disks give a file a new number after a while.
 #[cfg(unix)]
@@ -1712,7 +2100,8 @@ fn file_id(path: &Path) -> Option<PathBuf> {
 }
 
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
-/// into `dir`. Returns the written paths.
+/// into `dir`. A muted track gets one only when the mix still plays its pre-fader sends, holding
+/// just those. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
     bounce_stems_with(e, dir, r, opts, false).map(|stems| stems.files)
 }
@@ -1737,18 +2126,26 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     let ext = opts.format.extension();
     let mut out = Stems::default();
     let mut written: Vec<PathBuf> = Vec::new();
-    let stems: Vec<(TrackId, String)> = s
+    let stems: Vec<(TrackId, String, bool)> = s
         .tracks
         .iter()
-        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive && !t.mixer.mute)
-        .map(|t| (t.id, t.name.clone()))
+        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive)
+        .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start))
+        .map(|t| (t.id, t.name.clone(), t.mixer.mute))
         .collect();
-    for (id, name) in stems {
+    for (id, name, muted) in stems {
         let mut solo = s.clone();
+        let behind = soundcraft_mix::returns_behind(s, id, r);
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
-            t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+            // A solo reaches only the first aux behind a track. The ones after it belong to the stem, too.
+            t.mixer.solo_safe = behind.contains(&t.id) || t.mixer.solo_safe && matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+            // Nor does a bus as their input keep them: only an aux or folder plays it, but the solo would let the
+            // track's own clips through.
+            if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
+                t.mixer.input = soundcraft_model::Route::None;
+            }
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
         // send would put its signal into this stem through a shared return. Clearing the
@@ -1770,8 +2167,11 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
-        let name = render::stem_name(&s.name, &name);
-        let mut path = Path::new(dir).join(format!("{name}.{ext}"));
+        if muted && !plays_sound(&solo, r, &name, &mut out)? {
+            continue;
+        }
+        let file = |k: u32| Path::new(dir).join(render::stem_name(&s.name, &name, &render::numbered(k, ext)));
+        let mut path = file(1);
         // Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
         // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
         // earlier bounce are replaced.
@@ -1789,7 +2189,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             if !taken {
                 break;
             }
-            path = Path::new(dir).join(format!("{name}-{k}.{ext}"));
+            path = file(k);
             k = k.saturating_add(1);
         }
         // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
@@ -1884,20 +2284,21 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opt
     Ok((written, clipped))
 }
 
-/// The files an export has named so far, and for each name the suffix to try next, so a run of
-/// same-named clips doesn't count up from 2 again for every clip.
+/// The files an export has named so far, and for each first choice of a file the suffix to try next, so a run of
+/// same-named clips, or of long names that are cut to the same one, doesn't count up from 2 again for every clip.
 #[derive(Default)]
 struct ClipNames {
     taken: std::collections::HashSet<PathBuf>,
-    next: std::collections::HashMap<String, u32>,
+    next: std::collections::HashMap<PathBuf, u32>,
 }
 
 /// The first of `<stem>.<ext>`, `<stem>-2.<ext>`, … in `dir` that is neither `on_disk` nor already
 /// named by this export, recorded in `names`: the browser has no disk to look at, so same-named
 /// clips are kept apart by `names`.
 fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: impl Fn(&Path) -> bool) -> Result<PathBuf> {
-    let file = |k: u32| Path::new(dir).join(if k < 2 { format!("{stem}.{ext}") } else { format!("{stem}-{k}.{ext}") });
-    let mut k = names.next.get(stem).copied().unwrap_or(1);
+    let file = |k: u32| Path::new(dir).join(with_ending(stem, &render::numbered(k, ext)));
+    let first = file(1);
+    let mut k = names.next.get(&first).copied().unwrap_or(1);
     let mut path = file(k);
     while on_disk(&path) || names.taken.contains(&path) {
         k = k.saturating_add(1);
@@ -1906,7 +2307,7 @@ fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: i
         }
         path = file(k);
     }
-    names.next.insert(stem.to_owned(), k.saturating_add(1));
+    names.next.insert(first, k.saturating_add(1));
     names.taken.insert(path.clone());
     Ok(path)
 }
@@ -1916,7 +2317,7 @@ type NewFiles = std::collections::HashMap<String, NewFile>;
 
 /// The audio written to a file, and the sources it was written for.
 struct NewFile {
-    /// False when writing it failed partway and it couldn't be removed.
+    /// False when the file couldn't be written whole, whether or not a part of it is still there.
     whole: bool,
     audio: Arc<SourceAudio>,
     sources: Vec<soundcraft_model::SourceId>,
@@ -1924,7 +2325,8 @@ struct NewFile {
 
 /// Write `session` to `path`; returns the session with updated media paths, the number of audio
 /// files written and the final path. `given` gets each audio file as it is made, also one that could
-/// be neither finished nor removed, so a save that fails tells which names it used.
+/// be neither finished nor removed, so a save that fails tells which names it used. It also gets the files
+/// that went away and couldn't be written again.
 fn write_session(session: &Session, path: &str, overwrite: bool, given: &mut NewFiles) -> Result<(Session, usize, PathBuf)> {
     write_session_at(session, session_file(path), overwrite, given)
 }
@@ -1937,6 +2339,8 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
     check_replaceable(&p)?;
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio_dir = dir.join("Audio Files");
+    // Takes and long renders are stored absolute, whichever way the session's own path is given.
+    let full_audio_dir = std::path::absolute(&audio_dir).unwrap_or_else(|_| audio_dir.clone());
     let mut s = session.clone();
     let from = s.folder.clone();
     let same_dir = from.as_deref().is_some_and(|f| same_path(f, &dir));
@@ -1984,7 +2388,8 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
         if exists_rel && !src.unsaved && !shared {
             continue;
         }
-        let in_folder = Path::new(&src.path).strip_prefix(&audio_dir).ok().and_then(Path::to_str).map(str::to_string);
+        let at = Path::new(&src.path);
+        let in_folder = at.strip_prefix(&audio_dir).or_else(|_| at.strip_prefix(&full_audio_dir)).ok().and_then(Path::to_str).map(str::to_string);
         if let Some(f) = in_folder.filter(|_| !src.unsaved && file_found(&src.path)) {
             src.path = format!("Audio Files/{f}");
             continue;
@@ -2012,7 +2417,8 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
             // (With only an automation write root, `file_found` cannot read an existing file, so each save
             // writes a new numbered WAV: reuse never reads a file the roots do not allow, which keeps a save
             // from revealing whether an unreadable file matches the audio.)
-            stem = format!("{stem}_{}", src.id.0);
+            // The id stays whole in front of the number a name in use gets.
+            stem = format!("{}_{}", fit_name(&stem, &format!("_{}_9999.wav", src.id.0)), src.id.0);
             if file_found(audio_dir.join(format!("{stem}.wav"))) {
                 src.path = format!("Audio Files/{stem}.wav");
                 src.unsaved = false;
@@ -2055,23 +2461,36 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         let named = |name: &str| names.get(&fold_case(name)).is_some_and(|by| by.iter().any(|i| !sources.contains(i)));
-        make_dir(&audio_dir)?;
         let ids: Vec<_> = sources.iter().filter_map(|&i| s.sources.get(i)).map(|src| src.id).collect();
         let mut made = |name: &str, whole: bool| {
             given.insert(format!("Audio Files/{name}"), NewFile { whole, audio: Arc::clone(audio), sources: ids.clone() });
         };
-        let (name, new) = match soundcraft_mix::streamed(audio) {
-            // A take played from disk (a long import, a long recording) can be larger than memory:
-            // it is copied a block at a time instead of decoded whole.
-            #[cfg(not(target_arch = "wasm32"))]
-            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), &named, &mut made)?,
-            _ => {
-                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-                let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-                let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-                store_wav(&audio_dir, stem, &bytes, &named, &mut made)?
+        let mut store = || {
+            make_dir(&audio_dir)?;
+            match soundcraft_mix::streamed(audio) {
+                // A take played from disk (a long import, a long recording) can be larger than memory:
+                // it is copied a block at a time instead of decoded whole.
+                #[cfg(not(target_arch = "wasm32"))]
+                Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz(), &named, &mut made),
+                _ => {
+                    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+                    let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+                    let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
+                    store_wav(&audio_dir, stem, &bytes, &named, &mut made)
+                }
             }
         };
+        let (name, new) = store().inspect_err(|_| {
+            // With the session's whole folder away, its files come back with it. The empty folder of a bare
+            // file name is the working folder, which is there.
+            if !dir.as_os_str().is_empty() && crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
+                return;
+            }
+            // Its own file went away while the session was open, so for now only memory has this audio.
+            for path in sources.iter().filter_map(|&i| session::saved_here(session.sources.get(i)?, &dir)) {
+                given.insert(path, NewFile { whole: false, audio: Arc::clone(audio), sources: ids.clone() });
+            }
+        })?;
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -2399,6 +2818,11 @@ pub(crate) fn same_save_destination(open: &Path, destination: &Path) -> bool {
     same_path(open, destination) || matches!((resolved(open), resolved(destination)), (Some(a), Some(b)) if a == b)
 }
 
+/// The names a session's audio called `stem` may be stored under, by number: `<stem>.wav`, `<stem>_01.wav`, …
+fn stored_name(stem: &str, k: u32) -> String {
+    with_ending(stem, &if k == 0 { ".wav".into() } else { format!("_{k:02}.wav") })
+}
+
 /// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
 /// written. A name that is `named` by other audio isn't free while its file is missing. `made` gets the
@@ -2414,7 +2838,7 @@ pub(crate) fn store_wav(
 ) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
-        let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+        let name = stored_name(stem, k);
         let path = dir.join(&name);
         if named(&name) && std::fs::symlink_metadata(&path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
             continue;
@@ -2423,7 +2847,7 @@ pub(crate) fn store_wav(
             Ok(mut f) => {
                 let done = f.write_all(bytes).and_then(|()| f.sync_all());
                 #[cfg(test)]
-                let done = done.and_then(|()| disk_still_there());
+                let done = done.and_then(|()| disk_takes_a_file());
                 if let Err(err) = done {
                     if remove_unfinished(&path).is_err() {
                         made(&name, false);
@@ -2469,7 +2893,7 @@ fn store_streamed(
     named: &dyn Fn(&str) -> bool,
     made: &mut dyn FnMut(&str, bool),
 ) -> Result<(String, bool)> {
-    let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+    let name = |k: u32| stored_name(stem, k);
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
     // gives that spelling: every entry that is one of the take's names, its case ignored, is
@@ -2525,7 +2949,7 @@ fn store_streamed(
         STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
         let done = write_streamed(f, st, rate);
         #[cfg(test)]
-        let done = done.and_then(|()| disk_still_there().map_err(|err| err.to_string()));
+        let done = done.and_then(|()| disk_takes_a_file().map_err(|err| err.to_string()));
         if let Err(err) = done {
             if remove_unfinished(&path).is_err() {
                 made(&name(k), false);
@@ -2598,6 +3022,8 @@ thread_local! {
     static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many more audio files saves on this thread finish before the disk goes away ([`DiskGoes`]).
     static DISK_GOES_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The disk is there, without room for another file ([`DiskGoes::full`]).
+    static DISK_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
     static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Names [`store_streamed`] on this thread leaves out of a folder's listing.
@@ -2615,13 +3041,25 @@ impl DiskGoes {
         DISK_GOES_AFTER.with(|n| n.set(Some(files)));
         DiskGoes
     }
+
+    /// It stays, with no room left: a file breaks off, and its part can be removed.
+    pub(crate) fn full() -> DiskGoes {
+        DISK_FULL.with(|full| full.set(true));
+        DiskGoes
+    }
 }
 
 #[cfg(test)]
 impl Drop for DiskGoes {
     fn drop(&mut self) {
         DISK_GOES_AFTER.with(|n| n.set(None));
+        DISK_FULL.with(|full| full.set(false));
     }
+}
+
+#[cfg(test)]
+fn disk_takes_a_file() -> std::io::Result<()> {
+    if DISK_FULL.with(std::cell::Cell::get) { Err(std::io::ErrorKind::StorageFull.into()) } else { disk_still_there() }
 }
 
 #[cfg(test)]
@@ -2909,7 +3347,9 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// without sharing deletion blocks the export (the old file stays), where writing in place only
 /// needed write sharing. The old file is moved aside for the swap and then removed; if a program
 /// holds that copy open, the export has still succeeded and the copy stays beside it under a
-/// `.part` name.
+/// `.part` name. The swap also needs leave to change the old file's access list. Where that is
+/// missing, as in a shared folder that only lets people change files, the file is written where it
+/// is ([`write_over`]), with its old contents kept beside it meanwhile.
 ///
 /// Bounces and session templates do not come here: they have their own replacement
 /// ([`replace_with`]), which also leaves the old file whole when a write fails.
@@ -2919,6 +3359,55 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         let name = Path::new(path).file_name().and_then(OsStr::to_str).filter(|n| !n.is_empty()).unwrap_or("Untitled");
         return deliver(name, bytes).map_err(EngineError::Io);
     }
+    let (path, metadata) = export_target(path)?;
+    replace_resolved(&path, metadata.as_ref(), bytes, false, std::io::Write::write_all)
+}
+
+/// Whether [`write_file`] could write to `path` now, for an export that writes other files first: refused here, it
+/// leaves none of them behind. Leaves `path` as it is, and nothing beside it.
+pub(crate) fn check_export_target(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    let (path, replaced) = export_target(path)?;
+    if replaced.is_some() {
+        // Where a file is replaced in place, what that refuses is checked: it needs the file open for
+        // reading and writing, and a copy an interrupted save left beside it to be one that save kept.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        check_in_place_target(&path)?;
+        #[cfg(not(all(unix, not(target_os = "linux"))))]
+        let held = Held::open(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+        // Linux puts a new file in its place, which must be able to take what the old one has. That is tried
+        // on one, made as the writer makes its own and removed again: whether an owner, group or access list
+        // can be given depends on the folder and the volume as much as on the account.
+        #[cfg(target_os = "linux")]
+        {
+            let (tmp, new) = new_beside(&path)?;
+            let kept = keep_permissions(&new, &path, Some(&held));
+            drop(new);
+            let _ = std::fs::remove_file(&tmp);
+            kept.map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+        }
+        #[cfg(not(unix))]
+        let _ = held;
+    }
+    Ok(())
+}
+
+/// Why [`keep_permissions`] refuses to replace a file whose group it can't keep.
+#[cfg(unix)]
+const GROUP_NOT_KEPT: &str = "the file's group can't be kept, and the old group had more access to it than everyone else";
+
+/// Whether the group bits of `mode` let the group do something the others bits don't. Such a group
+/// can't be dropped or swapped for another without locking someone out or letting someone in; one
+/// with no more than everyone has can: the same mode under another group grants it nothing extra.
+#[cfg(unix)]
+fn group_has_more_than_others(mode: u32) -> bool {
+    (mode >> 3) & 0o7 & !(mode & 0o7) != 0
+}
+
+/// The file [`write_file`] writes for `path`, with its links followed, and what is there now.
+fn export_target(path: &str) -> Result<(PathBuf, Option<std::fs::Metadata>)> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     // Follow existing symlinks, and refuse dangling links even without automation roots.
     let named = Path::new(path);
@@ -2944,15 +3433,16 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     if metadata.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(EngineError::Io(format!("{}: {}", path.display(), std::io::Error::from(std::io::ErrorKind::PermissionDenied))));
     }
-    replace_resolved(&path, metadata.as_ref(), bytes, false, std::io::Write::write_all)
+    Ok((path, metadata))
 }
 
 /// [`write_file`] for a small document that must never be left half written: the bytes go to a
 /// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
 /// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
-/// is refused. A file it replaces keeps its permissions: on Unix its group and mode (a new file is
+/// is refused. A file it replaces keeps its permissions: on Unix its owner, group and mode (a new file is
 /// created private), and on Linux its access control list and security label; on Windows its
-/// access list and attributes. If they can't be kept, the old file stays. Other Unix systems keep
+/// access list and attributes, which there may mean writing it where it is ([`write_over`]).
+/// If they can't be kept, the old file stays. Other Unix systems keep
 /// access lists where no safe interface reaches them, so there a file is replaced in place by
 /// [`write_in_place`], which keeps it the same file.
 pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
@@ -3011,10 +3501,24 @@ fn replace_resolved(
     if replaced.is_none() {
         discard_saving_copy(file)?;
     }
+    let (tmp, mut f) = new_beside(file)?;
+    // If the old file's permissions can't be given to the new one, the old file is kept.
+    let kept = keep_permissions(&f, file, held.as_ref());
+    let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
+    drop(f);
+    let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
+    swap_in(&tmp, file, written, held.as_ref(), |file| write(file, bytes))?;
+    // The file a copy beside it guarded has just been replaced by another. The new file is in place, so a
+    // copy that can't be removed doesn't make this save a failure; a later save or load settles it.
+    let _ = discard_saving_copy(file);
+    Ok(())
+}
+
+/// Makes the file that is written beside `file` to take its place, under the first of [`temp_names`]
+/// nothing holds yet: an entry already there, even a link, is never opened or removed.
+fn new_beside(file: &Path) -> Result<(PathBuf, std::fs::File)> {
     for tmp in temp_names(file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
-        // Only a name nothing holds yet is used; an entry already there, even a link, is never
-        // opened or removed. Only the file this save made is cleaned up.
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         // The file being replaced may be private: the new one starts private and only takes the
@@ -3025,21 +3529,11 @@ fn replace_resolved(
         // is written.
         #[cfg(windows)]
         std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
-        let mut f = match options.open(&tmp) {
-            Ok(f) => f,
-            Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => continue,
+        match options.open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => {}
             Err(err) => return Err(EngineError::Io(format!("{}: {err}", tmp.display()))),
-        };
-        // If the old file's permissions can't be given to the new one, the old file is kept.
-        let kept = keep_permissions(&f, file, held.as_ref());
-        let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
-        drop(f);
-        let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
-        swap_in(&tmp, file, written, replaced.is_some())?;
-        // The file a copy beside it guarded has just been replaced by another. The new file is in place, so a
-        // copy that can't be removed doesn't make this save a failure; a later save or load settles it.
-        let _ = discard_saving_copy(file);
-        return Ok(());
+        }
     }
     Err(EngineError::Io(format!("{}: no free name to write the new file through", file.display())))
 }
@@ -3149,12 +3643,21 @@ impl Held {
 
 /// Puts the `written` file `tmp` in place of `file`. On Windows a file being replaced is swapped
 /// with `ReplaceFile`, which gives the new file the old one's access list and attributes; a plain
-/// rename would give it the folder's.
+/// rename would give it the folder's. `ReplaceFile` opens the old file with `WRITE_DAC` for that,
+/// so it is refused where this user may write the file but not change who may. Its flag to go on
+/// without (`REPLACEFILE_IGNORE_ACL_ERRORS`) would lose the old list, so there `write` puts the new
+/// bytes in the old file itself ([`write_over`]). `held` is the file being replaced, if there is one.
 #[cfg(windows)]
-fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, replacing: bool) -> Result<()> {
-    if !replacing {
+fn swap_in(
+    tmp: &Path,
+    file: &Path,
+    written: std::io::Result<()>,
+    held: Option<&Held>,
+    write: impl Fn(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let Some(held) = held else {
         return replace_with(tmp, file, written);
-    }
+    };
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
     if let Err(err) = written {
         let _ = std::fs::remove_file(tmp);
@@ -3167,7 +3670,18 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, replacing: boo
         return Err(failed(&"no free name to keep the old file under"));
     };
     if let Err(err) = swap_files(file, tmp, &backup) {
-        settle_failed_swap(file, tmp, &backup);
+        // "Access is denied" comes before anything is moved, so the old file has its name. Any other
+        // failure (a program that holds the file open, say) is no reason to write into it.
+        let untouched = std::fs::symlink_metadata(file).is_ok() && std::fs::symlink_metadata(&backup).is_err();
+        let new_file_left = settle_failed_swap(file, tmp, &backup);
+        if err.kind() == std::io::ErrorKind::PermissionDenied && untouched {
+            // Where files can't be removed, writing on would leave the new file and the copy of the
+            // old contents beside the target with every export: refuse before the file is touched.
+            if let Err(left) = new_file_left {
+                return Err(failed(&format!("the new file {} could not be removed ({left}), so the old file was left as it is", tmp.display())));
+            }
+            return write_over(file, held, &backup, write);
+        }
         return Err(failed(&err));
     }
     let _ = std::fs::remove_file(&backup);
@@ -3188,40 +3702,115 @@ fn swap_files(file: &Path, tmp: &Path, backup: &Path) -> std::io::Result<()> {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the file name is not valid Unicode"))
     };
     let (old, new, aside) = (full(file)?, full(tmp)?, full(backup)?);
-    winsafe::ReplaceFile(&old, &new, Some(&aside), winsafe::co::REPLACEFILE::default()).map_err(|err| std::io::Error::other(err.to_string()))
+    // The code is kept, so that "access is denied" can be told from the rest.
+    winsafe::ReplaceFile(&old, &new, Some(&aside), winsafe::co::REPLACEFILE::default())
+        .map_err(|err| i32::try_from(err.raw()).map_or_else(|_| std::io::Error::other(err.to_string()), std::io::Error::from_raw_os_error))
+}
+
+/// Writes into the old `file` where Windows doesn't let this user swap it for a new one, so it
+/// stays the same file with the access list it has. A whole, synced copy of its old contents is
+/// first made under the free name `backup` beside it, and removed once the new contents are synced.
+/// If no copy can be made, the file isn't touched. If the write fails, the old contents are put
+/// back; if even that fails, the copy stays and the error names it. The copy that can't be removed
+/// after a write or a put-back (a folder that lets this user make files but not delete them) stays
+/// too, and the error names it, though the new contents are written. It stays too if this process
+/// stops mid-write, and nothing puts it back by itself. The file isn't cut short before it is
+/// written, so on a full disk the old contents still have their room. Only the file that was
+/// `held` is written, and nobody else can write, move or remove it, or open the copy, meanwhile.
+#[cfg(windows)]
+fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::fs::File) -> std::io::Result<()>) -> Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ: u32 = 1;
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    crate::file_access::check_write(backup).map_err(EngineError::Io)?;
+    let mut target = std::fs::OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ).open(file).map_err(|err| failed(&err))?;
+    // Checked with the file open: from here on no other can take its name.
+    held.unchanged(file).map_err(|err| failed(&err))?;
+    let mut old = Vec::new();
+    target.read_to_end(&mut old).map_err(|err| failed(&err))?;
+    let mut copy = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(backup).map_err(|err| failed(&err))?;
+    // Removes the copy; if that fails it stays beside the file, and the error says where.
+    let drop_copy = |copy: std::fs::File| {
+        drop(copy);
+        std::fs::remove_file(backup)
+            .map_err(|err| format!("the copy of the old contents could not be removed ({err}) and stays in {}", backup.display()))
+    };
+    if let Err(err) = copy.write_all(&old).and_then(|()| copy.sync_all()) {
+        return Err(match drop_copy(copy) {
+            Ok(()) => failed(&err),
+            Err(kept) => failed(&format!("{err}; {kept}")),
+        });
+    }
+    let rewrite = |target: &mut std::fs::File, write: &dyn Fn(&mut std::fs::File) -> std::io::Result<()>| {
+        target.rewind()?;
+        write(target)?;
+        let end = target.stream_position()?;
+        target.set_len(end)?;
+        target.sync_all()
+    };
+    let Err(err) = rewrite(&mut target, &write) else {
+        // The new contents are in place; a copy that stays is reported rather than left unsaid.
+        return drop_copy(copy).map_err(|kept| failed(&format!("the new contents are written, but {kept}")));
+    };
+    match rewrite(&mut target, &|target| target.write_all(&old)) {
+        Ok(()) => Err(match drop_copy(copy) {
+            Ok(()) => failed(&err),
+            Err(kept) => failed(&format!("{err}; {kept}")),
+        }),
+        Err(lost) => Err(failed(&format!("{err}; putting the old contents back failed too ({lost}), so they are kept in {}", backup.display()))),
+    }
 }
 
 /// After a failed `ReplaceFile`, makes sure a preset is still under `file`'s name. If the old file
 /// is there, the new one is dropped. If it was moved aside, it is moved back. If neither is there,
 /// the new file holds the only copy, and it takes the name.
+/// Returns the error if the new file was to be dropped and couldn't be, so it stays beside `file`.
 #[cfg(windows)]
-fn settle_failed_swap(file: &Path, tmp: &Path, backup: &Path) {
+fn settle_failed_swap(file: &Path, tmp: &Path, backup: &Path) -> std::io::Result<()> {
     let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
     if present(file) || (present(backup) && std::fs::rename(backup, file).is_ok()) {
-        let _ = std::fs::remove_file(tmp);
+        std::fs::remove_file(tmp)
     } else {
         let _ = std::fs::rename(tmp, file);
+        Ok(())
     }
 }
 
 #[cfg(not(windows))]
-fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bool) -> Result<()> {
+fn swap_in(
+    tmp: &Path,
+    file: &Path,
+    written: std::io::Result<()>,
+    _held: Option<&Held>,
+    _write: impl Fn(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     replace_with(tmp, file, written)
 }
 
-/// Gives the file [`write_file_replacing`] writes the group and mode of the file `old` it
-/// replaces, and on Linux its access control list and security label. If the group can't be
-/// given, the new file grants that group nothing rather than handing the old group's access to
-/// another. Set-id and sticky bits are not carried over. On Windows the one flag permissions
+/// Gives the file [`write_file_replacing`] writes the owner, group and mode of the file `old` it
+/// replaces, and on Linux its access control list and security label. Where the owner can't be given
+/// (only root can give a file away), the new file is this account's, as after a session save. If the
+/// group can't be given while the old group had more access than everyone else, the save fails and
+/// the old file stays: that access would be lost or go to another group. A group with no more access
+/// than the others keeps the mode, whatever group the new file has.
+/// Set-id and sticky bits are not carried over. On Windows the one flag permissions
 /// carry, read-only, is refused before, and the swap keeps the rest.
 #[cfg(unix)]
 fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let Some(Held(held, rules)) = replaced else { return Ok(()) };
-    let mut mode = held.mode() & 0o777;
+    let mode = held.mode() & 0o777;
+    let ours = file.metadata()?;
+    // Another account's file gets its owner back where this account may give files away. Where it may not,
+    // the new file is this account's, as after a session save, with the old group and mode.
+    if ours.uid() != held.uid() {
+        let _ = std::os::unix::fs::fchown(file, Some(held.uid()), Some(held.gid()));
+    }
     let same_group = file.metadata()?.gid() == held.gid() || std::os::unix::fs::fchown(file, None, Some(held.gid())).is_ok();
-    if !same_group {
-        mode &= !0o070;
+    // Whoever the old group let in beyond everyone else would be locked out, or another group let in.
+    if !same_group && group_has_more_than_others(mode) {
+        return Err(std::io::Error::other(GROUP_NOT_KEPT));
     }
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     keep_access_rules(file, old, rules, same_group)
@@ -3347,6 +3936,39 @@ pub(crate) fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std:
     write_in_place_unread(file, bytes, write)
 }
 
+/// Opens `file` for [`write_in_place_unread`], which reads and writes it. As a file replaced whole
+/// is checked ([`Held`]): only this one regular file is written, never another name of it through
+/// a hard link (#1359).
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+fn open_in_place(file: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt as _;
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if m.nlink() > 1 {
+        return Err(hard_link_export_error());
+    }
+    Ok(f)
+}
+
+/// Whether [`write_in_place_unread`] gets as far as writing `file`: what it refuses before it
+/// changes anything. Changes nothing, not even a copy an interrupted save left, which only a save
+/// puts back or removes.
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+fn check_in_place_target(file: &Path) -> Result<()> {
+    let failed = |err: std::io::Error| EngineError::Io(format!("{}: {err}", file.display()));
+    let target = open_in_place(file).and_then(|f| f.metadata()).map_err(failed)?;
+    let backup = saving_backup(file);
+    if let Some(record) = saving_copy_record(&backup, &target)?
+        && decode_saving_copy(&record).is_none()
+    {
+        return Err(EngineError::Io(format!("{}: {NOT_A_SAVING_COPY}", backup.display())));
+    }
+    Ok(())
+}
+
 /// [`write_in_place`] for a caller that only writes the file (an export): it need not be allowed
 /// to read it. The old contents are still read here to keep the copy, and go nowhere else.
 #[cfg(all(unix, any(test, not(target_os = "linux"))))]
@@ -3354,19 +3976,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
     use std::io::{Read as _, Seek as _, Write as _};
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
-    // As a file replaced whole is checked ([`Held`]): only this one regular file is written, never another
-    // name of it through a hard link (#1359).
-    let opened = std::fs::OpenOptions::new().read(true).write(true).open(file).and_then(|f| {
-        let m = f.metadata()?;
-        if !m.is_file() {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        if m.nlink() > 1 {
-            return Err(hard_link_export_error());
-        }
-        Ok(f)
-    });
-    let target = opened.map_err(|err| failed(&err))?;
+    let target = open_in_place(file).map_err(|err| failed(&err))?;
     // A save already writing this file is waited for by nobody: this one is refused. Where the file
     // system has no locks, the length set after the write still leaves no older bytes behind.
     if let Err(std::fs::TryLockError::WouldBlock) = target.try_lock() {
@@ -3391,8 +4001,9 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&name) {
             Ok(mut copy) => {
                 // The copy only takes the name a reopen looks for once it is whole and synced. A
-                // rename works on every file system a save can write to, unlike a hard link; any
-                // copy that was there was put back or dropped above.
+                // rename works on every file system a save can write to, unlike a hard link; a copy
+                // that was there was put back or dropped above, or belongs to a file that holds
+                // something else now, and this one takes its place.
                 let kept = copy.write_all(&record).and_then(|()| copy.sync_all()).and_then(|()| std::fs::rename(&name, &backup));
                 if kept.is_err() {
                     let _ = std::fs::remove_file(&name);
@@ -3485,7 +4096,7 @@ fn decode_saving_copy(record: &[u8]) -> Option<(u64, u64, &[u8], &[u8])> {
 /// is left alone, as is one a save is still writing. Reading a file such a save may have written
 /// starts here.
 #[cfg(unix)]
-pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
+pub fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
     let named = path.as_ref();
     let file = followed_link(named)?;
     if std::fs::symlink_metadata(saving_backup(&file)).is_err() {
@@ -3510,7 +4121,7 @@ pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
 
 /// No save on these systems writes a file in place, so there is nothing to put back.
 #[cfg(not(unix))]
-pub(crate) fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
+pub fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
@@ -3541,45 +4152,79 @@ fn discard_saving_copy(_file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// With `target`, the opened `file`, locked: if a copy [`write_in_place`] kept is beside it, and
-/// the file is still the one it was made for and holds neither whole version, writes the old
-/// contents back and syncs them. The copy is removed in every case but a refusal.
+/// Why a file under a copy's name is refused when it is not a copy [`write_in_place`] kept.
 #[cfg(unix)]
-fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> {
-    use std::io::{Read as _, Seek as _, Write as _};
+const NOT_A_SAVING_COPY: &str = "not a copy this SoundCraft kept while saving; move it away to save again";
+
+/// What is in the file `backup`, the name of the copy kept for the file `target`: `None` when nothing
+/// is there. Refused, as a save is, when it is not a single regular file that this user may read, of
+/// the account SoundCraft runs as or of `target`'s owner, that no group or others may write unless
+/// they may write `target` too. Changes nothing.
+#[cfg(unix)]
+fn saving_copy_record(backup: &Path, target: &std::fs::Metadata) -> Result<Option<Vec<u8>>> {
     use std::os::unix::fs::MetadataExt as _;
-    let backup = saving_backup(file);
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
-    let held = match std::fs::symlink_metadata(&backup) {
+    let held = match std::fs::symlink_metadata(backup) {
         Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(failed(&err)),
     };
     // Only a plain file this save made is trusted, never a link planted under its name.
     if !held.is_file() || held.nlink() > 1 {
         return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
     }
-    crate::file_access::check_read(&backup).map_err(EngineError::Io)?;
-    let record = std::fs::read(&backup).map_err(|err| failed(&err))?;
+    // A save makes its copy private, as the account SoundCraft runs as, so that nobody else chooses what is
+    // written back. The file's owner can write the file anyway, and some volumes report one owner and mode
+    // for every file, whoever made it.
+    if held.uid() != rustix::process::geteuid().as_raw() && held.uid() != target.uid() {
+        return Err(failed(&"left by an interrupted save, but not by this account; move it away to save again"));
+    }
+    if held.mode() & !target.mode() & 0o022 != 0 || (held.mode() & 0o020 != 0 && held.gid() != target.gid()) {
+        return Err(failed(&"left by an interrupted save, but others may have changed it; move it away to save again"));
+    }
+    crate::file_access::check_read(backup).map_err(EngineError::Io)?;
+    std::fs::read(backup).map(Some).map_err(|err| failed(&err))
+}
+
+/// With `target`, the opened `file`, locked: if a copy [`write_in_place`] kept is beside it, and
+/// the file is still the one it was made for and holds the start of a version, writes the old
+/// contents back and syncs them. The copy is removed, but not after a refusal, nor beside a file
+/// that holds something else, which stays as it is.
+#[cfg(unix)]
+fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::unix::fs::MetadataExt as _;
+    let backup = saving_backup(file);
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
+    let now = target.metadata().map_err(|err| failed(&err))?;
+    let Some(record) = saving_copy_record(&backup, &now)? else { return Ok(()) };
     let Some((dev, ino, old, new)) = decode_saving_copy(&record) else {
-        return Err(failed(&"not a copy this SoundCraft kept while saving; move it away to save again"));
+        return Err(failed(&NOT_A_SAVING_COPY));
     };
     let drop_copy = || {
         std::fs::remove_file(&backup).map_err(|err| failed(&err))?;
         sync_dir(file.parent().unwrap_or(Path::new("")));
         Ok(())
     };
-    let now = target.metadata().map_err(|err| failed(&err))?;
     // Since replaced by another file (deleted and saved again, or saved over by rename): the copy
     // guards nothing now.
     if (now.dev(), now.ino()) != (dev, ino) {
         return drop_copy();
     }
+    // A file longer than both versions is neither of them nor the start of one, so no more is read
+    // than one byte past the longer.
+    let most = old.len().max(new.len()) as u64;
     let mut current = Vec::new();
-    target.rewind().and_then(|_| target.read_to_end(&mut current)).map_err(|err| failed(&err))?;
+    target.rewind().and_then(|_| (&*target).take(most + 1).read_to_end(&mut current)).map_err(|err| failed(&err))?;
     // Whole as it was, or whole as saved (the save got that far, but not to removing the copy).
     if current == old || current == new {
         return drop_copy();
+    }
+    // A save stopped partway leaves the start of what it was writing, with zeros where a power cut
+    // lost some of it. Anything else was put there since then.
+    let start_of = |whole: &[u8]| current.len() <= whole.len() && current.iter().zip(whole).all(|(now, was)| now == was || *now == 0);
+    if !start_of(new) && !start_of(old) {
+        return Ok(());
     }
     let restored = (|| {
         target.set_len(0)?;
@@ -3591,6 +4236,42 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
         EngineError::Io(format!("{}: putting back the contents an interrupted save kept in {} failed: {err}", file.display(), backup.display()))
     })?;
     drop_copy()
+}
+
+#[cfg(test)]
+pub(crate) mod access_for_tests {
+    /// A new folder `name` in `dir` where this user may read, write, make and delete files but not
+    /// change who may, as in a shared folder with "Change" rights. The owner of a file may do that
+    /// anyway, unless the list has an entry for the owner (`S-1-3-4`).
+    #[cfg(windows)]
+    pub(crate) fn folder_without_change_of_access(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let folder = dir.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        // The account is named by its SID, which is ASCII whatever the console's code page is.
+        let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let line = String::from_utf8_lossy(&out.stdout);
+        let sid = line.trim().rsplit(',').next().unwrap_or_default().trim_matches('"');
+        assert!(sid.starts_with("S-1-"), "whoami gave no SID: {line}");
+        let icacls =
+            |path: &std::path::Path, args: &[&str]| std::process::Command::new("icacls").arg(path).args(args).output().unwrap().status.success();
+        // On some machines a new folder has entries of its own for the administrators and the system, which would let an
+        // administrator change the list all the same. They go first: after the next call nobody may take them out.
+        assert!(icacls(&folder, &["/remove:g", "*S-1-5-32-544", "*S-1-5-18"]), "icacls could not take the administrators out");
+        assert!(
+            icacls(&folder, &["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)M"), "*S-1-3-4:(OI)(CI)M"]),
+            "icacls could not set the access list"
+        );
+        // Tried the way a save does it, which is what the tests need: another program may be let through where the
+        // swap isn't.
+        let [old, new, aside] = ["old", "new", "aside"].map(|name| folder.join(name));
+        std::fs::write(&old, "").unwrap();
+        std::fs::write(&new, "").unwrap();
+        let swapped = super::swap_files(&old, &new, &aside).map_err(|err| err.kind());
+        assert_eq!(swapped, Err(std::io::ErrorKind::PermissionDenied), "a file in the folder should not be swappable");
+        std::fs::remove_file(&old).unwrap();
+        std::fs::remove_file(&new).unwrap();
+        folder
+    }
 }
 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
@@ -3611,10 +4292,7 @@ pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 /// bytes that are no text) gets its number from its exact bytes, as a long name does, since
 /// what is left of it in front of the number can't tell it from another.
 fn name_beside(file: &Path, ending: &str) -> PathBuf {
-    // The longest name most file systems take: bytes on Linux and macOS, and on Windows UTF-16
-    // units, which a name never has more of than bytes.
-    const LONGEST_NAME: usize = 255;
-    let room = LONGEST_NAME.saturating_sub(ending.len());
+    let room = render::LONGEST_NAME.saturating_sub(ending.len());
     // Capital digits count too: some disks take both spellings for one name.
     let ends_as_shortened = |name: &OsStr| {
         let end = name.as_encoded_bytes().last_chunk::<17>();
@@ -3704,7 +4382,9 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
             soundcraft_model::Route::None | soundcraft_model::Route::Bus(_) => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
             _ => TakePlan::Input((0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()),
         };
-        let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
+        // With room for the number of the take's later files too ([`take_part`]), so a long recording can go on.
+        let name = sanitize_name(&t.name);
+        let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", fit_name(&name, &format!("_{n:02}-999.wav"))));
         // A name is free only when neither its first file nor any later part of a take by that
         // name is there: an unused first file is deleted while a part kept as a clip's source
         // stays, and the recorder can't go on into a part that exists.
@@ -4977,6 +5657,64 @@ mod export_replacement_tests {
             assert_ne!(bad(0xff), bad(0xfe));
         }
     }
+    /// An import reads the group an export was stopped over, not the cut file.
+    #[cfg(unix)]
+    #[test]
+    fn a_clip_group_cut_short_by_an_interrupted_export_imports_as_it_was() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("interrupted-clip-group");
+        let path = dir.join("drums.scgrp");
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+        e.execute("file.export_clip_groups", &serde_json::json!({"path": path, "clips": [clip]})).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        std::fs::write(saving_backup(&path), encode_saving_copy(m.dev(), m.ino(), &old, b"{ a new group")).unwrap();
+        // Private, as a save keeps it.
+        std::fs::set_permissions(saving_backup(&path), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        e.execute("file.import_clip_groups", &serde_json::json!({"path": path})).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the old group is whole again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A whole group written over the cut one since then is imported as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_clip_group_with_an_interrupted_exports_copy_beside_it_stays_as_it_is() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("newer-clip-group");
+        let path = dir.join("drums.scgrp");
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+        e.execute("file.export_clip_groups", &serde_json::json!({"path": path, "clips": [clip]})).unwrap();
+        let newer = std::fs::read(&path).unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        std::fs::write(saving_backup(&path), encode_saving_copy(m.dev(), m.ino(), b"{ the old group", b"{ a new group")).unwrap();
+        let imported = e.execute("file.import_clip_groups", &serde_json::json!({"path": path}));
+        assert_eq!(std::fs::read(&path).unwrap(), newer, "the import leaves a whole group alone");
+        imported.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What was written into the file since the save stopped is not that save's, and stays.
+    #[cfg(unix)]
+    #[test]
+    fn what_was_written_since_an_interrupted_save_is_not_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("written-since");
+        let path = dir.join("look.json");
+        let (old, new) = (b"{ the old theme }", b"{ a new theme }");
+        for (now, after) in [(&b"{ a newer theme"[..], &b"{ a newer theme"[..]), (b"{ a new", old), (b"{ a \0\0\0", old), (b"", old)] {
+            std::fs::write(&path, now).unwrap();
+            let m = std::fs::metadata(&path).unwrap();
+            std::fs::write(saving_backup(&path), encode_saving_copy(m.dev(), m.ino(), old, new)).unwrap();
+            recover_interrupted_save(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), after);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The same on the disk: an interrupted save is put back when the file is opened by its other
     /// spelling. Skipped where the scratch folder's disk tells the two apart.
     #[cfg(unix)]
@@ -5592,6 +6330,76 @@ mod export_replacement_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Where this user may write a file but not change who may, Windows refuses the swap. The file is
+    /// then written where it is: a shorter and a longer version both land whole, it keeps its access
+    /// list, and nothing is left beside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_whose_access_list_cannot_be_changed_is_written_where_it_is() {
+        let dir = scratch("no-change-of-access");
+        let folder = access_for_tests::folder_without_change_of_access(&dir, "shared");
+        let file = folder.join("vox.json");
+        let path = file.to_str().unwrap();
+        std::fs::write(&file, b"the old contents").unwrap();
+        let access = || String::from_utf8_lossy(&std::process::Command::new("icacls").arg(&file).output().unwrap().stdout).into_owned();
+        let (before, which) = (access(), Held::open(&file).unwrap());
+        write_file(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        write_file_replacing(path, b"new and longer than the old contents").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new and longer than the old contents");
+        which.unchanged(&file).unwrap();
+        assert_eq!(access(), before);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing was left beside the file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same, with a write that fails halfway (a full disk): the old contents are kept beside the
+    /// file while it is written, are back in it afterwards, and the copy is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_that_fails_where_the_file_is_puts_the_old_contents_back() {
+        let dir = scratch("no-change-fails");
+        let folder = access_for_tests::folder_without_change_of_access(&dir, "shared");
+        let file = folder.join("vox.json");
+        for new in [&b"new"[..], b"new and a good deal longer than the old contents"] {
+            std::fs::write(&file, b"the old contents").unwrap();
+            let found = std::fs::metadata(&file).unwrap();
+            let writes = std::cell::Cell::new(0);
+            let result = replace_resolved(&file, Some(&found), new, false, |f, bytes| {
+                writes.set(writes.get() + 1);
+                // The first write is to the new file beside the old one, the second into the old one.
+                if writes.get() == 1 {
+                    return std::io::Write::write_all(f, bytes);
+                }
+                assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "the old contents are kept meanwhile");
+                std::io::Write::write_all(f, &bytes[..bytes.len() - 1])?;
+                Err(std::io::ErrorKind::StorageFull.into())
+            });
+            assert!(result.is_err());
+            assert_eq!(writes.get(), 2, "the file was not written where it is");
+            assert_eq!(std::fs::read(&file).unwrap(), b"the old contents");
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing was left beside the file");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// If no copy of the old contents can be made, the file isn't touched.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_is_not_written_where_it_is_without_a_copy() {
+        let dir = scratch("no-copy");
+        let file = dir.join("vox.json");
+        std::fs::write(&file, b"the old contents").unwrap();
+        let held = Held::open(&file).unwrap();
+        // The copy's name is taken.
+        let taken = dir.join("taken");
+        std::fs::write(&taken, b"someone's file").unwrap();
+        assert!(write_over(&file, &held, &taken, |_| panic!("the file was written")).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"the old contents");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"someone's file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Whatever state a failed swap stops in, a preset ends up under the file's name: the old one
     /// moved back from aside, or else the new one when it is the only copy left.
     #[cfg(windows)]
@@ -5602,13 +6410,13 @@ mod export_replacement_tests {
         // Old file moved aside, new one not moved in.
         std::fs::write(&backup, b"old").unwrap();
         std::fs::write(&tmp, b"new").unwrap();
-        settle_failed_swap(&file, &tmp, &backup);
+        settle_failed_swap(&file, &tmp, &backup).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
         assert!(!tmp.exists() && !backup.exists());
         // Old file gone, new one not moved in.
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&tmp, b"new").unwrap();
-        settle_failed_swap(&file, &tmp, &backup);
+        settle_failed_swap(&file, &tmp, &backup).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert!(!tmp.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -5653,6 +6461,23 @@ mod clip_tests {
         }
         assert_eq!(looked.get() - before, 1_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Names that are cut to the same one count on from each other too, and a short name counts for itself.
+    #[test]
+    fn long_names_cut_to_the_same_one_do_not_count_up_from_the_start_each_time() {
+        let looked = std::cell::Cell::new(0usize);
+        let on_disk = |_: &std::path::Path| {
+            looked.set(looked.get() + 1);
+            false
+        };
+        let mut names = super::ClipNames::default();
+        let long = "\u{97f3}".repeat(100);
+        for k in 0..500 {
+            super::clip_file("clips", &format!("{long} {k}"), "wav", &mut names, on_disk).unwrap();
+        }
+        assert_eq!(super::clip_file("clips", "Take", "wav", &mut names, on_disk).unwrap(), std::path::Path::new("clips").join("Take.wav"));
+        assert_eq!((looked.get(), names.taken.len()), (501, 501));
     }
 }
 

@@ -74,6 +74,8 @@ impl Drop for Setup {
 #[test]
 fn a_bus_is_recorded_without_an_audio_input() {
     let mut t = Setup::new("bus-take");
+    // No input device is involved, so its record offset must leave the bus where it is.
+    t.app.ui.record_offset = -500;
     let print = t.track("Print", "Mix", "none");
     t.arm(print);
     let status = t.record();
@@ -98,6 +100,22 @@ fn a_bus_is_recorded_without_an_audio_input() {
         assert_eq!(take.iter().zip(bus).position(|(a, b)| (a - b).abs() > 1e-5), None, "the take differs from the bus there");
     }
     assert!(bus.iter().all(|c| c.iter().any(|x| x.abs() > 0.2)));
+}
+
+#[test]
+fn cancelling_a_bus_take_releases_its_writer_and_leaves_no_file_or_clip() {
+    let mut t = Setup::new("bus-take-cancel");
+    let print = t.track("Print", "Mix", "none");
+    t.arm(print);
+    let status = t.record();
+    assert_eq!(t.recorded(), [print], "{status}");
+    let path = t.app.take_plan.as_ref().unwrap().takes[0].path.clone();
+    assert!(path.exists());
+    t.app.run("transport.cancel_take", json!({})).unwrap();
+    t.app.handle_transport(1.0 / 60.0);
+    assert!(t.app.bus_recorders.is_empty() && t.app.take_tail.is_none());
+    assert!(!path.exists());
+    assert!(t.app.engine.session().track(print).unwrap().clips().is_empty());
 }
 
 /// Recovery after a crash goes by it.
