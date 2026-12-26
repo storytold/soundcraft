@@ -7993,6 +7993,35 @@ fn a_moving_video_clips_preview_is_painted_over_its_original_thumbnails() {
     assert!(preview > notice, "the preview is painted after the original's thumbnails, over them");
 }
 
+/// The notice that a clip's movie is missing is written on a label of its own, so it reads on any clip colour.
+#[test]
+fn a_missing_movies_notice_stands_on_its_own_label() {
+    let (mut h, a, _) = move_harness("slip");
+    let pl = h.state_mut().engine.session_mut().tracks[0].playlist_mut().unwrap();
+    pl.clips.iter_mut().find(|k| k.id == a).unwrap().content = ClipContent::Video { source: soundcraft_model::SourceId(777), offset: 0 };
+    h.step();
+    let shapes = &h.output().shapes;
+    let (at, notice) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Text(t) if t.galley.text().contains("movie missing") => Some((i, t)),
+            _ => None,
+        })
+        .expect("the notice is painted");
+    let text = notice.galley.rect.translate(notice.pos.to_vec2());
+    // The last thing painted under the whole text, before it.
+    let under = shapes[..at].iter().rev().find_map(|c| match &c.shape {
+        Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains_rect(text) => Some((r.rect, r.fill)),
+        _ => None,
+    });
+    let label = under.expect("something is painted under the notice");
+    assert!(label.0.height() < 2.0 * text.height(), "the notice has a label of its own, not just the clip under it");
+    assert!(label.1.is_opaque(), "the label hides the clip's colour behind the text");
+    let ratio = contrast(notice.galley.job.sections[0].format.color, label.1);
+    assert!(ratio >= 4.5, "the notice on its label is only {ratio:.2}:1");
+}
+
 /// #2018: a folder track's header takes the folder-tab outline and is named as a folder track;
 /// the track inside it keeps a plain header and its own name.
 #[test]

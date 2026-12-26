@@ -367,23 +367,11 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
     }
     if is_master && h >= 58.0 {
         let mode = track.mixer.automation_mode;
-        let col = match mode {
-            soundcraft_model::AutomationMode::Read => t.auto_read,
-            soundcraft_model::AutomationMode::Write => t.auto_write,
-            soundcraft_model::AutomationMode::Touch | soundcraft_model::AutomationMode::TouchLatch => t.auto_touch,
-            soundcraft_model::AutomationMode::Latch => t.auto_latch,
-            _ => t.text_dim,
-        };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
-        let aresp = header_selector(
-            ui,
-            at(17.0 + inset, 39.0, 105.0 - inset, 17.0),
-            ui.scope_id().with(("auto_mode", id.0)),
-            crate::localization::text(mode.label()),
-            col,
-            true,
-            &mode_name,
-        );
+        let shown = crate::localization::text(mode.label());
+        let key = at(17.0 + inset, 39.0, 105.0 - inset, 17.0);
+        let aresp = header_selector_frame(ui, key, ui.scope_id().with(("auto_mode", id.0)), shown, true, &mode_name);
+        header_selector_text(ui, key, shown, automation_ink(&t, mode, aresp.hovered()), true);
         egui::Popup::menu(&aresp).show(|ui| {
             for m in soundcraft_model::AutomationMode::ALL {
                 if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
@@ -439,17 +427,11 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
             });
         }
         let mode = m.automation_mode;
-        let col = match mode {
-            soundcraft_model::AutomationMode::Read => t.auto_read,
-            soundcraft_model::AutomationMode::Write => t.auto_write,
-            soundcraft_model::AutomationMode::Touch | soundcraft_model::AutomationMode::TouchLatch => t.auto_touch,
-            soundcraft_model::AutomationMode::Latch => t.auto_latch,
-            _ => t.text_dim,
-        };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
         let shown = crate::localization::text(mode.label());
         let key = at(63.0, 57.0, 59.0, 17.0);
         let aresp = header_selector_frame(ui, key, ui.scope_id().with(("auto_mode", id.0)), shown, true, &mode_name);
+        let col = automation_ink(&t, mode, aresp.hovered());
         if mode == soundcraft_model::AutomationMode::TouchLatch {
             // Too long for the key: the Mix window's short form, with the whole name on hover and
             // for screen readers.
@@ -482,7 +464,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
             show_focus(ui.painter(), r, &resp);
             let c = r.center();
             if track.ticks_timebase {
-                let green = Color32::from_rgb(86, 172, 103);
+                let green = t.readouts.ticks;
                 ui.painter().add(Shape::convex_polygon(
                     vec![c + vec2(-3.0, 3.25), c + vec2(3.0, 3.25), c + vec2(1.0, -3.25), c + vec2(-1.0, -3.25)],
                     green,
@@ -490,7 +472,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
                 ));
                 ui.painter().line_segment([c + vec2(0.0, 2.0), c + vec2(2.0, -3.0)], Stroke::new(1.0, t.text));
             } else {
-                ui.painter().circle_filled(c, 3.25, Color32::from_rgb(100, 184, 249));
+                ui.painter().circle_filled(c, 3.25, t.readouts.samples);
                 ui.painter().line_segment([c, c + vec2(0.0, -3.25)], Stroke::new(1.0, t.slot_face[1]));
                 ui.painter().line_segment([c, c + vec2(3.25, 0.0)], Stroke::new(1.0, t.slot_face[1]));
             }
@@ -655,6 +637,21 @@ pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color:
     let resp = header_selector_frame(ui, r, id, text, menu, name);
     header_selector_text(ui, r, text, color, menu);
     resp
+}
+
+/// The colour of an automation mode's name, `hovered` while the pointer is on its selector.
+fn automation_ink(t: &Tokens, mode: soundcraft_model::AutomationMode, hovered: bool) -> Color32 {
+    use soundcraft_model::AutomationMode as Mode;
+    match (mode, hovered) {
+        (Mode::Read, _) => t.auto_read,
+        (Mode::Write, false) => t.auto_write,
+        (Mode::Write, true) => t.auto_write_hover,
+        (Mode::Touch | Mode::TouchLatch, false) => t.auto_touch,
+        (Mode::Touch | Mode::TouchLatch, true) => t.auto_touch_hover,
+        (Mode::Latch, false) => t.auto_latch,
+        (Mode::Latch, true) => t.auto_latch_hover,
+        _ => t.text_dim,
+    }
 }
 
 /// The value of a header selector, centred beside its arrow.
@@ -883,13 +880,12 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
     }
     if let Some(vr) = stacked_readouts.or(compact_readouts).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
-        ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
-        ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
+        ui.painter().rect_filled(vr, 2.0, t.readouts.edge);
+        ui.painter().rect_filled(vr.shrink(1.5), 1.5, t.readouts.ground);
         let m = &track.mixer;
         let has_pan = !m.pan.is_empty() && soundcraft_mix::has_pan_and_sends(track.kind);
         let pan = m.pan.first().filter(|_| has_pan).map_or("-".into(), |p| crate::widgets::pan_text(*p));
-        // The readout is black in both themes, so it takes the dark palette's green.
-        let ink = Tokens::DARK.counter_text;
+        let ink = t.readouts.text;
         // The two rows are buttons: a click opens a fader or pan sliders, an Alt-click resets.
         // The Mix window's strip has no stereo pan for a master, a VCA or a track on a multichannel output (it shows a surround panner), so the pan stays text.
         // ponytail: surround-panned tracks are placed in the Mix window. Upgrade: `widgets::surround_panner` in the pan popup.
@@ -930,7 +926,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().text(pos2(vr.min.x + 7.0, vr.min.y + y), Align2::LEFT_CENTER, label, bold(10.0), ink);
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, value, bold(10.0), ink);
         }
-        ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
+        ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, t.readouts.rule));
         readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
@@ -1006,7 +1002,7 @@ fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: 
     let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} {value}")));
     if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
-        ui.painter().rect_filled(r, 1.5, Color32::from_gray(38));
+        ui.painter().rect_filled(r, 1.5, Tokens::current().readouts.hover);
     }
     show_focus(ui.painter(), r, &resp);
     resp
@@ -1084,7 +1080,7 @@ fn pan_sliders(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
             .text(if stereo { side } else { "Pan" })
             .custom_formatter(|v, _| crate::widgets::pan_text(v as f32))
             .custom_parser(|s| crate::mix_window::parse_pan(s).map(f64::from));
-        ui.add(slider);
+        crate::widgets::add_slider(ui, slider);
         if (pan - before).abs() > f32::EPSILON {
             let _ = app.engine.execute_merged("mix.pan", &json!({"track": track.id.0, "pan": pan, "index": i}), &format!("pan:{}:{i}", track.id.0));
         }
