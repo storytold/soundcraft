@@ -5499,6 +5499,37 @@ fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
 
+/// On macOS a drag on the status bar moves the window, as the title bar does; a drag that starts on
+/// the dock tabs just above it does not.
+#[cfg(target_os = "macos")]
+#[test]
+fn dragging_the_status_bar_moves_the_window() {
+    use egui::PointerButton;
+    let drag_sends_start_drag = |at: Pos2, button| {
+        let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+        let mut sent = false;
+        // kittest runs one frame per queued event and keeps only the last frame's output.
+        for step in 0..4 {
+            if step == 0 {
+                h.event(egui::Event::PointerButton { pos: at, button, pressed: true, modifiers: egui::Modifiers::NONE });
+            } else {
+                h.hover_at(at + vec2(10.0 * step as f32, 0.0));
+            }
+            h.step();
+            sent |= h.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::StartDrag));
+        }
+        sent
+    };
+    // The harness window is 900 high; the status bar is the bottom 22 points, the dock tabs the 22 above it.
+    let midi_tab = pos2(40.0, 900.0 - 22.0 - 11.0);
+    let below_tabs = pos2(400.0, 900.0 - 11.0);
+    assert!(drag_sends_start_drag(below_tabs, PointerButton::Primary), "the status bar should move the window");
+    assert!(!drag_sends_start_drag(midi_tab, PointerButton::Primary), "a dock tab keeps its own press");
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        assert!(!drag_sends_start_drag(below_tabs, button), "{button:?} should leave the window in place");
+    }
+}
+
 /// The clip menu offers split and join only where they would act on the edit selection (storytold/soundcraft#1678).
 #[test]
 fn clip_menu_offers_split_and_join_by_selection() {
@@ -9584,4 +9615,35 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// AppKit may keep the mouse-up of a press that became a window move. The framework, installed as the app installs it,
+/// asks the system which buttons are down and ends the press in the next frame. `install_headless` asks nobody.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_press_on_the_status_bar_ends_without_a_mouse_up() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let setup = |ctx: &egui::Context| crate::framework::install(ctx, false).unwrap();
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(setup).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let bar = pos2(400.0, 900.0 - 11.0);
+    let press = egui::Event::PointerButton { pos: bar, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let mut held = Vec::new();
+    // The pointer comes, presses and moves on: no release is ever sent.
+    for event in [egui::Event::PointerMoved(bar), press, egui::Event::PointerMoved(bar + vec2(1.0, 0.0))] {
+        let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
+        raw.events.push(event);
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
+        *h.input_mut() = raw;
+        h.step();
+        held.push(ctx.input(|i| i.pointer.primary_down()));
+    }
+    assert_eq!(held, [false, true, false], "the button is down for the frame of the press only");
 }

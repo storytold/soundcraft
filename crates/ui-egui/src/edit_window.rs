@@ -147,6 +147,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let height = (left.size().y + 8.0).max(22.0);
     egui::Panel::bottom("edit_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
         let r = ui.max_rect();
+        window_drag_area(ui, r);
         let left_pos = pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0);
         // Other controls announce their own messages. Avoid speaking them again in this live region.
         #[cfg(any(unix, windows))]
@@ -174,6 +175,25 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
         ui.painter().galley(left_pos, left, t.text_dim);
         ui.painter().galley(pos2(r.max.x - 10.0 - right.size().x, r.center().y - right.size().y / 2.0), right, t.text_dim);
     });
+}
+
+/// On macOS a press-and-drag on `rect` moves the window, as the title bar does. The status bar only paints text, so all
+/// of it drags. It is no widget and takes no press, so a finger that lands on it holds nothing: a primary drag that
+/// began on it, with nothing shown over it, is handed to the system.
+fn window_drag_area(ui: &Ui, rect: Rect) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let ctx = ui.ctx();
+    let origin = ctx.input(|i| {
+        (i.pointer.button_down(egui::PointerButton::Primary) && i.pointer.is_decidedly_dragging()).then(|| i.pointer.press_origin()).flatten()
+    });
+    let dragging = origin.is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(ui.layer_id())) && !ctx.egui_is_using_pointer();
+    // Once for each drag: the system moves the window from there.
+    let was = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(ui.scope_id().with("window_drag")), dragging));
+    if dragging && !was {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
 }
 
 /// `status` cut to the length either window's status line shows, so a very long one (a summary of
