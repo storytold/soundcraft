@@ -2024,9 +2024,11 @@ impl Engine {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.doc = io::still_write_again(before, &self.doc);
+                    let marked = io::still_write_again(Arc::clone(&before), &self.doc);
+                    // Audio that has to be written again is a change only a save settles.
+                    self.dirty = dirty || !Arc::ptr_eq(&before, &marked);
+                    self.doc = marked;
                     self.revision = self.revision.wrapping_add(1);
-                    self.dirty = dirty;
                 }
                 Err(e)
             }
