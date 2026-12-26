@@ -128,11 +128,10 @@ impl SoundApp {
         self.pass_moved |= self.engine.transport.recording;
         // The new pass's playback would be taken for the stopped punch's.
         self.settle_take_tail();
-        // An insert moved while auditioned and played in the same tick: the session carries the
-        // auditions' new slots, as the paired update in `logic` does.
-        let auditions = self.audition_changes();
+        // As in `logic`: with the new slots of an insert moved while auditioned and played in the same tick, and with
+        // settings a plugin refuses taken back at once. The output can fail before the frame gets there.
+        self.update_player_session();
         if let Some(p) = &self.player {
-            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             // One round for both places: a second call would replace the first one's cues.
             match looped {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),

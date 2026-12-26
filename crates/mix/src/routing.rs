@@ -1,4 +1,4 @@
-use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation};
+use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation, strip};
 use crate::automation::{Level, ever_opens, trim_level, volume_level};
 use soundcraft_model::SendSlot;
 use std::collections::{HashMap, HashSet};
@@ -239,7 +239,8 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
 fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range) -> bool {
     let ordinary = matches!(&send.target, Route::Bus(bus)
         if !t.format.is_ambisonic() && !s.busses.iter().any(|b| b.id == *bus && b.format.is_ambisonic()));
-    if send.mute && (!ordinary || send_automation::Reader::for_send(t, AutoParam::SendMute, slot, 0).is_none()) {
+    let automated = if ordinary { send_automation::Reader::for_send(t, AutoParam::SendMute, slot, range.start) } else { None };
+    if automated.map_or(send.mute, |mute| mute.stays_muted(range)) {
         return false;
     }
     let lane = u8::try_from(slot).ok().and_then(|i| t.lane(&AutoParam::SendLevel(i)));
@@ -273,13 +274,17 @@ fn feeds(from: &Track, to: &Track) -> bool {
 }
 
 /// The auxes and folders that the sound of `track` goes through over `range`, however many come one behind the other:
-/// those its output or a send feeds, those that these feed, and so on. A send or fader that is silent all through the
-/// range leads nowhere; one that automation opens for a part of it does.
+/// those its output or a send feeds, those that these feed, and so on. A track or send that is muted or turned down all
+/// through the range leads nowhere; one that automation opens for a part of it does.
 pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<TrackId> {
     let mut reached = HashSet::new();
     let mut next: Vec<TrackId> = vec![track];
     while let Some(from) = next.pop().and_then(|id| s.track(id)) {
-        let muted = from.mixer.mute || active_vca(s, from).is_some_and(|vca| vca.mixer.mute) || !fader_opens(s, from, range);
+        let vca = active_vca(s, from);
+        let muted = from.mixer.mute
+            || vca.is_some_and(|vca| vca.mixer.mute)
+            || strip::automation_keeps_muted(from, vca, range)
+            || !fader_opens(s, from, range);
         let sends = from.mixer.sends.iter().enumerate().filter_map(|(slot, send)| Some((slot, send.as_ref()?)));
         let mut routes: Vec<&Route> = sends
             .filter(|(slot, send)| (!muted || send.pre_fader) && send_opens(s, from, *slot, send, range))
