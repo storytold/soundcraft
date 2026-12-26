@@ -12,7 +12,7 @@ use super::{
     db_to_gain,
 };
 use soundcraft_dsp::ParamAdmission;
-use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT};
+use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT, SEND_SLOTS};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,6 +22,34 @@ pub(crate) struct BusBuf {
     pub(crate) buf: Vec<Vec<f32>>,
     /// Age shared by the routed contributions in this block, or Mixed when they differ.
     pub(crate) age: SignalAge,
+    /// The same for the Auxes that nothing goes into ([`Strip::resting`]). It counts while nothing else goes into the bus.
+    pub(crate) resting_age: SignalAge,
+    /// Whether any of them lets sound in: a send that its mute lane holds shut doesn't.
+    pub(crate) fed: bool,
+}
+
+impl BusBuf {
+    /// The buffers, their format and the notes on how late their sound is, borrowed apart.
+    pub(crate) fn parts(&mut self) -> (&mut [Vec<f32>], ChannelFormat, BusAge<'_>) {
+        let age = BusAge { age: &mut self.age, resting_age: &mut self.resting_age, fed: &mut self.fed };
+        (self.buf.as_mut_slice(), self.fmt, age)
+    }
+}
+
+/// [`BusBuf`]'s notes on how late its sound is.
+pub(crate) struct BusAge<'a> {
+    age: &'a mut SignalAge,
+    resting_age: &'a mut SignalAge,
+    fed: &'a mut bool,
+}
+
+impl BusAge<'_> {
+    /// Takes note of how late the sound is that a strip, `resting` or not, puts on the bus, or would if it were `open`.
+    pub(crate) fn include(&mut self, age: SignalAge, resting: bool, open: bool) {
+        let ages = if resting { &mut self.resting_age } else { &mut self.age };
+        ages.include(age);
+        *self.fed |= open;
+    }
 }
 
 /// One unstored parameter an automation lane is driving.
@@ -78,6 +106,9 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// The last block went past the plugin (bypassed, inactive or failed), so what it still holds is
+    /// old sound. See [`PluginSlot::plays`].
+    skipped: bool,
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
     pub(crate) impulse: Option<Arc<SourceAudio>>,
@@ -134,8 +165,24 @@ impl PluginSlot {
             solo_sent: None,
             failed: false,
             retried: false,
+            skipped: false,
             impulse,
         }
+    }
+
+    /// Whether `ins` processes this block. The first block after some that went past the plugin
+    /// starts it from silence: a delay or reverb would otherwise play on with the sound it held
+    /// when it was bypassed. A compressor or gate keeps its gain. A hosted one can only be reset as a
+    /// whole, which would let it come back wide open, and many aren't filed under Dynamics. So of the
+    /// hosted ones only those that say they hold sound are reset.
+    pub(crate) fn plays(&mut self, ins: &soundcraft_model::Insert) -> bool {
+        use soundcraft_dsp::Category::{Delay, Modulation, Reverb};
+        let plays = ins.active && !ins.bypass && !self.failed;
+        let back = std::mem::replace(&mut self.skipped, !plays) && plays;
+        if back && (!is_third_party(&self.id) || matches!(self.plugin.info().category, Delay | Reverb | Modulation)) {
+            self.plugin.resume();
+        }
+        plays
     }
 
     /// The plugin, and what the slot kept next to it. Frees nothing.
@@ -180,14 +227,22 @@ pub(crate) struct Strip {
     /// The level the faders ended the previous block on, so a fader move between blocks ramps
     /// across the next block instead of stepping. `None` before the first block.
     pub(crate) fader_db: Option<FaderEnd>,
+    /// The same for the fader of each send ([`super::automation::send_fader`]).
+    pub(crate) send_faders: [Option<(BusId, f32)>; SEND_SLOTS],
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
+    /// How many clip effects this strip had to make or drop itself.
+    pub(crate) clip_fx_made: usize,
     clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
     pub(crate) latency: usize,
     /// Sample ages of the selected send taps after their actual applied alignment.
     /// How late the sound was that the inserts got in the last block.
     pub(crate) input_age: SignalAge,
+    /// How late the sound was that went into an Aux last. It may still play that.
+    pub(crate) fed_age: SignalAge,
+    /// An Aux that nothing goes into in this block: all it can play is what went in before.
+    pub(crate) resting: bool,
     pub(crate) send_pre_age: SignalAge,
     pub(crate) send_post_age: SignalAge,
     /// Delay compensation: align this strip with the slowest one (post- and pre-fader paths),
@@ -195,10 +250,16 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
+    /// The extra delay of each send slot to the main mix or an output path (see `route_wait`).
+    pub(crate) send_extra: Vec<DelayLine>,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
     pub(crate) listening: bool,
+    /// The frames of the last block that were this track's live input. A punch edge inside the
+    /// block makes it part of the block: those frames play without a wait, the rest lines up
+    /// ([`DelayLine::process_around`]).
+    pub(crate) heard: std::ops::Range<usize>,
     pub(crate) outbuf: Vec<Vec<f32>>,
     /// The low-passes of this strip's LFE sends, when the session filters them.
     pub(crate) lfe: super::lfe::LfeFeeds,
@@ -261,8 +322,30 @@ impl DelayLine {
         }
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.process_span(io, 0..frames);
+    }
+    /// [`DelayLine::process`], except that frames `live` of the block play as they are: a
+    /// monitored input heard without a wait in a block that a punch edge splits. The line forgets
+    /// them and all before them, so they never play a second time, and the frames after them
+    /// start from silence (the track's own audio from there waits, as after a punch-out on a block
+    /// edge). An empty `live` is [`DelayLine::process`]. No allocation.
+    pub(crate) fn process_around(&mut self, io: &mut [Vec<f32>], frames: usize, live: std::ops::Range<usize>) {
+        if live.is_empty() {
+            self.process(io, frames);
+            return;
+        }
+        self.process_span(io, 0..live.start.min(frames));
+        self.clear();
+        self.process_span(io, live.end.min(frames)..frames);
+    }
+    /// Delay frames `span` of `io`, as the next frames to come through the line.
+    fn process_span(&mut self, io: &mut [Vec<f32>], span: std::ops::Range<usize>) {
+        let frames = span.len();
+        if frames == 0 {
+            return;
+        }
         if self.len == 0 {
-            self.pass(io, frames);
+            self.pass_span(io, span);
             return;
         }
         let start = self.idx;
@@ -275,7 +358,7 @@ impl DelayLine {
             }
             let silent = self.len.saturating_sub(self.held);
             let mut i = start % cap;
-            for (k, x) in ch.iter_mut().take(frames).enumerate() {
+            for (k, x) in ch.iter_mut().take(span.end).skip(span.start).enumerate() {
                 if let Some(w) = ring.get_mut(i) {
                     *w = *x;
                 }
@@ -292,8 +375,10 @@ impl DelayLine {
         self.idx = end;
         self.hold(frames);
     }
-    /// Take in `io` without delaying it (a zero delay). Nothing to do for a line without room.
-    pub(crate) fn pass(&mut self, io: &[Vec<f32>], frames: usize) {
+    /// Take in frames `span` of `io` without delaying them (a zero delay). Nothing to do for a
+    /// line without room.
+    fn pass_span(&mut self, io: &[Vec<f32>], span: std::ops::Range<usize>) {
+        let frames = span.len();
         let start = self.idx;
         let mut end = start;
         for (ring, ch) in self.bufs.iter_mut().zip(io) {
@@ -302,7 +387,8 @@ impl DelayLine {
                 continue;
             }
             let mut i = start % cap;
-            for part in ch.get(..frames).unwrap_or(ch).chunks(cap) {
+            let part = ch.get(span.start.min(ch.len())..span.end.min(ch.len())).unwrap_or(&[]);
+            for part in part.chunks(cap) {
                 let (tail, head) = part.split_at(part.len().min(cap - i));
                 if let Some(w) = ring.get_mut(i..i + tail.len()) {
                     w.copy_from_slice(tail);
@@ -324,20 +410,58 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.held = 0;
     }
+
+    /// Whether it has rings to hold anything in.
+    pub(crate) fn has_rings(&self) -> bool {
+        self.bufs.first().is_some_and(|ring| !ring.is_empty())
+    }
+
+    /// Whether [`DelayLine::reserve`] finds its room on `ch` channels made.
+    pub(crate) fn has_room(&self, ch: usize) -> bool {
+        self.bufs.len() == ch && self.has_rings()
+    }
+
+    /// Goes on in the rings of `other`, empty ones for another number of channels, with what this line holds. Rings
+    /// that grew stay: `reserve` gives them the channels then. Allocates and frees nothing.
+    pub(crate) fn move_to(&mut self, other: &mut DelayLine) {
+        let ring = |line: &DelayLine| line.bufs.first().map_or(0, Vec::len);
+        if ring(self) != ring(other) {
+            return;
+        }
+        for (mine, theirs) in self.bufs.iter_mut().zip(&mut other.bufs) {
+            std::mem::swap(mine, theirs);
+        }
+        std::mem::swap(&mut self.bufs, &mut other.bufs);
+    }
 }
 
 impl Strip {
+    /// The next block doesn't follow on the last one, so a fader moved meanwhile starts at its new level, instead of ramping to it.
+    pub(crate) fn forget_faders(&mut self) {
+        self.fader_db = None;
+        self.send_faders = [None; SEND_SLOTS];
+    }
+
+    /// The whole last block was live input, so it skipped delay compensation altogether.
+    pub(crate) fn heard_whole_block(&self) -> bool {
+        self.listening && self.heard.start == 0
+    }
+
     /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
+    /// Nothing that came in late is left then.
     pub(crate) fn forget_delay(&mut self) {
+        (self.input_age, self.fed_age) = (SignalAge::Known(0), SignalAge::Known(0));
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
+        self.send_extra.iter_mut().for_each(DelayLine::clear);
     }
 
     /// Every buffer a block of `mb` frames in `ch` channels needs, also those a pre-fader send or delay compensation
     /// would first need during playback.
     pub(crate) fn make_room(&mut self, ch: usize, mb: usize) {
         self.buf = vec![vec![0.0; mb]; ch];
+        self.clipbuf = vec![vec![0.0; mb]; ch];
         self.scratch.resize(self.scratch.len().max(mb), 0.0);
         for copies in [&mut self.pre, &mut self.outbuf] {
             copies.clear();
@@ -346,6 +470,49 @@ impl Strip {
         for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra] {
             line.reserve(ch);
         }
+    }
+
+    /// A delay line for each send of `t`, with room where the send may wait. Returns whether any of it had to be made.
+    pub(crate) fn fit_send_lines(&mut self, t: &Track, ch: usize) -> bool {
+        let mut made = self.send_extra.len() != t.mixer.sends.len();
+        if made {
+            self.send_extra.resize_with(t.mixer.sends.len(), DelayLine::default);
+        }
+        if crate::is_live(t) {
+            for (line, send) in self.send_extra.iter_mut().zip(&t.mixer.sends) {
+                if send.as_ref().is_some_and(crate::waits_as_output) {
+                    made |= !line.has_room(ch);
+                    line.reserve(ch);
+                }
+            }
+        }
+        made
+    }
+
+    /// Goes on with `lines`, one per send, in place of its own: a send that had one keeps what it holds. Leaves its own
+    /// there. Allocates and frees nothing.
+    pub(crate) fn take_send_lines(&mut self, lines: &mut Vec<DelayLine>, ch: usize) {
+        for (own, new) in self.send_extra.iter_mut().zip(lines.iter_mut()) {
+            if own.has_rings() {
+                if !own.has_room(ch) {
+                    own.move_to(new);
+                }
+                std::mem::swap(own, new);
+            }
+        }
+        std::mem::swap(&mut self.send_extra, lines);
+    }
+
+    /// Takes the buffers of `room`, a strip made for another number of channels, and leaves it its own. Allocates and
+    /// frees nothing.
+    pub(crate) fn move_to(&mut self, room: &mut Strip) {
+        std::mem::swap(&mut self.buf, &mut room.buf);
+        std::mem::swap(&mut self.clipbuf, &mut room.clipbuf);
+        std::mem::swap(&mut self.pre, &mut room.pre);
+        std::mem::swap(&mut self.outbuf, &mut room.outbuf);
+        self.align.move_to(&mut room.align);
+        self.align_pre.move_to(&mut room.align_pre);
+        self.out_extra.move_to(&mut room.out_extra);
     }
 
     pub(crate) fn new() -> Self {
@@ -365,16 +532,22 @@ impl Strip {
             clock: Clock::from(0),
             gr: 0.0,
             fader_db: None,
+            send_faders: [None; SEND_SLOTS],
             clip_fx: HashMap::new(),
+            clip_fx_made: 0,
             clipbuf: Vec::new(),
             latency: 0,
             input_age: SignalAge::Known(0),
+            fed_age: SignalAge::Known(0),
+            resting: false,
             send_pre_age: SignalAge::Known(0),
             send_post_age: SignalAge::Known(0),
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
+            send_extra: Vec::new(),
             listening: false,
+            heard: 0..0,
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
@@ -553,9 +726,7 @@ fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usi
 fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: usize, to: usize) {
     let first = match &t.mixer.input {
         Route::None => None,
-        Route::Hardware(h) => {
-            Some(h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1)))
-        }
+        Route::Hardware(h) => Some(crate::routing::input_channel(h).unwrap_or(0)),
         _ => Some(0),
     };
     let n_in = live.input.len().max(1);
@@ -596,8 +767,9 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             None => {}
             Some(params) => {
                 let nch = strip.buf.len();
+                let new = usize::from(!strip.clip_fx.contains_key(&clip.id.0));
                 let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
-                fx.configure(params);
+                strip.clip_fx_made = strip.clip_fx_made.wrapping_add(new + fx.configure(params));
                 if clip.start >= block.end.saturating_add(fx.lookahead()) {
                     continue;
                 }
@@ -620,7 +792,11 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
     if let Route::Bus(b) = &t.mixer.input
         && let Some(src) = busses.get(b)
     {
-        let input_age = src.age.input();
+        strip.resting = src.age == SignalAge::Empty;
+        let input_age = src.age.input(src.resting_age.input(strip.fed_age));
+        if src.fed {
+            strip.fed_age = input_age;
+        }
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
         let m = if src.fmt == dst_fmt && ns == nd {
@@ -638,7 +814,9 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
         return input_age;
     }
-    SignalAge::Known(0)
+    // Without an input, it may still play what went in before.
+    strip.resting = true;
+    strip.fed_age
 }
 
 /// Render the track's instrument into the strip.
@@ -783,6 +961,51 @@ pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos:
     true
 }
 
+/// Runs each active hosted insert that the session moves a knob of on `frames` of silence, with the
+/// values in effect at `pos` and the transport stopped, and resets it. A plugin comes back from its
+/// saved state with its knobs where they were when it was saved, which after playing is where the
+/// automation left them. Many glide from there to the first value they get, so the start of a bounce
+/// would depend on where playback stopped. Built-in plugins don't come back from a state. True when a
+/// latency changed. Allocates.
+pub(crate) fn settle_inserts(s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize, max_block: usize) -> bool {
+    let mut changed = false;
+    for (i, ins) in t.mixer.inserts.iter().enumerate() {
+        let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
+        if !ins.active || ins.bypass || slot.failed || !is_third_party(&slot.id) || !moves_knobs(t, ins, i, slot) {
+            continue;
+        }
+        let before = slot.plugin.latency();
+        slot.plugin.set_transport(&transport_at(s, pos, false, false));
+        let mut silence = vec![vec![0.0f32; max_block]; slot.ch.max(1)];
+        let mut left = frames;
+        while left > 0 && max_block > 0 {
+            let n = left.min(max_block);
+            for c in &mut silence {
+                c.fill(0.0);
+            }
+            // Every block: a plugin with more knobs than its queue holds takes them in turns.
+            apply_params(slot, ins, t, i, pos);
+            slot.plugin.process(&mut silence, n);
+            // Some plugins pass a new value on through the main thread.
+            slot.plugin.idle();
+            left -= n;
+        }
+        slot.plugin.reset();
+        changed |= slot.plugin.latency() != before;
+    }
+    changed
+}
+
+/// Whether the session moves a knob of insert `i` of `t`: a lane drives one, or the insert
+/// stores another value than the plugin came back with.
+fn moves_knobs(t: &Track, ins: &soundcraft_model::Insert, i: usize, slot: &PluginSlot) -> bool {
+    let driven =
+        |l: &soundcraft_model::AutomationLane| !l.points.is_empty() && matches!(l.param, AutoParam::Plugin { slot, .. } if usize::from(slot) == i);
+    // A value takes a rounding trip through the plugin's own range.
+    let moved = |(id, value): (&String, &f32)| slot.plugin.param(id).is_some_and(|now| (now - value).abs() > 1e-4 * value.abs().max(1.0));
+    (t.mixer.automation_mode.reads() && t.automation.iter().any(driven)) || ins.params.iter().any(moved)
+}
+
 /// The loudest sample of the first `frames` of `buf`.
 pub(crate) fn loudest(buf: &[Vec<f32>], frames: usize) -> f32 {
     buf.iter().flat_map(|c| c.iter().take(frames)).fold(0.0f32, |m, x| m.max(x.abs()))
@@ -797,7 +1020,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     let mut send_age = input_age.delayed(inst_latency);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !ins.active || ins.bypass || slot.failed {
+        if !slot.plays(ins) {
             continue;
         }
         apply_params(slot, ins, t, i, blk.clock(send_age).at(0));
@@ -836,7 +1059,7 @@ fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize)
     let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], strip.clock, frames);
     let levels =
         if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
-    apply_gain(&levels, strip.clock, frames, 12.0, &mut strip.buf);
+    apply_gain(&levels, strip.clock, frames, crate::FADER_MAX_DB, &mut strip.buf);
 }
 
 /// Whether mute automation mutes the track at `at`: its own, or that of its active VCA Master. `None` when neither lane
@@ -867,10 +1090,12 @@ fn gate_mute_automation(t: &Track, vca: Option<&Track>, strip: &mut Strip, frame
 
 /// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
 /// on, or record-enabled with Options > Monitor Input on Record-Enabled Tracks on while stopped or
-/// recording. A punch-out does not change it, so the input heard up to there plays out.
+/// recording, and an aux or folder on a hardware input always. A punch-out does not change it, so
+/// the input heard up to there plays out.
 pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
-    t.kind == TrackKind::Audio
-        && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
+    crate::plays_live_input(t)
+        || t.kind == TrackKind::Audio
+            && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
@@ -885,7 +1110,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     }
     // Whether this block ends on live input, set by the arm that feeds it.
     let mut ends_on_input = false;
+    // The frames that are live input, set with it.
+    let mut heard = 0..0;
     let mut input_age = SignalAge::Known(0);
+    strip.resting = false;
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
@@ -900,6 +1128,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             }
             monitor_input(t, strip, live, frames);
             ends_on_input = true;
+            heard = 0..frames;
         }
         TrackKind::Audio if live.monitor_only => {}
         // Inside the punch an armed track never plays the take it replaces. With Options > Monitor
@@ -913,7 +1142,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             if let ArmedInput::Punch { from, to } = live.armed_input {
                 if crate::monitors_armed_input(s) {
                     monitor_input_span(t, strip, live, from, to);
-                    ends_on_input = to == frames && !live.input.is_empty();
+                    if !live.input.is_empty() {
+                        ends_on_input = to == frames;
+                        heard = from..to;
+                    }
                 } else {
                     silence_span(strip, from, to);
                 }
@@ -936,6 +1168,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 && !strip.live.auditioning()
                 && !live.audition.iter().any(|a| a.track == t.id) => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
+        TrackKind::Aux | TrackKind::Folder if crate::plays_live_input(t) => {
+            monitor_input(t, strip, live, frames);
+            ends_on_input = !live.input.is_empty();
+        }
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
         }
@@ -943,6 +1179,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         _ => {}
     }
     strip.listening = ends_on_input;
+    strip.heard = heard;
     let trim = db_to_gain(t.mixer.trim_db) * if t.mixer.phase_invert { -1.0 } else { 1.0 };
     if (trim - 1.0).abs() > f32::EPSILON {
         for c in strip.buf.iter_mut() {
