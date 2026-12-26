@@ -66,9 +66,19 @@ impl EventQueue {
         }
     }
 
-    pub(crate) fn sorted(&mut self) -> &[Event] {
+    /// Moves the events of the next `frames` samples to `out`, in time order, and returns how many
+    /// there are. Later ones wait for the next call, counted from its start. An empty block takes
+    /// them all: they act at once.
+    pub(crate) fn take(&mut self, frames: usize, out: &mut [Event; MAX_EVENTS]) -> usize {
         sort_events(&mut self.ev, |e| e.offset);
-        &self.ev
+        let due = if frames == 0 { self.ev.len() } else { self.ev.partition_point(|e| e.offset < frames) };
+        for (d, s) in out.iter_mut().zip(self.ev.drain(..due)) {
+            *d = s;
+        }
+        for e in &mut self.ev {
+            e.offset = e.offset.saturating_sub(frames);
+        }
+        due.min(MAX_EVENTS)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -500,18 +510,11 @@ impl Plugin for SubtractiveSynth {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
         let mut evs = [Event { offset: 0, kind: EventKind::AllOff }; MAX_EVENTS];
-        let count = {
-            let sorted = self.events.sorted();
-            for (d, s) in evs.iter_mut().zip(sorted) {
-                *d = *s;
-            }
-            sorted.len().min(MAX_EVENTS)
-        };
-        self.events.clear();
+        let count = self.events.take(frames, &mut evs);
         let mut next = 0;
         for n in 0..frames {
             while let Some(e) = evs.get(next).filter(|_| next < count) {
-                if e.offset > n && n + 1 < frames {
+                if e.offset > n {
                     break;
                 }
                 let kind = e.kind;

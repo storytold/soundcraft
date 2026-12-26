@@ -205,6 +205,42 @@ The checks hold for every thread of the server process. A path is checked, then 
 program that swaps a link in between can still win that race, so the roots keep an agent to the
 files it was given rather than guarding against other software on the computer.
 
+## Unsaved work
+
+A headless session is autosaved after every change, on a thread of its own. Saving it,
+or replacing it with `session.new`, `session.open`, `session.close` or `session.revert`, drops the
+autosave (recovered work keeps it until it is saved). When the server is killed, crashes, or its
+client disconnects with changes unsaved, the autosave stays, and the next session can recover it:
+
+- `session.recovery.list` finds the unsaved work and deletes nothing. `session_file_newer` marks work
+  whose session file was saved after it; the window deletes such work when it starts. Work a running
+  SoundCraft holds isn't listed. `searched` names the folders looked in, `not_searched` why one
+  couldn't be.
+- `session.recovery.open {dir}` opens it, unsaved. It is refused while the open session has unsaved
+  changes, unless `replace: true`. `path` is null when the session file may have changed since: save
+  it as a new session. The recovery folder goes once everything in it was found and is autosaved
+  again; otherwise it stays (`removed: false`), and so does one opened by `soundcraft-cli run`. Files
+  that couldn't be deleted then go when a later session ends. Until the recovered work is saved,
+  replacing it with another session keeps its autosave, so it can be recovered again. When the
+  recovered work couldn't be autosaved, the answer's `autosave_error` says why.
+- `session.recovery.discard {dir}` deletes it for good.
+
+Without automation roots the autosaves are in the app's own `Autosave` folder, so the window offers a
+headless session's unsaved work when it starts, and the commands find the window's. There is no such
+folder, and no autosave, with `SOUNDCRAFT_NO_PREFS`, or for a Nightly `soundcraft-cli` without
+`SOUNDCRAFT_CONFIG_DIR`. With roots the autosaves are in a `SoundCraft Autosave` folder in a write
+root, one that is also inside a read root when there is one; otherwise the work is kept, but the
+session can't read it back. That folder goes when nothing is in it.
+
+When an autosave fails, it is tried again with later calls (every two seconds at most) and when the
+session ends, and
+`autosave_error` says why, in `session.recovery.list` and in `inspect_session`. `autosaving` is false
+when there is nowhere to write. `soundcraft-cli run` and `script` don't autosave.
+
+In the open window the commands do what its recovery question does, and the status line reports
+failures. An agent in the window is kept to the agent folders there too: it can recover work agents
+left in them, but the window's own unsaved work is for the person at the window.
+
 ## Tools
 
 | Tool | Purpose |

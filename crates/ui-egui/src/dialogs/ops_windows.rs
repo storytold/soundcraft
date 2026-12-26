@@ -305,7 +305,10 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(crate::localization::text("Analyses the captured range on the selected tracks."));
             let range = beat_analysis_range(ui, app);
-            ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")));
+            crate::widgets::add_slider(
+                ui,
+                egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")),
+            );
             crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
             crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
             ui.horizontal(|ui| {
@@ -541,14 +544,20 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                             ui.selectable_value(&mut app.ops.quant_grid, g.to_string(), g);
                         }
                     });
-                    ui.add(egui::Slider::new(&mut app.ops.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")));
-                    ui.add(egui::Slider::new(&mut app.ops.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")));
+                    crate::widgets::add_slider(
+                        ui,
+                        egui::Slider::new(&mut app.ops.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")),
+                    );
+                    crate::widgets::add_slider(
+                        ui,
+                        egui::Slider::new(&mut app.ops.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")),
+                    );
                 }
                 "transpose" => {
-                    ui.add(egui::Slider::new(&mut app.ops.transpose, -48..=48).text(crate::localization::text("Semitones")));
+                    crate::widgets::add_slider(ui, egui::Slider::new(&mut app.ops.transpose, -48..=48).text(crate::localization::text("Semitones")));
                 }
                 "change velocity" => {
-                    ui.add(egui::Slider::new(&mut app.ops.velocity_add, -127..=127).text(crate::localization::text("Add")));
+                    crate::widgets::add_slider(ui, egui::Slider::new(&mut app.ops.velocity_add, -127..=127).text(crate::localization::text("Add")));
                 }
                 "change duration" => {
                     let current = DURATION_MODES.iter().find(|(mode, _)| *mode == app.ops.duration_mode).unwrap_or(&DURATION_MODES[0]).1;
@@ -613,13 +622,24 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(crate::localization::text("Non-destructive, applied at playback to the selected MIDI tracks."));
             let mut changed = RtpChanged::default();
-            changed.velocity =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_velocity, -127..=127).text(crate::localization::text("Velocity +"))).changed();
+            changed.velocity = crate::widgets::add_slider(
+                ui,
+                egui::Slider::new(&mut app.ops.rtp_velocity, -127..=127).text(crate::localization::text("Velocity +")),
+            )
+            .changed();
             changed.transpose =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_transpose, -48..=48).text(crate::localization::text("Transpose"))).changed();
-            changed.duration =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_duration, 1.0..=400.0).text(crate::localization::text("Duration %"))).changed();
-            changed.delay = ui.add(egui::Slider::new(&mut app.ops.rtp_delay, -960..=960).text(crate::localization::text("Delay (ticks)"))).changed();
+                crate::widgets::add_slider(ui, egui::Slider::new(&mut app.ops.rtp_transpose, -48..=48).text(crate::localization::text("Transpose")))
+                    .changed();
+            changed.duration = crate::widgets::add_slider(
+                ui,
+                egui::Slider::new(&mut app.ops.rtp_duration, 1.0..=400.0).text(crate::localization::text("Duration %")),
+            )
+            .changed();
+            changed.delay = crate::widgets::add_slider(
+                ui,
+                egui::Slider::new(&mut app.ops.rtp_delay, -960..=960).text(crate::localization::text("Delay (ticks)")),
+            )
+            .changed();
             if let Some(p) = rtp_params(changed, &app.ops) {
                 let _ = app.engine.execute_merged("event.midi_rtp", &p, "rtp");
             }

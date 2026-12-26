@@ -28,6 +28,7 @@ pub(crate) mod impulse;
 mod impulse_library;
 mod insert_sections;
 mod instrument;
+mod merge_strip;
 mod midi;
 pub(crate) mod midi_clipboard;
 mod midi_overlaps;
@@ -111,7 +112,7 @@ pub use midi::{
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
 
 pub(crate) use edit::remember_selection;
-pub(crate) use mix::current_value;
+pub(crate) use mix::{LinkedMoves, current_value};
 pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;

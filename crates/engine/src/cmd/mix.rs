@@ -458,7 +458,7 @@ fn set_grouped(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcra
 }
 
 /// Apply a change to `t`'s active mix-group siblings only, for a change `t` already took.
-fn set_siblings(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcraft_model::Track)) {
+fn set_siblings(s: &mut Session, t: TrackId, attr: &str, mut f: impl FnMut(&mut soundcraft_model::Track)) {
     for id in grouped_ids(s, t, attr) {
         if id != t
             && let Some(tr) = s.track_mut(id)
@@ -607,6 +607,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.volume", "`group_levels` requires one target"));
     }
     let from = group_origin(p, tracks.len(), abs.is_some())?;
+    let mut linked = e.linked_moves();
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
     // to play at +12 with nothing to show it.
@@ -654,14 +655,17 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
             if done.contains(&id) {
                 continue;
             }
-            if let Some(tr) = s.track_mut(id) {
-                tr.mixer.volume_db = fader(tr.mixer.volume_db + d);
+            if let Some(tr) = s.track_mut(id)
+                && linked.shift(id, Control::Volume, &mut tr.mixer.volume_db, d, (-144.0, 12.0))
+            {
+                clamped.set(true);
             }
             done.push(id);
         }
     }
     // Every requested track at its final volume, also one that moved as a group sibling of an
     // earlier target and was skipped above.
+    let s = e.keep_linked_moves(linked);
     let volumes: Vec<Value> = tracks.iter().filter_map(|t| s.track(*t)).map(|tr| json!({"track": tr.id.0, "db": tr.mixer.volume_db})).collect();
     Ok(json!({"tracks": tracks.len(), "volumes": volumes, "clamped": clamped.get()}))
 }
@@ -685,8 +689,7 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(usize::try_from(i64_or(p, "index", -1)).ok().filter(|n| whole && *n <= 1).ok_or_else(|| bad("mix.pan", "`index` must be 0 or 1"))?)
         }
     };
-    let s = e.session_mut();
-    for tr in tracks.iter().filter_map(|t| s.track(*t)) {
+    for tr in tracks.iter().filter_map(|t| e.session().track(*t)) {
         match (idx, tr.mixer.pan.len()) {
             (None, 2) => return Err(bad("mix.pan", format!("`{}` is stereo: give `index` 0 (left channel) or 1 (right channel)", tr.name))),
             (Some(1), 1) => return Err(bad("mix.pan", format!("`{}` is mono: its only panner is `index` 0", tr.name))),
@@ -694,6 +697,9 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let idx = idx.unwrap_or(0);
+    // Only once nothing can be refused any more: a refused tick leaves the drag as it was.
+    let mut linked = e.linked_moves();
+    let s = e.session_mut();
     // A linked pan moves each sibling by the same amount, as linked faders do, and only siblings
     // with as many panners as the moved track: a mono pan says nothing about a stereo pair.
     // As for volume, a track moves once, and a target already moved as an earlier target's
@@ -721,11 +727,12 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
                 && tr.mixer.pan.len() == width
                 && let Some(slot) = tr.mixer.pan.get_mut(idx)
             {
-                *slot = (*slot + d).clamp(-1.0, 1.0);
+                linked.shift(id, Control::Pan(idx), slot, d, (-1.0, 1.0));
                 done.push(id);
             }
         }
     }
+    let s = e.keep_linked_moves(linked);
     // Each requested track where it ended: one in the same group as an earlier target keeps its
     // offset, so it can end away from `pan`.
     let pans: Vec<Value> =
@@ -2224,12 +2231,13 @@ pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = send_level_target(e, p)?;
     let levels = group_levels(e, p, "mix.send_level")?;
+    let empty = || bad("mix.send_level", "empty send slot");
+    if e.session().track(t).and_then(|tr| tr.mixer.sends.get(slot)).is_none_or(Option::is_none) {
+        return Err(empty());
+    }
+    let mut linked = e.linked_moves();
     let s = e.session_mut();
-    let sl = s
-        .track_mut(t)
-        .and_then(|tr| tr.mixer.sends.get_mut(slot))
-        .and_then(Option::as_mut)
-        .ok_or_else(|| bad("mix.send_level", "empty send slot"))?;
+    let sl = s.track_mut(t).and_then(|tr| tr.mixer.sends.get_mut(slot)).and_then(Option::as_mut).ok_or_else(empty)?;
     let (old_level, old_pan) = (sl.level_db, sl.pan);
     if let Some(db) = p.get("db").and_then(Value::as_f64) {
         sl.level_db = (db as f32).clamp(-144.0, 12.0);
@@ -2259,14 +2267,14 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     if dl != 0.0 {
         set_siblings(s, t, &slot_attribute("send", slot, "level"), |tr| {
             if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
-                x.level_db = (x.level_db + dl).clamp(-144.0, 12.0)
+                linked.shift(tr.id, Control::SendLevel(slot), &mut x.level_db, dl, (-144.0, 12.0));
             }
         });
     }
     if dp != 0.0 {
         set_siblings(s, t, &slot_attribute("send", slot, "pan"), |tr| {
             if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
-                x.pan = (x.pan + dp).clamp(-1.0, 1.0)
+                linked.shift(tr.id, Control::SendPan(slot), &mut x.pan, dp, (-1.0, 1.0));
             }
         });
     }
@@ -2277,6 +2285,7 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         });
     }
+    e.keep_linked_moves(linked);
     Ok(json!({"send": out}))
 }
 
@@ -3035,6 +3044,9 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 mod headphone_mix;
+mod linked_moves;
+use linked_moves::Control;
+pub(crate) use linked_moves::LinkedMoves;
 mod send_transfer;
 
 mod route_to_track;

@@ -1257,9 +1257,13 @@ impl SoundApp {
     /// A gesture's undo merge ends, unless a running automation pass has written, which keeps
     /// itself and what is dragged during it one step until Stop.
     pub(crate) fn end_idle_merge(&mut self) {
+        // The drag is over either way: linked faders held at the end of their range don't wait for the next one.
+        self.engine.end_linked_moves();
         if self.touched.is_empty()
             && self.touched_sends.is_empty()
             && !self.write_pass.wrote
+            // The pointer turning a knob in a plugin's own window isn't seen here.
+            && !self.plugin_turn_goes_on()
             // A gesture in the separate Mix window has a pointer of its own; once that window
             // is gone, nothing else will end its merge.
             && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
@@ -2250,7 +2254,7 @@ fn punch_tail(
 }
 
 /// The merge key that makes an automation pass, and what is dragged during it, one undo step.
-const PASS: &str = "automation_pass";
+pub(super) const PASS: &str = "automation_pass";
 
 /// Seconds a lane let go of in Touch takes to glide back to the curve it had before the pass.
 const TOUCH_RETURN: f64 = 0.25;
@@ -2773,8 +2777,12 @@ mod tests {
         earlier.close_autosave();
         let left = soundcraft_engine::autosave::leftovers(&root);
         assert_eq!(left.len(), 1, "{left:?}");
-        let gone = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Gone"), ..left[0].clone() };
-        for (what, leftover, own) in [("recovered", &left[0], "Recovered "), ("failed", &gone, "Couldn't recover ")] {
+        // Work that is there but can't be read.
+        let broken = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Broken"), ..left[0].clone() };
+        std::fs::create_dir(&broken.dir).unwrap();
+        std::fs::write(broken.dir.join("lock"), "").unwrap();
+        std::fs::write(broken.dir.join("session.scraft"), "not a session").unwrap();
+        for (what, leftover, own) in [("recovered", &left[0], "Recovered "), ("failed", &broken, "Couldn't recover ")] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.autosave_dir = None;
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
@@ -2785,6 +2793,17 @@ mod tests {
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
         }
+        // Work that is gone changes nothing: the take still waits, so nothing is said about it.
+        let gone = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Gone"), ..left[0].clone() };
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = None;
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
+        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+        app.recover(&gone);
+        assert!(app.ui.status.starts_with("Couldn't recover ") && !app.ui.status.contains("won't be placed"), "{}", app.ui.status);
+        assert!(app.take_plan.is_some(), "the take still waits");
     }
 
     /// When the drive or the audio device goes away while it records, the status says why the
@@ -3817,6 +3836,24 @@ mod tests {
             app.handle_transport(1.0 / 60.0);
             assert!(app.take_plan.is_none(), "{id}: no plan left for the new document");
         }
+    }
+
+    /// Recovering other work by command while a punch is in its tail places the take first: it is
+    /// unsaved work of the open session, so the command is refused unless told to replace it.
+    #[test]
+    fn a_recovery_by_command_during_a_punch_tail_counts_the_take_as_unsaved_work() {
+        let (mut app, track, take) = app_punched_to_60_000("recover-in-tail");
+        app.ui.record_offset = -480;
+        app.take_plan.as_mut().unwrap().placement_offset = 480;
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let clips = app.engine.session().track(track).unwrap().clips().len();
+        app.engine.mark_clean();
+        let refused = app.run("session.recovery.open", json!({"dir": "/nowhere"})).unwrap_err();
+        let placed = app.engine.session().track(track).unwrap().clips().len();
+        let _ = std::fs::remove_file(&take);
+        assert!(app.take_tail.is_none() && placed > clips, "finished first");
+        assert!(refused.contains("unsaved changes"), "{refused}");
     }
 
     /// The punch-out waits for no round trip of a second or more, so placement does not use one

@@ -809,6 +809,8 @@ pub struct SoundApp {
     autosaver: Option<soundcraft_engine::autosave::Autosaver>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).
     autosaved_rev: u64,
+    /// The open session is work `session.recovery.open` brought back, not saved since.
+    pub(crate) recovered_by_command: bool,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
@@ -865,7 +867,8 @@ pub struct SoundApp {
     /// the user Undo brings them back, which holds only while that move is still the next Undo.
     song_start_warning_doc: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
-    /// next draws, so a window not on screen catches up when it is shown.
+    /// next draws, so a window not on screen catches up when it is shown. A window has a request only for a track
+    /// it has a row or strip for, and a replaced session drops both.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
     /// The strips the Mix window is narrowed to.
@@ -1041,16 +1044,27 @@ pub struct SoundApp {
     replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
+    /// The plugins whose values Undo or Redo just changed, one entry per plugin and step.
+    history_moves: Vec<app::HistoryMove>,
+    /// The turn of a plugin's knob that its newest undo step holds.
+    plugin_turn: Option<app::PluginTurn>,
+    /// The instrument last set in its own panel in SoundCraft, with the undo step that edit is in.
+    instrument_panel_step: Option<(TrackId, u64)>,
     /// Source controls updated by the panel since the last editor poll.
     panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
+    /// Plugins whose own window is open, compared for changes they don't report (see `watch_plugin_windows`).
+    watched_plugins: std::collections::BTreeMap<(TrackId, usize), app::plugin_watch::Watched>,
     /// Reports drained by a detached export, still owed to the next ordinary editor poll.
     export_edits: Vec<export::PendingEdit>,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests read which plugin values were sent again.
+    #[cfg(test)]
+    resent_params: Vec<(TrackId, usize, &'static str)>,
     /// Tests stand in for the player's live instances: the state generation they were made for.
     #[cfg(test)]
     live_generation_fixture: Option<u64>,

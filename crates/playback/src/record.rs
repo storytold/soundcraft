@@ -395,10 +395,14 @@ where
     let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved_by = Arc::clone(&moved);
     let hz = config.sample_rate;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut priority, give_back) = crate::priority::AskOnce::new();
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            priority.ask(data.len() / frame, hz);
             sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.period.store((data.len() / frame) as u64, Ordering::Relaxed);
             let called = std::time::Instant::now();
@@ -431,6 +435,8 @@ where
         move |e: cpal::Error| {
             // Possibly the audio thread (see `crate::mark_audio_thread`).
             crate::mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            give_back.on_error(&e);
             // cpal 0.18 reports every operation through one error type; a device that went away
             // or a stream that must be rebuilt (`StreamInvalidated`) stops capture.
             // `DeviceChanged` (a rerouted default device) and an xrun are not faults.

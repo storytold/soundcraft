@@ -7644,6 +7644,46 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
 
+/// A plugin that left the session's value by itself (its own window) gets it again when asked, and
+/// only that value: resending others can disturb what sounds.
+#[test]
+fn a_value_is_sent_again_on_request_only() {
+    #[derive(Clone, Default)]
+    struct Sets(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Plugin for Sets {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            soundcraft_dsp::plugin_info("gain").unwrap()
+        }
+        fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, id: &str, _: f32) -> bool {
+            self.0.lock().unwrap().push(id.to_string());
+            true
+        }
+        fn param(&self, _: &str) -> Option<f32> {
+            None
+        }
+        fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+    }
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut ins = Insert::new("clap:test.sets");
+    ins.params.extend([("a".to_string(), 1.0), ("b".to_string(), 2.0)]);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let sets = Sets::default();
+    let mut eng = MixEngine::new(48_000.0, 256);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.sets".into(), ch: 1, plugin: Box::new(sets.clone()) }]);
+    let mut out = vec![vec![0.0; 256]; 2];
+    eng.render(&s, 0, 256, &mut out);
+    sets.0.lock().unwrap().clear();
+    eng.render(&s, 256, 256, &mut out);
+    assert!(sets.0.lock().unwrap().is_empty());
+    eng.resend_param(&s, t, 0, "b");
+    eng.render(&s, 512, 256, &mut out);
+    assert_eq!(*sets.0.lock().unwrap(), ["b"]);
+}
+
 /// The bytes of another plugin's state can look like the two parts of a VST3 state.
 #[test]
 fn only_the_state_of_a_vst3_plugin_has_a_part_that_is_not_compared() {
