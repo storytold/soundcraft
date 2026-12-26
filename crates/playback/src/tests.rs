@@ -7103,3 +7103,50 @@ fn a_tail_left_on_the_master_is_gone_when_monitoring_starts_again() {
     monitor(&st, true);
     assert_eq!(silent_input(&mut st, 100), 0.0);
 }
+
+/// On a device at another rate than the session, the tail goes on from the sound without a jump, both at a Stop and
+/// where playback ends by itself.
+#[test]
+fn a_tail_starts_without_a_jump_on_a_device_at_another_rate() {
+    use soundcraft_model::Insert;
+    for (session_rate, device_rate) in [(48_000, 44_100), (48_000, 96_000), (44_100, 48_000)] {
+        let seconds = |s: f64, rate: u32| (s * f64::from(rate)) as usize;
+        for ends_by_itself in [false, true] {
+            // Nothing but repeats 200 ms late: the tone goes on that long after playback.
+            let (mut st, tx) = clip_on_a_device(session_rate, device_rate, tone(220.0, session_rate));
+            st.fill(&mut [0.0], 1);
+            let mut s = Session::clone(&st.session);
+            for t in &mut s.tracks {
+                t.mixer.input_monitor = false;
+                if !t.clips().is_empty() {
+                    let mut delay = Insert::new("mod_delay");
+                    for (name, value) in [("mix", 100.0), ("time", 200.0), ("feedback", 0.0), ("depth", 0.0)] {
+                        delay.params.insert(name.into(), value);
+                    }
+                    t.mixer.inserts[0] = Some(delay);
+                }
+            }
+            tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+            let end = seconds(0.4, session_rate) as i64;
+            tx.send(Cmd::Play { from: 0, end: ends_by_itself.then_some(end), looped: None }).unwrap();
+            let mut out = vec![0.0f32; seconds(0.55, device_rate)];
+            let stop = seconds(0.4, device_rate);
+            let mut told = false;
+            for (i, callback) in out.chunks_mut(256).enumerate() {
+                if !ends_by_itself && !told && i * 256 >= stop {
+                    tx.send(Cmd::Stop).unwrap();
+                    told = true;
+                }
+                st.fill(callback, 1);
+            }
+            assert!(!st.shared.playing.load(Ordering::Relaxed));
+            if ends_by_itself {
+                assert_eq!(st.shared.position.load(Ordering::Relaxed), end);
+            }
+            let step = |part: &[f32]| part.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+            let (before, after) = (step(&out[seconds(0.25, device_rate)..seconds(0.38, device_rate)]), step(&out[seconds(0.38, device_rate)..]));
+            assert!(before > 0.005, "the tone is heard: {before}");
+            assert!(after < 1.05 * before, "{session_rate} to {device_rate} Hz, by itself: {ends_by_itself}: {after} after {before}");
+        }
+    }
+}

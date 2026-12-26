@@ -661,9 +661,17 @@ impl AudioState {
                         self.next = self.pos;
                         self.mix.release_auditions();
                     } else {
-                        self.drop_waiting();
+                        // What waits for the rate filter is the start of the tail, which jumps without it. Not when
+                        // something is heard live: that would come late.
+                        let mut at = self.next;
+                        if !stopped || self.live {
+                            self.drop_waiting();
+                            at = self.pos;
+                        }
+                        self.next = self.pos;
+                        self.rounds_ahead = 0;
                         if stopped {
-                            self.ring = Some(RingOut::new(self.pos, false));
+                            self.ring = Some(RingOut::new(at, false));
                             self.mix.release_auditions();
                             // The meters go on with the tail, not with the last peak before it.
                             self.unsent.silence();
@@ -1155,9 +1163,9 @@ impl AudioState {
     /// was monitored late.
     fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, monitoring: bool) {
         while self.read as usize + ahead >= self.pending_len {
-            // The frames before the end are all played before the transport stops. The filter reads
-            // silence after them.
-            let waits = (self.read as usize) < self.pending_len;
+            // While something is recorded or heard live, the frames before the end are all played before the
+            // transport stops, and the filter reads silence after them. Otherwise it reads the start of the tail.
+            let waits = (self.read as usize) < self.pending_len && (self.live || self.recording);
             // Playback may have ended in this very fill, and its tail begun.
             if (!self.playing && !monitoring && self.ring.is_none()) || (waits && self.at_end()) {
                 break;
@@ -1246,7 +1254,9 @@ impl AudioState {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = None;
                 }
-                self.move_playhead();
+                // At the end, also when the last frames before it still wait to be played.
+                self.pos = e;
+                self.shared.position.store(e, Ordering::Relaxed);
                 self.playing = false;
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
