@@ -102,6 +102,8 @@ pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dy
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, scripted.clone()));
     let windows = Arc::new(ScriptedWindows { system, scripted });
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::os_window::app_id());
+    #[cfg(target_os = "macos")]
+    ctx.add_plugin(crate::os_dialog::Escape::default());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }
 

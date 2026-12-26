@@ -580,6 +580,15 @@ mod native {
     }
 
     #[test]
+    fn in_front_of_the_edit_window_escape_closes_a_tool_window() {
+        let (ctx, mut app) = desktop();
+        app.run("window.automation", json!({"value": true})).unwrap();
+        frames(&ctx, &mut app, Vec::new());
+        frames(&ctx, &mut app, key_tap(Key::Escape, Modifiers::NONE));
+        assert!(!app.ui.show_automation, "Escape closed nothing; window in front: {:?}", FRONT.get());
+    }
+
+    #[test]
     fn in_front_of_the_edit_window_a_modal_dialog_keeps_its_keys_from_the_session() {
         let (ctx, mut app) = desktop();
         app.run("setup.preferences", json!({"value": true})).unwrap();
@@ -587,6 +596,26 @@ mod native {
         frames(&ctx, &mut app, key_tap(Key::Space, Modifiers::NONE));
         assert!(app.ui.show_preferences);
         assert!(!app.engine.transport.playing, "Space started the transport from under Preferences");
+    }
+
+    #[test]
+    fn in_front_of_the_edit_window_one_held_escape_closes_only_one_tool() {
+        let (ctx, mut app) = desktop();
+        app.ui.show_system_usage = true;
+        frames(&ctx, &mut app, Vec::new());
+        let behind = FRONT.get();
+        app.ui.show_automation = true;
+        frames(&ctx, &mut app, Vec::new());
+        assert_ne!(FRONT.get(), behind);
+        frames(&ctx, &mut app, key_down(Key::Escape, Modifiers::NONE));
+        assert!(!app.ui.show_automation);
+        FRONT.set(behind);
+        frames(&ctx, &mut app, key_down(Key::Escape, Modifiers::NONE));
+        assert!(app.ui.show_system_usage, "the repeat reached the newly focused window");
+        let mut keys = key_tap(Key::Escape, Modifiers::NONE);
+        keys.reverse();
+        frames(&ctx, &mut app, keys);
+        assert!(!app.ui.show_system_usage, "a release and a new press in one pass close it");
     }
 
     /// A dialog's keys are read in the window it is drawn in.
