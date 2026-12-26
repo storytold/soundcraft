@@ -501,6 +501,18 @@ pub(crate) struct Press {
     mods: Modifiers,
 }
 
+impl Press {
+    /// The key press an event is, and whether it is an auto-repeat.
+    pub(crate) fn of(event: &egui::Event) -> Option<(Self, bool)> {
+        match event {
+            egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
+                Some((Self { key: *key, physical: *physical_key, mods: *modifiers }, *repeat))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Runs the presses [`handle`] left for after the panels: whether the piano roll or the Edit window takes them depends
 /// on the pointer being over the roll, and only now is the roll's place this frame's. With the pointer over it, the
 /// roll has already acted on them as it was drawn.
@@ -520,24 +532,30 @@ pub(crate) fn run_after_panels(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Whether this press is the piano roll's with the pointer over it and the Edit window's otherwise: Split with notes
 /// selected, Paste with notes copied, and the range keys I and O.
-fn roll_pointer_decides(app: &SoundApp, Press { key, mods, .. }: Press, mac: bool, windows: bool) -> bool {
-    let plain = !mods.command && !mods.alt && !mods.ctrl && !mods.shift;
-    let decides = (key == Key::E && mods_match(Modifiers::COMMAND, mods, mac) && !app.midi.selected.is_empty())
-        || (note_clipboard_chord(key, mods, windows, mac) == Some(Clip::Paste) && !app.engine.note_clipboard.is_empty())
-        || (plain && matches!(key, Key::I | Key::O));
+fn roll_pointer_decides(app: &SoundApp, press: Press, mac: bool, windows: bool) -> bool {
+    let decides = match note_key(press, mac, windows) {
+        Some(NoteKey::Split) => !app.midi.selected.is_empty(),
+        Some(NoteKey::Paste) => !app.engine.note_clipboard.is_empty(),
+        Some(_) => false,
+        None => press.mods.is_none() && matches!(press.key, Key::I | Key::O) && !given_to_command(press, mac),
+    };
     decides && midi_editor_drawn(app)
 }
 
 /// Runs what a press stands for. Returns whether it stood for anything.
-fn dispatch(app: &mut SoundApp, Press { key, physical, mods }: Press, mac: bool, windows: bool) -> bool {
+fn dispatch(app: &mut SoundApp, press: Press, mac: bool, windows: bool) -> bool {
+    // The MIDI editor's own cut, copy, paste, duplicate, split and join run instead of the clip ones, and so does its
+    // delete by a key given to Clear.
+    if notes_take(app, press, mac, windows) || given_to_command(press, mac) && deletes_notes(press, mac) && editor_has_notes(app) {
+        return true;
+    }
+    let Press { key, physical, mods } = press;
     // A shortcut the person set comes before the keys with a meaning of their own, the older clipboard chords among them.
     if rebound(app, rebound_key(key, physical, mods, mac), mods, mac) {
         return true;
     }
     if let Some(id) = legacy_clipboard_command(key, mods, windows) {
-        if !notes_take_clipboard(app, key, mods, windows, mac) {
-            run_shortcut(app, id);
-        }
+        run_shortcut(app, id);
         return true;
     }
     (!released(key, mods, mac) && fixed(app, key, mods, mac))
@@ -549,18 +567,19 @@ fn dispatch(app: &mut SoundApp, Press { key, physical, mods }: Press, mac: bool,
 
 /// The Edit command Windows' older clipboard chords run: Shift+Delete, Ctrl+Insert and Shift+Insert
 /// do what Ctrl+X, Ctrl+C and Ctrl+V do. The window layer no longer turns them into clipboard events,
-/// so without this Shift+Delete would reach the Delete handlers as a plain delete. None for a command
-/// that was given other keys, or none.
+/// so without this Shift+Delete would reach the Delete handlers as a plain delete.
 fn legacy_clipboard_command(key: Key, mods: Modifiers, windows: bool) -> Option<&'static str> {
-    if !matches!(key, Key::Delete | Key::Insert) {
-        return None;
-    }
-    let command = clipboard_chord(key, mods, windows).map(|clip| match clip {
+    if matches!(key, Key::Delete | Key::Insert) { clipboard_command(key, mods, windows) } else { None }
+}
+
+/// The Edit command a clipboard chord stands for. None for a command that was given other keys, or none.
+fn clipboard_command(key: Key, mods: Modifiers, windows: bool) -> Option<&'static str> {
+    let command = match clipboard_chord(key, mods, windows)? {
         Clip::Cut => "edit.cut",
         Clip::Copy => "edit.copy",
         Clip::Paste => "edit.paste",
-    });
-    command.filter(|id| keeps_default(id))
+    };
+    keeps_default(command).then_some(command)
 }
 
 /// Whether a focused control outside the floating windows leaves `key` to the shortcuts: a chord with Cmd,
@@ -932,18 +951,6 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             run_shortcut(app, "edit.clear");
             true
         }
-        // The MIDI editor's own copy, cut, paste, duplicate, split and join run instead of the clip ones.
-        Key::C | Key::X | Key::V if notes_take_clipboard(app, key, m, false, mac) => true,
-        Key::D | Key::H
-            if mods_match(Modifiers::COMMAND, m, mac)
-                && midi_editor_drawn(app)
-                && !app.midi.selected.is_empty()
-                && crate::panels::midi_editor::target_clip(app).is_some() =>
-        {
-            true
-        }
-        // Split cuts at the pointer, so it is the editor's only with the pointer on the roll.
-        Key::E if mods_match(Modifiers::COMMAND, m, mac) && midi_editor_drawn(app) && !app.midi.selected.is_empty() && roll_has_pointer(app) => true,
         // +/- nudge the notes selected in the MIDI editor, not the clips. With an audio clip selected since, the editor
         // has no clip and its old note selection counts for nothing.
         Key::Plus | Key::Equals | Key::Minus
@@ -1299,43 +1306,83 @@ fn midi_dock_drawn(app: &SoundApp) -> bool {
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
 }
 
-/// The clipboard request a chord makes of the MIDI editor's notes. On a Mac, Cmd+Ctrl+X is Cut Clip Gain, not Cut.
-pub(crate) fn note_clipboard_chord(key: Key, m: Modifiers, windows: bool, mac: bool) -> Option<Clip> {
-    clipboard_chord(key, m, windows).filter(|_| !(mac && m.ctrl))
+/// What the MIDI editor does with its notes on the keys of an Edit command, which works on clips elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteKey {
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Split,
+    Join,
 }
 
-/// Whether the MIDI editor takes this clipboard chord for its notes: copy and cut with notes selected, paste with the
-/// pointer on the roll and notes copied.
-fn notes_take_clipboard(app: &SoundApp, key: Key, m: Modifiers, windows: bool, mac: bool) -> bool {
+/// The note command a press stands for, by the keys the Edit commands have now: a shortcut the person set works on notes
+/// as it does on clips, and keys that were taken from a command do so on neither.
+pub(crate) fn note_key(Press { key, physical, mods }: Press, mac: bool, windows: bool) -> Option<NoteKey> {
+    let given = rebound_for(rebound_key(key, physical, mods, mac), mods, mac);
+    // On a Mac, Cmd+Ctrl+X is Cut Clip Gain, not Cut.
+    let clipboard = || clipboard_command(key, mods, windows).filter(|_| !(mac && mods.ctrl));
+    match given.or_else(clipboard).or_else(|| command_for(key, mods, mac))? {
+        "edit.cut" => Some(NoteKey::Cut),
+        "edit.copy" => Some(NoteKey::Copy),
+        "edit.paste" => Some(NoteKey::Paste),
+        "edit.duplicate" => Some(NoteKey::Duplicate),
+        "edit.separate" => Some(NoteKey::Split),
+        "edit.heal" => Some(NoteKey::Join),
+        _ => None,
+    }
+}
+
+/// Whether a press deletes the notes selected in the MIDI editor: plain Delete or Backspace (Shift+Delete is Windows' Cut
+/// chord, #1473), unless the person gave it to a command other than Clear.
+pub(crate) fn deletes_notes(Press { key, mods, .. }: Press, mac: bool) -> bool {
+    mods.is_none() && matches!(key, Key::Delete | Key::Backspace) && rebound_for(key, mods, mac).is_none_or(|id| id == "edit.clear")
+}
+
+/// Whether the person gave these keys to a command. They run only that then, and the MIDI editor leaves them.
+fn given_to_command(Press { key, physical, mods }: Press, mac: bool) -> bool {
+    rebound_for(rebound_key(key, physical, mods, mac), mods, mac).is_some()
+}
+
+/// The modifiers `key` was pressed with in this pass, auto-repeats included, if they fit and the keys were not given to a
+/// command. The pass's own modifiers are those at its end: a quick Shift+Up can have let go of Shift by then.
+pub(crate) fn pressed_for_itself(i: &egui::InputState, key: Key, mac: bool, fits: impl Fn(Modifiers) -> bool) -> Option<Modifiers> {
+    let own = |(press, _): (Press, bool)| (press.key == key && fits(press.mods) && !given_to_command(press, mac)).then_some(press.mods);
+    i.events.iter().filter_map(Press::of).find_map(own)
+}
+
+/// Whether the MIDI editor takes this press for its notes: paste and split with the pointer on the roll, as that is where
+/// they work, and the others wherever it is.
+fn notes_take(app: &SoundApp, press: Press, mac: bool, windows: bool) -> bool {
+    let Some(action) = note_key(press, mac, windows) else { return false };
     midi_editor_drawn(app)
-        && match note_clipboard_chord(key, m, windows, mac) {
-            Some(Clip::Copy | Clip::Cut) => !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some(),
-            Some(Clip::Paste) => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
-            None => false,
+        && match action {
+            NoteKey::Paste => roll_has_pointer(app) && !app.engine.note_clipboard.is_empty(),
+            NoteKey::Split => roll_has_pointer(app) && !app.midi.selected.is_empty(),
+            NoteKey::Cut | NoteKey::Copy | NoteKey::Duplicate | NoteKey::Join => editor_has_notes(app),
         }
 }
 
-/// Whether the MIDI editor, drawn now, can take this chord for its notes, wherever the pointer is: copy and
-/// cut (⌘C, ⌘X) and duplicate and join (⌘D, ⌘H) with notes selected, paste (⌘V) with notes copied, split (⌘E)
-/// with notes selected. The pointer decides only what the key does once it arrives ([`roll_pointer_decides`]),
+/// Whether the MIDI editor is open on a clip with notes selected.
+fn editor_has_notes(app: &SoundApp) -> bool {
+    midi_editor_drawn(app) && !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some()
+}
+
+/// Whether the MIDI editor, drawn now, can take this chord for its notes, wherever the pointer is: copy, cut,
+/// duplicate, join and split with notes selected, and paste with notes copied, on the keys these commands
+/// have now ([`note_key`]). The pointer decides only what the key does once it arrives ([`roll_pointer_decides`]),
 /// so it is left out here: the macOS menu bar reads this a few times a second, and the key can come before
 /// the next time. The menu bar keeps an item with such a key equivalent enabled, as AppKit would otherwise
 /// take the key of a disabled item and no window would see it. The session's own check for that item (a
 /// clip on the clipboard, an edit selection) knows nothing about the notes.
 pub fn midi_editor_takes_chord(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
     midi_editor_drawn(app)
-        && match key {
-            Key::C | Key::X => {
-                note_clipboard_chord(key, mods, false, mac).is_some()
-                    && !app.midi.selected.is_empty()
-                    && crate::panels::midi_editor::target_clip(app).is_some()
-            }
-            Key::V => note_clipboard_chord(key, mods, false, mac) == Some(Clip::Paste) && !app.engine.note_clipboard.is_empty(),
-            Key::D | Key::H => {
-                mods_match(Modifiers::COMMAND, mods, mac) && !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some()
-            }
-            Key::E => mods_match(Modifiers::COMMAND, mods, mac) && !app.midi.selected.is_empty(),
-            _ => false,
+        && match note_key(Press { key, physical: None, mods }, mac, false) {
+            Some(NoteKey::Cut | NoteKey::Copy | NoteKey::Duplicate | NoteKey::Join) => editor_has_notes(app),
+            Some(NoteKey::Paste) => !app.engine.note_clipboard.is_empty(),
+            Some(NoteKey::Split) => !app.midi.selected.is_empty(),
+            None => false,
         }
 }
 
