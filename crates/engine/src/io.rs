@@ -2371,6 +2371,12 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
             {
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
+            // A live external link with no catalog identity has no fallback
+            // when the new session cannot refer to its share. Keep offline
+            // references and background backups on the existing path.
+            if !overwrite && !same_dir && src.media_identity.is_none() && src.reference.digest.is_some() && s.pool.contains(src.id) {
+                stored_path(&src.path, &p).map_err(|err| EngineError::Io(format!("{}: the new session cannot reopen this link: {err}", src.name)))?;
+            }
             continue;
         }
         if !same_dir

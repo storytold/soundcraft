@@ -53,6 +53,10 @@ fn relink(e: &mut Engine, p: &Value) -> Result<Value> {
     // session opens again, including the restriction to its own share.
     let session = std::path::Path::new(e.path.as_deref().unwrap_or_default());
     crate::io::stored_path(stored, session).map_err(EngineError::Io)?;
+    crate::file_access::check_read(&file).map_err(EngineError::Io)?;
+    if e.media_catalog.left_behind(&file) {
+        return Err(invalid("the recording drive is disconnected; reconnect it or choose another file"));
+    }
     use crate::io::managed::{Want, load_source};
     let loaded = load_source(src, &file, Want { rate, whole, overviews: None })?;
     let s = e.session_mut();

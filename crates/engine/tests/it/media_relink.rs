@@ -112,3 +112,41 @@ fn refused_candidates_leave_the_document_alone() {
     assert_eq!(e.session(), &before);
     assert!(e.undo_label().is_none());
 }
+
+#[test]
+fn relink_refuses_the_directory_left_by_an_absent_recording_drive() {
+    let f = Fixture::new();
+    let bytes = wav(0.25, 1, 64, 48000);
+    let (e, id) = imported(&bytes);
+    let mut e = missing(e, id);
+    let folder = f.path("Stage");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("candidate.wav");
+    std::fs::write(&path, &bytes).unwrap();
+    e.media_catalog.enabled = true;
+    e.media_catalog.folders = vec![folder.clone()];
+    e.media_catalog.mounts.insert(folder.clone(), folder);
+    assert!(relink(&mut e, id, &path, true).unwrap_err().to_string().contains("disconnected"));
+    assert!(!e.session().pool.contains(id));
+    assert!(e.undo_label().is_none());
+    e.media_catalog.mounts.clear();
+    relink(&mut e, id, &path, true).unwrap();
+}
+
+#[test]
+fn save_as_cannot_publish_a_live_link_on_an_unavailable_share() {
+    let f = Fixture::new();
+    let bytes = wav(0.25, 1, 64, 48000);
+    let (e, id) = imported(&bytes);
+    let mut e = missing(e, id);
+    let local = f.path("picked.wav");
+    std::fs::write(&local, &bytes).unwrap();
+    relink(&mut e, id, &local, true).unwrap();
+    // Model the stored UNC spelling, without contacting any network file.
+    e.session_mut().sources[0].path = r"\\studio.invalid\recordings\picked.wav".into();
+    let dest = f.path("Copy.scraft");
+    let failure = io::save_session_copy(&e, dest.to_str().unwrap()).unwrap_err();
+    assert!(failure.to_string().contains("cannot reopen this link"), "{failure}");
+    assert!(!dest.exists());
+    assert!(e.session().pool.contains(id));
+}

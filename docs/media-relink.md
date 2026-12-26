@@ -16,3 +16,8 @@ The native command is `media.relink`. Supply `source` (numeric ID) and `path`.
 A source without a saved digest requires `allow_unverified: true`. This cannot
 override a mismatched saved digest. Verification runs synchronously and can take
 time on large files.
+
+Relink refuses a file in the directory left behind by a disconnected Media
+Folder drive. Save As and Save Session Copy In also check that the new
+session can refer to a loaded external link without a catalog identity.
+A session on a different network share may need a local replacement first.
