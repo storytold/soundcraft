@@ -486,6 +486,26 @@ fn enter_with_a_click_into_another_panels_field_in_the_same_pass_does_not_strip(
     assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
 }
 
+/// Enter in another panel's field, with Mix in a window of its own: its pass handles keys too, and that nothing has the
+/// focus there says nothing about the Enter.
+#[test]
+fn enter_in_another_panels_field_does_not_strip_beside_a_separate_mix_window() {
+    let (mut h, track, before) = strip_silence_dialog();
+    crate::mix_separate::native_windows(&h.ctx);
+    h.state_mut().run("window.mix_separate", json!({"value": true})).unwrap();
+    h.run_steps(3);
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.accesskit_node().placeholder().is_some_and(|p| p.contains("Find clips")))
+        .expect("the Clips panel's find field")
+        .click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the find field has the focus");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "Enter in the find field strips nothing");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
 /// With nothing focused, a click on a bare part of the app outside Strip Silence (the empty end of
 /// the menu bar) and an Enter in the same input pass: no widget takes the focus or the key, so
 /// whose Enter it was is unclear, and Strip Silence does nothing rather than remove audio.

@@ -1,7 +1,7 @@
-use super::layout::{GUTTER, gutters, rect, track_height};
+use super::layout::{GUTTER, gutters, rect, track_height, x_of};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
-use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
+use super::{Pos2, Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
 
 /// The tracks the Edit window shows, each with its top in the content and the gutter below it,
 /// and the content's height: the layout the next frame will draw, worked out from the session
@@ -101,15 +101,121 @@ fn middle_pan(app: &mut SoundApp, ui: &Ui, tl: Rect) {
     }
 }
 
+/// Where and when a finger went down on the timeline, where it is, and whether it drags something there.
+#[derive(Debug, Clone)]
+pub(super) struct Finger {
+    from: Pos2,
+    since: f64,
+    at: Pos2,
+    drags: bool,
+}
+
+pub(super) type Fingers = std::collections::BTreeMap<egui::TouchId, Finger>;
+
+/// The middle between the fingers, and how far they are from it.
+fn spread(fingers: &Fingers) -> (Pos2, f32) {
+    let share = 1.0 / fingers.len().max(1) as f32;
+    let middle = fingers.values().fold(Pos2::ZERO, |sum, finger| sum + finger.at.to_vec2() * share);
+    (middle, fingers.values().map(|finger| finger.at.distance(middle) * share).sum::<f32>().max(1.0))
+}
+
+/// What is selected, as the calls of `edit.select` that bring it back.
+fn selected(s: &soundcraft_model::Session) -> Vec<serde_json::Value> {
+    let edit = &s.edit;
+    let (range, played) = (edit.selection, edit.timeline_selection);
+    let (tracks, clips, sources) = (&edit.selected_tracks, &edit.selected_clips, &edit.selected_sources);
+    let mut calls = vec![json!({"tracks": tracks, "start": range.start, "end": range.end, "clips": clips, "sources": sources, "exact": true})];
+    if !edit.link_timeline_edit {
+        calls.push(json!({"start": played.start, "end": played.end, "timeline": true}));
+    }
+    calls
+}
+
+/// Fingers on a touch screen either drag or zoom. Two or more on the timeline zoom it, around the middle between them, and
+/// what the press of one of them did is taken back. One that comes while another one drags does nothing.
+fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
+    use egui::TouchPhase::{Cancel, End, Move, Start};
+    let (now, down, press, touches) = ui.input(|i| {
+        let touch = |event: &egui::Event| match *event {
+            egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
+            _ => None,
+        };
+        let press = i.pointer.press_origin().filter(|_| i.pointer.any_pressed());
+        (i.time, i.pointer.any_down(), press, i.events.iter().filter_map(touch).collect::<Vec<_>>())
+    });
+    let on_top = |p| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id());
+    let here = |p| area.contains(p) && on_top(p);
+    let dragged = ui.ctx().dragged_id().is_some();
+    // A browser reports a press for the next finger too, while the first one drags.
+    let first = !dragged || ui.ctx().drag_started_id().is_some();
+    if !down {
+        // egui has just let go of what the press took, if a pinch took it back.
+        if let Some((before, true)) = app.edit_layout.selected_before.take() {
+            if let Some(edit) = app.engine.merge_key().map(str::to_owned) {
+                app.engine.cancel_merge(&edit);
+            }
+            if before != selected(app.engine.session()) {
+                before.iter().for_each(|call| _ = app.engine.execute("edit.select", call));
+            }
+        }
+        app.edit_layout.fingers.values_mut().for_each(|finger| finger.drags = false);
+    } else if first && press.is_some_and(here) {
+        app.edit_layout.selected_before.get_or_insert_with(|| (selected(app.engine.session()), false));
+    }
+    let dragged = dragged && app.edit_layout.selected_before.is_some();
+    // What the mouse holds stays in the hand, wherever a palm comes down.
+    let by_finger = app.held_press.is_none_or(|(_, finger)| finger.is_some());
+    let fingers = &mut app.edit_layout.fingers;
+    let (near, soon) = ui.ctx().options(|o| (o.input_options.max_click_dist, o.input_options.max_double_click_delay));
+    let (mut joined, mut factor) = (false, 1.0);
+    for (id, phase, pos) in touches {
+        let before = spread(fingers).1;
+        match phase {
+            Start if by_finger => {
+                joined = true;
+                if here(pos) && !fingers.values().any(|finger| finger.drags && now - finger.since > soon) {
+                    fingers.insert(id, Finger { from: pos, since: now, at: pos, drags: false });
+                }
+            }
+            Start => {}
+            Move => {
+                let Some(finger) = fingers.get_mut(&id) else { continue };
+                finger.at = pos;
+                finger.drags |= dragged && finger.from.distance(pos) > near;
+                factor *= spread(fingers).1 / before;
+            }
+            End | Cancel => _ = fingers.remove(&id),
+        }
+    }
+    if fingers.len() < 2 {
+        return;
+    }
+    let x = spread(fingers).0.x.clamp(tl.min.x, tl.max.x) - tl.min.x;
+    if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| joined) {
+        *taken = true;
+        app.taken_back.get_or_insert_default();
+        app.keep_merge = true;
+    }
+    if factor != 1.0 && by_finger {
+        let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "x": x}));
+    }
+}
+
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     middle_pan(app, ui, tl);
-    let (delta, zoom, pointer, scrolling) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling()));
+    pinch(app, ui, Rect::from_min_max(pos2(tl.min.x, area.min.y), tl.max), tl);
+    let (delta, zoom, pointer, scrolling) = ui.input(|i| {
+        let zoom = if i.multi_touch().is_some() { 1.0 } else { i.zoom_delta() };
+        (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), i.is_scrolling())
+    });
     let mut swipe = if scrolling { app.edit_layout.swipe } else { egui::Vec2::ZERO };
     if swipe.max_elem() < 6.0 {
         swipe += delta.abs();
     }
     app.edit_layout.swipe = swipe;
-    let Some(p) = pointer.filter(|_| tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
+    // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
+    let still = ui.input(|i| i.pointer.any_pressed());
+    let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
     if zoom != 1.0 {
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
@@ -230,6 +336,24 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
             (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
         }
         _ => {}
+    }
+}
+
+/// After Playback never scrolls while playing: once stopped, this brings the playhead into view (only if it is off-screen),
+/// when no button is held on the timeline and unless you have scrolled along it or located elsewhere meanwhile.
+/// Every other mode keeps its view.
+pub(crate) fn show_stopped(app: &mut SoundApp, ui: &Ui) {
+    let (s, at) = (app.engine.session(), app.engine.transport.position);
+    let due = app.edit_layout.stopped == Some((s.edit.zoom.scroll, at)) && s.edit.scrolling == "after_playback" && !app.is_playing();
+    if due && (app.edit_layout.press_view.is_some() || ui.input(|i| i.pointer.any_released())) {
+        return;
+    }
+    app.edit_layout.stopped = None;
+    let (tl, at) = (rect(app.edit_layout.timeline), at.max(0));
+    if due && !tl.x_range().contains(x_of(s, tl, at)) {
+        let _ = app.engine.execute("view.scroll", &json!({"to": at}));
+        // The Universe has been drawn with the old view.
+        ui.request_repaint();
     }
 }
 
