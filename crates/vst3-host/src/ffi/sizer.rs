@@ -652,6 +652,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let link = Arc::new(EditorLink::default());
@@ -688,6 +689,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let link = Arc::new(EditorLink::default());
@@ -722,10 +724,11 @@ mod tests {
     #[test]
     fn a_user_closed_window_takes_the_view_away() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
-        // Windows are created on the app's UI thread, named "main" here.
+        // Windows are created on the app's registered UI thread, which this test thread stands in for.
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let mut win = super::super::window::HostWindow::new("close test", 320.0, 240.0).expect("host window");
@@ -735,10 +738,10 @@ mod tests {
                 let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
                 sizer.set_view(Some(view.clone()), true);
                 win.raise();
-                assert!(win.is_visible(), "the window shows before it is closed");
+                assert!(win.is_open(), "the window is open before it is closed");
                 // SAFETY: a live window of this thread.
                 unsafe { SendMessageW(win.raw().cast(), WM_CLOSE, 0, 0) };
-                assert!(!win.is_visible(), "the close hid the window");
+                assert!(!win.is_open(), "the close closed the window");
                 assert!(!sizer.resizable(), "a closed editor still negotiates resizes");
                 let mut r = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
                 // SAFETY: our own frame, called with the view and a valid rect.
@@ -758,10 +761,11 @@ mod tests {
     fn a_plugin_resize_the_view_refuses_puts_the_window_back() {
         use windows_sys::Win32::Foundation::RECT;
         use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
-        // Windows are created on the app's UI thread, named "main" here.
+        // Windows are created on the app's registered UI thread, which this test thread stands in for.
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let client = |h: *mut c_void| {
                     let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     // SAFETY: a live window of this thread; `c` is writable.
@@ -924,6 +928,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(move || {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let link = Arc::new(EditorLink::default());
@@ -994,6 +999,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(move || {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let fake = ComWrapper::new(SizedView::new());
                 let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
                 let link = Arc::new(EditorLink::default());

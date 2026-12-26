@@ -17,26 +17,26 @@ pub fn specs() -> Vec<CommandSpec> {
         "List Plugin Parameters",
         [],
         None,
-        "{track?, slot: 0..9 | a..j | \"instrument\", filter?: string (max 200 characters), offset?: 0, limit?: 200 (1..1000), probe?: false} → {plugin, name, total, offset, limit, has_more, next_offset (null on the last page), params: [{id, name, min, max, default, unit, taper, steps, values, value, value_source, display, display_min?, display_max?}], warnings?}. Filter is a Unicode-lowercase substring of id or name; total is the filtered count before pagination. Unit is None|Db|Hz|Ms|Percent|Ratio|Semitones|Cents|Seconds|Toggle|Choice; taper is Linear|Log. Toggle/Choice value is a numeric index into values; Toggle values are always [\"Off\",\"On\"] (host-provided toggle strings are not yet read), and continuous values is []. Non-finite min/max/default/value is null. Without probe, value/value_source come from the session map or default; display uses SoundCraft formatting for built-ins and is null for hosted plugins. With probe, a parameter stored in the session is authoritative: value is that stored value and value_source is \"session\", because the live instance only receives the new value on the next UI frame or audio block. Its display is the plugin's own text for that stored value — the live instance's value_text when the app has the same plugin loaded in the slot (no temporary instance is created), otherwise a temporary instance's value_text, otherwise SoundCraft formatting. A parameter that is not stored is read from that same instance with value_source \"plugin\". display_min and display_max are the plugin's text at the endpoints. Probing is read-only with no session side effects. A temporary instance of a large hosted instrument can take seconds; the live instance does not. The desktop app loads no temporary instance of a hosted plugin: until the plugin runs in its slot, a probe there answers as without probe, and warnings says so.",
+        "{track?, slot: 0..9 | a..j | \"instrument\", filter?: string (max 200 characters), offset?: 0, limit?: 200 (1..1000), probe?: false} → {plugin, name, total, offset, limit, has_more, next_offset (null on the last page), params: [{id, name, min, max, default, unit, taper, steps, values, value, value_source, display, display_min?, display_max?}], warnings?}. Filter is a Unicode-lowercase substring of id or name; total is the filtered count before pagination. Unit is None|Db|Hz|Ms|Percent|Ratio|Semitones|Cents|Seconds|Toggle|Choice; taper is Linear|Log|Curve (the plug-in's own). Toggle/Choice value is a numeric index into values; Toggle values are always [\"Off\",\"On\"] (host-provided toggle strings are not yet read), and continuous values is []. Non-finite min/max/default/value is null. Without probe, value/value_source come from the session map or default; display uses SoundCraft formatting for built-ins and is null for hosted plugins. With probe, a parameter stored in the session is authoritative: value is that stored value and value_source is \"session\", because the live instance only receives the new value on the next UI frame or audio block. Its display is the plugin's own text for that stored value — the live instance's value_text when the app has the same plugin loaded in the slot (no temporary instance is created), otherwise a temporary instance's value_text, otherwise SoundCraft formatting. A parameter that is not stored is read from that same instance with value_source \"plugin\". display_min and display_max are the plugin's text at the endpoints. Probing is read-only with no session side effects. A temporary instance of a large hosted instrument can take seconds; the live instance does not. The desktop app loads no temporary instance of a hosted plugin: until the plugin runs in its slot, a probe there answers as without probe, and warnings says so.",
         has_selection,
         plugin_params
     )]
 }
 
-fn nonnegative_integer(p: &Value, key: &str, default: usize) -> Result<usize> {
+fn nonnegative_integer(cmd: &str, p: &Value, key: &str, default: usize) -> Result<usize> {
     match p.get(key) {
         None => Ok(default),
         Some(value) => {
-            value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(CMD, format!("`{key}` must be a non-negative integer")))
+            value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(cmd, format!("`{key}` must be a non-negative integer")))
         }
     }
 }
 
-fn pagination(p: &Value) -> Result<(usize, usize)> {
-    let offset = nonnegative_integer(p, "offset", 0)?;
-    let limit = nonnegative_integer(p, "limit", DEFAULT_LIMIT)?;
+pub(super) fn pagination(cmd: &str, p: &Value) -> Result<(usize, usize)> {
+    let offset = nonnegative_integer(cmd, p, "offset", 0)?;
+    let limit = nonnegative_integer(cmd, p, "limit", DEFAULT_LIMIT)?;
     if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(bad(CMD, "`limit` must be an integer from 1 through 1000"));
+        return Err(bad(cmd, "`limit` must be an integer from 1 through 1000"));
     }
     Ok((offset, limit))
 }
@@ -175,7 +175,7 @@ fn plugin_params(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(value.to_lowercase())
         }
     };
-    let (offset, limit) = pagination(p)?;
+    let (offset, limit) = pagination(CMD, p)?;
     let probe = match p.get("probe") {
         None => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(CMD, "`probe` must be a boolean"))?,
@@ -387,9 +387,9 @@ mod tests {
 
     #[test]
     fn pagination_defaults_to_200_and_rejects_null_and_numeric_strings() {
-        assert_eq!(pagination(&json!({})), Ok((0, DEFAULT_LIMIT)));
+        assert_eq!(pagination(CMD, &json!({})), Ok((0, DEFAULT_LIMIT)));
         for params in [json!({"offset": null}), json!({"offset": "2"}), json!({"limit": null}), json!({"limit": "200"})] {
-            assert!(pagination(&params).is_err(), "accepted {params}");
+            assert!(pagination(CMD, &params).is_err(), "accepted {params}");
         }
     }
 

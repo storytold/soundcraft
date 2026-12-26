@@ -2,11 +2,16 @@
 //! send bypass subsets, MIDI real-time properties, trim/VCA coalescing and target playlists.
 use super::{CommandSpec, bad, has_selection, has_tracks, range_param, str_param, tracks_param, tracks_required};
 
+use super::insert_sections::{FURTHER_SECTIONS, SECTION_SLOTS};
 use super::more_util::{activate_playlist, target_playlist, track_key};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_dsp::Category;
-use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, Track, TrackId, TrackKind};
+use soundcraft_midi::CtrlKind;
+use soundcraft_model::{
+    AutoParam, AutomationLane, AutomationMode, AutomationPoint, ChannelFormat, Clip, ClipContent, Insert, Route, SEND_SLOTS, Session, SourceId,
+    Track, TrackId, TrackKind,
+};
 use soundcraft_time::Samples;
 
 /// Trim automation lives in a lane addressed past the last insert slot, so the mixer ignores it
@@ -17,8 +22,25 @@ pub fn trim_param() -> AutoParam {
 
 const PRESET_FORMAT: &str = "soundcraft-track-preset";
 
+/// Bypass Inserts for the insert sections after F-J, as many as the insert slots fill.
+fn further_bypass_sections() -> impl Iterator<Item = CommandSpec> {
+    [
+        cmd!("track.bypass_inserts_ko", "Inserts K-O", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 2)
+        }),
+        cmd!("track.bypass_inserts_pt", "Inserts P-T", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 3)
+        }),
+        cmd!("track.bypass_inserts_uy", "Inserts U-Y", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 4)
+        }),
+    ]
+    .into_iter()
+    .take(FURTHER_SECTIONS)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
-    vec![
+    let mut specs = vec![
         cmd!(
             "track.object",
             "Object / Bed",
@@ -60,13 +82,13 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             extract_midi
         ),
-        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
+        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?, replace?: false} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample or an IR Reverb's impulse response with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
         cmd!(
             "track.load_preset",
             "Load Track Preset",
             [],
             None,
-            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded their sample, which never binds by source id)",
+            "{path, tracks?} — applies a saved track preset's mixer, inserts, sends and instrument; a sampler finds its sample's audio in this session and an IR Reverb its impulse response, else `missing_samples` and `warning` say to load it again (with `unverified_sample` for a preset saved before presets recorded that audio, which never binds by source id)",
             has_selection,
             load_preset
         ),
@@ -165,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce Trim Automation",
             ["Track"],
             None,
-            "{tracks?} — adds trim automation into volume automation and removes the trim",
+            "{tracks?} — adds trim automation into the volume automation, or into the fader where that is what plays, and removes the trim; a trim that never moves goes into the fader of a track playing volume automation too, for when that is off; a VCA Master or Master keeps its trim, which the mixer does not play; refused when only those have trim, when a fader would have to follow a trim that moves, or the volume would go over 12 dB",
             has_selection,
             coalesce_trim
         ),
@@ -174,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce VCA Controller Automation",
             ["Track"],
             None,
-            "{tracks?} — for selected VCA masters: folds VCA level/automation into every member's volume automation, then resets the VCA",
+            "{tracks?} — for selected VCA masters: folds what plays on the VCA, its volume automation or its fader, into every member's volume, then resets the VCA fader; a member playing volume automation also gets the level of the VCA on its own fader, for when the automation is off, unless that level moves; automation that is off stays on the VCA; refused when a member in Off or Write would have to follow automation that moves, or a volume would go over 12 dB",
             has_tracks,
             coalesce_vca
         ),
@@ -205,7 +227,9 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             toggle_recent
         ),
-    ]
+    ];
+    specs.extend(further_bypass_sections());
+    specs
 }
 
 fn convert_aux(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -278,38 +302,20 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad("track.save_preset", "`path` required"))?.to_string();
+    super::file::refuse_replacing(e, "track.save_preset", std::path::Path::new(&path), p)?;
     let t = tracks_required(e, "track.save_preset", p)?;
     let first = *t.first().ok_or_else(|| bad("track.save_preset", "no track"))?;
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
-    // A sampler's sample is a source of this session: the preset keeps its name and a fingerprint of
-    // its audio, which another session (or this one, after a save renames the file) can look up.
-    // The audio the session plays was resampled to its rate, so the preset also keeps a fingerprint
-    // of the sample's file as decoded at the file's own rate, which a session at another rate finds
-    // in the same file.
-    // A sample whose audio this session couldn't read (its file missing when the session opened)
-    // has no fingerprint: the preset keeps its name, and the result says the save is incomplete.
-    let s = e.session();
     let mut incomplete = Vec::new();
-    let sample = match tr.instrument.as_ref().and_then(|i| i.sample) {
-        None => Value::Null,
-        Some(id) => {
-            let name = s.sources.iter().find(|x| x.id == id).map(|x| x.name.clone());
-            match s.pool.get(id) {
-                Some(audio) => {
-                    let b = &audio.buffer;
-                    let mut v = json!({"name": name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)});
-                    if let Some((file, frames, rate)) = file_fingerprint(e, id) {
-                        v["file"] = json!({"audio": file, "frames": frames, "sample_rate": rate});
-                    }
-                    v
-                }
-                None => {
-                    incomplete.push(name.clone().unwrap_or_else(|| "sample".to_string()));
-                    name.map_or(Value::Null, |n| json!({"name": n}))
-                }
-            }
-        }
-    };
+    let sample = tr.instrument.as_ref().and_then(|i| i.sample).map_or(Value::Null, |id| describe_source(e, id, SAMPLE, &mut incomplete));
+    // One per insert slot, null where the slot plays no source.
+    let mut responses = Vec::new();
+    let insert_samples: Vec<Value> = tr
+        .mixer
+        .inserts
+        .iter()
+        .map(|i| i.as_ref().and_then(|i| i.sample).map_or(Value::Null, |id| describe_source(e, id, RESPONSE, &mut responses)))
+        .collect();
     let preset = json!({
         "format": PRESET_FORMAT,
         "version": 1,
@@ -320,16 +326,64 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         "mixer": tr.mixer,
         "instrument": tr.instrument,
         "sample": sample,
+        "insert_samples": insert_samples,
         "elastic": tr.elastic,
         "comments": tr.comments,
     });
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
-    if incomplete.is_empty() {
+    e.wrote_other_session(std::path::Path::new(&path));
+    // The preset finds an IR Reverb's response only while a session has its audio, so that stays in this
+    // one when a step replaces it.
+    let plays: Vec<_> = e.session().track(first).into_iter().flat_map(crate::plugin_sources).collect();
+    e.impulses_tried.retain(|id, _| !plays.contains(id));
+    let mut notes = Vec::new();
+    if !incomplete.is_empty() {
+        notes.push(format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", ")));
+    }
+    if !responses.is_empty() {
+        notes
+            .push(format!("saved without the IR Reverb's impulse response, which has no audio in this session: load {} again", responses.join(", ")));
+    }
+    if notes.is_empty() {
         return Ok(json!({"path": path, "track": first}));
     }
-    let note = format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", "));
-    Ok(json!({"path": path, "track": first, "incomplete_samples": incomplete, "warning": note}))
+    incomplete.append(&mut responses);
+    Ok(json!({"path": path, "track": first, "incomplete_samples": incomplete, "warning": notes.join("; ")}))
+}
+
+/// What a sample and an impulse response are called where a preset or the session has no name for them.
+const SAMPLE: &str = "sample";
+const RESPONSE: &str = "impulse response";
+
+/// How a preset describes source `id`, which a plugin of its track plays: the sampler's sample, or the
+/// impulse response of an IR Reverb. It is a source of this session, so the preset keeps its name and a
+/// fingerprint of its audio, which another session (or this one, after a save renames the file) can
+/// look up. The audio the session plays was resampled to its rate, so the preset also keeps a
+/// fingerprint of the file as decoded at the file's own rate, which a session at another rate finds
+/// in the same file.
+/// A source whose audio this session couldn't read (its file missing when the session opened) has no
+/// fingerprint: the preset keeps its name, and `incomplete` gets it too (`unnamed` where it has none).
+fn describe_source(e: &Engine, id: SourceId, unnamed: &str, incomplete: &mut Vec<String>) -> Value {
+    let s = e.session();
+    let name = s.source(id).map(|x| x.name.clone());
+    let Some(audio) = s.pool.get(id) else {
+        push_new(incomplete, name.as_deref().unwrap_or(unnamed));
+        return name.map_or(Value::Null, |n| json!({"name": n}));
+    };
+    let b = &audio.buffer;
+    let mut v = json!({"name": name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)});
+    if let Some((file, frames, rate)) = file_fingerprint(e, id) {
+        v["file"] = json!({"audio": file, "frames": frames, "sample_rate": rate});
+    }
+    v
+}
+
+/// Adds `name` to `names` unless it is there: two reverbs that lack the same response name it once.
+fn push_new(names: &mut Vec<String>, name: &str) {
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_string());
+    }
 }
 
 /// Load persistent mixer settings while retaining destination routing and live input flags.
@@ -374,37 +428,39 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // rather than guessed from the id.
     let unverified = taken && v.get("sample").is_none() && instrument.as_ref().is_some_and(|i| i.sample.is_some());
     if let Some(ins) = instrument.as_mut().filter(|i| taken && i.sample.is_some()) {
-        let saved = v.get("sample");
-        let want = saved.and_then(|x| x.get("audio")).and_then(Value::as_str);
-        let size = |k: &str| saved.and_then(|x| x.get(k)).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
-        ins.sample = match (want, size("frames"), size("channels")) {
-            (Some(want), Some(frames), Some(channels)) => find_audio(e.session(), want, frames, channels),
-            _ => None,
-        };
-        // Not the same samples at this session's rate: the same file, decoded at its own rate.
-        if ins.sample.is_none() && !unverified {
-            let file = saved.and_then(|x| x.get("file"));
-            let want = file.and_then(|x| x.get("audio")).and_then(Value::as_str);
-            let frames = file.and_then(|x| x.get("frames")).and_then(Value::as_u64);
-            let rate = file.and_then(|x| x.get("sample_rate")).and_then(Value::as_u64).and_then(|r| u32::try_from(r).ok());
-            if let (Some(want), Some(frames), Some(rate), Some(channels)) = (want, frames, rate, size("channels")) {
-                ins.sample = find_file_audio(e, want, frames, rate, channels);
-            }
-        }
-        if ins.sample.is_none() {
-            let name = v.get("sample").and_then(|x| x.get("name")).and_then(Value::as_str);
-            missing.push(name.unwrap_or("sample").to_string());
+        rebind(e, ins, v.get("sample"), SAMPLE, &mut missing);
+    }
+    // The same for the impulse response of each reverb in the insert slots, which every destination takes.
+    let described = v.get("insert_samples");
+    let mut responses = Vec::new();
+    for (slot, ins) in mixer.inserts.iter_mut().enumerate() {
+        if let Some(ins) = ins.as_mut().filter(|i| i.sample.is_some()) {
+            rebind(e, ins, described.and_then(|x| x.get(slot)), RESPONSE, &mut responses);
         }
     }
     // Each plugin slot the preset gives other contents (another plugin, settings or state): its
     // live instance must take them, as for any plugin given to a slot on purpose.
     let mut replaced = Vec::new();
+    // The send slots the preset empties: a send that comes into one later is another send.
+    let mut emptied_sends = Vec::new();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let slots = tr.mixer.inserts.len().max(mixer.inserts.len());
             let at = |m: &soundcraft_model::Mixer, i: usize| m.inserts.get(i).cloned().flatten();
             replaced.extend((0..slots).filter(|&i| at(&tr.mixer, i) != at(&mixer, i)).map(|i| (*t, i)));
+            // What the preset takes out of a slot takes its automation along, as when it is removed or replaced there.
+            for i in 0..slots {
+                if at(&tr.mixer, i).is_some_and(|old| at(&mixer, i).is_none_or(|new| new.plugin != old.plugin)) {
+                    super::mix::empty_insert_slot(tr, i);
+                }
+            }
+            for i in 0..tr.mixer.sends.len() {
+                let used = |m: &soundcraft_model::Mixer| m.sends.get(i).is_some_and(Option::is_some);
+                if used(&tr.mixer) && !used(&mixer) && super::mix::empty_send_slot(tr, i) {
+                    emptied_sends.push((*t, i));
+                }
+            }
             // Routing and live input state are track-specific: a preset must not replace them.
             let keep =
                 (tr.mixer.input.clone(), tr.mixer.output.clone(), tr.mixer.vca, tr.mixer.record_arm, tr.mixer.input_monitor, tr.mixer.pan.clone());
@@ -422,22 +478,79 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
                 if tr.instrument != instrument {
                     replaced.push((*t, soundcraft_mix::INSTRUMENT_SLOT));
                 }
-                tr.instrument = instrument.clone();
+                super::instrument::fill_slot(tr, instrument.clone());
             }
         }
     }
     for (t, slot) in replaced {
         e.replace_plugin_state(t, slot);
     }
-    if missing.is_empty() {
+    for (t, slot) in emptied_sends {
+        e.replace_send(t, slot);
+    }
+    let mut notes = Vec::new();
+    if unverified {
+        notes.push("this preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again".to_string());
+    } else if !missing.is_empty() {
+        notes.push(format!("the sampler's sample isn't in this session: load {} again", missing.join(", ")));
+    }
+    let unverified_response = described.is_none() && !responses.is_empty();
+    if unverified_response {
+        notes.push(
+            "this preset was saved before presets recorded impulse responses, so the IR Reverb loads without one: load the response again"
+                .to_string(),
+        );
+    } else if !responses.is_empty() {
+        notes.push(format!("the IR Reverb's impulse response isn't in this session: load {} again", responses.join(", ")));
+    }
+    if notes.is_empty() {
         return Ok(json!({"tracks": tracks}));
     }
-    if unverified {
-        let note = "this preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again";
-        return Ok(json!({"tracks": tracks, "missing_samples": missing, "unverified_sample": true, "warning": note}));
+    missing.append(&mut responses);
+    let mut out = json!({"tracks": tracks, "missing_samples": missing, "warning": notes.join("; ")});
+    if unverified || unverified_response {
+        out["unverified_sample"] = json!(true);
     }
-    let note = format!("the sampler's sample isn't in this session: load {} again", missing.join(", "));
-    Ok(json!({"tracks": tracks, "missing_samples": missing, "warning": note}))
+    Ok(out)
+}
+
+/// Points `ins`, a preset's plugin that plays a source of the session it was saved in, at the source
+/// here with the audio `saved` describes ([`describe_source`]). Without one it plays nothing, and
+/// `missing` gets the name (`unnamed` where the preset has none). A plugin plays from memory: audio
+/// the session streams from its file is loaded whole, as opening a session does for its plugins.
+fn rebind(e: &mut Engine, ins: &mut Insert, saved: Option<&Value>, unnamed: &str, missing: &mut Vec<String>) {
+    let found = saved.and_then(|x| find_source(e, x));
+    ins.sample = found.as_ref().map(|(id, _)| *id);
+    match found {
+        Some((id, audio)) => {
+            // What is known of the file goes with the audio, so the next preset doesn't read it again.
+            // Streamed audio is at its file's own rate, so what was just read says it.
+            let streamed = e.session().pool.get(id).is_some_and(|a| soundcraft_mix::streamed(a).is_some());
+            let file = if streamed { Some(file_identity(&audio.buffer.channels, audio.buffer.sample_rate)) } else { known_file_audio(e, id) };
+            e.session_mut().pool.insert(id, audio);
+            if let Some(file) = file {
+                remember_file_audio(e, id, file);
+            }
+        }
+        None => push_new(missing, saved.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or(unnamed)),
+    }
+}
+
+/// A source of the session, with its audio in memory.
+type FoundAudio = (SourceId, std::sync::Arc<soundcraft_model::SourceAudio>);
+
+/// The source in `e`'s session with the audio `saved` describes ([`describe_source`]).
+fn find_source(e: &Engine, saved: &Value) -> Option<FoundAudio> {
+    let size = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let channels = usize::try_from(size(saved, "channels")?).ok()?;
+    let frames = usize::try_from(size(saved, "frames")?).ok()?;
+    let want = saved.get("audio").and_then(Value::as_str)?;
+    // Not the same samples at this session's rate: the same file, decoded at its own rate.
+    find_audio(e, want, frames, channels).or_else(|| {
+        let file = saved.get("file")?;
+        let rate = u32::try_from(size(file, "sample_rate")?).ok()?;
+        find_file_audio(e, file.get("audio").and_then(Value::as_str)?, size(file, "frames")?, rate, channels)
+    })
 }
 
 /// A fingerprint of decoded audio, the same in any session that holds the same samples: its rate,
@@ -460,25 +573,60 @@ fn audio_fingerprint(channels: &[Vec<f32>], sample_rate: u32) -> String {
     format!("{h:016x}")
 }
 
-/// The source in `s` whose audio, decoded and in the pool, has fingerprint `want`. Only audio of
+/// The sources in `s` with audio of `channels` channels and a length in frames that `fits`: those in
+/// memory first, then those the session streams, whose file has to be read to know their samples.
+fn sources_of_size(s: &Session, channels: usize, fits: impl Fn(usize) -> bool) -> Vec<(SourceId, &std::sync::Arc<soundcraft_model::SourceAudio>)> {
+    let audio = s.sources.iter().filter_map(|x| Some((x.id, s.pool.get(x.id)?)));
+    let mut found: Vec<_> = audio.filter(|(_, a)| a.buffer.channels.len() == channels && fits(soundcraft_mix::source_frames(a))).collect();
+    found.sort_by_key(|(_, a)| soundcraft_mix::streamed(a).is_some());
+    found
+}
+
+/// The source in `e`'s session whose audio, as the session plays it, has fingerprint `want`. Only audio of
 /// the same length and channel count is fingerprinted, so a long session isn't read through.
-fn find_audio(s: &soundcraft_model::Session, want: &str, frames: usize, channels: usize) -> Option<soundcraft_model::SourceId> {
-    s.sources
-        .iter()
-        .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
-        .filter(|(_, a)| a.buffer.frames() == frames && a.buffer.channels.len() == channels)
-        .find(|(_, a)| audio_fingerprint(&a.buffer.channels, a.buffer.sample_rate) == want)
-        .map(|(id, _)| id)
+fn find_audio(e: &Engine, want: &str, frames: usize, channels: usize) -> Option<FoundAudio> {
+    sources_of_size(e.session(), channels, |n| n == frames).into_iter().find_map(|(id, a)| whole_if(e, id, a, want))
+}
+
+/// `a`, source `id`'s audio, in memory if it has fingerprint `want`. Audio the session streams is read for it, and
+/// read again only when it is the one: its fingerprint is kept (`Engine::streamed_audio`).
+fn whole_if(e: &Engine, id: SourceId, a: &std::sync::Arc<soundcraft_model::SourceAudio>, want: &str) -> Option<FoundAudio> {
+    let streamed = soundcraft_mix::streamed(a).is_some();
+    if streamed && e.streamed_audio.borrow().get(&id).and_then(|k| k.of(a)).is_some_and(|k| k != want) {
+        return None;
+    }
+    let all = soundcraft_mix::whole(a).ok()?;
+    let got = audio_fingerprint(&all.buffer.channels, all.buffer.sample_rate);
+    let found = got == want;
+    if streamed {
+        e.streamed_audio.borrow_mut().insert(id, Known::new(a, got));
+    }
+    found.then_some((id, all))
+}
+
+/// Something found out about a source's audio, which stands only while the pool still holds that
+/// same audio. The weak reference keeps the audio from being changed in place or its memory reused,
+/// and doesn't keep the samples alive.
+pub(crate) struct Known<T> {
+    played: std::sync::Weak<soundcraft_model::SourceAudio>,
+    what: T,
+}
+
+impl<T> Known<T> {
+    fn new(audio: &std::sync::Arc<soundcraft_model::SourceAudio>, what: T) -> Known<T> {
+        Known { played: std::sync::Arc::downgrade(audio), what }
+    }
+
+    /// What is known, if it is about `audio`.
+    fn of(&self, audio: &std::sync::Arc<soundcraft_model::SourceAudio>) -> Option<&T> {
+        std::ptr::eq(self.played.as_ptr(), std::sync::Arc::as_ptr(audio)).then_some(&self.what)
+    }
 }
 
 /// A source's file as decoded at the file's own rate ([`file_fingerprint`]), kept in
 /// `Engine::file_audio` for the audio the session plays from it: the fingerprint, length in frames
-/// and rate stand only while the pool still holds that same audio. The weak reference keeps the
-/// audio from being changed in place or its memory reused, and doesn't keep the samples alive.
-pub(crate) struct FileAudio {
-    played: std::sync::Weak<soundcraft_model::SourceAudio>,
-    id: (String, u64, u32),
-}
+/// and rate.
+pub(crate) type FileAudio = Known<(String, u64, u32)>;
 
 /// The identity [`file_fingerprint`] gives a file that decodes, at its own rate `rate`, to `channels`.
 pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u32) {
@@ -487,10 +635,20 @@ pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u
 
 /// Keeps `identity` ([`file_identity`]) for source `id`'s file: that of the audio a sampler decoded
 /// from it before resampling it to the session's rate into the pool, as the pool holds it now. A
-/// preset saved later needs no second decode of the file.
+/// preset saved later needs no second decode of the file. What was kept for audio that Undo can
+/// still bring back stays.
 pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, identity: (String, u64, u32)) {
     let Some(played) = e.session().pool.get(id) else { return };
-    e.file_audio.borrow_mut().insert(id, FileAudio { played: std::sync::Arc::downgrade(played), id: identity });
+    let mut kept = e.file_audio.borrow_mut();
+    let kept = kept.entry(id).or_default();
+    kept.retain(|k| k.played.strong_count() > 0 && k.of(played).is_none());
+    kept.push(Known::new(played, identity));
+}
+
+/// The identity kept for source `id`'s file, if it is about the audio the pool holds now.
+fn known_file_audio(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
+    let played = e.session().pool.get(id)?;
+    e.file_audio.borrow().get(&id)?.iter().find_map(|k| k.of(played)).cloned()
 }
 
 /// A fingerprint of the audio in source `id`'s file, decoded at the file's own rate and not
@@ -502,13 +660,11 @@ pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, id
 /// it, [`remember_file_audio`]) and kept for that audio, so saving and loading presets doesn't
 /// decode the file each time, and the file edited later doesn't change what that audio was.
 fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
-    let s = e.session();
-    let audio = s.pool.get(id)?;
-    if let Some(known) = e.file_audio.borrow().get(&id).filter(|k| std::sync::Weak::ptr_eq(&k.played, &std::sync::Arc::downgrade(audio))) {
-        return Some(known.id.clone());
+    if let Some(known) = known_file_audio(e, id) {
+        return Some(known);
     }
     let found = read_file_fingerprint(e, id)?;
-    e.file_audio.borrow_mut().insert(id, FileAudio { played: std::sync::Arc::downgrade(audio), id: found.clone() });
+    remember_file_audio(e, id, found.clone());
     Some(found)
 }
 
@@ -525,10 +681,12 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
     let (_, buf) = craft_audio::decode(&bytes, ext.as_deref()).ok()?;
     let frames = buf.frames() as u64;
-    let (played, at) = (&audio.buffer.channels, s.sample_rate.hz());
-    if buf.channels.len() != played.len() || !same_length(frames, buf.sample_rate, audio.buffer.frames() as u64, at) {
+    let at = s.sample_rate.hz();
+    if buf.channels.len() != audio.buffer.channels.len() || !same_length(frames, buf.sample_rate, soundcraft_mix::source_frames(audio) as u64, at) {
         return None;
     }
+    let audio = soundcraft_mix::whole(audio).ok()?;
+    let played = &audio.buffer.channels;
     // Converted to the session's rate the way loading it was (`io::at_rate`, `io::add_source`).
     let still = if buf.sample_rate != at && buf.sample_rate > 0 {
         same_samples(&soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
@@ -551,16 +709,18 @@ fn same_length(frames: u64, rate: u32, at: u64, at_rate: u32) -> bool {
 
 /// The source in `e`'s session whose file holds audio with fingerprint `want` at its own rate
 /// ([`file_fingerprint`]). Only sources as long as that audio and with its channel count have their
-/// file read.
-fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usize) -> Option<soundcraft_model::SourceId> {
+/// file read. One the session streams, which it does only at the file's own rate, is read here, once:
+/// its file may have been written again since it was last read, and what is compared is what will play.
+fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usize) -> Option<FoundAudio> {
     let s = e.session();
     let at_rate = s.sample_rate.hz();
-    s.sources
-        .iter()
-        .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
-        .filter(|(_, a)| a.buffer.channels.len() == channels && same_length(frames, rate, a.buffer.frames() as u64, at_rate))
-        .find(|(id, _)| file_fingerprint(e, *id).is_some_and(|(got, ..)| got == want))
-        .map(|(id, _)| id)
+    sources_of_size(s, channels, |n| same_length(frames, rate, n as u64, at_rate)).into_iter().find_map(|(id, a)| {
+        if soundcraft_mix::streamed(a).is_some() {
+            return whole_if(e, id, a, want);
+        }
+        (file_fingerprint(e, id)?.0 == want).then_some(())?;
+        Some((id, soundcraft_mix::whole(a).ok()?))
+    })
 }
 
 fn bypass_where(e: &mut Engine, p: &Value, pick: fn(usize, Option<Category>) -> bool) -> Result<Value> {
@@ -652,21 +812,29 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut notes = 0;
     for t in &tracks {
         let r = rtp_of(s, *t);
-        let Some(pl) = s.track_mut(*t).and_then(Track::playlist_mut) else { continue };
-        for c in &mut pl.clips {
+        let Some(tr) = s.track_mut(*t) else { continue };
+        let transposed = |key: u8| (i64::from(key) + r.transpose).clamp(0, 127) as u8;
+        // The settings are the track's: they go away for all its playlists, so all get them written.
+        for c in tr.playlists.iter_mut().flat_map(|pl| &mut pl.clips) {
             let ClipContent::Midi { sequence } = &mut c.content else { continue };
             for n in &mut sequence.notes {
                 n.velocity = (i64::from(n.velocity) + r.velocity).clamp(1, 127) as u8;
-                n.pitch = (i64::from(n.pitch) + r.transpose).clamp(0, 127) as u8;
-                n.length = ((n.length as f64 * r.duration_pct / 100.0).round() as i64).max(1);
+                n.pitch = transposed(n.pitch);
+                // Cut off, not rounded, as the note was played.
+                n.length = ((n.length as f64 * (r.duration_pct / 100.0)) as i64).max(1);
                 n.start = n.start.saturating_add(r.delay_ticks).max(0);
                 notes += 1;
             }
-            // Playback delays controller events too, but ignores those before tick 0 (hidden by a start trim).
-            for c in sequence.ctrls.iter_mut().filter(|c| c.tick >= 0) {
-                c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
+            for c in &mut sequence.ctrls {
+                if let CtrlKind::PolyPressure(key) = &mut c.kind {
+                    *key = transposed(*key);
+                }
+                // Playback delays controller events too, but ignores those before tick 0 (hidden by a start trim).
+                if c.tick >= 0 {
+                    c.tick = c.tick.saturating_add(r.delay_ticks).max(0);
+                }
             }
-            sequence.sort();
+            super::midi::sort_tracked(sequence);
         }
         let pre = format!("rtp.{}.", t.0);
         s.edit.values.retain(|k, _| !k.starts_with(&pre));
@@ -691,38 +859,151 @@ fn trim_write(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"db": db}))
 }
 
-/// Add an offset curve (dB) to a track's volume automation (creating it from the fader level).
-fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
+/// Whether playback follows the track's volume automation. In Off and Write it plays the fader.
+fn reads_volume(t: &Track) -> bool {
+    !matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write)
+}
+
+/// Whether `offset` can be added to the track's volume with nothing changing in what is heard: a fader that plays can't
+/// follow one that moves.
+fn can_take(tr: &Track, offset: &AutomationLane) -> bool {
+    reads_volume(tr) || is_flat(offset)
+}
+
+/// Whether the lane stays at one level.
+fn is_flat(lane: &AutomationLane) -> bool {
+    lane.points.windows(2).all(|p| p[0].value == p[1].value)
+}
+
+/// The part of a trim or a VCA's automation that a fader that isn't playing takes: all of one that never moves, none of
+/// one that does.
+fn flat_level(lane: &AutomationLane) -> f32 {
+    lane.points.first().filter(|_| is_flat(lane)).map_or(0.0, |p| p.value)
+}
+
+/// What [`add_to_volume`] adds to the fader. A fader that plays takes what is heard now. One that volume automation
+/// overrides takes `standing`, for when the automation is off: the level of a VCA's fader that plays,
+/// or of a trim or VCA automation that never moves.
+fn fader_gain(tr: &Track, offset: &AutomationLane, standing: f32) -> f32 {
+    let automated = !offset.points.is_empty() || tr.lane(&AutoParam::Volume).is_some_and(|l| !l.points.is_empty());
+    let heard = offset.points.first().map_or(standing, |p| p.value);
+    if reads_volume(tr) && automated { standing } else { heard }
+}
+
+/// The most a fader or a point of volume automation holds, in dB. The mixer adds the fader, the trim and the VCA before it
+/// stops at this level, so one that would go higher can't hold what is heard.
+fn volume_top() -> f32 {
+    AutoParam::Volume.range().1
+}
+
+/// Whether the track's volume with `offset` added stays within what its fader and automation can hold, also the ones
+/// that don't play now. `lowered`: something else turns the track down, so a fader over the top is heard.
+fn has_room(tr: &Track, offset: &AutomationLane, standing: f32, lowered: bool) -> bool {
+    let fader = tr.mixer.volume_db;
+    let vol = tr.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty());
+    let points = offset.points.iter().chain(vol.iter().flat_map(|l| &l.points));
+    !(lowered && fader + fader_gain(tr, offset, standing) > volume_top())
+        && points.map(|p| vol.map_or(fader, |l| l.value_at(p.at, fader)) + offset.value_at(p.at, standing)).all(|level| level <= volume_top())
+}
+
+/// Whether the lane turns anything down.
+fn lowers(lane: &AutomationLane) -> bool {
+    lane.points.iter().any(|p| p.value < 0.0)
+}
+
+fn no_room(t: &Track, what: &str) -> String {
+    format!("with {what} `{}` would go over {} dB, the most its volume can hold: turn it down first", t.name, volume_top())
+}
+
+/// Whether the mixer plays the track's trim automation. On a VCA Master or a Master it doesn't, so there it would be
+/// heard for the first time in the fader or the volume automation.
+fn plays_trim(t: &Track) -> bool {
+    !matches!(t.kind, TrackKind::Vca | TrackKind::Master)
+}
+
+/// The breakpoints of a volume curve, as volume automation holds them. Where the curve goes below the lowest level, a
+/// breakpoint is added at the crossing, so that the part above it keeps its level.
+fn volume_points(curve: &[(Samples, f32)]) -> Vec<AutomationPoint> {
+    let (floor, top, _) = AutoParam::Volume.range();
+    let mut out = Vec::with_capacity(curve.len());
+    let mut last: Option<(Samples, f32)> = None;
+    for &(at, value) in curve {
+        if let Some((from, was)) = last
+            && (was - floor) * (value - floor) < 0.0
+        {
+            let span = (i128::from(at) - i128::from(from)) as f64;
+            let (was, rise) = (f64::from(was), f64::from(value) - f64::from(was));
+            let cross = (f64::from(floor) - was) / rise * span;
+            // The first sample above the floor on the way up, the last one on the way down.
+            let off = if rise > 0.0 { cross.ceil() } else { cross.floor() };
+            if off > 0.0
+                && off < span
+                && let Ok(at) = Samples::try_from(i128::from(from) + off as i128)
+            {
+                out.push(AutomationPoint { at, value: ((was + rise * off / span) as f32).clamp(floor, top) });
+            }
+        }
+        out.push(AutomationPoint { at, value: value.max(floor).min(top) });
+        last = Some((at, value));
+    }
+    out
+}
+
+/// Add an offset curve (dB) to a track's volume automation (creating it from the fader level) and to its fader, see
+/// [`fader_gain`]. `standing` is also the offset where the curve has no points. See [`can_take`].
+fn add_to_volume(tr: &mut Track, offset: &AutomationLane, standing: f32) {
     let fader = tr.mixer.volume_db;
     let vol = tr.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty()).cloned();
     let mut times: Vec<Samples> = offset.points.iter().map(|p| p.at).collect();
     if let Some(v) = &vol {
         times.extend(v.points.iter().map(|p| p.at));
     }
+    tr.mixer.volume_db = (fader + fader_gain(tr, offset, standing)).clamp(-144.0, 12.0);
     if times.is_empty() {
-        tr.mixer.volume_db = (fader + offset_default).clamp(-144.0, 12.0);
         return;
     }
     times.sort_unstable();
     times.dedup();
     let base = |at: Samples| vol.as_ref().map_or(fader, |l| l.value_at(at, fader));
-    let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, base(at) + offset.value_at(at, offset_default))).collect();
-    let lane = tr.lane_mut(&AutoParam::Volume);
-    lane.points.clear();
-    for (at, v) in pts {
-        lane.set_point(at, v);
-    }
+    let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, base(at) + offset.value_at(at, standing))).collect();
+    tr.lane_mut(&AutoParam::Volume).points = volume_points(&pts);
 }
 
 fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "track.coalesce_trim", p)?;
+    let id = "track.coalesce_trim";
+    let tracks = tracks_required(e, id, p)?;
+    let s = e.session();
+    let (heard, unheard): (Vec<&Track>, Vec<&Track>) = tracks
+        .iter()
+        .filter_map(|t| s.track(*t))
+        .filter(|t| t.lane(&trim_param()).is_some_and(|trim| !trim.points.is_empty()))
+        .partition(|t| plays_trim(t));
+    if heard.is_empty()
+        && let Some(t) = unheard.first()
+    {
+        return Err(bad(id, format!("the mixer does not play the trim on `{}`, so it cannot go into the volume", t.name)));
+    }
+    let stuck = |t: &Track| t.lane(&trim_param()).is_some_and(|trim| !can_take(t, trim));
+    if let Some(t) = heard.iter().find(|t| stuck(t)) {
+        return Err(bad(
+            id,
+            format!("the volume automation of `{}` is not playing, so it cannot take in the trim: set the track to Read first", t.name),
+        ));
+    }
+    for t in &heard {
+        let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
+        let lowered = vca.is_some_and(|v| v.mixer.volume_db < 0.0 || v.lane(&AutoParam::Volume).is_some_and(lowers));
+        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, flat_level(trim), lowered)) {
+            return Err(bad(id, no_room(t, "the trim")));
+        }
+    }
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
+        let Some(tr) = s.track_mut(*t).filter(|t| plays_trim(t)) else { continue };
         let Some(trim) = tr.lane(&trim_param()).cloned() else { continue };
         if !trim.points.is_empty() {
-            add_to_volume(tr, &trim, 0.0);
+            add_to_volume(tr, &trim, flat_level(&trim));
             n += 1;
         }
         tr.automation.retain(|l| l.param != trim_param());
@@ -748,28 +1029,79 @@ pub(super) fn clear_trim(e: &mut Engine, p: &Value) -> Result<Value> {
 fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.coalesce_vca";
     let picked = tracks_param(e, id, p)?;
-    let s = e.session_mut();
-    let vcas: Vec<TrackId> = if picked.is_empty() {
-        s.tracks.iter().filter(|t| t.kind == TrackKind::Vca).map(|t| t.id).collect()
-    } else {
-        picked.into_iter().filter(|t| s.track(*t).is_some_and(|x| x.kind == TrackKind::Vca)).collect()
+    // An inactive one leaves its members' level alone, so there is nothing to fold into it.
+    let acts = |t: &Track| t.kind == TrackKind::Vca && !t.inactive;
+    // Chosen before the document is opened for writing: a refusal then leaves an ongoing gesture alone.
+    let vcas: Vec<TrackId> = {
+        let s = e.session();
+        if picked.is_empty() {
+            s.tracks.iter().filter(|t| acts(t)).map(|t| t.id).collect()
+        } else {
+            picked.into_iter().filter(|t| s.track(*t).is_some_and(acts)).collect()
+        }
     };
     if vcas.is_empty() {
-        return Err(bad(id, "select a VCA master"));
+        return Err(bad(id, "select an active VCA master"));
     }
+    // What moves the members: the automation where it plays, else nothing but the fader.
+    let playing = |vca: &Track| vca.lane(&AutoParam::Volume).filter(|l| reads_volume(vca) && !l.points.is_empty()).cloned();
+    // The mixer moves neither a VCA Master nor a Master with the VCA it is on.
+    let member_of = |t: &Track, v: TrackId| t.mixer.vca == Some(v.0) && !matches!(t.kind, TrackKind::Vca | TrackKind::Master);
+    // For the members' faders that automation overrides: the VCA's fader where it is heard, else what its automation holds.
+    let standing = |vca: &Track| playing(vca).map_or(vca.mixer.volume_db, |lane| flat_level(&lane));
+    let s = e.session();
+    for vca in vcas.iter().filter_map(|v| s.track(*v)) {
+        if let Some(lane) = playing(vca)
+            && let Some(t) = s.tracks.iter().find(|t| member_of(t, vca.id) && !can_take(t, &lane))
+        {
+            return Err(bad(
+                id,
+                format!("the volume automation of `{}` is not playing, so it cannot take in `{}`'s: set the track to Read first", t.name, vca.name),
+            ));
+        }
+        let level = vca.mixer.volume_db;
+        // Automation that is off goes on without the fader's level, which can take it over the top.
+        if playing(vca).is_none() && vca.lane(&AutoParam::Volume).is_some_and(|l| l.points.iter().any(|p| p.value - level > volume_top())) {
+            return Err(bad(
+                id,
+                format!(
+                    "the volume automation of `{}` is not playing, and without its fader's level it would go over {} dB: set it to Read first",
+                    vca.name,
+                    volume_top()
+                ),
+            ));
+        }
+        let lane = playing(vca).unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
+        // The VCA's automation that is off turns the track down too, once it is on again.
+        let later = playing(vca).is_none() && vca.lane(&AutoParam::Volume).is_some_and(|l| l.points.iter().any(|p| p.value < level));
+        let lowered = |t: &Track| later || t.lane(&trim_param()).is_some_and(lowers);
+        if let Some(t) = s.tracks.iter().find(|t| member_of(t, vca.id) && !has_room(t, &lane, standing(vca), lowered(t))) {
+            return Err(bad(id, no_room(t, &format!("the level of `{}`", vca.name))));
+        }
+    }
+    let s = e.session_mut();
     let mut out = Vec::new();
     for v in vcas {
         let Some(vca) = s.track(v).cloned() else { continue };
-        let lane = vca.lane(&AutoParam::Volume).cloned().unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
+        let standing = standing(&vca);
+        let playing = playing(&vca);
+        let plays = playing.is_some();
+        let lane = playing.unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
         let level = vca.mixer.volume_db;
-        let members: Vec<TrackId> = s.tracks.iter().filter(|t| t.mixer.vca == Some(v.0)).map(|t| t.id).collect();
+        let members: Vec<TrackId> = s.tracks.iter().filter(|t| member_of(t, v)).map(|t| t.id).collect();
         for m in &members {
             if let Some(tr) = s.track_mut(*m) {
-                add_to_volume(tr, &lane, level);
+                add_to_volume(tr, &lane, standing);
             }
         }
         if let Some(tr) = s.track_mut(v) {
-            tr.automation.retain(|l| l.param != AutoParam::Volume);
+            if plays {
+                tr.automation.retain(|l| l.param != AutoParam::Volume);
+            } else if let Some(kept) = tr.automation.iter_mut().find(|l| l.param == AutoParam::Volume) {
+                // Automation that is off stays. The members have the fader's level now, so it goes without it.
+                let curve: Vec<(Samples, f32)> = kept.points.iter().map(|p| (p.at, p.value - level)).collect();
+                kept.points = volume_points(&curve);
+            }
             tr.mixer.volume_db = 0.0;
         }
         out.push(json!({"vca": v, "members": members}));
@@ -959,6 +1291,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A preset's plugins and sends play as the preset sets them, not along the curves of those that were there before.
+    #[test]
+    fn a_preset_takes_away_the_automation_of_the_plugins_and_sends_it_takes_out() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-lanes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("strip.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+        let strip = |e: &mut Engine, name: &str, plugins: &[&str], sends: &[&str]| {
+            e.execute("track.new", &json!({"name": name})).unwrap();
+            for (slot, plugin) in ["a", "b", "c"].iter().zip(plugins) {
+                e.execute("mix.insert", &json!({"track": name, "slot": slot, "plugin": plugin})).unwrap();
+            }
+            for slot in sends {
+                e.execute("mix.send", &json!({"track": name, "slot": slot, "bus": "Verb"})).unwrap();
+            }
+        };
+        strip(&mut e, "Vox", &["compressor", "compressor"], &["b"]);
+        strip(&mut e, "Gtr", &["compressor", "expander_gate", "gain"], &["a", "b"]);
+        for param in ["plugin:a:threshold", "plugin:b:threshold", "plugin:c:gain", "send_a_level", "send_b_level", "volume"] {
+            e.execute("automation.set_point", &json!({"track": "Gtr", "param": param, "at": 100, "value": -3.0})).unwrap();
+        }
+        e.execute("track.save_preset", &json!({"path": path, "track": "Vox"})).unwrap();
+        let gtr = e.session().track_by_name("Gtr").unwrap().id;
+        e.execute("track.load_preset", &json!({"path": path, "tracks": [gtr.0]})).unwrap();
+        let lanes: Vec<_> = e.session().track(gtr).unwrap().automation.iter().map(|l| l.param.label()).collect();
+        assert_eq!(lanes, ["insert A threshold", "send B level", "volume"], "the same plugin, the send that stays, and the fader");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A MIDI track's instrument travels in its preset, as an instrument track's does.
     #[test]
     fn preset_carries_a_midi_tracks_instrument() {
@@ -977,6 +1339,32 @@ mod tests {
         e.execute("track.load_preset", &json!({"path": path, "tracks": [fresh.0]})).unwrap();
         let got = e.session().track(fresh).unwrap().instrument.as_ref().map(|i| i.plugin.clone());
         assert_eq!(got.as_deref(), Some("subtractive_synth"), "the fresh MIDI track gets the preset's instrument");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset's instrument plays as the preset sets it, not along the curves of the one that was there before.
+    #[test]
+    fn a_preset_takes_away_the_automation_of_the_instrument_it_takes_out() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-instrument-lanes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::default();
+        for (name, plugin) in
+            [("Empty", None), ("Drums", Some("drum_synth")), ("Synth", Some("subtractive_synth")), ("Seq", Some("subtractive_synth"))]
+        {
+            e.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+            if let Some(plugin) = plugin {
+                e.execute("mix.instrument", &json!({"track": name, "plugin": plugin})).unwrap();
+            }
+        }
+        e.execute("automation.set_point", &json!({"track": "Seq", "param": "plugin:instrument:level", "at": 100, "value": -30.0})).unwrap();
+        let seq = e.session().track_by_name("Seq").unwrap().id;
+        for (from, left) in [("Synth", 1), ("Drums", 0), ("Empty", 0)] {
+            let path = dir.join(format!("{from}.json")).to_string_lossy().into_owned();
+            e.execute("track.save_preset", &json!({"path": path, "track": from})).unwrap();
+            e.execute("track.load_preset", &json!({"path": path, "tracks": [seq.0]})).unwrap();
+            assert_eq!(e.session().track(seq).unwrap().automation.len(), left, "the preset of {from}");
+            assert!(e.undo());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1128,9 +1516,52 @@ mod tests {
         assert!(!e.session().edit.values.keys().any(|k| k.starts_with(&format!("rtp.{}.", keys.0))));
     }
 
+    /// Playback applies them to whichever playlist is shown. The notes last 920 ticks, at 38 % that is 349.6: it plays 349.
+    #[test]
+    fn written_real_time_properties_leave_every_playlist_sounding_as_before() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let start = e.session().track(keys).unwrap().clips()[0].start;
+        e.execute("edit.select", &json!({"tracks": [keys.0]})).unwrap();
+        e.execute("track.playlist_duplicate", &json!({})).unwrap();
+        let sound = |e: &Engine, playlist: usize| {
+            let mut s = e.session().clone();
+            s.track_mut(keys).unwrap().active_playlist = playlist;
+            soundcraft_mix::render_range(&s, soundcraft_time::Range::new(start, start + 96_000), 512)
+        };
+        let plain = sound(&e, 0);
+        e.execute("event.midi_rtp", &json!({"transpose": 7, "velocity": -20, "duration": 38, "delay": 100})).unwrap();
+        let before = [sound(&e, 0), sound(&e, 1)];
+        assert!(before[0] != plain && before[0] == before[1], "the properties are heard, in both playlists");
+        e.execute("track.write_midi_rtp", &json!({})).unwrap();
+        assert!([sound(&e, 0), sound(&e, 1)] == before);
+    }
+
+    /// Playback transposes the pressure of a key along with the note.
+    #[test]
+    fn a_written_transposition_moves_the_pressure_of_a_key_with_its_note() {
+        let mut e = crate::demo::demo_engine();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let pressure = |tick, key| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::PolyPressure(key), value: 90 };
+        let clip = &mut e.session_mut().track_mut(keys).unwrap().playlist_mut().unwrap().clips[0];
+        let ClipContent::Midi { sequence } = &mut clip.content else { panic!() };
+        // One that a start trim has hidden is there too: its note may come back.
+        sequence.ctrls = vec![pressure(-30, 64), pressure(100, 60), pressure(200, 126)];
+        // A copy of the playlist keeps its own pressure events: the other playlists are written too.
+        e.execute("track.playlist_duplicate", &json!({"track": keys})).unwrap();
+        e.execute("event.midi_rtp", &json!({"tracks": [keys], "transpose": 7})).unwrap();
+        e.execute("track.write_midi_rtp", &json!({"tracks": [keys]})).unwrap();
+        let playlists = &e.session().track(keys).unwrap().playlists;
+        assert_eq!(playlists.len(), 2);
+        for playlist in playlists {
+            let ClipContent::Midi { sequence } = &playlist.clips[0].content else { panic!() };
+            assert_eq!(sequence.ctrls, [pressure(-30, 71), pressure(100, 67), pressure(200, 127)]);
+        }
+    }
+
     #[test]
     fn rtp_delay_shifts_controller_events() {
-        use soundcraft_midi::{CtrlEvent, CtrlKind};
+        use soundcraft_midi::CtrlEvent;
         let mut e = crate::demo::demo_engine();
         let keys = e.session().track_by_name("Keys").unwrap().id;
         let s = e.session_mut();
@@ -1183,6 +1614,23 @@ mod tests {
     }
 
     #[test]
+    fn coalescing_an_inactive_vca_is_refused() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        e.execute("track.new", &json!({"kind": "vca"})).unwrap();
+        let ids: Vec<TrackId> = e.session().tracks.iter().map(|t| t.id).collect();
+        e.execute("track.vca", &json!({"tracks": [ids[0].0], "vca": ids[1].0})).unwrap();
+        e.execute("mix.volume", &json!({"tracks": [ids[1].0], "db": -6.0})).unwrap();
+        e.execute("track.make_inactive", &json!({"tracks": [ids[1].0], "inactive": true})).unwrap();
+        for tracks in [json!([ids[1].0]), json!([])] {
+            let err = e.execute("track.coalesce_vca", &json!({"tracks": tracks})).unwrap_err().to_string();
+            assert!(err.contains("select an active VCA master"), "{err}");
+        }
+        let levels: Vec<f32> = e.session().tracks.iter().map(|t| t.mixer.volume_db).collect();
+        assert_eq!(levels, [0.0, -6.0]);
+    }
+
+    #[test]
     fn clear_trim_automation_removes_only_trim() {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"count": 2})).unwrap();
@@ -1223,5 +1671,41 @@ mod tests {
         e.execute("track.playlist_select", &json!({"index": 0})).unwrap();
         e.execute("track.designate_target_playlist", &json!({"index": null})).unwrap();
         assert_eq!(target_playlist(e.session(), kick), Some(0));
+    }
+
+    #[test]
+    fn toggle_recent_playlist_goes_back_however_the_shown_playlist_was_chosen() {
+        let shown = |e: &Engine| e.session().track_by_name("Kick").unwrap().active_playlist;
+        for (id, params) in [
+            ("track.playlist_select", json!({"index": 0})),
+            ("track.playlist_new", json!({})),
+            ("track.playlist_duplicate", json!({})),
+            ("edit.copy_to_new_playlist", json!({"start": 0, "end": 48_000})),
+        ] {
+            let mut e = crate::demo::demo_engine();
+            e.execute("edit.select", &json!({"tracks": ["Kick"]})).unwrap();
+            for _ in 0..2 {
+                e.execute("track.playlist_new", &json!({})).unwrap();
+            }
+            let before = shown(&e);
+            e.execute(id, &params).unwrap();
+            let chosen = shown(&e);
+            assert_ne!(chosen, before, "{id}");
+            for want in [before, chosen] {
+                e.execute("track.toggle_recent_playlist", &json!({})).unwrap();
+                assert_eq!(shown(&e), want, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_at_another_playlist_leaves_nothing_to_save() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_new", &json!({"tracks": ["Kick"]})).unwrap();
+        e.mark_clean();
+        for (index, changed) in [(0, true), (1, false)] {
+            e.execute("track.playlist_select", &json!({"tracks": ["Kick"], "index": index})).unwrap();
+            assert_eq!(e.is_dirty(), changed, "playlist {index}");
+        }
     }
 }

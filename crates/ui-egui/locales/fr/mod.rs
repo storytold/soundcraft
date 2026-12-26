@@ -478,6 +478,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Matériel...",
         "Harmonic" => "Harmonique",
         "Heal Separation" => "Réparer la séparation",
+        "Groups resumed" => "Groupes réactivés",
+        "Groups suspended" => "Groupes suspendus",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortissement HF",
         "HF Freq" => "Fréq HF",
@@ -947,8 +949,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Recover" => "Récupérer",
         "Recover Unsaved Work" => "Récupérer le travail non enregistré",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "« {name} » récupéré, mais {n} fichier(s) audio manquent. Enregistrez-le pour conserver les modifications."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "« {name} » récupéré, mais {n} fichier(s) audio manquent ou sont incomplets. Enregistrez-le pour conserver les modifications."
         }
         "Recovered “{name}”. Save it to keep the changes." => "« {name} » récupéré. Enregistrez-le pour conserver les modifications.",
         "Recti-Fi" => "Recti-Fi",
@@ -1189,6 +1191,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espacer les clips…",
         "Spanish" => "Espagnol",
         "Simplified Chinese" => "Chinois simplifié",
+        "Finnish" => "Finnois",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Scinder en mono",
@@ -1223,6 +1226,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround : faites glisser le palet · double-clic : centre avant · Alt-glisser : divergence"
         }
+        "Suspend All Groups" => "Suspendre tous les groupes",
         "Sustain" => "Maintien",
         "Swing %" => "Swing %",
         "Sync Point" => "Point de synchro",
@@ -1251,8 +1255,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Le disque est trop lent : cette prise a déjà perdu {lost} ms d'entrée."
         }
         "the file \"{name}\"" => "le fichier « {name} »",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "Le mixage fonctionne par blocs de 512 échantillons ; la taille du tampon fixe la latence propre du périphérique."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Les blocs de mixage suivent l'appel du périphérique à la fréquence d'échantillonnage de la session, jusqu'à 512 échantillons. Les appels plus grands sont traités en plusieurs blocs."
         }
         "Theme" => "Thème",
         "Thin" => "Alléger",

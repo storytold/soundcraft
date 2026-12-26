@@ -11,15 +11,19 @@
 //! uses `mix.insert` / `mix.instrument`, and a preset is applied with `mix.insert_params`. Opened from an insert slot,
 //! the browser inserts into that slot. The list is read when the window opens and after a mark, never every frame.
 //!
-//! Keyboard: the search field has focus when the window opens. Down moves into the list; Up and Down move the
-//! selection, Enter inserts it, F marks a favorite, H hides, and Escape returns to the search. Results and engine
-//! warnings go to a live region.
+//! Under the search, Scan looks for new and changed plugin files (`plugins.scan` in the background, so the window keeps
+//! drawing) and Plugin Manager… opens that window; an empty list offers the scan too.
+//!
+//! Keyboard: the search field has focus when the window opens. Down moves into the list (or to the scan an empty list
+//! offers); Up and Down move the selection, Enter inserts it, F marks a favorite, H hides, and Escape returns to the
+//! search. Results and engine warnings go to a live region.
 
 use crate::SoundApp;
 use crate::plugin_manager::{category_label, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
+use soundcraft_engine::plugin_scan::{PluginScanResult, PluginScanStatus, ScanBlocked, ScanMode};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -153,8 +157,12 @@ pub struct PluginBrowser {
     /// The selected line's preset, when it is one.
     selected_preset: Option<String>,
     focus: SearchFocus,
-    /// A list line had egui's focus last frame: egui lets go of it on Escape before the list sees the key.
-    line_focused: bool,
+    /// A list line or a scan or manager button had egui's focus last frame: egui lets go of it on Escape before the
+    /// list sees the key.
+    pub(crate) line_focused: bool,
+    /// The list line that had egui's focus last frame, and its place in the list: a list read again may put it somewhere
+    /// else.
+    line_at: Option<(egui::Id, usize)>,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
     /// The slot the browser was opened for: what is picked goes there rather than to the selected track's first free
@@ -173,13 +181,30 @@ pub struct PluginBrowser {
     recount: Option<Vec<String>>,
     /// The lines the list drew last frame, so the keyboard scrolls only to a line out of view.
     shown: std::ops::Range<usize>,
-    /// The name typed for a preset being saved or renamed (and the preset being renamed).
+    /// The name typed for a preset being saved or renamed.
     preset_name: String,
-    renaming: Option<String>,
+    /// Which menu the name is typed in: the preset it renames (`None` in Save current), and the last pass that drew it.
+    naming: Option<(Option<String>, (egui::ViewportId, u64))>,
+    /// The name asked for was taken, so its menu closes. A refused one leaves the menu open for another name.
+    named: bool,
     /// The read roots the last read ran under (`None` with no roots in force), which decide which preset folders were in
     /// reach: the first read under other roots (leaving them, entering them, or another set) reads again, so the list
     /// shows what the caller in force may see.
     read_roots: Option<Vec<std::path::PathBuf>>,
+    /// The background plugin scan, as this frame found it.
+    pub(crate) scan: PluginScanStatus,
+    /// Why a scan can't start here, as the last read found it.
+    scan_blocked: Option<ScanBlocked>,
+    /// What the engine warned when the scan started, said again with its result.
+    pub(crate) scan_warnings: Vec<String>,
+    /// The live region says a scan's result: once the list is read, how many lines match the search goes beside it.
+    scan_said: bool,
+    /// Drawn since the last frame began. Closed, or behind another tab, its live region says nothing.
+    drawn: bool,
+    /// The progress the live region said last. The count that moves is drawn in its place.
+    scan_progress_said: String,
+    /// The empty list's scan button, while it has the keyboard: what the scan finds takes the button away.
+    offer_focused: Option<egui::Id>,
 }
 
 /// A slot the browser inserts into.
@@ -190,6 +215,21 @@ pub enum Target {
 }
 
 impl PluginBrowser {
+    /// Called by a menu with a name field in every pass that draws it: a menu that has just opened starts from `name`,
+    /// and one that stays open keeps what is typed, also nothing.
+    fn name_from(&mut self, renames: Option<&str>, ctx: &egui::Context, name: impl FnOnce() -> String) {
+        let open = self.naming.as_ref().is_some_and(|(of, drawn)| of.as_deref() == renames && crate::widgets::drawn_last_pass(ctx, *drawn));
+        if !open {
+            self.preset_name = name();
+        }
+        self.naming = Some((renames.map(str::to_string), crate::widgets::menu_pass(ctx)));
+    }
+
+    /// Whether what was said last is a running scan's progress.
+    fn says_progress(&self) -> bool {
+        self.scan.running && self.note == self.scan_progress_said
+    }
+
     /// The browser was opened from a slot: what is picked goes into it, and the list follows the slot.
     pub fn open_for(&mut self, target: Target) {
         self.target = Some(target);
@@ -253,7 +293,7 @@ pub(crate) fn tint(t: &Tokens, category: &str) -> Color32 {
 /// Run a command and put any warning the engine queued meanwhile in the status line and the window.
 fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, String>, Vec<String>) {
     let before = app.engine.messages_total();
-    let r = app.run(id, params);
+    let r = app.run_quietly(id, params);
     let warnings: Vec<String> = app.engine.messages_since(before).to_vec();
     if let Some(last) = warnings.last() {
         app.ui.status.clone_from(last);
@@ -271,13 +311,15 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, Stri
     (r, warnings)
 }
 
-/// The warnings a command's reply carries (an insert whose Recent list couldn't be saved, say).
+/// What a command's reply says besides its result: the insert section that opened for the plugin, and its warnings (a
+/// Recent list that couldn't be saved, say).
 fn reply_warnings(v: &Value) -> Vec<String> {
-    v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect()
+    let shown = crate::app::shown_section_text(v).map(|s| format!("({s})"));
+    shown.into_iter().chain(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string))).collect()
 }
 
 /// A result followed by the warnings that came with it, each once: a clean result is announced alone.
-fn with_warnings(mut note: String, warnings: &[String]) -> String {
+pub(crate) fn with_warnings(mut note: String, warnings: &[String]) -> String {
     for w in warnings {
         if !note.contains(w.as_str()) {
             note.push(' ');
@@ -337,6 +379,19 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         app.plugin_browser.note = note;
         return;
     }
+    let held = match target {
+        DropTarget::Insert(t, slot) => Some((t, slot)),
+        DropTarget::Instrument(t) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        DropTarget::Track(t) => drag.instrument.then_some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+    };
+    if let Some((t, slot)) = held
+        && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &drag.plugin)
+    {
+        let note = kept_note(&kept, &drag.name, &name(app, t), slot);
+        app.ui.status.clone_from(&note);
+        app.plugin_browser.note = note;
+        return;
+    }
     // A drop on a filled slot replaces what is there: the note says which plugin went.
     let replaced = match target {
         DropTarget::Insert(t, slot) => app
@@ -371,6 +426,50 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     app.ui.status.clone_from(&note);
     app.plugin_browser.note = note;
     app.plugin_browser.stale = true;
+}
+
+pub(crate) fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &str, slot: usize) -> String {
+    use crate::mix_window::Kept;
+    if slot == soundcraft_mix::INSTRUMENT_SLOT {
+        return match kept {
+            Kept::Running => {
+                crate::localized_format!("{plugin} is already the instrument on {track}: its settings are kept", plugin = plugin, track = track)
+            }
+            Kept::Reloading => crate::localized_format!(
+                "{plugin}, the instrument on {track}, wasn't running: loading it again from its saved settings",
+                plugin = plugin,
+                track = track
+            ),
+            Kept::Failed(e) => crate::localized_format!(
+                "{plugin}, the instrument on {track}, couldn't be loaded again: {e}",
+                plugin = plugin,
+                track = track,
+                e = crate::localization::error_text(e)
+            ),
+        };
+    }
+    let slot = slot_letter(slot);
+    match kept {
+        Kept::Running => crate::localized_format!(
+            "{plugin} is already in insert {slot} on {track}: its settings are kept",
+            plugin = plugin,
+            slot = slot,
+            track = track
+        ),
+        Kept::Reloading => crate::localized_format!(
+            "{plugin} in insert {slot} on {track} wasn't running: loading it again from its saved settings",
+            plugin = plugin,
+            slot = slot,
+            track = track
+        ),
+        Kept::Failed(e) => crate::localized_format!(
+            "{plugin} in insert {slot} on {track} couldn't be loaded again: {e}",
+            plugin = plugin,
+            slot = slot,
+            track = track,
+            e = crate::localization::error_text(e)
+        ),
+    }
 }
 
 /// The dragged plugin's name beside the pointer, so it is clear what a drop will insert.
@@ -457,6 +556,7 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     }
     // Counted after this read, so the read itself doesn't start another.
     b.changes_read = app.engine.plugin_changes();
+    b.scan_blocked = app.engine.plugin_scan_blocked();
     b.plugins = Arc::new(plugins);
     b.recent = Arc::new(recent);
     b.presets = Arc::new(presets);
@@ -527,7 +627,7 @@ pub(crate) fn slot_letter(slot: usize) -> String {
 /// Insert the plugin (with a preset applied, when one is given) on the slot the browser was opened for, else on the
 /// selected track: an effect in its first free insert, an instrument as the track's instrument. The result, or why
 /// not, goes to the live region and the status line.
-/// Returns whether the plugin went in.
+/// Returns whether the plugin went in, or was already there and is kept: false when that one couldn't be loaded again.
 pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) -> bool {
     let instrument = plugin.instrument();
     if preset.is_some() && instrument {
@@ -545,6 +645,27 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
             app.ui.status.clone_from(&app.plugin_browser.note);
             return false;
         }
+    }
+    // With a preset the pick asks for other settings, so that one goes on.
+    let held = match (app.plugin_browser.target, instrument) {
+        (Some(Target::Insert(t, slot)), false) if preset.is_none() => Some((t, slot)),
+        (Some(Target::Instrument(t)), true) => Some((t, soundcraft_mix::INSTRUMENT_SLOT)),
+        // `mix.instrument` without a track takes the first of these.
+        (None, true) => app.engine.target_tracks().first().map(|&t| (t, soundcraft_mix::INSTRUMENT_SLOT)),
+        _ => None,
+    };
+    if let Some((t, slot)) = held
+        && let Some(kept) = crate::mix_window::keep_held(app, t, slot, &plugin.id)
+    {
+        let track = app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
+        app.plugin_browser.note = kept_note(&kept, &plugin.name, &track, slot);
+        app.ui.status.clone_from(&app.plugin_browser.note);
+        if matches!(kept, crate::mix_window::Kept::Failed(_)) {
+            return false;
+        }
+        app.plugin_browser.target = None;
+        app.plugin_browser.empty_only = false;
+        return true;
     }
     let command = if instrument { "mix.instrument" } else { "mix.insert" };
     let params = match (app.plugin_browser.target, instrument) {
@@ -634,7 +755,7 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
         // A file with no settings in it is not loaded as if it were (an empty settings object is).
         let params =
             v.get("params").and_then(Value::as_object).cloned().ok_or_else(|| crate::localization::text("the preset has no settings").to_string())?;
-        // Old presets may carry settings a built-in plugin no longer has: those are left out so the rest still apply.
+        // Old presets may carry settings a built-in plugin no longer has, or lack ones it has gained.
         match soundcraft_dsp::plugins().iter().find(|p| p.id == plugin) {
             Some(info) => crate::panels::recallable(info, &params),
             None => params,
@@ -686,8 +807,85 @@ pub(crate) fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
     app.plugin_browser.stale = true;
 }
 
+/// Once per frame, whether the window is open or not: takes how far the background scan got, keeps frames coming while
+/// it runs, and says what it found when it ends.
+pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
+    let now = app.engine.plugin_scan_status();
+    let before = std::mem::replace(&mut app.plugin_browser.scan, now.clone());
+    if now.running {
+        ctx.request_repaint_after(crate::mix_window::SCAN_REFRESH);
+    }
+    let _language = crate::localization::enter(app.ui.language);
+    let b = &mut app.plugin_browser;
+    // It may have closed since it was drawn.
+    let drawn = std::mem::take(&mut b.drawn) && app.ui.show_plugin_browser;
+    // Said in one place: by the Plugin Manager when the scan was started there, else here, else by the Manager.
+    let manager = app.plugin_manager.takes_scan(app.ui.show_plugins, drawn);
+    if let Some(result) = now.last.as_ref().filter(|_| now.finished != before.finished) {
+        let said = with_warnings(scan_result(result), &std::mem::take(&mut b.scan_warnings));
+        // Read before the live region counts the matches, also when nothing new was found.
+        (b.stale, b.scan_said) = (true, drawn && !manager);
+        app.plugin_manager.scan_ended();
+        if manager {
+            b.note.clear();
+            app.plugin_manager.say_scan_result(said.clone());
+            app.ui.status = said;
+        } else if drawn {
+            b.note.clone_from(&said);
+            app.ui.status = said;
+        } else {
+            // Said now by the status line, not at the browser's next opening.
+            b.note.clear();
+            app.ui.say(said);
+        }
+        ctx.request_repaint();
+    } else if now.running && !before.running {
+        // Said once: the count that moves is drawn in its place, outside the live region.
+        let started = crate::mix_window::scanning_text(0, 0);
+        if manager {
+            app.plugin_manager.say_scan_progress(started);
+        } else {
+            b.note = started;
+            b.scan_progress_said.clone_from(&b.note);
+        }
+    }
+}
+
+/// A finished scan in words.
+fn scan_result(r: &PluginScanResult) -> String {
+    if let Some(why) = &r.reason {
+        return crate::localized_format!("Couldn't load the file: {reason}", reason = why);
+    }
+    if r.mode != ScanMode::New {
+        return if r.incomplete {
+            crate::localized_format!(
+                "The scan stopped early: {count} plugins, {failed} files couldn't be loaded",
+                count = r.scanned,
+                failed = r.failures
+            )
+        } else {
+            crate::localized_format!("Scan finished: {count} plugins, {failed} files couldn't be loaded", count = r.scanned, failed = r.failures)
+        };
+    }
+    if r.incomplete {
+        crate::localized_format!(
+            "The scan stopped early: {count} new or changed plugins found, {failed} files couldn't be loaded",
+            count = r.scanned,
+            failed = r.failures
+        )
+    } else {
+        crate::localized_format!(
+            "Scan finished: {count} new or changed plugins found, {failed} files couldn't be loaded",
+            count = r.scanned,
+            failed = r.failures
+        )
+    }
+}
+
 /// What the panes asked for this frame, done once they are drawn.
 enum Ask {
+    Scan,
+    Manager,
     Select(usize, Option<String>),
     Insert(usize, Option<String>),
     Mark(usize, &'static str),
@@ -698,6 +896,7 @@ enum Ask {
 
 /// The window's contents: the three panes.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
+    app.plugin_browser.drawn = true;
     refresh(app);
     let t = Tokens::current();
     let mut asks: Vec<Ask> = Vec::new();
@@ -715,6 +914,10 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.allocate_rect(rect, Sense::hover());
     for ask in asks {
         act(app, ask);
+    }
+    if std::mem::take(&mut app.plugin_browser.named) {
+        egui::Popup::close_all(ui.ctx());
+        ui.memory_mut(egui::Memory::stop_text_input);
     }
     drag_label(ui.ctx());
 }
@@ -800,7 +1003,58 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-/// The middle pane: the search, the column heads and the list of plugins and matching presets.
+/// A button that asks for the scan. It keeps the keyboard while a scan runs, when pressing it says how far it got.
+fn scan_button(ui: &mut Ui, label: &str, name: &str, enabled: bool, asks: &mut Vec<Ask>) -> egui::Response {
+    let resp = ui.add_enabled(enabled, egui::Button::new(label).min_size(vec2(0.0, 24.0)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    let resp = resp.on_hover_text(crate::localization::text("Read only plugin files that are new or changed"));
+    if resp.clicked() {
+        asks.push(Ask::Scan);
+        // The scan is followed from the next frame on.
+        ui.ctx().request_repaint();
+    }
+    resp
+}
+
+/// Scan, the way to the Plugin Manager and how far a scan got, then why a scan can't run or would stop the window.
+/// Says whether one of the buttons has the keyboard.
+fn toolbar(b: &PluginBrowser, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) -> bool {
+    let focused = ui
+        .horizontal_wrapped(|ui| {
+            let (label, name) = (crate::localization::text("Scan for new"), crate::localization::text("Scan for new plugins"));
+            let scan = scan_button(ui, label, name, b.scan_blocked.is_none(), asks);
+            let manager = ui
+                .add(egui::Button::new(crate::localization::text("Plugin Manager…")).min_size(vec2(0.0, 24.0)))
+                .on_hover_text(crate::localization::text("Formats, extra folders and the files that couldn't be loaded"));
+            if manager.clicked() {
+                asks.push(Ask::Manager);
+            }
+            // Beside the button only while something else is said in the row below, where it usually goes.
+            if b.scan.running && !b.says_progress() {
+                let progress = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
+                ui.add(egui::Label::new(egui::RichText::new(progress).color(t.text).font(regular(11.5))).extend());
+            }
+            scan.has_focus() || manager.has_focus()
+        })
+        .inner;
+    let why = match b.scan_blocked {
+        Some(ScanBlocked::Unavailable) => Some(crate::localization::text(crate::plugin_manager::SCAN_UNAVAILABLE)),
+        Some(ScanBlocked::Confined) => Some(crate::localization::text("Scanning isn't available while automation is limited to its own folders.")),
+        Some(ScanBlocked::FormatsOff) => {
+            Some(crate::localization::text("CLAP and VST3 are switched off. Switch one on in the Plugin Manager to scan."))
+        }
+        None if soundcraft_clap_host::scans_in_process() || soundcraft_vst3_host::scans_in_process() => {
+            Some(crate::mix_window::in_process_scan_note())
+        }
+        None => None,
+    };
+    if let Some(why) = why {
+        ui.label(egui::RichText::new(why).color(t.text_dim).font(regular(11.0)));
+    }
+    focused
+}
+
+/// The middle pane: the search, the scan, the column heads and the list of plugins and matching presets.
 fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     const STAR: f32 = 26.0;
     const MAKER: f32 = 130.0;
@@ -816,6 +1070,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     if focus {
         search.request_focus();
     }
+    let scan_said = std::mem::take(&mut app.plugin_browser.scan_said);
     let recount = app.plugin_browser.recount.take().filter(|_| !app.plugin_browser.search.trim().is_empty());
     if search.changed() || recount.is_some() {
         // The list changes away from the field that has the keyboard (a search typed, or a change from elsewhere):
@@ -826,16 +1081,43 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             note.push(' ');
             note.push_str(&w);
         }
-        app.plugin_browser.note = note;
+        let b = &mut app.plugin_browser;
+        b.note = if scan_said { format!("{}. {note}", b.note) } else { note };
+    } else if scan_said && !app.plugin_browser.search.trim().is_empty() {
+        let n = lines(&app.plugin_browser).len();
+        let b = &mut app.plugin_browser;
+        b.note = format!("{}. {}", b.note, crate::plugin_manager::match_count(n));
     }
+    let tools_focused = toolbar(&app.plugin_browser, ui, t, asks);
     let b = &app.plugin_browser;
     let lines = lines(b);
     let plugins = Arc::clone(&b.plugins);
     let selected_at = lines.iter().position(|l| Some(&plugins[l.plugin].id) == b.selected.as_ref() && l.preset == b.selected_preset);
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.label(egui::RichText::new(b.note.as_str()).color(t.text_dim).font(regular(11.0)));
-    ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    // It draws only what isn't on screen elsewhere (the scan's progress, the list's own "No plugins match."), and keeps
+    // its height when that leaves nothing, so the list stays where it is.
+    let said_by_list = crate::localization::text("No plugins match.");
+    let progress = b.says_progress();
+    let drawn = if progress {
+        String::new()
+    } else if lines.is_empty() && b.side != Side::Recent {
+        b.note.replace(said_by_list, "").trim().to_string()
+    } else {
+        b.note.clone()
+    };
+    let note = ui.label(egui::RichText::new(drawn).color(t.text_dim).font(regular(11.0)));
+    ui.ctx().accesskit_node_builder(note.id, |node| {
+        node.set_value(b.note.as_str());
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+    if progress {
+        let row = egui::Rect::from_min_size(note.rect.min, vec2(ui.available_width(), note.rect.height()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+            let count = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
+            ui.add(egui::Label::new(egui::RichText::new(count).color(t.text).font(regular(11.0))).truncate());
+        });
+    }
     if !b.saved {
         ui.label(
             egui::RichText::new(crate::localization::text("Favorites and hidden plugins are kept for this run only."))
@@ -864,6 +1146,13 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let why = if b.side == Side::Recent { "Nothing inserted lately." } else { "No plugins match." };
         ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
+    // Not where a scan adds nothing: what is there was inserted, starred or hidden by the user.
+    let offered = lines.is_empty() && b.scan_blocked.is_none() && !matches!(b.side, Side::Recent | Side::Favorites | Side::Hidden);
+    let offer = offered.then(|| {
+        ui.label(egui::RichText::new(crate::localization::text("Not seeing your plugin? Scan for new ones.")).color(t.text));
+        let label = crate::localization::text("Scan for new");
+        scan_button(ui, label, label, true, asks)
+    });
 
     // Keys while the list has the keyboard.
     let focused_line = ui.ctx().memory(|m| lines.iter().position(|l| m.has_focus(line_id(&plugins[l.plugin].id, l.preset.as_deref()))));
@@ -880,6 +1169,9 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let mut want = None;
     if search.has_focus() && down && !lines.is_empty() {
         want = Some(selected_at.unwrap_or(0));
+    }
+    if let Some(offer) = offer.as_ref().filter(|_| search.has_focus() && down) {
+        offer.request_focus();
     }
     // Up and Down move along the list here, not by egui's nearest-widget search: that only finds lines drawn, and
     // the list draws only those in view.
@@ -905,10 +1197,22 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
         }
     }
-    if esc && (focused_line.is_some() || app.plugin_browser.line_focused) {
+    let offer_focused = offer.as_ref().filter(|o| o.has_focus()).map(|o| o.id);
+    let ours_focused = focused_line.is_some() || tools_focused || offer_focused.is_some();
+    if esc && (ours_focused || app.plugin_browser.line_focused) {
         app.plugin_browser.focus.here(ui.ctx());
     }
-    app.plugin_browser.line_focused = focused_line.is_some();
+    app.plugin_browser.line_focused = ours_focused;
+    // The scan filled the list its button was on: the keyboard goes back to the search, unless it moved on itself.
+    if let Some(gone) = std::mem::replace(&mut app.plugin_browser.offer_focused, offer_focused)
+        && offer.is_none()
+        && ui.memory(|m| m.focused().is_none_or(|id| id == gone))
+    {
+        app.plugin_browser.focus.here(ui.ctx());
+        ui.ctx().request_repaint();
+    }
+    let line = focused_line.map(|i| (line_id(&plugins[lines[i].plugin].id, lines[i].preset.as_deref()), i));
+    let before = std::mem::replace(&mut app.plugin_browser.line_at, line);
     if let Some(i) = want {
         let l = &lines[i];
         asks.push(Ask::Select(l.plugin, l.preset.clone()));
@@ -918,12 +1222,16 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-list").auto_shrink([false, false]);
     let last = app.plugin_browser.shown.clone();
-    if let Some(i) = want
+    // The line the keyboard goes to, or the one that has it when the list was read again with more or fewer lines above.
+    let moved = focused_line.filter(|_| line.map(|l| l.0) == before.map(|b| b.0) && line != before);
+    let in_view = want.or(moved);
+    if let Some(i) = in_view
         && !last.contains(&i)
     {
-        // The line the keyboard goes to is scrolled away, where `show_rows` wouldn't draw it to take the focus: it
-        // comes in at the edge it was past.
-        let top = if i < last.start { i } else { (i + 1).saturating_sub(last.len().max(1)) };
+        // It is scrolled away, where `show_rows` wouldn't draw it to take or keep the focus: it comes in at the edge it
+        // was past. The room counts, not the lines drawn last: those include the ones cut off at an edge.
+        let room = (ui.available_height() / ROW) as usize;
+        let top = if i < last.start { i } else { (i + 1).saturating_sub(room.max(1)) };
         area = area.vertical_scroll_offset(top as f32 * ROW);
     }
     let mut shown = 0..0;
@@ -942,6 +1250,8 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             }
             if want == Some(i) {
                 resp.request_focus();
+            }
+            if in_view == Some(i) {
                 resp.scroll_to_me(None);
             }
             let on = Some(i) == selected_at;
@@ -1028,6 +1338,12 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     app.plugin_browser.shown = shown;
 }
 
+/// The picture's height in the right pane, the least it shrinks to, and the pane height beyond which it keeps its
+/// height (the window's old minimum, less the pane's padding).
+const TILE_HEIGHT: f32 = 110.0;
+const TILE_MIN: f32 = 28.0;
+const TILE_SPARE: f32 = 230.0;
+
 /// The right pane: the selected plugin's tile, details, Insert and favorite buttons, and its presets.
 fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
@@ -1037,7 +1353,9 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         return;
     };
     // The picture: a placeholder coloured by category, with the category named on it.
-    let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), 110.0), Sense::hover());
+    // A pane too short for what follows (a window made low) gives the tile less room, not the presets.
+    let tile_height = (ui.available_height() - TILE_SPARE).clamp(TILE_MIN, TILE_HEIGHT);
+    let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), tile_height), Sense::hover());
     let fill = tint(t, &p.category);
     ui.painter().rect_filled(tile, 6.0, fill);
     let label = crate::localization::text(category_label(&p.category));
@@ -1093,22 +1411,21 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_enabled_ui(can_save, |ui| {
                 let b = &mut app.plugin_browser;
-                ui.menu_button(crate::localization::text("Save current"), |ui| {
-                    if b.preset_name.is_empty() || b.renaming.is_some() {
-                        b.renaming = None;
-                        b.preset_name = crate::localized_format!("{plugin} preset", plugin = p.name);
-                    }
-                    crate::widgets::named_text_field(
+                let menu = crate::widgets::menu_with_a_field(ui, crate::localization::text("Save current"), |ui| {
+                    b.name_from(None, ui.ctx(), || crate::localized_format!("{plugin} preset", plugin = p.name));
+                    let field = crate::widgets::named_text_field(
                         ui.add(egui::TextEdit::singleline(&mut b.preset_name).desired_width(160.0)),
                         crate::localization::text("Preset name"),
                     );
-                    if ui.button(crate::localization::text("Save")).clicked() {
+                    let enter = crate::widgets::entered(&field);
+                    crate::widgets::menu_field_has_keys(&field);
+                    if ui.button(crate::localization::text("Save")).clicked() || enter {
                         asks.push(Ask::SavePreset(at, b.preset_name.clone()));
-                        ui.close();
+                        // The menu closes once the name is taken ([`PluginBrowser::named`]); until then the keys stay here.
+                        field.request_focus();
                     }
-                })
-                .response
-                .on_disabled_hover_text(crate::localization::text(why_not));
+                });
+                menu.response.on_disabled_hover_text(crate::localization::text(why_not));
             });
         });
     });
@@ -1136,19 +1453,20 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                 asks.push(Ask::Select(at, Some(name.to_string())));
             }
             if own {
-                resp.context_menu(|ui| {
+                let menu = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                menu.show(|ui| {
                     let b = &mut app.plugin_browser;
-                    if b.renaming.as_deref() != Some(name) {
-                        b.renaming = Some(name.to_string());
-                        b.preset_name = name.to_string();
-                    }
-                    crate::widgets::named_text_field(
+                    b.name_from(Some(name), ui.ctx(), || name.to_string());
+                    let field = crate::widgets::named_text_field(
                         ui.add(egui::TextEdit::singleline(&mut b.preset_name).desired_width(160.0)),
                         crate::localization::text("New name"),
                     );
-                    if ui.button(crate::localization::text("Rename")).clicked() {
+                    let enter = crate::widgets::entered(&field);
+                    crate::widgets::menu_field_has_keys(&field);
+                    if ui.button(crate::localization::text("Rename")).clicked() || enter {
                         asks.push(Ask::RenamePreset(at, name.to_string(), b.preset_name.clone()));
-                        ui.close();
+                        // The menu closes once the name is taken ([`PluginBrowser::named`]); until then the keys stay here.
+                        field.request_focus();
                     }
                     if ui.button(crate::localization::text("Delete")).clicked() {
                         asks.push(Ask::DeletePreset(at, name.to_string()));
@@ -1182,6 +1500,32 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
 fn act(app: &mut SoundApp, ask: Ask) {
     let plugins = Arc::clone(&app.plugin_browser.plugins);
     match ask {
+        Ask::Scan if app.plugin_browser.scan.running => {
+            let b = &mut app.plugin_browser;
+            b.note = crate::mix_window::scanning_text(b.scan.done, b.scan.total);
+            b.scan_progress_said.clone_from(&b.note);
+        }
+        Ask::Scan => {
+            app.plugin_browser.note.clear();
+            // Its result is said when it ends ([`follow_scan`]).
+            let (result, warnings) = run_noted(app, "plugins.scan", json!({"background": true}));
+            match result {
+                Ok(_) => app.plugin_browser.scan_warnings = warnings,
+                // A refused scan's warnings are said with it, never with the result of another one.
+                Err(e) => {
+                    app.plugin_browser.note = with_warnings(crate::localization::error_text(&e), &warnings);
+                    app.ui.status.clone_from(&app.plugin_browser.note);
+                }
+            }
+        }
+        Ask::Manager => {
+            // The command would close it when it is open: then it only comes to the front, with the keyboard.
+            if app.ui.show_plugins {
+                app.plugin_manager.come_forward();
+            } else if let (Err(e), _) = run_noted(app, "window.plugins", json!({})) {
+                app.plugin_browser.note = crate::localization::error_text(&e);
+            }
+        }
         Ask::Select(i, preset) => {
             let Some(p) = plugins.get(i) else { return };
             let b = &mut app.plugin_browser;
@@ -1202,16 +1546,18 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::SavePreset(i, name) => {
             let Some(p) = plugins.get(i) else { return };
-            app.plugin_browser.note =
-                save_current(app, p, &name).unwrap_or_else(|e| crate::localized_format!("Could not save the preset: {e}", e = e));
-            app.plugin_browser.preset_name.clear();
+            let done = save_current(app, p, &name);
+            app.plugin_browser.named = done.is_ok();
+            app.plugin_browser.note = done.unwrap_or_else(|e| crate::localized_format!("Could not save the preset: {e}", e = e));
             app.plugin_browser.stale = true;
         }
         Ask::RenamePreset(i, from, to) => {
             let Some(p) = plugins.get(i) else { return };
-            let to = soundcraft_engine::io::sanitize_name(&to);
-            let done =
-                crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("no presets folder").to_string()).and_then(|dir| {
+            let name = crate::panels::typed_preset_name(&to);
+            let to = name.clone().unwrap_or(to);
+            let done = name
+                .and_then(|_| crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("no presets folder").to_string()))
+                .and_then(|dir| {
                     let source = crate::panels::preset_file(&dir, &from, true).map_err(|e| e.to_string())?;
                     let target = dir.join(format!("{to}.json"));
                     if std::fs::symlink_metadata(&target).is_ok() {
@@ -1222,6 +1568,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
                         _ => e.to_string(),
                     })
                 });
+            app.plugin_browser.named = done.is_ok();
             app.plugin_browser.note = match &done {
                 Ok(()) => crate::localized_format!("{from} renamed to {to}", from = from, to = to),
                 Err(e) => crate::localized_format!("Could not rename the preset: {e}", e = e),
@@ -1232,8 +1579,6 @@ fn act(app: &mut SoundApp, ask: Ask) {
             if done.is_ok() && ours && app.plugin_browser.selected_preset.as_deref() == Some(from.as_str()) {
                 app.plugin_browser.selected_preset = Some(to);
             }
-            app.plugin_browser.renaming = None;
-            app.plugin_browser.preset_name.clear();
             app.plugin_browser.stale = true;
         }
         Ask::DeletePreset(i, name) => {
@@ -1251,7 +1596,6 @@ fn act(app: &mut SoundApp, ask: Ask) {
             if done.is_ok() && ours && app.plugin_browser.selected_preset.as_deref() == Some(name.as_str()) {
                 app.plugin_browser.selected_preset = None;
             }
-            app.plugin_browser.renaming = None;
             app.plugin_browser.stale = true;
         }
     }
@@ -1271,9 +1615,8 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
     let (track, slot) = on_destination(app, &p.id).ok_or_else(|| crate::localization::text("the plugin isn't on the track").to_string())?;
     let params = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| json!(i.params))).unwrap_or_default();
     let dir = crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
-    let clean = soundcraft_engine::io::sanitize_name(name);
     let body = json!({"format": "soundcraft-plugin-preset", "plugin": p.id, "params": params});
-    crate::panels::save_preset(&dir, &clean, &body).map_err(|e| e.to_string())?;
+    let clean = crate::panels::save_preset_as(&dir, name, &body)?;
     let _ = app.run("mix.insert_params", json!({"track": track.0, "slot": slot, "params": {}, "preset": clean}));
     Ok(crate::localized_format!("Saved preset {clean}", clean = clean))
 }
@@ -1286,6 +1629,8 @@ mod tests {
     /// A host scan started outside the engine (the quick menu scans a host itself) has the open list read again.
     #[test]
     fn a_host_scan_started_outside_the_engine_reads_the_list_again() {
+        // Adding a folder with no cached scan scans every root: of the test folders only, never the installed plugins.
+        soundcraft_vst3_host::set_system_folders(false);
         let dir = std::env::temp_dir().join(format!("sc-browser-host-scan-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -1599,6 +1944,39 @@ mod tests {
     }
 
     #[test]
+    fn a_held_plugin_that_cant_be_loaded_again_keeps_the_browsers_target() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &serde_json::json!({"name": "Voice"})).unwrap();
+        engine.execute("track.new", &serde_json::json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let [voice, keys] = [0, 1].map(|i| engine.session().tracks[i].id);
+        engine.execute("mix.insert", &serde_json::json!({"track": voice.0, "slot": 2, "plugin": "gain"})).unwrap();
+        engine.execute("mix.instrument", &serde_json::json!({"track": keys.0, "plugin": "sampler"})).unwrap();
+        let missing = "au:no.such.plugin";
+        let set_state = |engine: &mut soundcraft_engine::Engine, state: &str| {
+            let s = engine.session_mut();
+            let insert = s.track_mut(voice).unwrap().mixer.inserts[2].as_mut().unwrap();
+            (insert.plugin, insert.state) = (missing.into(), Some(state.into()));
+            let instrument = s.track_mut(keys).unwrap().instrument.as_mut().unwrap();
+            (instrument.plugin, instrument.state) = (missing.into(), Some(state.into()));
+        };
+        set_state(&mut engine, "not base64!");
+        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        for (instrument, aimed) in [(false, super::Target::Insert(voice, 2)), (true, super::Target::Instrument(keys))] {
+            let like = app.plugin_browser.plugins.iter().find(|p| p.instrument() == instrument).unwrap().clone();
+            let held = super::Plugin { id: missing.into(), ..like };
+            for (state, inserted, target) in [("not base64!", false, Some(aimed)), ("c3RhdGU=", true, None)] {
+                set_state(&mut app.engine, state);
+                app.plugin_browser.target = Some(aimed);
+                assert_eq!(super::insert(&mut app, &held, None), inserted, "{state}: {}", app.plugin_browser.note);
+                assert_eq!(app.plugin_browser.target, target, "{aimed:?}, {state}");
+            }
+        }
+    }
+
+    #[test]
     fn inserting_a_plain_line_clears_the_preset_picked_before() {
         let (mut app, _) = voice_app();
         let i = app.plugin_browser.plugins.iter().position(|p| !p.instrument()).unwrap();
@@ -1685,5 +2063,39 @@ mod tests {
         h.state_mut().run("ui.theme", serde_json::json!({"mode": "dark"})).unwrap();
         h.run_steps(2);
         assert!(painted.contains(&want), "the selected line's name is drawn in {want:?}; painted {painted:?}");
+    }
+
+    /// A running scan shows how far it got, and pressing Scan meanwhile says it instead of starting another.
+    #[test]
+    fn a_running_scan_shows_its_progress_and_isnt_started_twice() {
+        use egui_kittest::kittest::Queryable;
+        let app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        // Drawn without the app's own frame, which would take the engine's word that nothing runs.
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, false);
+            })
+            .with_size(egui::vec2(560.0, 600.0))
+            .build_ui_state(|ui, app: &mut crate::SoundApp| super::show(app, ui), app);
+        // Installed plugins can push a line out of view, where it has no node: search for the one measured below.
+        h.state_mut().plugin_browser.search = "Drum Synth".into();
+        h.state_mut().plugin_browser.scan = super::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
+        h.run_steps(2);
+        let progress = crate::mix_window::scanning_text(3, 10);
+        assert!(h.query_by_label(&progress).is_some(), "shown, though the live region says nothing yet");
+        h.get_by_label("Scan for new plugins").click();
+        h.run_steps(2);
+        assert_eq!(h.state().plugin_browser.note, progress, "said on asking");
+        assert_eq!(h.query_all_by_label(&progress).count(), 2, "in the live region too");
+        let drawn = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text == progress);
+        assert_eq!(h.output().shapes.iter().filter(|s| drawn(s)).count(), 1, "but drawn once");
+        let head = |h: &egui_kittest::Harness<'_, crate::SoundApp>| h.get_by_label_contains("Drum Synth").rect().top();
+        let during = head(&h);
+        h.state_mut().plugin_browser.scan.running = false;
+        h.state_mut().plugin_browser.note.clear();
+        h.run_steps(2);
+        assert_eq!(head(&h), during, "the list doesn't move when the progress goes");
+        assert_eq!(h.state_mut().engine.plugin_scan_status().finished, 0, "no other scan ran");
     }
 }

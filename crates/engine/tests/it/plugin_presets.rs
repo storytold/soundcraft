@@ -1,0 +1,161 @@
+//! Presets of hosted plugins, listed and loaded by command: the VST3 test plugin, and a system Audio Unit on macOS.
+
+#[path = "../../../vst3-host/tests/common/fixture.rs"]
+mod fixture;
+#[path = "../../../vst3-host/tests/common/preset.rs"]
+mod preset;
+
+use craft_audio::AudioBuffer;
+use preset::vst3_preset;
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+use soundcraft_engine::file_access::{AutomationRoots, confine};
+use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+use soundcraft_time::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+/// A track playing a tone of `hz` through `plugin`.
+fn engine_with(plugin: &str, hz: f32) -> Engine {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let tone = (0..9600).map(|i| (i as f32 * hz * std::f32::consts::TAU / 48_000.0).cos() * 0.25).collect();
+    s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(77), 0, 0, 9600));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": plugin})).unwrap();
+    e
+}
+
+fn peak(e: &Engine) -> f32 {
+    soundcraft_mix::render_range(e.session(), Range::new(0, 9600), 512)[0][4800..].iter().fold(0.0, |m, x| x.abs().max(m))
+}
+
+fn run(e: &mut Engine, id: &str, mut params: Value) -> Result<Value, String> {
+    params["track"] = json!(e.session().tracks[0].id.0);
+    params["slot"] = json!(0);
+    e.execute(id, &params).map_err(|e| e.to_string())
+}
+
+fn class_of(name: &str) -> String {
+    fixture::fixture_dir();
+    soundcraft_vst3_host::scan().into_iter().find(|d| d.name == name).unwrap().class_id
+}
+
+#[test]
+fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
+    let class = class_of("Fixture Gain");
+    let mut e = engine_with(&format!("vst3:{class}"), 200.0);
+    let dir = tempfile::tempdir().unwrap();
+    let bank = dir.path().join("Maker/Any Name");
+    std::fs::create_dir_all(&bank).unwrap();
+    std::fs::write(bank.join("Quiet.vstpreset"), vst3_preset(&class, 0.125)).unwrap();
+    std::fs::write(bank.join("Other.vstpreset"), vst3_preset(&"AB".repeat(16), 0.125)).unwrap();
+    std::fs::write(bank.join("Broken.vstpreset"), b"VST3").unwrap();
+    // The test plugin refuses a gain above 1.
+    std::fs::write(dir.path().join("Refused.vstpreset"), vst3_preset(&class, 2.0)).unwrap();
+
+    let found = run(&mut e, "mix.plugin_presets", json!({"folder": bank})).unwrap();
+    assert_eq!((found["total"].clone(), found["presets"][0]["name"].clone()), (json!(1), json!("Quiet")), "only this plugin's: {found}");
+    let none = run(&mut e, "mix.plugin_presets", json!({"folder": bank, "filter": "loud"})).unwrap();
+    assert_eq!(none["total"], 0);
+
+    let before = peak(&e);
+    let loaded = run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
+    assert_eq!(loaded["preset"], "Quiet");
+    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["7"], 0.25, "the values shown are the preset's");
+    assert!(peak(&e) < before * 0.5, "before {before}, with the preset {}", peak(&e));
+    for bad in ["Other.vstpreset", "Broken.vstpreset", "Missing.vstpreset", "../../Refused.vstpreset"] {
+        let revision = e.revision;
+        assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": bank.join(bad)})).is_err(), "{bad}");
+        assert_eq!(e.revision, revision, "{bad} changes nothing");
+    }
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!((peak(&e) - before).abs() < 1e-6);
+}
+
+#[test]
+fn presets_outside_the_read_roots_are_neither_listed_nor_loaded() {
+    let class = class_of("Fixture Gain");
+    let mut e = engine_with(&format!("vst3:{class}"), 200.0);
+    let (inside, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file = outside.path().join("Quiet.vstpreset");
+    std::fs::write(&file, vst3_preset(&class, 0.125)).unwrap();
+    let roots = AutomationRoots::new(&[inside.path()], &[] as &[&Path]).unwrap();
+    confine(roots.as_ref(), || {
+        assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": file})).is_err());
+        assert!(run(&mut e, "mix.plugin_presets", json!({"folder": outside.path()})).is_err());
+        let standard = run(&mut e, "mix.plugin_presets", json!({})).unwrap();
+        assert_eq!(standard["folders"], json!([]));
+        assert!(!standard["skipped"].as_array().unwrap().is_empty(), "says what it left out: {standard}");
+    });
+}
+
+#[test]
+fn a_plugin_without_preset_files_says_so() {
+    let mut e = engine_with("gain", 200.0);
+    assert!(run(&mut e, "mix.plugin_presets", json!({})).unwrap_err().contains("built in"));
+    let load = json!({"track": e.session().tracks[0].id.0, "slot": 0, "path": "a.vstpreset"});
+    assert!(e.plugin_slots_moved("mix.load_plugin_preset", &load).is_empty(), "a refused load names no slot");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_audio_unit_preset_changes_the_sound() {
+    let preset = |subtype: &[u8; 4]| {
+        let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let data: Vec<u8> = [0u32, 0, 1, 0, 300f32.to_bits()].iter().flat_map(|v| v.to_be_bytes()).collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>version</key><integer>0</integer><key>type</key><integer>{}</integer><key>subtype</key><integer>{}</integer><key>manufacturer</key><integer>{}</integer><key>name</key><string>Dark</string><key>data</key><data>{}</data></dict></plist>"#,
+            code(b"aufx"),
+            code(subtype),
+            code(b"appl"),
+            soundcraft_model::b64::encode(&data)
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Dark.aupreset"), preset(b"lpas")).unwrap();
+    std::fs::write(dir.path().join("Bright.aupreset"), preset(b"hpas")).unwrap();
+    let mut e = engine_with("au:aufx:lpas:appl", 5000.0);
+    let found = run(&mut e, "mix.plugin_presets", json!({"folder": dir.path()})).unwrap();
+    assert_eq!((found["total"].clone(), found["presets"][0]["name"].clone()), (json!(1), json!("Dark")), "{found}");
+    let before = peak(&e);
+    run(&mut e, "mix.load_plugin_preset", json!({"path": dir.path().join("Dark.aupreset")})).unwrap();
+    assert!(peak(&e) < before * 0.1, "before {before}, with the preset {}", peak(&e));
+    assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": dir.path().join("Bright.aupreset")})).is_err());
+}
+
+#[test]
+fn an_insert_linked_to_it_takes_the_preset_too() {
+    let class = class_of("Fixture Gain");
+    let plugin = format!("vst3:{class}");
+    let mut e = engine_with(&plugin, 200.0);
+    let s = e.session_mut();
+    let ids: Vec<u64> =
+        std::iter::once(s.tracks[0].id).chain((0..2).map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None))).map(|t| t.0).collect();
+    e.execute("mix.insert", &json!({"track": ids[1], "slot": 0, "plugin": plugin})).unwrap();
+    e.execute("mix.insert", &json!({"track": ids[2], "slot": 0, "plugin": "gain"})).unwrap();
+    e.execute("track.group", &json!({"tracks": ids, "attributes": ["insert_a_controls"]})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Quiet.vstpreset");
+    std::fs::write(&file, vst3_preset(&class, 0.125)).unwrap();
+    let params = json!({"path": file, "track": ids[0], "slot": 0});
+    let replaced = e.plugin_slots_moved("mix.load_plugin_preset", &params);
+    assert_eq!(replaced.len(), 2, "the app stores both live states first: {replaced:?}");
+    let loaded = run(&mut e, "mix.load_plugin_preset", params).unwrap();
+    assert_eq!((&loaded["linked"], &loaded["skipped"]), (&json!([ids[1]]), &json!(1)));
+    let insert = |i: usize| e.session().tracks[i].mixer.inserts[0].clone().unwrap();
+    assert_eq!((insert(0).state, insert(0).params), (insert(1).state, insert(1).params));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_is_named_among_the_skipped() {
+    let mut e = engine_with(&format!("vst3:{}", class_of("Fixture Gain")), 200.0);
+    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let link = dir.path().join("Bank");
+    std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+    let found = run(&mut e, "mix.plugin_presets", json!({"folder": dir.path()})).unwrap();
+    assert_eq!(found["skipped"][0]["path"], json!(link), "{found}");
+}

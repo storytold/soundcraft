@@ -112,6 +112,9 @@ pub(crate) struct EngineArgs {
     /// Bounce the mix to this file at the end; without --start and --end, the whole session
     #[arg(long, value_name = "OUT")]
     pub(crate) bounce: Option<PathBuf>,
+    /// Explicitly replace the existing --bounce output
+    #[arg(long, requires = "bounce")]
+    pub(crate) replace: bool,
     /// Where the bounce starts: seconds (12.5) or a time string
     #[arg(long, value_name = "T", allow_negative_numbers = true, requires = "bounce", value_parser = time_arg)]
     pub(crate) start: Option<TimeArg>,
@@ -268,6 +271,9 @@ impl Command {
             Self::Convert(a) if !a.in_place && same_file(&a.input, &a.output) => {
                 Err(OutputError::ReplacesInput { output: "<OUT>", input: "<IN> file", path: a.output.clone() })
             }
+            Self::Convert(a) if a.in_place && same_file(&a.input, &a.output) && other_hard_link(&a.input, &a.output) => {
+                Err(OutputError::HardLinkOfInput { output: "<OUT>", input: "<IN> file", path: a.output.clone() })
+            }
             Self::Run(a) => a.engine.check_outputs(None),
             Self::Script(a) => a.engine.check_outputs(Some(&a.file)),
             Self::Info(_)
@@ -291,14 +297,20 @@ impl ConvertArgs {
 
 impl EngineArgs {
     /// The file --save writes: its path, or the file it links to when it replaces --in in place.
-    pub(crate) fn save_path(&self) -> Option<Cow<'_, Path>> {
-        self.save.as_deref().map(|save| in_place_target(self.in_place, self.input.as_deref(), save))
+    pub(crate) fn save_path(&self) -> Option<PathBuf> {
+        self.save_file().map(|save| in_place_target(self.in_place, self.input.as_deref(), &save).into_owned())
+    }
+
+    /// `--save s` writes `s.scraft`: the engine adds the extension. A path that isn't Unicode never gets there.
+    fn save_file(&self) -> Option<PathBuf> {
+        self.save.as_ref().map(|save| save.to_str().map_or_else(|| save.clone(), soundcraft_engine::io::session_file))
     }
 
     /// `script` is the script file `script` runs, which no flag lets an output replace. --in-place
     /// lets only --save replace the --in session: a bounce would turn it into audio.
     fn check_outputs(&self, script: Option<&Path>) -> Result<(), OutputError> {
-        for (flag, path) in [("--bounce", &self.bounce), ("--save", &self.save)] {
+        let save = self.save_file();
+        for (flag, path) in [("--bounce", &self.bounce), ("--save", &save)] {
             let Some(path) = path else { continue };
             if script.is_some_and(|script| same_file(script, path)) {
                 return Err(OutputError::ReplacesScript { output: flag, path: path.clone() });
@@ -310,15 +322,35 @@ impl EngineArgs {
         {
             return Err(OutputError::BounceReplacesInput(bounce.clone()));
         }
-        if let Some(save) = &self.save
+        if let Some(save) = &save
             && !self.in_place
             && replaces_input(save)
         {
             return Err(OutputError::ReplacesInput { output: "--save", input: "--in session", path: save.clone() });
         }
-        match (&self.bounce, &self.save) {
-            (Some(bounce), Some(save)) if same_file(bounce, save) => Err(OutputError::SameOutputs(save.clone())),
-            _ => Ok(()),
+        if let Some(save) = &save
+            && self.in_place
+            && replaces_input(save)
+            && self.input.as_ref().is_some_and(|input| other_hard_link(input, save))
+        {
+            return Err(OutputError::HardLinkOfInput { output: "--save", input: "--in session", path: save.clone() });
+        }
+        // A save stages `<name>.scraft.tmp` beside the file it writes, removing what has that name.
+        if let Some(staging) = self.save_path().map(|save| save.with_extension("scraft.tmp")) {
+            let named = [("script file", script), ("--in session", self.input.as_deref()), ("--bounce file", self.bounce.as_deref())];
+            for (file, path) in named {
+                if let Some(path) = path
+                    && same_file(path, &staging)
+                {
+                    return Err(OutputError::AtStagingName { file, path: path.to_path_buf() });
+                }
+            }
+        }
+        // `--save x` writes the file `x` when there is one, which a bounce to `x` makes before the save.
+        let bounced = |save: &&PathBuf| self.bounce.as_ref().is_some_and(|bounce| same_file(bounce, save));
+        match [&save, &self.save].into_iter().flatten().find(bounced) {
+            Some(save) => Err(OutputError::SameOutputs(save.clone())),
+            None => Ok(()),
         }
     }
 }
@@ -332,6 +364,53 @@ fn same_file(a: &Path, b: &Path) -> bool {
         return a.is_file() && b.is_file() && same_file::is_same_file(a, b).unwrap_or(false);
     }
     matches!((destination(a), destination(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// Whether `output`, which is the same file as `input`, is another hard link to it: writing renames
+/// a new file over `output`, so `input` would keep its old contents. Symbolic links are followed.
+fn other_hard_link(input: &Path, output: &Path) -> bool {
+    let (Ok(input), Ok(output)) = (input.canonicalize(), output.canonicalize()) else { return false };
+    !same_name(&input, &output) && has_other_names(&output)
+}
+
+/// Whether two canonical paths are one name in one folder. The folders are compared by identity,
+/// since a bind mount gives one folder two canonical paths. Equal paths need no such comparison.
+fn same_name(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(a_folder), Some(b_folder)) = (a.parent(), b.parent()) else { return false };
+    a.file_name() == b.file_name() && same_folder(a_folder, b_folder)
+}
+
+/// Whether two folders are one, by device and inode: reading their metadata needs no permission to
+/// read the folders, which opening them does.
+#[cfg(unix)]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.metadata(), b.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Whether two folders are one, by the identity the platform gives them.
+#[cfg(not(unix))]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// Unix can give one name back in the case it was typed, on a volume that ignores case: only a
+/// link count above one makes two spellings two names.
+#[cfg(unix)]
+fn has_other_names(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1)
+}
+
+/// Elsewhere a canonical path is spelt as the folder has it.
+#[cfg(not(unix))]
+fn has_other_names(_path: &Path) -> bool {
+    true
 }
 
 /// With `in_place`, an `output` that is a symbolic link to `input` resolved to the file it names.
@@ -360,10 +439,14 @@ fn destination(path: &Path) -> Option<PathBuf> {
 pub(crate) enum OutputError {
     #[error("{output} {} is the {input}, which it would replace: choose another file, or pass --in-place", .path.display())]
     ReplacesInput { output: &'static str, input: &'static str, path: PathBuf },
+    #[error("{output} {} is another hard link to the {input}, which would be left as it was: name the {input} itself", .path.display())]
+    HardLinkOfInput { output: &'static str, input: &'static str, path: PathBuf },
     #[error("--bounce {} is the --in session, which it would replace with audio: choose another file", .0.display())]
     BounceReplacesInput(PathBuf),
     #[error("{output} {} is the script file, which it would replace: choose another file", .path.display())]
     ReplacesScript { output: &'static str, path: PathBuf },
+    #[error("the {file} {} has the name --save stages the session under, so the save would delete it: choose another file", .path.display())]
+    AtStagingName { file: &'static str, path: PathBuf },
     #[error("--bounce and --save both name {}, so the save would replace the bounce: choose another file for one of them", .0.display())]
     SameOutputs(PathBuf),
 }
