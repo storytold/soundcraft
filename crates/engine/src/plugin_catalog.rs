@@ -18,7 +18,10 @@ pub(crate) const LOCK_FILE: &str = "plugins.json.lock";
 /// How long a save waits for another to finish before keeping its change for this run only.
 pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest a waiting save sleeps before it tries for the lock again.
-const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+/// How long an engine that saves again and again leaves the lock free. Several looks of a save that waits fit in, as a
+/// busy computer wakes it later than it asked for.
+const LOCK_BREAK: std::time::Duration = std::time::Duration::from_millis(60);
 /// How long one engine saves without a break before it gives way to another: see [`PluginMarks::take_turn`].
 const LOCK_BUSY: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -858,17 +861,16 @@ impl PluginMarks {
 
     /// The save lock, giving way to another program after half a second of saving without a break. A save that waits
     /// for the lock looks for it at most [`LOCK_PAUSE`] apart, so an engine that saves again and again would take it
-    /// back each time before the other one looked, until that one gave up. The break is a little longer than that.
+    /// back each time before the other one looked, until that one gave up. The break is [`LOCK_BREAK`].
     fn take_turn(&mut self, dir: &Path) -> Result<SaveLock, String> {
-        let turn = LOCK_PAUSE + std::time::Duration::from_millis(10);
         if self.busy_since.is_some_and(|since| since.elapsed() >= LOCK_BUSY)
-            && let Some(rest) = self.last_write.and_then(|at| turn.checked_sub(at.elapsed()))
+            && let Some(rest) = self.last_write.and_then(|at| LOCK_BREAK.checked_sub(at.elapsed()))
         {
             std::thread::sleep(rest);
         }
         let lock = SaveLock::take(dir)?;
         // Anything longer since the last write was a break, also one spent waiting for the lock.
-        if self.last_write.is_none_or(|at| at.elapsed() >= turn) {
+        if self.last_write.is_none_or(|at| at.elapsed() >= LOCK_BREAK) {
             self.busy_since = Some(std::time::Instant::now());
         }
         Ok(lock)
@@ -1400,7 +1402,7 @@ mod retry_order_tests {
             marks.busy_since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
             save(&mut marks);
             let after = marks.last_write.expect("a save notes when it wrote");
-            assert!(after - before >= LOCK_PAUSE, "it gave way: {:?}", after - before);
+            assert!(after - before >= LOCK_BREAK, "it gave way: {:?}", after - before);
             assert!(marks.busy_since.is_some_and(|since| since > before), "and counts anew");
         }
         let _ = std::fs::remove_dir_all(&dir);

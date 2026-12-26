@@ -227,3 +227,157 @@ fn a_fast_clip_whose_file_ends_inside_a_sample_s_span_counts_that_sample_as_hand
     let ca = e.session().find_clip(a).unwrap().1.clone();
     assert!(last_frame(&ca) < 1001, "A reads past its file: {ca:?}");
 }
+
+/// The later clip has the lower id, as when a clip is pasted in front of one that was there.
+fn pasted_in_front() -> (Engine, TrackId, [ClipId; 2]) {
+    let (mut e, t, [low, high]) = butted(1000, 1000);
+    for clip in &mut e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips {
+        clip.id = if clip.id == low { high } else { low };
+    }
+    (e, t, [high, low])
+}
+
+/// Deletes the fades between clips that cover 0..2000 and checks that they still do, each in its place.
+fn assert_deleting_the_fades_leaves_no_hole(e: &mut Engine, t: TrackId, [a, b]: [ClipId; 2]) {
+    e.execute("edit.fades_delete", &json!({"tracks": [t.0], "start": 0, "end": 1500})).unwrap();
+    let clip = |id| e.session().find_clip(id).unwrap().1.range();
+    let (a, b) = (clip(a), clip(b));
+    assert_eq!((a.start, b.end), (0, 2000), "{a:?} {b:?}");
+    assert_eq!(a.end, b.start, "{a:?} {b:?}");
+}
+
+#[test]
+fn a_crossfade_over_a_whole_clip_can_be_deleted_again() {
+    let (mut e, t, [a, b]) = pasted_in_front();
+    e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 0, "end": 1500})).unwrap();
+    let order: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| c.id).collect();
+    e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().sort();
+    let sorted: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| c.id).collect();
+    assert_eq!((&order, &sorted), (&vec![a, b], &vec![a, b]), "opening the saved song sorts the clips");
+    assert_deleting_the_fades_leaves_no_hole(&mut e, t, [a, b]);
+}
+
+/// Songs from before have crossfades whose clips start together.
+#[test]
+fn a_crossfade_whose_clips_start_together_can_be_deleted() {
+    let (mut e, t, [a, b]) = pasted_in_front();
+    let s = e.session_mut();
+    let first = s.find_clip_mut(a).unwrap();
+    first.length = 1500;
+    first.fade_out.len = 1500;
+    let second = s.find_clip_mut(b).unwrap();
+    *second = Clip::audio(b, "b", SourceId(2), 0, 0, 2000);
+    second.fade_in.len = 1500;
+    assert_deleting_the_fades_leaves_no_hole(&mut e, t, [a, b]);
+}
+
+/// A track with clips at the given (start, end), all from the middle of one long file.
+fn row(spans: &[(i64, i64)]) -> (Engine, TrackId, Vec<ClipId>) {
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    s.sources.push(source(1, 400_000));
+    let ids: Vec<_> = spans.iter().map(|_| s.new_clip_id()).collect();
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips =
+        ids.iter().zip(spans).map(|(id, (a, b))| Clip::audio(*id, "c", SourceId(1), 100_000 + a, *a, b - a)).collect();
+    (e, t, ids)
+}
+
+fn span(e: &Engine, id: ClipId) -> (i64, i64) {
+    let r = e.session().find_clip(id).unwrap().1.range();
+    (r.start, r.end)
+}
+
+fn delete_all_fades(e: &mut Engine, t: TrackId) {
+    e.execute("edit.fades_delete", &json!({"tracks": [t.0], "start": 0, "end": 400_000})).unwrap();
+}
+
+#[test]
+fn deleting_fades_keeps_a_clip_dropped_onto_a_locked_one() {
+    for lock in ["clip.time_lock", "clip.edit_lock"] {
+        // In the middle, at the start and at the end of the locked clip.
+        for to in [30_000, 0, 84_000] {
+            let (mut e, t, ids) = row(&[(0, 96_000), (120_000, 132_000)]);
+            e.execute(lock, &json!({"clips": [ids[0].0]})).unwrap();
+            e.execute("edit.move_clips", &json!({"clips": [ids[1].0], "by": to - 120_000})).unwrap();
+            assert_eq!(span(&e, ids[1]), (to, to + 12_000), "the clip lies on the locked one");
+            delete_all_fades(&mut e, t);
+            assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 96_000), (to, to + 12_000)), "{lock}");
+        }
+    }
+}
+
+/// A short clip dropped right before a long locked crossfade: the first clip covers it and goes on into the next one.
+#[test]
+fn deleting_fades_keeps_a_clip_dropped_right_before_a_locked_crossfade() {
+    let (mut e, t, ids) = row(&[(0, 78_000), (78_000, 120_000), (130_000, 142_000)]);
+    e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 60_000, "end": 96_000})).unwrap();
+    e.execute("clip.time_lock", &json!({"clips": [ids[0].0, ids[1].0]})).unwrap();
+    e.execute("edit.move_clips", &json!({"clips": [ids[2].0], "by": -82_000})).unwrap();
+    assert_eq!([span(&e, ids[0]), span(&e, ids[1]), span(&e, ids[2])], [(0, 96_000), (60_000, 120_000), (48_000, 60_000)]);
+    delete_all_fades(&mut e, t);
+    assert_eq!([span(&e, ids[0]), span(&e, ids[1]), span(&e, ids[2])], [(0, 78_000), (78_000, 120_000), (48_000, 60_000)]);
+}
+
+#[test]
+fn deleting_fades_keeps_a_crossfaded_clip_trimmed_to_lie_inside_the_other() {
+    let (mut e, t, ids) = row(&[(0, 10_000), (10_000, 20_000)]);
+    e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 5_000, "end": 18_000})).unwrap();
+    e.execute("edit.trim_clip", &json!({"clip": ids[1].0, "end": 14_000})).unwrap();
+    assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 18_000), (5_000, 14_000)));
+    delete_all_fades(&mut e, t);
+    assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 18_000), (5_000, 14_000)));
+}
+
+/// A crossfade next to a clip that lies inside is trimmed back as always.
+#[test]
+fn deleting_a_crossfade_ignores_a_clip_inside_one_of_its_clips() {
+    let (mut e, t, ids) = row(&[(0, 50_000), (50_000, 90_000), (120_000, 125_000)]);
+    e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 48_000, "end": 52_000})).unwrap();
+    e.execute("clip.time_lock", &json!({"clips": [ids[0].0]})).unwrap();
+    e.execute("edit.move_clips", &json!({"clips": [ids[2].0], "by": -100_000})).unwrap();
+    delete_all_fades(&mut e, t);
+    assert_eq!([span(&e, ids[0]), span(&e, ids[1]), span(&e, ids[2])], [(0, 50_000), (50_000, 90_000), (20_000, 25_000)]);
+}
+
+/// Both clips have short fades of their own, as after fading every clip of a track.
+#[test]
+fn deleting_fades_keeps_clips_that_share_an_edge_and_have_fades_of_their_own() {
+    // At the start and at the end of the locked clip, and all over it.
+    for (length, to) in [(12_000, 0), (12_000, 84_000), (96_000, 0)] {
+        let (mut e, t, ids) = row(&[(0, 96_000), (120_000, 120_000 + length)]);
+        for id in &ids {
+            for side in ["in", "out"] {
+                e.execute("edit.fades_create", &json!({"clip": id.0, "side": side, "length": 500})).unwrap();
+            }
+        }
+        e.execute("clip.time_lock", &json!({"clips": [ids[0].0]})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": [ids[1].0], "by": to - 120_000})).unwrap();
+        delete_all_fades(&mut e, t);
+        assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 96_000), (to, to + length)));
+    }
+}
+
+/// A crossfade next to a clip dropped onto the start or the end of one of its clips.
+#[test]
+fn deleting_a_crossfade_ignores_a_clip_at_the_edge_of_one_of_its_clips() {
+    for to in [48_000, 47_000] {
+        let (mut e, t, ids) = row(&[(0, 50_000), (50_000, 90_000), (120_000, 125_000)]);
+        e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 48_000, "end": 52_000})).unwrap();
+        e.execute("clip.time_lock", &json!({"clips": [ids[0].0, ids[1].0]})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": [ids[2].0], "by": to - 120_000})).unwrap();
+        assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 52_000), (48_000, 90_000)));
+        delete_all_fades(&mut e, t);
+        assert_eq!([span(&e, ids[0]), span(&e, ids[1]), span(&e, ids[2])], [(0, 50_000), (50_000, 90_000), (to, to + 5_000)]);
+    }
+}
+
+/// The crossfade reaches the end of the second clip, so both end together.
+#[test]
+fn a_crossfade_whose_clips_end_together_can_be_deleted() {
+    let (mut e, t, ids) = row(&[(0, 10_000), (10_000, 20_000)]);
+    e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 8_000, "end": 20_000})).unwrap();
+    assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 20_000), (8_000, 20_000)));
+    delete_all_fades(&mut e, t);
+    assert_eq!((span(&e, ids[0]), span(&e, ids[1])), ((0, 14_000), (14_000, 20_000)));
+}

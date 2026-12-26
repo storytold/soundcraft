@@ -6,6 +6,8 @@ use soundcraft_dsp::{Category, Plugin};
 const LOWPASS: &str = "au:aufx:lpas:appl";
 const DELAY: &str = "au:aufx:dely:appl";
 const DLS: &str = "au:aumu:dls :appl";
+/// Looks ahead by its Attack Time, so its latency follows that setting.
+const LIMITER: &str = "au:aufx:lmtr:appl";
 
 fn available(id: &str) -> bool {
     let ok = soundcraft_au_host::scan().iter().any(|d| d.id == id);
@@ -270,4 +272,76 @@ fn dls_synth_plays_a_note() {
     let full = loudest(&mut p, 127);
     let muted = loudest(&mut p, 0);
     assert!(full > 1e-3 && muted < full * 0.01, "volume 127: {full}, volume 0: {muted}");
+}
+
+fn attack_time() -> &'static soundcraft_dsp::ParamInfo {
+    let info = soundcraft_au_host::plugin_info(LIMITER).unwrap();
+    info.params.iter().find(|q| q.name.to_lowercase().contains("attack")).expect("AUPeakLimiter has an attack time")
+}
+
+/// How many samples late a click comes out of the plugin.
+fn click_delay(p: &mut dyn Plugin) -> usize {
+    p.reset();
+    let mut out = Vec::new();
+    for b in 0..12 {
+        let mut c = vec![0.0f32; 512];
+        if b == 0 {
+            c[0] = 0.25;
+        }
+        let mut io = vec![c.clone(), c];
+        p.process(&mut io, 512);
+        out.extend_from_slice(&io[0]);
+    }
+    out.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map_or(0, |(i, _)| i)
+}
+
+#[test]
+fn a_latency_that_follows_a_setting_is_read_again_between_blocks() {
+    if !available(LIMITER) {
+        return;
+    }
+    let attack = attack_time();
+    let mut p = soundcraft_au_host::create(LIMITER).unwrap();
+    p.prepare(48_000.0, 512, 2);
+    let short = p.latency();
+    assert_eq!(click_delay(p.as_mut()), short);
+    assert!(p.set_param(attack.id, attack.max));
+    p.idle();
+    let long = p.latency();
+    assert!(long > short, "{short} -> {long}");
+    assert_eq!(click_delay(p.as_mut()), long);
+    // The unit gives seconds: the same setting is twice as many samples at twice the rate.
+    p.prepare(96_000.0, 512, 2);
+    p.idle();
+    assert!(p.latency().abs_diff(2 * long) <= 1, "{long} at 48 kHz, {} at 96 kHz", p.latency());
+}
+
+#[test]
+fn the_editor_handle_brings_a_new_latency_to_the_playing_instance() {
+    if !available(LIMITER) {
+        return;
+    }
+    let attack = attack_time();
+    let mut p = soundcraft_au_host::create(LIMITER).unwrap();
+    p.prepare(48_000.0, 512, 2);
+    let mut ed = p.editor().expect("handle");
+    let short = p.latency();
+    let audio = std::thread::spawn(move || {
+        assert!(p.set_param(attack.id, attack.max));
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // The unit plays with its new setting at least once, however soon the editor's handle reads the latency.
+        run_tone(p.as_mut(), 100.0);
+        while p.latency() == short && std::time::Instant::now() < give_up {
+            run_tone(p.as_mut(), 100.0);
+        }
+        p
+    });
+    while !audio.is_finished() {
+        ed.idle();
+        std::thread::yield_now();
+    }
+    let p = audio.join().unwrap();
+    assert!(p.latency() > short, "{short} -> {}", p.latency());
+    drop(p);
+    assert!(ed.idle().is_empty(), "the unit is gone");
 }
