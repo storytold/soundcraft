@@ -57,8 +57,30 @@ impl Osc {
         self.pink = PinkNoise::new();
     }
 
-    /// Produces one sample; `inc` is frequency / sample rate.
+    /// Fills `out` as [`Self::next`] would, a sample for each step in `inc`. The waveform is picked once.
+    pub(crate) fn fill(&mut self, wave: Waveform, inc: &[f32], out: &mut [f32]) {
+        match wave {
+            Waveform::Sine => self.fill_with(inc, out, |o, i| o.next(Waveform::Sine, i)),
+            Waveform::Square => self.fill_with(inc, out, |o, i| o.next(Waveform::Square, i)),
+            Waveform::Saw => self.fill_with(inc, out, |o, i| o.next(Waveform::Saw, i)),
+            Waveform::Triangle => self.fill_with(inc, out, |o, i| o.next(Waveform::Triangle, i)),
+            Waveform::WhiteNoise => self.fill_with(inc, out, |o, i| o.next(Waveform::WhiteNoise, i)),
+            Waveform::PinkNoise => self.fill_with(inc, out, |o, i| o.next(Waveform::PinkNoise, i)),
+        }
+    }
+
     #[inline]
+    fn fill_with(&mut self, inc: &[f32], out: &mut [f32], next: impl Fn(&mut Self, f32) -> f32) {
+        // A copy of its own stays in registers.
+        let mut osc = *self;
+        for (y, i) in out.iter_mut().zip(inc) {
+            *y = next(&mut osc, *i);
+        }
+        *self = osc;
+    }
+
+    /// Produces one sample; `inc` is frequency / sample rate.
+    #[inline(always)]
     pub(crate) fn next(&mut self, wave: Waveform, inc: f32) -> f32 {
         let dt = if inc.is_finite() { inc.clamp(0.0, 0.49) } else { 0.0 };
         let t = self.phase;
