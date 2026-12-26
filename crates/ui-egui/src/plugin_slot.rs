@@ -82,7 +82,7 @@ pub struct SlotPanel {
     selected_preset: Option<String>,
     focus_search: crate::plugin_browser::SearchFocus,
     /// An item had egui's focus last frame: egui lets go of it on Escape before the panel sees the key.
-    item_focused: bool,
+    pub(crate) item_focused: bool,
     /// The last result or warning, read out by the live region.
     pub note: String,
     /// View settings this run couldn't save: the run-only warning stays until each is saved.

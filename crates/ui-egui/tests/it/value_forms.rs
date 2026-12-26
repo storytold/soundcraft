@@ -324,9 +324,9 @@ fn length(app: &SoundApp, id: ClipId) -> i64 {
     app.engine.session().find_clip(id).unwrap().1.length
 }
 
-/// The number shown in the Stretch ratio field; none while it is blank.
+/// The number shown in the Stretch ratio field; none while it is blank. Its decimal separator is the system's.
 fn shown_ratio(h: &AppHarness) -> Option<f64> {
-    h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").accesskit_node().value().and_then(|v| v.parse().ok())
+    h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").accesskit_node().value().and_then(|v| v.replace(',', ".").parse().ok())
 }
 
 /// Whether a screen reader hears a status message with `text` in it.

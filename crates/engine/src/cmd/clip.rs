@@ -218,6 +218,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let ratio = f64_or(p, "ratio", 1.0).clamp(0.05, 20.0);
     refuse_covered_clips(e.session(), &ids, ratio)?;
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut rendered = 0;
     let mut skipped = 0;
@@ -238,7 +239,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let out_len = soundcraft_time::to_samples(base.length as f64 * ratio).max(1);
-        let Some(src) = super::more_util::render_stretched(s, "clip.elastic_properties", &base, out_len)? else {
+        let Some(src) = super::more_util::render_stretched(s, folder.as_ref(), "clip.elastic_properties", &base, out_len)? else {
             skipped += 1;
             continue;
         };
@@ -493,7 +494,7 @@ fn gain(e: &mut Engine, p: &Value) -> Result<Value> {
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
             let v = abs.unwrap_or(f64::from(c.gain_db) + delta.unwrap_or(0.0));
-            c.gain_db = if v.is_finite() { (v as f32).clamp(-144.0, 36.0) } else { c.gain_db };
+            c.gain_db = if v.is_finite() { (v as f32).clamp(-144.0, super::mix::CLIP_GAIN_SET_MAX_DB) } else { c.gain_db };
         }
     }
     Ok(json!({"clips": ids.len()}))

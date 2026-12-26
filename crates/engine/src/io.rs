@@ -33,6 +33,7 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+pub(crate) use import::RenderFolder;
 use import::soundtrack_name;
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes,
@@ -61,7 +62,8 @@ pub use render::{
     render_clip_gain, render_limit, sanitize_name,
 };
 pub(crate) use render::{
-    missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio, with_ending,
+    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins,
+    report_missing_audio, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -308,21 +310,29 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
 /// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
 /// entries, is an error rather than a shorter list.
 pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    Ok(folder_contents(folder)?.0)
+}
+
+/// [`folder_files`], and the folders directly in `folder`. Links are neither.
+pub(crate) fn folder_contents(folder: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     crate::file_access::check_read(folder).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((files, folders)),
         Err(e) => return Err(err(e)),
     };
-    let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(err)?;
-        if entry.file_type().map_err(err)?.is_file() {
+        let kind = entry.file_type().map_err(err)?;
+        if kind.is_file() {
             files.push(entry.path());
+        } else if kind.is_dir() {
+            folders.push(entry.path());
         }
     }
-    Ok(files)
+    Ok((files, folders))
 }
 
 /// A search of folders for files: what it left out, and how many more entries it may look at.
@@ -2329,6 +2339,8 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
     check_replaceable(&p)?;
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio_dir = dir.join("Audio Files");
+    // Takes and long renders are stored absolute, whichever way the session's own path is given.
+    let full_audio_dir = std::path::absolute(&audio_dir).unwrap_or_else(|_| audio_dir.clone());
     let mut s = session.clone();
     let from = s.folder.clone();
     let same_dir = from.as_deref().is_some_and(|f| same_path(f, &dir));
@@ -2376,7 +2388,8 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
         if exists_rel && !src.unsaved && !shared {
             continue;
         }
-        let in_folder = Path::new(&src.path).strip_prefix(&audio_dir).ok().and_then(Path::to_str).map(str::to_string);
+        let at = Path::new(&src.path);
+        let in_folder = at.strip_prefix(&audio_dir).or_else(|_| at.strip_prefix(&full_audio_dir)).ok().and_then(Path::to_str).map(str::to_string);
         if let Some(f) = in_folder.filter(|_| !src.unsaved && file_found(&src.path)) {
             src.path = format!("Audio Files/{f}");
             continue;
@@ -2468,8 +2481,9 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
             }
         };
         let (name, new) = store().inspect_err(|_| {
-            // With the session's whole folder away, its files come back with it.
-            if crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
+            // With the session's whole folder away, its files come back with it. The empty folder of a bare
+            // file name is the working folder, which is there.
+            if !dir.as_os_str().is_empty() && crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
                 return;
             }
             // Its own file went away while the session was open, so for now only memory has this audio.
