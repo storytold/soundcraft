@@ -277,15 +277,24 @@ fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
         if path.len() > 32768 || path.contains('\0') {
             return Err(bad(id, "invalid recording folder"));
         }
+        let mut path = path.to_owned();
         if !path.is_empty() {
-            // Check both the legacy setting and the full path. Do not silently
-            // redirect a recording by truncating its destination.
-            let legacy = text_value(path);
-            if legacy != path {
-                crate::file_access::check_write(&legacy).map_err(EngineError::Io)?;
+            crate::io::validate_allocation(std::path::Path::new(&path))?;
+            // A confined command can delegate recording to a later desktop action.
+            // Bind its checked path now so Save As cannot rebase that authority.
+            if crate::file_access::current().is_some() {
+                let base = e.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).unwrap_or(std::path::Path::new("."));
+                let dest = base.join(&path);
+                // Older sessions trimmed at 200 characters. Refuse an ambiguous
+                // relative setting if trimming a space would expose another link.
+                if path.chars().nth(199).is_some_and(char::is_whitespace) && std::path::Path::new(&path).is_relative() {
+                    crate::file_access::check_write(base.join(text_value(&path))).map_err(EngineError::Io)?;
+                }
+                crate::file_access::check_write(&dest).map_err(EngineError::Io)?;
+                let full = std::path::absolute(dest).map_err(|err| EngineError::Io(err.to_string()))?;
+                path = full.into_os_string().into_string().map_err(|_| bad(id, "recording folder is not valid Unicode"))?;
             }
-            crate::file_access::check_write(path).map_err(EngineError::Io)?;
-            crate::io::validate_allocation(std::path::Path::new(path))?;
+            crate::file_access::check_write(&path).map_err(EngineError::Io)?;
         }
         let key = t.map_or_else(|| "disk.root".to_string(), |t| format!("disk.track.{}", t.0));
         let prefix = format!("{key}=");

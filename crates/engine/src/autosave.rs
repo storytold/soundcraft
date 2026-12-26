@@ -67,6 +67,7 @@ impl Autosaver {
             folder: None,
             pending: None,
             take_folders: Vec::new(),
+            destinations: Default::default(),
             last: None,
             written: Ok(()),
         };
@@ -178,6 +179,7 @@ struct Writer {
     pending: Option<(Arc<Session>, Option<String>, Option<Recording>)>,
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
     take_folders: Vec<PathBuf>,
+    destinations: crate::io::TakeDestinations,
     last: Option<Instant>,
     /// How the newest write into the open folder went, for `Flush`.
     written: std::result::Result<(), String>,
@@ -194,8 +196,11 @@ impl Writer {
                 Ok(Job::Write(session, origin, recording)) => {
                     self.received += 1;
                     // Noted for every change handed over, as only the newest of them is written.
-                    if recording.is_some() {
+                    if let Some(plan) = &recording {
                         let folder = take_folder(&self.root, &session.name, origin.as_deref());
+                        if let Some(base) = folder.parent() {
+                            self.destinations.capture(&session, &plan.takes, base);
+                        }
                         if !self.take_folders.contains(&folder) {
                             self.take_folders.push(folder);
                         }
@@ -212,6 +217,7 @@ impl Writer {
                     }
                     self.pending = None;
                     self.take_folders.clear();
+                    self.destinations = Default::default();
                     self.written = Ok(());
                     if let Some(a) = self.folder.take()
                         && !keep
@@ -243,7 +249,9 @@ impl Writer {
             if let Some(r) = &recording {
                 // (JSON holds no name that isn't UTF-8: a folder left out costs its takes, not the autosave)
                 let folders: Vec<&PathBuf> = self.take_folders.iter().filter(|d| d.to_str().is_some()).collect();
-                let folders = serde_json::to_string(&folders).map_err(|err| EngineError::Io(err.to_string()))?;
+                let folders =
+                    if self.destinations.custom() { serde_json::to_string(&(folders, &self.destinations)) } else { serde_json::to_string(&folders) }
+                        .map_err(|err| EngineError::Io(err.to_string()))?;
                 if let Err(err) = write_atomically(&a.dir.join(TAKE_FOLDERS), folders.as_bytes()) {
                     // With a take that only the new list would lead recovery to, the last
                     // autosave stays as it is: it can still place that take. Otherwise the
@@ -261,6 +269,7 @@ impl Writer {
             // Only now, and only when no plan is left on disk: until then it still needs them.
             if recording.is_none() && !a.recording {
                 self.take_folders.clear();
+                self.destinations = Default::default();
             }
             Ok(())
         }));
@@ -809,7 +818,8 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let mut missing = open_session_linked(&mut r, &session, links.as_deref().unwrap_or(&session), saved_to.as_deref())?;
     let mut s = r.session().clone();
     let mut keep_plan = None;
-    let unfinished = unfinished_takes(e, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan);
+    let destinations = recorded_folders(&left.dir).1;
+    let unfinished = unfinished_takes(e, &destinations, left, links.as_deref().unwrap_or(&session), &s, &mut missing, &mut keep_plan);
     // A session file saved since this autosave (one kept to place a take again) holds newer work:
     // the recovery gets no file, so saving it asks where instead of replacing that work.
     let origin_len = std::fs::read_to_string(left.dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse().ok());
@@ -844,8 +854,11 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     if let Some((plan, takes, placed)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
+        e.take_destinations = destinations;
         for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed).1 {
-            if unread.managed {
+            if unread.managed
+                || plan.takes.iter().any(|t| t.track == unread.track && e.take_destinations.get(t.track, &t.path).is_some_and(Option::is_some))
+            {
                 keep_plan.get_or_insert(PlanKept::Away);
             }
             log::warn!("recovery skipped the take {}", unread.error);
@@ -881,6 +894,7 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// to `skipped`, its file untouched, and `None` is returned.
 fn unfinished_takes(
     e: &Engine,
+    destinations: &crate::io::TakeDestinations,
     left: &Leftover,
     links: &Path,
     s: &Session,
@@ -924,7 +938,8 @@ fn unfinished_takes(
         // A plan alone cannot authorize header repair in an arbitrary directory.
         // Match the recovered track's destination before following any symlinks.
         let mut allowed = folders.clone();
-        if let Some(folder) = crate::io::allocation(s, t.track)
+        let selected = destinations.get(t.track, &t.path).cloned().unwrap_or_else(|| crate::io::allocation(s, t.track));
+        if let Some(folder) = selected
             && s.track(t.track).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Audio)
             && crate::io::validate_allocation(&folder).is_ok()
             && let Some(parent) = t.path.parent()
@@ -1140,11 +1155,18 @@ fn named_take_folders(dir: &Path, name: &str, origin: Option<&str>) -> Vec<PathB
 
 /// The folders the list ([`TAKE_FOLDERS`]) in the autosave folder `dir` names.
 fn listed_take_folders(dir: &Path) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> =
-        std::fs::read_to_string(dir.join(TAKE_FOLDERS)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    // Takes only ever go into a folder of this name: a damaged list opens no other to recovery.
+    recorded_folders(dir).0
+}
+
+/// Keep the old plain folder list readable. For custom captures the same
+/// atomic file also binds each destination to its first take and track.
+fn recorded_folders(dir: &Path) -> (Vec<PathBuf>, crate::io::TakeDestinations) {
+    let text = std::fs::read_to_string(dir.join(TAKE_FOLDERS)).unwrap_or_default();
+    let (mut folders, destinations): (Vec<PathBuf>, crate::io::TakeDestinations) =
+        serde_json::from_str(&text).unwrap_or_else(|_| (serde_json::from_str(&text).unwrap_or_default(), Default::default()));
+    // Custom destinations never enter this general allowlist.
     folders.retain(|d| d.file_name().is_some_and(|name| name == "Audio Files"));
-    folders
+    (folders, destinations)
 }
 
 /// The folders the takes of `left`'s recording can be in: where its session would record now, and
@@ -2610,6 +2632,8 @@ mod tests {
                 |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan.clone()));
+            e.execute("setup.disk_allocation", &json!({"track":track.0,"path":null})).unwrap();
+            w.write(e.session_arc(), None, Some(plan.clone()));
             drop(w);
             let left = leftovers(&root);
             assert!(left[0].recording);
@@ -3497,6 +3521,7 @@ mod tests {
                 folder: None,
                 pending,
                 take_folders: Vec::new(),
+                destinations: Default::default(),
                 last: None,
                 written: Ok(()),
             };

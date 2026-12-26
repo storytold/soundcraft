@@ -671,6 +671,7 @@ const SEND_GENERATION_BASE: usize = 1 << 20;
 
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
+    pub(crate) take_destinations: io::TakeDestinations,
     /// This computer's Media Folders, from its preferences.
     #[cfg(any(unix, windows))]
     pub media_catalog: managed::Settings,
@@ -952,6 +953,7 @@ impl Engine {
         open_with_armed_input_monitoring_off(&mut session);
         let doc = Arc::new(session);
         Engine {
+            take_destinations: Default::default(),
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             #[cfg(any(unix, windows))]

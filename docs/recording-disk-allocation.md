@@ -22,7 +22,12 @@ resetting the session setting restores `Audio Files`.
 Whitespace at either end is trimmed. An empty setting resets the destination.
 Paths with a parent traversal, NUL or more than 32,768 bytes are refused.
 A configured recording Media Folder takes precedence over these settings.
-Allocated recordings remain linked to their files after Save. Keep that drive
+Allocation edits affect the next recording. A first Save gathers relative
+takes out of temporary storage. Other allocated recordings stay linked.
+Automation confined to write roots binds a relative destination to its full path
+when set, using the session folder or, before first Save, the working directory.
+That directory must exist when recording starts. Folder existence alone cannot
+detect another volume mounted at the same location. Keep that drive
 available when reopening a session or recovering a recording. A relative setting
 selects the folder for future recordings. Moving the session does not move
 previous recordings or change their links.

@@ -4381,15 +4381,55 @@ pub(crate) fn allocation(s: &Session, track: TrackId) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The destination of each first take file when the recorder armed. A later
+/// allocation edit applies to the next pass, including across Save As and Undo.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TakeDestinations(Vec<(TrackId, PathBuf, Option<PathBuf>)>);
+
+impl TakeDestinations {
+    pub(crate) fn capture(&mut self, s: &Session, takes: &[Take], base: &Path) {
+        self.0.retain(|(id, path, _)| takes.iter().any(|t| t.track == *id && t.path == *path));
+        for t in takes {
+            if self.get(t.track, &t.path).is_some() {
+                continue;
+            }
+            let selected =
+                allocation(s, t.track).filter(|dest| validate_allocation(dest).is_ok() && t.path.parent() == Some(base.join(dest).as_path()));
+            self.0.push((t.track, t.path.clone(), selected));
+        }
+    }
+    pub(crate) fn get(&self, id: TrackId, path: &Path) -> Option<&Option<PathBuf>> {
+        self.0.iter().find(|(track, file, _)| *track == id && file == path).map(|(_, _, folder)| folder)
+    }
+    pub(crate) fn custom(&self) -> bool {
+        self.0.iter().any(|(_, _, folder)| folder.is_some())
+    }
+}
+
+/// Keep the exact recording destinations for placement after the recorder stops.
+pub fn bind_take_destinations(e: &mut Engine, takes: &[Take], unsaved_dir: &Path) {
+    let base = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
+    let mut destinations = TakeDestinations::default();
+    destinations.capture(e.session(), takes, base);
+    e.take_destinations = destinations;
+}
+
+/// The writer may recreate ordinary folders only if the whole pass is local.
+pub fn may_create_take_folder(e: &Engine, id: TrackId) -> bool {
+    !allocation(e.session(), id).is_some_and(|p| p.is_absolute())
+}
+
 /// Create only session-relative folders. An absent absolute destination may
 /// be a disconnected drive, so neither this step nor the recorder creates it.
 pub fn prepare_take_folder(e: &Engine, track: TrackId, path: &Path) -> Result<()> {
     let folder = path.parent().ok_or_else(|| EngineError::Io("missing recording folder".into()))?;
     crate::file_access::check_write(folder).map_err(EngineError::Io)?;
-    if allocation(e.session(), track).is_some_and(|p| p.is_absolute()) {
+    if !may_create_take_folder(e, track) {
         if !folder.is_dir() {
             return Err(EngineError::Io(format!("{}: recording folder is unavailable", folder.display())));
         }
+    } else if e.path.is_some() {
+        std::fs::create_dir_all(folder).map_err(|err| EngineError::Io(format!("{}: {err}", folder.display())))?;
     } else {
         crate::autosave::create_folder(folder).map_err(|err| EngineError::Io(format!("{}: {err}", folder.display())))?;
     }

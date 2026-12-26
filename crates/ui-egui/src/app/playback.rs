@@ -536,18 +536,20 @@ impl SoundApp {
                 soundcraft_engine::io::prepare_take_folder(&self.engine, *track, path).map_err(|e| e.to_string())?;
             }
         }
-        let takes = plan
+        let create_parent = media_folder.is_none() && plan.iter().all(|(id, _, _)| soundcraft_engine::io::may_create_take_folder(&self.engine, *id));
+        let takes: Vec<_> = plan
             .iter()
             .map(|(track, inputs, path)| soundcraft_engine::io::Take { track: *track, path: path.clone(), channels: inputs.len() })
             .collect();
         // Each take file holds no more than the session can read back; a longer take goes on in the next.
         let files = soundcraft_playback::record::TakeFiles {
-            create_parent: false,
+            create_parent,
             samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
         r.arm(plan, files)?;
+        soundcraft_engine::io::bind_take_destinations(&mut self.engine, &takes, &unsaved_dir);
         self.signal.new_take();
         Ok(takes)
     }

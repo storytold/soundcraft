@@ -394,7 +394,12 @@ fn add_recording_in(
     for (tid, paths) in tracks {
         let mut files = Vec::new();
         let count = paths.len();
+        let allocation =
+            paths.first().and_then(|first| e.take_destinations.get(tid, first)).cloned().unwrap_or_else(|| super::allocation(e.session(), tid));
         let managed = paths.iter().any(|p| take_file(p).1);
+        // A relative folder of an unsaved session is temporary. Its first Save
+        // must gather the recording before the temporary directory goes away.
+        let allocated = allocation.as_ref().is_some_and(|p| p.is_absolute() || e.path.is_some());
         let mut problems = Vec::new();
         // Every file read plays from its Media Folder.
         let mut linked = true;
@@ -423,7 +428,7 @@ fn add_recording_in(
             let link = publish_take(&path)
                 .and_then(|link| {
                     #[cfg(any(unix, windows))]
-                    if !in_media && super::allocation(e.session(), tid).is_some() {
+                    if !in_media && allocated {
                         return Link::allocated_take(&path).map(Some);
                     }
                     Ok(link)
@@ -464,7 +469,7 @@ fn add_recording_in(
         let kept_without_offset = kept_without_offset && all_read && e.session().track(tid).is_some();
         let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, shift, pass, punch, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
-        if managed && failed && linked && !deleted && (pass.is_none() || clips.is_empty()) {
+        if (managed || allocated) && failed && linked && !deleted && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);
         }
         for (path, error) in problems.into_iter().chain(placing) {
@@ -931,11 +936,18 @@ mod record_tests {
         save_session(&mut e, &session.to_string_lossy()).unwrap();
         let mut reopened = Engine::default();
         super::super::open_session(&mut reopened, &session).unwrap();
+        // Record enable is deliberately runtime-only. Re-arm without changing
+        // the persisted input routes or either recording destination.
+        assert!(plan_takes(&reopened, &dir, 2).unwrap().is_empty());
+        reopened.execute("mix.record_arm", &json!({"tracks":[a.0,b.0],"value":true})).unwrap();
         let takes = plan_takes(&reopened, &dir.join("unsaved"), 2).unwrap();
         assert_eq!(takes, vec![(a, vec![0], drive_a.join("A_01.wav")), (b, vec![1], drive_b.join("B_01.wav"))]);
         for (index, (_, _, path)) in takes.iter().enumerate() {
             write_take(path, 48 * (index + 1));
         }
+        let armed_files: Vec<_> = takes.iter().map(|(track, _, path)| Take { track: *track, path: path.clone(), channels: 1 }).collect();
+        super::super::bind_take_destinations(&mut reopened, &armed_files, &dir);
+        reopened.execute("setup.disk_allocation", &json!({"path":null})).unwrap();
         let clips = add_recording(&mut reopened, 96, takes.iter().map(|(id, _, path)| (*id, path.clone())).collect(), None);
         assert_eq!(clips.len(), 2);
         assert_eq!(reopened.session().sources.iter().map(|s| s.frames).collect::<Vec<_>>(), vec![48, 96]);
@@ -946,7 +958,7 @@ mod record_tests {
         assert!(drive_a.join("A_01.wav").is_file());
         assert!(drive_b.join("B_01.wav").is_file());
         assert!(!dir.join("session/Audio Files").exists());
-        assert_eq!(plan_takes(&reopened, &dir, 2).unwrap()[0].2, drive_a.join("A_03.wav"));
+        assert_eq!(plan_takes(&reopened, &dir, 2).unwrap()[0].2, dir.join("session/Audio Files/A_03.wav"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -993,6 +1005,37 @@ mod record_tests {
         let plan = plan_takes(&e, root.path(), 1).unwrap();
         super::super::prepare_take_folder(&e, id, &plan[0].2).unwrap();
         assert!(root.path().join("Audio Files").is_dir());
+    }
+
+    #[test]
+    fn confined_allocation_checks_the_session_and_stays_bound_after_save_as() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("Takes");
+        std::fs::create_dir(&dest).unwrap();
+        let mut e = Engine::default();
+        armed(&mut e, "Vox", "mono", "In 1");
+        e.path = Some(root.path().join("First.scraft").to_string_lossy().into_owned());
+        let roots = crate::file_access::AutomationRoots::new(&[], &[root.path()]).unwrap();
+        crate::file_access::confine(roots.as_ref(), || e.execute("setup.disk_allocation", &json!({"path":"Takes"}))).unwrap();
+        e.path = Some(root.path().join("other/Second.scraft").to_string_lossy().into_owned());
+        assert_eq!(plan_takes(&e, root.path(), 1).unwrap()[0].2, dest.join("Vox_01.wav"));
+    }
+
+    #[test]
+    fn first_save_gathers_relative_allocations_out_of_temporary_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let mut e = Engine::default();
+        let track = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"path":"Takes"})).unwrap();
+        let path = plan_takes(&e, root.path(), 1).unwrap()[0].2.clone();
+        write_take(&path, 48);
+        assert_eq!(add_recording(&mut e, 0, vec![(track, path.clone())], None).len(), 1);
+        let song = root.path().join("Saved/Song.scraft");
+        save_session(&mut e, song.to_str().unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut saved = Engine::default();
+        assert!(super::super::open_session(&mut saved, &song).unwrap().is_empty());
+        assert_eq!(saved.session().sources[0].frames, 48);
     }
 
     #[test]
