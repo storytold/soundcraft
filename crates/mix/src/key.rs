@@ -12,8 +12,10 @@
 //! Every key is brought to the time of the sound its insert gets: what is early is delayed, and when the source itself
 //! comes late (a plugin with latency on it), the listening strip waits, which counts as latency of its own.
 
+use super::automation::{send_fader, send_ramp};
+use super::pan::apply_matrix;
 use super::strip::{BusBuf, DelayLine, Strip, strip_format};
-use super::{MAX_CHANNELS, PanLaw, PanSpec, apply_matrix, build_matrix, is_aux, is_live, send_automation, with_level};
+use super::{MAX_CHANNELS, PanLaw, PanSpec, build_matrix, is_aux, is_live, send_automation, with_level};
 use crate::send_automation::SignalAge;
 use soundcraft_model::{AutoParam, BusId, ChannelFormat, Insert, Route, Session, Track, TrackId, TrackKind};
 use std::collections::HashMap;
@@ -159,6 +161,16 @@ impl KeyIn {
         self.delay.set(gap(here, self.age), KEY_CHANNELS);
         self.delay.process(&mut self.buf, frames);
         wait
+    }
+
+    /// Frames `from..from + n` of this block's key.
+    pub(crate) fn step(&mut self, from: usize, n: usize) -> &[Vec<f32>] {
+        for (d, x) in self.scratch.iter_mut().zip(&self.buf) {
+            if let (Some(d), Some(x)) = (d.get_mut(..n), x.get(from..from.saturating_add(n))) {
+                d.copy_from_slice(x);
+            }
+        }
+        &self.scratch
     }
 
     fn begin(&mut self, s: &Session, frames: usize) {
@@ -356,14 +368,17 @@ fn add_routed(
         if mute.is_none() && snd.mute {
             continue;
         }
-        let (gain, moving) = super::send_gain(t, i, snd.level_db, clock, frames);
+        // The strip's own send takes the same ramp later in the block.
+        let mut before = st.send_faders.get(i).copied().flatten();
+        let ramp = send_ramp(&mut before, send_fader(t, i, clock, frames), frames);
+        let (gain, moving) = super::send_gain(t, i, snd.level_db, ramp, clock, 0..frames);
         if gain <= 0.0 {
             continue;
         }
-        let src = with_level(moving, clock, frames, tap, level);
+        let src = with_level(moving, clock, 0..frames, tap, level);
         let m = matrix(src.len(), if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] });
         match mute {
-            Some(mute) => send_automation::apply_gated(src, frames, dst, &m, gain, clock, mute),
+            Some(mute) => send_automation::apply_gated(src, 0..frames, dst, &m, gain, clock, mute),
             None => apply_matrix(src, frames, dst, &m, gain),
         }
     }
@@ -499,6 +514,17 @@ struct Need {
     key: bool,
     /// and by a pre-fader send, which goes on when the solo mutes `on`.
     pre: bool,
+}
+
+/// The order the tracks of `s` are rendered in, and the plan for it.
+pub(crate) fn order(s: &Session) -> (Vec<usize>, Plan) {
+    let mut order = super::processing_order(s);
+    let plan = Plan::new(s, &order);
+    if !plan.waves.is_empty() {
+        let wave = |i: usize| plan.waves.get(i).copied().unwrap_or(0);
+        order.sort_by_key(|&i| (s.tracks.get(i).is_some_and(|t| plan.is_second(i, t)), wave(i)));
+    }
+    (order, plan)
 }
 
 impl Plan {

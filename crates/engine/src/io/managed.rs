@@ -14,7 +14,7 @@ use craft_media::mxf::{self, SoundFormat, TrackKind};
 use craft_media_catalog::{Availability, Candidate, Catalog, Identity, MediaInfo, MediaKind, ScanMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use soundcraft_model::{FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
+use soundcraft_model::{ChannelFormat, FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
 
 use super::import::{MAX_IMPORT_SAMPLES, at_rate};
 use crate::{Engine, EngineError, Result, file_access};
@@ -485,8 +485,9 @@ fn paths<'a>(found: impl IntoIterator<Item = &'a Candidate>) -> String {
 pub(crate) struct Loaded {
     pub audio: Arc<SourceAudio>,
     pub digest: [u8; 32],
-    /// The file's format and its time stamp at the session's rate.
-    pub metadata: (FileFormat, u64),
+    /// The file's format, its time stamp at the session's rate, and the format of a new track made
+    /// for it.
+    pub metadata: (FileFormat, u64, ChannelFormat),
 }
 
 /// AAF preflight, in f32 samples. Short mono recordings are decoded in full.
@@ -583,13 +584,14 @@ fn load_open(
                     keep,
                 )
                 .map_err(|e| fail(&e))?;
-                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0) });
+                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0, ChannelFormat::Mono) });
             }
             if frames == 0 || frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > MAX_IMPORT_SAMPLES {
                 return Err(fail(&"file is empty or too large to load"));
             }
             let channels = file.read_pcm(&bytes, 0, 0, frames).map_err(|e| fail(&e))?;
-            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0))
+            let format = super::import::new_track_format(channels.len());
+            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0, format))
         }
         Some(MediaIdentity::BroadcastWave(_)) | None => {
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);

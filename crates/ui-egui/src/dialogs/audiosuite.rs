@@ -12,7 +12,7 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(process) = app.ui.audiosuite.clone() else { return };
     let mut open = true;
     let title = soundcraft_dsp::plugin_info(&process).map_or_else(|| process.replace('_', " "), |p| p.name.to_string());
-    egui::Window::new(crate::localized_format!("AudioSuite · {title}", title = crate::localization::text(&title)))
+    let shown = egui::Window::new(crate::localized_format!("AudioSuite · {title}", title = crate::localization::text(&title)))
         .open(&mut open)
         .default_width(360.0)
         .show(ctx, |ui| {
@@ -63,7 +63,7 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
                             ui.horizontal(|ui| {
                                 ui.label(crate::localization::text(label));
                                 for &(value, name) in choices {
-                                    ui.radio_value(v, value, crate::localization::text(name));
+                                    crate::widgets::radio_value(ui, v, value, crate::localization::text(name));
                                 }
                             });
                         }
@@ -85,6 +85,7 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
                 let _ = app.run("audiosuite.process", json!({"process": process, "params": p}));
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if !open {
         app.ui.audiosuite = None;
     }
