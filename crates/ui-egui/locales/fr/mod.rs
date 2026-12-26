@@ -424,6 +424,31 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Don't tell me again" => "Ne plus m'avertir",
         "Language of this computer" => "Langue de l'ordinateur",
         "Language of this computer ({name})" => "Langue de l'ordinateur ({name})",
+        "Unmix to Tracks" => "Démixer en pistes",
+        "Unmix to Tracks..." => "Démixer en pistes...",
+        "Unmix" => "Démixer",
+        "Vocals" => "Voix",
+        "Bass" => "Basse",
+        "Guitar" => "Guitare",
+        "Piano" => "Piano",
+        "Other instruments" => "Autres instruments",
+        "{n} tracks: {names}" => "{n} pistes : {names}",
+        "Mute the original clip" => "Couper le son du clip d'origine",
+        "The first time, {n} MB are downloaded. After that it works without the Internet." => {
+            "La première fois, {n} Mo sont téléchargés. Ensuite, cela fonctionne sans Internet."
+        }
+        "Downloading the separation model, this once ({n} MB)..." => "Téléchargement du modèle de séparation, une seule fois ({n} Mo)...",
+        "You can go on working meanwhile, also with this window closed." => {
+            "Vous pouvez continuer à travailler pendant ce temps, même en fermant cette fenêtre."
+        }
+        "Unmixing..." => "Démixage en cours...",
+        "Unmixing: less than a minute left" => "Démixage : moins d'une minute restante",
+        "Unmixing: about {n} min left" => "Démixage : environ {n} min restantes",
+        "A clip is being unmixed already" => "Un clip est déjà en cours de démixage",
+        "There is no settings folder to keep the separation model in" => "Aucun dossier de réglages pour conserver le modèle de séparation",
+        "“{name}” is on {n} tracks: {names}." => "« {name} » est réparti sur {n} pistes : {names}.",
+        "Not found in it: {names}." => "Non trouvé dans ce son : {names}.",
+        "Cancelled" => "Annulé",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",
@@ -3748,6 +3773,16 @@ macro_rules! error_templates {
 }
 
 error_templates! {
+    "cancelled" => "annulé",
+    "there is no sound to unmix" => "il n'y a aucun son à démixer",
+    "only mono and stereo sound can be unmixed" => "seuls les sons mono et stéréo peuvent être démixés",
+    "the separation stopped" => "le démixage s'est arrêté",
+    "the separation model could not be downloaded: check the Internet connection, then try again" => "le modèle de séparation n'a pas pu être téléchargé : vérifiez la connexion Internet, puis réessayez",
+    "that clip is gone" => "ce clip n'existe plus",
+    "no clip was unmixed" => "aucun clip n'a été démixé",
+    "the session's sample rate was changed meanwhile" => "la fréquence d'échantillonnage de la session a changé entre-temps",
+    "`{name}` is too long to unmix (at most {secs} s)" => "`{name}` est trop long à démixer ({secs} s au maximum)",
+    "the separation model can't be used: {why}" => "le modèle de séparation est inutilisable : {why}",
     "RELAY plays through outboard hardware: bounce the mix in real time in the app, or bypass RELAY" => "RELAY passe par des appareils externes : faites le bounce du mix en temps réel dans l'application, ou mettez RELAY en bypass",
     "`{name}` plays through outboard hardware: record its output, or bypass RELAY" => "`{name}` passe par des appareils externes : enregistrez sa sortie, ou mettez RELAY en bypass",
     "{path} is not valid Unicode" => "{path} n'est pas de l'Unicode valide",

@@ -653,6 +653,7 @@ fn main() -> eframe::Result {
             app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;
         }
         app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
+        app.unmix.folder = env.config_dir.as_ref().map(|d| d.join("Models"));
         app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
         app.extra.ui_scale = prefs.ui_scale;

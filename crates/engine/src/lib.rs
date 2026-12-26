@@ -795,6 +795,8 @@ pub struct Engine {
     imports: Vec<io::DecodedImport>,
     /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
     offered_session: Option<io::LoadedSession>,
+    /// The parts of a clip, waiting for their `clip.unmix_place`.
+    unmixed: Option<cmd::unmix::UnmixedClip>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
     movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
@@ -1016,6 +1018,7 @@ impl Engine {
             last_selection: None,
             imports: Vec::new(),
             offered_session: None,
+            unmixed: None,
             movie: None,
             live_plugins: None,
             temporary_plugins: true,
@@ -1111,6 +1114,11 @@ impl Engine {
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
+    }
+
+    /// Hands over the parts of a clip, separated off the UI thread: the next `clip.unmix_place` makes tracks of them.
+    pub fn offer_unmixed(&mut self, parts: cmd::unmix::UnmixedClip) {
+        self.unmixed = Some(parts);
     }
 
     /// The file the last [`TransportRequest::Preview`] is about, as `file.preview_audio`

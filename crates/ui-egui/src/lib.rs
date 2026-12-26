@@ -55,6 +55,8 @@ pub mod relay;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod unmix;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
@@ -1111,6 +1113,9 @@ pub struct SoundApp {
     pub relay: relay::RelayApp,
     /// The search for the shortest buffer, and the ASIO drivers installed.
     pub audio_advice: audio_advice::AudioAdvice,
+    /// The clip being unmixed to tracks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unmix: unmix::Unmix,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     /// The session being read in the background, to open next.

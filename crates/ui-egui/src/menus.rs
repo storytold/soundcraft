@@ -99,6 +99,10 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("window.unmix", "Unmix to Tracks...", "Clip > Unmix to Tracks...", None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("ui.unmix", "Unmix to Tracks", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
@@ -1123,6 +1127,13 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.audio_device" => crate::windows::audio_device_command,
         "ui.audio_load" => crate::windows::audio_load_command,
         "ui.language" => language_command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "ui.unmix" => crate::unmix::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "window.unmix" => |app, _| {
+            app.open_unmix(None);
+            Ok(json!({"open": true}))
+        },
         _ => return None,
     })
 }

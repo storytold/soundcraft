@@ -232,6 +232,8 @@ impl SoundApp {
             bounce: None,
             relay: Default::default(),
             audio_advice: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            unmix: Default::default(),
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -417,6 +419,8 @@ impl SoundApp {
             bounce::step(self, ctx);
             self.follow_relay(ctx);
             self.follow_audio_advice(ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.follow_unmix(ctx);
             opening::step(self);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]

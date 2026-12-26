@@ -51,6 +51,7 @@ zbus = "5"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The language the computer is set to, for the first start.
 sys-locale = "0.3"
+soundcraft-unmix.workspace = true
 craft-update = { workspace = true }
 # Agents in the open window: the ArtCraft Launcher's switch, the link host (control server, token,
 # connection file) and the Agents page of Preferences.
