@@ -903,7 +903,9 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
         };
         // Where notes that move differently sound together, it can't be told whose the event is. A release where both end is both's.
         let both = |n: &Note| sounds(n, at) || (release && n.end() == at && n.start < at);
-        let shared = were.sounding(c.channel, key, at).any(|n| n.index != owner.index && !along(n.index) && both(&n.note));
+        // One that keeps the key while this one leaves it doesn't move along, though neither moves in time.
+        let together = |i: usize| along(i) && change(i).is_some_and(|(_, n)| (n.channel, n.pitch) == (new.channel, new.pitch));
+        let shared = were.sounding(c.channel, key, at).any(|n| n.index != owner.index && !together(n.index) && both(&n.note));
         let taken = || {
             // On a new key the notes of every channel count; on the same key, those of its new channel.
             let other = |n: &KeyNote| n.index != owner.index && !along(n.index) && sounds(&n.note, tick);
@@ -2049,6 +2051,21 @@ mod tests {
         let (mut e, clip) = stacked_notes(&[(60, 1), (62, 2)]);
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": 2})).unwrap();
         assert_eq!(aftertouch(&mut e, clip), [(100, 60), (100, 62)]);
+    }
+
+    #[test]
+    fn aftertouch_two_notes_share_stays_when_one_of_them_leaves_the_key() {
+        for (pressed, released) in [(200, 480), (200, 580)] {
+            for command in ["midi.notes_move", "midi.notes_set"] {
+                let (mut e, clip) = clip_with(&[(60, 0, 480), (60, 100, 480)]);
+                let press = |tick, value| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: soundcraft_midi::CtrlKind::PolyPressure(60), value };
+                seq_mut(&mut e, ClipId(clip), "test").unwrap().ctrls = vec![press(pressed, 80), press(released, 0)];
+                e.execute(command, &json!({"clip": clip, "indices": [1], "semitones": 2, "pitch": 62})).unwrap();
+                let keys = aftertouch(&mut e, clip);
+                assert!(keys.iter().all(|k| k.1 == keys[0].1), "{command}: a key is pressed and never let go: {keys:?}");
+                assert!(keys.contains(&(pressed, 60)), "{command}: {keys:?}");
+            }
+        }
     }
 
     #[test]
