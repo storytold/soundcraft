@@ -5,8 +5,9 @@ MIDI clips.
 
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
 See [MIDI input verification](#midi-input-verification) for which paths were tested.
-There is no MIDI input on FreeBSD or in the web version. MIDI output, MIDI clock, and loop
-or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
+There is no MIDI input on FreeBSD or in the web version. To play external synths from MIDI
+and instrument tracks, see [midi-output.md](midi-output.md). MIDI Thru to external gear, MIDI
+clock, and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
 
 ## 1. Switch a device on
 
@@ -18,6 +19,8 @@ To see the devices, or to switch one off, open **Setup › Playback Engine…** 
 window.
 
 - Each device has a checkbox with its name. Untick it and SoundCraft stops listening to that device.
+  On Linux the ports SoundCraft itself makes to send MIDI out are not listed: listening to them
+  would bring back everything SoundCraft sends.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
   through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*.

@@ -584,6 +584,9 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.show_frame_time = app.ui.show_frame_time;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
+    // window layout.
+    st.midi_sync = app.ui.midi_sync.clone();
     // The record offset calibrates this machine's interface, not a window layout.
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;

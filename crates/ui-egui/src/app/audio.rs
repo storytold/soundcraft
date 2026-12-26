@@ -111,6 +111,13 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
+        // The callback no longer renders or publishes, so a Stop (this one, or one pressed just
+        // before the failure was seen) never comes back to the MIDI output worker as a stopped
+        // block. The worker ends held notes on its own half a second after the audio stops
+        // coming; All MIDI Notes Off goes to it directly as well, for a failure seen sooner.
+        if let Some(p) = &self.player {
+            p.midi_output_panic();
+        }
         // What is said below goes by the take as it is placed, and stays: a punch's tail ends first.
         self.settle_take_tail();
         let said = if recording && self.take_unread {

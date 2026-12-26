@@ -185,10 +185,12 @@ struct PreferencesDraft {
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
+    midi_note_compensation: bool,
     sends_default: SendsDefault,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
+    midi_note_compensation_edited: bool,
     sends_default_edited: bool,
 }
 
@@ -199,10 +201,12 @@ impl PreferencesDraft {
             theme: app.ui.theme,
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
+            midi_note_compensation: app.ui.midi_sync.compensation.notes,
             sends_default: app.ui.sends_default,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
+            midi_note_compensation_edited: false,
             sends_default_edited: false,
         }
     }
@@ -218,6 +222,9 @@ impl PreferencesDraft {
         if !self.undo_levels_edited {
             self.undo_levels = app.ui.undo_levels;
         }
+        if !self.midi_note_compensation_edited {
+            self.midi_note_compensation = app.ui.midi_sync.compensation.notes;
+        }
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
@@ -228,6 +235,7 @@ impl PreferencesDraft {
         self.theme_edited |= self.theme != before.theme;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
+        self.midi_note_compensation_edited |= self.midi_note_compensation != before.midi_note_compensation;
         self.sends_default_edited |= self.sends_default != before.sends_default;
     }
 }
@@ -262,6 +270,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    MidiNoteCompensation,
 }
 
 impl Control {
@@ -278,6 +287,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::MidiNoteCompensation => "MIDI Notes and Controllers",
         }
     }
 
@@ -288,6 +298,9 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            Self::MidiNoteCompensation => Some(
+                "Delay MIDI and instrument tracks' external MIDI output by the audio output latency and the mixer's plug-in delay, so it sounds with the audio.",
+            ),
             _ => None,
         }
     }
@@ -731,7 +744,7 @@ const MIDI: &[Section] = &[
     Section { title: "Note Display", controls: &[Control::Radios("Middle C", &["C3", "C4", "MIDI Note 60"])] },
     Section {
         title: "Delay Compensation for External Devices",
-        controls: &[Control::Check("MIDI Beat Clock"), Control::Check("MIDI Timecode"), Control::Check("MIDI Notes and Controllers")],
+        controls: &[Control::Check("MIDI Beat Clock"), Control::Check("MIDI Timecode"), Control::MidiNoteCompensation],
     },
     Section { title: "MIDI / Score Editor Display", controls: &[Control::Value("Additional Empty Bars in the Score Editor", "8")] },
 ];
@@ -934,6 +947,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
+            let _ = app.run("ui.midi_output_compensation", json!({"value": draft.midi_note_compensation}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
             open = false;
             discard_drafts(app);
@@ -1190,6 +1204,9 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64)).labelled_by(caption.id);
             });
         }
+        Control::MidiNoteCompensation => {
+            ui.checkbox(&mut draft.midi_note_compensation, label("MIDI Notes and Controllers"));
+        }
         Control::SendsDefault => {
             egui::ComboBox::new(id, label("Sends Default to")).selected_text(crate::localization::text(draft.sends_default.label())).show_ui(
                 ui,
@@ -1321,6 +1338,29 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use soundcraft_engine::Engine;
+
+    #[test]
+    fn external_midi_note_compensation_is_a_working_checkbox_on_the_midi_page() {
+        let app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        let draft = PreferencesDraft::from_live(&app);
+        assert!(draft.midi_note_compensation, "on by default");
+        let mut harness =
+            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1000., 1200.)).build_ui_state(
+                |ui, (app, draft, unavailable): &mut (SoundApp, PreferencesDraft, bool)| {
+                    page_body(app, ui, PreferencesPage::Midi, "", *unavailable, draft);
+                },
+                (app, draft, false),
+            );
+        harness.run_steps(2);
+        let node = harness.get_by_label("MIDI Notes and Controllers");
+        assert!(!node.accesskit_node().is_disabled());
+        node.click();
+        harness.run_steps(2);
+        assert!(!harness.state().1.midi_note_compensation);
+        harness.state_mut().2 = true;
+        harness.run_steps(2);
+        assert!(harness.get_by_label("MIDI Beat Clock").accesskit_node().is_disabled(), "the clock options are not available yet");
+    }
 
     /// Whether a preference value is a plain number or unit amount that needs no translation.
     fn is_numeric(value: &str) -> bool {

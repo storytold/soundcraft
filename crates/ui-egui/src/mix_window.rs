@@ -29,7 +29,9 @@ pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
-pub(crate) use routing::{free_bus_name, input_name, output_available, output_name, route_popup};
+pub(crate) use routing::{
+    free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, strip_output,
+};
 #[cfg(test)]
 use sends::dragged_send_db;
 #[cfg(test)]
@@ -1135,7 +1137,8 @@ pub(crate) fn has_input_selector(kind: TrackKind) -> bool {
     kind != TrackKind::Master
 }
 
-/// Input (except on master faders), output and automation mode selectors.
+/// Input (except on master faders), output and automation mode selectors. The MIDI output of a MIDI or instrument
+/// track is shown and chosen in its output selector, so no strip needs another row for it.
 fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
@@ -1165,18 +1168,15 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             path_context_menu(app, &resp, id, true);
         }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let output = output_name(app, &track.mixer.output);
+        let output = strip_output(app, track);
+        let color = if output.missing { c.visuals().warn_fg_color } else { t.text };
         let resp = selector_box_named(
             &mut c,
             out_r.width(),
             out_r.height(),
-            &output,
-            t.text,
-            SelectorLabels {
-                name: &crate::localized_format!("Output for {}", track.name),
-                value: &output,
-                tooltip: crate::localization::text("Output"),
-            },
+            &output.text,
+            color,
+            SelectorLabels { name: &crate::localized_format!("Output for {}", track.name), value: &output.text, tooltip: &output.tooltip },
         );
         route_popup(app, &resp, id, false);
         path_context_menu(app, &resp, id, false);

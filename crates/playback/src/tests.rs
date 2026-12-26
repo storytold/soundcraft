@@ -296,6 +296,31 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
     (shared, st, tx, t)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn the_callback_publishes_system_delay_only_while_delay_compensation_is_enabled() {
+    use crate::sync_clock::{CallbackMetrics, DeviceTiming, Publisher, View};
+    use std::time::{Duration, Instant};
+    let (_, mut state, tx, _) = spike_session(0);
+    let view = View::default();
+    let metrics = Arc::new(CallbackMetrics::default());
+    tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), metrics.clone())))).unwrap();
+    tx.send(Cmd::Stop).unwrap();
+    // Between renders the mixer retains its last measured plug-in latency.
+    state.mix.latency = 4800;
+    let start = Instant::now();
+    for (iteration, enabled) in [true, false].into_iter().enumerate() {
+        Arc::make_mut(&mut state.session).edit.delay_compensation = enabled;
+        let now = start + Duration::from_secs(iteration as u64);
+        state.device_timing = Some(DeviceTiming::new(now, Some(Duration::ZERO), 0));
+        state.fill(&mut [0.; 128], 2);
+        let (block, _) = view.lock().unwrap().read(now, false, 0);
+        let expected = if enabled { 4800 } else { 0 };
+        assert_eq!(block.unwrap().system_delay_samples, expected);
+        assert_eq!(view.lock().unwrap().mixer_delay().unwrap().1, expected);
+    }
+}
+
 /// Hand `session` over as the app does while it plays.
 fn publish(side: &mut Side, tx: &std::sync::mpsc::Sender<Cmd>, session: soundcraft_model::Session) {
     assert!(side.publish_session(tx, Arc::new(session), &StateGenerations::new(), None));
@@ -2029,7 +2054,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
     let (back, returned) = channel();
     p.returned = returned;
     p.update_session(Arc::clone(&session), &StateGenerations::new());
-    assert!(matches!(out.try_recv(), Ok(Cmd::Publish(..))), "sent while the output lives");
+    assert!(out.try_iter().any(|c| matches!(c, Cmd::Publish(..))), "sent while the output lives");
     // The device went away: cpal released the callback, which handed its state back.
     drop(ReturnedOnDrop::new(AudioState::new(channel().1, shared(), Arc::clone(&session), 48_000.0, channel().0), back));
     // A plugin the session no longer has, with its editor: removed while the output was gone.
@@ -4740,6 +4765,109 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
     rec.clear();
     feed.take_recorded(&mut rec);
     assert!(rec.is_empty(), "{rec:?}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn audio_rendered_before_an_edit_keeps_its_session_generation_until_it_was_played() {
+    use crate::sync_clock::{DeviceTiming, Publisher, View};
+    use std::time::{Duration, Instant};
+    let device = 44_100.0;
+    // The second time the frames that wait outlast the callback after the edit.
+    for chunks in [&[600][..], &[4, 596][..]] {
+        let (_, mut state, tx, track) = spike_session(0);
+        // Another rate than the session's: the filter reads ahead, so frames wait between callbacks.
+        state.device_rate = device;
+        let mut side = Side::new(48_000.0, channel().1);
+        let source = state.session.clone();
+        let view = View::default();
+        tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
+        side.revision = 1;
+        side.publish_session(&tx, source.clone(), &StateGenerations::new(), None);
+        let start = Instant::now();
+        let timing = |frame: usize| DeviceTiming::new(start, Some(Duration::ZERO), frame);
+        state.device_timing = Some(timing(0));
+        state.fill(&mut vec![0.; 1200], 2);
+        let mut next = (*source).clone();
+        next.track_mut(track).unwrap().playlist_mut().unwrap().clips.clear();
+        side.revision = 2;
+        side.publish_session(&tx, Arc::new(next), &StateGenerations::new(), None);
+        let mut audio = vec![0.; 1200];
+        let mut done = 0;
+        for &frames in chunks {
+            state.device_timing = Some(timing(600 + done));
+            state.fill(&mut audio[done * 2..(done + frames) * 2], 2);
+            done += frames;
+        }
+        let left: Vec<f32> = audio.iter().step_by(2).copied().collect();
+        // Where the deleted clip stops sounding, halfway down the filter's slope.
+        let stops = left.iter().position(|x| x.abs() < left[0].abs() / 2.0).unwrap();
+        assert!(stops > 4, "{stops}");
+        let timeline = view.lock().unwrap();
+        let generation = |frame: usize| timeline.read(timing(600 + frame).heard_instant(device, 0), true, 0).0.unwrap().generation;
+        assert_eq!((generation(0), generation(599)), (1, 2));
+        let switch = (0..600).find(|f| generation(*f) == 2).unwrap();
+        assert!(switch.abs_diff(stops) <= 1, "the clip stops at {stops}, the session changes at {switch}");
+    }
+}
+
+/// A 44.1 kHz device playing a 48 kHz session has frames that wait between callbacks, and renders past
+/// the loop end before the playhead gets there.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn a_loop_plays_its_first_note_to_a_midi_output_once_a_round_at_another_device_rate() {
+    use crate::sync_clock::{DeviceTiming, Publisher, View};
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    use std::time::{Duration, Instant};
+    let device = 44_100.0;
+    // A round that is no whole number of device frames.
+    let round = 24_001;
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 96 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let (tx, rx) = channel();
+    let mut state = AudioState::new(rx, test_shared(), Arc::new(s.clone()), device, channel().0);
+    let view = View::default();
+    tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, round)) }).unwrap();
+    let start = Instant::now();
+    let (frames, callbacks) = (256, 700);
+    for k in 0..callbacks {
+        state.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), k * frames));
+        state.fill(&mut vec![0.0; 2 * frames], 2);
+    }
+    let timeline = view.lock().unwrap();
+    let played = |now: Instant| timeline.read(now, true, 0).0.unwrap();
+    for k in 0..callbacks {
+        // Just inside the callback, clear of the rounding of `Instant`.
+        let at = Duration::from_secs_f64(((k * frames) as f64 + 0.5) / device);
+        let expected = (at.as_secs_f64() * 48_000.0).rem_euclid(round as f64);
+        let block = played(start + at);
+        let sample = block.sample_heard_at(start + at);
+        assert!((sample - expected).abs() < 0.01, "callback {k}: at {sample} instead of {expected}");
+    }
+    let mut encoder = crate::track_midi::TrackMidi::boxed("DIN");
+    let mut struck = Vec::new();
+    let total = Duration::from_secs_f64((callbacks * frames) as f64 / device);
+    let mut at = Duration::ZERO;
+    while at < total {
+        encoder.update(played(start + at), start + at, &s, &mut |due, m| {
+            if m[0] & 0xf0 == 0x90 && m[2] > 0 {
+                struck.push(due.saturating_duration_since(start));
+            }
+        });
+        at += Duration::from_micros(250);
+    }
+    let rounds = (total.as_secs_f64() * 48_000.0 / round as f64).ceil() as usize;
+    assert_eq!(struck.len(), rounds, "{struck:?}");
+    for (k, due) in struck.iter().enumerate() {
+        let expected = (k as i64 * round) as f64 / 48_000.0;
+        assert!((due.as_secs_f64() - expected).abs() < 0.001, "round {k}: {due:?} instead of {expected}");
+    }
 }
 
 /// The whole callback at work: a keyboard and an input being recorded over a loop, meters read by
