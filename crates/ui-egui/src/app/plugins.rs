@@ -103,8 +103,7 @@ impl SoundApp {
         if slots.is_empty() {
             return Vec::new();
         }
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let mut unstored = Vec::new();
         if let Some(p) = &self.player {
             let (states, unread) = p.capture_states_of_checked(slots);
@@ -325,7 +324,7 @@ impl SoundApp {
                 && !p.editor_open(track, slot)
                 && let Err(e) = p.open_editor(track, slot)
             {
-                self.ui.status = crate::localization::error_text(&e);
+                self.ui.say(crate::localization::error_text(&e));
             }
             return;
         }
@@ -388,6 +387,16 @@ impl SoundApp {
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
         read.retain(|&(t, slot)| !states.iter().any(|(st, ss, _)| (*st, *ss) == (t, slot)) && p.reads_state(t, slot));
         self.finish_editor_capture(edits, states, &missed, read);
+    }
+
+    /// As [`Self::apply_editor_edits`], now and with every open window given its turn first: for a
+    /// caller that reads the plugins' settings next, after which their instances may be gone.
+    pub(crate) fn apply_last_editor_edits(&mut self) {
+        if let Some(p) = &self.player {
+            p.service_every_window();
+        }
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
     }
 
     /// Stores a finished capture. Due instrument tracks missing from `states` (the plugin returned
@@ -728,6 +737,51 @@ mod tests {
         }
         app.player = Some(player);
         (app, t, open)
+    }
+
+    /// An open window that takes long over its turn; its plugin reports a knob turned in it only once it had one.
+    struct SlowWindow {
+        turned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        report: Vec<(String, f32)>,
+    }
+
+    impl soundcraft_dsp::PluginEditor for SlowWindow {
+        fn open(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn service_window(&mut self) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if self.turned.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                self.report.push(("threshold".into(), -12.0));
+            }
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            std::mem::take(&mut self.report)
+        }
+    }
+
+    /// Slow plugin windows take turns, but a plugin that is made again has no next turn: what was just changed in its
+    /// window goes with it, wherever its window stands in the queue.
+    #[test]
+    fn a_moved_plugin_keeps_the_last_edit_of_a_window_still_waiting_for_its_turn() {
+        for moved in 0..2 {
+            let (mut app, t, _) = app_with_editors();
+            let track = soundcraft_model::TrackId(t);
+            let player = app.player.as_ref().unwrap();
+            let turned = [(); 2].map(|()| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            for (slot, turned) in turned.iter().enumerate() {
+                player.set_editor(track, slot, Box::new(SlowWindow { turned: turned.clone(), report: Vec::new() }));
+            }
+            assert!(player.idle().is_empty(), "a frame before any knob is turned");
+            turned[moved].store(true, std::sync::atomic::Ordering::Relaxed);
+            app.run("mix.insert_transfer", json!({"track": t, "slot": moved, "to_track": t, "to_slot": 3})).unwrap();
+            let moved_to = app.engine.session().track(track).unwrap().mixer.inserts[3].clone().unwrap();
+            assert_eq!(moved_to.params.get("threshold"), Some(&-12.0), "insert {moved}");
+        }
     }
 
     #[test]

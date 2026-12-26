@@ -22,9 +22,9 @@ mod strip_silence;
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
 pub(crate) use files::ask_before_replacing;
-pub(crate) use files::opened;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
-use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog, templates_folder};
+use files::{OPEN_PENDING, open_pending_session, path_dialog, templates_folder};
+pub(crate) use files::{default_dir, opened};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
 pub use strip_silence::{StripRects, strip_silence_rectangles};
 
@@ -72,6 +72,7 @@ pub enum Dialog {
         id: ClipId,
         name: String,
     },
+    BatchRenameTracks(Box<crate::batch_rename::BatchRename>),
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
     // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
@@ -206,6 +207,16 @@ impl Dialog {
     pub fn floats(&self) -> bool {
         matches!(self, Dialog::StripSilence { .. })
     }
+
+    /// A modal window drawn by [`show`], which keeps the keyboard focus inside it (see `modal`). Strip Silence floats,
+    /// Clip Gain is egui's own modal, Rename Bus and Rename Output leave the path selectors' menus usable and give the
+    /// focus back themselves, and the shared forms look after their own focus.
+    fn keeps_focus(&self) -> bool {
+        !self.floats()
+            && !matches!(self, Dialog::ClipGain { .. } | Dialog::RenamePath { .. })
+            && !value_forms::handles(self)
+            && !setup_forms::handles(self)
+    }
 }
 
 /// Whether an Enter this pass is the floating window's, judged after the other panels' widgets
@@ -310,6 +321,9 @@ pub struct Dialogs {
     bounce_replace_announced: Option<std::path::PathBuf>,
     /// The control that opened the dialog, which takes the keyboard focus back when it closes.
     return_focus: Option<egui::Id>,
+    /// The widget that had the keyboard focus before the first dialog opened; it gets it back when the last closes, if
+    /// no `return_focus` was named and it is still there.
+    focused_at_open: Option<egui::Id>,
     /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
     duplicate_of: Option<GroupId>,
     /// The reason a ratio was refused, as Elastic Properties put it on the status line (see [`forget_refusal`]).
@@ -362,6 +376,7 @@ impl Dialogs {
             Dialog::Bounce { .. } => "bounce",
             Dialog::ClipGain { .. } => "clip_gain",
             Dialog::RenameTrack { .. } => "rename_track",
+            Dialog::BatchRenameTracks(_) => "batch_rename_tracks",
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
             Dialog::MemoryLocation(_) => "edit_memory_location",
@@ -412,6 +427,7 @@ impl Dialogs {
             Some(
                 Dialog::ClipGain { .. }
                     | Dialog::RenameTrack { .. }
+                    | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
                     | Dialog::MemoryLocation(_)
                     | Dialog::RenamePath { .. }
@@ -429,6 +445,10 @@ impl Dialogs {
         ) {
             self.open = None;
         }
+    }
+
+    pub(crate) fn batch_rename_open(&self) -> bool {
+        matches!(self.open, Some(Dialog::BatchRenameTracks(_)))
     }
 
     pub(crate) fn open_clip_gain(&mut self, session: &Session, id: ClipId) {
@@ -562,6 +582,13 @@ impl Dialogs {
         self.duplicate_of = None;
     }
 
+    /// Remembers the widget that has the keyboard focus as `d` opens, unless `d` took the place of a dialog that did.
+    fn remember_focus(&mut self, ctx: &egui::Context, d: &Dialog) {
+        if d.keeps_focus() && self.focused_at_open.is_none() {
+            self.focused_at_open = ctx.memory(|m| m.focused());
+        }
+    }
+
     /// Gives the keyboard focus back to `opener` once the open dialog closes, so a keyboard user carries on from the
     /// control they started at.
     pub(crate) fn return_focus_to(&mut self, opener: egui::Id) {
@@ -678,6 +705,11 @@ impl Dialogs {
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
             return false;
+        }
+        if id == "track.batch_rename" {
+            let Some(dialog) = crate::batch_rename::BatchRename::new(e) else { return false };
+            self.set(Dialog::BatchRenameTracks(Box::new(dialog)));
+            return true;
         }
         let mut home = default_dir();
         // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
@@ -936,7 +968,7 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
                         *format = picked;
                     }
                 }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         }
     });
@@ -983,7 +1015,13 @@ fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
-    crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), label);
+    let field = ui.add(egui::TextEdit::singleline(path).desired_width(420.0));
+    // The path takes the focus as the dialog opens: Enter in it follows the dialog's Enter rule (it never replaces
+    // another session), where a focused Replace button would take Enter as a click.
+    if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
+        field.request_focus();
+    }
+    crate::widgets::named_text_field(field, label);
     let mut params = json!({});
     if cmd == "file.import_audio" && cfg!(any(unix, windows)) {
         ui.checkbox(&mut app.dialogs.link_audio, crate::localization::text("Link to the file instead of copying it")).on_hover_text(
@@ -1014,7 +1052,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
                     params["paths"] = json!(texts);
                     return Some((cmd.to_string(), params));
                 }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         } else {
             picked = files.pop();
@@ -1058,7 +1096,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
     }
     match picked.as_deref().map(unicode) {
         Some(Ok(text)) => *path = text.to_owned(),
-        Some(Err(e)) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        Some(Err(e)) => app.ui.say(crate::localization::error_text(&e.to_string())),
         None => {}
     }
     let file = soundcraft_engine::io::written_file(cmd, path);
@@ -1116,7 +1154,8 @@ fn strip_silence_form(
         // Enter on a focused Extract or Separate clicks that button, so Enter presses Strip only when neither was clicked.
         // The button is its own string ("Strip Silence"), not the Channel Strip plug-in's
         // short name "Strip", so translations can give them different words (#1610).
-        if buttons(ui, "Strip Silence", enter) && mode.is_none() {
+        // This window floats beside the session, so it never takes the focus by itself.
+        if dialog_buttons(ui, "Strip Silence", enter, true, false, false) && mode.is_none() {
             mode = Some("strip");
         }
         // Enter on a focused Rename… also presses Strip, so Rename… goes first.
@@ -1237,7 +1276,8 @@ fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.shown = false;
     app.dialogs.bounce_replace_announced = None;
     app.dialogs.duplicate_of = None;
-    if let Some(opener) = app.dialogs.return_focus.take() {
+    let before = app.dialogs.focused_at_open.take().filter(|id| ctx.read_response(*id).is_some());
+    if let Some(opener) = app.dialogs.return_focus.take().or(before) {
         ctx.memory_mut(|m| m.request_focus(opener));
     }
 }
@@ -1280,6 +1320,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::RenameTrack { .. } => "Rename Track",
+        Dialog::BatchRenameTracks(_) => "Batch Rename Tracks",
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
         Dialog::MemoryLocation(_) => "Edit Memory Location",
@@ -1310,6 +1351,14 @@ fn dialog_title(d: &Dialog) -> &str {
     }
 }
 
+fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<crate::batch_rename::BatchRename>, first_frame: bool) {
+    if dialog.modal(app, ctx, first_frame) {
+        app.dialogs.open = Some(Dialog::BatchRenameTracks(dialog));
+    } else {
+        no_dialog_open(app, ctx);
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -1334,6 +1383,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.bounce_replace_announced = None;
     }
     if first_frame {
+        app.dialogs.remember_focus(ctx, &d);
         ctx.memory_mut(|m| {
             m.stop_text_input();
             m.data.remove::<bool>(name_field_focused_id());
@@ -1341,6 +1391,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             // (Cancel, OK, or a replaced session).
             m.data.remove::<String>(attribute_preset_outcome_key());
         });
+    }
+    if let Dialog::BatchRenameTracks(dialog) = d {
+        show_batch_rename(app, ctx, dialog, first_frame);
+        return;
     }
     if let Dialog::ClipGain { id, pending_db, last_live_db, focus_slider } = &mut d {
         if first_frame {
@@ -1448,7 +1502,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     } else if previous.take().is_some() {
                         announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
                     }
-                    if buttons(ui, if replace { "Replace" } else { "Bounce" }, enter && !replace) {
+                    // Enter never replaces a file by itself, so the focus doesn't start on Replace.
+                    let (ok, focus) = if replace { ("Replace", DialogFocus::Cancel) } else { ("Bounce", DialogFocus::Ok) };
+                    if buttons_with_focus(ui, ok, enter && !replace, true, focus) {
                         let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
                         if *sample_rate != app.engine.session().sample_rate.hz() {
                             params["sample_rate"] = json!(sample_rate);
@@ -1456,6 +1512,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         bounce_params = Some(params);
                     }
                 }
+                Dialog::BatchRenameTracks(_) => {} // Drawn as its own modal above.
                 Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
                 Dialog::RenamePath { bus, bus_id, old, name, .. } => {
                     // A bus picked by id is renamed by the name it has now; one that is gone closes the dialog.
@@ -1476,7 +1533,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     let question = ui.label(message.as_str());
                     let _ = question.ctx.accesskit_node_builder(question.id, |node| node.set_live(egui::accesskit::Live::Polite));
                     // Only a fresh Enter or Space presses Remove: a held key's repeats must not answer the reworded question.
-                    if dialog_buttons(ui, "Remove", enter, true, false, true) {
+                    if buttons(ui, "Remove", enter) {
                         // Remove answers the question the last pass drew. When a command reworded it since, or the
                         // session now brings down something else (other plugins, or an id that is gone), nothing is
                         // removed: the new question is shown.
@@ -1504,7 +1561,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                                 }
                                 None => keep = false,
                             }
-                            app.ui.status = refusal.to_owned();
+                            app.ui.say(refusal.to_owned());
                         }
                     }
                     *shown = drawn;
@@ -1529,7 +1586,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             action = Some(("track.playlist_delete_unused".into(), params));
                         } else {
                             keep = false;
-                            app.ui.status = crate::localization::text("The unused playlists changed since the list opened; nothing was deleted.").to_owned();
+                            app.ui.say(crate::localization::text("The unused playlists changed since the list opened; nothing was deleted.").to_owned());
                         }
                     }
                 }
@@ -1543,8 +1600,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         if ui.button(crate::localization::text("Flatten")).clicked() {
                             action = Some(unloop_action(clips, false));
                         }
-                        // A Flatten click in the same frame as Enter wins.
-                        if buttons(ui, "Remove", enter && action.is_none()) {
+                        // A Flatten click in the same frame as Enter wins, also when the focused Remove took the Enter.
+                        if buttons(ui, "Remove", enter && action.is_none()) && action.is_none() {
                             action = Some(unloop_action(clips, true));
                         }
                     });
@@ -1599,7 +1656,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     egui::ScrollArea::vertical().id_salt("group_form").max_height(body).min_scrolled_height(body).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(crate::localization::text("Name"));
-                            crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+                            let field = ui.text_edit_singleline(name);
+                            // The form starts on its name, so Space can't confirm it by accident as on a focused OK.
+                            if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
+                                field.request_focus();
+                            }
+                            crate::widgets::named_text_field(field, crate::localization::text("Name"));
                         });
                         ui.horizontal(|ui| {
                             crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
@@ -1650,10 +1712,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
-                    // Discarding here is the whole point: carry `replace: true` so `session.open` doesn't refuse it (#2027).
+                    // Discarding here is the whole point: carry `replace: true` so the command doesn't refuse it (#2027, #3446).
                     let discard = || {
                         let mut params = then.1.clone();
-                        if let (true, Value::Object(map)) = (then.0 == "session.open", &mut params) {
+                        if let (true, Value::Object(map)) = (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close"), &mut params) {
                             map.insert("replace".into(), json!(true));
                         }
                         (then.0.clone(), params)
@@ -1665,7 +1727,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             (crate::localized_format!("Close “{name}” without saving?", name = name), "Don't Save")
                         };
                         ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
-                        if buttons(ui, ok, false) {
+                        // Enter doesn't press a button that throws work away, and the focus starts on Cancel.
+                        if buttons_with_focus(ui, ok, false, true, DialogFocus::Cancel) {
                             action = Some(discard());
                         }
                     } else {
@@ -1683,6 +1746,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
             }
         });
+    hold_focus(ctx, &d, shown.as_ref().map(|r| &r.response));
     app.dialogs.floating_layer = shown.filter(|_| d.floats()).map(|r| r.response.layer_id);
     // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
     match &d {
@@ -2032,7 +2096,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         }
     });
     if save {
-        let clean = soundcraft_engine::io::sanitize_name(&name);
+        let clean = crate::panels::preset_name(&name);
         // The name the engine stores: a blank one falls back to the file name.
         let stored_name = if name.trim().is_empty() { clean.as_str() } else { name.trim() };
         let path = dir.join(format!("{clean}.json"));
@@ -2129,9 +2193,80 @@ fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }
 
+/// True when the widget with the keyboard focus is on `layer`. A focused widget egui hasn't drawn yet took the focus in
+/// this pass (a craft-ui checkbox registers at the end of it), so it keeps it; one that is gone loses it by the next.
+pub(crate) fn focus_is_on_layer(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_none_or(|r| r.layer_id == layer))
+}
+
+/// `focus_is_on_layer` for a dialog's window: also true while a list one of its controls opened is up. The list is a
+/// layer of its own above the window, and keeps the focus until it closes.
+fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
+    egui::Popup::is_any_open(ctx) || focus_is_on_layer(ctx, window)
+}
+
+/// Whether this pass's only Enter or Space presses are a held key's repeats, which egui takes as clicks on the focused
+/// button too.
+pub(crate) fn only_key_repeats(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        let mut repeats = i.events.iter().filter_map(|e| match e {
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
+            _ => None,
+        });
+        repeats.next().is_some_and(|first| first && repeats.all(|r| r))
+    })
+}
+
+/// Makes a shown dialog window behave as a modal dialog for the keyboard and assistive technology. Call it every
+/// frame the window shows, after its contents:
+/// - the window is reported as `role` (`Dialog`, or `AlertDialog` for a question that interrupts) and modal;
+/// - it is egui's modal layer, so the focus stays inside it;
+/// - while nothing inside it has the focus, the focus moves to its first control, so screen readers announce the
+///   dialog. Dialogs with a default button give it the focus themselves (see `buttons_with_focus`).
+///
+/// Tab goes round inside the dialog once the runtime keeps Tab in an app's own modal layer (storytold/craft-libs#3721);
+/// until then it stops at the dialog's last control.
+pub(crate) fn modal(ctx: &egui::Context, window: &egui::Response, role: egui::accesskit::Role) {
+    ctx.accesskit_node_builder(window.id, |b| {
+        b.set_role(role);
+        b.set_modal();
+    });
+    ctx.memory_mut(|m| m.set_modal_layer(window.layer_id));
+    if !focus_is_in_dialog(ctx, window.layer_id) {
+        let first = ctx.memory(|m| m.focus_candidates().iter().find(|c| c.layer == window.layer_id).map(|c| c.id));
+        if let Some(first) = first {
+            ctx.memory_mut(|m| m.request_focus(first));
+        }
+    }
+}
+
 /// `buttons`, but a greyed-out OK when the dialog's values can't be submitted yet. Cancel always works.
 pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool) -> bool {
-    dialog_buttons(ui, ok, enter, ready, false, false)
+    buttons_with_focus(ui, ok, enter, ready, DialogFocus::Ok)
+}
+
+/// Makes the window of dialog `d` modal (see `modal`), if `d` keeps the focus.
+fn hold_focus(ctx: &egui::Context, d: &Dialog, window: Option<&egui::Response>) {
+    if let Some(window) = window.filter(|_| d.keeps_focus()) {
+        // A question about the session's unsaved changes interrupts, so it is an alert; the rest are ordinary dialogs.
+        let alert = matches!(d, Dialog::SaveChanges { .. });
+        modal(ctx, window, if alert { egui::accesskit::Role::AlertDialog } else { egui::accesskit::Role::Dialog });
+    }
+}
+
+/// Which of a dialog's buttons takes the focus while nothing in the dialog has it.
+#[derive(Clone, Copy, PartialEq)]
+enum DialogFocus {
+    Ok,
+    Cancel,
+}
+
+/// `buttons_enabled` with the focus on `focus` while nothing in the dialog has it, so a screen reader announces the
+/// dialog and Enter still presses OK, as it did with no focus. While OK is greyed out, Cancel takes the focus.
+fn buttons_with_focus(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: DialogFocus) -> bool {
+    let focus = if ready { focus } else { DialogFocus::Cancel };
+    let unfocused = !focus_is_in_dialog(ui.ctx(), ui.layer_id());
+    button_row(ui, ok, enter, ready, unfocused.then_some(focus), true)
 }
 
 /// `buttons` for a question that puts the keyboard focus on OK as it opens (`focus`, its first frame): OK takes
@@ -2142,37 +2277,36 @@ fn buttons_focused(ui: &mut egui::Ui, ok: &str, enter: bool, focus: bool) -> boo
 }
 
 fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: bool, fresh_keys_only: bool) -> bool {
+    button_row(ui, ok, enter, ready, focus.then_some(DialogFocus::Ok), fresh_keys_only)
+}
+
+fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Option<DialogFocus>, fresh_keys_only: bool) -> bool {
     let mut pressed = enter && ready;
     let mut canceled = false;
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button(crate::localization::text("Cancel")).clicked() {
+        let cancel = ui.button(crate::localization::text("Cancel"));
+        if focus == Some(DialogFocus::Cancel) {
+            cancel.request_focus();
+        }
+        // With `fresh_keys_only`, a held key presses neither button. The filter drops keyboard repeats only: a pointer
+        // click or an assistive-technology click in such a frame still does.
+        let held_key_only = fresh_keys_only && only_key_repeats(ui);
+        let pressed_now = |r: &egui::Response| {
+            let assistive = r.ctx.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click));
+            r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only)
+        };
+        if pressed_now(&cancel) {
             canceled = true;
             ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
         }
-        let b = egui::Button::new(egui::RichText::new(crate::localization::text(ok)).strong()).fill(Tokens::current().accent);
-        let r = ui.add_enabled(ready, b);
-        if focus {
+        let b = crate::widgets::primary_button(crate::localization::text(ok));
+        // An OK that changes its meaning, as Bounce does to Replace, is another button: it doesn't keep the focus.
+        let r = ui.push_id(ok, |ui| ui.add_enabled(ready, b)).inner;
+        if focus == Some(DialogFocus::Ok) {
             r.request_focus();
         }
-        // With `fresh_keys_only`, a frame whose only Enter or Space presses are a held key's repeats does not press
-        // OK by the keyboard. The filter drops keyboard repeats only: a pointer click or an assistive-technology click
-        // on OK in such a frame still presses it.
-        let held_key_only = fresh_keys_only
-            && ui.input(|i| {
-                let keys = i.events.iter().filter_map(|e| match e {
-                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
-                    _ => None,
-                });
-                let (mut any, mut fresh) = (false, false);
-                for repeat in keys {
-                    any = true;
-                    fresh |= !repeat;
-                }
-                any && !fresh
-            });
-        let assistive = ui.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click));
-        if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only) {
+        if pressed_now(&r) {
             pressed = true;
         }
     });
@@ -2566,6 +2700,69 @@ mod tests {
         open_path(&mut app, latin1);
         assert_eq!(app.ui.status, r#""/a/caf\xE9.scraft" is not valid Unicode"#);
         assert!(app.engine.path.is_none() && app.dialogs.open.is_none());
+    }
+
+    /// Issue #2237: a movie dropped on the window (or opened from the command line) imports as
+    /// File › Import › Video does. It went down the audio import, which left out the picture
+    /// and failed for a movie without sound.
+    #[test]
+    fn a_dropped_movie_imports_its_picture_even_without_audio() {
+        let dir = std::env::temp_dir().join(format!("sc-ui-movie-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+        let mkv = soundcraft_video::synth::h264_mkv(0, None).unwrap();
+        // The upper-case extension is as some cameras and exports write it.
+        for (name, bytes) in [("Picture.MP4", mp4), ("picture.mkv", mkv)] {
+            let movie = dir.join(name);
+            std::fs::write(&movie, bytes).unwrap();
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.run("edit.select", json!({"start": 4800, "end": 4800})).unwrap();
+            open_path(&mut app, &movie);
+            assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "{name}: read in the background (#2252)");
+            let ctx = egui::Context::default();
+            for _ in 0..2_000 {
+                crate::import::step(&mut app, &ctx);
+                if !app.imports.busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let s = app.engine.session();
+            let video: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Video).collect();
+            assert_eq!(video.len(), 1, "{name}, status line: {}", app.ui.status);
+            assert_eq!(video[0].clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![4800], "{name}: at the edit selection");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `soundcraft clip.mp4 song.scraft`: the movie is queued before the session opens, and goes into that session
+    /// rather than being dropped as one chosen in the session it replaced.
+    #[test]
+    fn a_movie_opened_before_a_session_file_goes_into_that_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let movie = dir.path().join("clip.mp4");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        let song = dir.path().join("song.scraft");
+        let mut saved = SoundApp::new(Engine::default(), None, crate::Services::default());
+        saved.run("track.new", json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+        saved.run("session.save_as", json!({"path": song})).unwrap();
+
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        open_path(&mut app, &movie);
+        open_path(&mut app, &song);
+        let ctx = egui::Context::default();
+        for _ in 0..2_000 {
+            crate::opening::step(&mut app);
+            crate::import::step(&mut app, &ctx);
+            if !app.opening.busy() && !app.imports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let tracks = &app.engine.session().tracks;
+        assert!(tracks.iter().any(|t| t.name == "Vox"), "the session opened: {}", app.ui.status);
+        assert!(tracks.iter().any(|t| t.kind == soundcraft_model::TrackKind::Video), "with the movie: {}", app.ui.status);
     }
 
     #[test]
@@ -3420,7 +3617,7 @@ mod tests {
             assert!(app.run(id, json!({"tracks": [keys.0]})).is_err(), "{id}");
         }
         assert!(app.run("edit.undo", json!({})).is_err(), "undoing the track's creation waits for Stop");
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         assert_eq!(app.engine.session().tracks.len(), 1);
         app.run("transport.stop", json!({})).unwrap();
         app.handle_transport(0.0);
@@ -3486,7 +3683,7 @@ mod tests {
             crate::menus::invoke_menu(&mut app, id, path);
             assert!(app.engine.transport.recording, "{id}: the take goes on");
             assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
-            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+            assert_eq!(app.ui.status, "Stop recording first", "{id}");
         }
         assert_eq!(app.engine.session().tracks.len(), 1);
         app.run("transport.stop", json!({})).unwrap();
@@ -3504,7 +3701,7 @@ mod tests {
         app.ui.status.clear();
         assert!(!open_or_refuse(&mut app, "track.new"));
         assert!(app.dialogs.open.is_none());
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         assert!(app.engine.session().tracks.is_empty(), "no track was added");
         app.engine.transport.recording = false;
         assert!(open_or_refuse(&mut app, "track.new"));
@@ -3550,7 +3747,7 @@ mod tests {
                 }
                 assert!(app.engine.transport.recording, "{way}: the take goes on");
                 assert!(app.dialogs.open.is_none() && !app.quit_requested && !app.opening.pending(), "{way}");
-                assert!(app.ui.status.contains("stop recording first"), "{way}: {}", app.ui.status);
+                assert_eq!(app.ui.status, "Stop recording first", "{way}");
             }
             app.run("transport.stop", json!({})).unwrap();
             app.handle_transport(0.0);
@@ -3586,7 +3783,7 @@ mod tests {
             dialog_frame(&ctx, &mut app, vec![key(k, mods), release]);
             assert!(app.engine.transport.recording, "{id}: the take goes on");
             assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
-            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+            assert_eq!(app.ui.status, "Stop recording first", "{id}");
         }
         assert_eq!(app.engine.session().tracks.len(), 1);
         assert!(app.engine.session().track(keys).is_some_and(|t| t.clips().is_empty()), "the take is not placed yet");

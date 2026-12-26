@@ -54,7 +54,9 @@ pub fn take_fixture_messages() -> (u32, u32) {
 }
 
 /// The fixture's `setActive`/`setProcessing` calls made on the calling thread since the last
-/// call, oldest first. The host already loaded the library; opening it again shares that copy.
+/// call, and `freq=<normalized>` or `shape=<normalized>` for each new Freq or Shape value its
+/// processor received, oldest first.
+/// The host already loaded the library; opening it again shares that copy.
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
 pub fn take_fixture_calls() -> Vec<String> {
     type TakeLog = unsafe extern "C" fn(*mut u8, usize) -> usize;

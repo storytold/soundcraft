@@ -95,7 +95,11 @@ fn editors_after_a_load(open: [bool; 2], window: bool, refused: bool, then: impl
     let mut app = SoundApp::new(engine, None, Services::default());
     let give_player = |app: &mut SoundApp, open: [bool; 2]| {
         let (session, gens) = (Arc::new(app.engine.session().clone()), app.engine.state_generations());
-        let player = soundcraft_playback::Player::with_generations(session, gens, &Default::default());
+        // No sound output. The computer's own can answer late: a new player, without the fake editors, then takes
+        // this one's place.
+        let (_, answered) = std::sync::mpsc::channel();
+        let player = soundcraft_playback::Player::waiting_for_output(Arc::clone(&session), answered);
+        player.update_session(session, gens);
         let flags = open.map(|o| Arc::new(AtomicBool::new(o)));
         for (id, flag) in ids.iter().zip(&flags) {
             player.set_editor(*id, 0, Box::new(Editor(flag.clone())));

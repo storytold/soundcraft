@@ -83,6 +83,10 @@ pub(crate) struct PluginSources<'a> {
     pub(crate) temporary: bool,
 }
 
+/// The record offset's range in session samples, either way: two seconds at 48 kHz. The desktop
+/// app applies it; `setup.hardware` and `setup.playback_engine` check it headless too.
+pub const RECORD_OFFSET_LIMIT: i64 = 96_000;
+
 /// Upper bound on journaled commands, so a long session cannot grow memory without limit.
 const MAX_JOURNAL_ENTRIES: usize = 10_000;
 /// Upper bound on a single journaled entry's params (serialized), so junk fields from MCP or the
@@ -169,6 +173,9 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Cmd+. (Ctrl+. off macOS): while recording, stop and discard the take (in Loop Record every
+    /// pass of it), leaving no clip, file or undo step; otherwise Stop.
+    CancelTake,
     /// Record, into this edit selection: the one the Record had when it was asked. A command
     /// after it (Return to Zero) moved the selection before the host started the pass.
     RecordInto(soundcraft_time::Range),
@@ -206,6 +213,13 @@ pub enum TransportRequest {
         note: Option<u8>,
         velocity: u8,
     },
+    /// Play this file, which is not in the session, from second `at` of it on, past the session's mix
+    /// ([`Engine::take_preview`] has it open). See `file.preview_audio`.
+    Preview {
+        path: String,
+        at: f64,
+    },
+    PreviewStop,
 }
 
 impl TransportRequest {
@@ -233,6 +247,11 @@ pub struct Clipboard {
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     /// The Clip Effects of the copied clips that have any, as they were at the copy.
     pub effects: std::collections::BTreeMap<soundcraft_model::ClipId, ClipEffects>,
+    /// Where the copied MIDI clips were in musical time, from the start of the copied range: a paste where the tempo is
+    /// another one fits them to it.
+    pub midi_places: std::collections::BTreeMap<soundcraft_model::ClipId, edit::TickSpan>,
+    /// The tempos at copy time and where the copied range started: automation pasted with MIDI clips stays with their notes.
+    pub copied_at: Option<(soundcraft_time::TempoMap, soundcraft_time::SampleRate, Samples)>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Per track, the curve of each lane with breakpoints as it played over the copied range, its
     /// edge values included (Cut and Copy only). Automation Follows Edit pastes it outside Shuffle;
@@ -354,6 +373,7 @@ impl Clipboard {
                 let end = start.saturating_add(clip.length);
                 let ticks = |at| session.tempo.samples_to_ticks(at, session.sample_rate);
                 self.midi_tick_lengths.insert(clip.id, ticks(end).saturating_sub(ticks(start)));
+                self.midi_places.insert(clip.id, edit::TickSpan::of(session, soundcraft_time::Range::new(start, end), range_start));
             }
         }
         self.tracks.push(clips);
@@ -371,7 +391,20 @@ impl Clipboard {
     /// An empty clipboard for material copied from `range`.
     pub fn of_range(s: &Session, range: soundcraft_time::Range) -> Clipboard {
         let line = s.grid_line_at_or_before(range.start);
-        Clipboard { length: range.len(), grid_offset: range.start.saturating_sub(line), ..Clipboard::default() }
+        Clipboard {
+            length: range.len(),
+            copied_at: Some((s.tempo.clone(), s.sample_rate, range.start)),
+            grid_offset: range.start.saturating_sub(line),
+            ..Clipboard::default()
+        }
+    }
+
+    /// How long the copied range is in `s` from `at` on when it keeps its length in ticks, as MIDI does.
+    pub(crate) fn range_at(&self, s: &Session, at: Samples) -> Samples {
+        self.copied_at.as_ref().map_or(self.length, |(tempo, sr, start)| {
+            let copied = soundcraft_time::Range::new(*start, start.saturating_add(self.length));
+            edit::TickSpan::between(edit::TimeCtx { tempo, sr: *sr }, copied).length_at(s, at, self.length)
+        })
     }
 
     /// Keep a copy of the Auto Rename schemes that the copied clips use, as `s` holds them.
@@ -569,6 +602,8 @@ impl Clipboard {
 #[derive(Debug, Clone)]
 struct HistoryEntry {
     label: String,
+    /// Tells this step from every other one of this engine (see [`Engine::undo_step`]).
+    step: u64,
     doc: Arc<Session>,
     /// Each setting spans the changes made by this step since its last manual override.
     before: undo_options::Options,
@@ -653,6 +688,8 @@ pub struct Engine {
     pub plugin_crashes: Vec<soundcraft_dsp::plugin_activity::Note>,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
+    /// How many undo steps were ever made.
+    steps_made: u64,
     redo: Vec<HistoryEntry>,
     /// See [`Engine::state_generations`].
     state_gens: Arc<StateGenerations>,
@@ -669,6 +706,12 @@ pub struct Engine {
     /// clock. The window sets it; the CLI, headless MCP and tests leave it false, and
     /// `midi.audition` then says that nothing was sent.
     pub live_audio: bool,
+    /// That output has stopped asking for audio, and has not asked since: `file.preview_audio` then
+    /// says that nothing was sent. The window sets it.
+    pub output_stalled: bool,
+    /// The file `file.preview_audio` opened, for the host to play.
+    #[cfg(not(target_arch = "wasm32"))]
+    preview: Option<io::PreviewSource>,
     /// Document revision at the last stopped Main Counter step that kept its Edit range.
     stopped_step_revision: Option<u64>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
@@ -761,7 +804,10 @@ pub struct Engine {
     pub(crate) zoom_fit: ZoomFit,
     /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
     /// was found for, so a track preset doesn't decode the file again (see `cmd::track_more`).
-    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::FileAudio>>,
+    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, Vec<cmd::track_more::FileAudio>>>,
+    /// The fingerprint of a source the session plays from disk, kept for that audio in the same
+    /// way: finding it takes reading the whole file.
+    pub(crate) streamed_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::Known<String>>>,
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
@@ -907,6 +953,7 @@ impl Engine {
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
+            steps_made: 0,
             redo: Vec::new(),
             state_gens: Arc::default(),
             next_state_gen: 1,
@@ -917,6 +964,9 @@ impl Engine {
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
             live_audio: false,
+            output_stalled: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            preview: None,
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
@@ -959,6 +1009,7 @@ impl Engine {
             settings_dir: None,
             zoom_fit: ZoomFit::default(),
             file_audio: Default::default(),
+            streamed_audio: Default::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
         }
@@ -1044,6 +1095,13 @@ impl Engine {
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
+    }
+
+    /// The file the last [`TransportRequest::Preview`] is about, as `file.preview_audio`
+    /// left it under the rules in force for whoever asked.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_preview(&mut self) -> Option<io::PreviewSource> {
+        self.preview.take()
     }
 
     /// Hands over a search of the Media Folders run off the UI thread: the next `media.refresh`
@@ -1223,6 +1281,7 @@ impl Engine {
         self.tap_event = None;
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
+        self.streamed_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.file_replaced = false;
@@ -1301,6 +1360,16 @@ impl Engine {
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|h| h.label.as_str())
     }
+    /// The step the next Undo takes back. It keeps this number when it is undone and redone.
+    pub fn undo_step(&self) -> Option<u64> {
+        self.undo.last().map(|h| h.step)
+    }
+
+    /// The step the next Redo brings back: the one [`Engine::undo_step`] gave before it was undone.
+    pub fn redo_step(&self) -> Option<u64> {
+        self.redo.last().map(|h| h.step)
+    }
+
     pub fn undo_history(&self) -> Vec<String> {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
@@ -1527,8 +1596,13 @@ impl Engine {
     /// (with those a gesture's step displaced, which cancelling it puts back), and the session as
     /// last saved, which reopening it brings back.
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
+        self.kept_doc_arcs().map(Arc::as_ref)
+    }
+
+    /// [`Engine::kept_docs`], to hold on to them while the live one changes.
+    pub(crate) fn kept_doc_arcs(&self) -> impl Iterator<Item = &Arc<Session>> {
         let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));
-        self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
+        self.undo.iter().chain(&self.redo).chain(displaced).map(|h| &h.doc).chain(std::iter::once(&self.saved))
     }
 
     /// Uses `settings` as this computer's Media Folders, for the thread that writes waveform
@@ -1608,10 +1682,10 @@ impl Engine {
     }
 
     /// Undo and Redo never change the Edit tool, the Edit mode or its settings (Shuffle Lock above all),
-    /// nor the MIDI Editor's view, tool and the other tracks it shows.
+    /// nor the MIDI Editor's view, tool and the other tracks it shows, nor how Input Quantize is set.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
-        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
+        let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID, "midi.input_quantize"];
         let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
         let reference = cmd::midi_reference_kept_by_undo(from, &self.doc);
         let ed = &self.doc.edit;
@@ -1750,8 +1824,10 @@ impl Engine {
         // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
         clip_effects::forget_gone(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
+        self.steps_made += 1;
         self.undo.push(HistoryEntry {
             label: label.to_string(),
+            step: self.steps_made,
             doc: before,
             gens,
             before: from,
@@ -1818,6 +1894,8 @@ impl Engine {
         self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
             R::Record | R::RecordInto(_) => !recording,
             R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+            // Destructive Record refuses to cancel, so that take goes on.
+            R::CancelTake => recording && self.session().edit.record_mode == "destructive",
             // A jump ends the take. A cue leaves it running.
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
             _ => recording,
@@ -1866,6 +1944,7 @@ impl Engine {
         self.undo_name = None;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
+        let rendered = io::begin_rendered();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
         // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
@@ -1884,6 +1963,7 @@ impl Engine {
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
                 self.messages_total = messages_total;
+                io::end_rendered(rendered, true);
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
@@ -1902,6 +1982,7 @@ impl Engine {
         }
         match result {
             Ok(v) => {
+                io::end_rendered(rendered, false);
                 // A command that adds or reorders tracks may leave a folder apart from its members
                 // (a new track inserted after a member, say): put the folder order back, in the same
                 // step.
@@ -1925,7 +2006,10 @@ impl Engine {
                 // even when the document and its selection did not change.
                 if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))
                     || (self.transport_requests.len() != side_effects.2.len()
-                        && !matches!(id, "transport.rewind" | "transport.fast_forward" | "midi.audition"))
+                        && !matches!(
+                            id,
+                            "transport.rewind" | "transport.fast_forward" | "midi.audition" | "file.preview_audio" | "file.preview_stop"
+                        ))
                 {
                     self.stopped_step_revision = None;
                 }
@@ -1953,10 +2037,13 @@ impl Engine {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.doc = io::still_write_again(before, &self.doc);
+                    let marked = io::still_write_again(Arc::clone(&before), &self.doc);
+                    // Audio that has to be written again is a change only a save settles.
+                    self.dirty = dirty || !Arc::ptr_eq(&before, &marked);
+                    self.doc = marked;
                     self.revision = self.revision.wrapping_add(1);
-                    self.dirty = dirty;
                 }
+                io::end_rendered(rendered, true);
                 Err(e)
             }
         }
@@ -2470,7 +2557,7 @@ mod merge_tests {
         e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
         assert!(e.undo());
         assert!(e.can_redo());
-        e.execute_merged("session.new", &json!({}), "new").unwrap();
+        e.execute_merged("session.new", &json!({"replace": true}), "new").unwrap();
         assert!(!e.can_redo(), "Redo holds a document of the old session");
         assert!(!e.cancel_merge("new"));
     }
