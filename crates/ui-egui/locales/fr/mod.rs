@@ -1283,6 +1283,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Timecode burn-in" => "Incrustation du timecode",
         "Timecode Rate" => "Fréquence du timecode",
         "Timecode rate" => "Fréquence du timecode",
+        "True Peak" => "Crête réelle",
         "times" => "fois",
         "Title" => "Titre",
         "To Current Automation Type" => "Vers le type d'automation courant",

@@ -396,6 +396,84 @@ fn maximizer_respects_ceiling_and_reports_latency() {
     assert!(p.gain_reduction_db() > 5.0);
 }
 
+/// The highest value of `x` at 32 points per sample, away from its ends. Exact enough to judge the
+/// limiter by: far more points and samples around each than the limiter itself looks at.
+fn peak_between_samples(x: &[f32]) -> f32 {
+    const HALF: usize = 64;
+    let kernels: Vec<Vec<f64>> = (0..32)
+        .map(|p| {
+            (0..2 * HALF)
+                .map(|i| {
+                    let d = std::f64::consts::PI * (i as f64 - (HALF - 1) as f64 - f64::from(p) / 32.0);
+                    let w = d / HALF as f64;
+                    if d == 0.0 { 1.0 } else { d.sin() / d * (0.42 + 0.5 * w.cos() + 0.08 * (2.0 * w).cos()) }
+                })
+                .collect()
+        })
+        .collect();
+    let mut peak = 0.0f64;
+    for w in x.windows(2 * HALF) {
+        for k in &kernels {
+            peak = peak.max(w.iter().zip(k).map(|(x, k)| f64::from(*x) * k).sum::<f64>().abs());
+        }
+    }
+    peak as f32
+}
+
+/// The two-tone signal of issue 1443, whose samples sit far below its real peaks.
+fn between_samples(len: usize) -> Vec<f32> {
+    use std::f64::consts::{FRAC_PI_4, TAU};
+    (0..len)
+        .map(|i| {
+            let t = i as f64 / f64::from(SR);
+            (0.998 * (TAU * 12_000.0 * t + FRAC_PI_4).sin() + 0.798 * (TAU * 11_000.0 * t).sin()) as f32
+        })
+        .collect()
+}
+
+#[test]
+fn maximizer_true_peak_holds_the_ceiling_between_samples() {
+    let two_tones = between_samples(9_600);
+    // Short loud bursts out of quiet: each peak arrives with no gain reduction yet.
+    let bursts: Vec<f32> = two_tones.iter().enumerate().map(|(i, x)| if i % 1_200 < 40 { *x } else { 0.05 * x }).collect();
+    let high = sine(15_000.0, 0.9, 9_600);
+    for (name, x) in [("two tones", &two_tones), ("bursts", &bursts), ("15 kHz", &high)] {
+        let level = |on: f32| {
+            let mut p = prepared("maximizer");
+            for (id, v) in [("threshold", -6.0), ("ceiling", -1.0), ("release", 150.0), ("true_peak", on)] {
+                assert!(p.set_param(id, v));
+            }
+            p.reset();
+            let out = run(p.as_mut(), &[x.clone(), x.clone()]);
+            assert!(peak(&out[0]) <= db_to_gain(-1.0) + 1e-5);
+            (gain_to_db(peak_between_samples(&out[0])), p.latency())
+        };
+        let ((off, latency), (on, latency_on)) = (level(0.0), level(1.0));
+        assert!(on <= -0.95, "{name}: {on} dBTP with true_peak on, {off} without");
+        assert!(on > -2.0, "{name}: {on} dBTP is turned down more than it needs");
+        assert!(name != "two tones" || off > 0.0, "{name}: {off} dBTP without true_peak, so this shows nothing");
+        assert_eq!(latency, latency_on, "switching it must not move the track");
+    }
+}
+
+/// Switched during playback, the limiter goes on from the gain it had.
+#[test]
+fn maximizer_true_peak_switches_without_a_jump() {
+    let x = sine(220.0, 0.9, 48_000);
+    let step = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    let mut p = prepared("maximizer");
+    p.set_param("threshold", -6.0);
+    let mut out = Vec::new();
+    for (i, part) in x.chunks(4_800).enumerate() {
+        p.set_param("true_peak", (i % 2) as f32);
+        out.extend(run(p.as_mut(), &[part.to_vec(), part.to_vec()]).remove(0));
+    }
+    let mut p = prepared("maximizer");
+    p.set_param("threshold", -6.0);
+    let steady = run(p.as_mut(), &[x.clone(), x]).remove(0);
+    assert!(step(&out[9_600..]) < 1.1 * step(&steady[9_600..]), "{} against {}", step(&out[9_600..]), step(&steady[9_600..]));
+}
+
 #[test]
 fn de_esser_reduces_sibilance_only() {
     let mut p = prepared("de_esser");
