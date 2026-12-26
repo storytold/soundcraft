@@ -393,10 +393,23 @@ fn a_plugin_panel_takes_each_letter_once_while_mix_floats_over_the_main_window()
 
         let title = h.get_by_label_contains("  Mix").rect().center_top() + vec2(0.0, 12.0);
         h.drag_at(title);
+        h.drop_at(title);
+        h.run_steps(3);
+        let app = h.state_mut();
+        if command == "window.plugins" {
+            app.plugin_manager.opened()
+        } else {
+            app.plugin_browser.opened()
+        }
+        h.run_steps(3);
+        h.get_by_label(field).click();
+        assert_eq!(typed(&mut h, "x"), "ax", "{command}: asked for again, it comes in front of Mix");
+
+        h.drag_at(title);
         h.hover_at(title + vec2(450.0, 240.0));
         h.drop_at(title + vec2(450.0, 240.0));
         h.run_steps(3);
         h.get_by_label(field).click();
-        assert_eq!(typed(&mut h, "b"), "ab", "{command}: a press on Mix covers it, and it's there again once Mix is moved aside");
+        assert_eq!(typed(&mut h, "b"), "axb", "{command}: a press on Mix covers it, and it's there again once Mix is moved aside");
     }
 }
