@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -1179,12 +1179,12 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(9.0), t.text_dim);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(am_r));
         let mode = track.mixer.automation_mode;
-        let col = if mode == soundcraft_model::AutomationMode::Read {
-            t.auto_read
+        let colors = if mode == soundcraft_model::AutomationMode::Read {
+            [t.auto_read; 2]
         } else if mode == soundcraft_model::AutomationMode::Off {
-            t.text_dim
+            [t.text_dim; 2]
         } else {
-            t.auto_write
+            [t.auto_write, t.auto_write_hover]
         };
         let full_label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
         let label = if mode == soundcraft_model::AutomationMode::TouchLatch {
@@ -1194,12 +1194,12 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         } else {
             &full_label
         };
-        let resp = selector_box_named(
+        let resp = selector_box_hovering(
             &mut c,
             am_r.width(),
             am_r.height(),
             label,
-            col,
+            colors,
             SelectorLabels { name: &crate::localized_format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
         );
         egui::Popup::menu(&resp).show(|ui| {

@@ -1169,14 +1169,16 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
     let id = ("preference", page, section, index);
     match control {
         Control::Theme => {
-            egui::ComboBox::new(id, label("UI Theme")).selected_text(crate::localization::text(draft.theme.label())).show_ui(ui, |ui| {
-                for mode in ThemeMode::ALL {
-                    ui.selectable_value(&mut draft.theme, mode, crate::localization::text(mode.label()));
-                }
-            });
+            crate::widgets::value_box(egui::ComboBox::new(id, label("UI Theme")))
+                .selected_text(crate::localization::text(draft.theme.label()))
+                .show_ui(ui, |ui| {
+                    for mode in ThemeMode::ALL {
+                        ui.selectable_value(&mut draft.theme, mode, crate::localization::text(mode.label()));
+                    }
+                });
         }
         Control::ReduceVisualEffects => {
-            egui::ComboBox::new(id, label("Reduce Visual Effects"))
+            crate::widgets::value_box(egui::ComboBox::new(id, label("Reduce Visual Effects")))
                 .selected_text(crate::localization::text(draft.reduce_visual_effects.label()))
                 .show_ui(ui, |ui| {
                     for mode in ReduceVisualEffects::ALL {
@@ -1187,18 +1189,17 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         Control::UndoLevels => {
             ui.horizontal(|ui| {
                 let caption = ui.label(label("Levels of Undo"));
-                ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64)).labelled_by(caption.id);
+                ui.add(crate::widgets::value_box(egui::DragValue::new(&mut draft.undo_levels)).range(1..=64)).labelled_by(caption.id);
             });
         }
         Control::SendsDefault => {
-            egui::ComboBox::new(id, label("Sends Default to")).selected_text(crate::localization::text(draft.sends_default.label())).show_ui(
-                ui,
-                |ui| {
+            crate::widgets::value_box(egui::ComboBox::new(id, label("Sends Default to")))
+                .selected_text(crate::localization::text(draft.sends_default.label()))
+                .show_ui(ui, |ui| {
                     for level in SendsDefault::ALL {
                         ui.selectable_value(&mut draft.sends_default, level, crate::localization::text(level.label()));
                     }
-                },
-            );
+                });
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1207,7 +1208,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         }
         Control::Choice(text, value) | Control::ChoiceOptions(text, value, _) => {
             ui.add_enabled_ui(false, |ui| {
-                egui::ComboBox::new(id, label(text)).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
+                crate::widgets::value_box(egui::ComboBox::new(id, label(text))).selected_text(crate::localization::text(value)).show_ui(ui, |_| {});
             })
             .response
             .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
@@ -1234,7 +1235,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 let mut selected = 0usize;
                 ui.indent(id, |ui| {
                     for (value_index, value) in values.iter().enumerate() {
-                        ui.radio_value(&mut selected, value_index, crate::localization::text(value));
+                        crate::widgets::radio_value(ui, &mut selected, value_index, crate::localization::text(value));
                     }
                 });
             })
