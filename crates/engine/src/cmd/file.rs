@@ -228,7 +228,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?, replace?: false} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
             write_score(e, p, "file.export_sibelius", false)
         }),
-        cmd!(noundo "file.send_to_sibelius", "MusicXML", ["File", "Send To..."], None, "{path?, tracks?, replace?: false} — writes MusicXML for a notation program (to the temp folder when no `path`)", always, |e, p| {
+        cmd!(noundo "file.send_to_sibelius", "MusicXML", ["File", "Send To..."], None, "{path?, tracks?, replace?: false} — writes MusicXML for a notation program (to the temp folder when no `path`; a browser downloads it)", always, |e, p| {
             write_score(e, p, "file.send_to_sibelius", false)
         }),
         cmd!(noundo "file.print_score", "Print Score...", ["File"], Some("Cmd+P"), "{path?, tracks?, replace?: false} — engraves the MIDI tracks as a printable SVG page", always, |e, p| {
@@ -995,10 +995,11 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
             refuse_replacing(e, id, std::path::Path::new(path), p)?;
             path.to_string()
         }
-        None => std::env::temp_dir()
-            .join(crate::io::with_ending(&crate::io::sanitize_name(&setup.title), &format!(".{ext}")))
-            .to_string_lossy()
-            .to_string(),
+        None => {
+            let name = crate::io::with_ending(&crate::io::sanitize_name(&setup.title), &format!(".{ext}"));
+            // The browser has no folders: `write_file` hands the file over by its name there.
+            if cfg!(target_arch = "wasm32") { name } else { std::env::temp_dir().join(name).to_string_lossy().to_string() }
+        }
     };
     crate::io::write_file(&path, text.as_bytes())?;
     e.wrote_other_session(std::path::Path::new(&path));
