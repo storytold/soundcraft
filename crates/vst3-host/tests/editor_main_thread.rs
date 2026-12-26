@@ -25,6 +25,9 @@ fn main() {
     assert_eq!(ed.idle().len(), 1, "the fixture's setup edit");
     assert!(ed.state_changed(), "the fixture said its state changed");
     assert!(!ed.state_changed(), "said once");
+    let mut reader = soundcraft_dsp::Plugin::state_reader(&mut p).expect("state reader");
+    assert!(reader.save_state().is_some());
+    assert!(!ed.state_changed(), "said while its state was read, which would ask for the next read");
     // Session → editor: the controller follows (seen through the component handler round trip
     // below and through the editor's own value).
     ed.set_param("7", 1.5);

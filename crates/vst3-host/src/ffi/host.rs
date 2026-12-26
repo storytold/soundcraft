@@ -31,7 +31,21 @@ impl Default for HostContext {
     }
 }
 
+thread_local! {
+    /// This thread is reading a plugin's state (see [`HostContext::while_read`]).
+    static READING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl HostContext {
+    /// Runs `read`, which asks a plugin for its state. A `setDirty` from inside it says nothing new: heard, it
+    /// would ask for the next read, and so on.
+    pub fn while_read<T>(read: impl FnOnce() -> T) -> T {
+        let was = READING.replace(true);
+        let out = read();
+        READING.set(was);
+        out
+    }
+
     /// Takes the queued editor edits.
     pub fn take_edits(&self) -> Vec<(u32, f64)> {
         let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -117,7 +131,7 @@ impl IComponentHandlerTrait for HostContext {
 /// Only `setDirty`: a plugin that asks for the rest is told that it isn't there.
 impl IComponentHandler2Trait for HostContext {
     unsafe fn setDirty(&self, state: sb::TBool) -> sb::tresult {
-        if state != 0 {
+        if state != 0 && !READING.get() {
             self.dirty.store(true, Ordering::Relaxed);
         }
         sb::kResultOk

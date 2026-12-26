@@ -820,7 +820,7 @@ impl Plugin for Vst3Plugin {
                     link.sync_param(id, f64::from_bits(bits));
                 }
             }
-            link.save_state()
+            HostContext::while_read(|| link.save_state())
         }))
     }
 }

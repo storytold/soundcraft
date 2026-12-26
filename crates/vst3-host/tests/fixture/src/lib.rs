@@ -665,6 +665,10 @@ impl IEditControllerTrait for GainController {
     unsafe fn getState(&self, state: *mut IBStream) -> tresult {
         check_controller_thread(&self.thread);
         let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        // As some plugins do: the state is said to have changed while it is asked for.
+        if let Some(more) = self.handler.lock().unwrap().as_ref().and_then(|h| h.cast::<IComponentHandler2>()) {
+            unsafe { more.setDirty(1) };
+        }
         let mut bytes = [0u8; 24];
         bytes[..8].copy_from_slice(&f64::from_bits(self.freq.load(Ordering::Relaxed)).to_le_bytes());
         bytes[8..16].copy_from_slice(&self.conn_report.load(Ordering::Relaxed).to_le_bytes());
