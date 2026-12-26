@@ -9863,6 +9863,43 @@ fn only_the_foot_of_a_boundary_crossfades() {
     assert!(!crossfade_pointer(&h));
 }
 
+/// As the trim edges there: an edit-locked clip stays as it is, a time-locked one can be trimmed, so crossfaded too.
+#[test]
+fn an_edit_locked_clip_is_not_crossfaded() {
+    for (first, edit, offered) in [(true, true, false), (false, true, false), (true, false, true), (false, false, true)] {
+        // Locked before the press, or while the drag is held.
+        for held in [false, true] {
+            let (mut h, _, a, b, foot) = cut_clip();
+            let id = if first { a.id } else { b.id };
+            let lock = |h: &mut Harness<'static, SoundApp>| {
+                let c = h.state_mut().engine.session_mut().find_clip_mut(id).unwrap();
+                if edit { c.edit_locked = true } else { c.time_locked = true }
+            };
+            if !held {
+                lock(&mut h);
+            }
+            h.hover_at(foot);
+            h.step();
+            assert_eq!(crossfade_pointer(&h), offered || held);
+            h.drag_at(foot);
+            h.hover_at(foot + vec2(30.0, 0.0));
+            h.run_steps(2);
+            if held {
+                lock(&mut h);
+                h.step();
+            }
+            let locked = h.state().engine.session().find_clip(id).unwrap().1.clone();
+            h.drop_at(foot + vec2(30.0, 0.0));
+            h.step();
+            // The clip beside a locked one still trims from there: it is the locked one that stays, and no fades come.
+            let s = h.state().engine.session();
+            let fades = s.find_clip(a.id).unwrap().1.fade_out.len + s.find_clip(b.id).unwrap().1.fade_in.len;
+            assert_eq!(fades > 0, offered, "first {first}, edit lock {edit}, held {held}");
+            assert_eq!(*s.find_clip(id).unwrap().1 != locked, offered, "first {first}, edit lock {edit}, held {held}");
+        }
+    }
+}
+
 #[test]
 fn a_pulled_crossfade_keeps_clear_of_other_fades_and_clips() {
     let (h, track, a, b, _) = cut_clip();

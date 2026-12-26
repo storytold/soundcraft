@@ -74,7 +74,8 @@ pub(super) fn crossfade_drag_range(track: &Track, clips: (ClipId, ClipId), to: S
     let find = |id| track.clips().iter().find(|c| c.id == id);
     let (a, b) = (find(clips.0)?, find(clips.1)?);
     let boundary = a.end();
-    if b.start != boundary {
+    // A clip may be edit-locked while the drag is held.
+    if b.start != boundary || a.edit_locked || b.edit_locked {
         return None;
     }
     let half = to.saturating_sub(boundary).saturating_abs();

@@ -280,7 +280,8 @@ fn crossfade_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(ClipId, Cli
         return None;
     }
     let edge = |c: &Clip| near_edge(inp, c);
-    let fits = |c: &Clip| matches!(c.content, ClipContent::Audio { .. }) && x_of(s, tl, c.end()) - x_of(s, tl, c.start) >= 24.0;
+    // An edit-locked clip isn't trimmed, so it isn't crossfaded either.
+    let fits = |c: &Clip| !c.edit_locked && matches!(c.content, ClipContent::Audio { .. }) && x_of(s, tl, c.end()) - x_of(s, tl, c.start) >= 24.0;
     // The pointer is on one clip of the pair, or just past the boundary on the other.
     let front = hits.hit.as_ref().filter(|c| fits(c))?;
     let clips = inp.track.clips();
