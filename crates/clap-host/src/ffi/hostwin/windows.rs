@@ -457,7 +457,11 @@ fn is_windows_own(h: HWND) -> bool {
         GetClassNameW(h, name.as_mut_ptr(), name.len() as i32) != 0 && GetClassInfoExW(std::ptr::null_mut(), name.as_ptr(), &mut class) != 0
     };
     // A plugin can offer a class of its own to the whole app, and that one is found as well.
-    found && (class.style & CS_GLOBALCLASS == 0 || comes_with_windows(class_procedure(h)))
+    // Its procedure is asked for in both kinds: only the kind the class was made in gets the address, the other one a handle.
+    // The window's own kind doesn't tell which, as a procedure put before it can change that.
+    // SAFETY: these only read, and accept a handle whose window is gone.
+    let procedures = || unsafe { [GetClassLongPtrW(h, GCLP_WNDPROC), GetClassLongPtrA(h, GCLP_WNDPROC)] };
+    found && (class.style & CS_GLOBALCLASS == 0 || procedures().into_iter().any(comes_with_windows))
 }
 
 /// The procedure of a window's class, in the window's own kind (Unicode or not). 0 for a window that is gone.
@@ -678,6 +682,7 @@ mod tests {
     use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
     use windows_sys::Win32::Foundation::HINSTANCE;
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, PostMessageW, SendMessageW, SetTimer, WM_APP};
 
     /// An editor window that Windows hides along with its minimized owner (the app window) stays
@@ -1073,12 +1078,51 @@ mod tests {
         MOST_NESTED.fetch_max(depth, Ordering::Relaxed);
         let answer = if depth < 50 {
             // SAFETY: `KEPT` holds what Windows gave for a field of the same class, or null; the arguments are this procedure's.
-            unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(KEPT.load(Ordering::Relaxed)), h, msg, w, l) }
+            unsafe {
+                let kept = std::mem::transmute::<isize, WNDPROC>(KEPT.load(Ordering::Relaxed));
+                if IsWindowUnicode(h) != 0 { CallWindowProcW(kept, h, msg, w, l) } else { CallWindowProcA(kept, h, msg, w, l) }
+            }
         } else {
             0
         };
         NESTED.fetch_sub(1, Ordering::Relaxed);
         answer
+    }
+
+    /// Has this thread make Windows' newer controls from here on, as a program or plugin with a manifest for them does.
+    fn newer_controls() {
+        #[repr(C)]
+        struct Context {
+            size: u32,
+            flags: u32,
+            source: PCWSTR,
+            processor: u16,
+            language: u16,
+            folder: PCWSTR,
+            resource: PCWSTR,
+            application: PCWSTR,
+            module: HMODULE,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateActCtxW(context: *const Context) -> HANDLE;
+            fn ActivateActCtx(context: HANDLE, cookie: *mut usize) -> i32;
+        }
+        let none = std::ptr::null();
+        // Windows' own file with such a manifest, its resource 124. The flags say that folder and resource are given.
+        let context = Context {
+            size: std::mem::size_of::<Context>() as u32,
+            flags: 4 | 8,
+            source: w!("shell32.dll"),
+            processor: 0,
+            language: 0,
+            folder: w!("C:\\Windows\\System32"),
+            resource: 124 as PCWSTR,
+            application: none,
+            module: std::ptr::null_mut(),
+        };
+        // SAFETY: the names outlive the call, and the cookie is written before it returns.
+        assert_ne!(unsafe { ActivateActCtx(CreateActCtxW(&context), &mut 0) }, 0, "the newer controls");
     }
 
     /// Text fields keep working in a plugin that puts its procedure before all of them and keeps the one it found in a
@@ -1155,6 +1199,33 @@ mod tests {
                 }
                 assert_eq!(typed(checked), (1, 1), "a field whose procedure the plugin puts back");
                 window.close();
+                // The same with calls of the other kind (Unicode or not) than the field's class, which its window then has:
+                // Windows' newer text field, and rich text fields of both kinds. They come from other libraries.
+                newer_controls();
+                for (which, library, class, unicode) in [
+                    ("the newer text field", std::ptr::null(), w!("EDIT"), false),
+                    ("a rich text field", w!("msftedit.dll"), w!("RICHEDIT50W"), false),
+                    ("an older rich text field", w!("riched20.dll"), w!("RichEdit20A"), true),
+                ] {
+                    // SAFETY: loads one of Windows' own libraries, whose name outlives the call.
+                    assert!(library.is_null() || !unsafe { LoadLibraryW(library) }.is_null(), "a library of Windows");
+                    let window = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+                    let other = field(class, window.raw(), true);
+                    let first = plugin_field as *const () as isize;
+                    let put = || {
+                        // SAFETY: a live window of this thread; the procedure lives as long as the test binary.
+                        unsafe { if unicode { SetWindowLongPtrW(other, GWLP_WNDPROC, first) } else { SetWindowLongPtrA(other, GWLP_WNDPROC, first) } }
+                    };
+                    KEPT.store(put(), Ordering::Relaxed);
+                    window.service();
+                    // SAFETY: as above; only reads.
+                    let now = unsafe { if unicode { GetWindowLongPtrW(other, GWLP_WNDPROC) } else { GetWindowLongPtrA(other, GWLP_WNDPROC) } };
+                    if now != first {
+                        KEPT.store(put(), Ordering::Relaxed);
+                    }
+                    assert_eq!(typed(other), (1, 1), "{which}, whose procedure the plugin puts back with calls of the other kind");
+                    window.close();
+                }
             })
             .expect("spawn")
             .join()
