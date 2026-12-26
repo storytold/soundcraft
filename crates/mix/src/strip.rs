@@ -1,4 +1,4 @@
-use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
+use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
@@ -228,7 +228,7 @@ pub(crate) struct Strip {
     /// across the next block instead of stepping. `None` before the first block.
     pub(crate) fader_db: Option<FaderEnd>,
     /// The same for the fader of each send ([`super::automation::send_fader`]).
-    pub(crate) send_faders: [Option<(BusId, f32)>; SEND_SLOTS],
+    pub(crate) send_faders: [Option<SendEnd>; SEND_SLOTS],
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     /// How many clip effects this strip had to make or drop itself.

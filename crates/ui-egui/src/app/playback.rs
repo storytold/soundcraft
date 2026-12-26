@@ -1223,10 +1223,34 @@ impl SoundApp {
             // A lane that starts here has nothing of this pass to erase before its first point.
             let since = if self.begin_lane(*t, param, at) { i64::MIN } else { self.heard(*t, param, from) };
             self.put_point(*t, param, at, *v, since);
+            self.write_pass.newest.insert((*t, param.clone()), at);
         }
         if !playing {
             self.finish_pass(&points, pos, from);
         }
+    }
+
+    /// The session as the player gets it while it plays. A lane that is being written ends there at its last written
+    /// point, on the level its fader has now: the ride is heard, and not the earlier automation it is about to replace,
+    /// which the document keeps until the ride gets there. The curve before that point stays, for playback to read from
+    /// the moment it comes round a loop.
+    pub(crate) fn session_to_play(&mut self) -> std::sync::Arc<soundcraft_model::Session> {
+        let mut session = self.engine.session_arc();
+        // Nothing is written yet since the start or a jump.
+        if self.last_write_at == i64::MIN {
+            return session;
+        }
+        // A send that has just taken the slot of a ridden one plays its own automation.
+        self.forget_replaced_sends();
+        for (key @ (t, param), before) in &self.write_pass.writing {
+            let (Some(level), Some(&end)) = (self.level_now(*t, param), self.write_pass.newest.get(key)) else { continue };
+            let track = std::sync::Arc::make_mut(&mut session).track_mut(*t);
+            if let Some(lane) = track.and_then(|track| track.automation.iter_mut().find(|lane| lane.param == before.param)) {
+                lane.points.retain(|point| point.at < end);
+                lane.set_point(end, level);
+            }
+        }
+        session
     }
 
     /// A gesture's undo merge ends, unless a running automation pass has written, which keeps
