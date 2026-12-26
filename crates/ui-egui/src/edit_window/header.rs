@@ -8,17 +8,20 @@ use super::{
     Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
     level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
+use crate::widgets::show_focus;
 
 /// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
 /// a folder's open/close button, name and the remaining track controls.
 pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32, omitted_rows: usize) {
     let id = track.id;
-    // Click on header background selects the track.
-    let bg = ui.interact(head, ui.scope_id().with(("hdr", id.0)), Sense::click());
+    // Click on header background selects the track. Tab passes it: the name plate does the same from the keyboard.
+    let bg = ui.interact(head, ui.scope_id().with(("hdr", id.0)), Sense::CLICK);
     if bg.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
-    bg.context_menu(|ui| track_context_menu(app, ui, id, bg.id));
+    // What its menu opens gives the focus back to the name plate, because the background can't take it.
+    let name = ui.scope_id().with(("name", id.0));
+    bg.context_menu(|ui| track_context_menu(app, ui, id, name));
     // A nested track's strip sits right of its folder bands; its click area and buttons go with it.
     let strip = strip_rect(app.engine.session(), track, head);
     color_strip(app, ui, id, strip);
@@ -57,7 +60,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
 /// the header background, so it sits on top of it, and before the strip's own buttons and the
 /// resize edge, which stay on top of it.
 fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, strip: Rect) {
-    let resp = ui.interact(strip, ui.scope_id().with(("color_strip", id.0)), Sense::click());
+    let resp = ui.interact(strip, ui.scope_id().with(("color_strip", id.0)), Sense::CLICK);
     let mods = ui.input(|i| i.modifiers);
     let selected = app.engine.session().edit.selected_tracks.contains(&id);
     if resp.double_clicked() {
@@ -69,14 +72,16 @@ fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, strip: Rect) {
     } else if resp.clicked() && !(selected && mods.is_none()) {
         click_track(app, id, mods, in_edit_window);
     }
-    resp.context_menu(|ui| track_context_menu(app, ui, id, resp.id));
+    // As with the background, the focus goes back to the name plate.
+    let name = ui.scope_id().with(("name", id.0));
+    resp.context_menu(|ui| track_context_menu(app, ui, id, name));
 }
 
 /// Drag the bottom edge of the header to resize the track (snaps to the height presets).
 fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let id = track.id;
     let edge = Rect::from_min_max(pos2(head.min.x, head.max.y - 4.0), pos2(head.max.x, head.max.y + 2.0));
-    let eresp = ui.interact(edge, ui.scope_id().with(("hedge", id.0)), Sense::drag());
+    let eresp = ui.interact(edge, ui.scope_id().with(("hedge", id.0)), Sense::DRAG);
     if eresp.hovered() || eresp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
@@ -141,6 +146,9 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
         ui.painter().line_segment([a, b], Stroke::new(1.0, ink));
         ui.painter().circle_filled(a, 1.3, ink);
         ui.painter().circle_filled(b, 1.3, ink);
+        if aresp.has_focus() {
+            crate::widgets::focus_ring(ui.painter(), ar);
+        }
         if aresp.on_hover_text(crate::localization::text(if showing { "Hide automation" } else { "Show volume automation" })).clicked() {
             let view = if !showing {
                 "volume"
@@ -236,6 +244,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     ui.painter().with_clip_rect(text_r).text(text_r.center(), Align2::CENTER_CENTER, &shown_name, font, name_color);
     let mut nresp = ui.interact(name_r, ui.scope_id().with(("name", id.0)), Sense::click_and_drag());
     nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("{} track name", track.name)));
+    show_focus(ui.painter(), name_r, &nresp);
     if fitted != track.name {
         nresp = nresp.on_hover_text(&track.name);
     }
@@ -262,6 +271,7 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
     let presp = ui.interact(pl_r, ui.scope_id().with(("pl", id.0)), Sense::click());
     ui.painter().rect_filled(pl_r, 1.5, shade(head_bg, if presp.hovered() { -0.2 } else { -0.35 }));
     arrow(ui.painter(), pos2(pl_r.center().x, pl_r.min.y + 5.75), true, t.text);
+    show_focus(ui.painter(), pl_r, &presp);
     egui::Popup::menu(&presp.on_hover_text(crate::localization::text("Playlists"))).show(|ui| {
         // Greyed out while a pass makes them wait for the take, as in the Track menu.
         let free = |app: &SoundApp, cmd: &str| !app.engine.blocked_while_recording(cmd);
@@ -387,6 +397,7 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
             let r = at(17.0 + inset, 57.0, 13.0, 17.0);
             let resp = ui.interact(r, ui.scope_id().with(("freeze", id.0)), Sense::click());
             raised_key(ui.painter(), r, if track.frozen { t.slot_bypassed } else { t.slot_face }, resp.hovered());
+            show_focus(ui.painter(), r, &resp);
             for a in [0.0f32, 60.0, 120.0] {
                 let d = vec2(a.to_radians().sin(), a.to_radians().cos()) * 3.5;
                 ui.painter().line_segment([r.center() - d, r.center() + d], Stroke::new(1.5, t.text));
@@ -450,6 +461,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
             let r = at(17.0 + inset, 75.0, 13.0, 17.0);
             let resp = ui.interact(r, ui.scope_id().with(("timebase", id.0)), Sense::click());
             raised_key(ui.painter(), r, t.slot_face, resp.hovered());
+            show_focus(ui.painter(), r, &resp);
             let c = r.center();
             if track.ticks_timebase {
                 let green = Color32::from_rgb(86, 172, 103);
@@ -477,6 +489,7 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument) {
             let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), Sense::click());
             ui.painter().rect_filled(field, 2.0, shade(head_bg, if resp.hovered() { -0.02 } else { -0.1 }));
+            show_focus(ui.painter(), field, &resp);
             // The field takes the pointer from the header beneath it, so it takes a dropped plugin too: on an instrument
             // track's Instrument field as its instrument, elsewhere as a drop on the track.
             let target = if track.kind == TrackKind::Instrument {
@@ -657,6 +670,7 @@ fn header_selector_frame(ui: &Ui, r: Rect, id: egui::Id, text: &str, menu: bool,
         info
     });
     raised_key(ui.painter(), r, Tokens::current().slot_face, resp.hovered());
+    show_focus(ui.painter(), r, &resp);
     if menu {
         arrow(ui.painter(), pos2(r.max.x - 5.5, r.min.y + 5.75), true, Tokens::current().text);
     }
@@ -711,6 +725,7 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     };
     let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
     raised_key(ui.painter(), r, [shade(top, 0.08), shade(bottom, -0.12)], resp.hovered());
+    show_focus(ui.painter(), r, &resp);
     let ink = match look {
         KeyLook::Lit => t.text_on(top.lerp_to_gamma(bottom, 0.5)),
         KeyLook::Implied => t.text.lerp_to_gamma(color, 0.3),
@@ -842,6 +857,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         });
         raised_key(ui.painter(), out, t.slot_face, resp.hovered() || fresp.hovered());
         groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, t.slot_face[0]);
+        show_focus(ui.painter(), sel, &resp);
         if split_routes {
             compact_route_label(ui.painter(), sel, &output_name, t.text);
         } else {
@@ -853,6 +869,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         if shown {
             ui.painter().rect_stroke(fader.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
         }
+        // Over the outline of an open Output window.
+        show_focus(ui.painter(), fader, &fresp);
         let resp = if split_routes { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
         crate::mix_window::route_popup(app, &resp, id, false);
         crate::mix_window::path_context_menu(app, &resp, id, false);
@@ -987,6 +1005,7 @@ fn readout_button(ui: &Ui, r: Rect, id: egui::Id, name: &str, value: &str, tip: 
     if resp.hovered() || resp.has_focus() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp)) {
         ui.painter().rect_filled(r, 1.5, Color32::from_gray(38));
     }
+    show_focus(ui.painter(), r, &resp);
     resp
 }
 
