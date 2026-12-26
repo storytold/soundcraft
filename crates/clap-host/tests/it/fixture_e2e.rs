@@ -289,6 +289,9 @@ fn state_saves_and_restores_into_a_new_instance() {
     p.process(&mut io, 64);
     let blob = p.save_state().expect("the gain fixture has clap.state");
     assert_eq!(blob.len(), 16);
+    let mut ed = p.editor().expect("editor handle");
+    assert!(!ed.state_changed(), "said while its state was read, which would ask for the next read");
+    drop(ed);
     let mut q = soundcraft_clap_host::create(GAIN).unwrap();
     q.prepare(48_000.0, 64, 2);
     assert_eq!(q.param("7"), Some(1.0));

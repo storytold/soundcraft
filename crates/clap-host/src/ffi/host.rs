@@ -164,9 +164,25 @@ unsafe extern "C" fn host_latency_changed(host: *const clap_host) {
     }
 }
 
+thread_local! {
+    /// This thread is reading a plugin's state (see [`while_read`]).
+    static READING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `read`, which asks a plugin for its state. A `mark_dirty` from inside it says nothing new: heard, it would ask
+/// for the next read, and so on.
+pub(super) fn while_read<T>(read: impl FnOnce() -> T) -> T {
+    let was = READING.replace(true);
+    let out = read();
+    READING.set(was);
+    out
+}
+
 unsafe extern "C" fn host_state_mark_dirty(host: *const clap_host) {
     // SAFETY: the plugin passes back the host pointer we gave it.
-    if let Some(s) = unsafe { state(host) } {
+    if !READING.get()
+        && let Some(s) = unsafe { state(host) }
+    {
         s.dirty.store(true, Ordering::Relaxed);
     }
 }
