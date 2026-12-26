@@ -60,6 +60,9 @@ sends to their dialogs; it can't close the shortcuts dialog over changes the per
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
+An agent can stop a take but not throw it away: `transport.cancel_take` is only for the person, and
+`transport.stop` keeps the take.
+
 While SoundCraft is closed and agents are let in, a call follows the saved *When SoundCraft is
 closed* choice (`whenAppClosed`, start SoundCraft by default) unless `--when-closed` overrides it:
 `launch` starts SoundCraft and waits for it, `headless` works without a window in the agent
@@ -118,12 +121,12 @@ works across the suite) keep the agent to the folders you give it:
 - Every file a command reads must lie inside a **read root**: `open_session`, `session.open`,
   `new_session` and `session.new` with a saved template's path, `import_audio` and
   `file.import_audio`, `file.import_midi`, `file.import_video`, `file.import_clip_groups`,
-  `file.import_session_data`, `track.load_preset`, `mix.sampler_load` and
-  `mix.impulse_load`. The media a session
+  `file.import_session_data`, `track.load_preset`, `mix.sampler_load`,
+  `mix.impulse_load` and `mix.impulse_step`. The media a session
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
-  root. `session.templates` lists only a folder inside a read root. `track.save_preset` writes, and
+  root. `session.templates` and `mix.impulse_list` list only a folder inside a read root. `track.save_preset` writes, and
   may also read the file of a sampler's sample or an IR Reverb's impulse response to record its
   identity at the file's own rate. An identity SoundCraft already has for that audio is recorded
   without reading the file again, wherever the file is. Where it would have to read a file outside

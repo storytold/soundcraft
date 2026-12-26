@@ -1,5 +1,5 @@
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
-use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
+use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the plugins are set to.
@@ -7,6 +7,18 @@ fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+}
+
+/// Which insert section opened for a plugin, and in which windows, from the reply of `mix.insert`; `None` when none did.
+pub(crate) fn shown_section_text(inserted: &Value) -> Option<String> {
+    let section = INSERT_SECTIONS.iter().find(|s| inserted["shown_section"] == s.id)?;
+    let section = crate::localization::text(section.label);
+    let windows: Vec<&str> = inserted["shown_in"].as_array()?.iter().filter_map(Value::as_str).collect();
+    Some(match windows.as_slice() {
+        ["mix"] => crate::localized_format!("{section} now shown in the Mix window", section = section),
+        ["edit"] => crate::localized_format!("{section} now shown in the Edit window", section = section),
+        _ => crate::localized_format!("{section} now shown in the Mix and Edit windows", section = section),
+    })
 }
 
 impl SoundApp {
@@ -45,6 +57,52 @@ impl SoundApp {
     fn announce_paste(&mut self, v: &Value) {
         if let Some(left) = left_out_automation(v) {
             self.ui.say(left);
+        }
+    }
+
+    /// A punch still in its tail belongs to this document: it is placed before a save, a bounce or
+    /// an export, which then hold it, before an edit, which then comes after it, and before the document is replaced (`replacing`; the
+    /// control channel comes here with no `ask_to_save`), so it is neither dropped nor put into the
+    /// new one.
+    fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
+        // Stop's take is a step of its own: an edit, Undo or Redo after it must find it placed. An
+        // edit that took its track away would otherwise lose the take, and its file.
+        let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
+        if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
+            self.settle_take_tail();
+        }
+    }
+
+    /// Shows the section of the slot a plugin went into (`inserted` is the reply of `mix.insert`), so a plugin put in
+    /// the first free slot doesn't land out of sight. A window that shows no inserts at all stays that way. A section
+    /// that opened is named on the status line and in the reply (`shown_section`, and `shown_in` for the windows it
+    /// opened in), for the Plugin Browser's own note.
+    fn show_insert_section(&mut self, inserted: &mut Value) {
+        if inserted["inserted"].as_array().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
+        let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
+        let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
+        let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
+        let mut windows = Vec::new();
+        if hidden(&mix) {
+            self.ui.mix_views.push(section.id.to_string());
+            windows.push("mix");
+        }
+        let edit: Vec<&str> = crate::edit_window::edit_columns(self.engine.session()).iter().map(|c| c.0).collect();
+        if hidden(&edit) {
+            match self.engine.execute(&format!("view.edit_{}", section.id), &serde_json::json!({"value": true})) {
+                Ok(_) => windows.push("edit"),
+                Err(e) => log::warn!("showing {}: {e}", section.label),
+            }
+        }
+        if !windows.is_empty() {
+            inserted["shown_section"] = section.id.into();
+            inserted["shown_in"] = windows.into();
+            if let Some(said) = shown_section_text(inserted) {
+                self.ui.say(said);
+            }
         }
     }
 
@@ -158,6 +216,25 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, how many of the tracks have no such send. When all have one,
+    /// the line is cleared if it still shows how an earlier copy went; any other message stays.
+    fn announce_copy_to_send(&mut self, result: &Value) {
+        let n = result["skipped"].as_array().map_or(0, Vec::len);
+        let which = char::from(b'A' + result["slot"].as_u64().unwrap_or(0) as u8);
+        let earlier = self.copy_to_send_status.take();
+        match n {
+            0 => {
+                if earlier.is_some_and(|status| status == self.ui.status) {
+                    self.ui.status.clear();
+                }
+                return;
+            }
+            1 => self.ui.say(crate::localized_format!("1 track skipped: it has no Send {which}", which = which)),
+            _ => self.ui.say(crate::localized_format!("{n} tracks skipped: they have no Send {which}", n = n, which = which)),
+        }
+        self.copy_to_send_status = Some(self.ui.status.clone());
+    }
+
     /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
@@ -238,8 +315,7 @@ impl SoundApp {
         } else {
             Default::default()
         };
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let failed = self.capture_plugin_states_checked();
         self.keep_replaced_states(before);
         if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
@@ -296,8 +372,7 @@ impl SoundApp {
         // An edit made in a plugin's editor that the next poll would commit becomes the newest step, which is the one
         // Undo takes back: settle it before the slots are chosen, or they would be those of another step.
         if id == "edit.undo" {
-            self.editor_poll_due = true;
-            self.apply_editor_edits();
+            self.apply_last_editor_edits();
         }
         let slots = self.engine.plugin_slots_taken(id, params);
         let rewidens = matches!(id, "track.change_width" | "setup.main_format");
@@ -337,6 +412,7 @@ impl SoundApp {
             return Err(why);
         }
         if crate::export::is_detached(id) {
+            self.settle_take_tail();
             return self.run_detached_export(id, &params);
         }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
@@ -347,6 +423,8 @@ impl SoundApp {
             // old track's.
             self.ops.forget_offset_drag();
         }
+        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        self.settle_take_tail_for(id, replacing);
         let stored = self.store_moved_plugin_states(id, &params)?;
         let mut unread = Vec::new();
         if !stored && stores_plugin_settings(id) {
@@ -354,8 +432,7 @@ impl SoundApp {
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
             // the newer state.
-            self.editor_poll_due = true;
-            self.apply_editor_edits();
+            self.apply_last_editor_edits();
             unread = self.capture_plugin_states_checked();
         } else {
             self.store_taken_plugin_states(id, &params)?;
@@ -364,7 +441,6 @@ impl SoundApp {
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         // The plan of a take still waiting to be placed: it goes with the open session, so it stays when that one does.
         let waiting_take = replacing.then(|| self.take_plan.clone()).flatten();
         let (keep_take, take_note) = replacing.then(|| self.preserve_unplaced_take()).transpose()?.unwrap_or_default();
@@ -451,7 +527,7 @@ impl SoundApp {
                 }
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
-                    self.quit_requested = true;
+                    self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
                     self.quit_keeps_work = false;
                 }
@@ -471,10 +547,13 @@ impl SoundApp {
                     self.dialogs.history_moved();
                 }
                 bounce::explain_what_is_missing(self, &v);
+                // Any other edit (or a replaced document) makes the next Undo something else.
+                self.expire_song_start_warning();
                 self.report_settings_not_saved(id, &unread, &mut v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
                     "edit.trim_block" => self.announce_block_trim(&v),
+                    "mix.insert" => self.show_insert_section(&mut v),
                     "edit.paste" => self.announce_paste(&v),
                     "track.playlist_promote" => self.announce_promotion(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
@@ -482,9 +561,12 @@ impl SoundApp {
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
+                    "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),
+                    "event.move_song_start" => self.report_song_start(&v),
+                    "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
                     "track.split_into_mono" => self.report_split(&v),
                     "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
                     _ => {}
@@ -492,6 +574,7 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.mix_find.follow(self.engine.session());
                 Ok(v)
             }
             Err(e) => {
@@ -621,6 +704,38 @@ impl SoundApp {
             self.ui.announce_status();
         }
     }
+
+    /// Says when moving the song start back took changes away with the time before the new start.
+    fn report_song_start(&mut self, v: &Value) {
+        if v["changes_lost"] == true {
+            self.ui.status = song_start_changes_lost().to_string();
+            self.song_start_warning_doc = Some(self.engine.session_arc());
+            self.ui.announce_status();
+        } else {
+            self.forget_song_start_warning();
+        }
+    }
+
+    /// Clears the changes-lost warning once the document is no longer the one the move left (another edit came after it).
+    fn expire_song_start_warning(&mut self) {
+        if self.song_start_warning_doc.as_ref().is_some_and(|doc| self.engine.edited_since(doc)) {
+            self.forget_song_start_warning();
+        }
+    }
+
+    /// Clears the changes-lost warning when it no longer applies (Undo or Redo moved the history, another edit
+    /// came after the move, or a later move lost nothing), and leaves any other status alone.
+    fn forget_song_start_warning(&mut self) {
+        self.song_start_warning_doc = None;
+        if self.ui.status == song_start_changes_lost() {
+            self.ui.status.clear();
+        }
+    }
+}
+
+/// What the status line says when moving the song start back took changes away.
+fn song_start_changes_lost() -> &'static str {
+    crate::localization::text("The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.")
 }
 
 /// What the status line says of the automation a paste, move or copy left out (`skipped_lanes`).

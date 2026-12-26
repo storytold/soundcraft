@@ -1,0 +1,534 @@
+//! A MIDI clip moved, copied or pasted to where the song has another tempo still plays all of its notes: the notes
+//! follow the tempo there, and so does the clip around them.
+
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+use soundcraft_model::{AutoParam, Clip, ClipContent, ClipId};
+
+const SECOND: i64 = 48_000;
+/// Where the slow part starts.
+const SLOW: i64 = 8 * SECOND;
+
+/// Two bars at 120 bpm, a clip of four quarter notes each, on track Keys. From [`SLOW`] on the tempo is 60.
+fn two_bars(ticks: bool) -> (Engine, [Value; 2]) {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys", "format": "stereo"})).unwrap();
+    e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": ticks})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": SLOW})).unwrap();
+    let clips = [0, 1].map(|bar| {
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": bar * 2 * SECOND, "length": 2 * SECOND})).unwrap();
+        let clip = json!(e.session().track_by_name("Keys").unwrap().clips().last().unwrap().id);
+        for beat in 0..4 {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60 + beat, "start_ticks": beat * 960, "length_ticks": 900})).unwrap();
+        }
+        clip
+    });
+    (e, clips)
+}
+
+/// The clips on Keys that start at `from` or later.
+fn clips(e: &Engine, from: i64) -> Vec<Clip> {
+    e.session().track_by_name("Keys").unwrap().clips().iter().filter(|c| c.start >= from).cloned().collect()
+}
+
+/// The notes of `clips` that sound: those that start before their clip ends.
+fn heard(e: &Engine, clips: &[Clip]) -> usize {
+    let s = e.session();
+    let notes = |c: &Clip| {
+        let ClipContent::Midi { sequence } = &c.content else { return 0 };
+        let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        sequence.notes.iter().filter(|n| s.tempo.tick_to_samples(base + n.start, s.sample_rate) < c.end()).count()
+    };
+    clips.iter().map(notes).sum()
+}
+
+#[test]
+fn a_moved_or_copied_midi_clip_keeps_its_notes_at_a_slower_tempo() {
+    for copy in [false, true] {
+        let (mut e, [first, _]) = two_bars(false);
+        let before = e.session().find_clip(serde_json::from_value(first.clone()).unwrap()).unwrap().1.clone();
+        e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": copy})).unwrap();
+        let moved = clips(&e, SLOW);
+        assert_eq!(heard(&e, &moved), 4, "copy: {copy}");
+        assert!(moved[0].length > before.length);
+        if !copy {
+            // And back: the clip is as it was.
+            e.execute("edit.move_clips", &json!({"clips": [first], "to": 0})).unwrap();
+            assert_eq!(clips(&e, 0)[0], before);
+        }
+    }
+}
+
+#[test]
+fn a_pasted_midi_clip_keeps_its_notes_at_a_slower_tempo() {
+    let (mut e, _) = two_bars(false);
+    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+    let pasted = clips(&e, SLOW);
+    assert_eq!(heard(&e, &pasted), 4);
+    // The selection covers what was pasted, so a second paste at its end comes after it.
+    assert!(e.session().edit.selection.end >= pasted[0].end());
+}
+
+/// At a faster tempo the selection gets shorter with the clip, and keeps the rest that was copied behind it. A Cut right after
+/// the paste leaves the clip behind it alone.
+#[test]
+fn the_selection_after_a_paste_at_a_faster_tempo_ends_with_the_copied_range() {
+    for ticks in [false, true] {
+        for rest in [0, SECOND] {
+            let (mut e, _) = two_bars(ticks);
+            e.execute("event.tempo", &json!({"bpm": 240, "at": SLOW})).unwrap();
+            e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 2 * SECOND, "end": 4 * SECOND + rest})).unwrap();
+            e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+            let pasted = clips(&e, SLOW)[0].range();
+            let selection = e.session().edit.selection;
+            assert!(pasted.len() < 2 * SECOND && selection.start == pasted.start, "ticks: {ticks}");
+            // In bars and beats the rest gets shorter too.
+            let rest_there = if ticks { rest / 2 } else { rest };
+            assert_eq!(selection.end, pasted.end + rest_there, "ticks: {ticks}, rest: {rest}");
+        }
+    }
+}
+
+/// On a track that counts in bars and beats the second bar comes a bar after the first, at any tempo.
+#[test]
+fn bars_moved_or_pasted_together_stay_one_after_the_other_on_a_ticks_track() {
+    for paste in [false, true] {
+        let (mut e, ids) = two_bars(true);
+        if paste {
+            e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 4 * SECOND})).unwrap();
+            e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+        } else {
+            e.execute("edit.move_clips", &json!({"clips": ids, "to": SLOW})).unwrap();
+        }
+        let there = clips(&e, SLOW);
+        assert_eq!((there.len(), heard(&e, &there)), (2, 8), "paste: {paste}");
+        assert_eq!(there[1].start, there[0].end(), "paste: {paste}");
+    }
+}
+
+/// Clips that touch still do at a tempo where their edges fall between two samples. A sample of overlap would make a
+/// crossfade of them, and Shuffle puts nothing between two clips that crossfade.
+#[test]
+fn midi_clips_that_touch_still_touch_after_they_move_together_to_another_tempo() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, _) = two_bars(true);
+        e.execute("event.tempo", &json!({"bpm": 97, "at": SLOW})).unwrap();
+        // Thirteen clips, cut at odd places.
+        for at in [10_007, 30_011, 50_021, 70_001, 81_013, 100_003, 111_119, 130_021, 141_233, 160_001, 171_717] {
+            e.execute("edit.separate", &json!({"tracks": ["Keys"], "at": at})).unwrap();
+        }
+        let ids: Vec<_> = clips(&e, 0).iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), 13);
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": SLOW, "length": SECOND})).unwrap();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": ids, "to": SLOW + SECOND})).unwrap();
+        let moved: Vec<Clip> = clips(&e, 0).into_iter().filter(|c| ids.contains(&c.id)).collect();
+        assert_eq!(moved.len(), ids.len(), "{mode}: no clip is lost");
+        assert!(moved.windows(2).all(|pair| pair[0].end() == pair[1].start), "{mode}: {:?}", moved.iter().map(Clip::range).collect::<Vec<_>>());
+    }
+}
+
+/// Nudging goes on from the selection, so that has to cover the clip at its new length: the next nudge would cut it in
+/// two otherwise.
+#[test]
+fn a_midi_clip_nudged_over_a_tempo_change_and_back_stays_whole() {
+    for by_clip in [false, true] {
+        let (mut e, [_, second]) = two_bars(true);
+        let before = clips(&e, 0);
+        let select = if by_clip { json!({"clips": [second]}) } else { json!({"tracks": ["Keys"], "start": 2 * SECOND, "end": 4 * SECOND}) };
+        e.execute("edit.select", &select).unwrap();
+        for direction in [1, 1, -1, -1] {
+            e.execute("edit.nudge", &json!({"count": 5, "direction": direction})).unwrap();
+            let (all, selection) = (clips(&e, 0), e.session().edit.selection);
+            assert_eq!((all.len(), heard(&e, &all)), (2, 8), "by clip: {by_clip}");
+            assert_eq!(selection, all[1].range(), "by clip: {by_clip}");
+        }
+        assert_eq!(clips(&e, 0), before);
+        // Stopped at 0, the selection is still on the clip.
+        e.execute("edit.nudge", &json!({"count": 9, "direction": -1})).unwrap();
+        assert_eq!(e.session().edit.selection, clips(&e, 0)[0].range(), "by clip: {by_clip}");
+    }
+}
+
+/// A nudge that has nowhere to go leaves the selection alone, also when it covers only part of a clip.
+#[test]
+fn a_nudge_at_the_start_of_the_song_keeps_the_selection() {
+    for ticks in [false, true] {
+        let (mut e, _) = two_bars(ticks);
+        e.execute("edit.select", &json!({"tracks": ["Keys"], "start": 0, "end": SECOND})).unwrap();
+        let before = clips(&e, 0);
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!((e.session().edit.selection, clips(&e, 0)), (soundcraft_time::Range::new(0, SECOND), before), "ticks: {ticks}");
+    }
+}
+
+/// On a track that counts in samples the clips keep their places in time, and at a slower tempo each gets as long as its notes
+/// need: all of them play, and back at the old place the clips are as they were.
+#[test]
+fn midi_clips_moved_together_to_a_slower_tempo_and_back_keep_all_notes_on_a_samples_track() {
+    let (mut e, ids) = two_bars(false);
+    let before = clips(&e, 0);
+    e.execute("edit.move_clips", &json!({"clips": ids, "to": SLOW})).unwrap();
+    let there = heard(&e, &clips(&e, SLOW));
+    e.execute("edit.move_clips", &json!({"clips": ids, "to": 0})).unwrap();
+    assert_eq!((there, heard(&e, &clips(&e, 0))), (8, 8));
+    assert_eq!(clips(&e, 0), before);
+}
+
+/// Two clips on a track that counts in bars and beats: the one the move goes by lands exactly there, the other keeps its
+/// distance in beats, and neither goes before the start of the session.
+#[test]
+fn clips_keep_their_beats_from_the_clip_the_move_goes_by() {
+    for copy in [false, true] {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": true})).unwrap();
+        // 60 bpm from bar 1, 120 bpm from 8 s on.
+        e.execute("event.tempo", &json!({"bpm": 60, "at": 0})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 120, "at": 384_000})).unwrap();
+        let ids = [480_000, 576_000]
+            .map(|at| e.execute("midi.new_clip", &json!({"track": "Keys", "start": at, "length": 96_000})).unwrap()["clip"].clone());
+        let ticks = |e: &Engine, at| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+        for (to, lands) in [(288_000, 288_000), (100_000, 192_000)] {
+            let r = e.execute("edit.move_clips", &json!({"clips": ids, "to": to, "anchor": ids[1], "copy": copy})).unwrap();
+            let now: Vec<_> = if copy { r["clips"].as_array().unwrap().clone() } else { ids.to_vec() };
+            let starts: Vec<i64> = now.iter().map(|c| e.session().find_clip(ClipId(c.as_u64().unwrap())).unwrap().1.start).collect();
+            assert_eq!(starts[1], lands, "copy {copy}, to {to}");
+            assert_eq!(ticks(&e, starts[1]) - ticks(&e, starts[0]), ticks(&e, 576_000) - ticks(&e, 480_000), "copy {copy}, to {to}: {starts:?}");
+            e.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+}
+
+/// The end of the clip meets the next one: it doesn't cover it with the length it gets at the slower tempo.
+#[test]
+fn a_midi_clip_snapped_to_the_next_one_at_a_slower_tempo_leaves_that_alone() {
+    let (mut e, [_, second]) = two_bars(true);
+    e.execute("midi.new_clip", &json!({"track": "Keys", "start": SLOW + 6 * SECOND, "length": SECOND})).unwrap();
+    let next = clips(&e, SLOW);
+    e.execute("edit.snap_next", &json!({"clips": [second]})).unwrap();
+    let there = clips(&e, SLOW);
+    assert_eq!(there.get(1), next.first());
+    assert_eq!((heard(&e, &there), there[0].end()), (4, there[1].start));
+}
+
+/// With Automation Follows Edit on, a ride stays with the notes it was made for: each note of a clip that is moved, copied,
+/// snapped or pasted to another tempo plays at the volume it had. The jump on the third beat stays a jump, and what the
+/// clip lands next to keeps its curve.
+#[test]
+fn automation_under_a_midi_clip_stays_with_its_notes_at_another_tempo() {
+    let volume = |e: &Engine, at: i64| {
+        let track = e.session().track_by_name("Keys").unwrap();
+        track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap().value_at(at, 0.0)
+    };
+    for how in ["move", "copy", "snap", "paste"] {
+        for ticks in [false, true] {
+            let (mut e, [first, second]) = two_bars(ticks);
+            e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+            let beat = SECOND / 2;
+            let ride = [(0, 0.0), (beat, -6.0), (2 * beat - 1, -6.0), (2 * beat, -20.0), (3 * beat, -12.0), (4 * beat - 1, -3.0)];
+            for (at, db) in ride {
+                e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+            }
+            for (at, db) in [(SLOW - 1, -9.0), (SLOW + 8 * SECOND, -9.0)] {
+                e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+            }
+            let was: Vec<f32> = (0..4).map(|n| volume(&e, n * beat)).collect();
+            match how {
+                "snap" => {
+                    e.execute("edit.clear", &json!({"clips": [second]})).unwrap();
+                    e.execute("midi.new_clip", &json!({"track": "Keys", "start": SLOW + 6 * SECOND, "length": SECOND})).unwrap();
+                    e.execute("edit.snap_next", &json!({"clips": [first]})).unwrap();
+                }
+                "paste" => {
+                    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND})).unwrap();
+                    e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+                }
+                _ => {
+                    e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": how == "copy"})).unwrap();
+                }
+            }
+            let there = clips(&e, SLOW)[0].clone();
+            let heard = |e: &Engine, n: i64| volume(e, there.start + n * SECOND);
+            for n in 0..4 {
+                assert!((heard(&e, n) - was[n as usize]).abs() < 0.1, "{how}, ticks: {ticks}: note {n}: {} was {}", heard(&e, n), was[n as usize]);
+            }
+            assert!((volume(&e, there.start + 2 * SECOND - 3) - -6.0).abs() < 0.1, "{how}, ticks: {ticks}");
+            assert!((volume(&e, SLOW + 8 * SECOND) - -9.0).abs() < 0.1, "{how}, ticks: {ticks}");
+            if how == "move" {
+                // Back at the faster tempo, too.
+                e.execute("edit.move_clips", &json!({"clips": [first], "to": 0})).unwrap();
+                let back: Vec<f32> = (0..4).map(|n| volume(&e, n * beat)).collect();
+                assert!(back.iter().zip(&was).all(|(a, b)| (a - b).abs() < 0.1), "ticks: {ticks}: {back:?} was {was:?}");
+            }
+        }
+    }
+}
+
+/// The last value of a ride comes along when its point, on the last sample of the clip, has no sample of its own at a faster
+/// tempo.
+#[test]
+fn a_copied_ride_reaches_its_last_value_at_a_faster_tempo() {
+    let (mut e, [first, _]) = two_bars(false);
+    e.execute("event.tempo", &json!({"bpm": 360, "at": SLOW})).unwrap();
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    for (at, db) in [(0, -12.0), (2 * SECOND - 1, -3.0)] {
+        e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+    }
+    e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": true})).unwrap();
+    let copy = clips(&e, SLOW)[0].range();
+    let track = e.session().track_by_name("Keys").unwrap();
+    let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+    assert!((volume.value_at(copy.end - 1, 0.0) - -3.0).abs() < 0.1);
+}
+
+/// At a faster tempo a pasted clip gets shorter. The curve behind it, past the end of the selection that the paste leaves,
+/// stays as it was.
+#[test]
+fn a_paste_at_a_faster_tempo_leaves_the_curve_behind_it_alone() {
+    let (mut e, _) = two_bars(false);
+    e.execute("event.tempo", &json!({"bpm": 240, "at": SLOW})).unwrap();
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    let after = SLOW + 3 * SECOND / 2;
+    for (at, db) in [(0, -12.0), (2 * SECOND - 1, -3.0), (after, -20.0), (after + 1_000, -9.0)] {
+        e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+    }
+    e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+    assert!(e.session().edit.selection.end < after, "{:?}", e.session().edit.selection);
+    let track = e.session().track_by_name("Keys").unwrap();
+    let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+    assert!((volume.value_at(after, 0.0) - -20.0).abs() < 0.1, "{:?}", volume.points);
+}
+
+/// A clip copied to a slower tempo gets longer. A locked clip that it reaches there stays, and keeps its automation.
+#[test]
+fn a_copy_that_reaches_a_locked_clip_leaves_that_clips_automation() {
+    let (mut e, [first, _]) = two_bars(false);
+    e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+    let held = SLOW + 3 * SECOND;
+    e.execute("midi.new_clip", &json!({"track": "Keys", "start": held, "length": SECOND})).unwrap();
+    let locked = json!(clips(&e, held)[0].id);
+    for (at, db) in [(0, -12.0), (2 * SECOND - 1, -3.0), (held, -20.0), (held + SECOND - 1, -9.0)] {
+        e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+    }
+    e.execute("clip.edit_lock", &json!({"clips": [locked]})).unwrap();
+    e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": true})).unwrap();
+    let track = e.session().track_by_name("Keys").unwrap();
+    let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+    assert!((volume.value_at(SLOW, 0.0) - -12.0).abs() < 0.1, "the copy brings its own: {:?}", volume.points);
+    for (at, db) in [(held, -20.0), (held + SECOND - 1, -9.0)] {
+        assert!((volume.value_at(at, 0.0) - db).abs() < 0.1, "{:?}", volume.points);
+    }
+}
+
+/// What lies behind the pasted range keeps its volume, and the rest copied with the clip brings its own along.
+#[test]
+fn a_clip_behind_a_paste_at_another_tempo_keeps_its_volume() {
+    for ticks in [false, true] {
+        for bpm in [30, 60, 240] {
+            for rest in [0, SECOND] {
+                let (mut e, [_, second]) = two_bars(ticks);
+                e.execute("edit.move_clips", &json!({"clips": [second], "to": 5 * SECOND})).unwrap();
+                e.execute("event.tempo", &json!({"bpm": bpm, "at": SLOW})).unwrap();
+                e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+                let points = [(0, -5.0), (2 * SECOND - 1, -5.0), (2 * SECOND, -12.0), (3 * SECOND - 1, -12.0), (3 * SECOND, -20.0)];
+                for (at, db) in points {
+                    e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+                }
+                e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 2 * SECOND + rest})).unwrap();
+                e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+                let (clip, selection) = (clips(&e, SLOW)[0].range(), e.session().edit.selection);
+                let track = e.session().track_by_name("Keys").unwrap();
+                let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+                let at = |at: i64| volume.value_at(at, 0.0).round();
+                let case = format!("ticks: {ticks}, {bpm} bpm, rest: {rest}");
+                assert_eq!([at(clip.start), at(clip.end - 10)], [-5.0; 2], "{case}: the clip");
+                if rest > 0 {
+                    assert_eq!([at(clip.end + 10), at(selection.end - 1)], [-12.0; 2], "{case}: the rest");
+                }
+                assert_eq!([at(SLOW - 1), at(selection.end), at(selection.end + 2 * SECOND)], [-20.0; 3], "{case}: around it");
+            }
+        }
+    }
+}
+
+/// A copy that reaches a locked clip plays its own ride up to it, and the locked clip plays as before, also without a point of its own.
+#[test]
+fn a_copy_beside_a_locked_clip_changes_only_its_own_volume() {
+    for bpm in [60, 120] {
+        let (mut e, [first, _]) = two_bars(false);
+        e.execute("event.tempo", &json!({"bpm": bpm, "at": SLOW})).unwrap();
+        e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+        for (at, db) in [(0, -12.0), (2 * SECOND - 1, -3.0), (2 * SECOND, -20.0)] {
+            e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+        }
+        let held = SLOW + SECOND;
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": held, "length": SECOND})).unwrap();
+        e.execute("clip.edit_lock", &json!({"clips": [clips(&e, held)[0].id]})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": [first], "to": SLOW, "copy": true})).unwrap();
+        let track = e.session().track_by_name("Keys").unwrap();
+        let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+        let at = |at: i64| volume.value_at(at, 0.0).round();
+        // A second into the copy the ride is halfway up at 120 bpm, a quarter at 60.
+        let there = if bpm == 60 { -10.0 } else { -8.0 };
+        assert_eq!([at(SLOW), at(held - 1)], [-12.0, there], "{bpm} bpm: the copy, up to the locked clip");
+        assert_eq!([at(held), at(held + SECOND - 1)], [-20.0; 2], "{bpm} bpm: the locked clip");
+    }
+}
+
+/// Nudge doesn't close gaps, in Shuffle either, so the clip fits the tempo there as in the other modes.
+#[test]
+fn a_midi_clip_nudged_in_shuffle_keeps_its_notes_at_a_slower_tempo() {
+    let (mut e, [_, second]) = two_bars(false);
+    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    e.execute("edit.shift", &json!({"clips": [second], "by": 7 * SECOND})).unwrap();
+    let there = clips(&e, SLOW);
+    assert_eq!((there.len(), heard(&e, &there)), (1, 4));
+}
+
+/// Copies that reach a locked clip or end before it leave its volume alone, and bring along the ride that goes over both of them.
+#[test]
+fn two_copies_before_a_locked_clip_keep_their_ride_and_its_volume() {
+    for held in [3, 4, 6].map(|second| SLOW + second * SECOND) {
+        let (mut e, both) = two_bars(false);
+        e.execute("event.tempo", &json!({"bpm": 120, "at": SLOW})).unwrap();
+        e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+        for (at, db) in [(0, -12.0), (4 * SECOND - 1, -4.0), (4 * SECOND, -20.0)] {
+            e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+        }
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": held, "length": SECOND})).unwrap();
+        e.execute("clip.edit_lock", &json!({"clips": [clips(&e, held)[0].id]})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": both, "by": SLOW, "copy": true})).unwrap();
+        let track = e.session().track_by_name("Keys").unwrap();
+        let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+        let at = |second: i64| volume.value_at(SLOW + second * SECOND, 0.0).round();
+        assert_eq!([at(0), at(1), at(2)], [-12.0, -10.0, -8.0], "locked at {held}: the copies");
+        assert_eq!([held, held + SECOND - 1].map(|at| volume.value_at(at, 0.0).round()), [-20.0; 2], "locked at {held}: the locked clip");
+    }
+}
+
+/// A ramp over a tempo change, before the clip moves or after, still gives each note the volume it had: the lane ramps in
+/// samples, so the point where the tempo changes needs a value of its own.
+#[test]
+fn a_ramp_over_a_tempo_change_gives_the_notes_their_volumes_when_a_midi_clip_moves() {
+    let volume = |e: &Engine, at: i64| {
+        let track = e.session().track_by_name("Keys").unwrap();
+        track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap().value_at(at, 0.0)
+    };
+    // The volume under each of the four quarter notes of a clip.
+    let notes = |e: &Engine, c: &Clip| -> Vec<f32> {
+        let s = e.session();
+        let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        (0..4).map(|n| volume(e, s.tempo.tick_to_samples(base + n * 960, s.sample_rate))).collect()
+    };
+    // From where the clip is to where it goes: one that ends before the tempo change goes over it, and one that is over it goes
+    // away from it.
+    for (from, length, to) in [(0, 2 * SECOND, SLOW - SECOND), (SLOW - SECOND, 3 * SECOND, 20 * SECOND)] {
+        for how in ["move", "copy", "paste"] {
+            for ticks in [false, true] {
+                let (mut e, _) = two_bars(ticks);
+                e.execute("edit.clear", &json!({"clips": clips(&e, 0).iter().map(|c| c.id).collect::<Vec<_>>()})).unwrap();
+                e.execute("midi.new_clip", &json!({"track": "Keys", "start": from, "length": length})).unwrap();
+                let id = clips(&e, 0)[0].id;
+                for beat in 0..4 {
+                    e.execute("midi.note_add", &json!({"clip": id, "pitch": 60 + beat, "start_ticks": beat * 960, "length_ticks": 900})).unwrap();
+                }
+                let clip = clips(&e, 0)[0].clone();
+                e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+                for (at, db) in [(clip.start, 0.0), (clip.end() - 1, -12.0)] {
+                    e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+                }
+                let was = notes(&e, &clip);
+                match how {
+                    "paste" => {
+                        e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": clip.start, "end": clip.end()})).unwrap();
+                        e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": to})).unwrap();
+                    }
+                    _ => {
+                        e.execute("edit.move_clips", &json!({"clips": [id], "to": to, "copy": how == "copy"})).unwrap();
+                    }
+                }
+                let there = clips(&e, to - SECOND).into_iter().find(|c| c.start >= to - 1).unwrap();
+                let now = notes(&e, &there);
+                let case = format!("{how}, ticks: {ticks}, from {from} to {to}");
+                assert!(now.iter().zip(&was).all(|(a, b)| (a - b).abs() < 0.1), "{case}: {now:?} was {was:?}");
+            }
+        }
+    }
+}
+
+/// A clip moved to a faster tempo and back is as long as it was, and leaves the clip that touched it alone: its end was rounded
+/// to a sample over there, which is more than a sample at the slower tempo.
+#[test]
+fn a_midi_clip_moved_to_a_faster_tempo_and_back_does_not_cut_the_clip_it_touched() {
+    for bpm in 130..=300 {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": false})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 60, "at": 0})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": bpm, "at": 40 * SECOND})).unwrap();
+        // One bar at 60 bpm, and a clip right behind it.
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 4 * SECOND})).unwrap();
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": 4 * SECOND, "length": SECOND})).unwrap();
+        let before = clips(&e, 0);
+        e.execute("edit.move_clips", &json!({"clips": [before[0].id], "to": 40 * SECOND})).unwrap();
+        e.execute("edit.move_clips", &json!({"clips": [before[0].id], "to": 0})).unwrap();
+        assert_eq!(clips(&e, 0), before, "{bpm} bpm");
+    }
+}
+
+/// The End typed into the Spot dialog is where a MIDI clip ends, whatever the tempo is where it lands.
+#[test]
+fn a_midi_clip_ends_where_it_was_asked_to_at_another_tempo() {
+    for ticks in [false, true] {
+        for end in [SLOW + 3 * SECOND, SLOW + 4 * SECOND + 7, 9 * SECOND] {
+            let (mut e, [first, _]) = two_bars(ticks);
+            let id = serde_json::from_value::<ClipId>(first.clone()).unwrap();
+            let by = soundcraft_engine::edit::delta_for_end_at(e.session(), &[id], &[], None, end).unwrap();
+            e.execute("edit.move_clips", &json!({"clips": [first], "by": by})).unwrap();
+            let moved = e.session().find_clip(id).unwrap().1.clone();
+            assert!(moved.end() <= end && end - moved.end() <= 1, "ticks: {ticks}: it ends at {} and not at {end}", moved.end());
+            assert_eq!(heard(&e, &[moved]), 4, "ticks: {ticks}");
+        }
+    }
+}
+
+/// Clips on bars and beats that touch still do at another tempo, wherever their edges were rounded to samples, and the ride of
+/// the first one still gets to its last value.
+#[test]
+fn touching_midi_clips_still_touch_at_a_slower_tempo_on_a_bars_and_beats_track() {
+    for how in ["move", "copy", "paste"] {
+        for bpm in 90..=200 {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+            e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": true})).unwrap();
+            e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+            e.execute("event.tempo", &json!({"bpm": bpm, "at": 0})).unwrap();
+            let bar = |e: &Engine, n: i64| e.session().tempo.tick_to_samples(n * 3840, e.session().sample_rate);
+            let slow = bar(&e, 8);
+            e.execute("event.tempo", &json!({"bpm": 60, "at": slow})).unwrap();
+            let edges = [1, 2, 3].map(|n| bar(&e, n));
+            for (start, end) in [(edges[0], edges[1]), (edges[1], edges[2])] {
+                e.execute("midi.new_clip", &json!({"track": "Keys", "start": start, "end": end})).unwrap();
+            }
+            for (at, db) in [(edges[0], 0.0), (edges[1] - 1, -12.0), (edges[1], -24.0)] {
+                e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+            }
+            let to = bar(&e, 9);
+            if how == "paste" {
+                e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": edges[0], "end": edges[2]})).unwrap();
+                e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": to})).unwrap();
+            } else {
+                let ids: Vec<ClipId> = clips(&e, 0).iter().map(|c| c.id).collect();
+                e.execute("edit.move_clips", &json!({"clips": ids, "to": to, "copy": how == "copy"})).unwrap();
+            }
+            let there = clips(&e, slow);
+            assert_eq!(there[0].end(), there[1].start, "{how}, {bpm} bpm");
+            let track = e.session().track_by_name("Keys").unwrap();
+            let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+            assert_eq!(volume.value_at(there[0].end() - 10, 0.0).round(), -12.0, "{how}, {bpm} bpm: the end of the ride");
+        }
+    }
+}

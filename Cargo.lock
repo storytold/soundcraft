@@ -6856,6 +6856,7 @@ dependencies = [
 name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
+ "coreaudio-rs",
  "cpal",
  "craft-audio",
  "log",
@@ -6868,6 +6869,7 @@ dependencies = [
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "web-time",
 ]
 
 [[package]]

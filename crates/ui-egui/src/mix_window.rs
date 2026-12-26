@@ -12,6 +12,7 @@ use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 pub(crate) mod drop_notice;
+mod find;
 mod insert_drag;
 mod instrument_drag;
 mod modifiers;
@@ -23,6 +24,7 @@ mod send_drag;
 mod sends;
 mod slots;
 
+pub(crate) use find::{MixFind, command as find_command, heading as find_heading};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
@@ -59,24 +61,47 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
 /// be seen at once, e.g. one per monitor. Closing that window brings Mix back into the main one.
-/// Backends without multiple windows show it as a floating egui window instead.
+/// Keys pressed in it run the shortcuts as those of the main window do. Backends without multiple
+/// windows show it as a floating egui window instead, whose keys are the main window's.
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
     let id = separate_viewport();
+    // A modal dialog in the main window holds back the shortcuts here too (`shortcuts::handle` knows only
+    // SoundCraft's own dialogs).
+    let held = app.ui.show_search || crate::framework::modal_open(ctx);
     ctx.show_viewport_immediate(id, builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
-        // Embedded viewports share the root pass, which already dispatched clipboard chords.
+        // Whether a dialog was open before. While this window has the keyboard, that is as of its last pass: the
+        // macOS menu bar runs its items before the windows draw.
+        let seen = egui::Id::unique("mix_dialog_seen");
+        let keyboard = ui.ctx().viewport_id() == id && ui.input(|i| i.viewport().focused) == Some(true);
+        let last_pass = keyboard.then(|| ui.data(|d| d.get_temp::<bool>(seen))).flatten();
+        let dialog = last_pass.unwrap_or_else(|| dialog_in_main(app));
+        // Embedded viewports share the root pass, which already dispatched clipboard chords and shortcuts.
         // Only a native viewport has its own event stream and needs its own conversion.
         if class != egui::ViewportClass::EmbeddedWindow {
             crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
-        }
-        if std::mem::take(&mut app.focus_mix) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            // The main window's pass saw only its own pointer. A fader held here is held too: it stays one undo
+            // step and writes automation.
+            app.pointer_down |= ui.ctx().input(|i| i.pointer.any_down());
+            app.end_step_at_new_gesture(ui.ctx());
+            // After the pointer, as in the main window: a key pressed with a fader held finds it held, and one
+            // pressed with a new press makes a step of its own.
+            if !held {
+                crate::shortcuts::handle(app, ui.ctx());
+            }
         }
         show(app, ui);
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
+        // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
+        let dialog_now = dialog_in_main(app);
+        if !dialog && dialog_now {
+            bring_forward(app, crate::MainWindow::Edit);
+        }
+        ui.data_mut(|d| d.insert_temp(seen, dialog_now));
+        come_forward(app, ui.ctx());
         // Embedded Mix shares the root pass and its floating controls. Only a native Mix
         // viewport has its own accessibility tree and needs to flush here.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
@@ -94,9 +119,65 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     });
 }
 
+/// Whether one of the dialogs that open in the main window is up, also one that floats there.
+fn dialog_in_main(app: &SoundApp) -> bool {
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || app.ui.show_shortcuts
+}
+
 /// The Mix window's own native window, while Mix is in a separate window.
 pub(crate) fn separate_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("soundcraft.mix")
+}
+
+/// Whether the pass under way is that of a Mix window of its own: a key pressed in it is Mix's.
+pub(crate) fn pass_is_separate(app: &SoundApp) -> bool {
+    app.docking_context.as_ref().is_some_and(|ctx| ctx.viewport_id() == separate_viewport())
+}
+
+/// Whether Mix is in front: on screen in the main window or, in a window of its own, the one with the keyboard.
+pub(crate) fn in_front(app: &SoundApp) -> bool {
+    if !app.ui.mix_separate {
+        return app.ui.window == crate::MainWindow::Mix;
+    }
+    if let Some(next) = &app.forward {
+        return next.window == crate::MainWindow::Mix;
+    }
+    let focused = |window| app.docking_context.as_ref().and_then(|ctx| ctx.input_for(window, |i| i.viewport().focused)) == Some(true);
+    pass_is_separate(app) || (focused(separate_viewport()) && !focused(egui::ViewportId::ROOT))
+}
+
+/// A window on its way to the front, see [`bring_forward`].
+pub(crate) struct Forward {
+    window: crate::MainWindow,
+    /// The keys pressed in the pass that asked, and the window they were pressed in.
+    keys: Vec<egui::Key>,
+    pressed_in: egui::ViewportId,
+}
+
+/// Brings the Edit or the Mix window to the front, when Mix has a window of its own. Asked for with a key, it comes
+/// once the key is up: the OS sends the auto-repeats of a held key to the window in front, which takes the first for
+/// a new press, so a held Mix/Edit key would switch back and forth.
+pub(crate) fn bring_forward(app: &mut SoundApp, window: crate::MainWindow) {
+    let pressed = |event: &egui::Event| match event {
+        egui::Event::Key { key, pressed: true, .. } => Some(*key),
+        _ => None,
+    };
+    let ctx = app.docking_context.as_ref();
+    let keys = ctx.map_or_else(Vec::new, |ctx| ctx.input(|i| i.events.iter().filter_map(pressed).collect()));
+    let pressed_in = ctx.map_or(egui::ViewportId::ROOT, egui::Context::viewport_id);
+    app.forward = app.ui.mix_separate.then_some(Forward { window, keys, pressed_in });
+}
+
+/// Gives the keyboard to the window [`bring_forward`] asked for, unless its key is still down. Called in the Mix
+/// window's pass. Who leaves the window with the key down, for another program say, stays where they went.
+fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
+    let key_up = |next: &mut Forward| !ctx.input_for(next.pressed_in, |i| next.keys.iter().any(|key| i.key_down(*key)));
+    let Some(next) = app.forward.take_if(key_up) else { return };
+    if !next.keys.is_empty() && ctx.input_for(next.pressed_in, |i| i.viewport().focused) == Some(false) {
+        return;
+    }
+    let to = if next.window == crate::MainWindow::Mix { ctx.viewport_id() } else { egui::ViewportId::ROOT };
+    ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
 }
 
 /// The separate Mix window was closed: Mix goes back into the main window.
@@ -179,12 +260,12 @@ fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
     chain
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each folder's own strip
+/// Draw the horizontal Mix window strips for visible non-video tracks, or those of them it keeps, with a frame round each folder's own strip
 /// and its members (a closed or empty folder's frame holds only its strip), scroll one requested strip into view and open New Tracks when the space past the last strip is
 /// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
+    let ids = find::update(app, ui.ctx());
     let s = app.engine.session();
-    let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
     let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
     let folders: Vec<bool> = ids.iter().map(|id| s.track(*id).is_some_and(Track::is_folder)).collect();
     // A cyclic chain is cut at 64 links by `enclosing_folders`, so a hostile file can't make this unbounded. A
@@ -1607,12 +1688,19 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         ui.painter().rect_stroke(nr, CornerRadius::same(2), Stroke::new(FOCUS_RING_W, ring), StrokeKind::Inside);
     }
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
+        // Shift adds only strips on screen, not ones Find or Spill left out between them.
+        let shown = find::shown(app.engine.session(), &app.mix_find);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| shown.contains(&t.id));
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
-    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    nresp.context_menu(|ui| {
+        find::spill_item(app, ui, id);
+        let session = app.engine.session();
+        let selected = find::in_reach(session, &app.mix_find, session.edit.selected_tracks.clone());
+        crate::edit_window::track_context_menu_among(app, ui, id, nresp.id, &selected);
+    });
     // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
     crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));
@@ -1720,7 +1808,7 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
     let resp = ui.interact(br, ui.scope_id().with(("folder_toggle", track.id.0)), Sense::click());
     let name = if open { crate::localized_format!("{} folder, open", track.name) } else { crate::localized_format!("{} folder, closed", track.name) };
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
-    crate::widgets::key(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
+    crate::widgets::key_unfocused(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
     disclosure(ui.painter(), br.center(), open, t.text);
     // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour: from the whole
     // of the strip's body, its lighter top as well as its foot, as the body is a gradient between them.
