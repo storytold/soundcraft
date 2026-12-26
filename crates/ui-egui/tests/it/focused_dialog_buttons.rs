@@ -10,7 +10,7 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, po
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_model::GroupId;
-use soundcraft_ui_egui::dialogs::{Dialog, ask_to_save};
+use soundcraft_ui_egui::dialogs::{Dialog, LoopBy, ask_to_save};
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
@@ -375,6 +375,51 @@ fn enter_on_a_focused_combo_box_opens_it_and_keeps_the_dialog_open() {
     enter_on_widget(&mut h, Role::ComboBox, "Timecode Rate");
     assert_eq!(h.state().dialogs.open_name(), Some("session"));
     assert!(h.query_by_label("47.952").is_some(), "the Timecode Rate list is open");
+}
+
+/// A dialog that starts on Cancel stays open through the repeats of an Enter still held from what opened it, or from its
+/// text field; a new press answers it.
+fn a_held_enter_leaves_it_open(app: &mut SoundApp, name: &str) {
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    run_frame(&ctx, app, vec![enter_key(false)]);
+    for _ in 0..3 {
+        run_frame(&ctx, app, vec![enter_key(true)]);
+    }
+    assert_eq!(app.dialogs.open_name(), Some(name), "the held Enter's repeats don't press Cancel");
+    run_frame(&ctx, app, vec![enter_up()]);
+    run_frame(&ctx, app, vec![enter_key(false)]);
+    assert_eq!(app.dialogs.open_name(), None, "a new press of Enter presses Cancel");
+}
+
+#[test]
+fn a_held_enter_leaves_dialogs_that_start_on_cancel_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("session.save_as", json!({"path": dir.path().join("Song.scraft")})).unwrap();
+    app.run("track.new", json!({"kind": "audio"})).unwrap();
+    let tracks = app.engine.session().tracks.len();
+
+    menus::invoke_menu(&mut app, "session.revert", "File > Revert to Saved...");
+    a_held_enter_leaves_it_open(&mut app, "save_changes");
+    assert_eq!(app.engine.session().tracks.len(), tracks, "and keeps the changes");
+
+    // A mix that would replace a file.
+    let mix = dir.path().join("Mix.wav");
+    std::fs::write(&mix, "an older mix").unwrap();
+    menus::invoke_menu(&mut app, "file.bounce_mix", "File > Bounce Mix...");
+    let Some(Dialog::Bounce { path, .. }) = &mut app.dialogs.open else { panic!("Bounce Mix is open") };
+    *path = mix.to_string_lossy().into_owned();
+    a_held_enter_leaves_it_open(&mut app, "bounce");
+    assert_eq!(std::fs::read(&mix).unwrap(), b"an older mix");
+
+    // A length that can't be used greys OK out, so Cancel has the focus.
+    let clip = app.engine.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id;
+    app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    menus::invoke_menu(&mut app, "clip.loop", "Clip > Loop...");
+    let Some(Dialog::Loop { by, length, .. }) = &mut app.dialogs.open else { panic!("Clip Looping is open") };
+    (*by, *length) = (LoopBy::Length, "no length".into());
+    a_held_enter_leaves_it_open(&mut app, "clip_looping");
 }
 
 /// Only the Delete Track question ignores a held Enter on its focused OK (#1978). Every other dialog's OK, such as

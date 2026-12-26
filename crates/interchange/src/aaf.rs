@@ -88,11 +88,15 @@ const CLASS_SOURCE_CLIP: &str = "0d010101-0101-1100-060e-2b3402060101";
 const CLASS_FILLER: &str = "0d010101-0101-0900-060e-2b3402060101";
 const CLASS_TIMECODE: &str = "0d010101-0101-1400-060e-2b3402060101";
 const CLASS_TRANSITION: &str = "0d010101-0101-1700-060e-2b3402060101";
+const CLASS_OPERATION_GROUP: &str = "0d010101-0101-0a00-060e-2b3402060101";
 const CLASS_WAVE_DESCRIPTOR: &str = "0d010101-0101-2c00-060e-2b3402060101";
 
 const PID_HEADER: u16 = 0x0002;
 const PID_COMPONENT_DATADEF: u16 = 0x0201;
 const PID_COMPONENT_LENGTH: u16 = 0x0202;
+const PID_OPERATION: u16 = 0x0B01;
+const PID_OPERATION_INPUTS: u16 = 0x0B02;
+const PID_OPERATION_PARAMETERS: u16 = 0x0B03;
 const PID_SEQUENCE_COMPONENTS: u16 = 0x1001;
 const PID_SOURCE_ID: u16 = 0x1101;
 const PID_SOURCE_SLOT_ID: u16 = 0x1102;
@@ -117,6 +121,13 @@ const PID_SLOT_SEGMENT: u16 = 0x4803;
 const PID_SLOT_PHYSICAL: u16 = 0x4804;
 const PID_SLOT_EDIT_RATE: u16 = 0x4B01;
 const PID_SLOT_ORIGIN: u16 = 0x4B02;
+const PID_VARYING_POINTS: u16 = 0x4E02;
+
+/// The Mono Audio Gain operation (9d2ea894-0968-11d3-8a38-0050040ef7d2), as a weak reference
+/// names it.
+const MONO_AUDIO_GAIN: [u8; 16] = [0x94, 0xa8, 0x2e, 0x9d, 0x68, 0x09, 0xd3, 0x11, 0x8a, 0x38, 0x00, 0x50, 0x04, 0x0e, 0xf7, 0xd2];
+/// A timecode slot clocked at least this fast is clocked in samples, not frames.
+const SLOWEST_SAMPLE_CLOCK: i128 = 8000;
 
 const SF_DATA: u16 = 0x82;
 const SF_STRONG_REF: u16 = 0x22;
@@ -172,7 +183,7 @@ const CLASS_NAMES: &[(&str, &str)] = &[
     (CLASS_TIMECODE, "Timecode"),
     (CLASS_TRANSITION, "Transition"),
     (CLASS_WAVE_DESCRIPTOR, "WAVEDescriptor"),
-    ("0d010101-0101-0a00-060e-2b3402060101", "OperationGroup"),
+    (CLASS_OPERATION_GROUP, "OperationGroup"),
     ("0d010101-0101-0e00-060e-2b3402060101", "Selector"),
     ("0d010101-0101-0b00-060e-2b3402060101", "NestedScope"),
     ("0d010101-0101-0d00-060e-2b3402060101", "ScopeReference"),
@@ -513,6 +524,14 @@ impl<F: Read + Seek> Store<F> {
         Ok(objects)
     }
 
+    /// How many objects a strong reference vector holds, without reading them; `None` when the
+    /// property is absent.
+    fn vector_len(&mut self, parent: &Obj, pid: u16, what: &str) -> Result<Option<usize>> {
+        let Some(name) = Self::reference(parent, pid, SF_STRONG_VECTOR) else { return Ok(None) };
+        let index = self.stream(&Self::child_path(parent, &format!("{name} index")))?.ok_or_else(|| fail(format!("missing {what} index")))?;
+        Ok(Some(read_u32(&index, 0)? as usize))
+    }
+
     /// Strong reference set: (key bytes, child storage path) in stored order.
     fn set_entries(&mut self, parent: &Obj, pid: u16, what: &str) -> Result<Vec<(Vec<u8>, String)>> {
         let Some(name) = Self::reference(parent, pid, SF_STRONG_SET) else { return Ok(Vec::new()) };
@@ -571,6 +590,16 @@ impl<F: Read + Seek> Store<F> {
 
 // ---------------------------------------------------------------------------------------------
 // Plan construction (same rules and messages as the original pyaaf2 adapter).
+
+/// The identifier a weak reference property names (a definition's AUID), if `pid` is one.
+fn weak_key(obj: &Obj, pid: u16) -> Option<&[u8]> {
+    let (form, d) = obj.props.get(&pid)?;
+    if *form != SF_WEAK_REF {
+        return None;
+    }
+    let size = usize::from(*d.get(4)?);
+    d.get(5..5 + size)
+}
 
 fn rate(slot: &Obj) -> Result<Q> {
     if !slot.is(CLASS_TIMELINE_SLOT) || slot.i64(PID_SLOT_ORIGIN, "slot Origin")? != 0 {
@@ -740,12 +769,51 @@ impl<F: Read + Seek> Builder<'_, F> {
         if offset.lt(Q::int(0)) || slot_end.lt(window_end) {
             return Err(fail(format!("SourceClip exceeds master slot: {}", name.unwrap_or_default())));
         }
-        let segment = self.store.strong(&slot, PID_SLOT_SEGMENT, "slot Segment")?;
+        let mut segment = self.store.strong(&slot, PID_SLOT_SEGMENT, "slot Segment")?;
+        // Logic Pro stores a master's one clip as a Sequence, between two empty Fillers.
+        if segment.is(CLASS_SEQUENCE) {
+            let mut clips = Vec::new();
+            for part in self.store.vector(&segment, PID_SEQUENCE_COMPONENTS, "sequence components", true)? {
+                if !(part.is(CLASS_FILLER) && part.length()? == 0) {
+                    clips.push(part);
+                }
+            }
+            if clips.len() == 1 {
+                segment = clips.remove(0);
+            }
+        }
         if !segment.is(CLASS_SOURCE_CLIP) {
             return Err(fail(format!("Unsupported master segment: {}", segment.kind())));
         }
         seen.push((key_urn, slot_id));
         self.resolve(&segment, rr, offset, seen)
+    }
+
+    /// The clip of an edit. Logic Pro wraps every edit in a Mono Audio Gain effect on the one
+    /// clip; that clip is returned, with whether the effect sets a level (a value, or an envelope
+    /// with points), which is not transferred. Any other effect is refused, as before.
+    fn through_gain(&mut self, item: Obj, track: &str) -> Result<(Obj, bool)> {
+        if !item.is(CLASS_OPERATION_GROUP) {
+            return Ok((item, false));
+        }
+        let refused = || fail(format!("Unsupported component in {track}: {}", item.kind()));
+        if weak_key(&item, PID_OPERATION) != Some(MONO_AUDIO_GAIN.as_slice()) {
+            return Err(refused());
+        }
+        let mut inputs = self.store.vector(&item, PID_OPERATION_INPUTS, "operation inputs", true)?;
+        if inputs.len() != 1 {
+            return Err(refused());
+        }
+        let clip = inputs.remove(0);
+        if !clip.is(CLASS_SOURCE_CLIP) || clip.length()? != item.length()? {
+            return Err(refused());
+        }
+        let mut level = false;
+        for parameter in self.store.set(&item, PID_OPERATION_PARAMETERS, "operation parameters")? {
+            // An envelope without points is no level at all; a constant has no point list.
+            level |= self.store.vector_len(&parameter, PID_VARYING_POINTS, "control points")? != Some(0);
+        }
+        Ok((clip, level))
     }
 
     fn file_source(&mut self, mob: &Obj, slot: &Obj, desc: &Obj, key: String, offset: Q) -> Result<(String, Q)> {
@@ -871,6 +939,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     let mut frame_rate = None;
     let mut timecode_start = Rational(0, 1);
     let mut count = 0usize;
+    let mut levels = 0usize;
     let slots = b.store.vector(&comp, PID_MOB_SLOTS, "composition slots", true)?;
     for slot in slots {
         if plan_tracks.len() >= MAX_ITEMS {
@@ -885,15 +954,26 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
             }
             let fps = u16::from_le_bytes(seg.bytes::<2>(PID_TIMECODE_FPS, "Timecode FPS")?);
             let drop = seg.bytes::<1>(PID_TIMECODE_DROP, "Timecode Drop")?[0] != 0;
-            if rr.round_half_even() != i128::from(fps) {
+            let tc_rate = if rr.round_half_even() == i128::from(fps) {
+                rr
+            } else if rr.d == 1 && rr.n >= SLOWEST_SAMPLE_CLOCK {
+                // Logic Pro clocks the timecode slot in samples: the rate is the Timecode's own,
+                // and its start, below, is still in the slot's units.
+                b.warnings.push(format!(
+                    "Timecode is clocked in samples: its rate is read as {fps} fps{}, so a pulled-down rate (23.976 for 24) is not told apart.",
+                    if drop { " drop-frame" } else { "" }
+                ));
+                if drop && matches!(fps, 30 | 60) { Q::new(i128::from(fps) * 1000, 1001)? } else { Q::int(i64::from(fps)) }
+            } else {
                 return Err(fail("Timecode FPS disagrees with edit rate"));
-            }
-            frame_rate = Some(TimecodeRate { rate: rr.plan()?, drop });
+            };
+            frame_rate = Some(TimecodeRate { rate: tc_rate.plan()?, drop });
             timecode_start = Q::int(seg.i64(PID_TIMECODE_START, "Timecode Start")?).div(rr)?.plan()?;
             continue;
         }
         let kind = b.store.media_kind(&b.root, &seg)?;
-        if kind.as_deref() != Some("Sound") {
+        // "LegacySound" is the older definition of the same thing; Logic Pro writes it.
+        if !matches!(kind.as_deref(), Some("Sound" | "LegacySound")) {
             b.warnings.push(format!("Skipped non-audio slot {slot_id}: {}", kind.as_deref().unwrap_or("None")));
             continue;
         }
@@ -924,6 +1004,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 cursor = cursor.checked_add(len).ok_or_else(|| fail("length overflow"))?;
                 continue;
             }
+            let (item, level) = b.through_gain(item, &name)?;
             if !item.is(CLASS_SOURCE_CLIP) {
                 return Err(fail(format!("Unsupported component in {name}: {}", item.kind())));
             }
@@ -933,6 +1014,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 cursor = cursor.checked_add(len).ok_or_else(|| fail("length overflow"))?;
                 continue;
             }
+            levels += usize::from(level);
             let source = b.sources.iter().find(|s| s.key == sid).ok_or_else(|| fail("source missing"))?;
             if !formats.contains(&source.channels) {
                 formats.push(source.channels);
@@ -969,6 +1051,11 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         };
         plan_tracks.push(ImportTrack { name, channels, clips });
     }
+    if levels > 0 {
+        b.warnings.push(format!(
+            "Clip levels are not transferred: {levels} edit(s) carry a level or a level envelope (Logic Pro writes volume automation this way) and play at their source level."
+        ));
+    }
     for m in &b.missing {
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
     }
@@ -986,7 +1073,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     }
     Ok(Plan {
         schema_version: 1,
-        name: comp.string(PID_MOB_NAME).unwrap_or_else(|| options.default_name.to_string()),
+        name: comp.string(PID_MOB_NAME).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| options.default_name.to_string()),
         sample_rate: *sample_rate,
         timecode_start,
         frame_rate,
@@ -1122,7 +1209,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     };
     Ok(Plan {
         schema_version: 1,
-        name: cut.name.unwrap_or_else(|| options.default_name.into()),
+        name: cut.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| options.default_name.into()),
         sample_rate,
         timecode_start,
         frame_rate,

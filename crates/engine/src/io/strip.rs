@@ -125,7 +125,14 @@ pub fn strip_silence(
     cut_points.push(r.end);
     let old: std::collections::HashSet<_> = s.track(t).map(|x| x.clips().iter().map(|c| c.id).collect()).unwrap_or_default();
     crate::edit::separate_at_points(s, t, &cut_points);
+    let ids = |s: &Session| s.track(t).map(|x| x.clips().iter().map(|c| c.id).collect::<std::collections::HashSet<_>>()).unwrap_or_default();
+    let pieces = ids(s);
     let kept = strip_pieces(s, t, r, &keep, mode);
+    // The tempo that a piece got when it was cut off goes with it.
+    let left = ids(s);
+    for id in pieces.iter().filter(|id| !left.contains(id) && !old.contains(id)) {
+        s.edit.values.remove(&format!("clip.bpm.{}", id.0));
+    }
     crate::edit::auto_name_new_clips(s, t, &old, |c| !(named && c.is_audio() && c.start >= r.start && c.end() <= r.end));
     Ok(kept)
 }

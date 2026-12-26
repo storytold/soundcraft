@@ -19,7 +19,7 @@ pub(crate) mod list_focus;
 mod memory;
 mod plugin_view;
 mod plugins;
-pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset_as};
+pub(crate) use plugins::{preset_dir, preset_file, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name};
 mod step_grid;
 pub(crate) use step_grid::{VELOCITY_GESTURE, has_keyboard as step_grid_has_keyboard};
 mod tracks;
@@ -36,6 +36,7 @@ pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
+pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 
 pub mod extra_windows;
 pub mod impulse_window;
@@ -45,6 +46,7 @@ pub mod sampler_window;
 pub mod score_editor;
 pub mod video_window;
 pub mod windows;
+pub mod workspace;
 
 fn panel_header(ui: &mut Ui, title: &str) {
     panel_header_before(ui, title, f32::INFINITY);

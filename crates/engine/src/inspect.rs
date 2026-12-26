@@ -74,7 +74,7 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
 pub fn session(e: &Engine, full: bool) -> Value {
     let s = e.session();
     json!({
-        "name": s.name, "path": e.path, "dirty": e.is_dirty(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
+        "name": s.name, "path": e.path, "dirty": e.is_dirty(), "autosave_error": e.recovery.error(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
         "frame_rate": s.frame_rate.label(), "tempo": s.tempo.tempos(), "meter": s.tempo.meters(), "main_format": s.main_format().label(),
         "trim_coalesce": crate::cmd::trim_policy_name(s),
         "length_samples": s.content_end(), "comments": s.comments,

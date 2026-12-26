@@ -1,7 +1,7 @@
 use super::module::tuid_bytes;
 use super::{
-    Arc, AtomicBool, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IConnectionPointTrait, IHostApplicationTrait,
-    Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
+    Arc, AtomicBool, AtomicU32, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IConnectionPointTrait,
+    IHostApplicationTrait, Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
 };
 use std::collections::VecDeque;
 
@@ -11,7 +11,8 @@ use std::collections::VecDeque;
 /// (`IComponentHandler`: parameter edits made in the plugin's editor are queued for the UI, which
 /// writes them into the session, from where they reach the processor).
 pub(crate) struct HostContext {
-    pub latency_changed: AtomicBool,
+    /// The latency the plugin last gave. The audio thread takes it from here instead of asking.
+    pub latency: AtomicU32,
     pub restart_requested: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
@@ -19,11 +20,7 @@ pub(crate) struct HostContext {
 
 impl Default for HostContext {
     fn default() -> Self {
-        HostContext {
-            latency_changed: AtomicBool::new(false),
-            restart_requested: AtomicBool::new(false),
-            edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
-        }
+        HostContext { latency: AtomicU32::new(0), restart_requested: AtomicBool::new(false), edits: Mutex::new(Vec::with_capacity(EDIT_CAP)) }
     }
 }
 
@@ -101,10 +98,9 @@ impl IComponentHandlerTrait for HostContext {
     unsafe fn endEdit(&self, _id: sv::ParamID) -> sb::tresult {
         sb::kResultOk
     }
-    unsafe fn restartComponent(&self, flags: sb::int32) -> sb::tresult {
-        if flags as u32 & sv::RestartFlags_::kLatencyChanged as u32 != 0 {
-            self.latency_changed.store(true, Ordering::Relaxed);
-        }
+    /// `kLatencyChanged` needs nothing here: every `idle` asks for the latency, since some plugins
+    /// announce a new one late or never.
+    unsafe fn restartComponent(&self, _flags: sb::int32) -> sb::tresult {
         self.restart_requested.store(true, Ordering::Relaxed);
         sb::kResultOk
     }

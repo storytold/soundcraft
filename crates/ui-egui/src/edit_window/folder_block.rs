@@ -113,8 +113,9 @@ fn hit(s: &Session, track: &Track, tl: Rect, lane: Rect, p: Pos2) -> Option<(eng
     })
 }
 
-/// Runs a closed folder's lane where the pointer is on a block. False leaves the press to the lane.
-pub(super) fn interaction(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, track: &Track, lane: Rect, tl: Rect) -> bool {
+/// Runs a closed folder's lane where the pointer is on a block. False leaves the press to the lane. When a drag starts,
+/// `lane` and `s` are in the view of its press.
+pub(super) fn interaction(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, track: &Track, lane: Rect, tl: Rect, s: &Session) -> bool {
     if let Some(Gesture::Block(d)) = app.gesture.as_ref().filter(|g| matches!(g, Gesture::Block(d) if d.folder == track.id)) {
         ui.ctx().set_cursor_icon(match d.part {
             Part::Body if d.copy => egui::CursorIcon::Copy,
@@ -130,28 +131,27 @@ pub(super) fn interaction(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, tr
         return false;
     }
     let origin = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).unwrap_or(p) } else { p };
-    let s = app.engine.session_arc();
-    let Some((block, part)) = hit(&s, track, tl, lane, origin) else { return false };
+    let Some((block, part)) = hit(s, track, tl, lane, origin) else { return false };
     if resp.hovered() && app.gesture.is_none() {
         ui.ctx().set_cursor_icon(if part == Part::Body { egui::CursorIcon::Grab } else { egui::CursorIcon::ResizeHorizontal });
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
-        outline(&painter, block_rect(&s, tl, lane, block.range));
+        outline(&painter, block_rect(s, tl, lane, block.range));
     }
     if resp.drag_started() {
         let refusal = match part {
-            Part::Body => engine::move_refusal(&s, &block),
-            Part::Start => engine::trimmed(&s, &block, true, block.range.start).err(),
-            Part::End => engine::trimmed(&s, &block, false, block.range.end).err(),
+            Part::Body => engine::move_refusal(s, &block),
+            Part::Start => engine::trimmed(s, &block, true, block.range.start).err(),
+            Part::End => engine::trimmed(s, &block, false, block.range.end).err(),
         };
         if let Some(why) = refusal {
             refuse_drop(app, crate::localization::error_text(why));
         } else {
-            let (clips, grab_at) = (places(&s, &block), sample_at(&s, tl, origin.x).max(0));
+            let (clips, grab_at) = (places(s, &block), sample_at(s, tl, origin.x).max(0));
             app.gesture = Some(Gesture::Block(BlockDrag { folder: track.id, block, clips, part, grab_at, by: 0, copy: false }));
             ui.ctx().request_repaint();
         }
     } else if resp.clicked() && matches!(s.edit.tool, Tool::Smart | Tool::Trim) {
-        place_insertion(app, ui, &s, track.id, sample_at(&s, tl, p.x).max(0), mods.shift);
+        place_insertion(app, ui, s, track.id, sample_at(s, tl, p.x).max(0), mods.shift);
     }
     true
 }
