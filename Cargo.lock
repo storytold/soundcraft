@@ -388,7 +388,6 @@ dependencies = [
 [[package]]
 name = "asio-sys"
 version = "0.4.0"
-source = "git+https://github.com/storytold/cpal?rev=46a1628163deed5c3304e042897cf061df6e6ab1#46a1628163deed5c3304e042897cf061df6e6ab1"
 dependencies = [
  "bindgen",
  "cc",

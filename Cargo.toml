@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
+exclude = ["vendor"]
 default-members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
@@ -152,6 +153,11 @@ codegen-units = 16
 debug = 0
 
 # Keep the complete egui family and native event bridge on reviewed fork commits.
+# cpal's ASIO bindings, with one change: they also build with Steinberg's ASIO SDK 2.3.5, which their build downloads since
+# 10 December 2026 (RustAudio/cpal#1468). To be dropped once cpal has it.
+[patch."https://github.com/storytold/cpal"]
+asio-sys = { path = "vendor/asio-sys" }
+
 [patch.crates-io]
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
