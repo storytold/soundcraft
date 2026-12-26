@@ -282,7 +282,7 @@ fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::io::validate_allocation(std::path::Path::new(&path))?;
             // A confined command can delegate recording to a later desktop action.
             // Bind its checked path now so Save As cannot rebase that authority.
-            if crate::file_access::current().is_some() {
+            if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
                 let base = e.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).unwrap_or(std::path::Path::new("."));
                 let dest = base.join(&path);
                 // Older sessions trimmed at 200 characters. Refuse an ambiguous

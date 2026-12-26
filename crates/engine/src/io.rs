@@ -4426,6 +4426,11 @@ pub fn bind_take_destinations(e: &mut Engine, takes: &[Take], unsaved_dir: &Path
     e.take_destinations = destinations;
 }
 
+/// Whether cancellation must reserve the captured names until the plan is retired.
+pub fn has_allocated_takes(e: &Engine) -> bool {
+    e.take_destinations.custom()
+}
+
 /// The writer may recreate ordinary folders only if the whole pass is local.
 pub fn may_create_take_folder(e: &Engine, id: TrackId) -> bool {
     !allocation(e.session(), id).is_some_and(|p| p.is_absolute())

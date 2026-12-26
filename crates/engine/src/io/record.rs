@@ -470,7 +470,7 @@ fn add_recording_in(
         let kept_without_offset = kept_without_offset && all_read && e.session().track(tid).is_some();
         let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, shift, pass, punch, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
-        if (managed || allocated) && failed && linked && !deleted && (pass.is_none() || clips.is_empty()) {
+        if (managed || allocated || temporary) && failed && linked && !deleted && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);
         }
         for (path, error) in problems.into_iter().chain(placing) {
@@ -1044,6 +1044,28 @@ mod record_tests {
             assert!(super::super::open_session(&mut saved, &song).unwrap().is_empty());
             assert_eq!(saved.session().sources[0].frames, 48);
         }
+    }
+
+    #[test]
+    fn a_temporary_take_unreadable_at_stop_after_first_save_keeps_its_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let mut e = Engine::default();
+        let track = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"path":"Takes"})).unwrap();
+        let path = plan_takes(&e, root.path(), 1).unwrap()[0].2.clone();
+        let plan = Recording {
+            start: 100,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48000,
+            takes: vec![Take { track, path: path.clone(), channels: 1 }],
+        };
+        super::super::bind_take_destinations(&mut e, &plan.takes, root.path());
+        save_session(&mut e, root.path().join("Saved/Song.scraft").to_str().unwrap()).unwrap();
+        let (_, retry) = finish_recording_keeping(&mut e, &plan, vec![(track, path)]);
+        assert_eq!(retry, Some(plan));
     }
 
     #[test]

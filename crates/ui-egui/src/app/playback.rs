@@ -1102,7 +1102,7 @@ impl SoundApp {
         .to_string();
         if let Some(p) = kept {
             log::warn!("cancelled take: {p}");
-            self.ui.status = format!("{} ({p})", self.ui.status);
+            self.ui.status = crate::localized_format!("Record take cancelled. {}", p);
         }
     }
 
@@ -1139,6 +1139,11 @@ impl SoundApp {
         // Before a file goes: a crash with the plan still on disk would place the cancelled take, or
         // give its plan to the next take that is recorded under the same name.
         let plan_cleared = self.clear_plan_from_autosave();
+        // An allocated folder may be shared with another session. Until the
+        // old plan is gone, deleting a take would free its name for reuse.
+        if !plan_cleared && soundcraft_engine::io::has_allocated_takes(&self.engine) {
+            return Some(crate::localization::text("The autosave could not be updated. The recorded files were kept for recovery.").to_owned());
+        }
         let left = soundcraft_engine::io::delete_takes(&self.engine, &files);
         let mut problems = Vec::new();
         if !left.is_empty() {
@@ -5571,6 +5576,27 @@ mod tests {
         assert!(take.exists(), "it could not be removed");
         assert!(app.ui.status.contains("take.wav"), "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_keeps_an_allocated_name_occupied_when_the_plan_cannot_be_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let take = dir.path().join("Vox_01.wav");
+        std::fs::write(&take, b"original take").unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.engine.execute("setup.disk_allocation", &json!({"path":dir.path()})).unwrap();
+        soundcraft_engine::io::bind_take_destinations(&mut app.engine, &app.take_plan.as_ref().unwrap().takes, dir.path());
+        let root = dir.path().join("Autosave");
+        app.autosave_dir = Some(root.clone());
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let saved = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        // Fail the next snapshot before retirement while leaving the real plan intact.
+        std::fs::create_dir(saved.join("session.tmp")).unwrap();
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(saved.join("recording.json").is_file());
+        assert_eq!(std::fs::read(&take).unwrap(), b"original take");
+        assert!(std::fs::File::create_new(&take).is_err());
     }
 
     /// The plan is off the disk when Cmd+. returns, not up to a second later: a crash right after it

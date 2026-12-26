@@ -272,6 +272,9 @@ impl Writer {
                 self.destinations.committed(&plan.takes);
             }
             // Only now, and only when no plan is left on disk: until then it still needs them.
+            if recording.is_none() && a.recording && self.destinations.custom() {
+                return Err(EngineError::Io("could not retire the allocated recording plan".into()));
+            }
             if recording.is_none() && !a.recording {
                 self.take_folders.clear();
                 self.destinations = Default::default();
