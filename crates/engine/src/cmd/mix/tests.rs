@@ -3995,3 +3995,59 @@ fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_le
         }
     }
 }
+
+fn volume_curve(e: &Engine, t: TrackId) -> Vec<(i64, f32)> {
+    e.session().track(t).unwrap().lane(&AutoParam::Volume).map(|l| l.points.iter().map(|p| (p.at, p.value)).collect()).unwrap_or_default()
+}
+
+/// #1261: a trim moves the whole line, or only what lies between two places, with breakpoints at both.
+#[test]
+fn trimming_automation_moves_the_line_or_a_part_of_it() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let trim = |e: &mut Engine, p: Value| {
+        let mut all = json!({"track": t.0, "param": "volume"});
+        for (k, v) in p.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        e.execute("automation.trim", &all)
+    };
+    for (at, value) in [(1000, -10.0), (3000, -20.0)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": at, "value": value})).unwrap();
+    }
+    let before = e.session().clone();
+    // Whatever is selected, the whole line moves without a start and an end.
+    e.execute("edit.select", &json!({"tracks": [t.0], "start": 1500, "end": 2000})).unwrap();
+    trim(&mut e, json!({"delta": 4.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(1000, -6.0), (3000, -16.0)]);
+    assert!(e.undo());
+    trim(&mut e, json!({"delta": -5.0, "start": 1500, "end": 2000})).unwrap();
+    let points = volume_curve(&e, t);
+    assert_eq!(points.iter().map(|p| p.0).collect::<Vec<_>>(), [1000, 1499, 1500, 2000, 2001, 3000]);
+    let old = before.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    for at in [0, 1000, 1200, 1499, 1500, 1750, 2000, 2001, 2500, 3000, 5000] {
+        let now = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+        let want = old.value_at(at, 0.0) - if (1500..=2000).contains(&at) { 5.0 } else { 0.0 };
+        assert!((now - want).abs() < 1e-3, "at {at}: {now}, not {want}");
+    }
+    assert!(e.undo());
+    // Held to the range, and back from there without a jump.
+    trim(&mut e, json!({"delta": 100.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(1000, 12.0), (3000, 12.0)]);
+    for bad in [json!({}), json!({"delta": 1.0, "start": 5}), json!({"delta": 1.0, "start": 9, "end": 5}), json!({"delta": 1.0, "param": "mute"})] {
+        assert!(trim(&mut e, bad.clone()).is_err(), "{bad}");
+    }
+}
+
+/// A lane with no breakpoints runs at the fader: a trim starts from there.
+#[test]
+fn trimming_an_empty_lane_starts_from_the_control() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.session_mut().track_mut(t).unwrap().mixer.volume_db = -8.0;
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0)]);
+    assert!(e.undo());
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": 0, "end": 100})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0), (100, -5.0), (101, -8.0)]);
+}

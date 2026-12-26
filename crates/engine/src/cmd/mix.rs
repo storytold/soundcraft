@@ -277,6 +277,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             clear_lane
         ),
+        cmd!(
+            "automation.trim",
+            "Trim Automation",
+            [],
+            None,
+            "{track?, param: as for automation.write_range, not mute, delta, start?, end?} — moves the values up or down by delta (dB, or the parameter's own unit), within the parameter's range. With start and end only between them, with breakpoints at both ends so that the rest stays; without, the whole lane, whatever is selected",
+            has_selection,
+            trim_lane
+        ),
         cmd!("automation.thin", "Thin", ["Edit", "Automation"], Some("Cmd+Alt+T"), "{tracks?, tolerance?: 0.1}", has_selection, |e, p| thin(
             e, p, false
         )),
@@ -2416,6 +2425,78 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({}))
+}
+
+/// The automation `param` of `tr` has once its values move by `delta`, between `range`'s ends or everywhere. A lane
+/// without breakpoints gets them from what its control is set to. None for a switch, which has no levels to move.
+pub fn trimmed_automation(
+    tr: &soundcraft_model::Track,
+    param: &AutoParam,
+    range: Option<soundcraft_time::Range>,
+    delta: f32,
+) -> Option<soundcraft_model::AutomationLane> {
+    if matches!(param, AutoParam::Mute | AutoParam::SendMute(_)) {
+        return None;
+    }
+    let (mut lo, mut hi, _) = param.range();
+    if let AutoParam::Plugin { slot, param } = param
+        && let Some(info) = tr.plugin_at(*slot).and_then(|i| super::clap::plugin_info(&i.plugin)?.param(param).map(|p| (p.min, p.max)))
+    {
+        (lo, hi) = info;
+    }
+    let mut lane = tr.lane(param).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(param.clone()));
+    let default = current_value(tr, param);
+    // A value that is outside the range already doesn't jump into it on the way.
+    let moved = |v: f32| (v + delta).clamp(lo.min(v), hi.max(v));
+    let Some(r) = range else {
+        if lane.points.is_empty() {
+            lane.set_point(0, default);
+        }
+        for p in &mut lane.points {
+            p.value = moved(p.value);
+        }
+        return Some(lane);
+    };
+    let past = r.end.saturating_add(1);
+    let edge = |at| lane.value_at(at, default);
+    let (before, start, end, after) = (edge(r.start.saturating_sub(1)), edge(r.start), edge(r.end), edge(past));
+    if r.start > 0 {
+        lane.set_point(r.start - 1, before);
+    }
+    lane.set_point(past, after);
+    lane.set_point(r.start, start);
+    lane.set_point(r.end, end);
+    for p in lane.points.iter_mut().filter(|p| (r.start..=r.end).contains(&p.at)) {
+        p.value = moved(p.value);
+    }
+    Some(lane)
+}
+
+fn trim_lane(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "automation.trim";
+    let tracks = tracks_required(e, cmd, p)?;
+    let parsed = parsed_lane(p, cmd)?;
+    let delta = p.get("delta").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`delta` required"))? as f32;
+    let range = match (position_param(e, cmd, p, "start")?, position_param(e, cmd, p, "end")?) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a < b => Some(soundcraft_time::Range::new(a.max(0), b.max(1))),
+        _ => return Err(bad(cmd, "pass both `start` and `end`, start first, or neither")),
+    };
+    check_instrument_lane(e, cmd, &tracks, &parsed)?;
+    let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;
+    validate_automation_lanes(e, cmd, &lanes)?;
+    let mut trimmed = Vec::with_capacity(lanes.len());
+    for (t, param) in &lanes {
+        let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
+        trimmed.push(trimmed_automation(tr, param, range, delta).ok_or_else(|| bad(cmd, "mute automation has no levels to trim"))?);
+    }
+    let s = e.session_mut();
+    for ((t, param), lane) in lanes.iter().zip(trimmed) {
+        if let Some(tr) = s.track_mut(*t) {
+            *tr.lane_mut(param) = lane;
+        }
+    }
+    Ok(json!({"tracks": lanes.len()}))
 }
 
 /// The static (non-automated) value of a parameter on a track. A plugin parameter the insert

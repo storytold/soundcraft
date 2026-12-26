@@ -557,6 +557,15 @@ pub enum Gesture {
         fade_in: bool,
         to: Samples,
     },
+    /// The Smart Tool moving a lane's automation up or down, all of it or what is selected.
+    TrimAutomation {
+        track: TrackId,
+        param: soundcraft_model::AutoParam,
+        range: Option<soundcraft_time::Range>,
+        /// Where the press was, down the window.
+        from: f32,
+        delta: f32,
+    },
     FadeCurve {
         clip: soundcraft_model::ClipId,
         fade_in: bool,

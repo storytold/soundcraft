@@ -1,4 +1,4 @@
-use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
+use super::automation::{automation_id, breakpoint_at, lane_range, plugin_range, shown_automation, trim_delta};
 use super::clips::fade_control_position;
 use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
@@ -121,6 +121,8 @@ struct LaneCtx<'a> {
     at: Samples,
     eff: Tool,
     fade_corner: Option<bool>,
+    /// The automation a drag from here moves up and down.
+    trim: Option<(AutoParam, Option<Range>)>,
     selector_press: bool,
     command_point: bool,
     /// What the press grabs on the clip gain line, in the Clip Gain view.
@@ -267,6 +269,18 @@ fn fade_corner_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<bool> {
     }
 }
 
+/// The automation the Smart tool trims where it points, with the part of it: the top quarter of a lane that shows
+/// automation, away from its breakpoints. Inside a selection on the track only that moves, elsewhere the whole line.
+fn trim_automation_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(AutoParam, Option<Range>)> {
+    if inp.tool != Tool::Smart || hits.point_hit.is_some() || inp.origin.y > inp.lane.min.y + inp.lane.height() * 0.25 {
+        return None;
+    }
+    let param = shown_automation(inp.track).filter(|p| !matches!(p, AutoParam::Mute | AutoParam::SendMute(_)))?;
+    let e = &inp.s.edit;
+    let within = e.selected_tracks.contains(&inp.track.id) && e.selection.contains(inp.at_origin);
+    Some((param, within.then_some(e.selection)))
+}
+
 /// What the press grabs on the clip gain line, unless a fade handle, a Smart-tool trim edge or the clip gain
 /// icon wins it (`blocked` covers the last two). Breakpoints answer the tools that grab automation breakpoints;
 /// the line answers Smart and Grabber.
@@ -325,6 +339,12 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
             fade_in,
             to: if fade_in { range.end } else { range.start },
         });
+        ui.ctx().request_repaint();
+    } else if resp.drag_started()
+        && let Some((param, range)) = &c.trim
+    {
+        let delta = trim_delta(lane, lane_range(track, param), origin.y - p.y);
+        app.gesture = Some(Gesture::TrimAutomation { track: track.id, param: param.clone(), range: *range, from: origin.y, delta });
         ui.ctx().request_repaint();
     } else if resp.drag_started() {
         app.gesture = match eff {
@@ -555,6 +575,8 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let fade_corner = fade_corner_at(&inp, &hits);
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
+    // Command adds a breakpoint there instead.
+    let trim = trim_automation_at(&inp, &hits).filter(|_| !mods.command);
     let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
@@ -586,7 +608,11 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         && fade_corner.is_none()
         && curve_handle.is_none()
         && gain_icon_at(p).is_none();
-    let selector_press = eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
+    if trim.is_some() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    // The press leaves the selection alone where a drag trims it; a click still places the insertion point.
+    let selector_press = trim.is_none() && eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
     // A Command-click keeps the prior selection; real drags still start their normal selection gesture.
     if selector_press
         && (!mods.command || (shown_automation(track).is_none() && !gain_add))
@@ -596,7 +622,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         place_insertion(app, ui, &s, track.id, at, mods.shift);
     }
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
-    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, selector_press, command_point, gain };
+    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, trim, selector_press, command_point, gain };
     match gain.filter(|_| resp.drag_started() && gain_drag.is_none()) {
         Some(h) => gain_line::start_drag(app, &gain_lane, h, origin),
         None => start_gesture(app, ui, &cx, &resp, gain_drag),

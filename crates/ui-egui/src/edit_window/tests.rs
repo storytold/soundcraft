@@ -9768,3 +9768,81 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
 }
+
+/// #1261: near the top of a lane that shows automation, a Smart Tool drag moves the line up and down: all of it, or
+/// what is selected when the press is inside the selection.
+#[test]
+fn the_smart_tool_trims_automation_from_the_top_of_its_lane() {
+    for part in [false, true] {
+        let (mut h, kick, _) = pencil_over_breakpoints();
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+        let tl = timeline(&h);
+        let s = h.state().engine.session_arc();
+        let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+        let lane = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl);
+        let (a, b) = (sample_at(&s, tl, tl.min.x + 105.0), sample_at(&s, tl, tl.min.x + 205.0));
+        // Selected on the track: a press outside it still takes the whole line.
+        h.state_mut().engine.execute("edit.select", &json!({"tracks": [kick.0], "start": a, "end": b})).unwrap();
+        h.step();
+        let selection = h.state().engine.session().edit.selection;
+        let before = volume_points(&h, kick);
+        let undo = h.state().engine.undo_history().len();
+        let from = pos2(tl.min.x + if part { 152.0 } else { 302.0 }, lane.min.y + 6.0);
+        h.hover_at(from);
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ResizeVertical);
+        h.drag_at(from);
+        h.hover_at(from - vec2(0.0, 10.0));
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })), "{:?}", h.state().gesture);
+        assert_eq!(volume_points(&h, kick), before, "nothing is written before the release");
+        assert_eq!(h.state().engine.session().edit.selection, selection, "the press keeps the selection");
+        fade_shot(&mut h, if part { "trim-part" } else { "trim-all" });
+        h.drop_at(from - vec2(0.0, 10.0));
+        h.step();
+        let after = h.state().engine.session().track(kick).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+        let up = 10.0 * 72.0 / (lane.height() - 8.0);
+        for (at, value) in &before {
+            let moves = !part || (selection.start..=selection.end).contains(at);
+            let want = value + if moves { up } else { 0.0 };
+            assert!((after.value_at(*at, 0.0) - want).abs() < 0.01, "part {part}, at {at}: {} not {want}", after.value_at(*at, 0.0));
+        }
+        assert_eq!(after.points.len(), before.len() + if part { 4 } else { 0 });
+        assert_eq!(h.state().engine.undo_history().len(), undo + 1);
+        assert!(h.state_mut().engine.undo());
+        assert_eq!(volume_points(&h, kick), before);
+    }
+}
+
+/// A click there still places the insertion point, and Escape drops a trim.
+#[test]
+fn a_click_at_the_top_of_an_automation_lane_places_the_insertion_and_escape_drops_a_trim() {
+    let (mut h, kick, y) = pencil_over_breakpoints();
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    let tl = timeline(&h);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl);
+    let at = pos2(tl.min.x + 252.0, lane.min.y + 6.0);
+    let before = volume_points(&h, kick);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.step();
+    h.drop_at(at);
+    h.step();
+    let start = h.state().engine.session().edit.selection.start;
+    assert_eq!(start, super::input::snap(&s, sample_at(&s, tl, at.x)));
+    h.hover_at(at);
+    h.drag_at(at);
+    h.hover_at(at + vec2(0.0, 12.0));
+    h.run_steps(2);
+    assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })));
+    h.key_press(egui::Key::Escape);
+    h.step();
+    h.drop_at(at + vec2(0.0, 12.0));
+    h.step();
+    assert_eq!(volume_points(&h, kick), before);
+    // Lower down the Smart Tool selects as before.
+    drag(&mut h, pos2(tl.min.x + 255.0, y - 8.0), pos2(tl.min.x + 305.0, y - 8.0));
+    assert!(h.state().engine.session().edit.selection.end > h.state().engine.session().edit.selection.start);
+}

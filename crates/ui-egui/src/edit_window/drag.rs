@@ -1,4 +1,4 @@
-use super::automation::{auto_value, automation_id, dragged_value, lane_range};
+use super::automation::{auto_value, automation_id, dragged_value, lane_range, trim_delta};
 use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
@@ -146,9 +146,11 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let held = ctx.input(|i| i.pointer.any_down());
-    // A Pencil stroke is only a preview until a real release. Escape, even
+    // A Pencil stroke or an automation trim is only a preview until a real release. Escape, even
     // alongside that release, and losing the gesture without a release discard it.
-    if matches!(app.gesture, Some(Gesture::Pencil { .. })) && (crate::framework::take_escape(ctx) || released.is_none() && !held) {
+    if matches!(app.gesture, Some(Gesture::Pencil { .. } | Gesture::TrimAutomation { .. }))
+        && (crate::framework::take_escape(ctx) || released.is_none() && !held)
+    {
         app.gesture = None;
         ctx.stop_dragging();
         ctx.request_repaint();
@@ -297,6 +299,13 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 }
             }
         }
+        Some(Gesture::TrimAutomation { track, param, from, delta, .. }) => {
+            if let Some(t) = s.track(*track)
+                && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
+            {
+                *delta = trim_delta(lane_rect(&s, t, rect(*row), tl), lane_range(t, param), *from - p.y);
+            }
+        }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(t) = s.track(*track)
                 && let Some(param) = super::automation::shown_automation(t)
@@ -389,6 +398,13 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::TrimStart { clip, to, .. }) => trim_clip(app, clip, to, true),
         Some(Gesture::TrimEnd { clip, to, .. }) => trim_clip(app, clip, to, false),
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
+        Some(Gesture::TrimAutomation { track, param, range, delta, .. }) if delta != 0.0 => {
+            let mut p = json!({"track": track.0, "param": automation_id(&param), "delta": delta});
+            if let Some(r) = range {
+                (p["start"], p["end"]) = (json!(r.start), json!(r.end));
+            }
+            let _ = app.run("automation.trim", p);
+        }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(param) = s.track(track).and_then(super::automation::shown_automation) {
                 write_stroke(app, track, &automation_id(&param), &points);
