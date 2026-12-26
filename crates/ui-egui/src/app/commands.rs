@@ -570,6 +570,7 @@ impl SoundApp {
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
+                    "track.merge_to_stereo" => self.report_merge(&v),
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "event.move_song_start" => self.report_song_start(&v),
@@ -640,6 +641,35 @@ impl SoundApp {
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
+    }
+
+    /// Says what Merge into Stereo couldn't take over from the two mono tracks, which can change how they sound.
+    fn report_merge(&mut self, v: &Value) {
+        let text = crate::localization::text;
+        let names = v["started_fresh"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|what| match what {
+            "level" => text("level"),
+            "pan" => text("pan"),
+            "mute" => text("mute"),
+            "solo" => text("solo"),
+            "polarity" => text("polarity"),
+            "trim" => text("trim"),
+            "vca" => text("VCA"),
+            "sends" => text("sends"),
+            "send_pan" => text("send pan automation"),
+            "automation" => text("automation mode"),
+            "inactive" => text("inactive state"),
+            _ => text("timebase"),
+        });
+        let fresh = names.collect::<Vec<_>>().join(", ");
+        let plugins = v["plugins_left_out"].as_u64().unwrap_or(0) > 0;
+        self.ui.say(match (fresh.is_empty(), plugins) {
+            (true, false) => return,
+            (true, true) => text("Merged into stereo without the plug-ins, which stay on the mono tracks").to_string(),
+            (false, false) => crate::localized_format!("Merged into stereo. Not kept: {settings}", settings = fresh),
+            (false, true) => {
+                crate::localized_format!("Merged into stereo without the plug-ins. Not kept: {settings}", settings = fresh)
+            }
+        });
     }
 
     /// Says which way Record Safe was switched, in place of the hint a refused click may have left.

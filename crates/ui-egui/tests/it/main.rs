@@ -67,6 +67,7 @@ mod marker_dialog;
 mod master_and_vca_strips;
 mod media_catalog;
 mod menu_search;
+mod merge_left_out;
 mod midi_double_click;
 mod midi_editor_keys;
 mod midi_fretboard;
