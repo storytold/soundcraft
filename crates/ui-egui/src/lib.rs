@@ -702,6 +702,8 @@ pub struct SoundApp {
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
+    /// The takes of busses in the record pass under way.
+    bus_recorders: Vec<soundcraft_playback::record::Recorder>,
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The

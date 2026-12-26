@@ -178,7 +178,7 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
     }
     let (mut files, mut takes, mut played) = (Vec::new(), Vec::new(), Vec::new());
     for (track, inputs, first) in &plan {
-        let known = Known::new(d.next(), rate, song, inputs.len(), frames);
+        let known = Known::new(d.next(), rate, song, inputs.channels(), frames);
         std::fs::create_dir_all(first.parent().unwrap()).unwrap();
         let mut from = 0;
         let mut parts = Vec::new();
@@ -188,7 +188,7 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
                 return wrong("a take would be written over another file", path.display().to_string());
             }
             let part = known.part(from, to);
-            let mut bytes = io::take_header(&path, rate, u16::try_from(inputs.len()).unwrap(), (to - from) as u64).unwrap();
+            let mut bytes = io::take_header(&path, rate, u16::try_from(inputs.channels()).unwrap(), (to - from) as u64).unwrap();
             for n in 0..to - from {
                 part.channels.iter().for_each(|c| bytes.extend(c[n].to_le_bytes()));
             }
@@ -197,7 +197,7 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
             parts.push((part, from));
             from = to;
         }
-        takes.push(io::Take { track: *track, path: first.clone(), channels: inputs.len() });
+        takes.push(io::Take { track: *track, path: first.clone(), channels: inputs.channels(), bus: matches!(inputs, io::TakePlan::Bus(..)) });
         played.push((*track, parts));
     }
     let loops = pass.looped.then(|| pass.range.map(|r| r.len())).flatten();

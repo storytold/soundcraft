@@ -529,7 +529,7 @@ mod tests {
         let blocked = dir.path().join("a file, not a folder");
         std::fs::write(&blocked, b"x").unwrap();
         let mut app = edited(&blocked);
-        let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1 };
+        let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1, bus: false };
         app.take_plan =
             Some(io::Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
         app.recover(&left[0]);

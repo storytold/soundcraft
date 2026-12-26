@@ -2646,7 +2646,7 @@ mod tests {
     #[test]
     fn a_clip_behind_a_punch_out_is_read_before_it_is_heard() {
         // (built anew on each attempt)
-        let silent_after = |armed: bool, option: bool, monitor: bool| {
+        let silent_after = |armed: bool, option: bool, monitor: bool, bus: bool| {
             on_audio_thread(move || {
                 let stub = open_streamed_mono(Path::new("take.mxf"), 48_000, 12 * STREAM_BLOCK as u64, |_, n| Ok(vec![0.5; n]), None).unwrap();
                 let st = streamed(&stub).unwrap();
@@ -2655,6 +2655,10 @@ mod tests {
                 s.edit.click = false;
                 let t = one_clip_tracks(&mut s, &[(0, 0)])[0];
                 s.edit.set_flag(crate::MONITOR_ARMED_INPUT, option);
+                if bus {
+                    let input = s.add_bus("Mix", ChannelFormat::Mono);
+                    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Bus(input);
+                }
                 let track = s.track_mut(t).unwrap();
                 track.playlist_mut().unwrap().clips[0].length = block_offset(12);
                 (track.mixer.record_arm, track.mixer.input_monitor) = (armed, monitor);
@@ -2678,9 +2682,10 @@ mod tests {
                 out[0].iter().filter(|v| **v == 0.0).count()
             })
         };
-        assert_eq!(silent_after(false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(false, false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(true, true, false, true), 0, "an armed track monitoring its bus");
         for (armed, option, monitor) in [(true, false, false), (true, true, false), (false, false, true)] {
-            assert_eq!(silent_after(armed, option, monitor), 0, "armed {armed}, option {option}, monitored {monitor}");
+            assert_eq!(silent_after(armed, option, monitor, false), 0, "armed {armed}, option {option}, monitored {monitor}");
         }
     }
 

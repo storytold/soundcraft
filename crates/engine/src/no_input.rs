@@ -159,6 +159,7 @@ pub fn upgrade_legacy_inputs(s: &mut Session) {
 mod tests {
     use super::*;
     use crate::Engine;
+    use crate::io::TakePlan;
     use serde_json::json;
     use soundcraft_model::TrackId;
 
@@ -226,7 +227,7 @@ mod tests {
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
         assert_eq!(
             plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
-            vec![(existing, vec![0, 1]), (mono, vec![0]), (stereo, vec![2, 3])]
+            vec![(existing, TakePlan::Input(vec![0, 1])), (mono, TakePlan::Input(vec![0])), (stereo, TakePlan::Input(vec![2, 3]))]
         );
     }
 
@@ -242,7 +243,10 @@ mod tests {
 
         e.execute("mix.record_arm", &json!({"tracks": [existing.0, next.0], "value": true})).unwrap();
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
-        assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(), vec![(existing, vec![1, 2]), (next, vec![4, 5])]);
+        assert_eq!(
+            plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
+            vec![(existing, TakePlan::Input(vec![1, 2])), (next, TakePlan::Input(vec![4, 5]))]
+        );
     }
 
     #[test]
@@ -283,6 +287,7 @@ mod tests {
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
         let expected: Vec<_> =
             ids.into_iter().map(|id| (id, vec![0, 1])).chain([(no_input, vec![NO_INPUT_CHANNEL; 2]), (next, vec![6, 7])]).collect();
+        let expected: Vec<_> = expected.into_iter().map(|(id, inputs)| (id, TakePlan::Input(inputs))).collect();
         assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(), expected);
     }
 
@@ -315,7 +320,7 @@ mod tests {
             mono["tracks"].as_array().unwrap().iter().chain(stereo["tracks"].as_array().unwrap()).map(|id| id.as_u64().unwrap()).collect();
         e.execute("mix.record_arm", &json!({"tracks": ids, "value": true})).unwrap();
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
-        let expected = [vec![0], vec![1], vec![2], vec![3], vec![0, 1], vec![2, 3]];
+        let expected = [vec![0], vec![1], vec![2], vec![3], vec![0, 1], vec![2, 3]].map(TakePlan::Input);
         assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id.0, inputs)).collect::<Vec<_>>(), ids.into_iter().zip(expected).collect::<Vec<_>>());
     }
 
@@ -330,7 +335,7 @@ mod tests {
         let plan = crate::io::plan_takes(&e, &dir, 30).unwrap();
         assert_eq!(
             plan.iter().map(|(t, inputs, _)| (*t, inputs.clone())).collect::<Vec<_>>(),
-            vec![(vox, vec![NO_INPUT_CHANNEL]), (gtr, vec![NO_INPUT_CHANNEL; 2])]
+            vec![(vox, TakePlan::Input(vec![NO_INPUT_CHANNEL])), (gtr, TakePlan::Input(vec![NO_INPUT_CHANNEL; 2]))]
         );
     }
 

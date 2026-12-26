@@ -140,6 +140,13 @@ impl SoundApp {
         }
     }
 
+    /// Say which record-enabled tracks can't be recorded.
+    fn explain_refused_takes(&mut self, result: &Value) {
+        if let Some(why) = result["warnings"].as_array() {
+            self.ui.say(why.iter().filter_map(Value::as_str).map(crate::localization::error_text).collect::<Vec<_>>().join(". "));
+        }
+    }
+
     /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
     /// it; `sent` stays true only when it is in the player's queue.
     fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
@@ -579,7 +586,10 @@ impl SoundApp {
                     "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
                     "track.merge_to_stereo" => self.report_merge(&v),
-                    "mix.record_arm" => self.report_record_safe(&v),
+                    "mix.record_arm" => {
+                        self.report_record_safe(&v);
+                        self.explain_refused_takes(&v);
+                    }
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "event.move_song_start" => self.report_song_start(&v),
                     "edit.undo" | "edit.redo" => self.forget_song_start_warning(),

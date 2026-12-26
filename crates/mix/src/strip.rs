@@ -3,7 +3,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
-use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
+use super::pan::{PanSpec, apply_matrix_span, build_matrix, identity_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
 use super::routing::active_vca;
@@ -50,6 +50,26 @@ impl BusAge<'_> {
         let ages = if resting { &mut self.resting_age } else { &mut self.age };
         ages.include(age);
         *self.fed |= open;
+    }
+}
+
+impl BusBuf {
+    /// Add frames `span` of the bus to `out`, as a track of `format` hears them.
+    pub(crate) fn add_to(&self, out: &mut [Vec<f32>], format: ChannelFormat, span: std::ops::Range<usize>) {
+        let (ns, nd) = (self.buf.len(), out.len());
+        let m = if self.fmt == format && ns == nd {
+            identity_matrix(ns)
+        } else if ns == 1 && nd == 2 {
+            // A mono bus feeds both sides of a stereo track.
+            let mut m = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
+            m[0][0] = 1.0;
+            m[0][1] = 1.0;
+            m
+        } else {
+            let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
+            build_matrix(self.fmt, ns, format, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3)
+        };
+        apply_matrix_span(&self.buf, span, out, &m, 1.0);
     }
 }
 
@@ -686,6 +706,9 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) recording: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
+    /// The position whose audio the track's bus holds in this block, for an audio track that hears one: behind the
+    /// block's by the bus's delay compensation. `armed_input` is worked out there too.
+    pub(crate) bus_pos: Samples,
 }
 
 /// Where in a block record-armed audio tracks hear their input instead of their clips.
@@ -749,7 +772,7 @@ fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usi
 /// input, nothing) in place of what the strip held there. Each frame of the span is written once.
 fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: usize, to: usize) {
     let first = match &t.mixer.input {
-        Route::None => None,
+        Route::None | Route::Bus(_) => None,
         Route::Hardware(h) => Some(crate::routing::input_channel(h).unwrap_or(0)),
         _ => Some(0),
     };
@@ -811,8 +834,8 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
-/// An aux or folder reads the bus its input is routed from.
-fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, frames: usize) -> SignalAge {
+/// A track reads frames `span` of the bus its input is routed from.
+fn read_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, span: std::ops::Range<usize>) -> SignalAge {
     if let Route::Bus(b) = &t.mixer.input
         && let Some(src) = busses.get(b)
     {
@@ -821,26 +844,39 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         if src.fed {
             strip.fed_age = input_age;
         }
-        let (ns, nd) = (src.buf.len(), strip.buf.len());
-        let dst_fmt = strip_format(t, nd);
-        let m = if src.fmt == dst_fmt && ns == nd {
-            identity_matrix(ns)
-        } else if ns == 1 && nd == 2 {
-            // A mono bus feeds both sides of a stereo aux.
-            let mut m = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
-            m[0][0] = 1.0;
-            m[0][1] = 1.0;
-            m
-        } else {
-            let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
-            build_matrix(src.fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3)
-        };
-        apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
+        let format = strip_format(t, strip.buf.len());
+        src.add_to(&mut strip.buf, format, span);
         return input_age;
     }
     // Without an input, it may still play what went in before.
     strip.resting = true;
     strip.fed_age
+}
+
+/// An audio track plays the bus that it hears ([`hears_bus`]), or its clips where it records and the block is outside the
+/// punch range. Returns the age of what it plays, and whether the block ends on the bus.
+fn hear_bus(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) -> (SignalAge, bool) {
+    let always = t.mixer.input_monitor || live.monitor_only;
+    let (from, to) = match live.armed_input {
+        ArmedInput::Punch { from, to } if !always => (from, to),
+        ArmedInput::Clips if !always => (0, 0),
+        _ => {
+            // Keep streamed clips ready for a punch-out, as for a hardware input.
+            if !live.monitor_only {
+                render_audio_clips(s, t, strip, blk);
+                silence_span(strip, 0, blk.frames);
+            }
+            return (read_bus(t, strip, busses, 0..blk.frames), true);
+        }
+    };
+    // The clips play as late as the bus is, so that the two meet at the edges of the punch.
+    render_audio_clips(s, t, strip, Block { pos: live.bus_pos, ..blk });
+    silence_span(strip, from, to);
+    read_bus(t, strip, busses, from..to);
+    // The clip outside the punch still sets the clock downstream, even on an empty bus.
+    strip.resting = false;
+    let late = u64::try_from(blk.pos.saturating_sub(live.bus_pos)).unwrap_or(0);
+    (SignalAge::Known(late), from < to && to == blk.frames)
 }
 
 /// Render the track's instrument into the strip.
@@ -1134,14 +1170,17 @@ fn gate_mute_automation(t: &Track, vca: Option<&Track>, strip: &mut Strip, frame
     }
 }
 
-/// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
-/// on, or record-enabled with Options > Monitor Input on Record-Enabled Tracks on while stopped or
-/// recording, and an aux or folder on a hardware input always. A punch-out does not change it, so
-/// the input heard up to there plays out.
-pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
+/// Whether `t` may be fed its live input: an audio track with its input-monitor switch on, or
+/// record-enabled with Options > Monitor Input on Record-Enabled Tracks on when `armed`, while stopped or
+/// recording, and an aux or folder on a hardware input always. A punch-out does not change it, so the input heard up to there plays out.
+pub(crate) fn listens(s: &Session, t: &Track, armed: bool) -> bool {
     crate::plays_live_input(t)
-        || t.kind == TrackKind::Audio
-            && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
+        || t.kind == TrackKind::Audio && (t.mixer.input_monitor || (t.mixer.record_arm && armed && crate::monitors_armed_input(s)))
+}
+
+/// Whether an audio track plays a bus in this block: its input is one, and it hears its input ([`listens`]).
+pub(crate) fn hears_bus(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
+    matches!(t.mixer.input, Route::Bus(_)) && listens(s, t, live.monitor_only || live.recording)
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
@@ -1151,7 +1190,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // recording pass over) drops the input its delay compensation still holds, instead of playing
     // it out after the switch. Only when the last block ended on that input: after a pre-roll,
     // post-roll or punch-out the lines hold clip audio, which plays out.
-    if strip.listening && !listens(s, t, live) {
+    if strip.listening && !listens(s, t, live.monitor_only || live.recording) {
         strip.forget_delay();
     }
     // Whether this block ends on live input, set by the arm that feeds it.
@@ -1162,6 +1201,12 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     strip.resting = false;
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
+        // Its input is a bus: no audio input device is needed to hear that (#1931).
+        TrackKind::Audio if hears_bus(s, t, live) => {
+            (input_age, ends_on_input) = hear_bus(s, t, strip, busses, live, blk);
+            // A monitored bus is already aligned. No frames bypassed delay compensation.
+            heard = frames..frames;
+        }
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
         TrackKind::Audio
             if !live.input.is_empty()
@@ -1219,7 +1264,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             ends_on_input = !live.input.is_empty();
         }
         TrackKind::Aux | TrackKind::Folder => {
-            input_age = read_aux_bus(t, strip, busses, frames);
+            input_age = read_bus(t, strip, busses, 0..frames);
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}

@@ -521,7 +521,7 @@ struct Reached {
 
 /// The tracks a pick reaches. The clicked track always takes the pick and comes first, as a new bus
 /// takes the format of the first track; the others follow in session order:
-/// - a hardware input goes to audio tracks and a bus to aux tracks, the kinds that play them;
+/// - a hardware input goes to audio tracks and a bus to audio and aux tracks;
 ///   "none" goes to both. An output also goes to instrument tracks, MIDI tracks that play an instrument
 ///   and routing folders. A folder's input stays: it is the bus its members play into, and another
 ///   would silence them;
@@ -550,7 +550,7 @@ fn targets(s: &Session, clicked: TrackId, reach: Reach, pick: Pick, count_up: bo
             continue;
         }
         let takes = match t.kind {
-            TrackKind::Audio => pick != Pick::BusInput,
+            TrackKind::Audio => true,
             TrackKind::Aux => pick != Pick::HardwareInput,
             TrackKind::Instrument | TrackKind::Folder => !input,
             TrackKind::Midi => !input && t.instrument.is_some(),
@@ -570,15 +570,15 @@ fn targets(s: &Session, clicked: TrackId, reach: Reach, pick: Pick, count_up: bo
 }
 
 /// The tracks that would close a loop through `bus`: for an output, those that play what the bus
-/// carries, directly or through other aux tracks and folders; for an input, those that feed it.
+/// carries, directly or through audio tracks, aux tracks and folders; for an input, those that feed it.
 fn tracks_in_loop(s: &Session, bus: BusId, input: bool) -> HashSet<TrackId> {
     fn writes(t: &Track) -> impl Iterator<Item = BusId> + '_ {
         let sends = t.mixer.sends.iter().flatten().map(|send| &send.target);
         std::iter::once(&t.mixer.output).chain(sends).filter_map(|r| if let Route::Bus(b) = r { Some(*b) } else { None })
     }
-    // An audio or instrument track carries no bus on, whatever its input names.
+    // An audio track can start monitoring its input at any time.
     let reads = |t: &Track| match t.mixer.input {
-        Route::Bus(b) if soundcraft_mix::reads_bus(t) => Some(b),
+        Route::Bus(b) if soundcraft_mix::can_play_bus(t) => Some(b),
         _ => None,
     };
     let (mut found, mut seen, mut next) = (HashSet::new(), HashSet::from([bus]), vec![bus]);
@@ -772,7 +772,7 @@ mod tests {
             engine.execute("mix.record_arm", &json!({"tracks": [id.0], "value": true})).unwrap();
             if let Some(take) = take {
                 let plan = soundcraft_engine::io::plan_takes(&engine, std::path::Path::new("unused"), channels).unwrap();
-                assert_eq!(plan[0].1, take, "{input} records on {channels} inputs");
+                assert_eq!(plan[0].1, soundcraft_engine::io::TakePlan::Input(take.to_vec()), "{input} records on {channels} inputs");
             }
             let app = SoundApp::new(engine, None, Services::default());
             let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
@@ -971,14 +971,14 @@ mod route_target_tests {
         add(&mut app, "Echo", "aux");
         let all = |app: &SoundApp, clicked, input, value| reached(app, clicked, Reach::All, input, value, false).0;
         assert_eq!(all(&app, "Gtr", true, "In 2"), ["Gtr", "Vox", "Bass"], "an aux doesn't play a hardware input");
-        assert_eq!(all(&app, "Echo", true, "Other"), ["Echo", "Verb"], "an audio track doesn't play a bus, so it keeps its input");
+        assert_eq!(all(&app, "Echo", true, "Other"), ["Echo", "Vox", "Gtr", "Verb", "Bass"]);
         assert_eq!(all(&app, "Gtr", true, "none"), ["Gtr", "Vox", "Verb", "Bass", "Echo"]);
         assert_eq!(all(&app, "Gtr", false, "main"), ["Gtr", "Vox", "Verb", "Keys", "Bass", "Echo"]);
         // A bus may be named like a hardware input: the menu's row says which one was picked.
         set(&mut app, "Vox", "output", "Send");
         let bus = app.engine.session().bus_by_name("Send").unwrap().id;
         app.engine.session_mut().busses.iter_mut().find(|b| b.id == bus).unwrap().name = "In 3".into();
-        assert_eq!(all(&app, "Echo", true, "In 3"), ["Echo", "Verb"]);
+        assert_eq!(all(&app, "Echo", true, "In 3"), ["Echo", "Gtr", "Verb", "Bass"]);
         let id = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().id;
         let (gtr, echo) = (id(&app, "Gtr"), id(&app, "Echo"));
         let pick = |app: &mut SoundApp, clicked: TrackId, modifiers: Modifiers, hardware: bool| {
@@ -996,7 +996,8 @@ mod route_target_tests {
         assert_eq!(["Gtr", "Bass"].map(|t| input(&app, t)), ["In 3", "In 4"].map(hardware), "it counts up past the bus of that name");
         pick(&mut app, echo, Modifiers::ALT, false);
         assert_eq!(input(&app, "Echo"), Route::Bus(bus));
-        assert_eq!(input(&app, "Gtr"), hardware("In 3"), "an audio track doesn't play a bus");
+        assert_eq!(input(&app, "Gtr"), Route::Bus(bus));
+        assert_eq!(input(&app, "Vox"), hardware("In 3"), "Vox feeds the bus");
     }
 
     #[test]
@@ -1011,16 +1012,19 @@ mod route_target_tests {
         assert_eq!(route_summary(false, &r, None), "Set the output of 4 tracks; 2 skipped: the bus would feed back into itself");
         // The other way round: Verb feeds Late, so it can't also play it.
         let (names, r) = reached(&app, "Echo", Reach::All, true, "Late", false);
-        assert_eq!((names, r.loops), (vec!["Echo".to_string()], 1));
-        // An audio track plays no bus, so one its input names makes no loop.
-        set(&mut app, "Bass", "input", "Send");
-        assert!(reached(&app, "Gtr", Reach::All, false, "Send", false).0.contains(&"Bass".to_string()));
+        assert_eq!((names, r.loops), (["Echo", "Vox", "Gtr", "Bass"].map(String::from).to_vec(), 1));
         // A send carries the bus on as an output does.
         set(&mut app, "Verb", "output", "main");
         assert_eq!(reached(&app, "Gtr", Reach::All, false, "Send", false).1.loops, 1);
         let verb = app.engine.session().track_by_name("Verb").unwrap().id.0;
         app.run("mix.send", json!({"track": verb, "slot": 0, "bus": "Late"})).unwrap();
         assert_eq!(reached(&app, "Gtr", Reach::All, false, "Send", false).1.loops, 2);
+        // An audio track can carry the bus on even if it is not monitoring it yet.
+        set(&mut app, "Verb", "input", "none");
+        set(&mut app, "Bass", "input", "Send");
+        set(&mut app, "Bass", "output", "Late");
+        let (names, r) = reached(&app, "Gtr", Reach::All, false, "Send", false);
+        assert_eq!((names, r.loops), (["Gtr", "Vox", "Verb", "Keys"].map(String::from).to_vec(), 2), "Bass and Echo");
     }
 
     #[test]

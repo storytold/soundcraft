@@ -53,8 +53,8 @@ pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span, place_recording,
-    record_folder, take_file_samples, take_header, take_into, take_part,
+    PlacedRecording, Recording, Take, TakePlan, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span, place_recording,
+    record_folder, refused_takes, take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
@@ -2042,7 +2042,7 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
 /// Command ID for bulk file export, shared by non-UI dispatchers.
 pub const BOUNCE_STEMS_ID: &str = "file.bounce_stems";
 /// Whether the mix may still play a send of the muted track `t` from `start` on: one before the fader that is on at
-/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. Only a
+/// some point and turned up at some point, there or by automation, into a bus the mix can hear. Only a
 /// first look, before [`plays_sound`]: the two may never be so at the same time, or only after what is bounced.
 fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples) -> bool {
     use soundcraft_model::{AutoParam, Route};
@@ -2060,7 +2060,7 @@ fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples
             is(l.value_at(start, base)) || l.points.iter().any(|p| p.at >= start && is(p.value))
         };
         let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
-        let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
+        let heard = |o: &soundcraft_model::Track| soundcraft_mix::plays_its_bus(o) && !o.inactive && o.mixer.input == send.target;
         mute.map_or(!send.mute, |l| ever(l, 0.0, |v| v < 0.5))
             && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
             && s.tracks.iter().any(heard)
@@ -2141,9 +2141,8 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
             // A solo reaches only the first aux behind a track. The ones after it belong to the stem, too.
             t.mixer.solo_safe = behind.contains(&t.id) || t.mixer.solo_safe && matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
-            // Nor does a bus as their input keep them: only an aux or folder plays it, but the solo would let the
-            // track's own clips through.
-            if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
+            // Keep monitored returns. An unused bus route could let the track's own clips through the solo.
+            if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !soundcraft_mix::plays_its_bus(t) {
                 t.mixer.input = soundcraft_model::Route::None;
             }
         }
@@ -2158,8 +2157,8 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             .iter()
             .filter(|t| t.id != id)
             .filter(|t| match t.kind {
+                _ if soundcraft_mix::plays_its_bus(t) => soundcraft_mix::solo_mutes(&solo, t),
                 TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi => true,
-                TrackKind::Aux | TrackKind::Folder => soundcraft_mix::solo_mutes(&solo, t),
                 _ => false,
             })
             .map(|t| t.id)
@@ -4351,25 +4350,23 @@ fn input_start(t: &soundcraft_model::Track) -> usize {
 
 /// The first record-enabled audio track whose input channels do not all exist on a device with
 /// `input_channels` ([`plan_takes`] would wrap them into its range), with its name and the number
-/// of input channels it needs ("In 3" on a mono track needs 3). A track with no input records
-/// silence and needs none.
+/// of input channels it needs ("In 3" on a mono track needs 3). A bus or no input needs none.
 pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, usize)> {
-    e.session()
-        .tracks
-        .iter()
-        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive && t.mixer.input != soundcraft_model::Route::None)
+    record::audio_takes(e.session())
+        .filter(|t| !matches!(t.mixer.input, soundcraft_model::Route::None | soundcraft_model::Route::Bus(_)))
         .map(|t| (t.name.clone(), input_start(t).saturating_add(t.channels())))
         .find(|(_, needed)| *needed > input_channels)
 }
 
-/// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
-/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
-/// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
+/// The record-enabled audio tracks, each with what it records (the bus that is its input, or the
+/// input channels its input route names, "In 3" → 2, wrapped to the device's `input_channels`; with
+/// no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new
+/// take file `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 /// A name whose first file or any later part is already there, or is played by a source whose file
 /// is missing from that folder, is skipped; an error names the track
-/// when none of the 1,000 names after the session's sources is free.
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
+/// when none of the 1,000 names after the session's sources is free. A track that would record its
+/// own output is left out ([`refused_takes`]).
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, TakePlan, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
@@ -4381,12 +4378,13 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
-    for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
+    for t in record::audio_takes(s).filter(|t| record::recorded_loop(s, t).is_none()) {
         let first = input_start(t);
-        let inputs = if t.mixer.input == soundcraft_model::Route::None {
-            vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
-        } else {
-            (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+        let from = match &t.mixer.input {
+            soundcraft_model::Route::Bus(bus) if s.bus(*bus).is_some() => TakePlan::Bus(*bus, t.format),
+            // A bus that is gone is no input either.
+            soundcraft_model::Route::None | soundcraft_model::Route::Bus(_) => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
+            _ => TakePlan::Input((0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()),
         };
         // With room for the number of the take's later files too ([`take_part`]), so a long recording can go on.
         let name = sanitize_name(&t.name);
@@ -4399,7 +4397,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
             EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
         })?;
         chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
-        plan.push((t.id, inputs, path));
+        plan.push((t.id, from, path));
     }
     Ok(plan)
 }

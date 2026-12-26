@@ -280,12 +280,7 @@ fn layout_dest(l: &Link<'_>, src_amb: bool) -> Matrix {
     m
 }
 
-/// `dst[d] += Σ_s src[s] × gain × m[s][d]` for every destination channel (no allocation).
-pub(crate) fn apply_matrix(src: &[Vec<f32>], frames: usize, dst: &mut [Vec<f32>], m: &Matrix, gain: f32) {
-    apply_matrix_span(src, 0..frames, dst, m, gain);
-}
-
-/// [`apply_matrix`] over the frames in `span` only.
+/// `dst[d] += Σ_s src[s] × gain × m[s][d]` for each destination channel over the frames in `span` (no allocation).
 pub(crate) fn apply_matrix_span(src: &[Vec<f32>], span: std::ops::Range<usize>, dst: &mut [Vec<f32>], m: &Matrix, gain: f32) {
     let ns = src.len().min(MAX_CHANNELS);
     for (d, out) in dst.iter_mut().enumerate().take(MAX_CHANNELS) {

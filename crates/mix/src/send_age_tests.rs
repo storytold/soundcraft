@@ -100,6 +100,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         monitor_only: false,
         recording: false,
         armed_input: ArmedInput::Clips,
+        bus_pos: 0,
     };
     let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false };
     process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);

@@ -1,4 +1,5 @@
 use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use soundcraft_playback::record::Recorder;
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
 type StoredStates = std::collections::BTreeMap<(soundcraft_model::TrackId, usize), Option<Vec<u8>>>;
@@ -18,10 +19,11 @@ impl SoundApp {
         self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
     }
 
-    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::hears_audio_input`]).
+    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::monitors_audio_input`]).
     pub(crate) fn meters_live(&self) -> bool {
+        let s = self.engine.session();
         self.engine.transport.playing
-            || (self.recorder.is_some() && soundcraft_mix::hears_audio_input(self.engine.session()))
+            || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
@@ -57,7 +59,7 @@ impl SoundApp {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
-        match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
+        match Recorder::open_with(&self.ui.audio) {
             Ok(r) => {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
@@ -146,9 +148,8 @@ impl SoundApp {
 
     fn check_input(&mut self) {
         let recording = self.recording_audio();
-        let Some(r) = &mut self.recorder else { return };
-        let Some(trouble) = r.trouble() else {
-            let lost = r.lost_ms();
+        let Some(trouble) = self.recorder.iter_mut().chain(&mut self.bus_recorders).find_map(Recorder::trouble) else {
+            let lost = self.recorder.iter().chain(&self.bus_recorders).map(Recorder::lost_ms).max().unwrap_or(0);
             if recording && lost > self.lost_shown {
                 self.lost_shown = lost;
                 self.ui.status = crate::localized_format!("The disk is too slow: this take has lost {lost} ms of input so far.", lost = lost);
@@ -162,14 +163,15 @@ impl SoundApp {
     /// writer failed, keeping it, and says why. A pass that records only MIDI goes on: it loses
     /// nothing with the input.
     pub(super) fn input_failed(&mut self, trouble: Trouble) {
-        let recording = self.recording_audio();
+        let device = matches!(trouble, Trouble::Device(_));
+        // A bus take can continue without the input device. A disk failure can still affect it.
+        let recording = self.recording_audio() && (!device || self.take_plan.as_ref().is_none_or(|p| p.takes.iter().any(|t| !t.bus)));
         if recording {
             self.stop_play_unasked();
             // What is said below goes by the take as it is placed, and a punch's tail would bring
             // it nothing more.
             self.end_take_tail();
         }
-        let device = matches!(trouble, Trouble::Device(_));
         // How to get the device back: said after what Stop told about the take when quitting and
         // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
         let mut reconnect = None;
@@ -1035,11 +1037,16 @@ mod tests {
 }
 
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
-/// record-enabled or input-monitored, or an aux or folder that plays a hardware input. A MIDI or
-/// instrument track listens to MIDI devices, so arming one does not open an audio device or
-/// complain that there is none.
+/// record-enabled or input-monitored ([`takes_audio_input`]), or an aux or folder on a hardware input.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+    s.tracks.iter().any(|t| takes_audio_input(t) && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+}
+
+/// Whether what a track records and monitors comes from the audio input. A MIDI or instrument
+/// track listens to MIDI devices, and one whose input is a bus to the mix, so arming either does
+/// not open an audio device or complain that there is none.
+pub(super) fn takes_audio_input(t: &soundcraft_model::Track) -> bool {
+    !t.kind.is_midi() && !matches!(t.mixer.input, soundcraft_model::Route::Bus(_))
 }
 
 /// An output that stopped asking for audio, until a device choice: reported, then reopened by
@@ -1242,6 +1249,19 @@ mod audio_input_tests {
         s.track_mut(vox).unwrap().mixer.input_monitor = false;
         s.track_mut(vox).unwrap().mixer.record_arm = true;
         assert!(wants_audio_input(&s));
+    }
+
+    /// It listens to the mix.
+    #[test]
+    fn an_audio_track_whose_input_is_a_bus_does_not_ask_for_the_audio_input() {
+        let mut s = Session::default();
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let bus = s.add_bus("Mix", ChannelFormat::Stereo);
+        let mixer = &mut s.track_mut(vox).unwrap().mixer;
+        (mixer.record_arm, mixer.input_monitor) = (true, true);
+        assert!(wants_audio_input(&s));
+        s.track_mut(vox).unwrap().mixer.input = Route::Bus(bus);
+        assert!(!wants_audio_input(&s));
     }
 
     #[test]

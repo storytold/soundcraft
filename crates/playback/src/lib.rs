@@ -194,6 +194,8 @@ enum Cmd {
     Recording(bool, u64),
     /// The range a recording punches into ([`Player::set_punch`]).
     Punch(Option<Range>),
+    /// The takes of busses a record pass fills ([`Player::record_busses`]).
+    Busses(Arc<[record::BusTap]>),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -1173,6 +1175,16 @@ impl Player {
         let _ = self.tx.send(Cmd::Punch(punch));
     }
 
+    /// The takes of busses ([`record::Recorder::of_bus`]) that the next record pass fills, armed; none
+    /// lets go of the last pass's. Call it before [`Player::set_recording`]. They start at `start` on the
+    /// timeline, or without one where the next Play does. Each lines up with the tracks its bus was made
+    /// from, however late delay compensation makes the bus; a pass that ends by itself plays on for
+    /// that long, so that a take reaches the end too.
+    pub fn record_busses(&self, takes: &[record::Recorder], start: Option<Samples>) {
+        let taps = takes.iter().filter_map(|take| take.tap(start)).collect();
+        self.side().give_busses(&self.tx, taps);
+    }
+
     /// Stop. Auditions sent before this never sound after it, even when they reach the audio
     /// thread in the same callback as the Stop. A preview ends too.
     pub fn stop(&self) {
@@ -1532,3 +1544,6 @@ impl Drop for Player {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bus_take_tests;

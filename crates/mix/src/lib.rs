@@ -126,7 +126,7 @@ use parts::{Offered, bus_channels, new_bus, structure_key};
 #[cfg(target_os = "linux")]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{active_vca, processing_order, solo_muted_tracks};
-pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
+pub use routing::{can_play_bus, feeds_itself, hears_audio_input, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -137,8 +137,8 @@ pub use stream::{
     whole,
 };
 use strip::{
-    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
-    strip_format,
+    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, hears_bus, note_insert_latency, process_strip,
+    strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -933,6 +933,9 @@ impl MixEngine {
                 if !self.offered.order(key, &mut self.order) {
                     self.offered.made_here();
                     self.order = processing_order(s);
+                    // An audio track that starts or stops hearing its bus goes over to the other phase: neither list grows then.
+                    self.work.reserve(s.tracks.len());
+                    self.aux_fed.reserve(s.busses.len());
                 }
                 self.ordered = key;
             }
@@ -994,8 +997,10 @@ impl MixEngine {
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
-        for &i in &order {
-            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !is_aux(t)) else { continue };
+        for (i, t) in s.tracks.iter().enumerate() {
+            if !is_live(t) || self.plays_bus(s, t) {
+                continue;
+            }
             if let Some(st) = self.strips.remove(&t.id) {
                 work.push((i, st));
             }
@@ -1010,7 +1015,7 @@ impl MixEngine {
         }
         let busses = std::mem::take(&mut self.busses);
         let first = std::mem::take(&mut self.start_values);
-        let live_in = self.live_input(armed_input);
+        let live_in = self.live_input(armed_input, pos);
         let solo_muted = &self.solo_muted;
         let here = |(i, _): &(usize, Strip)| s.tracks.get(*i).is_some_and(|t| moves_hosted_knobs(t, first));
         run_strips(&mut work, here, |(i, st)| {
@@ -1064,8 +1069,14 @@ impl MixEngine {
         }
     }
 
+    /// Whether `t` plays a bus in this block, and so comes after the tracks that fill it: an aux or folder, or an audio
+    /// track that hears a bus as its input.
+    fn plays_bus(&self, s: &Session, t: &Track) -> bool {
+        is_aux(t) || hears_bus(s, t, &self.live_input(ArmedInput::Clips, 0))
+    }
+
     /// The live audio and MIDI input of the block.
-    fn live_input(&self, armed_input: ArmedInput) -> LiveInput<'_> {
+    fn live_input(&self, armed_input: ArmedInput, bus_pos: Samples) -> LiveInput<'_> {
         LiveInput {
             input: &self.input,
             midi: &self.midi,
@@ -1076,6 +1087,7 @@ impl MixEngine {
             monitor_only: self.monitor_only,
             recording: self.recording,
             armed_input,
+            bus_pos,
         }
     }
 
@@ -1127,7 +1139,10 @@ impl MixEngine {
         let frames = blk.frames;
         let pdc = s.edit.delay_compensation;
         if pdc {
-            for t in s.tracks.iter().filter(|t| is_aux(t) && !t.inactive) {
+            for t in s.tracks.iter().filter(|t| !t.inactive) {
+                if !self.plays_bus(s, t) {
+                    continue;
+                }
                 if let Some(st) = self.strips.get_mut(&t.id) {
                     // The buses of this block are not mixed yet: they are as late as in the last one.
                     let age = st.input_age;
@@ -1136,8 +1151,8 @@ impl MixEngine {
             }
         }
         let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let returns = self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(|t| is_live(t) && self.plays_bus(s, t)));
+        let lmax_a = if pdc { returns.map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
         let mut lmax_m = 0usize;
@@ -1167,7 +1182,10 @@ impl MixEngine {
                 self.main_outputs.retain(|&i| i != 0);
                 self.aux_fed_outputs.push(0);
             }
-            for t in s.tracks.iter().filter(|t| is_aux(t) && is_live(t)) {
+            for t in s.tracks.iter().filter(|t| is_live(t)) {
+                if !self.plays_bus(s, t) {
+                    continue;
+                }
                 match &t.mixer.output {
                     Route::Bus(b) if !self.aux_fed.contains(b) => self.aux_fed.push(*b),
                     Route::Hardware(name) => {
@@ -1227,13 +1245,15 @@ impl MixEngine {
         }
     }
 
-    /// Phase 2: auxes in dependency order (they read busses).
+    /// Phase 2: auxes, and audio tracks that hear a bus, in dependency order (they read busses).
     fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
-        let armed_input = self.armed_input(pos, frames);
-        for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t) && is_aux(t)) {
+        for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t)) {
+            if !self.plays_bus(s, t) {
+                continue;
+            }
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
             let blk = Block { soloed_out: self.solo_muted.get(i).copied().unwrap_or(false), ..blk };
             if st.scratch.len() < self.max_block {
@@ -1242,7 +1262,9 @@ impl MixEngine {
             if self.lfe_lowpass_hz > 0.0 {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
-            let live_in = self.live_input(armed_input);
+            let late = if let Route::Bus(b) = &t.mixer.input { self.bus_latency(*b) } else { 0 };
+            let bus_pos = pos.saturating_sub(i64::try_from(late).unwrap_or(i64::MAX));
+            let live_in = self.live_input(self.armed_input(bus_pos, frames), bus_pos);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
@@ -1340,9 +1362,21 @@ impl MixEngine {
     }
 
     /// The delay-compensation latency written onto `bus`: the slowest track insert, plus the
-    /// slowest aux return when an aux returns onto this bus.
-    fn bus_latency(&self, bus: BusId) -> usize {
+    /// slowest aux return when an aux returns onto this bus. What the bus holds after a block is
+    /// that much behind the block's position.
+    pub fn bus_latency(&self, bus: BusId) -> usize {
         self.track_latency + if self.aux_fed.contains(&bus) { self.aux_latency } else { 0 }
+    }
+
+    /// What a track of `format` hears of `bus` in the block just rendered, in the first `frames` of `out` (its channels).
+    /// Silence when there is no such bus. Never allocates.
+    pub fn read_bus(&self, bus: BusId, format: ChannelFormat, frames: usize, out: &mut [Vec<f32>]) {
+        for channel in out.iter_mut() {
+            channel.iter_mut().take(frames).for_each(|x| *x = 0.0);
+        }
+        if let Some(src) = self.busses.get(&bus) {
+            src.add_to(out, format, 0..frames);
+        }
     }
 
     /// Copy one rendered block of `bus` into `out`. A missing bus stays silent.
@@ -1373,7 +1407,7 @@ impl MixEngine {
             Route::Hardware(name) => output_index(s, name),
             _ => None,
         };
-        let aux_wait = !is_aux(t)
+        let aux_wait = !self.plays_bus(s, t)
             && match route {
                 Route::Main => true,
                 Route::Bus(b) => self.aux_fed.contains(b),
@@ -1644,6 +1678,11 @@ fn is_live(t: &Track) -> bool {
     !t.inactive && has_pan_and_sends(t.kind)
 }
 
+/// Whether a track hears its audio input while the transport is stopped: a bus, or a device's when that is open.
+pub fn monitors_audio_input(s: &Session, device_open: bool) -> bool {
+    s.tracks.iter().any(|t| is_live(t) && (device_open || matches!(t.mixer.input, Route::Bus(_))) && strip::listens(s, t, true))
+}
+
 /// The buffers a track output or send to `route` mixes into, their format, and for a bus its
 /// signal age (which bus send automation reads by): the main mix (also for the main path by name),
 /// a bus, or a named output path's hardware channels. `None` when there is nowhere to play it: no
@@ -1818,3 +1857,6 @@ mod tests;
 
 #[cfg(test)]
 mod send_age_tests;
+
+#[cfg(test)]
+mod bus_input_tests;

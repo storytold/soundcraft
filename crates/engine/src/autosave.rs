@@ -930,7 +930,7 @@ fn unfinished_takes(
                 known_run.push(path.clone());
             } else {
                 let folders = if in_media { &media } else { &folders };
-                match repair_take(&path, &file, folders, t.channels, plan.rate, true) {
+                match repair_take(&path, &file, folders, t.channels, [s.sample_rate.hz(), plan.rate], true) {
                     Ok(frames) if frames > 0 => {
                         for done in known_run.drain(..) {
                             takes.push((t.track, done.clone()));
@@ -1134,11 +1134,12 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
 /// it, and cut the file to whole frames, dropping a partial last frame; returns its frames. The
 /// recorder rewrites the header only every second, so a crash leaves up to a second uncovered.
+/// A bus take uses the session rate and an input take uses the device rate.
 /// Only a regular file in one of `folders` that starts with the header the recorder writes, and
 /// that may be written where automation folders are in force, is touched. The header is put back
 /// as it was should writing the new one fail. `sync`: whether to wait until the file is on disk;
 /// Stop doesn't, as that waits for all the audio the system still holds for the file.
-fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32, sync: bool) -> std::io::Result<u64> {
+fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rates: [u32; 2], sync: bool) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     // The file is rewritten: reading it isn't enough when automation folders are in force.
     crate::file_access::check_write(file).map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))?;
@@ -1151,22 +1152,23 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     }
     // A WAV header holds no more channels than this: the plan is damaged.
     let channels = u16::try_from(channels).map_err(|_| refuse("not a take SoundCraft recorded"))?;
-    let header = |frames| take_header(path, rate, channels, frames);
+    let header = |rate, frames| take_header(path, rate, channels, frames);
     let block = u64::from(channels.max(1)) * 4;
-    let expected = header(0)?;
+    // As long at any rate.
+    let expected = header(rates[0], 0)?;
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
     let mut head = vec![0u8; expected.len()];
     // A file cut short before its header was whole is no take; a read that failed (its drive went
     // away) says nothing about the file, so it stays a failure a later recovery may get past.
-    match std::io::Read::read_exact(&mut f, &mut head) {
-        Ok(()) if is_take_header(&head, block, header) => {}
-        Ok(()) => return Err(refuse("not a take SoundCraft recorded")),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(refuse("not a take SoundCraft recorded")),
+    let rate = match std::io::Read::read_exact(&mut f, &mut head) {
+        Ok(()) => rates.into_iter().find(|rate| is_take_header(&head, block, |frames| header(*rate, frames))),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
         Err(e) => return Err(e),
-    }
+    };
+    let rate = rate.ok_or_else(|| refuse("not a take SoundCraft recorded"))?;
     let audio = f.metadata()?.len().saturating_sub(expected.len() as u64);
     let frames = audio / block;
-    rewrite_header(&mut f, &head, &header(frames)?)?;
+    rewrite_header(&mut f, &head, &header(rate, frames)?)?;
     // Without the start of a frame it ends in.
     f.set_len(expected.len() as u64 + frames * block)?;
     if sync {
@@ -1200,7 +1202,7 @@ pub(crate) fn cover_take(path: &Path, file: &Path, frames: u64, channels: usize,
         return Ok(());
     }
     let folder: Vec<PathBuf> = file.parent().and_then(|d| std::fs::canonicalize(d).ok()).into_iter().collect();
-    repair_take(path, file, &folder, channels, rate, false).map(drop)
+    repair_take(path, file, &folder, channels, [rate; 2], false).map(drop)
 }
 
 /// `head` is a header the recorder writes for a take whose frames are `block` bytes (`header`
@@ -2232,7 +2234,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track, path: file, channels: 1 }],
+                takes: vec![Take { track, path: file, channels: 1, bus: false }],
             };
             let root = dir.join("Plan");
             let mut a = Autosave::create(&root, "Vox").unwrap();
@@ -2572,7 +2574,7 @@ mod tests {
             placement_offset: 128,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, bus: false }],
         };
         let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
@@ -2593,6 +2595,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The plan holds the rate of the input. A take of a bus is at the session's.
+    #[test]
+    fn a_take_of_the_input_and_one_of_a_bus_are_each_recovered_at_its_own_rate() {
+        use crate::io::Take;
+        for (what, rate, frames) in [("the input", 44_100, 441), ("a bus", 48_000, 480)] {
+            let dir = folder(&format!("autosave-take-at-{rate}"));
+            let root = dir.join("Autosave");
+            let mut e = Engine::default();
+            let track = soundcraft_model::TrackId(e.execute("track.new", &json!({"format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
+            std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+            std::fs::write(&take, [take_header(1, rate, 100).unwrap(), vec![0; 4 * frames]].concat()).unwrap();
+            let plan = Recording {
+                start: 48_000,
+                pass: None,
+                punch: None,
+                placement_offset: -120,
+                record_offset: 120,
+                rate: 44_100,
+                takes: vec![Take { track, path: take, channels: 1, bus: rate == 48_000 }],
+            };
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, Some(plan));
+            drop(w);
+            let mut r = Engine::default();
+            recover(&mut r, &leftovers(&root)[0]).unwrap();
+            let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+            assert_eq!(clips, [(if rate == 48_000 { 48_000 } else { 48_120 }, 480)], "a take of {what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A crash in a version that recorded a session named AUX into a folder called AUX. Windows can't
     /// make that folder.
     #[cfg(not(windows))]
@@ -2607,7 +2641,7 @@ mod tests {
         let take = root.join("AUX/Audio Files/Vox_01.wav");
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 480).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
-        let takes = vec![crate::io::Take { track, path: take, channels: 1 }];
+        let takes = vec![crate::io::Take { track, path: take, channels: 1, bus: false }];
         let w = Autosaver::new(root.clone());
         w.write(
             e.session_arc(),
@@ -2645,7 +2679,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track, path: take, channels: 1 }],
+                takes: vec![Take { track, path: take, channels: 1, bus: false }],
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), origin, Some(plan.clone()));
@@ -2687,7 +2721,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track, path, channels: 1 }],
+                takes: vec![Take { track, path, channels: 1, bus: false }],
             }
         };
         let first = plan("First");
@@ -2724,7 +2758,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: dir.0.join(folder).join("Audio Files/Vox_01.wav"), channels: 1 }],
+            takes: vec![Take { track, path: dir.0.join(folder).join("Audio Files/Vox_01.wav"), channels: 1, bus: false }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), Some(file("First")), Some(plan("First")));
@@ -2764,7 +2798,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track, path, channels: 1 }],
+                takes: vec![Take { track, path, channels: 1, bus: false }],
             }
         };
         let w = Autosaver::new(root.clone());
@@ -2852,7 +2886,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, bus: false }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -2890,7 +2924,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
         };
         // The autosave as the pass was under way, with its plan.
         let w = Autosaver::new(root.clone());
@@ -2935,7 +2969,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, bus: false }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -3001,7 +3035,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, bus: false }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -3081,7 +3115,10 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: vox_take.clone(), channels: 1 }, Take { track: gtr, path: gtr_take.clone(), channels: 1 }],
+            takes: vec![
+                Take { track: vox, path: vox_take.clone(), channels: 1, bus: false },
+                Take { track: gtr, path: gtr_take.clone(), channels: 1, bus: false },
+            ],
         };
         let clips = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
@@ -3144,7 +3181,7 @@ mod tests {
                 placement_offset: offset,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
             };
             let clips = |e: &Engine| e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
             let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
@@ -3187,11 +3224,11 @@ mod tests {
             // The first take's file isn't there; the second's is, when there is one.
             let missing = crate::io::take_into(&media, Path::new("Vox_01.wav"));
             let mut takes = vec![(vox, missing.clone())];
-            let mut plan_takes = vec![Take { track: vox, path: missing, channels: 1 }];
+            let mut plan_takes = vec![Take { track: vox, path: missing, channels: 1, bus: false }];
             if other {
                 let present = managed_take(&media, "Gtr_01.wav", &audio, &[500]);
                 takes.push((gtr, present.clone()));
-                plan_takes.push(Take { track: gtr, path: present, channels: 1 });
+                plan_takes.push(Take { track: gtr, path: present, channels: 1, bus: false });
             }
             let plan = Recording { start: 120, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: plan_takes };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
@@ -3225,7 +3262,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
             };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
             assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
@@ -3259,7 +3296,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -3307,7 +3344,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track, path: take, channels: 1 }],
+                takes: vec![Take { track, path: take, channels: 1, bus: false }],
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
@@ -3361,7 +3398,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
+            takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1, bus: false }).collect(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));

@@ -478,6 +478,15 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
     Ok(json!({"value": v}))
 }
 
+/// `reply`, which names the record-enabled tracks that can't be recorded in its `warnings`, if there are any.
+pub(super) fn with_refused_takes(e: &Engine, mut reply: Value) -> Value {
+    let refused = crate::io::refused_takes(e.session());
+    if !refused.is_empty() {
+        reply["warnings"] = json!(refused);
+    }
+    reply
+}
+
 /// Record-enable tracks and their group siblings, except those in Record Safe.
 fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.record_arm";
@@ -512,7 +521,8 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.record_arm = v;
         }
     }
-    Ok(json!({"value": v, "record_safe": kept_out}))
+    let reply = json!({"value": v, "record_safe": kept_out});
+    Ok(if v { with_refused_takes(e, reply) } else { reply })
 }
 
 /// Put tracks in Record Safe or release them. A take being recorded goes on: what a pass records

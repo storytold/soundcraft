@@ -1,0 +1,448 @@
+//! Takes of busses (#1931), as the output callback writes them.
+
+use super::record::{InputRing, Recorder, TakeFiles};
+use super::*;
+use soundcraft_mix::render_bus;
+use soundcraft_model::{BusId, ChannelFormat, Clip, Insert, Route, SourceAudio, SourceId, TrackKind};
+use std::path::{Path, PathBuf};
+
+/// Delay compensation makes the bus of [`session`] this late.
+const LATE: usize = 240;
+
+/// Frames of a callback here: not a whole number of blocks.
+const CALLBACK: usize = 700;
+
+/// A session whose bus `Mix` gets a clip of `format`. No two samples of a channel are alike.
+fn session_of(format: ChannelFormat) -> (Session, BusId) {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let mix = s.add_bus("Mix", format);
+    let source = s.add_track(TrackKind::Audio, format, None);
+    let ramp = |level: f32| (0..24_000).map(|i| level * (0.5 + i as f32 / 48_000.0)).collect();
+    let channels = [0.5, -0.25, 0.4, -0.3].into_iter().take(format.channels()).map(ramp).collect();
+    s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels })));
+    let id = s.new_clip_id();
+    let track = s.track_mut(source).unwrap();
+    track.playlist_mut().unwrap().clips.push(Clip::audio(id, "ramp", SourceId(6), 0, 0, 24_000));
+    track.mixer.output = Route::Bus(mix);
+    (s, mix)
+}
+
+/// An insert that only delays, by [`LATE`].
+fn delay() -> Option<Insert> {
+    let mut delay = Insert::new("compressor");
+    delay.params.insert("lookahead".into(), 5.0);
+    delay.params.insert("ratio".into(), 1.0);
+    Some(delay)
+}
+
+/// A stereo one, whose clip goes through an insert that delays it.
+fn session() -> (Session, BusId) {
+    let (mut s, mix) = session_of(ChannelFormat::Stereo);
+    s.tracks[0].mixer.inserts[0] = delay();
+    (s, mix)
+}
+
+/// The output callback playing a session, and a recorder armed for a take of its bus.
+struct Pass {
+    st: AudioState,
+    tx: Sender<Cmd>,
+    shared: Arc<Shared>,
+    /// An input device, which sends the same loud signal all the time.
+    input: Arc<InputRing>,
+    recorder: Recorder,
+    file: PathBuf,
+}
+
+impl Pass {
+    fn new(name: &str, s: &Session, bus: BusId, format: ChannelFormat) -> Pass {
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
+        let input = InputRing::new(2, 48_000);
+        tx.send(Cmd::Input(Arc::clone(&input))).unwrap();
+        let file = std::env::temp_dir().join(format!("soundcraft-bus-take-{name}-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut recorder = Recorder::of_bus(bus, format, 48_000);
+        let files = TakeFiles {
+            create_parent: false,
+            samples: u64::MAX,
+            part: |first: &Path, _| first.to_path_buf(),
+            header: |_, rate, channels, frames| craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other),
+        };
+        recorder.arm(vec![(TrackId(1), (0..format.channels()).collect(), file.clone())], files).unwrap();
+        Pass { st, tx, shared, input, recorder, file }
+    }
+
+    fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.tx.send(Cmd::Play { from, end, looped }).unwrap();
+    }
+
+    /// What [`Player::record_busses`] and [`Player::set_recording`] send.
+    fn record(&self, start: Option<Samples>) {
+        self.tx.send(Cmd::Busses([self.recorder.tap(start).unwrap()].into())).unwrap();
+        self.tx.send(Cmd::Recording(true, 0)).unwrap();
+    }
+
+    fn callbacks(&mut self, count: usize) {
+        for _ in 0..count {
+            self.input.push(&[0.9; 2 * CALLBACK]);
+            self.st.fill(&mut [0.0; 2 * CALLBACK], 2);
+        }
+    }
+
+    fn position(&self) -> Samples {
+        self.shared.position.load(Ordering::Relaxed)
+    }
+
+    fn playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Relaxed)
+    }
+
+    /// The channels of the take.
+    fn take(mut self) -> Vec<Vec<f32>> {
+        let (takes, problem) = self.recorder.finish();
+        assert_eq!((takes, problem), (vec![(TrackId(1), self.file.clone())], None));
+        let audio = craft_audio::decode(&std::fs::read(&self.file).unwrap(), None).unwrap().1;
+        let _ = std::fs::remove_file(&self.file);
+        audio.channels
+    }
+}
+
+/// `take` is what `file.bounce_mix` writes for the bus of `s` from `from` on, on every channel.
+fn assert_bus(s: &Session, bus: BusId, take: &[Vec<f32>], from: Samples, what: &str) {
+    let len = take[0].len();
+    let want = render_bus(s, bus, Range::new(from, from + len as i64), 512);
+    assert_eq!(take.len(), want.len());
+    for (c, (got, want)) in take.iter().zip(&want).enumerate() {
+        // Without delay compensation the bus starts with the delay.
+        assert!(want.iter().skip(LATE).all(|x| x.abs() > 0.1), "{what}: the bus is heard all the time");
+        let off = got.iter().zip(want).position(|(a, b)| (a - b).abs() > 1e-5);
+        assert_eq!(off, None, "{what}: channel {c} of {len} frames differs from there on");
+    }
+}
+
+#[test]
+fn a_stopped_track_hears_and_meters_its_bus_without_an_input_device() {
+    let (mut s, bus) = session_of(ChannelFormat::Stereo);
+    s.tracks[0].mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let source = s.tracks[0].id;
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    for input in [Route::Hardware("In 1".into()), Route::Bus(bus)] {
+        let mixer = &mut s.track_mut(rec).unwrap().mixer;
+        (mixer.input, mixer.input_monitor) = (input.clone(), true);
+        let mut st = AudioState::new(channel().1, tests::test_shared(), Arc::new(s.clone()), 48_000.0, channel().0);
+        let mut out = [0.0; 2 * CALLBACK];
+        st.fill(&mut out, 2);
+        let heard = input == Route::Bus(bus);
+        assert_eq!(out.iter().any(|x| x.abs() > 0.0), heard, "{input:?}");
+        let meters = st.shared.meters.lock().unwrap();
+        assert_eq!(meters.tracks.get(&source).is_some_and(|m| m.peak[0] > 0.0), heard, "{input:?}");
+        assert_eq!(meters.main.peak[0] > 0.0, heard, "{input:?}");
+    }
+}
+
+#[test]
+fn a_take_of_a_bus_is_the_bus_sample_by_sample() {
+    for compensated in [true, false] {
+        let (mut s, bus) = session();
+        s.edit.delay_compensation = compensated;
+        let mut pass = Pass::new(&format!("plain-{compensated}"), &s, bus, ChannelFormat::Stereo);
+        pass.record(None);
+        pass.play(1_000, None, None);
+        pass.callbacks(10);
+        let played = usize::try_from(pass.position() - 1_000).unwrap();
+        let take = pass.take();
+        assert_eq!(take[0].len(), played - if compensated { LATE } else { 0 });
+        assert_bus(&s, bus, &take, 1_000, &format!("delay compensation {compensated}"));
+    }
+}
+
+/// As the track hears the bus: both sides at -6 dB.
+#[test]
+fn a_mono_take_of_a_stereo_bus_holds_both_sides() {
+    let (s, bus) = session();
+    let mut pass = Pass::new("mono", &s, bus, ChannelFormat::Mono);
+    pass.record(None);
+    pass.play(1_000, None, None);
+    pass.callbacks(4);
+    let take = pass.take();
+    let both = render_bus(&s, bus, Range::new(1_000, 1_000 + take[0].len() as i64), 512);
+    assert_eq!(take.len(), 1);
+    for (at, got) in take[0].iter().enumerate() {
+        let want = 0.5 * (both[0][at] + both[1][at]);
+        assert!((got - want).abs() < 1e-5, "sample {at}: {got}, want {want}");
+    }
+}
+
+/// As the track hears the bus: a quad one has nothing for the centre and the LFE of a 5.1 track.
+#[test]
+fn a_surround_take_of_another_surround_bus_has_every_channel_in_its_place() {
+    let (s, bus) = session_of(ChannelFormat::Quad);
+    let mut pass = Pass::new("surround", &s, bus, ChannelFormat::Surround51);
+    pass.record(None);
+    pass.play(1_000, None, None);
+    pass.callbacks(4);
+    let mut take = pass.take();
+    // L, R, C, LFE, Ls, Rs.
+    assert!(take.drain(2..4).flatten().all(|x| x == 0.0), "the centre and the LFE");
+    assert_bus(&s, bus, &take, 1_000, "the channels of the bus");
+}
+
+/// The bus has what is at the end later than the pass gets there.
+#[test]
+fn a_pass_that_ends_by_itself_holds_the_bus_up_to_the_end() {
+    let (s, bus) = session();
+    let mut pass = Pass::new("end", &s, bus, ChannelFormat::Stereo);
+    pass.record(None);
+    pass.play(1_000, Some(5_000), None);
+    pass.callbacks(10);
+    assert!(!pass.playing());
+    let take = pass.take();
+    assert_eq!(take[0].len(), 4_000);
+    assert_bus(&s, bus, &take, 1_000, "up to the end");
+}
+
+/// For MIDI the pass is over at its end, also when Stop comes while it waits for the bus: a key held that long doesn't
+/// make the take longer, and one pressed meanwhile isn't in it.
+#[test]
+fn a_midi_take_ends_with_the_pass_while_the_bus_catches_up() {
+    for stop in [false, true] {
+        let (s, bus) = session();
+        let mut pass = Pass::new("midi", &s, bus, ChannelFormat::Stereo);
+        let feed = Arc::new(midi::MidiFeed::default());
+        feed.set_connected(1);
+        feed.set_clock(1);
+        pass.tx.send(Cmd::Midi(Arc::clone(&feed))).unwrap();
+        let end = (4 * CALLBACK - LATE / 2) as i64;
+        pass.play(0, Some(end), None);
+        pass.callbacks(1);
+        pass.record(Some(pass.position()));
+        pass.callbacks(1);
+        feed.receive(0, &[0x90, 60, 100]);
+        pass.callbacks(2);
+        assert_eq!((pass.position(), pass.playing()), (end, true), "the bus isn't there yet");
+        feed.receive(0, &[0x80, 60, 0]);
+        feed.receive(0, &[0x90, 64, 100]);
+        if stop {
+            pass.tx.send(Cmd::Stop).unwrap();
+        }
+        pass.callbacks(1);
+        assert_eq!((pass.position(), pass.playing()), (end, false), "stop: {stop}");
+        let ended = feed.end_pass();
+        pass.tx.send(Cmd::Recording(false, ended)).unwrap();
+        pass.callbacks(1);
+        let mut played = Vec::new();
+        feed.take_recorded(&mut played);
+        let keys: Vec<_> = played.iter().map(|e| (e.status, e.data1)).collect();
+        assert_eq!((keys, feed.stopped_at(ended)), (vec![(0x90, 60)], Some(end)), "stop: {stop}");
+        pass.take();
+    }
+}
+
+/// The pass plays on for the bus that a return with a delay plays into. The other bus isn't late.
+#[test]
+fn takes_of_busses_that_are_not_equally_late_both_end_where_the_pass_does() {
+    let (mut s, bus) = session_of(ChannelFormat::Stereo);
+    let late = s.add_bus("Late", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    (mixer.input, mixer.output, mixer.inserts[0]) = (Route::Bus(bus), Route::Bus(late), delay());
+    let mut pass = Pass::new("not-late", &s, bus, ChannelFormat::Stereo);
+    let other = Pass::new("late", &s, late, ChannelFormat::Stereo);
+    pass.tx.send(Cmd::Busses([&pass, &other].map(|p| p.recorder.tap(None).unwrap()).into())).unwrap();
+    pass.tx.send(Cmd::Recording(true, 0)).unwrap();
+    pass.play(1_000, Some(5_000), None);
+    pass.callbacks(10);
+    for (pass, bus, what) in [(pass, bus, "the bus that isn't late"), (other, late, "the bus that is late")] {
+        let take = pass.take();
+        assert_eq!(take[0].len(), 4_000, "{what}");
+        assert_bus(&s, bus, &take, 1_000, what);
+    }
+}
+
+#[test]
+fn loop_recording_a_bus_keeps_in_step_with_the_loop() {
+    let (s, bus) = session();
+    let mut pass = Pass::new("loop", &s, bus, ChannelFormat::Stereo);
+    pass.record(None);
+    pass.play(1_000, None, Some(Range::new(1_000, 4_000)));
+    pass.callbacks(15);
+    let take = pass.take();
+    assert!(take[0].len() > 3 * 3_000);
+    for round in 0..3 {
+        let round_of = |c: &Vec<f32>| c[round * 3_000..(round + 1) * 3_000].to_vec();
+        assert_bus(&s, bus, &take.iter().map(round_of).collect::<Vec<_>>(), 1_000, &format!("round {round}"));
+    }
+}
+
+/// Where Record was pressed is where the take goes. By the time the callback hears of it, it is `gone` further on. The bus
+/// is late, so it still holds what is up to that far back; the rest is silence.
+#[test]
+fn a_take_of_a_bus_begun_while_playing_starts_where_record_was_pressed() {
+    for gone in [0, 100, LATE + 60] {
+        let (s, bus) = session();
+        let mut pass = Pass::new(&format!("punch-in-{gone}"), &s, bus, ChannelFormat::Stereo);
+        pass.play(0, None, None);
+        pass.callbacks(3);
+        let pressed = pass.position() - gone as i64;
+        pass.record(Some(pressed));
+        pass.callbacks(5);
+        let mut take = pass.take();
+        let silent = gone.saturating_sub(LATE);
+        assert!(take.iter().all(|c| c[..silent].iter().all(|x| *x == 0.0)), "{gone}");
+        take.iter_mut().for_each(|c| drop(c.drain(..silent)));
+        assert_bus(&s, bus, &take, pressed + silent as i64, &format!("{gone} further on"));
+    }
+}
+
+/// Record is pressed 710 samples before the callback hears of it. In between, the loop went round.
+#[test]
+fn a_take_of_a_bus_begun_just_before_the_loop_goes_round_starts_where_record_was_pressed() {
+    let (s, bus) = session();
+    let mut pass = Pass::new("punch-in-loop", &s, bus, ChannelFormat::Stereo);
+    pass.play(0, None, Some(Range::new(0, 3_000)));
+    pass.callbacks(5);
+    let at = pass.position();
+    assert!((LATE as i64..710).contains(&at), "just gone round: {at}");
+    pass.record(Some(at + 3_000 - 710));
+    pass.callbacks(2);
+    let more = pass.position() - at;
+    let mut take = pass.take();
+    let silent = 710 - LATE;
+    assert_eq!(take[0].len(), silent + more as usize);
+    take.iter_mut().for_each(|c| drop(c.drain(..silent)));
+    assert_bus(&s, bus, &take, at - LATE as i64, "the round after");
+}
+
+/// The insert that delays the bus is taken out in the middle of the pass, and put in again. When it goes, the bus jumps over
+/// what is still in it.
+#[test]
+fn a_take_of_a_bus_stays_in_step_when_the_delay_changes() {
+    let (s, bus) = session();
+    let mut prompt = s.clone();
+    prompt.tracks[0].mixer.inserts[0] = None;
+    let mut pass = Pass::new("delay-changes", &s, bus, ChannelFormat::Stereo);
+    pass.record(None);
+    pass.play(1_000, None, None);
+    for s in [&s, &prompt, &s] {
+        pass.tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
+        pass.callbacks(4);
+    }
+    let played = usize::try_from(pass.position() - 1_000).unwrap();
+    let take = pass.take();
+    assert_eq!(take[0].len(), played - LATE);
+    let want = render_bus(&s, bus, Range::new(1_000, 1_000 + take[0].len() as i64), 512);
+    let off: Vec<usize> = (0..take[0].len()).filter(|&i| (take[0][i] - want[0][i]).abs() > 1e-5).collect();
+    assert_eq!(off, (off[0]..off[0] + LATE).collect::<Vec<_>>(), "only what the bus jumped over is not in the take");
+    assert!(off.iter().all(|&i| take[0][i] == 0.0), "that is silence");
+}
+
+/// The pass plays on for a bus that is later still. When the delay of the other one goes meanwhile, what its take lacks up
+/// to the end is silence, and nothing comes after that.
+#[test]
+fn a_take_of_a_bus_is_as_long_as_the_pass_when_the_delay_goes_at_its_end() {
+    let (mut s, bus) = session();
+    let later = s.add_bus("Later", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    (mixer.input, mixer.output, mixer.inserts[0]) = (Route::Bus(bus), Route::Bus(later), delay());
+    let mut prompt = s.clone();
+    prompt.tracks[0].mixer.inserts[0] = None;
+    for before in 1..8 {
+        let mut pass = Pass::new(&format!("delay-goes-{before}"), &s, bus, ChannelFormat::Stereo);
+        let other = Pass::new(&format!("later-{before}"), &s, later, ChannelFormat::Stereo);
+        pass.tx.send(Cmd::Busses([&pass, &other].map(|p| p.recorder.tap(None).unwrap()).into())).unwrap();
+        pass.tx.send(Cmd::Recording(true, 0)).unwrap();
+        pass.play(1_000, Some(5_000), None);
+        pass.callbacks(before);
+        pass.tx.send(Cmd::Session(Arc::new(prompt.clone()), Vec::new(), None)).unwrap();
+        pass.callbacks(8);
+        assert!(!pass.playing());
+        other.take();
+        assert_eq!(pass.take()[0].len(), 4_000, "after {before} callbacks");
+    }
+}
+
+#[test]
+fn takes_of_busses_are_freed_on_the_ui_thread() {
+    let (s, bus) = session();
+    let mut pass = Pass::new("freed", &s, bus, ChannelFormat::Stereo);
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut given = Vec::new();
+    for _ in 0..3 {
+        let taps: Arc<[record::BusTap]> = [pass.recorder.tap(None).unwrap()].into();
+        given.push(Arc::downgrade(&taps));
+        side.give_busses(&pass.tx, taps);
+        pass.callbacks(1);
+        assert!(given.iter().all(|taps| taps.strong_count() > 0), "freed on the audio thread");
+    }
+    side.collect_garbage();
+    let kept: Vec<_> = given.iter().map(|taps| taps.strong_count() > 0).collect();
+    assert_eq!(kept, [false, false, true], "only what the audio thread has is left");
+}
+
+/// An armed track with no clips hears its delayed bus only where it punches in.
+fn monitored_bus(name: &str, round: Range, punch: Option<Range>) -> Pass {
+    let (mut s, bus) = session();
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mixer = &mut s.track_mut(rec).unwrap().mixer;
+    (mixer.input, mixer.record_arm) = (Route::Bus(bus), true);
+    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    let pass = Pass::new(name, &s, bus, ChannelFormat::Stereo);
+    pass.record(None);
+    pass.tx.send(Cmd::Punch(punch)).unwrap();
+    pass.play(round.start, None, Some(round));
+    pass
+}
+
+/// Loop Record uses the loop as the punch range so the track plays its clips through the pre-roll.
+#[test]
+fn loop_record_keeps_the_delayed_bus_audible_across_the_wrap() {
+    let round = Range::new(4_800, 14_400);
+    let wrap = usize::try_from(round.len()).unwrap();
+    for punch in [None, Some(round)] {
+        let mut pass = monitored_bus(&format!("round-{}", punch.is_some()), round, punch);
+        let mut left = Vec::new();
+        while left.len() < wrap + CALLBACK {
+            let mut out = [0.0; 2 * CALLBACK];
+            pass.st.fill(&mut out, 2);
+            left.extend(out.into_iter().step_by(2));
+        }
+        pass.take();
+        let silent = left[wrap - CALLBACK..wrap + CALLBACK].iter().filter(|x| x.abs() < 0.1).count();
+        assert_eq!(silent, 0, "silent samples around the wrap, punch {punch:?}");
+    }
+}
+
+/// The player can loop a wider range than the part being punched.
+#[test]
+fn loop_record_keeps_a_shorter_punch_on_the_next_round() {
+    let round = Range::new(4_800, 14_400);
+    let punch = Range::new(6_000, 12_000);
+    let mut pass = monitored_bus("short-punch", round, Some(punch));
+    let mut out = vec![0.0; 2 * usize::try_from(round.len()).unwrap()];
+    pass.st.fill(&mut out, 2);
+    pass.st.fill(&mut out, 2);
+    pass.take();
+    for (frame, x) in out.iter().step_by(2).enumerate() {
+        let at = round.start + frame as i64 - LATE as i64;
+        assert_eq!(x.abs() > 0.1, punch.contains(at), "second round at {at}");
+    }
+}
+
+/// A transport move can take a running pass back into the pre-roll.
+#[test]
+fn loop_record_keeps_the_pre_roll_when_moved_back_before_the_loop() {
+    let round = Range::new(4_800, 14_400);
+    let play = Cmd::Play { from: 0, end: None, looped: Some(round) };
+    for (name, cmd) in [("locate", Cmd::Locate(0)), ("restart", play)] {
+        let mut pass = monitored_bus(name, round, Some(round));
+        pass.callbacks(usize::try_from(round.len()).unwrap() / CALLBACK + 1);
+        pass.tx.send(cmd).unwrap();
+        let mut out = [0.0; 2 * CALLBACK];
+        pass.st.fill(&mut out, 2);
+        pass.take();
+        assert!(out.iter().all(|x| *x == 0.0), "{name}: the recording track has no clips in the pre-roll");
+    }
+}
