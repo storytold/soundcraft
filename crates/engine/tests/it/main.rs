@@ -29,6 +29,7 @@ mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
 mod midi_offset;
+mod midi_performance;
 mod midi_quantize_in_clips;
 mod midi_settings_of_copies;
 mod min_secs_with_timecode_counter;

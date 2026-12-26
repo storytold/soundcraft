@@ -505,7 +505,7 @@ fn performance(e: &mut Engine, p: &Value, flatten: bool) -> Result<Value> {
                 s.midi_originals.insert(cid.0, sequence);
                 n += 1;
             }
-        } else if let Some(orig) = s.midi_originals.get(&cid.0).cloned()
+        } else if let Some(orig) = s.midi_originals.get(&cid.0).map(crate::edit::performance_in_clip)
             && let Some(c) = s.find_clip_mut(cid)
             && let ClipContent::Midi { sequence } = &mut c.content
             && *sequence != orig
