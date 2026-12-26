@@ -82,6 +82,7 @@ mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 mod overview;
 mod pan;
+mod param_steps;
 mod parts;
 mod routing;
 mod send_automation;
@@ -117,6 +118,7 @@ pub use offline::{
 pub use overview::{BuiltOverview, Keep, OverviewStore};
 use pan::{PanSpec, apply_matrix_span, build_matrix};
 pub use pan::{itu_stereo_fold, mono_instrument_pan};
+use param_steps::run_plugin;
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 use routing::{active_vca, processing_order, solo_muted_tracks};
@@ -775,6 +777,7 @@ impl MixEngine {
                     strip.make_room(ch, mb);
                 } else {
                     strip.buf = vec![vec![0.0; mb]; ch];
+                    strip.steps = param_steps::room(ch);
                 }
             }
             cx.offered.place_send_lines(t.id, ch, strip);
@@ -1257,15 +1260,16 @@ impl MixEngine {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
                         && slot.plays(ins)
                     {
-                        apply_params(slot, ins, t, i, blk.clock(age).at(0));
+                        let clock = blk.clock(age);
+                        apply_params(slot, ins, t, i, clock.at(0));
                         slot.plugin.set_transport(&transport);
-                        slot.plugin.process(&mut strip.buf, frames);
+                        let ran = run_plugin(slot, ins, t, i, (clock, frames, transport.playing), &mut strip.buf, &mut strip.steps);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
                         } else {
-                            age = age.delayed(slot.plugin.latency());
+                            age = age.delayed(ran.latency);
                             if strip.gr == 0.0 {
-                                strip.gr = slot.plugin.gain_reduction_db();
+                                strip.gr = ran.gain_reduction_db;
                             }
                         }
                     }
