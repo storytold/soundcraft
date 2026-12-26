@@ -21,6 +21,11 @@ pub(crate) fn shown_section_text(inserted: &Value) -> Option<String> {
     })
 }
 
+/// Clear Special includes the reserved Trim lane in these two commands.
+fn clears_trim_special(id: &str) -> bool {
+    matches!(id, "edit.clear_all_automation" | "edit.clear_plugin_automation")
+}
+
 impl SoundApp {
     pub(super) fn reset_trim_offset(&mut self, id: TrackId) {
         if let Some(db) = self.volume_trim.get_mut(&id) {
@@ -35,25 +40,43 @@ impl SoundApp {
         let clear = id == "track.clear_trim_automation";
         let fold = id == "track.coalesce_trim";
         let lane_clear = id == "automation.clear" && soundcraft_engine::cmd::clears_trim_lane(params);
+        let special_clear = clears_trim_special(id);
+        let copying = self.is_playing() && matches!(id, "track.split_into_mono" | "track.duplicate" | "track.commit" | "track.bounce");
         let writer = soundcraft_engine::cmd::edits_trim_lane(id, params);
-        if !writer && !matches!(id, "mix.volume_trim" | "mix.automation_mode") && !clear && !fold && !lane_clear {
+        if !writer && !matches!(id, "mix.volume_trim" | "mix.automation_mode") && !clear && !fold && !lane_clear && !special_clear && !copying {
             return Ok(Vec::new());
         }
         let mut tracks = soundcraft_engine::cmd::tracks_required(&self.engine, id, params).map_err(|e| e.to_string())?;
+        if copying {
+            // A newly created Write Trim track would begin a new zero-offset
+            // pass on the next tick, not inherit the source's held value.
+            if tracks.iter().any(|id| {
+                self.engine
+                    .session()
+                    .track(*id)
+                    .is_some_and(|t| self.volume_trim_active(t) && t.mixer.automation_mode == soundcraft_model::AutomationMode::Write)
+            }) {
+                return Err(crate::localization::text("Finish the automation pass before changing this track").into());
+            }
+            return Ok(Vec::new());
+        }
         if id == "mix.automation_mode" {
             tracks = tracks.into_iter().flat_map(|t| soundcraft_engine::cmd::grouped_ids(self.engine.session(), t, "automation_mode")).collect();
         }
-        if clear || fold || lane_clear {
-            let range = lane_clear.then(|| soundcraft_engine::cmd::range_param(&self.engine, id, params)).transpose().map_err(|e| e.to_string())?;
+        if clear || fold || lane_clear || special_clear {
+            let range = (lane_clear || special_clear)
+                .then(|| soundcraft_engine::cmd::range_param(&self.engine, id, params))
+                .transpose()
+                .map_err(|e| e.to_string())?;
             let param = super::volume_trim_param();
             tracks.retain(|id| {
                 self.engine.session().track(*id).and_then(|t| t.lane(&param)).is_some_and(|lane| {
-                    clear || lane.points.iter().any(|pt| range.is_none_or(|r| r.is_empty() || (r.start <= pt.at && pt.at < r.end)))
+                    clear || lane.points.iter().any(|pt| range.is_none_or(|r| (lane_clear && r.is_empty()) || (r.start <= pt.at && pt.at < r.end)))
                 })
             });
         }
         if tracks.iter().any(|t| {
-            if writer || clear || (lane_clear && params["param"].is_string()) {
+            if writer || clear || special_clear || (lane_clear && params["param"].is_string()) {
                 self.trim_lane_owned(*t)
             } else {
                 (id != "mix.automation_mode" || self.volume_trim.contains_key(t) || params["mode"] == "trim") && self.trim_locked(*t)
@@ -73,6 +96,7 @@ impl SoundApp {
     fn refresh_trim_after_command(&mut self, id: &str, params: &Value, targets: Vec<TrackId>) {
         if soundcraft_engine::cmd::edits_trim_lane(id, params)
             || matches!(id, "automation.clear" | "track.clear_trim_automation" | "track.coalesce_trim")
+            || clears_trim_special(id)
         {
             // A finished return no longer owns the lane. Once it is edited explicitly,
             // a subsequent grab must not use the obsolete pre-edit curve as its baseline.
@@ -85,7 +109,7 @@ impl SoundApp {
                 }
             }
         }
-        if matches!(id, "track.coalesce_trim" | "track.clear_trim_automation" | "automation.clear") {
+        if matches!(id, "track.coalesce_trim" | "track.clear_trim_automation" | "automation.clear") || clears_trim_special(id) {
             for &track in &targets {
                 self.reset_trim_offset(track);
             }

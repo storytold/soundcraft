@@ -299,6 +299,7 @@ impl SoundApp {
             player.set_auditions(self.engine.auditions());
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
+            self.trim_dirty |= !self.volume_trim.is_empty();
         }
     }
 
@@ -450,7 +451,10 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count || self.trim_dirty {
+        if self.engine.revision != self.last_rev
+            || self.engine.state_generation_count() != self.last_gen_count
+            || (self.trim_dirty && self.player.is_some())
+        {
             self.update_player_session();
         }
         // After the player has the session as it is now: the plugin states a late output takes

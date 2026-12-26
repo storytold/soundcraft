@@ -1111,7 +1111,11 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in heard.iter().filter(|t| !relative.contains(&t.id)) {
         let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
         let lowered = vca.is_some_and(|v| v.mixer.volume_db < 0.0 || v.lane(&AutoParam::Volume).is_some_and(lowers));
-        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, flat_level(trim), lowered)) {
+        // Only ordinary Write has to move the standing fader to retain
+        // the audible flat offset. In Read/Off the fold changes curves,
+        // not the fader that is heard once automation is bypassed.
+        let write = t.mixer.automation_mode == AutomationMode::Write;
+        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, if write { flat_level(trim) } else { 0.0 }, lowered && write)) {
             return Err(bad(id, no_room(t, "the trim")));
         }
     }
@@ -1119,7 +1123,7 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t).filter(|t| plays_trim(t)) else { continue };
-        if relative.contains(t) {
+        if relative.contains(t) || tr.mixer.automation_mode != AutomationMode::Write {
             if fold_trim(tr) {
                 n += 1;
             }

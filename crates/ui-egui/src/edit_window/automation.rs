@@ -8,11 +8,11 @@ pub(super) fn draw_automation(
     s: &Session,
     track: &Track,
     p: &AutoParam,
-    tl: Rect,
-    lane: Rect,
+    rects: (Rect, Rect),
     stroke: Option<&[(Samples, f32)]>,
     writing_trim: bool,
 ) {
+    let (tl, lane) = rects;
     let t = Tokens::current();
     let range = lane_range(track, p);
     let def = set_value(track, p);

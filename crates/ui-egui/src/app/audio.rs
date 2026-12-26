@@ -536,7 +536,6 @@ impl SoundApp {
 
     /// False when there is no player to take it, or its output is gone or failed.
     fn give_player_session(&mut self) -> bool {
-        self.trim_dirty = false;
         self.last_rev = self.engine.revision;
         self.last_gen_count = self.engine.state_generation_count();
         // Auditions that changed with the session (an insert moved while auditioned) go in the
@@ -546,14 +545,18 @@ impl SoundApp {
             return false;
         }
         let session = self.session_to_play();
-        self.player.as_ref().is_some_and(|p| {
+        let accepted = self.player.as_ref().is_some_and(|p| {
             // A command during playback can put audio not read from disk yet under the playhead: a
             // new render, one Redo or unmuting brings back, or the copies Save As plays from.
             if self.engine.transport.playing {
                 soundcraft_mix::prime_streams(&session, self.engine.transport.position, self.play_loop.map(|l| l.start));
             }
             p.update_session_with(session, self.engine.state_generations(), auditions)
-        })
+        });
+        if accepted {
+            self.trim_dirty = false;
+        }
+        accepted
     }
 
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,

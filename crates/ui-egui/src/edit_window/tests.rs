@@ -30,7 +30,7 @@ fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -
     let lane = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
     let h = Harness::builder()
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
-        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane, None, false));
+        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, (lane, lane), None, false));
     let lines = h.output().shapes.iter().filter_map(|x| if let egui::Shape::Path(line) = &x.shape { Some(&line.points) } else { None });
     let heights: Vec<f32> = lines.flatten().map(|p| p.y).collect();
     assert!(heights.iter().all(|y| *y == heights[0]), "{param:?}: {heights:?}");
