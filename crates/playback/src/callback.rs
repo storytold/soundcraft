@@ -1506,6 +1506,7 @@ impl AudioState {
         }
         let monitoring = midi_live || auditioning || audio_monitoring;
         if !self.playing && !monitoring {
+            self.mix.start_one_ahead();
             self.drop_midi();
             // Tracks that were hearing their input drop what their delay compensation still
             // holds of it, so monitoring that starts again does not replay it; others keep theirs.

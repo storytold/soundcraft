@@ -592,6 +592,14 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
+    /// While stopped: lets one hosted plugin that a reset stopped start again ([`Plugin::start_ahead`]),
+    /// so that the first block of the next pass does not have to start them all. One per call,
+    /// as each may take a good part of a block. No allocation.
+    pub fn start_one_ahead(&mut self) {
+        let mut plugins = self.strips.values_mut().flat_map(|s| s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()));
+        plugins.any(|p| !p.failed && p.plugin.start_ahead());
+    }
+
     /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
     /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
     /// The meter has room for every main format, so a later format change allocates nothing.

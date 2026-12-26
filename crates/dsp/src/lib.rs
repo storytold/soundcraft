@@ -293,6 +293,12 @@ pub trait Plugin: Send {
     fn resume(&mut self) {
         self.reset();
     }
+    /// While the transport is stopped, on the audio thread: does now what the first `process` after
+    /// a `reset` would do before it plays, so that the block does not have to. True when there was
+    /// something to do.
+    fn start_ahead(&mut self) -> bool {
+        false
+    }
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.

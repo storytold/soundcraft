@@ -3053,6 +3053,86 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
     assert!(compared > 5, "the sweep compares the built-in effects ({compared} pass the fixture through)");
 }
 
+/// A plugin that has to start before its first block after a reset, as a VST3 one does. Counts the
+/// starts that a block had to do.
+struct Starts {
+    plugin: Box<dyn Plugin>,
+    ready: bool,
+    processed: bool,
+    in_block: Arc<AtomicU32>,
+}
+
+impl Plugin for Starts {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.plugin.info()
+    }
+    fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
+        self.plugin.prepare(rate, block, channels);
+    }
+    /// Keeps it started when it has not processed since.
+    fn reset(&mut self) {
+        self.ready &= !std::mem::take(&mut self.processed);
+    }
+    fn start_ahead(&mut self) -> bool {
+        !std::mem::replace(&mut self.ready, true)
+    }
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.plugin.set_param(id, value)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.plugin.param(id)
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {
+        if !std::mem::replace(&mut self.ready, true) {
+            self.in_block.fetch_add(1, Ordering::Relaxed);
+        }
+        self.processed = true;
+    }
+}
+
+/// Play resets every plugin. When they all had to start in the first block, that block came too
+/// late in a session with many of them (#4065): they start while stopped, one per callback, so
+/// that no callback has to start them all.
+#[test]
+fn plugins_start_again_while_stopped_and_not_all_in_one_callback() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    const PLUGINS: u32 = 5;
+    let (_, mut st, tx) = tone_session();
+    let in_block = Arc::new(AtomicU32::new(0));
+    let mut s = soundcraft_model::Session::default();
+    s.edit.click = false;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mut made = Vec::new();
+    for slot in 0..PLUGINS as usize {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:test.fake"));
+        let plugin =
+            Box::new(Starts { plugin: soundcraft_dsp::create("gain").unwrap(), ready: false, processed: false, in_block: Arc::clone(&in_block) });
+        made.push(PreparedInstance { track: t, slot, id: "clap:test.fake".into(), ch: 2, plugin });
+    }
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
+    let mut out = vec![0.0f32; 2 * 128];
+    // How many the first pass after `stopped` callbacks at rest has to start itself. As in a real
+    // stop, the plugins are reset when it comes and have played before.
+    let mut left_after = |stopped: u32| {
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        st.fill(&mut out, 2);
+        tx.send(Cmd::Stop).unwrap();
+        for _ in 0..stopped {
+            st.fill(&mut out, 2);
+        }
+        in_block.store(0, Ordering::Relaxed);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        st.fill(&mut out, 2);
+        let left = in_block.load(Ordering::Relaxed);
+        tx.send(Cmd::Stop).unwrap();
+        left
+    };
+    assert_eq!(left_after(0), PLUGINS, "the fixture's plugins play, and start in the block if nothing did it before");
+    let some = left_after(2);
+    assert!(some > 0 && some < PLUGINS, "a short stop starts some of them, not all at once: {some} left");
+    assert_eq!(left_after(PLUGINS), 0);
+}
 #[test]
 fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     use soundcraft_model::{ChannelFormat, TrackKind};

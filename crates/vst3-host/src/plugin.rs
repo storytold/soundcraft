@@ -573,6 +573,10 @@ impl Plugin for Vst3Plugin {
         self.inst.stop_processing();
     }
 
+    fn start_ahead(&mut self) -> bool {
+        self.inst.start_processing()
+    }
+
     fn set_param(&mut self, id: &str, value: f32) -> bool {
         self.admit_param(id, value) == ParamAdmission::Accepted
     }
