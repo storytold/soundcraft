@@ -49,6 +49,10 @@ fn relink(e: &mut Engine, p: &Value) -> Result<Value> {
     let whole = std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).flat_map(crate::plugin_sources).any(|i| ids.contains(&i));
     let file = std::path::absolute(path).map_err(|err| EngineError::Io(err.to_string()))?;
     let stored = crate::io::relink_path(&file)?;
+    // Like a linked import, this path must be usable when the current
+    // session opens again, including the restriction to its own share.
+    let session = std::path::Path::new(e.path.as_deref().unwrap_or_default());
+    crate::io::stored_path(stored, session).map_err(EngineError::Io)?;
     use crate::io::managed::{Want, load_source};
     let loaded = load_source(src, &file, Want { rate, whole, overviews: None })?;
     let s = e.session_mut();

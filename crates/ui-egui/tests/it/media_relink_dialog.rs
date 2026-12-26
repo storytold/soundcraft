@@ -97,6 +97,7 @@ fn audio_health_opens_relink_and_browse_restores_media_without_stale_report() {
     h.get_by_label("Relink Audio").click();
     steps(&mut h);
     assert!(h.state().dialogs.open.is_none());
+    assert_eq!(h.state().ui.status, "Audio relinked");
     assert!(h.state().engine.session().pool.contains(id));
     assert_eq!(h.state().audio_health_report.as_ref().unwrap().as_ref().unwrap()["issue_count"], 0);
     h.state_mut().run("edit.undo", json!({})).unwrap();

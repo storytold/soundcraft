@@ -1189,6 +1189,9 @@ fn strip_silence_form(
 
 /// Puts what a dialog's command did on the status line, where its result says more than "done".
 fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
+    if cmd == "media.relink" {
+        app.ui.say(crate::localization::text("Audio relinked").to_owned());
+    }
     if cmd == "file.export_clips" {
         let dir = v["dir"].as_str().unwrap_or_default();
         app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {

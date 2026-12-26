@@ -360,8 +360,9 @@ impl SoundApp {
 
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let revision = self.engine.revision;
         let result = self.run_following(id, params, true);
-        if result.is_ok() && matches!(id, "media.relink" | "edit.undo" | "edit.redo") {
+        if revision != self.engine.revision {
             self.audio_health_report = None;
         }
         result
