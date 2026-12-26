@@ -5392,8 +5392,8 @@ fn an_instruments_panel_keeps_its_step_during_an_automation_pass() {
     assert_eq!(app.engine.session().track(keys).unwrap().comments, "Soft");
 }
 
-/// A press in the separate Mix window ends a turn in a plugin's window as one in the main window does. With a track in
-/// Touch what is dragged there would otherwise join the turn's step.
+/// A press in the separate Mix window ends a turn in a plugin's window as one in the main window does. During an
+/// automation pass what is dragged there would otherwise join the turn's step.
 #[test]
 fn a_press_in_the_separate_mix_window_ends_a_turn_in_a_plugins() {
     use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
@@ -5416,19 +5416,16 @@ fn a_press_in_the_separate_mix_window_ends_a_turn_in_a_plugins() {
     crate::framework::install_headless(&ctx);
     ctx.set_embed_viewports(false);
     egui::Context::set_immediate_viewport_renderer(render_mix);
-    for (pressed, steps) in [(false, 1), (true, 2)] {
+    for pressed in [false, true] {
         let (mut app, kick, _) = kick_ride("touch");
-        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
         app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "gain"})).unwrap();
         app.advance_test_clock(std::time::Duration::ZERO);
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 2);
-        let before = app.engine.undo_history().len();
         gain_report(&mut app, kick, -6.0);
         PRESSED.set(pressed);
         ctx.run_ui(RawInput::default(), |ui| crate::mix_window::show_separate(&mut app, ui.ctx())).textures_delta.clear();
-        app.engine.execute_merged("mix.pan", &json!({"track": snare.0, "pan": 0.5}), "pan").unwrap();
-        assert_eq!(app.engine.undo_history().len(), before + steps, "pressed: {pressed}");
+        assert_eq!(app.engine.merge_key().is_none(), pressed, "the turn's step is over once pressed: {pressed}");
     }
 }
 

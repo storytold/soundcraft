@@ -156,3 +156,33 @@ fn a_velocity_dragged_in_the_event_list_during_an_automation_pass_joins_its_undo
     undo(&mut h);
     assert_eq!(velocities(&h), [100, 100]);
 }
+
+/// A track in Touch that nobody touches writes nothing, so there is no pass for the edits to join.
+#[test]
+fn velocities_typed_or_dragged_while_a_touch_track_only_plays_are_steps_of_their_own() {
+    let mut h = event_list();
+    h.state_mut().run("mix.automation_mode", json!({"tracks": ["Keys"], "mode": "touch"})).unwrap();
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(5);
+    press(&mut h, 0, 0);
+    type_digits(&mut h, "64");
+    // To the delete button, and on to the next velocity: a field keeps the keyboard all the way.
+    for _ in 0..2 {
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+    }
+    type_digits(&mut h, "32");
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(velocities(&h), [64, 32]);
+    press(&mut h, 0, 5);
+    press(&mut h, 1, 5);
+    let dragged = velocities(&h);
+    assert!(dragged[0] < 64 && dragged[1] < 32, "{dragged:?}");
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(2);
+    for before in [[dragged[0], 32], [64, 32], [64, 100], [100, 100]] {
+        undo(&mut h);
+        assert_eq!(velocities(&h), before);
+    }
+}

@@ -2172,6 +2172,15 @@ impl Engine {
         }
     }
 
+    /// [`Self::hold_merge`], with the gesture going on, if any, as the held step's start: an automation pass starts
+    /// with the fader move that made it write.
+    pub fn hold_merge_from_gesture(&mut self, key: &str) {
+        if self.merge_key.is_some() {
+            self.merge_key = Some(key.to_string());
+        }
+        self.hold_merge(Some(key));
+    }
+
     /// The number of the open gesture's undo step, if any: no two gestures have the same, also when both
     /// have the held key (see [`Engine::hold_merge`]).
     pub fn merge_step(&self) -> Option<u64> {
