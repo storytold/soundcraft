@@ -77,6 +77,15 @@ pub fn specs() -> Vec<CommandSpec> {
             let missing = crate::io::open_session(e, &path)?;
             Ok(json!({"missing": missing}))
         }),
+        cmd!(query "session.recovery.list", "List Unsaved Work", [], None, "{} → searched (folders), autosaving, autosave_error?, not_searched?, found: [{dir, name, session_file, autosaved_unix, unfinished_recording, session_file_newer}], newest first: work a SoundCraft that crashed or closed left unsaved", always, |e, _| crate::recovery::list(e)),
+        cmd!(noundo "session.recovery.open", "Recover Unsaved Work", [], None, "{dir: from session.recovery.list, replace?: false (true drops the open session's unsaved changes)} → name, path (null: save it as a new session), missing, removed (the recovery folder goes once all of it is safe in this session's own autosave)", always, |e, p| {
+            let left = crate::recovery::target(e, "session.recovery.open", p, e.is_dirty())?;
+            crate::recovery::open(e, &left)
+        }),
+        cmd!(noundo "session.recovery.discard", "Discard Unsaved Work", [], None, "{dir: from session.recovery.list} — deletes that unsaved work for good", always, |e, p| {
+            let left = crate::recovery::target(e, "session.recovery.discard", p, e.is_dirty())?;
+            crate::recovery::discard(&left)
+        }),
         cmd!(
             "file.import_audio",
             "Audio...",

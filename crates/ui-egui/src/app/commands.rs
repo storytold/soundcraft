@@ -235,17 +235,19 @@ impl SoundApp {
         self.copy_to_send_status = Some(self.ui.status.clone());
     }
 
-    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the autosave of a session it replaced (`replacing`;
-    /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
-    /// still waits in its plan.
-    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
+    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the
+    /// autosave of a session it replaced (`replacing`; kept when `keep`), or of one a save made
+    /// unneeded, unless a take Stop couldn't read still waits in its plan.
+    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
         // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
         if matches!(id, "session.save" | "session.save_as") {
             self.editor_states_unread.clear();
         }
         if replacing {
-            self.release_autosave(keep_take);
+            self.recovered_by_command = false;
+            self.release_autosave(keep);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
+            self.recovered_by_command = false;
             self.release_autosave(false);
         }
     }
@@ -399,10 +401,12 @@ impl SoundApp {
             return result;
         }
         self.add_timeline_width(id, &mut params);
-        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
+        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
+            && bounce::refuses_session_switch(self)
+        {
             return Err(self.ui.status.clone());
         }
-        if let Some(r) = menus::run_ui_command(self, id, &params) {
+        if let Some(r) = self.run_recovery(id, &params).or_else(|| menus::run_ui_command(self, id, &params)) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
             }
@@ -444,6 +448,7 @@ impl SoundApp {
         // The plan of a take still waiting to be placed: it goes with the open session, so it stays when that one does.
         let waiting_take = replacing.then(|| self.take_plan.clone()).flatten();
         let (keep_take, take_note) = replacing.then(|| self.preserve_unplaced_take()).transpose()?.unwrap_or_default();
+        let keep_recovered = replacing && self.keep_recovered();
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -525,7 +530,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
-                self.release_autosave_after(id, replacing, keep_take);
+                self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 if id == "app.quit" {
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.

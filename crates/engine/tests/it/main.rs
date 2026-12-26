@@ -52,6 +52,7 @@ mod random_edits;
 mod random_session;
 mod record_safe;
 mod recording;
+mod recovery;
 mod selection_repeat;
 mod session_inspect;
 mod session_transport;

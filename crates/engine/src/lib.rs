@@ -30,6 +30,7 @@ pub mod no_input;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod record_safe;
+pub mod recovery;
 pub mod score;
 mod selection_repeat;
 mod undo_options;
@@ -719,6 +720,8 @@ pub struct Engine {
     pub journal: std::collections::VecDeque<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// Autosave without a window, and where unsaved work is recovered from.
+    pub recovery: recovery::Recovery,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -974,6 +977,7 @@ impl Engine {
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
+            recovery: Default::default(),
             revision: 1,
             dirty: false,
             file_replaced: false,
@@ -1887,7 +1891,7 @@ impl Engine {
             return false;
         }
         match id {
-            "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" => true,
+            "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open" | "app.quit" => true,
             "track.new" | "track.duplicate" | "track.delete" => true,
             "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
             "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
