@@ -472,6 +472,9 @@ impl SoundApp {
         // Auditions that changed with the session (an insert moved while auditioned) go in the
         // same message, so playback never pairs the new session with the old slots.
         let auditions = self.audition_changes();
+        if self.player.is_none() {
+            return false;
+        }
         let session = self.session_to_play();
         self.player.as_ref().is_some_and(|p| {
             // A command during playback can put audio not read from disk yet under the playhead: a

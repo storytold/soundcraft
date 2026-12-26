@@ -3426,6 +3426,24 @@ fn listen(app: &mut SoundApp, mixer: &mut soundcraft_mix::MixEngine, frames: usi
     heard
 }
 
+/// A plugin of a ridden track that is late no longer (bypassed, or set to another delay) lets no piece of the earlier ride
+/// through until the next point is written.
+#[test]
+fn a_ride_stays_heard_when_the_tracks_sound_is_no_longer_late() {
+    let (mut app, gesture) = earlier_ride("own", "latch");
+    let super::Gesture::Fader { track, .. } = gesture else { panic!("the track's own fader") };
+    app.meter_snapshot.tracks.entry(track).or_default().late.fader = 4_000;
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 5);
+    ride_to(&mut app, &gesture, -30.0);
+    play_frames(&mut app, 5);
+    app.meter_snapshot.tracks.entry(track).or_default().late.fader = 0;
+    let (played, now) = (app.session_to_play(), app.engine.transport.position);
+    let lane = played.track(track).unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap();
+    let heard: Vec<f32> = (now - 4_000..=now).step_by(100).map(|at| lane.value_at(at, 0.0)).collect();
+    assert!(heard.iter().all(|db| *db == -30.0), "{heard:?}");
+}
+
 /// A ride over an earlier one is heard while it is made, also after a jump. Let go, Touch is back on the earlier one, and
 /// Latch stays.
 #[test]

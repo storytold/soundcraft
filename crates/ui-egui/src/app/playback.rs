@@ -1138,6 +1138,7 @@ impl SoundApp {
             // A lane that starts here has nothing of this pass to erase before its first point.
             let since = if self.begin_lane(*t, param, at) { i64::MIN } else { self.heard(*t, param, from) };
             self.put_point(*t, param, at, *v, since);
+            self.write_pass.newest.insert((*t, param.clone()), at);
         }
         if !playing {
             self.finish_pass(&points, pos, from);
@@ -1156,9 +1157,8 @@ impl SoundApp {
         }
         // A send that has just taken the slot of a ridden one plays its own automation.
         self.forget_replaced_sends();
-        for ((t, param), before) in &self.write_pass.writing {
-            let Some(level) = self.level_now(*t, param) else { continue };
-            let end = self.heard(*t, param, self.last_write_at);
+        for (key @ (t, param), before) in &self.write_pass.writing {
+            let (Some(level), Some(&end)) = (self.level_now(*t, param), self.write_pass.newest.get(key)) else { continue };
             let track = std::sync::Arc::make_mut(&mut session).track_mut(*t);
             if let Some(lane) = track.and_then(|track| track.automation.iter_mut().find(|lane| lane.param == before.param)) {
                 lane.points.retain(|point| point.at < end);
