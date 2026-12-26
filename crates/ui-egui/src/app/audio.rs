@@ -435,10 +435,24 @@ impl SoundApp {
     }
 
     /// Hands the player the session. A plugin made for another width can refuse the state read from the one before it:
-    /// it is made again from the state that one replaced, which the session then holds too.
+    /// it is made again from the state that one replaced, which the session then holds too. That one can be refused as
+    /// well, when a change that was refused stored it before the change was tried again: then the one before it is next.
+    /// Only while the player takes the session: after an output failure nothing is made again, and a refusal it still
+    /// tells of is an older one.
     pub(super) fn update_player_session(&mut self) {
-        self.give_player_session();
-        let Some(p) = &self.player else { return };
+        let mut taken = self.give_player_session();
+        let most = self.replaced_states.values().map(Vec::len).max().unwrap_or(0);
+        for _ in 0..most {
+            if !taken || !self.restore_refused_states() {
+                break;
+            }
+            taken = self.give_player_session();
+        }
+    }
+
+    /// Puts the state each refused one replaced back in the session. Says whether there was any.
+    fn restore_refused_states(&mut self) -> bool {
+        let Some(p) = &self.player else { return false };
         let refused: Vec<_> = self.replaced_states.keys().copied().filter(|&(t, slot)| p.state_refused(t, slot)).collect();
         let held = self.plugin_states_in(&refused);
         let mut restored = false;
@@ -450,20 +464,17 @@ impl SoundApp {
                 restored = true;
             }
         }
-        if restored {
-            self.give_player_session();
-        }
+        restored
     }
 
-    fn give_player_session(&mut self) {
+    /// False when there is no player to take it, or its output is gone or failed.
+    fn give_player_session(&mut self) -> bool {
         self.last_rev = self.engine.revision;
         self.last_gen_count = self.engine.state_generation_count();
         // Auditions that changed with the session (an insert moved while auditioned) go in the
         // same message, so playback never pairs the new session with the old slots.
         let auditions = self.audition_changes();
-        if let Some(p) = &self.player {
-            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-        }
+        self.player.as_ref().is_some_and(|p| p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions))
     }
 
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,
