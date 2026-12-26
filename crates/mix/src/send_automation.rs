@@ -18,11 +18,10 @@ pub(crate) enum SignalAge {
 }
 
 impl SignalAge {
-    pub(crate) fn input(self) -> Self {
-        match self {
-            Self::Empty => Self::Known(0),
-            other => other,
-        }
+    /// The age of what an Aux gets from a bus of this age. When nothing goes into the bus, the Aux still plays what went
+    /// in before, which is as late as in the `last` block.
+    pub(crate) fn input(self, last: Self) -> Self {
+        if self == Self::Empty { last } else { self }
     }
 
     /// As old as this, `frames` sooner (never below zero).
@@ -61,6 +60,7 @@ impl SignalAge {
 /// readers, this deliberately ignores lane.enabled; global suspension/migration is separate.
 /// Nonfinite or decreasing-time lanes fall back to the static control for the whole callback.
 /// Finite values clamp to the control range; duplicate times deterministically use the last knot.
+#[derive(Clone)]
 pub(super) struct Reader<'a> {
     points: &'a [AutomationPoint],
     next: usize,
@@ -79,6 +79,13 @@ impl<'a> Reader<'a> {
             return None;
         }
         Some(Self { points, next: points.partition_point(|p| p.at <= pos), mute: matches!(param, AutoParam::SendMute(_)) })
+    }
+
+    /// Whether this mute lane lets any frame of `span`, as `clock` reads it, through. A clone does the reading, so this
+    /// reader stays where it is.
+    pub(super) fn opens(&self, clock: Clock, mut span: std::ops::Range<usize>) -> bool {
+        let mut mute = self.clone();
+        span.any(|i| mute.value(clock.at(i)) < 0.5)
     }
 
     pub(super) fn value(&mut self, pos: Samples) -> f32 {
