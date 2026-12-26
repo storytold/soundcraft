@@ -159,6 +159,11 @@ impl Biquad {
         }
     }
 
+    /// Whether the filter hands every sample on as it is, with nothing left in it.
+    pub(crate) fn is_through(&self) -> bool {
+        self.z1 == 0.0 && self.z2 == 0.0 && self.coeffs == Coeffs::IDENTITY
+    }
+
     pub fn process_block(&mut self, buf: &mut [f32]) {
         for s in buf {
             *s = self.process_sample(*s);
