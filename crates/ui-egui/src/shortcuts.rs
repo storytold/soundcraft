@@ -729,6 +729,12 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
         return true;
     };
     if id == "edit.select_all" {
+        // Several clips open together stay so: the editor selects the notes of all of them.
+        if docked && crate::midi_editor::window::several(app) {
+            app.midi.select_all_notes(app.engine.session(), open);
+            crate::midi_editor::window::select_all_others(app);
+            return true;
+        }
         let _ = app.run("edit.select", json!({"clips": [open]}));
         if docked && piano_roll_shown(app) {
             app.midi.select_all_notes(app.engine.session(), open);
@@ -1440,7 +1446,10 @@ fn event_list_has_pointer(app: &SoundApp) -> bool {
 /// The MIDI editor is open on the piano roll: the Step Sequencer view has no notes to select or move.
 fn piano_roll_shown(app: &SoundApp) -> bool {
     (app.ui.show_midi_editor || app.ui.midi_window)
-        && soundcraft_engine::cmd::MidiEditorView::current(app.engine.session()) == soundcraft_engine::cmd::MidiEditorView::PianoRoll
+        && matches!(
+            soundcraft_engine::cmd::MidiEditorView::current(app.engine.session()),
+            soundcraft_engine::cmd::MidiEditorView::PianoRoll | soundcraft_engine::cmd::MidiEditorView::Drums
+        )
 }
 
 fn digit(key: Key) -> u8 {

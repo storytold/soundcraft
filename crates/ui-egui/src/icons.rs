@@ -162,6 +162,17 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.line_segment([p(r, 0.24, 0.16), p(r, 0.6, 0.42)], s);
             painter.line_segment([p(r, 0.76, 0.16), p(r, 0.4, 0.42)], s);
         }
+        "steps" => {
+            for (i, on) in [true, false, false, true, false, true, true, false].into_iter().enumerate() {
+                let (x, y) = (0.14 + (i % 4) as f32 * 0.19, if i < 4 { 0.28 } else { 0.54 });
+                let cell = Rect::from_min_max(p(r, x, y), p(r, x + 0.14, y + 0.18));
+                if on {
+                    painter.rect_filled(cell, 1.0, c);
+                } else {
+                    painter.rect_stroke(cell, 1.0, Stroke::new(s.width * 0.7, c), egui::StrokeKind::Inside);
+                }
+            }
+        }
         "guitar" => {
             // A guitar on a slant: the body's two bouts, the neck, and the headstock at the top right.
             painter.circle_filled(p(r, 0.33, 0.68), r.width() * 0.2, c);

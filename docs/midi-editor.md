@@ -16,6 +16,10 @@ zoom. "Dock Below the Tracks" puts it back.
   Chord tool adds the key's own chord or a type chosen (`midi.chord_add`).
 - **Humanize and groove:** `midi.notes_humanize` makes small random changes; `midi.notes_groove` applies a ready-made groove,
   or the one `midi.groove_take` took from notes. Grooves describe a bar of 4/4 in sixteenths.
+- **Several clips:** the MIDI clips selected in the Edit window open together, with those of the tracks shown beside them. A
+  press on another clip's note goes on in that clip; a box, Shift or Select All chooses notes in several, which then move and
+  change together as one undo step. Cut, Copy, Paste, the velocity and controller lanes are the edited clip's own.
+- **Drum Grid:** a row per drum of the track with its name, mute, solo, velocity and grid (`midi.drum_row`). The pencil adds or
+  removes a hit and paints with a drag (`midi.hits_add`). Muted drums are left out of playback and of a bounce.
 
-Not there yet: muting single notes (the note format has no place for it), editing several clips at once, and a drum grid with
-names.
+Not there yet: muting single notes (the note format has no place for it).

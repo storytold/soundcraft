@@ -114,7 +114,10 @@ fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: Action) {
         Action::MoveStart(by) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "start_add": by})),
         Action::Move(by) => ("midi.notes_move", json!({"clip": clip, "indices": indices, "ticks": by})),
     };
-    let Ok(result) = app.run(id, params) else { return };
+    // Cut, Copy and Paste and a cut at one place are the edited clip's own.
+    let own = matches!(action, Action::Cut | Action::Copy | Action::Paste(_) | Action::SplitAt(_));
+    let done = if own { app.run(id, params) } else { super::others::everywhere(app, cid, true, id, params) };
+    let Ok(result) = done else { return };
     say_past_end(app, &result);
     match action {
         Action::Copy => {}

@@ -42,6 +42,13 @@ pub struct Zoom {
 }
 
 impl Zoom {
+    /// Keeps `per_tick` points a tick and `left` ticks out of view at the left, in a view `width` points wide of `len` ticks.
+    pub(super) fn hold(&mut self, per_tick: f32, left: f64, (width, len): (f32, i64)) {
+        self.quarter = Some(per_tick * TICKS_PER_QUARTER as f32);
+        self.left = (left * f64::from(per_tick)) as f32;
+        self.place(width, len);
+    }
+
     pub(super) fn show_all(&mut self) {
         (self.quarter, self.left, self.followed) = (None, 0.0, false);
     }
@@ -135,13 +142,11 @@ fn raise(app: &mut SoundApp, by: f32, at: f32) {
     app.midi.scroll = (app.midi.scroll + at) * real - at;
 }
 
-/// The size of the roll on the last frame and its clip's length, for the buttons.
+/// The size of the roll on the last frame and the length of what it shows, for the buttons.
 fn last(app: &SoundApp, ctx: &egui::Context) -> Option<(Rect, i64)> {
     let roll = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-roll")))?;
-    let s = app.engine.session();
-    let (_, clip) = s.find_clip(app.midi.clip?)?;
-    let ticks = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
-    Some((roll, (ticks(clip.end()) - ticks(clip.start)).max(1)))
+    app.engine.session().find_clip(app.midi.clip?)?;
+    Some((roll, app.midi.others.view_len.max(1)))
 }
 
 /// The row under the notes: the scroll bar, then the zoom buttons at its right end.

@@ -62,7 +62,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, r
         let band = Rect::from_min_max(pos2(g.x_of(a), r.min.y), pos2(g.x_of(b), r.max.y));
         painter.rect_filled(band, 0.0, t.accent.gamma_multiply(if app.engine.session().edit.loop_playback { 0.55 } else { 0.25 }));
     }
-    let (first, last) = (g.tick_at(r.min.x).max(0.0) as i64, g.tick_at(r.max.x) as i64);
+    let (first, last) = ((g.tick_at(r.min.x) as i64).max(g.origin), g.tick_at(r.max.x) as i64);
     for (tick, bar, beat) in lines(&s.tempo, base + first, base + last, g.px_per_tick, 9.0) {
         let x = g.x_of(tick - base);
         let bar_width = s.tempo.meter_at_tick(tick).ticks_per_bar() as f32 * g.px_per_tick;
@@ -91,10 +91,14 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, r
     } else if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
-        let at = s.tempo.tick_to_samples(base + tick(p), s.sample_rate);
+        let there = g.snap(g.tick_at(p.x)).max(g.origin);
+        let at = s.tempo.tick_to_samples((base + there).max(0), s.sample_rate);
         let moved = app.run("transport.locate", json!({"at": at}));
         say_error(app, moved);
-        range::select(app, cid, tick(p), tick(p));
+        // The insertion point stays in this clip, so that it goes on being the one edited.
+        if (0..g.len_ticks).contains(&there) && !app.midi.others.any_shown() {
+            range::select(app, cid, there, there);
+        }
     }
 }
 

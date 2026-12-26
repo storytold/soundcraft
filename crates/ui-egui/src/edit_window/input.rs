@@ -458,7 +458,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     {
         let _ = app.run("edit.select", json!({"clips": [c.id.0]}));
         if matches!(c.content, ClipContent::Midi { .. }) {
-            crate::panels::midi_editor::window::open(app);
+            crate::panels::midi_editor::window::open_clip(app, c.id);
         }
     }
 }

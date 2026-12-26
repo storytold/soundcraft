@@ -26,6 +26,22 @@ pub fn rtp_delay(s: &Session, track: super::TrackId) -> i64 {
     Key::new(format_args!("rtp.{}.delay", track.0)).map_or(0.0, |k| s.edit.value(k.as_str(), 0.0)).clamp(-1e7, 1e7) as i64
 }
 
+/// The pitches of `track` that its drum grid keeps silent, a bit each: those muted and, with any soloed, those that aren't.
+/// Reads words of 32 pitches from the edit values and allocates nothing.
+pub fn silenced_pitches(s: &Session, track: super::TrackId) -> u128 {
+    if s.edit.values.is_empty() {
+        return 0;
+    }
+    let words = |what: &str| {
+        (0u32..4).fold(0u128, |m, w| {
+            let word = Key::new(format_args!("drum.{}.{what}.{w}", track.0)).map_or(0.0, |k| s.edit.value(k.as_str(), 0.0));
+            m | u128::from(word.clamp(0.0, f64::from(u32::MAX)) as u32) << (w * 32)
+        })
+    };
+    let (mute, solo) = (words("mute"), words("solo"));
+    if solo == 0 { mute } else { mute | !solo }
+}
+
 /// Where an event at `tick` of a MIDI clip plays after the track's `delay` ([`rtp_delay`]), in
 /// ticks from the clip's start: never before the clip's own start.
 pub fn delayed_tick(tick: i64, delay: i64) -> i64 {
@@ -67,6 +83,7 @@ pub(crate) fn schedule_notes(
     let offset = midi_offset(s, t);
     let pos = pos.saturating_sub(offset);
     let end = pos.saturating_add(frames as i64);
+    let silent = silenced_pitches(s, t.id);
     // Passes over all the clips on one sample, so overlapping clips keep the order too:
     // note-offs, then controllers and Program Change, then note-ons. An instrument reads a
     // controller when a note starts, so it must come first; before a note-off it would be applied
@@ -136,6 +153,10 @@ pub(crate) fn schedule_notes(
                 continue;
             }
             for n0 in &sequence.notes {
+                // Only the note-on is left out: a drum muted while it sounds still ends.
+                if pass == 2 && silent >> n0.pitch.min(127) & 1 == 1 {
+                    continue;
+                }
                 let mut n = *n0;
                 n.velocity = (i64::from(n.velocity) + dv).clamp(1, 127) as u8;
                 n.pitch = (i64::from(n.pitch) + dp).clamp(0, 127) as u8;

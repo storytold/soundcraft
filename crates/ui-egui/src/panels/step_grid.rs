@@ -34,10 +34,10 @@ const LANE_SPACE: f32 = LANE_HEIGHT + 4.0;
 const DEFAULT_ROWS: [u8; 8] = [36, 38, 39, 41, 42, 45, 46, 49];
 
 /// The row label: the General MIDI percussion name with the note name, or the note name alone.
-/// Names come from `soundcraft_midi`, as in the event list, and are not translated.
+/// Names come from `soundcraft_midi`.
 fn row_name(pitch: u8) -> String {
     match soundcraft_midi::gm_drum_name(pitch) {
-        Some(name) => format!("{name} ({})", soundcraft_midi::note_name(pitch)),
+        Some(name) => format!("{} ({})", crate::localization::text(name), soundcraft_midi::note_name(pitch)),
         None => soundcraft_midi::note_name(pitch),
     }
 }

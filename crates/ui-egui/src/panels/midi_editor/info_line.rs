@@ -41,6 +41,9 @@ fn length_of(typed: &str) -> Option<i64> {
 
 /// Runs `command` on the selection as a part of one undo step, and follows the notes.
 fn run(app: &mut SoundApp, cid: ClipId, command: &str, mut params: Value) {
+    if app.midi.selected.is_empty() {
+        return;
+    }
     params["clip"] = json!(cid.0);
     params["indices"] = json!(app.midi.selected);
     match app.engine.execute_merged(command, &params, STEP) {
@@ -53,6 +56,7 @@ fn run(app: &mut SoundApp, cid: ClipId, command: &str, mut params: Value) {
         }
         Err(e) => app.show_command_error(command, &e),
     }
+    super::others::also(app, command, &params, STEP);
 }
 
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
@@ -114,8 +118,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
     if ended && app.engine.merge_key() == Some(STEP) {
         app.engine.end_merge();
     }
-    if app.midi.selected.len() > 1 {
-        ui.weak(crate::localized_format!("{count} notes: a change applies to all of them", count = app.midi.selected.len()));
+    let count = app.midi.selected.len() + app.midi.others.count();
+    if count > 1 {
+        ui.weak(crate::localized_format!("{count} notes: a change applies to all of them", count = count));
     }
 }
 

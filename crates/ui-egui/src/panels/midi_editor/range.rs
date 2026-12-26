@@ -114,5 +114,10 @@ pub(super) fn select(app: &mut SoundApp, cid: ClipId, a: i64, b: i64) {
     // The track stays selected, so the editor keeps showing this clip.
     // `exact`: an edit group would add tracks, and the editor could move to one of their clips.
     let params = json!({"tracks": [track.0], "start": start, "end": end.max(start), "exact": true});
+    // Several clips stay open together: a range alone would leave this one.
+    let open = s.edit.selected_clips.iter().map(|c| c.0).collect::<Vec<_>>();
     let _ = app.run("edit.select", params);
+    if app.ui.midi_window && open.len() > 1 {
+        app.engine.session_mut().edit.selected_clips = open.into_iter().map(ClipId).collect();
+    }
 }

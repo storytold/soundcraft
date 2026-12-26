@@ -228,3 +228,132 @@ fn humanizing_and_a_groove_change_the_notes() {
         assert_eq!(sequence(&h, clip).0, before, "{part} is one step");
     }
 }
+
+/// Two more clips beside the harness's own, on another track: one bar in the first two, one after them; all open together.
+fn with_others(h: &mut Harness<'static, SoundApp>, clip: u64) -> [u64; 2] {
+    let app = h.state_mut();
+    let track = app.run("track.new", json!({"kind": "instrument", "name": "Bass"})).unwrap()["tracks"][0].as_u64().unwrap();
+    let ids = [(0, 96_000), (192_000, 288_000)].map(|(start, end)| {
+        let id = app.run("midi.new_clip", json!({"track": track, "start": start, "end": end})).unwrap()["clip"].as_u64().unwrap();
+        app.run("midi.note_add", json!({"clip": id, "pitch": 55, "start_ticks": 480, "length_ticks": 480, "velocity": 80})).unwrap();
+        id
+    });
+    app.run("edit.select", json!({"clips": [clip, ids[0], ids[1]]})).unwrap();
+    h.run_steps(4);
+    ids
+}
+
+/// [`on_note`] with three bars in view, from the first clip's start.
+fn on_note_of_three(h: &Harness<'_, SoundApp>, pitch: u8, tick: f32) -> Pos2 {
+    let r = roll(h);
+    egui::pos2(r.min.x + tick / 11_520.0 * r.width(), r.min.y + (127.5 - f32::from(pitch)) * 14.0 - h.state().midi.scroll)
+}
+
+#[test]
+fn a_press_on_another_clips_note_goes_on_in_that_clip() {
+    let (mut h, clip) = harness();
+    let [a, b] = with_others(&mut h, clip);
+    assert_eq!(h.state().midi.clip, Some(ClipId(clip)));
+    // Moved an eighth on and a semitone down, in the clip it is in, after the first one's end.
+    let from = on_note_of_three(&h, 55, 7680.0 + 600.0);
+    let to = on_note_of_three(&h, 54, 7680.0 + 600.0 + 480.0);
+    drag(&mut h, &[from, from + vec2(20.0, 5.0), to]);
+    assert_eq!(h.state().midi.clip, Some(ClipId(b)));
+    let first = |h: &Harness<'_, SoundApp>, id| sequence(h, id).0[0];
+    assert_eq!((first(&h, b).start, first(&h, b).pitch), (960, 54));
+    assert_eq!((first(&h, a).start, first(&h, a).pitch), (480, 55), "the other one stays");
+    assert_eq!(h.state().engine.session().edit.selected_clips.len(), 3, "all stay open");
+}
+
+#[test]
+fn notes_chosen_in_several_clips_move_as_one_step() {
+    let (mut h, clip) = harness();
+    let [a, b] = with_others(&mut h, clip);
+    let all = |h: &Harness<'_, SoundApp>| [clip, a, b].map(|id| sequence(h, id).0.iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>());
+    let before = all(&h);
+    // A box over everything between the two pitches at the end of the first clip and in the last.
+    let (p, q) = (on_note_of_three(&h, 66, 3600.0), on_note_of_three(&h, 53, 11_000.0));
+    drag(&mut h, &[p, p + vec2(30.0, 30.0), q]);
+    assert_eq!(h.state().midi.selected, [3], "the last note of the edited clip");
+    h.get_by_role_and_label(Role::Button, "Transpose up an octave").click();
+    h.run_steps(3);
+    let mut up = before.clone();
+    up[0][3].0 += 12;
+    up[2][0].0 += 12;
+    assert_eq!(all(&h), up);
+    // Still chosen: dragging one takes the other along.
+    let from = on_note_of_three(&h, 72, 4080.0);
+    let to = on_note_of_three(&h, 72, 4080.0 + 480.0);
+    drag(&mut h, &[from, from + vec2(20.0, 0.0), to]);
+    up[0][3].1 += 480;
+    up[2][0].1 += 480;
+    assert_eq!(all(&h), up);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(all(&h), before, "two edits, two steps");
+}
+
+#[test]
+fn the_drum_grid_adds_removes_and_paints_hits() {
+    let (mut h, clip) = harness();
+    let track = h.state().engine.session().find_clip(ClipId(clip)).unwrap().0;
+    h.state_mut().run("midi.note_delete", json!({"clip": clip, "indices": [0, 1, 2, 3]})).unwrap();
+    h.state_mut().run("midi.drum_row", json!({"track": track.0, "pitch": 42, "velocity": 70, "grid": 480})).unwrap();
+    h.get_by_role_and_label(Role::RadioButton, "Drum Grid").click();
+    h.run_steps(4);
+    tool(&mut h, "draw");
+    let hat = h.get_by_role_and_label(Role::Button, "Closed Hi-Hat").rect();
+    let kick = h.get_by_role_and_label(Role::Button, "Bass Drum 1").rect();
+    assert!(kick.min.y > hat.min.y, "the kick is below");
+    let r = roll(&h);
+    let at = |row: Rect, tick: f32| egui::pos2(r.min.x + 12.0 + tick / 7680.0 * (r.width() - 12.0), row.center().y);
+    let hits = |h: &Harness<'_, SoundApp>| sequence(h, clip).0.iter().map(|n| (n.pitch, n.start, n.velocity)).collect::<Vec<_>>();
+    click(&mut h, at(kick, 990.0));
+    assert_eq!(hits(&h), [(36, 960, 100)], "on the nearest line of the editor's grid");
+    drag(&mut h, &[at(hat, 1900.0), at(hat, 2500.0), at(hat, 3400.0)]);
+    let painted: Vec<_> = hits(&h).into_iter().filter(|n| n.0 == 42).collect();
+    assert_eq!(painted, [1920, 2400, 2880, 3360].map(|t| (42, t, 70)), "on the drum's own grid, with its velocity");
+    click(&mut h, at(kick, 960.0));
+    assert_eq!(hits(&h).len(), 4, "a click on a hit takes it away");
+    // Its mute is the drum's own.
+    h.get_by_role_and_label(Role::CheckBox, "Mute Closed Hi-Hat").click();
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    assert_eq!(soundcraft_engine::cmd::midi_drum_rows(s, track, &[]).iter().filter(|d| d.mute).map(|d| d.pitch).collect::<Vec<_>>(), [42]);
+}
+
+#[test]
+fn a_hit_goes_from_one_drum_to_another() {
+    let (mut h, clip) = harness();
+    h.state_mut().run("midi.note_delete", json!({"clip": clip, "indices": [0, 1, 2, 3]})).unwrap();
+    h.state_mut().run("midi.hits_add", json!({"clip": clip, "pitch": 36, "starts": [960], "length_ticks": 240})).unwrap();
+    h.state_mut().run("midi.editor_view", json!({"view": "drums"})).unwrap();
+    h.run_steps(4);
+    let row = |h: &Harness<'_, SoundApp>, name: &str| h.get_by_role_and_label(Role::Button, name).rect().center().y;
+    let (kick, snare) = (row(&h, "Bass Drum 1"), row(&h, "Acoustic Snare"));
+    let r = roll(&h);
+    let x = r.min.x + 12.0 + 960.0 / 7680.0 * (r.width() - 12.0);
+    drag(&mut h, &[egui::pos2(x, kick), egui::pos2(x, kick - 8.0), egui::pos2(x, snare)]);
+    assert_eq!(sequence(&h, clip).0.iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), [(38, 960)]);
+}
+
+#[test]
+fn select_all_takes_the_notes_of_every_clip_shown() {
+    let (mut h, clip) = harness();
+    with_others(&mut h, clip);
+    let at = roll(&h).center();
+    h.hover_at(at);
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::CTRL, egui::Key::A);
+    h.run_steps(4);
+    assert_eq!(h.state().engine.session().edit.selected_clips.len(), 3, "the clips stay open together");
+    assert_eq!(h.state().midi.selected, [0, 1, 2, 3]);
+    h.get_by_role_and_label(Role::Button, "Transpose up a semitone").click();
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    let first = |id: ClipId| match s.find_clip(id).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => sequence.notes[0].pitch,
+        _ => 0,
+    };
+    assert_eq!(s.edit.selected_clips.iter().map(|id| first(*id)).collect::<Vec<_>>(), [61, 56, 56]);
+}

@@ -86,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             audition
         ),
         cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase|split|join|velocity|chord} (without tool: the current one)", always, editor_tool),
-        cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
+        cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|drums|step_grid|fretboard} (without view: the current one)", always, editor_view),
         cmd!(noundo "midi.editor_note_names", "Show Note Names in the MIDI Editor", [], None, "{value?: bool} (toggles when omitted) — the pitch name on each note that has room for it → {value}", always, editor_note_names),
         cmd!(
             noundo "midi.reference_tracks",
@@ -101,16 +101,17 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// How the MIDI Editor shows the clip it edits: the piano roll, the Step Sequencer (#2394, which
-/// edits through `midi.step_grid` and `midi.step_set`) or the fretboard (`midi.fret_write`).
+/// edits through `midi.step_grid` and `midi.step_set`), the drum grid (the roll with a row per drum) or the fretboard (`midi.fret_write`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiEditorView {
     PianoRoll,
     StepGrid,
     Fretboard,
+    Drums,
 }
 
 impl MidiEditorView {
-    pub const ALL: [MidiEditorView; 3] = [MidiEditorView::PianoRoll, MidiEditorView::StepGrid, MidiEditorView::Fretboard];
+    pub const ALL: [MidiEditorView; 4] = [MidiEditorView::PianoRoll, MidiEditorView::Drums, MidiEditorView::StepGrid, MidiEditorView::Fretboard];
 
     /// The id `midi.editor_view` takes and returns.
     pub fn id(self) -> &'static str {
@@ -118,6 +119,7 @@ impl MidiEditorView {
             MidiEditorView::PianoRoll => "piano_roll",
             MidiEditorView::StepGrid => "step_grid",
             MidiEditorView::Fretboard => "fretboard",
+            MidiEditorView::Drums => "drums",
         }
     }
 
@@ -269,9 +271,9 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"view": MidiEditorView::current(e.session()).id()}));
     }
     let Some(id) = str_param(p, "view") else {
-        return Err(bad("midi.editor_view", "view must be a string: piano_roll, step_grid or fretboard"));
+        return Err(bad("midi.editor_view", "view must be a string: piano_roll, drums, step_grid or fretboard"));
     };
-    let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, step_grid or fretboard"))?;
+    let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, drums, step_grid or fretboard"))?;
     if MidiEditorView::current(e.session()) != view {
         e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
     }

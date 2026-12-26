@@ -8,6 +8,7 @@ use crate::localization::text;
 use crate::theme::{Tokens, mono};
 use egui::Ui;
 use serde_json::{Value, json};
+use soundcraft_engine::cmd::MidiEditorView;
 use soundcraft_model::ClipId;
 
 /// The settings column's own values.
@@ -48,6 +49,12 @@ pub(crate) fn has_keys(app: &SoundApp) -> bool {
     app.ui.midi_window && (pass_is_own(app) || app.docking_context.as_ref().is_some_and(egui::Context::embed_viewports))
 }
 
+/// `clicked` was double-clicked: opens the window on it and on the clips that were selected with it.
+pub(crate) fn open_clip(app: &mut SoundApp, clicked: ClipId) {
+    super::others::open_with(app, clicked);
+    open(app);
+}
+
 /// Opens the window, on the clip selected, in the docked editor's place.
 pub(crate) fn open(app: &mut SoundApp) {
     if app.ui.midi_window {
@@ -61,8 +68,19 @@ pub(crate) fn open(app: &mut SoundApp) {
     app.ui.show_midi_editor = false;
 }
 
+/// Whether the window shows several clips.
+pub(crate) fn several(app: &SoundApp) -> bool {
+    app.ui.midi_window && app.midi.others.any_shown()
+}
+
+/// Chooses all the notes of the clips shown with the edited one.
+pub(crate) fn select_all_others(app: &mut SoundApp) {
+    super::others::select_all(app);
+}
+
 fn closed(app: &mut SoundApp) {
     app.ui.midi_window = false;
+    app.midi.body = None;
     if let Some(ctx) = &app.docking_context {
         ctx.data_mut(|d| {
             d.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"));
@@ -83,6 +101,7 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
+    super::others::remember(app);
     if !app.ui.midi_window {
         return;
     }
@@ -97,6 +116,10 @@ pub(crate) fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     ctx.show_viewport_immediate(viewport(), builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
         let native = class != egui::ViewportClass::EmbeddedWindow;
+        // The main window forgets where the docked editor was in every pass; the keys below go by where this one is.
+        if let Some(body) = app.midi.body {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        }
         let dialog = crate::mix_window::dialog_in_main(app);
         if native {
             crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
@@ -140,6 +163,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui) {
         });
     }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.panel_bg)).show(ui, |ui| {
+        app.midi.body = Some(ui.max_rect());
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
         super::show(app, ui);
     });
@@ -190,7 +214,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui, cid: Option<ClipId>) {
 
 /// The notes an action of the column is for: the selected ones, or all of them.
 fn targets(app: &SoundApp, cid: ClipId) -> Vec<usize> {
-    if app.midi.selected.is_empty() {
+    if app.midi.selected.is_empty() && app.midi.others.none_chosen() {
         (0..super::clip_notes(app.engine.session(), cid).map_or(0, <[_]>::len)).collect()
     } else {
         app.midi.selected.clone()
@@ -200,13 +224,13 @@ fn targets(app: &SoundApp, cid: ClipId) -> Vec<usize> {
 /// Runs a command on those notes; the selection follows them.
 fn on_notes(app: &mut SoundApp, cid: ClipId, id: &str, mut p: Value) {
     let on = targets(app, cid);
-    if on.is_empty() {
+    if on.is_empty() && app.midi.others.none_chosen() {
         return;
     }
     let some = !app.midi.selected.is_empty();
     p["clip"] = json!(cid.0);
     p["indices"] = json!(on);
-    let done = app.run_note_edit(id, p);
+    let done = super::others::everywhere(app, cid, false, id, p);
     if let Ok(reply) = &done {
         match serde_json::from_value::<Vec<usize>>(reply["indices"].clone()) {
             Ok(now) if some => app.midi.selected = now,
@@ -233,14 +257,23 @@ fn slider(ui: &mut Ui, label: &str, value: &mut u8, range: std::ops::RangeInclus
 }
 
 fn settings(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
-    ui.label(match app.midi.selected.len() {
+    ui.label(match app.midi.selected.len() + app.midi.others.count() {
+        0 if app.midi.others.any_shown() => text("Applies to all the notes of the clip being edited").to_string(),
         0 => text("Applies to all the notes").to_string(),
         1 => text("Applies to the selected note").to_string(),
         n => crate::localized_format!("Applies to the {count} selected notes", count = n),
     });
+    section(ui, "Clips", true, |ui| super::others::settings(app, ui, cid));
+    let drums = MidiEditorView::current(app.engine.session()) == MidiEditorView::Drums;
+    if drums {
+        section(ui, "Drums", true, |ui| super::drums::settings(app, ui, cid));
+    }
     section(ui, "Grid and Quantize", true, |ui| quantize(app, ui, cid));
-    section(ui, "Scale", true, |ui| scale(app, ui, cid));
-    section(ui, "Chords", true, |ui| super::chords::settings(app, ui, cid));
+    // Drums have neither.
+    if !drums {
+        section(ui, "Scale", true, |ui| scale(app, ui, cid));
+        section(ui, "Chords", true, |ui| super::chords::settings(app, ui, cid));
+    }
     section(ui, "Transpose", true, |ui| transpose(app, ui, cid));
     section(ui, "Note Length", true, |ui| length(app, ui, cid));
     section(ui, "Velocity", true, |ui| velocity(app, ui, cid));
@@ -267,7 +300,7 @@ fn quantize(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
         let grid = super::grid_ticks_of(app);
         let set = &app.midi.settings;
         let p = json!({"clips": [cid.0], "indices": targets(app, cid), "grid": grid, "strength": set.strength, "swing": set.swing});
-        let done = app.run("event.quantize", p);
+        let done = super::others::everywhere(app, cid, true, "event.quantize", p);
         say_error(app, done);
     }
 }

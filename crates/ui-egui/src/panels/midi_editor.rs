@@ -31,9 +31,11 @@ const REFERENCE_CONTRAST: f64 = 3.0;
 
 mod chords;
 mod clip_edges;
+mod drums;
 mod info_line;
 mod lanes;
 mod note_actions;
+mod others;
 mod properties;
 mod range;
 mod ruler;
@@ -51,6 +53,14 @@ pub struct MidiEditorState {
     pub(crate) lanes: lanes::Lanes,
     /// A drag with the Velocity tool.
     pub(crate) pull: Option<tools::VelocityPull>,
+    /// The other clips shown with this one, and their selected notes.
+    pub(crate) others: others::Others,
+    /// Where the editor is in its own window.
+    pub(crate) body: Option<Rect>,
+    /// Hits being painted in the drum grid.
+    pub(crate) paint: Option<drums::Paint>,
+    /// A drum being renamed.
+    pub(crate) rename: Option<(u8, String)>,
     /// The chords recognised in the clip.
     pub(crate) chords: chords::Found,
     /// The settings column of the editor's own window.
@@ -190,6 +200,8 @@ impl MidiEditorState {
         self.erasing = None;
         self.pressed = None;
         self.pull = None;
+        self.paint = None;
+        self.rename = None;
     }
 
     /// Move the selection to where a command put its notes: `new_of[old index]`, `None` for a
@@ -270,6 +282,13 @@ pub struct NoteDrag {
 /// Select All doesn't swap it for another clip under the next key.
 pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
     let s = app.engine.session();
+    // Several clips are open together in the editor's own window: the one being edited stays it.
+    let midi = |id: &ClipId| s.find_clip(*id).is_some_and(|(_, c)| matches!(c.content, ClipContent::Midi { .. }));
+    if app.ui.midi_window
+        && let Some(id) = app.midi.clip.filter(|id| s.edit.selected_clips.contains(id) && midi(id))
+    {
+        return Some(id);
+    }
     for id in &s.edit.selected_clips {
         if let Some((_, c)) = s.find_clip(*id)
             && matches!(c.content, ClipContent::Midi { .. })
@@ -610,7 +629,7 @@ fn reference_notes(s: &Session, edited: ClipId, edited_track: TrackId, base_tick
 /// spans the whole edited clip, which the notes are already cut to, so only rows need culling.
 fn draw_reference_notes(painter: &egui::Painter, g: &Roll<'_>, notes: impl Iterator<Item = RefNote>) {
     let rows = g.visible_pitches();
-    for n in notes.filter(|n| rows.contains(&i32::from(n.pitch))) {
+    for n in notes.filter(|n| g.drums.map_or_else(|| rows.contains(&i32::from(n.pitch)), |d| d.has(n.pitch))) {
         let rect = g.note_rect(n.start, n.length, i32::from(n.pitch)).shrink2(vec2(0.0, 1.0));
         painter.rect(rect, 2.0, n.ink.gamma_multiply(0.2), Stroke::new(1.5, n.ink), StrokeKind::Inside);
     }
@@ -690,6 +709,10 @@ struct Roll<'a> {
     /// How far the notes are scrolled to the left, in points.
     left: f32,
     row_h: f32,
+    /// The first tick in view when it is scrolled all the way back: before the clip when an earlier one is shown too.
+    origin: i64,
+    /// The rows of the drum grid, which take the place of the piano's.
+    drums: Option<&'a drums::Rows>,
 }
 
 impl<'a> Roll<'a> {
@@ -706,7 +729,7 @@ impl<'a> Roll<'a> {
     }
 
     fn y_of(&self, pitch: i32) -> f32 {
-        self.roll.min.y + (127 - pitch) as f32 * self.row_h - self.scroll
+        self.roll.min.y + self.drums.map_or(127 - pitch, |d| d.row_of(pitch)) as f32 * self.row_h - self.scroll
     }
 
     /// The tick at the screen's `x`, not rounded.
@@ -715,7 +738,8 @@ impl<'a> Roll<'a> {
     }
 
     fn pitch_at(&self, y: f32) -> i32 {
-        127 - ((y - self.roll.min.y + self.scroll) / self.row_h).floor() as i32
+        let row = ((y - self.roll.min.y + self.scroll) / self.row_h).floor() as i32;
+        self.drums.map_or(127 - row, |d| d.pitch_in(row))
     }
 
     /// The pitches whose rows are at least partly in view.
@@ -726,7 +750,26 @@ impl<'a> Roll<'a> {
     /// The rectangle a note of `pitch` from `start` for `length` ticks takes, at least 3 points wide.
     fn note_rect(&self, start: i64, length: i64, pitch: i32) -> Rect {
         let y = self.y_of(pitch);
+        if self.drums.is_some() {
+            // A hit has no length to show: a diamond on its start.
+            let center = pos2(self.x_of(start), y + self.row_h / 2.0);
+            return Rect::from_center_size(center, egui::Vec2::splat(self.row_h.min(22.0)));
+        }
         Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + self.row_h))
+    }
+
+    /// A note as a bar or, in the drum grid, a diamond.
+    fn draw_note(&self, painter: &egui::Painter, r: Rect, fill: Color32, edge: Color32) {
+        if self.drums.is_some() {
+            let r = r.shrink(2.0);
+            painter.add(Shape::convex_polygon(
+                vec![r.center_top(), r.right_center(), r.center_bottom(), r.left_center()],
+                fill,
+                Stroke::new(1.0, edge),
+            ));
+        } else {
+            painter.rect(r.shrink2(vec2(0.0, 1.0)), 2.0, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+        }
     }
 
     /// The note under `pos`, and the end it trims when `pos` is in that end's zone ([`trim_zone`]).
@@ -734,7 +777,9 @@ impl<'a> Roll<'a> {
         self.sequence.notes.iter().enumerate().rev().find_map(|(i, n)| {
             let r = self.note_rect(n.start, n.length, i32::from(n.pitch));
             let zone = trim_zone(r.width());
-            let end = if pos.x >= r.max.x - zone {
+            let end = if self.drums.is_some() {
+                None
+            } else if pos.x >= r.max.x - zone {
                 Some(NoteEnd::End)
             } else if pos.x <= r.min.x + zone {
                 Some(NoteEnd::Start)
@@ -757,7 +802,7 @@ const POINTER_RESTS: f32 = 10.0;
 /// The smallest size the editor draws at; a smaller panel scrolls it. The piano roll scrolls its own rows, so it goes
 /// lower than the other views and its velocity lane stays in sight on a small screen.
 pub fn least_size(s: &Session) -> egui::Vec2 {
-    let height = if MidiEditorView::current(s) == MidiEditorView::PianoRoll { 200.0 } else { 260.0 };
+    let height = if matches!(MidiEditorView::current(s), MidiEditorView::PianoRoll | MidiEditorView::Drums) { 200.0 } else { 260.0 };
     vec2(420.0, height)
 }
 
@@ -850,6 +895,160 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let hint_end = if own_row { header.max.x } else { toolbar_left };
     let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
     let fretboard_view = MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard;
+    let hint = hint_of(app, (name, notes, selected), fretboard_view, reference.as_ref());
+    // The hint stops short of the toolbar rather than running under it in a narrow editor.
+    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(hint_end - 8.0, header.max.y));
+    ui.painter().with_clip_rect(hint_room).text(pos2(info_x, header.center().y), Align2::LEFT_CENTER, hint, regular(11.0), t.text_dim);
+    if fretboard_view {
+        let at = {
+            let s = app.engine.session();
+            s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate) - s.tempo.samples_to_ticks(clip.start, s.sample_rate)
+        };
+        fretboard::show(app, ui, Rect::from_min_max(pos2(full.min.x, body_top), full.max), (track, cid), &sequence.notes, at);
+        return;
+    }
+    let s = app.engine.session_arc();
+    let sr = s.sample_rate;
+    let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
+    let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
+    let drum_rows = (MidiEditorView::current(&s) == MidiEditorView::Drums).then(|| drums::Rows::of(app, &s, track, &sequence.notes));
+    let key_w = if drum_rows.is_some() { drums::NAMES_W } else { KEY_W };
+    app.midi.others.look(&s, cid, own_window);
+    // Everything shown, in ticks from this clip's start.
+    let (origin, view_len) = app.midi.others.span(&s, (base_tick, len_ticks));
+    app.midi.others.view_len = view_len;
+    let bottom = full.max.y - zoom::BAR_H;
+    let bars = Rect::from_min_max(pos2(full.min.x + key_w, body_top), pos2(full.max.x - 4.0, body_top + ruler::RULER_H));
+    let chord_row =
+        Rect::from_min_max(pos2(bars.min.x, bars.max.y), pos2(bars.max.x, bars.max.y + if drum_rows.is_some() { 0.0 } else { chords::ROW_H }));
+    let body_top = if own_window { chord_row.max.y } else { body_top };
+    if own_window {
+        app.midi.lanes.open_with(cid, sequence);
+    }
+    let foot = bottom;
+    let bottom = bottom - app.midi.lanes.height(bottom - VEL_H - 4.0 - body_top);
+    let lane_area = Rect::from_min_max(pos2(full.min.x + key_w, bottom - 2.0), pos2(full.max.x - 4.0, foot - 2.0));
+    let roll = Rect::from_min_max(pos2(full.min.x + key_w, body_top), pos2(full.max.x - 4.0, bottom - VEL_H - 4.0));
+    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
+    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, bottom - 2.0));
+    // Vertical range: centre on a clip's notes the first time the roll shows it.
+    let row_h = drums::row_height(app, drum_rows.as_ref());
+    let rows = (roll.height() / row_h).floor() as i32;
+    if app.midi.centred.replace(cid) != Some(cid) {
+        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
+        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
+        // The drum grid opens at its foot, where the kick is.
+        app.midi.scroll = if drum_rows.is_some() { f32::MAX } else { (127 - (hi + lo) / 2 - rows / 2) as f32 * row_h };
+    }
+    // Other tracks shown or hidden from the Tracks list, a command or automation change the roll
+    // away from focus: say so once, through the live region.
+    if app.midi.reference.as_ref().is_some_and(|seen| *seen != shown) {
+        let text = if reference.is_some() {
+            roll_label.clone()
+        } else {
+            crate::localized_format!("MIDI Editor: {clip}, no other tracks shown", clip = clip.name)
+        };
+        craft_ui::runtime::access::announce(ui.ctx(), text, craft_ui::runtime::access::Politeness::Polite);
+    }
+    app.midi.reference = Some(shown);
+    let swipe =
+        |e: &egui::Event| matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Trackpad, .. });
+    let (now, moves, begins, pointer) = ui.input(|i| (i.time, i.smooth_scroll_delta.y != 0.0, i.events.iter().any(swipe), i.pointer.latest_pos()));
+    let over_notes = ui.rect_contains_pointer(roll);
+    zoom::wheel(app, ui, roll, view_len);
+    let row_h = drums::row_height(app, drum_rows.as_ref());
+    let rows = (roll.height() / row_h).floor() as i32;
+    // The run lasts while the wheel moves on and the pointer rests where it began: then the panel has moved the notes
+    // under it. A pointer taken to the notes, or a new swipe, starts a run of its own. The momentum of the last swipe,
+    // which has a start too, goes on with that.
+    let rests = |at: egui::Pos2| pointer.is_some_and(|p| p.distance(at) <= POINTER_RESTS);
+    app.midi.wheel_beside = app.midi.wheel_beside.filter(|&(last, at)| !begins && now - last <= 0.4 && rests(at));
+    if over_notes && app.midi.wheel_beside.is_none() {
+        // The wheel is the notes' here: a panel that scrolls the whole editor stays still.
+        app.midi.scroll -= ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+    } else if moves && ui.rect_contains_pointer(full) && !ui.clip_rect().contains_rect(full) {
+        let at = app.midi.wheel_beside.filter(|_| over_notes).map(|(_, at)| at).or(pointer);
+        app.midi.wheel_beside = at.map(|at| (now, at));
+    }
+    app.midi.scroll = app.midi.scroll.clamp(0.0, (drum_rows.as_ref().map_or(128, drums::Rows::len) as f32 * row_h - roll.height()).max(0.0));
+    let scroll = app.midi.scroll;
+    // The playhead's tick from the clip's start, while it plays inside the clip.
+    let playhead =
+        if app.is_playing() { playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) } else { None };
+    // The line goes over all the clips shown.
+    let now = if app.is_playing() { Some(s.tempo.samples_to_ticks(app.position(), sr) - base_tick) } else { None };
+    let line = now.filter(|t| (origin..origin.saturating_add(view_len)).contains(t));
+    // Room for the half of a hit that is before the first line.
+    let pad = if drum_rows.is_some() { drums::PAD } else { 0.0 };
+    app.midi.zoom.follow(line.map(|t| t - origin), roll.width() - pad, view_len);
+    let (px_per_tick, left) = app.midi.zoom.place(roll.width() - pad, view_len);
+    // The roll's ticks count from this clip's start.
+    let left = left - pad + (origin as f64 * f64::from(px_per_tick)) as f32;
+    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, left, row_h, origin, drums: drum_rows.as_ref() };
+    let busy = own_window && others::press(app, ui, &g, cid);
+    let painter = ui.painter().with_clip_rect(roll.union(keys));
+    draw_roll_background(&painter, &g, (&s.tempo, base_tick), !own_window, soundcraft_engine::cmd::midi_editor_key(&s));
+    // Other tracks' notes behind the edited ones; they take no part in editing.
+    if own_window {
+        others::draw(app, &painter, &g, &s, (cid, base_tick));
+    } else {
+        draw_reference_notes(&painter, &g, reference_notes(&s, cid, track, base_tick, len_ticks));
+    }
+    // Notes.
+    let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
+    range::draw(app, &painter, &g, cid);
+    draw_notes(app, &painter, &g, base);
+    let tool = MidiEditorTool::current(&s);
+    note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, (&roll_label, playhead, busy));
+    if let Some(rows) = &drum_rows {
+        drums::names(app, ui, &g, rows, track);
+    } else {
+        piano_keys(app, ui, &g, track);
+    }
+    // A gesture or key that edits re-sorts the notes and remaps the selection, so each handler reads the notes as the
+    // one before it left them.
+    let after_pointer = app.engine.session_arc();
+    note_keys(app, ui, &g.with_notes_of(&after_pointer, cid), cid);
+    let after_keys = app.engine.session_arc();
+    note_actions::keys(app, ui, &g.with_notes_of(&after_keys, cid), cid);
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
+    clip_edges::show(app, ui, &g, cid);
+    velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
+    lanes::show(app, ui, &g, cid, lane_area, full.min.x, base);
+    if own_window {
+        ruler::show(app, ui, &g, cid, bars);
+        if drum_rows.is_none() {
+            chords::row(app, ui, &g, (cid, chord_row), (&s.tempo, base_tick), full.min.x);
+        }
+    }
+    zoom::row(app, ui, Rect::from_min_max(pos2(roll.min.x, foot), pos2(roll.max.x, full.max.y - 1.0)), view_len);
+    let corner = Rect::from_min_max(pos2(full.min.x + 2.0, foot), pos2(roll.min.x - 2.0, full.max.y - 1.0));
+    lanes::add_menu(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("midi_lanes_add").max_rect(corner)), "+ CC");
+    // Stopped, the place playback starts from.
+    if playhead.is_none() && !app.is_playing() {
+        let sel = s.edit.selection.start;
+        if let Some(tick) = playhead_tick(sel, (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) {
+            let x = g.x_of(tick);
+            ui.painter()
+                .with_clip_rect(roll.union(vel))
+                .line_segment([pos2(x, roll.min.y), pos2(x, vel.max.y)], Stroke::new(1.0, t.text.gamma_multiply(0.55)));
+        }
+    }
+    // The playhead, over the roll and the lanes, while it is inside the clip.
+    if let Some(tick) = line {
+        let x = g.x_of(tick);
+        let colour = crate::edit_window::playhead_colour(&t, app.engine.transport.recording);
+        let (painter, line) = (ui.painter().with_clip_rect(roll.union(vel).union(lane_area)), [pos2(x, roll.min.y), pos2(x, lane_area.max.y)]);
+        // Notes and stems are painted in the raw track colour, which can match the line: a dark edge
+        // on each side keeps it readable over them.
+        painter.line_segment(line, Stroke::new(3.5, Color32::from_black_alpha(160)));
+        painter.line_segment(line, Stroke::new(1.5, colour));
+    }
+    properties::window(app, ui.ctx(), cid);
+}
+
+/// What the header says of the clip and of what the pointer does.
+fn hint_of(app: &SoundApp, (name, notes, selected): (&str, usize, usize), fretboard_view: bool, reference: Option<&String>) -> String {
     let hint = match MidiEditorTool::current(app.engine.session()) {
         MidiEditorTool::Erase if fretboard_view => crate::localized_format!(
             "{name} · {notes} notes · Erase does nothing on the neck: choose Select or Draw to write a fret",
@@ -881,133 +1080,10 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         ),
     };
     // The tracks shown come first: a narrow header cuts the end of the hint off.
-    let hint = match &reference {
+    match reference {
         Some(names) => format!("{} · {hint}", crate::localized_format!("Also showing: {names}", names = names)),
         None => hint,
-    };
-    // The hint stops short of the toolbar rather than running under it in a narrow editor.
-    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(hint_end - 8.0, header.max.y));
-    ui.painter().with_clip_rect(hint_room).text(pos2(info_x, header.center().y), Align2::LEFT_CENTER, hint, regular(11.0), t.text_dim);
-    if fretboard_view {
-        let at = {
-            let s = app.engine.session();
-            s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate) - s.tempo.samples_to_ticks(clip.start, s.sample_rate)
-        };
-        fretboard::show(app, ui, Rect::from_min_max(pos2(full.min.x, body_top), full.max), (track, cid), &sequence.notes, at);
-        return;
     }
-    let s = app.engine.session_arc();
-    let sr = s.sample_rate;
-    let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
-    let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let bottom = full.max.y - zoom::BAR_H;
-    let bars = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, body_top + ruler::RULER_H));
-    let chord_row = Rect::from_min_max(pos2(bars.min.x, bars.max.y), pos2(bars.max.x, bars.max.y + chords::ROW_H));
-    let body_top = if own_window { chord_row.max.y } else { body_top };
-    if own_window {
-        app.midi.lanes.open_with(cid, sequence);
-    }
-    let foot = bottom;
-    let bottom = bottom - app.midi.lanes.height(bottom - VEL_H - 4.0 - body_top);
-    let lane_area = Rect::from_min_max(pos2(full.min.x + KEY_W, bottom - 2.0), pos2(full.max.x - 4.0, foot - 2.0));
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, bottom - VEL_H - 4.0));
-    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
-    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, bottom - 2.0));
-    // Vertical range: centre on a clip's notes the first time the roll shows it.
-    let row_h = app.midi.zoom.row_height();
-    let rows = (roll.height() / row_h).floor() as i32;
-    if app.midi.centred.replace(cid) != Some(cid) {
-        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
-        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
-        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * row_h;
-    }
-    // Other tracks shown or hidden from the Tracks list, a command or automation change the roll
-    // away from focus: say so once, through the live region.
-    if app.midi.reference.as_ref().is_some_and(|seen| *seen != shown) {
-        let text = if reference.is_some() {
-            roll_label.clone()
-        } else {
-            crate::localized_format!("MIDI Editor: {clip}, no other tracks shown", clip = clip.name)
-        };
-        craft_ui::runtime::access::announce(ui.ctx(), text, craft_ui::runtime::access::Politeness::Polite);
-    }
-    app.midi.reference = Some(shown);
-    let swipe =
-        |e: &egui::Event| matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Trackpad, .. });
-    let (now, moves, begins, pointer) = ui.input(|i| (i.time, i.smooth_scroll_delta.y != 0.0, i.events.iter().any(swipe), i.pointer.latest_pos()));
-    let over_notes = ui.rect_contains_pointer(roll);
-    zoom::wheel(app, ui, roll, len_ticks);
-    let row_h = app.midi.zoom.row_height();
-    let rows = (roll.height() / row_h).floor() as i32;
-    // The run lasts while the wheel moves on and the pointer rests where it began: then the panel has moved the notes
-    // under it. A pointer taken to the notes, or a new swipe, starts a run of its own. The momentum of the last swipe,
-    // which has a start too, goes on with that.
-    let rests = |at: egui::Pos2| pointer.is_some_and(|p| p.distance(at) <= POINTER_RESTS);
-    app.midi.wheel_beside = app.midi.wheel_beside.filter(|&(last, at)| !begins && now - last <= 0.4 && rests(at));
-    if over_notes && app.midi.wheel_beside.is_none() {
-        // The wheel is the notes' here: a panel that scrolls the whole editor stays still.
-        app.midi.scroll -= ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
-    } else if moves && ui.rect_contains_pointer(full) && !ui.clip_rect().contains_rect(full) {
-        let at = app.midi.wheel_beside.filter(|_| over_notes).map(|(_, at)| at).or(pointer);
-        app.midi.wheel_beside = at.map(|at| (now, at));
-    }
-    app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * row_h - roll.height()).max(0.0));
-    let scroll = app.midi.scroll;
-    // The playhead's tick from the clip's start, while it plays inside the clip.
-    let playhead =
-        if app.is_playing() { playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) } else { None };
-    app.midi.zoom.follow(playhead, roll.width(), len_ticks);
-    let (px_per_tick, left) = app.midi.zoom.place(roll.width(), len_ticks);
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, left, row_h };
-    let painter = ui.painter().with_clip_rect(roll.union(keys));
-    draw_roll_background(&painter, &g, (&s.tempo, base_tick), !own_window, soundcraft_engine::cmd::midi_editor_key(&s));
-    // Other tracks' notes behind the edited ones; they take no part in editing.
-    draw_reference_notes(&painter, &g, reference_notes(&s, cid, track, base_tick, len_ticks));
-    // Notes.
-    let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
-    range::draw(app, &painter, &g, cid);
-    draw_notes(app, &painter, &g, base);
-    let tool = MidiEditorTool::current(&s);
-    note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, (&roll_label, playhead));
-    piano_keys(app, ui, &g, track);
-    // A gesture or key that edits re-sorts the notes and remaps the selection, so each handler reads the notes as the
-    // one before it left them.
-    let after_pointer = app.engine.session_arc();
-    note_keys(app, ui, &g.with_notes_of(&after_pointer, cid), cid);
-    let after_keys = app.engine.session_arc();
-    note_actions::keys(app, ui, &g.with_notes_of(&after_keys, cid), cid);
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
-    clip_edges::show(app, ui, &g, cid);
-    velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
-    lanes::show(app, ui, &g, cid, lane_area, full.min.x, base);
-    if own_window {
-        ruler::show(app, ui, &g, cid, bars);
-        chords::row(app, ui, &g, (cid, chord_row), (&s.tempo, base_tick), full.min.x);
-    }
-    zoom::row(app, ui, Rect::from_min_max(pos2(roll.min.x, foot), pos2(roll.max.x, full.max.y - 1.0)), len_ticks);
-    let corner = Rect::from_min_max(pos2(full.min.x + 2.0, foot), pos2(roll.min.x - 2.0, full.max.y - 1.0));
-    lanes::add_menu(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("midi_lanes_add").max_rect(corner)), "+ CC");
-    // Stopped, the place playback starts from.
-    if playhead.is_none() && !app.is_playing() {
-        let sel = s.edit.selection.start;
-        if let Some(tick) = playhead_tick(sel, (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) {
-            let x = g.x_of(tick);
-            ui.painter()
-                .with_clip_rect(roll.union(vel))
-                .line_segment([pos2(x, roll.min.y), pos2(x, vel.max.y)], Stroke::new(1.0, t.text.gamma_multiply(0.55)));
-        }
-    }
-    // The playhead, over the roll and the lanes, while it is inside the clip.
-    if let Some(tick) = playhead {
-        let x = g.x_of(tick);
-        let colour = crate::edit_window::playhead_colour(&t, app.engine.transport.recording);
-        let (painter, line) = (ui.painter().with_clip_rect(roll.union(vel).union(lane_area)), [pos2(x, roll.min.y), pos2(x, lane_area.max.y)]);
-        // Notes and stems are painted in the raw track colour, which can match the line: a dark edge
-        // on each side keeps it readable over them.
-        painter.line_segment(line, Stroke::new(3.5, Color32::from_black_alpha(160)));
-        painter.line_segment(line, Stroke::new(1.5, colour));
-    }
-    properties::window(app, ui.ctx(), cid);
 }
 
 /// The playhead's tick from the start of the clip shown, or `None` while it is outside the clip.
@@ -1048,7 +1124,8 @@ const SWITCH_BUTTON: egui::Vec2 = vec2(22.0, 18.0);
 fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
     match view {
         MidiEditorView::PianoRoll => ("piano_keys", crate::localization::text("Piano roll")),
-        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer")),
+        MidiEditorView::Drums => ("drum", crate::localization::text("Drum Grid")),
+        MidiEditorView::StepGrid => ("steps", crate::localization::text("Step Sequencer")),
         MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard")),
     }
 }
@@ -1443,7 +1520,10 @@ fn draw_roll_background(
     let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, row_h, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
-    for r in 0..=rows + 1 {
+    if let Some(d) = g.drums {
+        d.draw_rows(painter, g);
+    }
+    for r in 0..if g.drums.is_some() { 0 } else { rows + 2 } {
         let pitch = top - r;
         let y = g.y_of(pitch);
         let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), row_h));
@@ -1473,8 +1553,8 @@ fn draw_roll_background(
     let step = grid_stride(grid_ticks, px_per_tick);
     // Only the lines in view; they go on past the clip's end, where the pencil makes it longer.
     let last = g.tick_at(roll.max.x).ceil() as i64;
-    let first = g.tick_at(roll.min.x).max(0.0) as i64;
-    let mut tick = (first / step) * step;
+    let first = (g.tick_at(roll.min.x).floor() as i64).max(g.origin);
+    let mut tick = first.div_euclid(step) * step;
     let painter = &painter.with_clip_rect(painter.clip_rect().intersect(roll));
     let line = |tick: i64, shade: u8| {
         let x = g.x_of(tick);
@@ -1496,10 +1576,13 @@ fn draw_roll_background(
         let (label, size, ink) = if beat == 1 { (bar.to_string(), 10.0, 192) } else { (format!("{bar}.{beat}"), 8.0, 142) };
         painter.text(pos2(x + 3.0, roll.min.y + 1.0), Align2::LEFT_TOP, label, regular(size), Color32::from_gray(ink));
     }
-    // Past the clip's end it is darker.
-    let end = g.x_of(len_ticks);
+    // Outside the clip it is darker.
+    let (start, end) = (g.x_of(0), g.x_of(len_ticks));
+    if start > roll.min.x + 0.5 {
+        painter.rect_filled(Rect::from_min_max(roll.min, pos2(start.min(roll.max.x), roll.max.y)), 0.0, Color32::from_black_alpha(110));
+    }
     if end < roll.max.x - 0.5 {
-        painter.rect_filled(Rect::from_min_max(pos2(end, roll.min.y), roll.max), 0.0, Color32::from_black_alpha(110));
+        painter.rect_filled(Rect::from_min_max(pos2(end.max(roll.min.x), roll.min.y), roll.max), 0.0, Color32::from_black_alpha(110));
     }
 }
 
@@ -1534,7 +1617,10 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     let held = soundcraft_engine::cmd::midi_editor_held_key(app.engine.session());
     // A move shifts every selected note by one delta, held back so the earliest stops at tick 0, as
     // the engine applies it: draw the notes where the release will put them.
-    let move_dx = drag.as_ref().filter(|d| d.trim.is_none()).map_or(0, |d| shared_delta(&sequence.notes, &app.midi.selected, d.dx_ticks));
+    let move_dx = drag
+        .as_ref()
+        .filter(|d| d.trim.is_none())
+        .map_or(0, |d| others::hold_back(app, shared_delta(&sequence.notes, &app.midi.selected, d.dx_ticks)));
     let names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
@@ -1553,7 +1639,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
                 None => {
                     // A copy leaves the note where it is: draw it there, and the copy where it lands.
                     if d.copy {
-                        painter.rect(g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0)), 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+                        g.draw_note(painter, g.note_rect(st, ln, p), fill, Color32::BLACK);
                     }
                     st = (st + move_dx).max(0);
                     p = (p + d.dy_semi as i32).clamp(0, 127);
@@ -1564,8 +1650,11 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
             }
         }
         let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
-        painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
-        if names && let Ok(pitch) = u8::try_from(p) {
+        g.draw_note(painter, g.note_rect(st, ln, p), fill, Color32::BLACK);
+        if names
+            && g.drums.is_none()
+            && let Ok(pitch) = u8::try_from(p)
+        {
             draw_note_name(painter, r, pitch, fill);
         }
     }
@@ -1622,11 +1711,13 @@ fn note_pointer(
     (track, cid): (TrackId, ClipId),
     tool: MidiEditorTool,
     edit_pencil: bool,
-    (label, playhead): (&str, Option<i64>),
+    (label, playhead, busy): (&str, Option<i64>, bool),
 ) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, row_h, .. } = *g;
     // Interaction.
-    let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
+    // In the editor's own window a press on another clip's note goes on in that clip.
+    let id = ("roll", if app.ui.midi_window { 0 } else { cid.0 });
+    let resp = ui.interact(roll, ui.scope_id().with(id), Sense::click_and_drag());
     note_actions::menu(app, &resp, g, cid);
     resp.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::Canvas, true, label);
@@ -1634,6 +1725,9 @@ fn note_pointer(
         info.current_text_value = playhead.map(playhead_text);
         info
     });
+    if busy {
+        return;
+    }
     if tool == MidiEditorTool::Erase {
         // The tool changed during a Select move, trim or box: drop it, so it can't be committed later.
         app.midi.drag = None;
@@ -1649,6 +1743,11 @@ fn note_pointer(
     // The tool changed (by a command, say) during an Erase drag: drop it.
     app.midi.erasing = None;
     let pencil = edit_pencil || tool == MidiEditorTool::Draw;
+    if let Some(rows) = g.drums.filter(|_| pencil)
+        && drums::paint(app, ui, g, rows, cid, &resp)
+    {
+        return;
+    }
     let held = soundcraft_engine::cmd::midi_editor_held_key(app.engine.session());
     let in_key = held.is_some();
     // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have
@@ -1659,6 +1758,7 @@ fn note_pointer(
         if let Some((i, trim)) = g.hit(p) {
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
+                app.midi.others.clear();
             }
             app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0, copy: false });
         } else {
@@ -1694,6 +1794,7 @@ fn note_pointer(
                 })
                 .map(|(i, _)| i)
                 .collect();
+            others::select_in(app, g, cid, band);
             app.midi.band = None;
         }
     }
@@ -1701,7 +1802,12 @@ fn note_pointer(
         && let (Some(d), Some(p)) = (&mut app.midi.drag, resp.interact_pointer_pos())
     {
         d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
-        d.dy_semi = -((p.y - d.start.y) / row_h).round() as i64;
+        d.dy_semi = if g.drums.is_some() {
+            // From one drum's row to another's.
+            sequence.notes.get(d.index).map_or(0, |n| i64::from(g.pitch_at(p.y)) - i64::from(n.pitch))
+        } else {
+            -((p.y - d.start.y) / row_h).round() as i64
+        };
         d.copy = ui.input(|i| i.modifiers.alt);
     }
     // egui ends the drag on Escape as on a release: drop it first, so it isn't committed.
@@ -1734,8 +1840,11 @@ fn note_pointer(
         } else if ui.input(|i| i.modifiers.alt) {
             // Alt as it is on release decides: the frame that ends a drag is not a dragged frame.
             // A copy drag that moves nothing sends no command, so no empty undo step.
-            if moves_any(&sequence.notes, &app.midi.selected, d.dx_ticks, d.dy_semi, g.len_ticks) {
-                let copied = app.run(
+            if moves_any(&sequence.notes, &app.midi.selected, d.dx_ticks, d.dy_semi, g.len_ticks) || !app.midi.others.none_chosen() {
+                let copied = others::everywhere(
+                    app,
+                    cid,
+                    true,
                     "midi.notes_move",
                     json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "copy": true, "in_key": in_key}),
                 );
@@ -1743,11 +1852,16 @@ fn note_pointer(
                 app.midi.selected = copied.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
-            let _ = app.run_note_edit(
+            let several = !app.midi.others.none_chosen();
+            let moved = others::everywhere(
+                app,
+                cid,
+                false,
                 "midi.notes_move",
                 json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "in_key": in_key}),
             );
-            app.midi.selected.clear();
+            // Notes moved in several clips stay chosen, to move on together.
+            app.midi.selected = moved.ok().filter(|_| several).and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
         }
     }
     note_sound(app, ui, g, track, &resp);
@@ -1763,6 +1877,7 @@ fn note_pointer(
                     }
                 } else {
                     app.midi.selected = vec![i];
+                    app.midi.others.clear();
                 }
             }
             None if pencil => {
@@ -1776,7 +1891,10 @@ fn note_pointer(
                 );
                 app.midi.selected.clear();
             }
-            None => app.midi.selected.clear(),
+            None => {
+                app.midi.selected.clear();
+                app.midi.others.clear();
+            }
         }
     }
 }
@@ -2038,6 +2156,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
+    let none = app.midi.selected.is_empty() && app.midi.others.none_chosen();
     if ui.rect_contains_pointer(roll) && !note_keys_held(app, ui) {
         let (all, up, down, left, right) = ui.input(|i| {
             let press = |key, fits: fn(Modifiers) -> bool| pressed_for_itself(i, key, mac, fits);
@@ -2053,6 +2172,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         });
         if all {
             app.midi.selected = (0..sequence.notes.len()).collect();
+            others::select_all(app);
         }
         let step = |m: Modifiers| if m.shift { 12i64 } else { 1 };
         let semi: i64 = up.map(step).or(down.map(|m| -step(m))).unwrap_or(0);
@@ -2064,20 +2184,26 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             0
         };
         // The held drag names its note by index, which a nudge or a Delete would shift to another note (#2849).
-        if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() && app.midi.drag.is_none() {
-            let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi, "in_key": semi.abs() < 12 && soundcraft_engine::cmd::midi_editor_held_key(app.engine.session()).is_some()}));
+        if (semi != 0 || ticks != 0) && !none && app.midi.drag.is_none() {
+            let moved = others::everywhere(
+                app,
+                cid,
+                false,
+                "midi.notes_move",
+                json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi, "in_key": semi.abs() < 12 && soundcraft_engine::cmd::midi_editor_held_key(app.engine.session()).is_some()}),
+            );
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
             app.midi.selected = moved.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
         }
     }
     // Not while a note is held in a drag: deleting would leave the drag naming whichever note takes its index.
-    if !app.midi.selected.is_empty()
+    if !none
         && app.midi.drag.is_none()
         && !note_keys_held(app, ui)
         && ui.input(|i| i.events.iter().filter_map(Press::of).any(|(press, _)| deletes_notes(press, mac)))
     {
-        let _ = app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
+        let _ = others::everywhere(app, cid, false, "midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();
     }
 }

@@ -28,6 +28,7 @@ fn harness() -> Harness<'static, SoundApp> {
 }
 
 const PIANO: &str = "Piano roll";
+const DRUMS: &str = "Drum Grid";
 const STEPS: &str = "Step Sequencer";
 const FRETS: &str = "Fretboard";
 
@@ -39,12 +40,12 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
 }
 
 #[test]
-fn the_switch_shows_three_views_all_available() {
+fn the_switch_shows_four_views_all_available() {
     let h = harness();
     let piano = h.get_by_role_and_label(Role::RadioButton, PIANO);
     assert_eq!(piano.accesskit_node().toggled(), Some(Toggled::True));
     assert!(!piano.accesskit_node().is_disabled());
-    for name in [STEPS, FRETS] {
+    for name in [DRUMS, STEPS, FRETS] {
         let view = h.get_by_role_and_label(Role::RadioButton, name);
         assert_eq!(view.accesskit_node().toggled(), Some(Toggled::False));
         assert!(!view.accesskit_node().is_disabled(), "the {name} is available");
@@ -57,9 +58,11 @@ fn arrows_walk_the_switch_and_space_shows_each_view() {
     h.get_by_role_and_label(Role::RadioButton, PIANO).focus();
     h.run_steps(2);
     for (key, name, view) in [
+        (Key::ArrowRight, DRUMS, MidiEditorView::Drums),
         (Key::ArrowRight, STEPS, MidiEditorView::StepGrid),
         (Key::ArrowRight, FRETS, MidiEditorView::Fretboard),
         (Key::ArrowLeft, STEPS, MidiEditorView::StepGrid),
+        (Key::ArrowLeft, DRUMS, MidiEditorView::Drums),
         (Key::ArrowLeft, PIANO, MidiEditorView::PianoRoll),
     ] {
         press(&mut h, key);
