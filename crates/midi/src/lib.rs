@@ -6,9 +6,12 @@
 //!   `craft-midi` in craft-libs, shared with the other Craft apps, and are re-exported so the rest
 //!   of SoundCraft names them from here.
 //! - [`ops`]: MIDI editing operations (quantize, transpose, velocity, duration, split).
+//! - [`harmony`]: scales, chords and their names; [`feel`]: humanizing and grooves.
 //! - [`note_name`], [`gm_drum_name`], [`gm_program_name`]: display names.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod feel;
+pub mod harmony;
 mod names;
 pub mod ops;
 mod rng;

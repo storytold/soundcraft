@@ -102,6 +102,13 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     }
 }
 
+/// A note drawn at `start`, past the clip's end, makes the clip longer: to the end of the bar `end` is in.
+pub(super) fn reach(app: &mut SoundApp, cid: ClipId, len: i64, start: i64, end: i64) {
+    if start >= len {
+        trim(app, cid, false, (end + super::BAR - 1) / super::BAR * super::BAR);
+    }
+}
+
 /// Move one end of the clip to note tick `to`.
 pub(super) fn trim(app: &mut SoundApp, cid: ClipId, start: bool, to: i64) {
     let s = app.engine.session();

@@ -16,15 +16,22 @@ pub struct Settings {
     strength: u8,
     swing: u8,
     velocity: u8,
+    /// Humanizing: ticks, velocity and per cent of the length, each way.
+    human: [u8; 3],
+    /// The id of the groove, and per cent of its timing and accents.
+    groove: &'static str,
+    timing: u8,
+    accents: u8,
+    pub(super) chord: super::chords::ChordSettings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { strength: 100, swing: 0, velocity: 100 }
+        Self { strength: 100, swing: 0, velocity: 100, human: [12, 10, 5], groove: "swing16", timing: 100, accents: 50, chord: Default::default() }
     }
 }
 
-const SIDE_W: f32 = 196.0;
+const SIDE_W: f32 = 204.0;
 
 pub(crate) fn viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("soundcraft.midi_editor")
@@ -210,9 +217,10 @@ fn on_notes(app: &mut SoundApp, cid: ClipId, id: &str, mut p: Value) {
     say_error(app, done);
 }
 
-fn heading(ui: &mut Ui, title: &str) {
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new(title).strong().small());
+/// A part of the column, which its title opens and closes.
+fn section(ui: &mut Ui, title: &str, open: bool, add: impl FnOnce(&mut Ui)) {
+    let head = egui::RichText::new(text(title)).strong().size(11.5);
+    egui::CollapsingHeader::new(head).id_salt(("midi-settings", title)).default_open(open).show_unindented(ui, add);
 }
 
 fn slider(ui: &mut Ui, label: &str, value: &mut u8, range: std::ops::RangeInclusive<u8>, suffix: &str) {
@@ -225,23 +233,89 @@ fn slider(ui: &mut Ui, label: &str, value: &mut u8, range: std::ops::RangeInclus
 }
 
 fn settings(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
-    let selected = app.midi.selected.len();
-    ui.label(match selected {
+    ui.label(match app.midi.selected.len() {
         0 => text("Applies to all the notes").to_string(),
+        1 => text("Applies to the selected note").to_string(),
         n => crate::localized_format!("Applies to the {count} selected notes", count = n),
     });
-    heading(ui, text("GRID"));
+    section(ui, "Grid and Quantize", true, |ui| quantize(app, ui, cid));
+    section(ui, "Scale", true, |ui| scale(app, ui, cid));
+    section(ui, "Chords", true, |ui| super::chords::settings(app, ui, cid));
+    section(ui, "Transpose", true, |ui| transpose(app, ui, cid));
+    section(ui, "Note Length", true, |ui| length(app, ui, cid));
+    section(ui, "Velocity", true, |ui| velocity(app, ui, cid));
+    section(ui, "Humanize", false, |ui| human(app, ui, cid));
+    section(ui, "Groove", false, |ui| groove(app, ui, cid));
+    section(ui, "Clean Up", false, |ui| clean_up(app, ui, cid));
+    section(ui, "Controllers", false, |ui| {
+        lanes::add_menu(app, ui, text("Show Lanes…"));
+        lanes::shapes(app, ui);
+    });
+    section(ui, "Display", false, |ui| {
+        let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
+        if ui.checkbox(&mut names, text("Show Note Names")).changed() {
+            let _ = app.run("midi.editor_note_names", json!({"value": names}));
+        }
+    });
+}
+
+fn quantize(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
     super::grid_menu(app, ui);
-    heading(ui, text("QUANTIZE"));
     slider(ui, text("Strength"), &mut app.midi.settings.strength, 0..=100, " %");
     slider(ui, text("Swing"), &mut app.midi.settings.swing, 0..=100, " %");
     if ui.button(egui::RichText::new(text("Quantize")).strong()).clicked() {
         let grid = super::grid_ticks_of(app);
-        let p = json!({"clips": [cid.0], "indices": targets(app, cid), "grid": grid, "strength": app.midi.settings.strength, "swing": app.midi.settings.swing});
+        let set = &app.midi.settings;
+        let p = json!({"clips": [cid.0], "indices": targets(app, cid), "grid": grid, "strength": set.strength, "swing": set.swing});
         let done = app.run("event.quantize", p);
         say_error(app, done);
     }
-    heading(ui, text("TRANSPOSE"));
+}
+
+fn scale(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
+    use soundcraft_engine::cmd::{midi_editor_held_key, midi_editor_key, midi_editor_root};
+    use soundcraft_midi::harmony::{SCALES, root_name};
+    let s = app.engine.session();
+    let (key, root) = (midi_editor_key(s), midi_editor_root(s));
+    let mut hold = midi_editor_held_key(s).is_some();
+    let mut set = None;
+    ui.horizontal(|ui| {
+        let combo = egui::ComboBox::from_id_salt("midi_scale_root").width(44.0).selected_text(root_name(root)).show_ui(ui, |ui| {
+            for r in 0..12 {
+                if ui.selectable_label(r == root, root_name(r)).clicked() {
+                    set = Some(json!({"root": r}));
+                }
+            }
+        });
+        combo.response.accessible_name(text("Root"));
+        let shown = key.map_or_else(|| text("No Scale"), |k| text(k.scale.name));
+        let combo = egui::ComboBox::from_id_salt("midi_scale").width(112.0).selected_text(shown).show_ui(ui, |ui| {
+            if ui.selectable_label(key.is_none(), text("No Scale")).clicked() {
+                set = Some(json!({"scale": "none"}));
+            }
+            for s in SCALES {
+                if ui.selectable_label(key.is_some_and(|k| k.scale == s), text(s.name)).clicked() {
+                    set = Some(json!({"scale": s.id}));
+                }
+            }
+        });
+        combo.response.accessible_name(text("Scale"));
+    });
+    ui.add_enabled_ui(key.is_some(), |ui| {
+        if ui.checkbox(&mut hold, text("Stay in the Scale")).on_hover_text(text("Notes you draw or move keep to the scale")).changed() {
+            set = Some(json!({"hold": hold}));
+        }
+        if ui.button(text("Move the Notes into the Scale")).clicked() {
+            on_notes(app, cid, "midi.notes_to_scale", json!({}));
+        }
+    });
+    if let Some(p) = set {
+        let done = app.run("midi.editor_scale", p);
+        say_error(app, done);
+    }
+}
+
+fn transpose(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
     ui.horizontal_wrapped(|ui| {
         for (label, semitones, name) in [
             ("−12", -12, "Transpose down an octave"),
@@ -256,7 +330,9 @@ fn settings(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
             }
         }
     });
-    heading(ui, text("NOTE LENGTH"));
+}
+
+fn length(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
     let grid = super::grid_ticks_of(app);
     ui.horizontal_wrapped(|ui| {
         if ui.button(text("Set to Grid")).clicked() {
@@ -274,7 +350,9 @@ fn settings(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
             say_error(app, done);
         }
     });
-    heading(ui, text("VELOCITY"));
+}
+
+fn velocity(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
     slider(ui, text("Value"), &mut app.midi.settings.velocity, 1..=127, "");
     ui.horizontal_wrapped(|ui| {
         if ui.button(text("Set")).clicked() {
@@ -286,20 +364,57 @@ fn settings(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
             }
         }
     });
-    heading(ui, text("CLEAN UP"));
+}
+
+fn human(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
+    let [ticks, velocity, length] = &mut app.midi.settings.human;
+    slider(ui, text("Timing"), ticks, 0..=120, "");
+    slider(ui, text("Velocity"), velocity, 0..=64, "");
+    slider(ui, text("Length"), length, 0..=90, " %");
+    if ui.button(egui::RichText::new(text("Humanize")).strong()).on_hover_text(text("Small random differences, up to these amounts")).clicked() {
+        let [ticks, velocity, length] = app.midi.settings.human;
+        on_notes(app, cid, "midi.notes_humanize", json!({"ticks": ticks, "velocity": velocity, "length": length}));
+    }
+}
+
+fn groove(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
+    use soundcraft_midi::feel::GROOVES;
+    const OWN: (&str, &str) = ("own", "Taken from Notes");
+    let own = soundcraft_engine::cmd::midi_has_own_groove(app.engine.session());
+    let choices = || GROOVES.into_iter().chain(own.then_some(OWN));
+    if !choices().any(|(id, _)| id == app.midi.settings.groove) {
+        app.midi.settings.groove = "swing16";
+    }
+    let shown = choices().find(|(id, _)| *id == app.midi.settings.groove).map_or("", |(_, name)| name);
+    let combo = egui::ComboBox::from_id_salt("midi_groove").width(172.0).selected_text(text(shown)).show_ui(ui, |ui| {
+        for (id, name) in choices() {
+            ui.selectable_value(&mut app.midi.settings.groove, id, text(name));
+        }
+    });
+    combo.response.accessible_name(text("Groove"));
+    slider(ui, text("Timing"), &mut app.midi.settings.timing, 0..=100, " %");
+    slider(ui, text("Accents"), &mut app.midi.settings.accents, 0..=100, " %");
+    if ui.button(egui::RichText::new(text("Apply the Groove")).strong()).clicked() {
+        let set = &app.midi.settings;
+        let p = json!({"groove": set.groove, "timing": set.timing, "accents": set.accents});
+        on_notes(app, cid, "midi.notes_groove", p);
+    }
+    let take = ui.button(text("Take the Groove of These Notes"));
+    if take.on_hover_text(text("Keeps how these notes are placed and accented, to apply it to another clip")).clicked() {
+        let done = app.run("midi.groove_take", json!({"clip": cid.0, "indices": targets(app, cid)}));
+        if done.is_ok() {
+            app.midi.settings.groove = "own";
+        }
+        say_error(app, done);
+    }
+}
+
+fn clean_up(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
     if ui.button(text("Remove Duplicate Notes")).clicked() {
         let done = app.run("event.remove_duplicate_notes", json!({"clips": [cid.0]}));
         say_error(app, done);
     }
     if ui.button(text("Fix Overlaps")).clicked() {
         on_notes(app, cid, "midi.notes_fix_overlaps", json!({}));
-    }
-    heading(ui, text("CONTROLLERS"));
-    lanes::add_menu(app, ui, text("Show Lanes…"));
-    lanes::shapes(app, ui);
-    heading(ui, text("DISPLAY"));
-    let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
-    if ui.checkbox(&mut names, text("Show Note Names")).changed() {
-        let _ = app.run("midi.editor_note_names", json!({"value": names}));
     }
 }

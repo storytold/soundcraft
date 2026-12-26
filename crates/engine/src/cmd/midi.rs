@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Notes",
             [],
             None,
-            "{clip, indices: [n], ticks?: 0, semitones?: 0, copy?: false} — 960 ticks per quarter note",
+            "{clip, indices: [n], ticks?: 0, semitones?: 0, copy?: false, in_key?: false (each note that changes pitch goes on to the next pitch of the MIDI Editor's key)} — 960 ticks per quarter note",
             always,
             notes_move
         ),
@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             audition
         ),
-        cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase|split|join|velocity} (without tool: the current one)", always, editor_tool),
+        cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase|split|join|velocity|chord} (without tool: the current one)", always, editor_tool),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
         cmd!(noundo "midi.editor_note_names", "Show Note Names in the MIDI Editor", [], None, "{value?: bool} (toggles when omitted) — the pitch name on each note that has room for it → {value}", always, editor_note_names),
         cmd!(
@@ -153,11 +153,20 @@ pub enum MidiEditorTool {
     Join,
     /// Drag a note up or down to change its velocity.
     Velocity,
+    /// Add a chord with a click in empty space.
+    Chord,
 }
 
 impl MidiEditorTool {
-    pub const ALL: [MidiEditorTool; 6] =
-        [MidiEditorTool::Select, MidiEditorTool::Draw, MidiEditorTool::Erase, MidiEditorTool::Split, MidiEditorTool::Join, MidiEditorTool::Velocity];
+    pub const ALL: [MidiEditorTool; 7] = [
+        MidiEditorTool::Select,
+        MidiEditorTool::Draw,
+        MidiEditorTool::Erase,
+        MidiEditorTool::Split,
+        MidiEditorTool::Join,
+        MidiEditorTool::Velocity,
+        MidiEditorTool::Chord,
+    ];
 
     /// The id `midi.editor_tool` takes and returns.
     pub fn id(self) -> &'static str {
@@ -168,6 +177,7 @@ impl MidiEditorTool {
             MidiEditorTool::Split => "split",
             MidiEditorTool::Join => "join",
             MidiEditorTool::Velocity => "velocity",
+            MidiEditorTool::Chord => "chord",
         }
     }
 
@@ -201,8 +211,17 @@ pub fn midi_editor_note_names(s: &soundcraft_model::Session) -> bool {
 
 /// The settings of the MIDI Editor and Input Quantize that Undo and Redo leave as they are, like the
 /// Edit mode: they are how you work, not part of the edit being undone.
-pub(crate) const KEPT_BY_UNDO: [&str; 6] =
-    [VIEW_KEY, TOOL_KEY, NAMES_KEY, "midi.input_quantize.grid_ticks", "midi.input_quantize.strength", "midi.input_quantize.swing"];
+pub(crate) const KEPT_BY_UNDO: [&str; 9] = [
+    VIEW_KEY,
+    TOOL_KEY,
+    NAMES_KEY,
+    super::midi_feel::ROOT_KEY,
+    super::midi_feel::SCALE_KEY,
+    super::midi_feel::HOLD_KEY,
+    "midi.input_quantize.grid_ticks",
+    "midi.input_quantize.strength",
+    "midi.input_quantize.swing",
+];
 
 /// Set (or, without `tool`, report) the MIDI Editor's tool.
 fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -210,15 +229,16 @@ fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"tool": MidiEditorTool::current(e.session()).id()}));
     }
     let Some(id) = str_param(p, "tool") else {
-        return Err(bad("midi.editor_tool", "tool must be a string: select, draw, erase, split, join or velocity"));
+        return Err(bad("midi.editor_tool", "tool must be a string: select, draw, erase, split, join, velocity or chord"));
     };
-    let tool =
-        MidiEditorTool::from_id(id).ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw, erase, split, join or velocity"))?;
+    let tool = MidiEditorTool::from_id(id)
+        .ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw, erase, split, join, velocity or chord"))?;
     if !tool.works_in(MidiEditorView::current(e.session())) {
         let name = match tool {
             MidiEditorTool::Split => "Split",
             MidiEditorTool::Join => "Join",
             MidiEditorTool::Velocity => "Velocity",
+            MidiEditorTool::Chord => "Chord",
             _ => "Erase",
         };
         return Err(bad("midi.editor_tool", format!("the {name} tool does nothing in the Fretboard view: use Select or Draw there")));
@@ -588,6 +608,8 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let idx = indices(p);
     let dt = i64_or(p, "ticks", 0);
     let ds = i64_or(p, "semitones", 0);
+    let in_key = ds != 0 && p.get("in_key").and_then(Value::as_bool) == Some(true);
+    let key = super::midi_feel::midi_editor_key(e.session()).filter(|_| in_key);
     let run = e.note_steps.take();
     // With `copy`, the notes stay where they are and moved copies of them are added.
     let copy = p.get("copy").and_then(Value::as_bool).unwrap_or(false);
@@ -609,7 +631,10 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(m) => dt.max(0i64.saturating_sub(m).min(0)),
         None => dt,
     };
-    let shift = |n: &Note| Note { start: n.start.saturating_add(dt).max(0), pitch: i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8, ..*n };
+    let shift = |n: &Note| {
+        let pitch = i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8;
+        Note { start: n.start.saturating_add(dt).max(0), pitch: key.map_or(pitch, |k| k.snap(pitch, ds)), ..*n }
+    };
     // A copy that lands on its own note (a move held back at tick 0 or at the pitch range's edge)
     // would only stack a duplicate on it, and one that starts past the clip's end would neither be
     // drawn nor played: leave those copies out.

@@ -193,6 +193,11 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.rect_filled(Rect::from_min_max(p(r, 0.56, 0.4), p(r, 0.9, 0.62)), 1.0, c);
             painter.line_segment([p(r, 0.5, 0.18), p(r, 0.5, 0.84)], s);
         }
+        "chord" => {
+            for (x, y) in [(0.16, 0.7), (0.3, 0.44), (0.16, 0.18)] {
+                painter.rect_filled(Rect::from_min_max(p(r, x, y), p(r, x + 0.54, y + 0.16)), 1.0, c);
+            }
+        }
         "velocity" => {
             for (x, top) in [(0.24, 0.6), (0.5, 0.36), (0.76, 0.16)] {
                 painter.line_segment([p(r, x, 0.86), p(r, x, top)], Stroke::new(s.width * 1.8, c));

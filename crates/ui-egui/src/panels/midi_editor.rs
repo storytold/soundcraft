@@ -12,6 +12,7 @@ use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sen
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
 use soundcraft_midi::Note;
+use soundcraft_midi::harmony::Key as MusicKey;
 use soundcraft_model::{ClipContent, ClipId, Session, Tool, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
 
@@ -22,9 +23,13 @@ const VEL_H: f32 = 64.0;
 /// Roll rows for white and black keys.
 const ROW_WHITE: Color32 = Color32::from_rgb(40, 40, 42);
 const ROW_BLACK: Color32 = Color32::from_rgb(30, 30, 32);
+/// The rows of the chosen key's root, and of the pitches that aren't in it.
+const ROW_ROOT: Color32 = Color32::from_rgb(38, 46, 62);
+const ROW_OUTSIDE: Color32 = Color32::from_rgb(22, 22, 24);
 /// WCAG non-text minimum: reference-note outlines keep it against the lighter roll row.
 const REFERENCE_CONTRAST: f64 = 3.0;
 
+mod chords;
 mod clip_edges;
 mod info_line;
 mod lanes;
@@ -46,6 +51,8 @@ pub struct MidiEditorState {
     pub(crate) lanes: lanes::Lanes,
     /// A drag with the Velocity tool.
     pub(crate) pull: Option<tools::VelocityPull>,
+    /// The chords recognised in the clip.
+    pub(crate) chords: chords::Found,
     /// The settings column of the editor's own window.
     pub(crate) settings: window::Settings,
     /// The editor's own window was asked for while it was open.
@@ -895,7 +902,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
     let bottom = full.max.y - zoom::BAR_H;
     let bars = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, body_top + ruler::RULER_H));
-    let body_top = if own_window { bars.max.y } else { body_top };
+    let chord_row = Rect::from_min_max(pos2(bars.min.x, bars.max.y), pos2(bars.max.x, bars.max.y + chords::ROW_H));
+    let body_top = if own_window { chord_row.max.y } else { body_top };
     if own_window {
         app.midi.lanes.open_with(cid, sequence);
     }
@@ -952,7 +960,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let (px_per_tick, left) = app.midi.zoom.place(roll.width(), len_ticks);
     let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, left, row_h };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
-    draw_roll_background(&painter, &g, (&s.tempo, base_tick), !own_window);
+    draw_roll_background(&painter, &g, (&s.tempo, base_tick), !own_window, soundcraft_engine::cmd::midi_editor_key(&s));
     // Other tracks' notes behind the edited ones; they take no part in editing.
     draw_reference_notes(&painter, &g, reference_notes(&s, cid, track, base_tick, len_ticks));
     // Notes.
@@ -974,6 +982,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     lanes::show(app, ui, &g, cid, lane_area, full.min.x, base);
     if own_window {
         ruler::show(app, ui, &g, cid, bars);
+        chords::row(app, ui, &g, (cid, chord_row), (&s.tempo, base_tick), full.min.x);
     }
     zoom::row(app, ui, Rect::from_min_max(pos2(roll.min.x, foot), pos2(roll.max.x, full.max.y - 1.0)), len_ticks);
     let corner = Rect::from_min_max(pos2(full.min.x + 2.0, foot), pos2(roll.min.x - 2.0, full.max.y - 1.0));
@@ -1118,6 +1127,7 @@ fn tool_icon_and_name(tool: MidiEditorTool) -> (&'static str, &'static str) {
         MidiEditorTool::Erase => ("eraser", crate::localization::text("Erase")),
         MidiEditorTool::Split => ("scissors", crate::localization::text("Split: click a note where it is to be cut")),
         MidiEditorTool::Join => ("glue", crate::localization::text("Join: click a note to join it with the next one of its pitch")),
+        MidiEditorTool::Chord => ("chord", crate::localization::text("Chord: click to add the chord chosen at the left")),
         MidiEditorTool::Velocity => ("velocity", crate::localization::text("Velocity: drag a note up or down")),
     }
 }
@@ -1423,7 +1433,13 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
 const BAR: i64 = TICKS_PER_QUARTER * 4;
 
 /// Background rows, piano keys and the grid.
-fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>, (tempo, base): (&soundcraft_time::TempoMap, i64), numbers: bool) {
+fn draw_roll_background(
+    painter: &egui::Painter,
+    g: &Roll<'_>,
+    (tempo, base): (&soundcraft_time::TempoMap, i64),
+    numbers: bool,
+    key: Option<MusicKey>,
+) {
     let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, row_h, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
@@ -1431,7 +1447,15 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>, (tempo, base): (&
         let pitch = top - r;
         let y = g.y_of(pitch);
         let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), row_h));
-        painter.rect_filled(row, 0.0, if is_black(pitch) { ROW_BLACK } else { ROW_WHITE });
+        // With a key chosen its pitches are the light rows and its root stands out, whatever the colour of the piano key.
+        let shade = match key {
+            Some(k) if k.is_root(pitch) => ROW_ROOT,
+            Some(k) if k.contains(pitch) => ROW_WHITE,
+            Some(_) => ROW_OUTSIDE,
+            None if is_black(pitch) => ROW_BLACK,
+            None => ROW_WHITE,
+        };
+        painter.rect_filled(row, 0.0, shade);
         let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, row_h - 1.0));
         painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
         if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
@@ -1507,6 +1531,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     let Roll { sequence, grid_ticks, .. } = *g;
     // Notes.
     let drag = app.midi.drag.clone();
+    let held = soundcraft_engine::cmd::midi_editor_held_key(app.engine.session());
     // A move shifts every selected note by one delta, held back so the earliest stops at tick 0, as
     // the engine applies it: draw the notes where the release will put them.
     let move_dx = drag.as_ref().filter(|d| d.trim.is_none()).map_or(0, |d| shared_delta(&sequence.notes, &app.midi.selected, d.dx_ticks));
@@ -1532,6 +1557,9 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
                     }
                     st = (st + move_dx).max(0);
                     p = (p + d.dy_semi as i32).clamp(0, 127);
+                    if let Some(k) = held.filter(|_| d.dy_semi != 0) {
+                        p = u8::try_from(p).map_or(p, |p| i32::from(k.snap(p, d.dy_semi)));
+                    }
                 }
             }
         }
@@ -1621,6 +1649,8 @@ fn note_pointer(
     // The tool changed (by a command, say) during an Erase drag: drop it.
     app.midi.erasing = None;
     let pencil = edit_pencil || tool == MidiEditorTool::Draw;
+    let held = soundcraft_engine::cmd::midi_editor_held_key(app.engine.session());
+    let in_key = held.is_some();
     // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have
     // left a narrow note or its trim zone: hit-test where the button went down, not where it is now.
     if resp.drag_started()
@@ -1707,14 +1737,16 @@ fn note_pointer(
             if moves_any(&sequence.notes, &app.midi.selected, d.dx_ticks, d.dy_semi, g.len_ticks) {
                 let copied = app.run(
                     "midi.notes_move",
-                    json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "copy": true}),
+                    json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "copy": true, "in_key": in_key}),
                 );
                 // The copies become the selection, at their indices after the engine's re-sort.
                 app.midi.selected = copied.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
             }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
-            let _ = app
-                .run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
+            let _ = app.run_note_edit(
+                "midi.notes_move",
+                json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "in_key": in_key}),
+            );
             app.midi.selected.clear();
         }
     }
@@ -1734,13 +1766,10 @@ fn note_pointer(
                 }
             }
             None if pencil => {
-                let pitch = g.pitch_at(p.y).clamp(0, 127);
+                let pitch = g.pitch_at(p.y).clamp(0, 127) as u8;
+                let pitch = held.map_or(pitch, |k| k.snap(pitch, 0));
                 let start = (g.tick_at(p.x) as i64 / grid_ticks) * grid_ticks;
-                // Past its end the clip grows to the end of the bar the note is in.
-                let end = start.max(0).saturating_add(grid_ticks);
-                if start >= g.len_ticks {
-                    clip_edges::trim(app, cid, false, (end + BAR - 1) / BAR * BAR);
-                }
+                clip_edges::reach(app, cid, g.len_ticks, start, start.max(0).saturating_add(grid_ticks));
                 let _ = app.run(
                     "midi.note_add",
                     json!({"clip": cid.0, "pitch": pitch, "start_ticks": start.max(0), "length_ticks": grid_ticks, "velocity": 100}),
@@ -2025,8 +2054,8 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         if all {
             app.midi.selected = (0..sequence.notes.len()).collect();
         }
-        let step = |m: Modifiers| if m.shift { 12 } else { 1 };
-        let semi = up.map(step).or(down.map(|m| -step(m))).unwrap_or(0);
+        let step = |m: Modifiers| if m.shift { 12i64 } else { 1 };
+        let semi: i64 = up.map(step).or(down.map(|m| -step(m))).unwrap_or(0);
         let ticks = if right {
             grid_ticks
         } else if left {
@@ -2036,7 +2065,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         };
         // The held drag names its note by index, which a nudge or a Delete would shift to another note (#2849).
         if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() && app.midi.drag.is_none() {
-            let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
+            let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi, "in_key": semi.abs() < 12 && soundcraft_engine::cmd::midi_editor_held_key(app.engine.session()).is_some()}));
             // The engine re-sorts the notes: follow the moved ones to their new indices, so the
             // selection never points at other notes and the arrows can keep nudging it.
             app.midi.selected = moved.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();

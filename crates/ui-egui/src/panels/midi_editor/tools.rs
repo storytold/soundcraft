@@ -24,6 +24,7 @@ pub(super) fn pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, to
         MidiEditorTool::Split => split(app, ui, g, cid, resp),
         MidiEditorTool::Join => join(app, ui, g, cid, resp),
         MidiEditorTool::Velocity => velocity(app, ui, g, cid, resp),
+        MidiEditorTool::Chord => super::chords::pointer(app, ui, g, cid, resp),
         _ => return false,
     }
     true

@@ -42,6 +42,8 @@ pub struct AuditionState {
     /// Why the last note could not sound, as last told: said once until a note sounds again, so
     /// the status line is not repeated on every key.
     told: Option<String>,
+    /// The other notes of a chord that sounds with `held`.
+    chord: Vec<(TrackId, u8)>,
 }
 
 impl AuditionState {
@@ -87,6 +89,22 @@ pub(super) fn clicked(app: &mut SoundApp, track: TrackId, pitch: u8) {
 pub(super) fn tap(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     let until = app.uptime + TAP_SECS;
     sound(app, track, pitch, velocity, Some(until));
+}
+
+/// Sound a chord on `track` for as long as [`tap`] does.
+pub(super) fn tap_chord(app: &mut SoundApp, track: TrackId, pitches: &[u8], velocity: u8) {
+    let Some((first, others)) = pitches.split_first() else { return };
+    tap(app, track, *first, velocity);
+    if app.midi.audition.held.is_none() {
+        // Nothing can sound it: it was said once.
+        return;
+    }
+    for pitch in others {
+        let on = json!({"track": track.0, "note": pitch, "velocity": velocity.clamp(1, 127), "on": true});
+        if app.run("midi.audition", on).is_ok() {
+            app.midi.audition.chord.push((track, *pitch));
+        }
+    }
 }
 
 fn sound(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8, until: Option<f64>) {
@@ -169,6 +187,9 @@ pub(crate) fn located(app: &mut SoundApp, waiting: &mut Vec<TransportRequest>, l
 
 /// Release the note that sounds, if any.
 pub(crate) fn release(app: &mut SoundApp) {
+    for (track, pitch) in std::mem::take(&mut app.midi.audition.chord) {
+        let _ = app.run("midi.audition", json!({"track": track.0, "note": pitch, "on": false}));
+    }
     if let Some(h) = app.midi.audition.held.take().filter(|h| !h.cut) {
         let _ = app.run("midi.audition", json!({"track": h.track.0, "note": h.pitch, "on": false}));
     }
@@ -200,7 +221,9 @@ pub(crate) fn settle(app: &mut SoundApp, ctx: &egui::Context) {
     let pass = app.midi.audition.pass;
     app.midi.audition.pass = pass.wrapping_add(1);
     let Some(h) = app.midi.audition.held else { return };
-    let focused = ctx.input(|i| i.focused);
+    // The keyboard can be in the editor's own window.
+    let own = || ctx.input_for(super::window::viewport(), |i| i.viewport().focused) == Some(true);
+    let focused = ctx.input(|i| i.focused) || (app.ui.midi_window && own());
     let over = match h.until {
         None => h.claimed != pass,
         Some(t) => app.uptime >= t,

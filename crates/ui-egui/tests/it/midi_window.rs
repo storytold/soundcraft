@@ -3,7 +3,10 @@
 
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
 use soundcraft_model::{ClipContent, ClipId};
@@ -143,7 +146,7 @@ fn the_settings_work_on_the_selected_notes_or_on_all() {
 fn a_drag_on_the_ruler_selects_a_range() {
     let (mut h, _) = harness();
     let r = roll(&h);
-    let at = |bar: f32| egui::pos2(r.min.x + r.width() * bar / 2.0, r.min.y - 8.0);
+    let at = |bar: f32| egui::pos2(r.min.x + r.width() * bar / 2.0, r.min.y - 27.0);
     drag(&mut h, &[at(0.5), at(0.7), at(1.0)]);
     let sel = h.state().engine.session().edit.selection;
     assert_eq!((sel.start, sel.end), (48_000, 96_000));
@@ -169,4 +172,59 @@ fn a_controller_is_drawn_in_its_lane() {
     assert!(ctrls[0].value < 20 && ctrls[ctrls.len() - 1].value > 110);
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert!(sequence(&h, clip).1.is_empty(), "one drawing, one step");
+}
+
+#[test]
+fn the_chord_tool_adds_the_keys_chord_and_the_row_names_it() {
+    let (mut h, clip) = harness();
+    h.state_mut().run("midi.note_delete", json!({"clip": clip, "indices": [0, 1, 2, 3]})).unwrap();
+    h.state_mut().run("midi.editor_scale", json!({"root": 7, "scale": "major"})).unwrap();
+    h.get_by_role_and_label(Role::Button, "Chord Tool").click();
+    h.run_steps(3);
+    // On the C#: the nearest pitch of G major is C, and its triad there is C major.
+    let at = on_note(&h, 61, 3900.0);
+    click(&mut h, at);
+    let notes = |h: &Harness<'_, SoundApp>| sequence(h, clip).0.iter().map(|n| (n.pitch, n.start, n.length)).collect::<Vec<_>>();
+    assert_eq!(notes(&h), [(60, 3840, 3840), (64, 3840, 3840), (67, 3840, 3840)]);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Chords: C").is_some(), "the row names it");
+    h.get_by_role_and_label(Role::Button, "Invert the selected chords upwards").click();
+    h.run_steps(3);
+    assert_eq!(notes(&h).iter().map(|n| n.0).collect::<Vec<_>>(), [64, 67, 72]);
+    assert_eq!(h.state().midi.selected, [0, 1, 2], "the whole chord stays selected");
+    assert!(h.query_by_role_and_label(Role::Button, "Chords: C/E").is_some());
+}
+
+#[test]
+fn notes_drawn_and_moved_stay_in_the_scale() {
+    let (mut h, clip) = harness();
+    h.state_mut().run("midi.editor_scale", json!({"root": 0, "scale": "major", "hold": true})).unwrap();
+    tool(&mut h, "draw");
+    let at = on_note(&h, 66, 5760.0 + 100.0);
+    click(&mut h, at);
+    let pitches = |h: &Harness<'_, SoundApp>| sequence(h, clip).0.iter().map(|n| n.pitch).collect::<Vec<_>>();
+    assert_eq!(pitches(&h), [60, 60, 64, 60, 65]);
+    // A semitone up from C, C# is out: it goes on to D.
+    tool(&mut h, "select");
+    let from = on_note(&h, 60, 200.0);
+    drag(&mut h, &[from, from - vec2(0.0, 10.0), from - vec2(0.0, 14.0)]);
+    assert_eq!(pitches(&h), [62, 60, 64, 60, 65]);
+}
+
+#[test]
+fn humanizing_and_a_groove_change_the_notes() {
+    let (mut h, clip) = harness();
+    let before = sequence(&h, clip).0;
+    for part in ["Humanize", "Groove"] {
+        h.state_mut().midi.selected.clear();
+        h.query_all_by_label(part).next().unwrap().click_accesskit();
+        h.run_steps(30);
+        let name = if part == "Groove" { "Apply the Groove" } else { "Humanize" };
+        // Maybe further down the column than is in view.
+        h.query_all_by_role(Role::Button).rfind(|n| n.accesskit_node().label().as_deref() == Some(name)).unwrap().click_accesskit();
+        h.run_steps(4);
+        assert_ne!(sequence(&h, clip).0, before, "{part}");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(sequence(&h, clip).0, before, "{part} is one step");
+    }
 }
