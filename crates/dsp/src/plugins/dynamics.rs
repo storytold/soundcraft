@@ -524,17 +524,24 @@ pub static MAX_INFO: PluginInfo = PluginInfo {
 
 const MAX_LOOKAHEAD_MS: f32 = 1.5;
 /// Samples each point between two samples is worked out from, half of them on each side of it.
+/// Fewer at a low sample rate, where the lookahead has no room for as many.
 const PEAK_TAPS: usize = 32;
 /// Points worked out between two samples. With the samples themselves that is 8× oversampling,
 /// which reads a 20 kHz tone at 48 kHz at most 0.12 dB low.
 const PEAK_POINTS: usize = 7;
 
 /// Finds how high a signal goes between its samples, for the limiter's `true_peak`.
-struct PeakFinder([[f32; PEAK_TAPS]; PEAK_POINTS]);
+struct PeakFinder {
+    points: [[f32; PEAK_TAPS]; PEAK_POINTS],
+    /// How many samples of each row of `points` are used.
+    taps: usize,
+}
 
 impl PeakFinder {
-    fn new() -> Self {
-        let half = (PEAK_TAPS / 2) as f64;
+    /// For a lookahead of `la` samples, which always leaves the gain a sample to come down in.
+    fn new(la: usize) -> Self {
+        let half = (PEAK_TAPS / 2).min(la.saturating_sub(1) / 2);
+        let (count, half) = (2 * half, half as f64);
         let mut points = [[0.0f32; PEAK_TAPS]; PEAK_POINTS];
         for (k, taps) in points.iter_mut().enumerate() {
             let between = (k + 1) as f64 / (PEAK_POINTS + 1) as f64;
@@ -545,18 +552,18 @@ impl PeakFinder {
                 let d = std::f64::consts::PI * from;
                 d.sin() / d * crate::offline::bessel_i0(3.0 * (1.0 - (from / half).powi(2)).max(0.0).sqrt())
             };
-            let sum: f64 = (0..PEAK_TAPS).map(weight).sum();
-            for (i, t) in taps.iter_mut().enumerate() {
+            let sum: f64 = (0..count).map(weight).sum();
+            for (i, t) in taps.iter_mut().enumerate().take(count) {
                 *t = (weight(i) / sum) as f32;
             }
         }
-        Self(points)
+        Self { points, taps: count }
     }
 
-    /// The highest point between the two samples in the middle of the last [`PEAK_TAPS`] in `d`.
+    /// The highest point between the two samples in the middle of the last `taps` in `d`.
     fn peak(&self, d: &DelayLine) -> f32 {
-        let last: [f32; PEAK_TAPS] = std::array::from_fn(|i| d.tap(i + 1));
-        self.0.iter().map(|taps| taps.iter().zip(&last).map(|(t, x)| t * x).sum::<f32>().abs()).fold(0.0, f32::max)
+        let last: [f32; PEAK_TAPS] = std::array::from_fn(|i| if i < self.taps { d.tap(i + 1) } else { 0.0 });
+        self.points.iter().map(|taps| taps.iter().zip(&last).map(|(t, x)| t * x).sum::<f32>().abs()).fold(0.0, f32::max)
     }
 }
 
@@ -572,7 +579,7 @@ pub struct Maximizer {
     p: Params,
     sr: f32,
     la: usize,
-    /// Length of the moving average.
+    /// Length of the moving average: the newest `avg` gains in `smooth`, which holds `la`.
     avg: usize,
     finder: PeakFinder,
     true_peak: bool,
@@ -604,7 +611,7 @@ impl Maximizer {
             sr: 48_000.0,
             la: 1,
             avg: 1,
-            finder: PeakFinder::new(),
+            finder: PeakFinder::new(1),
             true_peak: false,
             delay: Vec::new(),
             win: vec![(0, 1.0)],
@@ -627,23 +634,36 @@ impl Maximizer {
     fn update(&mut self) {
         self.drive.set(db_to_gain(-self.p.v(0)));
         // The ceiling is a hard guarantee, so it changes immediately.
-        self.ceiling.set(db_to_gain(self.p.v(1)));
+        let (old, ceiling) = (self.ceiling.value(), db_to_gain(self.p.v(1)));
+        self.ceiling.set(ceiling);
         self.ceiling.snap();
         self.rel = time_coef(self.p.v(2), self.sr);
         self.true_peak = self.p.on(3);
-        let avg = if self.true_peak { self.la.saturating_sub(PEAK_TAPS).max(1) } else { self.la };
+        if self.true_peak && ceiling != old && old > 0.0 {
+            self.move_ceiling(ceiling / old);
+        }
+        let avg = if self.true_peak { self.la.saturating_sub(self.finder.taps).max(1) } else { self.la };
         if avg != self.avg {
-            // The average goes on from the gain it had.
-            let gain = (self.sum / self.avg.max(1) as f64) as f32;
             self.avg = avg;
-            self.fill_average(gain);
+            self.sum = self.average_sum();
         }
     }
 
-    fn fill_average(&mut self, gain: f32) {
-        self.smooth.iter_mut().for_each(|v| *v = gain);
-        self.sum = f64::from(gain) * self.avg as f64;
-        self.idx = 0;
+    /// The ceiling is now `by` times what it was. The final clamp keeps the samples already in the
+    /// delay below a lower one, but not the signal between them, so their gain follows at once.
+    fn move_ceiling(&mut self, by: f32) {
+        self.win.iter_mut().for_each(|(_, v)| *v *= by);
+        let hold = if self.win_len > 0 { self.win.get(self.win_head).map_or(1.0, |&(_, v)| v.min(1.0)) } else { 1.0 };
+        self.held = self.held.min(hold);
+        self.smooth.iter_mut().for_each(|v| *v = v.min(hold));
+        self.sum = self.average_sum();
+    }
+
+    /// The sum of the newest `avg` gains.
+    fn average_sum(&self) -> f64 {
+        let la = self.smooth.len().max(1);
+        let first = wrap(self.idx + la.saturating_sub(self.avg), la);
+        self.smooth.iter().cycle().skip(first).take(self.avg).map(|&v| f64::from(v)).sum()
     }
 
     fn window_min(&mut self, req: f32, la: usize) -> f32 {
@@ -687,6 +707,7 @@ impl Plugin for Maximizer {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         self.la = (ms_to_samples(MAX_LOOKAHEAD_MS, self.sr).round() as usize).max(1);
+        self.finder = PeakFinder::new(self.la);
         self.delay = (0..sane_channels(channels))
             .map(|_| {
                 let mut d = DelayLine::default();
@@ -707,8 +728,10 @@ impl Plugin for Maximizer {
         self.win_head = 0;
         self.win_len = 0;
         self.clock = 0;
-        self.fill_average(1.0);
+        self.smooth.iter_mut().for_each(|v| *v = 1.0);
+        self.sum = self.avg as f64;
         self.held = 1.0;
+        self.idx = 0;
         self.drive.snap();
         self.ceiling.snap();
         self.gr_meter = 0.0;
@@ -732,17 +755,20 @@ impl Plugin for Maximizer {
                     peak = peak.max(self.finder.peak(d));
                 }
             }
-            let req = if peak > ceil { ceil / peak } else { 1.0 };
+            // With `true_peak` on, how far a lower peak is below the ceiling is kept as well, for a
+            // ceiling that comes down while it is on its way (see `move_ceiling`).
+            let req = if peak > ceil || (self.true_peak && peak > 0.0) { ceil / peak } else { 1.0 };
             let hold = self.window_min(req, la);
             self.held = if hold < self.held { hold } else { hold + (self.held - hold) * self.rel };
+            let leaving = self.smooth.get(wrap(self.idx + la - avg, la)).copied().unwrap_or(1.0);
             if let Some(s) = self.smooth.get_mut(self.idx) {
-                self.sum += f64::from(self.held) - f64::from(*s);
+                self.sum += f64::from(self.held) - f64::from(leaving);
                 *s = self.held;
             }
-            self.idx = wrap(self.idx + 1, avg);
+            self.idx = wrap(self.idx + 1, la);
             if self.idx == 0 {
                 // Re-sum once per window to cancel floating-point drift.
-                self.sum = self.smooth.iter().take(avg).map(|&v| f64::from(v)).sum();
+                self.sum = self.average_sum();
             }
             let g = ((self.sum / avg as f64) as f32).clamp(0.0, 1.0);
             min_gain = min_gain.min(g);

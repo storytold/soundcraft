@@ -456,6 +456,88 @@ fn maximizer_true_peak_holds_the_ceiling_between_samples() {
     }
 }
 
+/// `x` with silence around it, so that [`peak_between_samples`] covers all of it.
+fn padded(x: &[f32]) -> Vec<f32> {
+    let quiet = [0.0; 128];
+    [&quiet, x, &quiet].concat()
+}
+
+/// Two samples at the ceiling have a peak above it between them. A ceiling that comes down while
+/// they are on their way to the output holds for that peak too.
+#[test]
+fn maximizer_true_peak_follows_a_ceiling_that_comes_down() {
+    for (first, last) in [(0.0, -12.0), (-3.0, -4.0)] {
+        for wait in [2, 20, 60, 70] {
+            let mut p = prepared("maximizer");
+            p.set_param("true_peak", 1.0);
+            p.set_param("ceiling", first);
+            p.reset();
+            let level = db_to_gain(first);
+            let mut x = vec![0.0; wait];
+            x[..2].fill(level);
+            let mut out = run(p.as_mut(), &[x]).remove(0);
+            p.set_param("ceiling", last);
+            out.extend(run(p.as_mut(), &[vec![0.0; 200]]).remove(0));
+            let peak = gain_to_db(peak_between_samples(&padded(&out)));
+            // Before the peak has been found there is only the clamp of the samples.
+            assert!(wait < 20 || peak <= last + 0.1, "{first} to {last} dB after {wait} samples: {peak} dBTP");
+        }
+    }
+    // A signal far below the new ceiling isn't touched by the change.
+    let mut p = prepared("maximizer");
+    p.set_param("true_peak", 1.0);
+    let x = sine(220.0, 0.05, 4_800);
+    let mut out = run(p.as_mut(), &[x[..2_400].to_vec()]).remove(0);
+    p.set_param("ceiling", -12.0);
+    out.extend(run(p.as_mut(), &[x[2_400..].to_vec()]).remove(0));
+    let late = p.latency();
+    assert!(out[late..].iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-6));
+}
+
+/// At a low sample rate the lookahead is only a few samples long.
+#[test]
+fn maximizer_true_peak_works_at_every_sample_rate() {
+    for rate in [8_000.0, 11_025.0, 16_000.0, 22_050.0, 44_100.0, 96_000.0, 192_000.0] {
+        let mut p = create("maximizer").unwrap();
+        p.prepare(rate, BLOCK, 1);
+        p.set_param("true_peak", 1.0);
+        p.set_param("ceiling", -1.0);
+        p.reset();
+        let mut x = vec![0.0; 1_000];
+        x[300..302].fill(db_to_gain(-1.0));
+        let out = run(p.as_mut(), &[x]).remove(0);
+        let peak = gain_to_db(peak_between_samples(&padded(&out)));
+        // With room for only ten samples around a peak, at 8 kHz, it is found less exactly.
+        let over = if rate < 11_000.0 { 0.25 } else { 0.1 };
+        assert!((-2.0..=-1.0 + over).contains(&peak), "{rate} Hz: {peak} dBTP");
+    }
+}
+
+/// The gain for a peak on its way to the output isn't forgotten when it is switched.
+#[test]
+fn maximizer_true_peak_keeps_the_gain_of_a_waiting_peak_when_switched() {
+    let play = |switch: Option<(f32, f32)>| {
+        let mut p = prepared("maximizer");
+        p.set_param("threshold", -20.0);
+        p.set_param("ceiling", 0.0);
+        p.set_param("true_peak", switch.map_or(0.0, |s| s.0));
+        p.reset();
+        let mut x = vec![0.0; 36];
+        x[..2].copy_from_slice(&[1.0, 0.8]);
+        let mut out = run(p.as_mut(), &[x]).remove(0);
+        if let Some((_, to)) = switch {
+            p.set_param("true_peak", to);
+        }
+        out.extend(run(p.as_mut(), &[vec![0.0; 200]]).remove(0));
+        out[p.latency()..][..2].to_vec()
+    };
+    let steady = play(None);
+    for switch in [(0.0, 1.0), (1.0, 0.0)] {
+        let out = play(Some(switch));
+        assert!(out.iter().zip(&steady).all(|(a, b)| *a <= b + 1e-3), "{switch:?}: {out:?} against {steady:?}");
+    }
+}
+
 /// Switched during playback, the limiter goes on from the gain it had.
 #[test]
 fn maximizer_true_peak_switches_without_a_jump() {
