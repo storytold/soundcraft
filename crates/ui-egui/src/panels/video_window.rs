@@ -112,6 +112,20 @@ fn message_over_picture(painter: &egui::Painter, message: &str, img: Rect, area:
     message_fits(&text, area).then_some(text)
 }
 
+/// The wrapped message over a picture of `aspect` fitted into an area of `size`, or `None` when it would not fit
+/// there: the decision [`surface`] makes before it lays anything out, with `timecode` when burn-in is on.
+fn fits_over_picture(
+    painter: &egui::Painter,
+    message: &str,
+    size: egui::Vec2,
+    aspect: f32,
+    timecode: Option<&str>,
+) -> Option<std::sync::Arc<egui::Galley>> {
+    let img = fitted_picture(Rect::from_min_size(egui::Pos2::ZERO, size), aspect);
+    let area = message_area(img, timecode.map(|tc| timecode_burn_in(painter, tc.to_owned(), img).2));
+    message_over_picture(painter, message, img, area)
+}
+
 /// The timecode burned into the foot of the picture: its text, where that goes and the box behind it.
 fn timecode_burn_in(painter: &egui::Painter, timecode: String, img: Rect) -> (std::sync::Arc<egui::Galley>, egui::Pos2, Rect) {
     let size = (img.height() / 12.0).clamp(10.0, 36.0);
@@ -253,15 +267,11 @@ fn surface(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, sense: Sense, status_
     // Whether the reason fits over the picture is decided on the area before any reason row, and above the
     // burn-in's box when the timecode is on.
     let over_picture = match &shown {
-        Surface::Reason(why) => {
-            let img = fitted_picture(Rect::from_min_size(egui::Pos2::ZERO, picture_area(ui)), p.aspect);
-            let area = message_area(img, timecode.as_ref().map(|tc| timecode_burn_in(ui.painter(), tc.clone(), img).2));
-            message_over_picture(ui.painter(), why, img, area)
-        }
+        Surface::Reason(why) => fits_over_picture(ui.painter(), why, picture_area(ui), p.aspect, timecode.as_deref()),
         _ => None,
     };
-    // A reason too big for the picture is shown whole, wrapped to the window, above it. The picture then only gets
-    // smaller, so the reason wouldn't fit over it either.
+    // A reason too big for the picture goes above it, wrapped to the window and cut at [`REASON_ROW_LINES`]. The
+    // picture then only gets smaller, so the reason wouldn't fit over it either.
     let row_reason = match &shown {
         Surface::Reason(why) if over_picture.is_none() => {
             let (font, color) = status_style();
@@ -663,8 +673,8 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        fitted_picture, message_area, message_fits, message_galley, message_over_picture, message_pos, reachable_place, strip_position, thumb_xs,
-        timecode_burn_in,
+        fits_over_picture, fitted_picture, message_area, message_fits, message_galley, message_over_picture, message_pos, reachable_place,
+        strip_position, thumb_xs, timecode_burn_in,
     };
     use egui::{Rect, pos2, vec2};
     use soundcraft_model::TrackKind;
@@ -708,6 +718,20 @@ mod tests {
                     assert!(at.y + text.size().y <= backing.min.y, "{at:?} {:?} runs under {backing:?}", text.size());
                 }
             }
+        });
+        out.textures_delta.clear();
+    }
+
+    /// The window's own decision takes the burn-in into account: a 160 x 80 point picture holds the HEVC reason, but
+    /// not above the timecode's box, so with burn-in on the reason goes to its own row.
+    #[test]
+    fn with_burn_in_on_a_reason_with_no_room_above_the_timecode_goes_to_its_row() {
+        let message = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)";
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let size = egui::vec2(160.0, 80.0);
+            assert!(fits_over_picture(ui.painter(), message, size, 2.0, None).is_some(), "over the picture without burn-in");
+            assert!(fits_over_picture(ui.painter(), message, size, 2.0, Some("00:00:00:00")).is_none(), "its own row with burn-in");
         });
         out.textures_delta.clear();
     }
@@ -773,7 +797,10 @@ mod tests {
             app,
         );
         h.run_steps(4);
-        let shown = h.get_all_by_label(reason).map(|n| n.rect()).collect();
+        let shown: Vec<egui::Rect> = h.get_all_by_label(reason).map(|n| n.rect()).collect();
+        // Not the status text in the header: a row of its own below it.
+        let header = h.get_by_label("Timecode burn-in").rect();
+        assert!(shown.iter().all(|r| r.min.y >= header.max.y), "{shown:?} below the header {header:?}");
         (shown, egui::Rect::from_min_size(egui::Pos2::ZERO, screen))
     }
 
