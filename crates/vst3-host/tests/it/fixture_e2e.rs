@@ -2,7 +2,7 @@
 //! install it as a `.vst3` bundle in a temp folder, then scan → instantiate → process → params →
 //! notes.
 
-use soundcraft_dsp::{Category, ParamAdmission, Taper, Unit};
+use soundcraft_dsp::{Category, ParamAdmission, Plugin, Taper, Unit};
 
 use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
@@ -44,7 +44,7 @@ fn info_exposes_visible_params_with_plain_ranges() {
     assert_eq!(info.id, gain);
     assert_eq!(info.short_name, "Fixture ");
     let ids: Vec<&str> = info.params.iter().map(|p| p.id).collect();
-    assert_eq!(ids, vec!["7", "3", "12", "13", "14"], "hidden 9 and bypass 11 are skipped");
+    assert_eq!(ids, vec!["7", "3", "12", "13", "14", "15"], "hidden 9 and bypass 11 are skipped");
     let g = info.param("7").unwrap();
     assert_eq!((g.name, g.min, g.max, g.default, g.unit, g.taper), ("Gain", 0.0, 2.0, 1.0, Unit::Db, Taper::Linear));
     assert!(g.automatable);
@@ -95,7 +95,7 @@ fn a_controller_introduced_by_a_message_has_its_parameters() {
     let id = id_of("Fixture Gain");
     let mut p = soundcraft_vst3_host::create(&id).unwrap();
     assert!(p.set_param("7", 1.5), "a value the song stores reaches the plugin");
-    assert_eq!(soundcraft_vst3_host::plugin_info(&id).unwrap().params.len(), 5);
+    assert_eq!(soundcraft_vst3_host::plugin_info(&id).unwrap().params.len(), 6);
 }
 
 #[test]
@@ -167,6 +167,95 @@ fn gain_processes_audio_and_follows_params() {
     p.prepare(f32::NAN, 0, 0);
     let mut io = vec![vec![0.1f32; 8]];
     p.process(&mut io, 8);
+}
+
+/// #722 (audit #885): `set_param` runs on the audio thread and must never call the plugin's
+/// edit controller — real controllers are not internally synchronised, so a call racing the UI
+/// thread's crashes the plugin and SoundCraft with it. The fixture aborts the process if a
+/// controller method runs off the thread that created the instance.
+#[test]
+fn params_set_on_the_audio_thread_never_reach_the_controller() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let p = std::thread::spawn(move || {
+        // "Gain" (plain 0..2 → normalized 0..1) and "Freq" (log) are both `Mapping::Plain`:
+        // before the fix each `set_param` called `plainParamToNormalized` on this thread.
+        assert!(p.set_param("7", 1.5));
+        assert!(p.set_param("12", 2000.0));
+        let mut io = vec![vec![0.5f32; 64]; 2];
+        p.process(&mut io, 64);
+        // Gain plain 1.5 → normalized 0.75 → out = in × 1.5.
+        assert!(io[0].iter().all(|&x| (x - 0.75).abs() < 1e-6), "{:?}", &io[0][..4]);
+        p
+    })
+    .join()
+    .unwrap();
+    assert!((p.param("12").unwrap() - 2000.0).abs() < 0.01);
+}
+
+/// The normalized value the processor receives for a logarithmic parameter ("Freq",
+/// 20 * 1000^n Hz) maps back, through the plugin's own curve, to within a tenth of a cent of the
+/// frequency that was set, also between the points the host sampled the curve at.
+#[test]
+fn log_param_reaches_the_processor_at_the_frequency_set() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    let tenth_cent = 2f64.ln() / 12_000.0;
+    for hz in [31.7f32, 440.0, 1234.5, 8765.4, 15_000.0] {
+        // Off the host's sample grid (129 points over 0..=1), where it interpolates.
+        let grid = f64::from(hz / 20.0).ln() / 1000f64.ln() * 128.0;
+        assert!((grid - grid.round()).abs() > 0.1, "{hz} Hz is on the grid");
+        assert!(p.set_param("12", hz));
+        p.process(&mut io, 64);
+        let calls = take_fixture_calls();
+        let n: f64 = calls.last().and_then(|c| c.strip_prefix("freq=")).expect("the processor got a frequency").parse().unwrap();
+        assert!((0.0..=1.0).contains(&n), "{hz} Hz: received {n}");
+        let heard = 20.0 * 1000f64.powf(n);
+        assert!((heard / f64::from(hz)).ln().abs() < tenth_cent, "{hz} Hz: the processor got {heard} Hz");
+    }
+}
+
+/// "Shape" reads 0.5 over the middle half of its travel, so its plain value cannot say which of
+/// those settings a session saved. The processor must still get the saved one, also when the
+/// mixer sends the stored plain value again, until something changes the value.
+#[test]
+fn a_setting_restored_on_a_flat_of_the_curve_reaches_the_processor_as_saved() {
+    let saved = 0.4f64;
+    let mut state = b"SCV3".to_vec();
+    state.extend_from_slice(&8u32.to_le_bytes());
+    state.extend_from_slice(&0.5f64.to_le_bytes());
+    state.extend_from_slice(&24u32.to_le_bytes());
+    state.extend_from_slice(&0.5f64.to_le_bytes());
+    // (the report of the connection between the halves, not a number until there is one)
+    state.extend_from_slice(&f64::NAN.to_le_bytes());
+    state.extend_from_slice(&saved.to_le_bytes());
+    // What the processor gets in one block, on an audio thread (the fixture aborts when a
+    // controller method runs there).
+    let received = |p: &mut dyn Plugin, set: Option<f32>| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                if let Some(v) = set {
+                    assert!(p.set_param("15", v));
+                }
+                p.process(&mut vec![vec![0.0f32; 64]; 2], 64);
+                let calls = take_fixture_calls();
+                calls.iter().find_map(|c| c.strip_prefix("shape=")).expect("the processor got a shape").parse::<f64>().unwrap()
+            })
+            .join()
+            .unwrap()
+        })
+    };
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    assert!(p.load_state(&state));
+    p.prepare(48_000.0, 64, 2);
+    let stored = p.param("15").unwrap();
+    assert_eq!(received(p.as_mut(), None), saved, "prepare sends the saved setting");
+    assert_eq!(received(p.as_mut(), Some(stored)), saved, "the stored value sent again changes nothing");
+    let edited = received(p.as_mut(), Some(0.2));
+    assert!((edited - 0.1).abs() < 1e-3, "an edit wins: {edited}");
+    p.prepare(48_000.0, 64, 2);
+    assert_eq!(received(p.as_mut(), None), edited, "and is what the next prepare sends");
 }
 
 #[test]

@@ -83,6 +83,10 @@ pub(crate) struct PluginSources<'a> {
     pub(crate) temporary: bool,
 }
 
+/// The record offset's range in session samples, either way: two seconds at 48 kHz. The desktop
+/// app applies it; `setup.hardware` and `setup.playback_engine` check it headless too.
+pub const RECORD_OFFSET_LIMIT: i64 = 96_000;
+
 /// Upper bound on journaled commands, so a long session cannot grow memory without limit.
 const MAX_JOURNAL_ENTRIES: usize = 10_000;
 /// Upper bound on a single journaled entry's params (serialized), so junk fields from MCP or the
@@ -243,6 +247,11 @@ pub struct Clipboard {
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     /// The Clip Effects of the copied clips that have any, as they were at the copy.
     pub effects: std::collections::BTreeMap<soundcraft_model::ClipId, ClipEffects>,
+    /// Where the copied MIDI clips were in musical time, from the start of the copied range: a paste where the tempo is
+    /// another one fits them to it.
+    pub midi_places: std::collections::BTreeMap<soundcraft_model::ClipId, edit::TickSpan>,
+    /// The tempos at copy time and where the copied range started: automation pasted with MIDI clips stays with their notes.
+    pub copied_at: Option<(soundcraft_time::TempoMap, soundcraft_time::SampleRate, Samples)>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Per track, the curve of each lane with breakpoints as it played over the copied range, its
     /// edge values included (Cut and Copy only). Automation Follows Edit pastes it outside Shuffle;
@@ -364,6 +373,7 @@ impl Clipboard {
                 let end = start.saturating_add(clip.length);
                 let ticks = |at| session.tempo.samples_to_ticks(at, session.sample_rate);
                 self.midi_tick_lengths.insert(clip.id, ticks(end).saturating_sub(ticks(start)));
+                self.midi_places.insert(clip.id, edit::TickSpan::of(session, soundcraft_time::Range::new(start, end), range_start));
             }
         }
         self.tracks.push(clips);
@@ -381,7 +391,20 @@ impl Clipboard {
     /// An empty clipboard for material copied from `range`.
     pub fn of_range(s: &Session, range: soundcraft_time::Range) -> Clipboard {
         let line = s.grid_line_at_or_before(range.start);
-        Clipboard { length: range.len(), grid_offset: range.start.saturating_sub(line), ..Clipboard::default() }
+        Clipboard {
+            length: range.len(),
+            copied_at: Some((s.tempo.clone(), s.sample_rate, range.start)),
+            grid_offset: range.start.saturating_sub(line),
+            ..Clipboard::default()
+        }
+    }
+
+    /// How long the copied range is in `s` from `at` on when it keeps its length in ticks, as MIDI does.
+    pub(crate) fn range_at(&self, s: &Session, at: Samples) -> Samples {
+        self.copied_at.as_ref().map_or(self.length, |(tempo, sr, start)| {
+            let copied = soundcraft_time::Range::new(*start, start.saturating_add(self.length));
+            edit::TickSpan::between(edit::TimeCtx { tempo, sr: *sr }, copied).length_at(s, at, self.length)
+        })
     }
 
     /// Keep a copy of the Auto Rename schemes that the copied clips use, as `s` holds them.
@@ -2000,9 +2023,11 @@ impl Engine {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.doc = io::still_write_again(before, &self.doc);
+                    let marked = io::still_write_again(Arc::clone(&before), &self.doc);
+                    // Audio that has to be written again is a change only a save settles.
+                    self.dirty = dirty || !Arc::ptr_eq(&before, &marked);
+                    self.doc = marked;
                     self.revision = self.revision.wrapping_add(1);
-                    self.dirty = dirty;
                 }
                 Err(e)
             }

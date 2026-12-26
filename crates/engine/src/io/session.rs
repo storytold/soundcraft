@@ -81,7 +81,7 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
 
 /// The path from the session's folder `dir` of the saved file `src` has in there, if it has one. A
 /// take names its file by its full path until the next save.
-fn saved_here(src: &Source, dir: &Path) -> Option<String> {
+pub(super) fn saved_here(src: &Source, dir: &Path) -> Option<String> {
     if src.unsaved || linked(src) {
         return None;
     }
@@ -1099,12 +1099,47 @@ mod save_tests {
             let gone = crate::io::DiskGoes::after(0);
             assert!(e.execute("session.save", &json!({})).is_err());
             drop(gone);
+            assert!(e.is_dirty(), "the take is still to be written");
             let left = std::fs::File::options().write(true).open(&file).unwrap();
             left.set_len(left.metadata().unwrap().len() / 2).unwrap();
             e.execute("session.save", &json!({})).unwrap();
+            assert!(!e.is_dirty(), "a save settles it");
             let s = reopen(&path);
             let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
             assert_eq!(frames(&s), frames(&e), "streamed: {streamed}");
+        }
+    }
+
+    /// The disk is full while a clip's missing file is written again, and the part written is removed: only
+    /// memory has the audio, also when the clip has another name than its file.
+    #[test]
+    fn a_song_whose_audio_found_no_room_counts_as_changed() {
+        for (streamed, renamed) in [(false, false), (true, false), (false, true)] {
+            let dir = Scratch::new(&format!("disk-full-{streamed}-{renamed}"));
+            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let mut e = with_take(0.5);
+            save_session(&mut e, &path).unwrap();
+            if renamed {
+                e.session_mut().sources[0].name = "Lead".into();
+                save_session(&mut e, &path).unwrap();
+            }
+            let id = e.session().sources[0].id;
+            let file = dir.0.join("Song").join(&e.session().sources[0].path);
+            let kept = dir.0.join("kept.wav");
+            std::fs::rename(&file, &kept).unwrap();
+            if streamed {
+                let _threshold = StreamThreshold::set(1);
+                e.session_mut().pool.insert(id, stream_file(&kept, 48_000, None).unwrap().unwrap());
+            }
+            e.mark_clean();
+            let full = crate::io::DiskGoes::full();
+            assert!(e.execute("session.save", &json!({})).is_err());
+            drop(full);
+            assert!(!file.exists() && e.is_dirty(), "streamed: {streamed}, renamed: {renamed}");
+            e.execute("session.save", &json!({})).unwrap();
+            assert!(!e.is_dirty(), "a save settles it");
+            let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+            assert_eq!(frames(&reopen(&path)), frames(&e));
         }
     }
 
