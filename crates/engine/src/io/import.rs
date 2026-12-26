@@ -1,4 +1,6 @@
 use super::render::sanitize_name;
+#[cfg(not(target_arch = "wasm32"))]
+use super::render::{numbered, with_ending};
 use super::{
     Arc, AudioBuffer, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Result, Samples, Session, Source, SourceAudio,
     SourceId, TrackId, TrackKind, Value, file_found, file_key, json, read_file, stored_path,
@@ -78,6 +80,9 @@ impl Drop for ImportLimit {
         TEST_RESAMPLE_CAP.with(|l| l.set(None));
     }
 }
+
+/// Why audio too long to hold in memory is refused when there is nowhere to convert it to.
+const TOO_LARGE: &str = "file is too large to import";
 
 /// The most a file's audio may grow when converted to the session rate. Sessions run at 8 kHz to
 /// 768 kHz (96×); past this a file is lying about its rate, and converting a few kilobytes would
@@ -507,9 +512,8 @@ pub struct PreparedMovie {
     /// The file's [`movie_stamp`](super::movie_stamp) before it was read: an offer is placed only while the file still has it.
     pub(crate) stamp: Option<super::MovieStamp>,
     pub(crate) picture: std::result::Result<soundcraft_video::MovieInfo, String>,
-    pub(crate) audio: Result<(craft_audio::AudioInfo, Arc<SourceAudio>)>,
-    /// Whether the audio is missing because it is too long to hold in memory.
-    pub(crate) too_long: bool,
+    /// The soundtrack as an audio import decodes it: in memory, or converted to a file when it is too long for that.
+    pub(crate) audio: Result<DecodedImport>,
 }
 
 impl PreparedMovie {
@@ -518,12 +522,15 @@ impl PreparedMovie {
         self.picture.is_err() && self.audio.is_err()
     }
 
-    /// Why the file at `path` has no usable picture, when all there is to import from it is sound too long to hold in
-    /// memory: a movie import places nothing of such a file, and [`decode_import_into`] converts it to one played from
-    /// disk. `None` also for a file written since it was read, which can be a whole movie by now.
-    pub fn only_long_sound(&self, path: &Path) -> Option<&str> {
-        let why = self.picture.as_ref().err()?;
-        (self.too_long && self.read_from_the_file_as_it_is(path)).then_some(why.as_str())
+    /// This movie, whose soundtrack had nowhere to be converted to because of `why`: when it is missing because it is
+    /// too long to hold in memory, its error says so.
+    pub fn without_a_folder(mut self, why: &str) -> PreparedMovie {
+        if let Err(EngineError::Io(e)) = &mut self.audio
+            && e.contains(TOO_LARGE)
+        {
+            e.push_str(&format!(" (nowhere to convert it to: {why})"));
+        }
+        self
     }
 
     /// Whether the file at `path` still has the stamp it had before this was read from it. A file that can no
@@ -540,31 +547,66 @@ pub(crate) fn soundtrack_name(path: &str) -> String {
     format!("{stem} audio.{}", if ext == "mov" { "mp4" } else { ext.as_str() })
 }
 
-/// Reads the movie at `path` and prepares it for a session at `rate`. Thread-safe and slow (the whole file is
-/// read and its soundtrack decoded): run it off the UI thread. Fails only when the file cannot be read.
-pub fn prepare_movie(path: &str, rate: u32) -> Result<PreparedMovie> {
+/// Reads the movie at `path` and prepares it for a session at `rate`. The picture is only described and the soundtrack
+/// is read a block at a time, so a movie of any size is never held in memory whole. A soundtrack too long to hold in
+/// memory is converted to a file in `large`'s folder, as [`decode_import_into`] converts an audio file, and refused
+/// without one. Thread-safe and slow (the soundtrack is decoded): run it off the UI thread. Fails only when the file
+/// cannot be read or the conversion is cancelled.
+pub fn prepare_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<PreparedMovie> {
     // The file's name and stamp are taken before the read, name first: a file that changes while it is read has
     // another stamp when it is placed, and a link pointed at another file meanwhile names another file by then, so
-    // the bytes read are never offered under the name of a file they are not of.
+    // what was read is never offered under the name of a file it is not of.
     let key = super::file_key(Path::new(path));
     let stamp = super::movie_stamp(Path::new(path));
-    let bytes = read_file(path)?;
-    Ok(PreparedMovie { key, stamp, ..prepare_movie_bytes(path, bytes, rate) })
+    let (picture, audio) = read_movie(path, rate, large)?;
+    Ok(PreparedMovie { picture: picture.map(|m| m.info().clone()).map_err(|e| e.to_string()), audio, key, rate, stamp })
 }
 
-/// [`prepare_movie`] for a movie already in memory.
-pub(crate) fn prepare_movie_bytes(path: &str, bytes: Vec<u8>, rate: u32) -> PreparedMovie {
-    let bytes: Arc<[u8]> = bytes.into();
-    let picture = soundcraft_video::Movie::open(Arc::clone(&bytes)).map(|m| m.info().clone()).map_err(|e| e.to_string());
-    let audio = decode_in_memory(&soundtrack_name(path), &bytes, rate);
-    let too_long = matches!(audio, Err(Decoded::TooLarge(_)));
-    PreparedMovie { key: file_key(Path::new(path)), rate, stamp: None, picture, audio: audio.map_err(EngineError::from), too_long }
+/// A movie's picture, and its soundtrack decoded.
+type MovieParts = (soundcraft_video::Result<soundcraft_video::Movie>, Result<DecodedImport>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<MovieParts> {
+    // One handle for both, so the sound is never of another file than the picture.
+    let file = Arc::new(super::open_read(Path::new(path))?);
+    let picture = soundcraft_video::Movie::open_source(Arc::clone(&file) as soundcraft_video::SharedSource);
+    let name = soundtrack_name(path);
+    // A movie without a soundtrack says so. The decoder would read all of it into memory to find that out.
+    let decoded = if picture.as_ref().is_ok_and(|m| !m.info().has_audio) {
+        Err(EngineError::Io(format!("{name}: no audio")))
+    } else {
+        decode_blocks(file, &name, rate, large, true)
+    };
+    let audio = decoded.map(|(info, audio, converted)| DecodedImport {
+        key: file_key(Path::new(path)),
+        rate,
+        metadata: metadata(&info, rate),
+        audio,
+        link: None,
+        #[cfg(any(unix, windows))]
+        copy: None,
+        converted: converted.map(Converted::new),
+    });
+    // A movie half read is not one without a soundtrack.
+    if large.is_some_and(|l| l.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(EngineError::Io(format!("{path}: {CANCELLED}")));
+    }
+    Ok((picture, audio))
 }
 
-/// Place a prepared movie's soundtrack on a new audio track, as `import_audio_bytes` does.
-pub(crate) fn place_soundtrack(e: &mut Engine, path: &str, info: &craft_audio::AudioInfo, audio: Arc<SourceAudio>, at: Samples) -> Result<Value> {
-    let metadata = metadata(info, e.session().sample_rate.hz());
-    place_import(e, &soundtrack_name(path), metadata, audio, Some(path), None, at)
+/// The browser has no file to read in place or to convert to: the movie is read whole.
+#[cfg(target_arch = "wasm32")]
+fn read_movie(path: &str, rate: u32, _: Option<&LargeImport>) -> Result<MovieParts> {
+    let bytes: Arc<[u8]> = read_file(path)?.into();
+    let audio = decode_import_bytes(&soundtrack_name(path), &bytes, rate).map(|(info, audio)| DecodedImport {
+        key: file_key(Path::new(path)),
+        rate,
+        metadata: metadata(&info, rate),
+        audio,
+        link: None,
+        converted: None,
+    });
+    Ok((soundcraft_video::Movie::open(bytes), audio))
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
@@ -580,7 +622,7 @@ fn decode_in_memory(name: &str, bytes: &[u8], rate: u32) -> std::result::Result<
         _ => Decoded::Failed(EngineError::Io(format!("{name}: {err}"))),
     })?;
     let buf = at_rate(buf, rate, limit).map_err(|e| {
-        let why = format!("{name}: {}", e.message("file is too large to import"));
+        let why = format!("{name}: {}", e.message(TOO_LARGE));
         if e == RateError::TooLarge { Decoded::TooLarge(why) } else { Decoded::Failed(EngineError::Io(why)) }
     })?;
     if buf.frames() == 0 {
@@ -624,10 +666,7 @@ fn length_at(path: &Path, rate: u32) -> Length {
     if info.sample_rate == 0 {
         return Length::Fits;
     }
-    let channels = f64::from(info.channels.max(1));
-    // The decoder holds the audio at the file's own rate before it is converted: past the limit
-    // there, it can't be decoded into memory whatever its length at the session rate.
-    if dec.length_known() && (info.frames as f64 * channels > limit as f64 || !holds(info.frames as f64, channels, info.sample_rate, rate, limit)) {
+    if too_long(&dec, rate, limit) {
         return Length::TooLong;
     }
     if !dec.length_known() || bytes as f64 > limit as f64 * 4.0 {
@@ -636,12 +675,22 @@ fn length_at(path: &Path, rate: u32) -> Length {
     Length::Fits
 }
 
+/// Whether the file says its audio holds more than `limit` samples, or more than fit in memory at `rate`.
+#[cfg(not(target_arch = "wasm32"))]
+fn too_long(dec: &craft_audio::Decoder<'_>, rate: u32, limit: usize) -> bool {
+    let info = dec.info();
+    let (frames, channels) = (info.frames as f64, f64::from(info.channels.max(1)));
+    // The decoder holds the audio at the file's own rate before it is converted: past the limit
+    // there, it can't be decoded into memory whatever its length at the session rate.
+    dec.length_known() && (frames * channels > limit as f64 || !holds(frames, channels, info.sample_rate, rate, limit))
+}
+
 /// A new file in `dir` named after `stem`, never one that exists already or is in `named`.
 #[cfg(not(target_arch = "wasm32"))]
 fn new_wav(dir: &Path, stem: &str, named: &std::collections::HashSet<String>) -> Result<(PathBuf, super::OpenFile)> {
     let stem = sanitize_name(stem);
     for n in 1..=10_000u32 {
-        let path = if n == 1 { dir.join(format!("{stem}.wav")) } else { dir.join(format!("{stem}-{n}.wav")) };
+        let path = dir.join(with_ending(&stem, &numbered(n, "wav")));
         if path.file_name().and_then(OsStr::to_str).is_some_and(|name| named.contains(&super::fold_case(name))) {
             continue;
         }
@@ -732,12 +781,7 @@ impl WavSink {
     }
 }
 
-/// Decodes the file at `path` a block at a time for a session at `rate`. While `hold` allows and
-/// the audio stays within [`import_limit`] it is kept in memory, and the result is what an
-/// in-memory decode gives; past that (or from the first block when `hold` is false) everything is
-/// converted to `rate` and written to a WAV file in `large.dir`, never holding more than a few
-/// blocks, and the audio plays from that file (its path is returned). A failure or a cancel
-/// removes the part written.
+/// [`decode_blocks`] of the file at `path`.
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_streaming(
     path: &Path,
@@ -746,22 +790,42 @@ fn decode_streaming(
     large: &LargeImport,
     hold: bool,
 ) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
+    decode_blocks(Arc::new(super::open_read(path)?), name, rate, Some(large), hold)
+}
+
+/// Decodes `file`, an audio file called `name`, a block at a time for a session at `rate`. While `hold` allows and
+/// the audio stays within [`import_limit`] it is kept in memory, and the result is what an
+/// in-memory decode gives; past that (or from the first block when `hold` is false) everything is
+/// converted to `rate` and written to a WAV file in `large.dir`, never holding more than a few
+/// blocks, and the audio plays from that file (its path is returned). Without `large` such audio is
+/// refused. A failure or a cancel removes the part written.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_blocks(
+    file: Arc<super::OpenFile>,
+    name: &str,
+    rate: u32,
+    large: Option<&LargeImport>,
+    hold: bool,
+) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>, Option<PathBuf>)> {
     let io = |e: String| EngineError::Io(format!("{name}: {e}"));
-    let file = super::open_read(path)?;
-    let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
-    let mut dec =
-        craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default()).map_err(|e| io(e.to_string()))?;
+    let ext = Path::new(name).extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
+    let mut dec = craft_audio::Decoder::open(file, ext.as_deref(), &craft_audio::DecodeOptions::default()).map_err(|e| io(e.to_string()))?;
     let mut info = dec.info().clone();
     let from = info.sample_rate;
     if from == 0 {
         return Err(io("no audio".into()));
     }
     let limit = import_limit();
+    let hold = hold && !too_long(&dec, rate, limit);
+    let too_large = || io(TOO_LARGE.into());
+    if !hold && large.is_none() {
+        return Err(too_large());
+    }
     // Planar audio held in memory, as wide as the first block, as a whole-file decode is.
     let mut held: Vec<Vec<f32>> = Vec::new();
     let mut sink: Option<WavSink> = None;
     let (mut width, mut damaged) = (0usize, 0u64);
-    let cancelled = || large.cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let cancelled = || large.is_some_and(|l| l.cancel.load(std::sync::atomic::Ordering::Relaxed));
     let run = (|| -> Result<()> {
         while let Some(b) = dec.next_block().map_err(|e| io(e.to_string()))? {
             if cancelled() {
@@ -789,6 +853,7 @@ fn decode_streaming(
                     continue;
                 }
                 // Too long to hold: write what is held so far, and the rest after it.
+                let large = large.ok_or_else(too_large)?;
                 let mut s = WavSink::create(large, name, from, rate, width)?;
                 let so_far = std::mem::take(&mut held);
                 let r = s.push_chunked(&so_far, &large.cancel);
@@ -810,8 +875,7 @@ fn decode_streaming(
         }
         info.channels = u16::try_from(held.len()).unwrap_or(u16::MAX);
         info.frames = held.iter().map(Vec::len).min().unwrap_or(0) as u64;
-        let buf = at_rate(AudioBuffer { sample_rate: from, channels: held }, rate, import_limit())
-            .map_err(|e| io(e.message("file is too large to import")))?;
+        let buf = at_rate(AudioBuffer { sample_rate: from, channels: held }, rate, import_limit()).map_err(|e| io(e.message(TOO_LARGE)))?;
         if buf.frames() == 0 {
             return Err(io("no audio".into()));
         }
