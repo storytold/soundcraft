@@ -66,6 +66,8 @@ mod audition;
 mod callback;
 mod line;
 mod preview;
+#[cfg(not(target_arch = "wasm32"))]
+mod priority;
 mod queue;
 mod stream;
 
@@ -215,6 +217,8 @@ enum Cmd {
     Auditions(Auditions),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
+    /// A plugin may have left the session's value of this parameter: it gets that value again.
+    ResendParam(TrackId, usize, &'static str),
 }
 
 struct Shared {
@@ -1019,10 +1023,29 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
+    /// The slots whose plugin has its window open.
+    pub fn open_editors(&self) -> Vec<(TrackId, usize)> {
+        self.side().editors.iter().filter(|(_, e)| e.is_open()).map(|(&k, _)| k).collect()
+    }
+
     /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
         self.side().editor_set_param((track, slot), id, value)
+    }
+
+    /// As [`Player::editor_set_param`], for a value Undo or Redo brought back: other values the plugin
+    /// reports because of it don't count as edits.
+    pub fn editor_show_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
+        self.side().editor_show_param((track, slot), id, value)
+    }
+
+    /// Sends the plugin in this slot the session's value of a parameter again, in case it changed it
+    /// by itself: the audio thread sends only values that changed in the session.
+    pub fn resend_param(&self, track: TrackId, slot: usize, id: &'static str) {
+        if !self.output_released() {
+            let _ = self.tx.send(Cmd::ResendParam(track, slot, id));
+        }
     }
 
     /// Tells the player that a value of the plugin in this slot was just set in SoundCraft's own panel,
@@ -1039,12 +1062,45 @@ impl Player {
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it
     /// resets the instruments and cancels the auditions sent before it, and it ends a preview.
-    pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+    /// Returns false, and does nothing, while the output is [lost](Player::lost): nothing would
+    /// advance the playhead.
+    pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) -> bool {
+        if self.lost() {
+            return false;
+        }
         self.stop_preview();
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped });
+        true
+    }
+
+    /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has
+    /// reported that it stopped asking for audio), for tests of what the UI refuses on such an
+    /// output. Not for use outside tests.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lost_for_tests(session: Arc<Session>, name: &str, stalled: bool) -> Player {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
+        let mut p = Player::silent_clock_with(Shared::new(), tx, rx, session, side, gtx);
+        p.device_name = name.into();
+        p.silent = false;
+        if stalled {
+            let _ = p.fault.trouble(true);
+        } else {
+            p.fault.gone.store(true, Ordering::Relaxed);
+        }
+        p
+    }
+
+    /// True while the output cannot play until the device is reopened: its stream was lost, the
+    /// device stopped asking for audio, or the engine hit an internal error. Unlike
+    /// [`Player::trouble`], it keeps answering after the problem has been reported.
+    pub fn lost(&self) -> bool {
+        self.fault.lost()
     }
 
     /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.

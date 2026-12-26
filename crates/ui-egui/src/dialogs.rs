@@ -35,6 +35,7 @@ pub mod position_forms;
 pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
+mod scroll_to_track;
 pub(crate) mod setup_forms;
 pub mod spot;
 mod value_forms;
@@ -64,6 +65,7 @@ pub enum Dialog {
         last_live_db: Option<f32>,
         focus_slider: bool,
     },
+    ScrollToTrack(scroll_to_track::ScrollToTrack),
     RenameTrack {
         id: TrackId,
         name: String,
@@ -375,6 +377,7 @@ impl Dialogs {
             Dialog::NewSession { .. } => "new_session",
             Dialog::Bounce { .. } => "bounce",
             Dialog::ClipGain { .. } => "clip_gain",
+            Dialog::ScrollToTrack(_) => "scroll_to_track",
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::BatchRenameTracks(_) => "batch_rename_tracks",
             Dialog::RenameClip { .. } => "rename_clip",
@@ -441,6 +444,7 @@ impl Dialogs {
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
                     | Dialog::Position(_)
+                    | Dialog::ScrollToTrack(_)
             )
         ) {
             self.open = None;
@@ -561,6 +565,7 @@ impl Dialogs {
                     | Dialog::ClearClips { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::Group { .. }
+                    | Dialog::ScrollToTrack(_)
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
                     | Dialog::ClipGain { .. }
@@ -726,6 +731,9 @@ impl Dialogs {
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
+            // The command says why there is nothing to scroll to.
+            "track.scroll_to" if e.session().tracks.is_empty() => return false,
+            "track.scroll_to" => Dialog::ScrollToTrack(scroll_to_track::ScrollToTrack::new(e.session())),
             "track.playlist_delete_unused" => return self.open_delete_playlists(e, &e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
@@ -1319,6 +1327,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::ClipGain { .. } => "Clip Gain",
+        Dialog::ScrollToTrack(_) => "Scroll to Track",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::BatchRenameTracks(_) => "Batch Rename Tracks",
         Dialog::RenameClip { .. } => "Rename Clip",
@@ -1580,6 +1589,11 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                Dialog::ScrollToTrack(form) => {
+                    if let Some(track) = form.show(ui, app.engine.session(), enter, first_frame) {
+                        action = Some(("track.scroll_to".into(), json!({"track": track.0})));
+                    }
+                }
                 Dialog::DeletePlaylists { rows } => {
                     if let Some(params) = delete_playlists::form(ui, rows, enter, first_frame) {
                         if delete_playlists::unchanged(app.engine.session(), rows) {
@@ -1695,15 +1709,15 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::Loop { by, count, length, format, start, filled } => {
                     let s = app.engine.session();
                     ui.horizontal(|ui| {
-                        let count_label = ui.radio_value(by, LoopBy::Count, crate::localization::text("Number of Loops"));
+                        let count_label = crate::widgets::radio_value(ui, by, LoopBy::Count, crate::localization::text("Number of Loops"));
                         ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
                     });
                     ui.horizontal(|ui| {
-                        let length_label = ui.radio_value(by, LoopBy::Length, crate::localization::text("Loop Length"));
+                        let length_label = crate::widgets::radio_value(ui, by, LoopBy::Length, crate::localization::text("Loop Length"));
                         ui.add_enabled(*by == LoopBy::Length, egui::TextEdit::singleline(length).desired_width(140.0)).labelled_by(length_label.id);
                         ui.label(crate::localization::text(format.label()));
                     });
-                    ui.radio_value(by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
+                    crate::widgets::radio_value(ui, by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
                     let params = loop_params(s, *by, *count, length, *format, *start, filled);
                     if buttons_enabled(ui, "OK", enter, params.is_some()) {
                         action = params.map(|p| ("clip.loop".into(), p));

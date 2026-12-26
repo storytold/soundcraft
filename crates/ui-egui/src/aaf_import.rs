@@ -237,8 +237,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui.group(|ui| {
                         ui.label(RichText::new("Timecode Mapping").strong());
-                        ui.radio_value(&mut state.absolute,true,"Maintain absolute timecode");
-                        ui.radio_value(&mut state.absolute,false,"Relative to session start");
+                        crate::widgets::radio_value(ui, &mut state.absolute,true,"Maintain absolute timecode");
+                        crate::widgets::radio_value(ui, &mut state.absolute,false,"Relative to session start");
                         ui.horizontal(|ui|{let label=ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
                         ui.small(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label()));
                         ui.small("An empty destination adopts the source rate and timecode. No sample-rate conversion.");
