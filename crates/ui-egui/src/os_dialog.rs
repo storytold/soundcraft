@@ -132,6 +132,9 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     let mut closed = false;
     ctx.show_viewport_immediate(viewport, builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
+        // Each window has its own input: the clipboard keys of its text fields are read here, as the main window's and
+        // the separate Mix window's are in theirs.
+        crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
         // ⌘W closes the dialog's window, as its close button does.
         // `|=`: a second pass in the frame sees the key no more.
         closed |= ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::W));
@@ -146,6 +149,7 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
             let size = ui.ctx().input(|input| input.viewport().inner_rect).map_or(placement.size, |rect| rect.size());
             ui.ctx().data_mut(|data| data.insert_temp(key, Placement { size, ..placement }));
             closed |= ui.ctx().input(|input| input.viewport().close_requested());
+            end_pass(ui.ctx());
             return;
         }
         let style = ui.style().clone();
@@ -180,8 +184,30 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
         }
         ui.ctx().data_mut(|data| data.insert_temp(key, Placement { position, size, zoom }));
         closed |= ui.ctx().input(|input| input.viewport().close_requested());
+        end_pass(ui.ctx());
     });
     closed
+}
+
+fn typing_key() -> Id {
+    Id::unique("soundcraft.os_dialog.typing")
+}
+
+/// End of a dialog window's pass: whether a text field of this window, the one in front, has the keyboard
+/// ([`text_focused`]).
+fn end_pass(ctx: &Context) {
+    if ctx.text_edit_focused() && ctx.input(|input| input.focused) {
+        let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+        ctx.data_mut(|data| data.insert_temp(typing_key(), pass));
+    }
+}
+
+/// Whether a text field of a dialog in a window of its own has the keyboard. egui keeps the focus per window, so the
+/// main window does not know: the menu bar asks, to leave that field the Edit keys as it does for a field of the main
+/// window. True for the pass after too, as [`take_modal`] is.
+pub fn text_focused(ctx: &Context) -> bool {
+    let pass = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    ctx.data(|data| data.get_temp::<u64>(typing_key())).is_some_and(|noted| noted + 1 >= pass)
 }
 
 /// Shows a tool window, modeless, that `open` says is shown: [`show`], closed by its close button or, where it is an

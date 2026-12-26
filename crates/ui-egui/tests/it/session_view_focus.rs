@@ -421,3 +421,151 @@ fn a_shift_that_changes_in_the_frame_of_the_tab_counts() {
     };
     assert_eq!((stays(false, shift), stays(true, none)), (false, true), "Shift+Tab leaves the tracks, Tab stays");
 }
+
+#[cfg(target_os = "macos")]
+mod native {
+    use super::*;
+    use soundcraft_ui_egui::dialogs::Dialog;
+
+    thread_local! {
+        static FRONT: Cell<ViewportId> = const { Cell::new(ViewportId::ROOT) };
+        static OPEN: RefCell<Vec<ViewportId>> = const { RefCell::new(Vec::new()) };
+        static KEYS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static FIELD: Cell<Option<Id>> = const { Cell::new(None) };
+        static PASTES: Cell<usize> = const { Cell::new(0) };
+        static COPIED: Cell<String> = const { Cell::new(String::new()) };
+    }
+
+    /// One window's pass, as eframe runs it: the window that last asked for the focus gets the keys.
+    fn window_pass(ctx: &egui::Context, id: ViewportId, show: &mut dyn FnMut(&mut egui::Ui)) {
+        let info = |v: &ViewportId| (*v, ViewportInfo { parent: (*v != ViewportId::ROOT).then_some(ViewportId::ROOT), ..Default::default() });
+        let viewports = OPEN.with_borrow(|open| open.iter().chain([&ViewportId::ROOT, &id]).map(info).collect());
+        let events = if FRONT.get() == id { KEYS.take() } else { Vec::new() };
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
+        let mut out = ctx.run_ui(RawInput { viewport_id: id, viewports, screen_rect, events, ..Default::default() }, |ui| {
+            if FRONT.get() == id
+                && let Some(field) = FIELD.take()
+            {
+                ui.ctx().memory_mut(|m| m.request_focus(field));
+            }
+            show(ui);
+        });
+        for command in out.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                COPIED.set(text);
+            }
+        }
+        for (window, output) in &out.viewport_output {
+            for command in &output.commands {
+                match command {
+                    egui::ViewportCommand::Focus => FRONT.set(*window),
+                    egui::ViewportCommand::RequestPaste => PASTES.set(PASTES.get() + 1),
+                    _ => {}
+                }
+            }
+        }
+        if id == ViewportId::ROOT {
+            OPEN.set(out.viewport_output.keys().copied().collect());
+        }
+        out.textures_delta.clear();
+    }
+
+    fn frames(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
+        KEYS.set(events);
+        for _ in 0..4 {
+            window_pass(ctx, ViewportId::ROOT, &mut |ui| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            });
+        }
+    }
+
+    fn desktop() -> (egui::Context, SoundApp) {
+        // A test thread that ran another case starts from the main window again.
+        FRONT.set(ViewportId::ROOT);
+        OPEN.take();
+        FIELD.set(None);
+        PASTES.set(0);
+        COPIED.take();
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut v| window_pass(ctx, v.ids.this, &mut *v.viewport_ui_cb));
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        frames(&ctx, &mut app, Vec::new());
+        (ctx, app)
+    }
+
+    fn key_down(key: Key, modifiers: Modifiers) -> Vec<Event> {
+        vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]
+    }
+
+    /// A key pressed and let go.
+    fn key_tap(key: Key, modifiers: Modifiers) -> Vec<Event> {
+        [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec()
+    }
+
+    #[test]
+    fn in_front_of_the_edit_window_a_dialogs_field_takes_a_paste() {
+        let (ctx, mut app) = desktop();
+        app.run("setup.preferences", json!({"value": true})).unwrap();
+        frames(&ctx, &mut app, Vec::new());
+        assert!(app.ui.show_preferences);
+        FIELD.set(Some(Id::unique("preferences_search")));
+        frames(&ctx, &mut app, Vec::new());
+        frames(&ctx, &mut app, key_down(Key::V, Modifiers::COMMAND));
+        assert!(PASTES.get() > 0, "Cmd+V asked for no paste; the main window in front: {}", FRONT.get() == ViewportId::ROOT);
+        frames(&ctx, &mut app, vec![Event::Paste("transport".into())]);
+        for key in [Key::C, Key::X] {
+            frames(&ctx, &mut app, key_tap(Key::A, Modifiers::COMMAND));
+            frames(&ctx, &mut app, key_tap(key, Modifiers::COMMAND));
+            assert_eq!(COPIED.take(), "transport");
+        }
+    }
+
+    #[test]
+    fn in_front_of_the_edit_window_the_file_path_takes_a_paste() {
+        for command in ["session.open", "session.save_as"] {
+            let (ctx, mut app) = desktop();
+            assert!(app.dialogs.open_for_command(&app.engine, command));
+            frames(&ctx, &mut app, Vec::new());
+            for _ in 0..60 {
+                frames(&ctx, &mut app, key_tap(Key::Tab, Modifiers::NONE));
+                if soundcraft_ui_egui::dialog_text_focused(&ctx) {
+                    break;
+                }
+            }
+            frames(&ctx, &mut app, key_tap(Key::A, Modifiers::COMMAND));
+            frames(&ctx, &mut app, key_tap(Key::V, Modifiers::COMMAND));
+            assert_eq!(PASTES.get(), 1, "{command} should request a single paste");
+            frames(&ctx, &mut app, vec![Event::Paste("pasted.scraft".into())]);
+            assert!(matches!(&app.dialogs.open, Some(Dialog::PathPrompt { path, .. }) if path == "pasted.scraft"), "{command}");
+        }
+    }
+
+    /// A dialog's keys are read in the window it is drawn in.
+    #[test]
+    fn in_front_of_the_edit_window_escape_cancels_a_dialog() {
+        let (ctx, mut app) = desktop();
+        assert!(app.dialogs.open_for_command(&app.engine, "session.open"));
+        frames(&ctx, &mut app, Vec::new());
+        frames(&ctx, &mut app, key_tap(Key::Escape, Modifiers::NONE));
+        assert!(app.dialogs.open.is_none(), "Escape closed nothing; window in front: {:?}", FRONT.get());
+    }
+
+    /// The main window cannot see the focus of a dialog's own window: the dialog says when one of its text fields has the
+    /// keyboard, for the menu bar to leave it the Edit keys.
+    #[test]
+    fn in_front_of_the_edit_window_a_dialogs_field_is_known_to_the_menu_bar() {
+        let (ctx, mut app) = desktop();
+        app.run("setup.preferences", json!({"value": true})).unwrap();
+        frames(&ctx, &mut app, Vec::new());
+        FIELD.set(Some(Id::unique("preferences_search")));
+        frames(&ctx, &mut app, Vec::new());
+        let own_window = FRONT.get() != ViewportId::ROOT;
+        assert_eq!(soundcraft_ui_egui::dialog_text_focused(&ctx), own_window, "the search field has the keyboard");
+        app.run("setup.preferences", json!({"value": false})).unwrap();
+        frames(&ctx, &mut app, Vec::new());
+        assert!(!soundcraft_ui_egui::dialog_text_focused(&ctx), "the dialog is gone");
+    }
+}

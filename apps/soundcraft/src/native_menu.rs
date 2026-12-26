@@ -420,7 +420,7 @@ impl NativeMenu {
         let now = std::time::Instant::now();
         // A text field in the window that has the keyboard: the main window's, or another one's
         // (egui keeps focus per window, and a field keeps it while its window is in the back).
-        let elsewhere = app.ui.mix_separate && app.text_focused_in_other_window;
+        let elsewhere = (app.ui.mix_separate && app.text_focused_in_other_window) || soundcraft_ui_egui::dialog_text_focused(&self.ctx);
         self.others.text_focused.store(elsewhere, Ordering::Relaxed);
         let text_focused = (self.ctx.input(|i| i.focused) && self.ctx.text_edit_focused()) || elsewhere;
         let label_selected = self.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
