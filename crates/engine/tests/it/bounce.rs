@@ -458,6 +458,29 @@ fn stems_of_a_song_and_tracks_with_long_names_are_written() {
     assert!(names[..3].iter().all(|n| n.contains(" - 声声声")) && names[3].ends_with(" - Kick.wav"), "{names:?}");
 }
 
+/// Two songs whose long names only differ near the end can be delivered to one folder: neither takes the other's stems,
+/// and bouncing a song again replaces its own.
+#[test]
+fn songs_with_long_names_alike_at_the_start_keep_their_own_stems() {
+    let vocal = "声".repeat(60);
+    for (start, track) in [("歌".repeat(60), vocal.as_str()), ("a long song ".repeat(12), "Vocal")] {
+        let dir = scratch("bounce-stems-two-long-songs");
+        let bounce = |song: &str, tracks: &[&str]| {
+            let mut e = louder_and_louder(tracks);
+            e.session_mut().name = format!("{start}{song}");
+            bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, 480), &EncodeOptions::default()).unwrap()
+        };
+        let first = bounce("一", &[track]);
+        let before = peak(&first[0]);
+        let second = bounce("二", &["Kick", track]);
+        let (after, files) = (peak(&first[0]), std::fs::read_dir(&dir).unwrap().count());
+        let again = bounce("一", &[track]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, before, "the first song's stem is still its own: {first:?} {second:?}");
+        assert_eq!((files, again), (3, first));
+    }
+}
+
 #[test]
 fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     let e = soundcraft_engine::demo::demo_engine();
