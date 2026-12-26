@@ -64,6 +64,14 @@ fn settings_shortcut_can_be_reassigned_cleared_and_reset() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     let ctx = egui::Context::default();
     ctx.set_os(OperatingSystem::Mac);
+    // Draw the window once, so commands know they run on a Mac.
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    })
+    .textures_delta
+    .clear();
     press(&ctx, &mut app, Key::Comma, MAC_CMD);
     assert!(app.ui.show_preferences);
     app.ui.show_preferences = false;
