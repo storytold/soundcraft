@@ -1274,6 +1274,30 @@ fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock):
     }
 }
 
+/// [`follow_automation`] for a Shuffle trim: the points from `from` (the cut, or the clip's start when it comes out)
+/// up to the clip's old end move by `head` with its audio, and those from there up to the lock by `by`, each by where it
+/// was before the trim. The points under a trimmed head or end go.
+fn follow_trim_automation(s: &mut Session, track: TrackId, (from, end): (Samples, Samples), (head, by, lock): (Samples, Samples, Samples)) {
+    if !s.edit.automation_follows_edit || (head == 0 && by == 0) {
+        return;
+    }
+    let tail = by.saturating_sub(head);
+    let Some(t) = s.track_mut(track) else { return };
+    for l in &mut t.automation {
+        if head < 0 {
+            l.clear_range(from.saturating_add(head), from);
+        }
+        if tail < 0 {
+            l.clear_range(end.saturating_add(tail).max(from), end);
+        }
+        for p in l.points.iter_mut().filter(|p| p.at >= from && p.at < lock) {
+            p.at = p.at.saturating_add(if p.at < end { head } else { by });
+        }
+        l.points.sort_by_key(|p| p.at);
+        l.points.dedup_by_key(|p| p.at);
+    }
+}
+
 /// With Automation Follows Edit, take the points in `[start, end)` off a track, timed from `origin`. The lanes in `stay`
 /// keep theirs, and are read all the same.
 fn take_automation(
@@ -2612,8 +2636,7 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
         // The audio from the cut on now plays from the clip's start, as after a Shuffle cut of the head; what
         // was after the clip's end moves by the rest.
         let head = old_start.saturating_sub(cut);
-        follow_automation(s, track, cut.max(old_start), (head, lock));
-        follow_automation(s, track, old_end.saturating_add(head), (by.saturating_sub(head), lock));
+        follow_trim_automation(s, track, (cut.max(old_start), old_end), (head, by, lock));
     }
     Some(c)
 }

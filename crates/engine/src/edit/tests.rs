@@ -789,3 +789,42 @@ fn shuffle_start_trim_leaves_the_automation_without_automation_follows_edit() {
     trim_clip(&mut s, b, Some(1500), None, true);
     assert_eq!(volume(&s, t), before);
 }
+
+/// A Shuffle trim of both edges at once, with clip c locked at 5000: each point moves by where it was before the trim.
+/// Before the clip it stays, under the kept audio it moves with that audio, under trimmed audio it goes, after the clip
+/// it moves with the later clips, and from the locked clip on it stays.
+#[test]
+fn shuffle_trim_of_both_edges_moves_each_point_by_where_it_was() {
+    let lock_c = |s: &mut Session, c: ClipId| {
+        let c = s.find_clip_mut(c).unwrap();
+        c.start = 5000;
+        c.time_locked = true;
+    };
+    // The head comes back out 500 and the end goes in 500: the clip keeps its length and nothing after it moves.
+    let (mut s, t, [_, b, c]) = three_clips();
+    lock_c(&mut s, c);
+    s.edit.automation_follows_edit = true;
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    for at in [200, 1200, 2700, 3200, 4700, 5000, 5500] {
+        lane.set_point(at, -(at as f32) / 1000.0);
+    }
+    trim_clip(&mut s, b, Some(500), Some(3000), true);
+    assert_eq!(s.find_clip(b).unwrap().1.range(), Range::new(1000, 3000));
+    let at = |s: &Session| volume(s, t).into_iter().map(|p| p.0).collect::<Vec<_>>();
+    assert_eq!(at(&s), [200, 1700, 3200, 4700, 5000, 5500], "the point at 2700 was under the trimmed end");
+    assert!(volume(&s, t).iter().any(|&(at, v)| at == 3200 && v == -3.2), "the point after the clip stays: {:?}", volume(&s, t));
+
+    // The head goes in 500 and the end comes out 400 (the end is given where the trimmed clip now plays it): the later
+    // material, with clip a now at 3500, moves back 100.
+    let (mut s, t, [a, b, c]) = three_clips();
+    lock_c(&mut s, c);
+    s.find_clip_mut(a).unwrap().start = 3500;
+    s.edit.automation_follows_edit = true;
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    for at in [200, 1200, 2000, 3200, 4950, 5000, 5500] {
+        lane.set_point(at, 0.0);
+    }
+    trim_clip(&mut s, b, Some(1500), Some(2900), true);
+    assert_eq!(s.find_clip(b).unwrap().1.range(), Range::new(1000, 2900));
+    assert_eq!(at(&s), [200, 1500, 3100, 4850, 5000, 5500], "the point at 1200 was under the trimmed head");
+}
