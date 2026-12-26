@@ -472,6 +472,16 @@ fn cmd_ctrl_click_on_macos_makes_a_plugin_inactive_and_active_again() {
     h.run_steps(3);
     assert_eq!(active(&h), [true; 3]);
     assert!(value(&h, "Insert B for One").contains("bypassed"));
+    // The slot's dot is part of the slot for this, whenever the keys go up: its plugin list stays closed.
+    let pos = at(&h, "Replace Insert B for One");
+    for (keys_up, after) in [(CMD_CTRL, false), (Modifiers::NONE, true)] {
+        press(&mut h, pos, CMD_CTRL);
+        h.run_steps(1);
+        release(&mut h, pos, keys_up);
+        h.run_steps(3);
+        assert_eq!(active(&h), [true, after, true]);
+        assert!(!egui::Popup::is_any_open(&h.ctx), "no plugin list");
+    }
     // Cmd-click alone still bypasses.
     click(&mut h, "Insert A for One", CMD);
     assert_eq!((active(&h), states(&h, 0)[0]), ([true; 3], Some(true)));
@@ -494,5 +504,6 @@ fn the_slots_menu_makes_a_plugin_inactive_and_active_again() {
         h.get_by_label(item).click();
         h.run_steps(3);
         assert_eq!(active(&h), after, "{item}");
+        assert!(h.state().ui.status.ends_with(if after { ", active" } else { ", inactive" }), "{}", h.state().ui.status);
     }
 }

@@ -230,36 +230,36 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     // Only a plain click is the dot's own: with Cmd/Ctrl, or a right-click, it acts as the rest of the slot.
     let dot_clicked = dot.as_ref().is_some_and(egui::Response::clicked);
     let dot_secondary = dot.as_ref().is_some_and(egui::Response::secondary_clicked);
-    // The click this slot handles, and whether a pointer made it (else Enter on the focused slot or dot).
-    let click = if resp.clicked() {
-        Some(resp.clicked_by(egui::PointerButton::Primary))
-    } else if dot_clicked && command {
-        dot.as_ref().map(|d| d.clicked_by(egui::PointerButton::Primary))
-    } else {
-        None
-    };
     // The keys that count are those of the press, as for a bypass gesture.
     let inactive_press = egui::Id::unique(("insert_inactive_press", ui.viewport_id()));
     if let Some((at, mods)) = ui.input(primary_press) {
-        if used && modifiers::inactive_gesture(mods) && resp.contains_pointer() && r.contains(at) {
+        if used
+            && modifiers::inactive_gesture(mods)
+            && (resp.contains_pointer() || dot.as_ref().is_some_and(egui::Response::contains_pointer))
+            && r.contains(at)
+        {
             ui.data_mut(|d| d.insert_temp(inactive_press, (id, slot)));
         } else if r.contains(at) {
             ui.data_mut(|d| d.remove::<(TrackId, usize)>(inactive_press));
         }
     }
-    let by_press = || ui.data(|d| d.get_temp::<(TrackId, usize)>(inactive_press)) == Some((id, slot));
-    // Whether a bypass gesture takes this click, so it opens neither the plugin nor a menu.
+    let by_press = ui.data(|d| d.get_temp::<(TrackId, usize)>(inactive_press)) == Some((id, slot));
+    // The click this slot handles, and whether a pointer made it (else Enter on the focused slot or dot).
+    let click = if resp.clicked() {
+        Some(resp.clicked_by(egui::PointerButton::Primary))
+    } else if dot_clicked && (command || by_press) {
+        dot.as_ref().map(|d| d.clicked_by(egui::PointerButton::Primary))
+    } else {
+        None
+    };
+    // Whether a bypass or inactive gesture takes this click, so it opens neither the plugin nor a menu.
     let mut bypass_owns_click = false;
     match click {
-        Some(mouse) if used && if mouse { by_press() } else { ui.input(|i| modifiers::inactive_gesture(i.modifiers)) } => {
+        Some(mouse) if used && if mouse { by_press } else { ui.input(|i| modifiers::inactive_gesture(i.modifiers)) } => {
             ui.data_mut(|d| d.remove::<(TrackId, usize)>(inactive_press));
+            bypass_owns_click = true;
             if let Ok(done) = app.run("mix.insert_active", json!({"track": id.0, "slot": slot})) {
-                app.ui.status = if done["active"] == true {
-                    crate::localized_format!("{}, active", name)
-                } else {
-                    crate::localized_format!("{}, inactive", name)
-                };
-                announce(ui.ctx(), &app.ui.status);
+                say_insert_active(app, ui.ctx(), name, &done);
             }
         }
         Some(false) => {
@@ -323,6 +323,13 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         // Keys let go of before the button still make a press a bypass gesture's, not the dot's.
         dot_list(app, ui, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
     }
+}
+
+/// Shows and speaks what `mix.insert_active` left the plugin `name` as.
+pub(super) fn say_insert_active(app: &mut SoundApp, ctx: &egui::Context, name: &str, done: &serde_json::Value) {
+    app.ui.status =
+        if done["active"] == true { crate::localized_format!("{}, active", name) } else { crate::localized_format!("{}, inactive", name) };
+    announce(ctx, &app.ui.status);
 }
 
 /// The dot at the left of a used insert slot's name: a button of its own, above the slot. A plain
