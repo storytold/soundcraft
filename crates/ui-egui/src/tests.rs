@@ -1814,3 +1814,18 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
 }
+
+/// Merge Markers that leaves out a copied track marker says so on the status line.
+#[test]
+fn merge_markers_status_line_reports_skipped_track_markers() {
+    let mut session = soundcraft_model::Session::default();
+    let lane = session.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+    app.run("markers.add", json!({"name": "Lane", "at": 10, "track": lane.0})).unwrap();
+    app.run("edit.select", json!({"tracks": [lane.0], "start": 0, "end": 20})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.engine.replace_session(soundcraft_model::Session::default());
+    app.ui.status.clear();
+    app.run("edit.paste_merge_markers", json!({"at": 100})).unwrap();
+    assert!(app.ui.status.contains("skipped"), "status: {}", app.ui.status);
+}

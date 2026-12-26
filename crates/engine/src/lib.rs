@@ -135,6 +135,9 @@ pub struct Clipboard {
     pub clip_effects: Vec<(String, f64)>,
     /// Markers inside the copied range (starts relative to it), for Paste Special › Merge Markers.
     pub markers: Vec<soundcraft_model::MemoryLocation>,
+    /// Copied track markers that left [`markers`](Self::markers) because their track went away or
+    /// the session changed: Merge Markers reports them as skipped.
+    pub dropped_markers: usize,
     /// How far the copied range started after a grid line; Relative Grid pastes keep it.
     pub grid_offset: Samples,
     /// Original insertion point when the clipboard was populated by Cut.
@@ -163,6 +166,22 @@ impl Clipboard {
     pub fn of_range(s: &Session, range: soundcraft_time::Range) -> Clipboard {
         let line = s.grid_line_at_or_before(range.start);
         Clipboard { length: range.len(), grid_offset: range.start.saturating_sub(line), ..Clipboard::default() }
+    }
+
+    /// Drop every copied track marker. Track IDs only name a track inside one session.
+    pub(crate) fn drop_track_markers(&mut self) {
+        let before = self.markers.len();
+        self.markers.retain(|m| m.track.is_none());
+        self.dropped_markers += before - self.markers.len();
+    }
+
+    /// After the document changed from `then` to `now`: drop the copied track markers whose track
+    /// is not in both, since a track made later may reuse the ID of one that left (Undo rewinds the
+    /// ID counter).
+    pub(crate) fn forget_gone_tracks(&mut self, then: &Session, now: &Session) {
+        let before = self.markers.len();
+        self.markers.retain(|m| m.track.is_none_or(|t| then.track(t).is_some() && now.track(t).is_some()));
+        self.dropped_markers += before - self.markers.len();
     }
 
     /// Keep a copy of the Auto Rename schemes that the copied clips use, as `s` holds them.
@@ -480,7 +499,7 @@ impl Engine {
         self.transport_requests.push(TransportRequest::ResetSession);
         // Track ids only mean something inside their own session: copied lane markers would land on
         // an unrelated track of the new one, so only the ruler markers stay on the clipboard.
-        self.clipboard.markers.retain(|m| m.track.is_none());
+        self.clipboard.drop_track_markers();
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
@@ -541,6 +560,7 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
+        self.clipboard.forget_gone_tracks(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -555,6 +575,7 @@ impl Engine {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
+        self.clipboard.forget_gone_tracks(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -679,6 +700,7 @@ impl Engine {
                 cmd::remember_selection(self, &before);
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.zoom_fit.forget_gone(&before, &self.doc);
+                    self.clipboard.forget_gone_tracks(&before, &self.doc);
                 }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     self.push_undo(spec.label, before);
