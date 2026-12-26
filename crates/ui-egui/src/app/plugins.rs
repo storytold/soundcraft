@@ -693,8 +693,7 @@ impl SoundApp {
     /// Takes what plugins' windows reported and the session doesn't have yet, before Undo or Redo: the
     /// last bit of a knob's turn is part of what Undo takes back.
     pub(crate) fn take_waiting_edits(&mut self) {
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let queued = self.queued_instrument_tracks();
         self.persist_queued_instrument_params(&queued);
     }
@@ -972,7 +971,14 @@ mod tests {
     /// An open window that takes long over its turn; its plugin reports a knob turned in it only once it had one.
     struct SlowWindow {
         turned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        edit: (&'static str, f32),
         report: Vec<(String, f32)>,
+    }
+
+    impl SlowWindow {
+        fn new(turned: &std::sync::Arc<std::sync::atomic::AtomicBool>, edit: (&'static str, f32)) -> Box<Self> {
+            Box::new(Self { turned: turned.clone(), edit, report: Vec::new() })
+        }
     }
 
     impl soundcraft_dsp::PluginEditor for SlowWindow {
@@ -986,7 +992,7 @@ mod tests {
         fn service_window(&mut self) {
             std::thread::sleep(std::time::Duration::from_millis(20));
             if self.turned.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                self.report.push(("threshold".into(), -12.0));
+                self.report.push((self.edit.0.into(), self.edit.1));
             }
         }
         fn idle(&mut self) -> Vec<(String, f32)> {
@@ -1004,13 +1010,42 @@ mod tests {
             let player = app.player.as_ref().unwrap();
             let turned = [(); 2].map(|()| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
             for (slot, turned) in turned.iter().enumerate() {
-                player.set_editor(track, slot, Box::new(SlowWindow { turned: turned.clone(), report: Vec::new() }));
+                player.set_editor(track, slot, SlowWindow::new(turned, ("threshold", -12.0)));
             }
             assert!(player.idle().is_empty(), "a frame before any knob is turned");
             turned[moved].store(true, std::sync::atomic::Ordering::Relaxed);
             app.run("mix.insert_transfer", json!({"track": t, "slot": moved, "to_track": t, "to_slot": 3})).unwrap();
             let moved_to = app.engine.session().track(track).unwrap().mixer.inserts[3].clone().unwrap();
             assert_eq!(moved_to.params.get("threshold"), Some(&-12.0), "insert {moved}");
+        }
+    }
+
+    /// Undo takes back a knob just turned in an instrument's window, not the step before it, wherever the window stands
+    /// in the queue of slow ones.
+    #[test]
+    fn undo_takes_back_an_instruments_turn_from_a_window_still_waiting_for_its_turn() {
+        for frames in 1..=2 {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let t = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+            let track = soundcraft_model::TrackId(t);
+            app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "compressor"})).unwrap();
+            let plugin = app.engine.session().track(track).unwrap().instrument.clone().unwrap().plugin;
+            let param = &soundcraft_dsp::plugin_info(&plugin).unwrap().params[0];
+            app.run("mix.insert_param", json!({"track": t, "slot": "instrument", "param": param.id, "value": param.min})).unwrap();
+            app.run("track.rename", json!({"track": t, "name": "Piano"})).unwrap();
+            let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+            let turned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            player.set_editor(track, 0, SlowWindow::new(&Default::default(), ("threshold", -12.0)));
+            player.set_editor(track, soundcraft_mix::INSTRUMENT_SLOT, SlowWindow::new(&turned, (param.id, param.max)));
+            for _ in 0..frames {
+                assert!(player.idle().is_empty(), "a frame before the knob is turned");
+            }
+            app.player = Some(player);
+            turned.store(true, std::sync::atomic::Ordering::Relaxed);
+            app.run("edit.undo", json!({})).unwrap();
+            let now = app.engine.session().track(track).unwrap();
+            assert_eq!(now.name, "Piano", "after {frames} frames");
+            assert_eq!(now.instrument.as_ref().unwrap().params[param.id], param.min, "after {frames} frames");
         }
     }
 
