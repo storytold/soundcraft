@@ -67,6 +67,37 @@ impl Language {
         Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
     }
 
+    /// The language for the first of a person's preferred `locales` (`fr-FR`, `pt_PT.UTF-8`) that has one here.
+    pub fn for_locales<S: AsRef<str>>(locales: impl IntoIterator<Item = S>) -> Option<Self> {
+        locales.into_iter().find_map(|locale| Self::for_locale(locale.as_ref()))
+    }
+
+    fn for_locale(locale: &str) -> Option<Self> {
+        let locale = locale.split(['.', '@']).next().unwrap_or_default().trim().to_ascii_lowercase();
+        let mut parts = locale.split(['-', '_']);
+        match parts.next()? {
+            "en" => Some(Self::English),
+            "pt" => Some(Self::PortugueseBrazil),
+            "fr" => Some(Self::French),
+            "es" => Some(Self::Spanish),
+            "fi" => Some(Self::Finnish),
+            // Traditional Chinese is another script.
+            "zh" if !parts.any(|p| matches!(p, "hant" | "tw" | "hk" | "mo")) => Some(Self::SimplifiedChinese),
+            _ => None,
+        }
+    }
+
+    /// The language this computer is set to, English when there is none here for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn of_system() -> Self {
+        Self::for_locales(sys_locale::get_locales()).unwrap_or_default()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn of_system() -> Self {
+        Self::English
+    }
+
     /// The words of the shared craft-ui components in this language, as a craft-i18n catalog.
     pub(crate) fn framework_catalog(self) -> Option<&'static str> {
         (self == Self::French).then_some(include_str!("../locales/fr/framework.tsv"))
@@ -400,6 +431,22 @@ macro_rules! localized_format {
 #[cfg(test)]
 mod tests {
     use super::{Arg, Language, enter, error_text, format_named, format_positional, text};
+
+    #[test]
+    fn the_computers_language_is_found_from_its_locales() {
+        for (locales, want) in [
+            (&["fr-FR", "en-US"][..], Some(Language::French)),
+            (&["fr_CA.UTF-8"], Some(Language::French)),
+            (&["pt-PT"], Some(Language::PortugueseBrazil)),
+            (&["zh-CN"], Some(Language::SimplifiedChinese)),
+            (&["zh-Hant-TW", "es-ES"], Some(Language::Spanish)),
+            (&["de-DE", "fi"], Some(Language::Finnish)),
+            (&["de-DE"], None),
+            (&["C", ""], None),
+        ] {
+            assert_eq!(Language::for_locales(locales), want, "{locales:?}");
+        }
+    }
 
     #[test]
     fn language_tags_are_stable_and_round_trip() {

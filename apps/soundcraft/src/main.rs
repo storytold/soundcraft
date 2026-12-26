@@ -242,7 +242,14 @@ fn load_prefs(env: &Env) -> Option<config::Start> {
     if !env.prefs_enabled() {
         return None;
     }
-    prefs_path(env).map(|path| config::start_ui(&path))
+    let system = soundcraft_ui_egui::localization::Language::of_system();
+    // What it says of a damaged settings file, too.
+    let _language = soundcraft_ui_egui::localization::enter(system);
+    prefs_path(env).map(|path| {
+        let mut start = config::start_ui(&path);
+        start.ui.follow_system_language(system);
+        start
+    })
 }
 
 fn save_prefs(env: &Env, ui: &UiState) {

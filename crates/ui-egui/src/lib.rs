@@ -280,6 +280,9 @@ pub struct UiState {
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
+    /// The language is the computer's, looked up at each start (`ui.language` with `system`). `None` until that is known:
+    /// in settings from before this, which hold English also when nobody chose it.
+    pub language_from_system: Option<bool>,
     /// Appearance (`ui.theme`): dark by default, light or follow the system on request.
     pub theme: theme::ThemeMode,
     /// The user's own colours over SoundCraft's theme (`ui.theme.color`, Window › UI Customization).
@@ -313,6 +316,15 @@ impl UiState {
 
     /// Puts `message` on the status line and has screen readers hear it ([`Self::announce_status`]);
     /// the same message again is heard again.
+    /// At a start of the app: the language of the computer, `system`, unless another one was chosen.
+    pub fn follow_system_language(&mut self, system: localization::Language) {
+        let follow = self.language_from_system.unwrap_or(self.language == localization::Language::English);
+        self.language_from_system = Some(follow);
+        if follow {
+            self.language = system;
+        }
+    }
+
     pub fn say(&mut self, message: String) {
         self.status = message;
         self.announce_status();
@@ -422,6 +434,7 @@ impl Default for UiState {
             workspace_auto_play: false,
             configurations: Vec::new(),
             language: localization::Language::default(),
+            language_from_system: None,
             theme: theme::ThemeMode::Dark,
             custom_look: look::CustomLook::default(),
             window_size: [1600.0, 1000.0],

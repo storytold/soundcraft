@@ -1116,6 +1116,29 @@ fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     Ok(())
 }
 
+/// The commands that have a function of their own.
+fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, String>> {
+    Some(match id {
+        "ui.plugin_slot" => plugin_slot_command,
+        "ui.audio_device" => crate::windows::audio_device_command,
+        "ui.audio_load" => crate::windows::audio_load_command,
+        "ui.language" => language_command,
+        _ => return None,
+    })
+}
+
+/// `ui.language`: `{language?: "system" or a language's tag}` → the language in use. `system` follows the computer's.
+fn language_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    use crate::localization::Language;
+    if let Some(tag) = p.get("language").and_then(Value::as_str) {
+        let system = tag.trim().eq_ignore_ascii_case("system");
+        let chosen = if system { Some(Language::of_system()) } else { Language::parse(tag) };
+        app.ui.language = chosen.ok_or_else(|| format!("unknown language `{tag}` (system, en, pt-BR, fr, es, zh-Hans or fi)"))?;
+        app.ui.language_from_system = Some(system);
+    }
+    Ok(json!({"language": app.ui.language.id()}))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -1138,14 +1161,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
     }
-    if id == "ui.plugin_slot" {
-        return Some(plugin_slot_command(app, p));
-    }
-    if id == "ui.audio_device" {
-        return Some(crate::windows::audio_device_command(app, p));
-    }
-    if id == "ui.audio_load" {
-        return Some(crate::windows::audio_load_command(app, p));
+    if let Some(run) = own_command(id) {
+        return Some(run(app, p));
     }
     // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
     // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
@@ -1161,16 +1178,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         json!({"value": *v})
     };
     let r = match id {
-        "ui.language" => {
-            let Some(tag) = p.get("language").and_then(Value::as_str) else {
-                return Some(Ok(json!({"language": app.ui.language.id()})));
-            };
-            let Some(language) = crate::localization::Language::parse(tag) else {
-                return Some(Err(format!("unknown language `{tag}` (en, pt-BR or fi)")));
-            };
-            app.ui.language = language;
-            json!({"language": language.id()})
-        }
         "app.checkForUpdates" | "help.checkForUpdates" => {
             // A Nightly launch has no in-app updater, so say where its updates come from instead of
             // reporting a check that will never run.

@@ -1490,6 +1490,29 @@ mod tests {
     }
 
     #[test]
+    fn the_computers_language_is_followed_until_one_is_chosen() {
+        use crate::localization::Language;
+        let start = |saved: serde_json::Value, system| {
+            let mut ui: crate::UiState = serde_json::from_value(saved).unwrap_or_default();
+            ui.follow_system_language(system);
+            (ui.language, serde_json::to_value(&ui).unwrap_or_default())
+        };
+        // A first start, and settings from before in which nobody chose one.
+        let (language, saved) = start(json!({}), Language::French);
+        assert_eq!(language, Language::French);
+        assert_eq!(start(json!({"language": "en"}), Language::French).0, Language::French);
+        assert_eq!(start(json!({"language": "es"}), Language::French).0, Language::Spanish, "chosen before");
+        // The computer changes its language later.
+        assert_eq!(start(saved, Language::Finnish).0, Language::Finnish);
+        // English chosen on a French computer stays.
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let _ = app.run("ui.language", json!({"language": "en"}));
+        assert_eq!(start(serde_json::to_value(&app.ui).unwrap_or_default(), Language::French).0, Language::English);
+        assert_eq!(app.run("ui.language", json!({"language": "system"})), Ok(json!({"language": Language::of_system().id()})));
+        assert_eq!(app.ui.language_from_system, Some(true));
+    }
+
+    #[test]
     fn language_survives_state_round_trip_and_configuration_recall() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let _ = app.run("ui.language", json!({"language": "pt-BR"}));

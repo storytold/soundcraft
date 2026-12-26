@@ -422,6 +422,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Use “{name}”" => "Utiliser « {name} »",
         "Don't tell me again" => "Ne plus m'avertir",
+        "Language of this computer" => "Langue de l'ordinateur",
+        "Language of this computer ({name})" => "Langue de l'ordinateur ({name})",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",

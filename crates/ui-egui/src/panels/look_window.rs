@@ -417,15 +417,24 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.reduce_visual_effects", json!({"mode": mode.id()}));
     }
     let mut selected_language = None;
-    egui::ComboBox::from_label(text("Language")).selected_text(text(language.native_name())).show_ui(ui, |ui| {
+    let from_system = app.ui.language_from_system == Some(true);
+    let shown = if from_system {
+        crate::localized_format!("Language of this computer ({name})", name = text(language.native_name()))
+    } else {
+        text(language.native_name()).to_owned()
+    };
+    egui::ComboBox::from_label(text("Language")).selected_text(shown).width(260.0).show_ui(ui, |ui| {
+        if ui.selectable_label(from_system, text("Language of this computer")).clicked() {
+            selected_language = Some("system");
+        }
         for choice in crate::localization::Language::ALL {
-            if ui.selectable_label(language == choice, text(choice.native_name())).clicked() {
-                selected_language = Some(choice);
+            if ui.selectable_label(!from_system && language == choice, text(choice.native_name())).clicked() {
+                selected_language = Some(choice.id());
             }
         }
     });
     if let Some(choice) = selected_language {
-        let _ = app.run("ui.language", json!({"language": choice.id()}));
+        let _ = app.run("ui.language", json!({"language": choice}));
     }
     let mut chosen = None;
     egui::ComboBox::from_label(text("Theme")).selected_text(text(app.ui.theme.label())).show_ui(ui, |ui| {

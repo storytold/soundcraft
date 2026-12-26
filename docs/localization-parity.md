@@ -55,6 +55,8 @@ since the Han list is Simplified-first.
 
 ## Usage
 
+- The interface opens in the language of the computer when there is a catalog for it (`Language::of_system`), until
+  another one is picked.
 - Pick the language in Appearance ▸ Language, or run the `ui.language` command with
   `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"fi"`); with no parameter it reports the
   current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
