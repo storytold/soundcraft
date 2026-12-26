@@ -388,6 +388,14 @@ impl SoundApp {
         Ok(())
     }
 
+    /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
+    fn count_device_inputs(&mut self, id: &str) {
+        if id == "track.new" {
+            let channels = self.available_input_channels();
+            self.engine.device_inputs = (channels > 0).then_some(channels);
+        }
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -415,6 +423,7 @@ impl SoundApp {
             self.settle_take_tail();
             return self.run_detached_export(id, &params);
         }
+        self.count_device_inputs(id);
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {

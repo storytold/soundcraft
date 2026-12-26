@@ -4345,7 +4345,7 @@ fn input_start(t: &soundcraft_model::Track) -> usize {
 }
 
 /// The first record-enabled audio track whose input channels do not all exist on a device with
-/// `input_channels` ([`plan_takes`] would wrap them into its range), with its name and the number
+/// `input_channels` ([`plan_takes`] refuses such a track), with its name and the number
 /// of input channels it needs ("In 3" on a mono track needs 3). A track with no input records
 /// silence and needs none.
 pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, usize)> {
@@ -4357,10 +4357,29 @@ pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, 
         .find(|(_, needed)| *needed > input_channels)
 }
 
+/// A record-enabled track whose input names a channel the open input does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingInput {
+    pub track: String,
+    /// The track's input channels (0-based) the input does not have.
+    pub missing: Vec<usize>,
+    /// The channels the open input has.
+    pub available: usize,
+}
+
+impl std::fmt::Display for MissingInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inputs: Vec<String> = self.missing.iter().map(|i| format!("In {}", i.saturating_add(1))).collect();
+        write!(f, "the track \"{}\" records {}, but the audio input has {} channel(s)", self.track, inputs.join(", "), self.available)
+    }
+}
+
 /// The record-enabled audio tracks, each with the input channels it records (those its input
-/// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
-/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
-/// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
+/// route names, "In 3" → 2; with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL),
+/// which records silence) and a new take file `<track>_<NN>.wav` in the `Audio Files` of the
+/// session's folder (`unsaved_dir` until it is saved). A track whose input names a channel beyond
+/// the open input's `input_channels` is refused, never recorded from another channel. Only a
+/// one-channel input goes to every channel of a track that starts at In 1.
 /// A name whose first file or any later part is already there, or is played by a source whose file
 /// is missing from that folder, is skipped; an error names the track
 /// when none of the 1,000 names after the session's sources is free.
@@ -4378,11 +4397,18 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let mut plan = Vec::new();
     for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
         let first = input_start(t);
-        let inputs = if t.mixer.input == soundcraft_model::Route::None {
+        let inputs: Vec<usize> = if t.mixer.input == soundcraft_model::Route::None {
             vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+        } else if input_channels == 1 && first == 0 {
+            // A one-channel microphone goes to every channel of the track.
+            vec![0; t.channels()]
         } else {
-            (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+            (0..t.channels()).map(|k| first.saturating_add(k)).collect()
         };
+        let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
+        if !missing.is_empty() {
+            return Err(EngineError::MissingInput(MissingInput { track: t.name.clone(), missing, available: input_channels }));
+        }
         // With room for the number of the take's later files too ([`take_part`]), so a long recording can go on.
         let name = sanitize_name(&t.name);
         let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", fit_name(&name, &format!("_{n:02}-999.wav"))));
