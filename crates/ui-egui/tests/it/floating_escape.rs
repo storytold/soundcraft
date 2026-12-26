@@ -87,6 +87,20 @@ fn search_takes_the_escape_before_the_windows() {
     assert!(shown(&h, "Transport") && shown(&h, "Big Counter"), "and no window under it");
 }
 
+#[test]
+fn the_crash_notice_takes_the_escape_before_the_windows() {
+    use soundcraft_dsp::plugin_activity::{Action, Note};
+    let mut h = harness();
+    open_two(&mut h);
+    h.state_mut().plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+    h.run_steps(3);
+    escape(&mut h);
+    assert!(h.state().plugin_crash_notices.is_empty(), "Escape closes the notice");
+    assert!(shown(&h, "Transport") && shown(&h, "Big Counter"), "and no window under it");
+    escape(&mut h);
+    assert!(shown(&h, "Transport") != shown(&h, "Big Counter"), "the next Escape closes the window on top");
+}
+
 /// A text field that has the keyboard takes the Escape, one in a floating window too. With the focus elsewhere, Escape
 /// closes the window.
 #[test]

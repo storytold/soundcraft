@@ -156,6 +156,11 @@ impl Plugin for Compressor {
         self.mix.snap();
     }
 
+    fn resume(&mut self) {
+        self.sc.iter_mut().for_each(Biquad::reset);
+        self.delay.iter_mut().for_each(DelayLine::clear);
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.sc.len().min(io.len());
         let frames = frames_in(io, frames, ch);
@@ -191,6 +196,10 @@ impl Plugin for Compressor {
 
     fn latency(&self) -> usize {
         self.lookahead
+    }
+
+    fn latency_params(&self) -> &'static [&'static str] {
+        &["lookahead"]
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -306,6 +315,9 @@ impl Plugin for ExpanderGate {
         self.hold_left = 0;
         self.gr_meter = 0.0;
     }
+
+    /// It holds no sound, only its gain.
+    fn resume(&mut self) {}
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
