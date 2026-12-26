@@ -4745,6 +4745,8 @@ fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
 struct Restarts {
     inner: SlowStart,
     asks: usize,
+    /// It only asks once it has loaded.
+    once_loaded: bool,
     asked: bool,
     done: usize,
 }
@@ -4769,7 +4771,7 @@ impl Plugin for Restarts {
         self.inner.note_on(at, note, velocity);
     }
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        self.asked = self.done < self.asks;
+        self.asked |= self.done < self.asks && (!self.once_loaded || self.inner.loaded());
         self.inner.process(io, frames);
     }
     fn latency(&self) -> usize {
@@ -4792,7 +4794,7 @@ impl Plugin for Restarts {
 /// restarted and warm again before the first block, so a note there sounds from its start.
 #[test]
 fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
-    for asks in [1, 2] {
+    for (asks, once_loaded) in [(1, false), (2, false), (1, true)] {
         let mut s = Session::default();
         let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
         s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.restarts"));
@@ -4801,7 +4803,7 @@ fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
         notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
         s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 0, 96_000, notes));
         let inner = SlowStart { inner: LateLatency::new(0), need: 6144, ran: 0, first: None, note: false };
-        let plugin = Restarts { inner, asks, asked: false, done: 0 };
+        let plugin = Restarts { inner, asks, once_loaded, asked: false, done: 0 };
         let mut r = RangeRender::new(&s, None, Range::new(0, 9600), 512);
         r.engine().set_external_instances(true);
         r.engine().adopt(vec![PreparedInstance {
@@ -4816,7 +4818,7 @@ fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
             out.extend_from_slice(&chunk[0][..k]);
         }
         assert_eq!(out.len(), 9600);
-        assert_eq!(out.iter().position(|x| x.abs() < 0.1), None, "where the note stops, asked {asks} times");
+        assert_eq!(out.iter().position(|x| x.abs() < 0.1), None, "where the note stops, asked {asks} times, once loaded: {once_loaded}");
     }
 }
 

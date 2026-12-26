@@ -360,6 +360,15 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
 }
 
+/// Gives the strip's instrument main-thread time. True when it was restarted in it.
+fn idle_restarts(strip: &mut Strip) -> bool {
+    strip.instrument.as_mut().is_some_and(|inst| {
+        let restarts = inst.plugin.restarts();
+        inst.plugin.idle();
+        inst.plugin.restarts() != restarts
+    })
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
@@ -685,11 +694,14 @@ impl MixEngine {
             std::thread::sleep(settle);
             waiting.retain(|id| {
                 let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
-                let Some(inst) = &mut strip.instrument else { return false };
-                let restarts = inst.plugin.restarts();
-                inst.plugin.idle();
-                let restarted = inst.plugin.restarts() != restarts;
-                strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block) && restarted
+                let mut restarted = idle_restarts(strip);
+                let warm = strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+                // It may only ask for a restart now that it has loaded.
+                if warm && idle_restarts(strip) {
+                    restarted = true;
+                    strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+                }
+                warm && restarted
             });
         }
         let mut changed = false;
