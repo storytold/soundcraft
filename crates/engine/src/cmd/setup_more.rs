@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, and `pending: true` while an output that has not answered yet may still be taken up. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset but keeps only the device and buffer size, and returns applied: false and record_offset: null, with a note saying so when one was given; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Playback Engine...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, delay_compensation?: bool} — device, buffer and record offset as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
@@ -208,12 +208,25 @@ fn device_param<'a>(id: &str, p: &'a Value) -> Result<Option<Option<&'a str>>> {
     }
 }
 
+/// `record_offset` as the desktop app takes it: whole samples within ±[`crate::RECORD_OFFSET_LIMIT`].
+fn record_offset_param(id: &str, p: &Value) -> Result<()> {
+    let limit = crate::RECORD_OFFSET_LIMIT;
+    match p.get("record_offset") {
+        None => Ok(()),
+        Some(v) if v.as_i64().is_some_and(|n| (-limit..=limit).contains(&n)) => Ok(()),
+        Some(_) => Err(bad(id, format!("`record_offset` must be a whole number of samples within ±{limit}"))),
+    }
+}
+
 /// Headless `setup.hardware` / `setup.playback_engine`. Playback never reads `engine.device` or
 /// `engine.buffer_size` (only this command does); they are kept so a later call can report the
 /// request. The result says `applied: false` and leaves `buffer_size` null until one was stored.
+/// A `record_offset` is checked as the desktop app checks it, but there is no recorder to place
+/// takes with it, so it is not kept and is reported as null.
 fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     let buffer = buffer_param(id, p)?;
     let device = device_param(id, p)?;
+    record_offset_param(id, p)?;
     if id == "setup.playback_engine"
         && let Some(on) = p.get("delay_compensation").and_then(Value::as_bool)
     {
@@ -237,14 +250,20 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         let n = v as u64;
         (v.is_finite() && (n as f64) == v).then_some(n)
     });
-    Ok(json!({
+    let mut r = json!({
         "applied": false,
         "device": text(&s.edit, "engine.device"),
         "buffer_size": buffer_size,
         "sample_rate": s.sample_rate.hz(),
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
-    }))
+        "record_offset": Value::Null,
+    });
+    // A record offset that was asked for and is in range: say in so many words that it was not kept.
+    if p.get("record_offset").is_some() {
+        r["note"] = json!("record_offset is not stored headless: only the desktop app records, so it is the only one that places takes with it");
+    }
+    Ok(r)
 }
 
 fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1620,6 +1639,25 @@ mod tests {
         assert_eq!(r["applied"], false);
         assert!(r["buffer_size"].is_null());
         assert!(r["device"].is_null());
+    }
+
+    #[test]
+    fn headless_checks_the_record_offset_and_says_it_was_not_applied() {
+        let mut e = Engine::default();
+        for id in ["setup.hardware", "setup.playback_engine"] {
+            for wrong in [json!(crate::RECORD_OFFSET_LIMIT + 1), json!(-crate::RECORD_OFFSET_LIMIT - 1), json!(1.5), json!("64")] {
+                let err = e.execute(id, &json!({"record_offset": wrong, "buffer_size": 300})).unwrap_err();
+                assert!(err.to_string().contains("record_offset"), "{id} {wrong}: {err}");
+                assert!(!e.session().edit.values.contains_key("engine.buffer_size"), "{id} {wrong}: a refused offset changes nothing");
+            }
+            let r = e.execute(id, &json!({"record_offset": -crate::RECORD_OFFSET_LIMIT})).unwrap();
+            assert_eq!(r["applied"], false, "{id}");
+            assert!(r.get("record_offset").is_some_and(Value::is_null), "{id}: reported as not set headless: {r}");
+            let r = e.execute(id, &json!({"record_offset": 100})).unwrap();
+            assert!(r["note"].as_str().is_some_and(|n| n.contains("record_offset is not stored")), "{id}: the result says it wasn't kept: {r}");
+            let r = Engine::default().execute(id, &json!({"buffer_size": 256})).unwrap();
+            assert!(r.get("note").is_none(), "{id}: no note without a record offset: {r}");
+        }
     }
 
     #[test]

@@ -60,6 +60,19 @@ impl SoundApp {
         }
     }
 
+    /// A punch still in its tail belongs to this document: it is placed before a save, a bounce or
+    /// an export, which then hold it, before an edit, which then comes after it, and before the document is replaced (`replacing`; the
+    /// control channel comes here with no `ask_to_save`), so it is neither dropped nor put into the
+    /// new one.
+    fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
+        // Stop's take is a step of its own: an edit, Undo or Redo after it must find it placed. An
+        // edit that took its track away would otherwise lose the take, and its file.
+        let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
+        if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
+            self.settle_take_tail();
+        }
+    }
+
     /// Shows the section of the slot a plugin went into (`inserted` is the reply of `mix.insert`), so a plugin put in
     /// the first free slot doesn't land out of sight. A window that shows no inserts at all stays that way. A section
     /// that opened is named on the status line and in the reply (`shown_section`, and `shown_in` for the windows it
@@ -401,6 +414,7 @@ impl SoundApp {
             return Err(why);
         }
         if crate::export::is_detached(id) {
+            self.settle_take_tail();
             return self.run_detached_export(id, &params);
         }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
@@ -411,6 +425,8 @@ impl SoundApp {
             // old track's.
             self.ops.forget_offset_drag();
         }
+        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        self.settle_take_tail_for(id, replacing);
         let stored = self.store_moved_plugin_states(id, &params)?;
         let mut unread = Vec::new();
         if !stored && stores_plugin_settings(id) {
@@ -428,7 +444,6 @@ impl SoundApp {
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         // The plan of a take still waiting to be placed: it goes with the open session, so it stays when that one does.
         let waiting_take = replacing.then(|| self.take_plan.clone()).flatten();
         let (keep_take, take_note) = replacing.then(|| self.preserve_unplaced_take()).transpose()?.unwrap_or_default();
@@ -515,7 +530,7 @@ impl SoundApp {
                 }
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
-                    self.quit_requested = true;
+                    self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
                     self.quit_keeps_work = false;
                 }
