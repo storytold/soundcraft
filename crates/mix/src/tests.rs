@@ -3013,6 +3013,357 @@ fn a_clip_comes_back_after_the_punch_with_its_effects_up_to_date() {
 }
 
 #[test]
+fn direct_monitor_does_not_remove_the_tracks_latency_from_compensation() {
+    let (mut session, track_id) = session_with_dc(0.5, 4_800);
+    let track = session.track_mut(track_id).unwrap();
+    track.mixer.record_arm = true;
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    track.mixer.inserts[0] = Some(comp);
+    session.edit.set_flag("options.delay_compensation", true);
+    session.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut mix = MixEngine::new(48_000.0, 512);
+    mix.input = vec![vec![0.25; 512]];
+    mix.recording = true;
+    render_block(&mut mix, &session, 0);
+    let latency = mix.track_latency;
+    assert!(latency > 0);
+
+    session.edit.set_flag("options.low_latency_monitoring", true);
+    mix.direct_monitor_available = true;
+    render_block(&mut mix, &session, 512);
+    assert_eq!(mix.track_latency, latency);
+}
+
+/// A take is placed by when its singer heard the session. Handing the input to the interface and back while playing,
+/// with plugins that delay the sound on the armed track, on a return and on the master, never moves the session.
+#[test]
+fn switching_low_latency_monitoring_does_not_move_what_is_played() {
+    let mut s = Session::default();
+    let (samples, clip) = ((0..8192u16).map(|i| f32::from(i % 97) / 200.0).collect::<Vec<_>>(), s.new_clip_id());
+    s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![samples] })));
+    let backing = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(backing).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "ramp", SourceId(900), 0, 0, 8192));
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(backing).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = s.track_mut(vox).unwrap();
+    (track.mixer.input, track.mixer.record_arm) = (Route::Hardware("In 1".into()), true);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    for (track, lookahead) in [(vox, 5.0), (aux, 3.0), (master, 2.0)] {
+        let mut comp = Insert::new("compressor");
+        comp.params.extend([("lookahead".into(), lookahead), ("ratio".into(), 1.0)]);
+        s.track_mut(track).unwrap().mixer.inserts[0] = Some(comp);
+    }
+    s.edit.set_flag("options.delay_compensation", true);
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    // The singer is silent, so all that is heard is the session.
+    let play = |punch: Option<Range>, on: fn(i64) -> bool| {
+        let mut s = s.clone();
+        let mut eng = MixEngine::new(48_000.0, 512);
+        (eng.direct_monitor_available, eng.recording, eng.punch, eng.input) = (true, true, punch, vec![vec![0.0; 512]]);
+        let mut heard = Vec::new();
+        for b in 0..16 {
+            s.edit.set_flag("options.low_latency_monitoring", on(b));
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    };
+    for punch in [None, Some(Range::new(1000, 5000))] {
+        let off = play(punch, |_| false);
+        assert!(off.iter().any(|x| x.abs() > 0.1), "the session is heard");
+        assert_eq!(play(punch, |_| true), off, "on, punch {punch:?}");
+        assert_eq!(play(punch, |b| b % 5 > 2), off, "switched back and forth, punch {punch:?}");
+    }
+}
+
+/// Back from direct monitoring, a lookahead insert does not replay input from before the hand-off.
+#[test]
+fn software_monitoring_resumes_without_input_from_before_direct_monitoring() {
+    let mut s = Session::default();
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = s.track_mut(live).unwrap();
+    track.mixer.input = Route::Hardware("In 1".into());
+    track.mixer.record_arm = true;
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    comp.params.insert("ratio".into(), 1.0);
+    track.mixer.inserts[0] = Some(comp);
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.direct_monitor_available = true;
+    eng.recording = true;
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.input = vec![vec![0.25; 512]];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out[0][511].abs() > 0.1, "software monitoring through the lookahead");
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    eng.render(&s, 512, 512, &mut out);
+    assert_eq!(out[0][100], 0.0, "the interface monitors");
+    s.edit.set_flag("options.low_latency_monitoring", false);
+    eng.input = vec![vec![0.0; 512]];
+    eng.render(&s, 1024, 512, &mut out);
+    assert!(out.iter().all(|c| c.iter().all(|x| x.abs() < 1e-6)), "{:?}", out[0].iter().position(|x| x.abs() >= 1e-6));
+}
+
+/// Back from direct monitoring, a loud input is as compressed as before the hand-off, not loud until the compressor
+/// has found its gain again.
+#[test]
+fn a_compressor_keeps_its_gain_while_the_interface_monitors() {
+    let mut s = Session::default();
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = s.track_mut(live).unwrap();
+    (track.mixer.input, track.mixer.record_arm) = (Route::Hardware("In 1".into()), true);
+    let mut comp = Insert::new("compressor");
+    comp.params.extend([("threshold".into(), -40.0), ("ratio".into(), 10.0), ("attack".into(), 50.0)]);
+    track.mixer.inserts[0] = Some(comp);
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    (eng.direct_monitor_available, eng.recording, eng.input) = (true, true, vec![vec![0.5; 512]]);
+    let peak = |c: &[f32]| c.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    let open = peak(&out[0]);
+    for b in 1..60 {
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    let held = peak(&out[0]);
+    assert!(held < open / 4.0, "{held} once compressed, {open} at first");
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    for b in 60..70 {
+        eng.render(&s, b * 512, 512, &mut out);
+        assert_eq!(peak(&out[0]), 0.0, "the interface monitors");
+    }
+    s.edit.set_flag("options.low_latency_monitoring", false);
+    eng.render(&s, 70 * 512, 512, &mut out);
+    let back = peak(&out[0]);
+    assert!(back > 0.0 && back < held * 1.1, "{back} on the way back, {held} before");
+}
+
+/// A fader or send turned down while the interface monitors is down when SoundCraft plays the input again: the
+/// first block does not come from the old level.
+#[test]
+fn a_fader_moved_while_the_interface_monitors_does_not_start_from_its_old_level() {
+    let mut s = Session::default();
+    let bus = s.add_bus("Cue", ChannelFormat::Mono);
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = s.track_mut(live).unwrap();
+    (track.mixer.input, track.mixer.input_monitor) = (Route::Hardware("In 1".into()), true);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+    (send.level_db, send.pre_fader) = (0.0, true);
+    track.mixer.sends[0] = Some(send);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    (eng.direct_monitor_available, eng.monitor_only, eng.input) = (true, true, vec![vec![0.5; 512]]);
+    let peak = |c: &[f32]| c.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut heard = |s: &Session| {
+        eng.render(s, 0, 512, &mut out);
+        [peak(&out[0]), peak(&eng.busses[&bus].buf[0])]
+    };
+    let up = heard(&s);
+    assert!(up.iter().all(|x| *x > 0.1), "both are up");
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    assert_eq!(heard(&s), [0.0; 2], "the interface monitors");
+    let mixer = &mut s.track_mut(live).unwrap().mixer;
+    mixer.volume_db = -40.0;
+    mixer.sends[0].as_mut().unwrap().level_db = -40.0;
+    heard(&s);
+    s.edit.set_flag("options.low_latency_monitoring", false);
+    let (first, then) = (heard(&s), heard(&s));
+    assert!(first.iter().zip(&then).all(|(f, t)| *f > 0.0 && *f < t * 1.1), "{first:?} in the first block, {then:?} after it");
+    assert!(then.iter().zip(&up).all(|(t, u)| *t < u / 50.0), "{then:?} with both down, {up:?} before");
+}
+
+#[test]
+fn low_latency_monitoring_blocks_the_live_software_copy_and_sends() {
+    let (mut s, backing) = session_with_dc(0.5, 4800);
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let bus = s.add_bus("Cue", ChannelFormat::Mono);
+    let track = s.track_mut(live).unwrap();
+    track.mixer.input = Route::Hardware("In 1".into());
+    track.mixer.record_arm = true;
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+    send.pre_fader = true;
+    send.level_db = 0.0;
+    track.mixer.sends[0] = Some(send);
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    let backing_only = out[0][100];
+    eng.input = vec![vec![0.25; 512]];
+    eng.recording = true;
+    eng.render(&s, 0, 512, &mut out);
+    let with_monitor = out[0][100];
+    let with_send = eng.busses[&bus].buf[0][100];
+    assert!(with_monitor > 0.5);
+    assert!(with_send > 0.1);
+
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    eng.render(&s, 512, 512, &mut out);
+    assert!((out[0][100] - with_monitor).abs() < 1e-6, "an input without a direct-monitor path still uses software monitoring");
+    eng.direct_monitor_available = true;
+    s.track_mut(live).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.nan"));
+    eng.set_external_instances(true);
+    eng.adopt(nan(live, 0, 1));
+    eng.render(&s, 512, 512, &mut out);
+    assert_eq!(out[0][100], backing_only);
+    assert_eq!(eng.busses[&bus].buf[0][100], 0.0);
+    assert_eq!(eng.meters[&live].plugin_failures, PluginFailures::default());
+    assert_eq!(eng.meters[&live].peak[0], 0.25);
+
+    // Input Only also hands off monitoring without arming the track or rolling transport.
+    let track = s.track_mut(live).unwrap();
+    track.mixer.record_arm = false;
+    track.mixer.input_monitor = true;
+    eng.recording = false;
+    eng.monitor_only = true;
+    eng.render(&s, 1024, 512, &mut out);
+    assert_eq!(out[0][100], 0.0);
+    assert_eq!(eng.meters[&live].peak[0], 0.25);
+
+    // Normal clip playback survives with the option on, including an armed track in Auto Input.
+    s.track_mut(backing).unwrap().mixer.record_arm = true;
+    eng.monitor_only = false;
+    eng.render(&s, 1536, 512, &mut out);
+    assert_eq!(out[0][100], backing_only);
+
+    s.track_mut(live).unwrap().mixer.inserts[0] = None;
+    s.edit.set_flag("options.low_latency_monitoring", false);
+    eng.render(&s, 2048, 512, &mut out);
+    assert!((out[0][100] - with_monitor).abs() < 1e-6);
+    assert!((eng.busses[&bus].buf[0][100] - with_send).abs() < 1e-6);
+}
+
+/// In a punch the interface plays only what the punch covers: SoundCraft drops its own late copy there, to the
+/// sample, and the clips around it stay.
+#[test]
+fn low_latency_monitoring_leaves_only_the_punch_to_the_interface() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input = Route::Hardware("In 1".into());
+    track.mixer.record_arm = true;
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.direct_monitor_available = true;
+    eng.input = vec![vec![0.25; 512]];
+    eng.recording = true;
+    eng.punch = Some(Range::new(600, 1200));
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut heard = Vec::new();
+    for b in 0..4 {
+        eng.render(&s, b * 512, 512, &mut out);
+        heard.extend_from_slice(&out[0]);
+    }
+    let clip = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    for (i, x) in heard.iter().enumerate() {
+        let want = if (600..1200).contains(&i) { 0.0 } else { clip };
+        assert!((x - want).abs() < 1e-3, "sample {i}: {x}, not {want}");
+    }
+}
+
+/// While a punch records, the track's meter shows the input the interface plays, and not once the punch is over.
+#[test]
+fn low_latency_monitoring_keeps_the_input_meter_moving_in_a_punch() {
+    let (mut s, t) = session_with_dc(0.0, 4800);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input = Route::Hardware("In 1".into());
+    track.mixer.record_arm = true;
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    let levels = |direct| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.direct_monitor_available = direct;
+        eng.input = vec![vec![0.25; 512]];
+        eng.recording = true;
+        eng.punch = Some(Range::new(600, 1200));
+        let mut out = vec![vec![0.0; 512]; 2];
+        [0, 1, 2, 3].map(|b| {
+            eng.render(&s, b * 512, 512, &mut out);
+            eng.meters[&t].peak[0] > 0.0
+        })
+    };
+    assert_eq!(levels(true), [false, true, true, false]);
+    assert_eq!(levels(true), levels(false));
+}
+
+/// An aux or folder that plays a hardware input does so with Low Latency Monitoring on too, also while it waits for a
+/// slower aux: nobody records it, and the interface's own monitor mix doesn't replace its effects.
+#[test]
+fn low_latency_monitoring_leaves_an_aux_on_a_hardware_input_alone() {
+    for kind in [TrackKind::Aux, TrackKind::Folder] {
+        let mut s = Session::default();
+        s.edit.click = false;
+        let slow = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let mut comp = Insert::new("compressor");
+        comp.params.extend([("lookahead".into(), 5.0), ("ratio".into(), 1.0)]);
+        s.track_mut(slow).unwrap().mixer.inserts[0] = Some(comp);
+        let live = s.add_track(kind, ChannelFormat::Mono, None);
+        s.track_mut(live).unwrap().mixer.input = Route::Hardware("In 1".into());
+        let play = |on: bool| {
+            let mut s = s.clone();
+            s.edit.set_flag("options.low_latency_monitoring", on);
+            let mut eng = MixEngine::new(48_000.0, 512);
+            (eng.direct_monitor_available, eng.input) = (true, vec![vec![0.25; 512]]);
+            let mut out = vec![vec![0.0; 512]; 2];
+            (0..4).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+            out.swap_remove(0)
+        };
+        let (off, on) = (play(false), play(true));
+        assert!(off.iter().all(|x| *x > 0.1), "{kind:?}: its input is heard");
+        assert_eq!(on, off, "{kind:?}: {} of 512 samples are silent", on.iter().filter(|x| **x == 0.0).count());
+    }
+}
+
+/// A track without an input has nothing the interface could play: what its inserts make is heard.
+#[test]
+fn low_latency_monitoring_keeps_a_generator_on_a_track_without_input() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input = Route::None;
+    track.mixer.input_monitor = true;
+    track.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.direct_monitor_available = true;
+    eng.input = vec![vec![0.0; 512]];
+    eng.monitor_only = true;
+    let mut out = vec![vec![0.0; 512]; 2];
+    for _ in 0..4 {
+        eng.render(&s, 0, 512, &mut out);
+    }
+    assert!(peak(&out[0]) > 0.0);
+}
+
+/// Low Latency Monitoring doesn't turn software monitoring of armed tracks back on: with Monitor Input on
+/// Record-Enabled Tracks off, an armed track stays silent, with and without an interface that monitors.
+#[test]
+fn low_latency_monitoring_keeps_armed_tracks_silent_with_their_monitoring_off() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input = Route::Hardware("In 1".into());
+    track.mixer.record_arm = true;
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    for direct in [false, true] {
+        for recording in [false, true] {
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.direct_monitor_available = direct;
+            eng.input = vec![vec![0.25; 512]];
+            (eng.recording, eng.monitor_only) = (recording, !recording);
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, 0, 512, &mut out);
+            assert!(out.iter().flatten().all(|x| *x == 0.0), "direct: {direct}, recording: {recording}");
+        }
+    }
+}
+
+#[test]
 fn empty_session_is_silent() {
     let s = Session::default();
     let out = render_range(&s, Range::new(0, 1000), 128);

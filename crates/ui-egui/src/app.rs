@@ -17,7 +17,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{SignalWatch, Stall};
+pub(crate) use audio::{LowLatency, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
@@ -60,6 +60,7 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            low_latency_said: None,
             stop_note: Vec::new(),
             lost_refusal: None,
             stall: None,
@@ -472,6 +473,7 @@ impl SoundApp {
         if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
+        self.say_low_latency_monitoring();
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.

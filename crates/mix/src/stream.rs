@@ -2646,7 +2646,7 @@ mod tests {
     #[test]
     fn a_clip_behind_a_punch_out_is_read_before_it_is_heard() {
         // (built anew on each attempt)
-        let silent_after = |armed: bool, option: bool, monitor: bool| {
+        let silent_after = |armed: bool, option: bool, monitor: bool, direct: bool| {
             on_audio_thread(move || {
                 let stub = open_streamed_mono(Path::new("take.mxf"), 48_000, 12 * STREAM_BLOCK as u64, |_, n| Ok(vec![0.5; n]), None).unwrap();
                 let st = streamed(&stub).unwrap();
@@ -2658,7 +2658,9 @@ mod tests {
                 let track = s.track_mut(t).unwrap();
                 track.playlist_mut().unwrap().clips[0].length = block_offset(12);
                 (track.mixer.record_arm, track.mixer.input_monitor) = (armed, monitor);
+                s.edit.set_flag("options.low_latency_monitoring", direct);
                 let mut eng = crate::MixEngine::new(48_000.0, 512);
+                eng.direct_monitor_available = direct;
                 let mut out = vec![vec![0.0; 512]; 2];
                 (eng.recording, eng.input) = (armed, vec![vec![0.0; 512]]);
                 let punch_out = block_offset(5);
@@ -2678,9 +2680,12 @@ mod tests {
                 out[0].iter().filter(|v| **v == 0.0).count()
             })
         };
-        assert_eq!(silent_after(false, false, false), 0, "an unarmed track plays on");
+        assert_eq!(silent_after(false, false, false, false), 0, "an unarmed track plays on");
         for (armed, option, monitor) in [(true, false, false), (true, true, false), (false, false, true)] {
-            assert_eq!(silent_after(armed, option, monitor), 0, "armed {armed}, option {option}, monitored {monitor}");
+            for direct in [false, true] {
+                let silent = silent_after(armed, option, monitor, direct);
+                assert_eq!(silent, 0, "armed {armed}, option {option}, monitored {monitor}, by the interface {direct}");
+            }
         }
     }
 

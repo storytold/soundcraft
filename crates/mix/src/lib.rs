@@ -267,6 +267,8 @@ pub struct MixEngine {
     aux_latency: usize,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
+    /// The live input is captured on the interface that also plays, so Low Latency Monitoring can leave it to the interface.
+    pub direct_monitor_available: bool,
     /// Live MIDI input for the next block, set by the audio host: record-enabled and
     /// input-monitored MIDI and instrument tracks play it. Keep its capacity; `render` only reads.
     pub midi: Vec<LiveMidi>,
@@ -392,6 +394,7 @@ impl MixEngine {
             master_latency: 0,
             aux_latency: 0,
             input: Vec::new(),
+            direct_monitor_available: false,
             midi: Vec::new(),
             midi_ports: None,
             midi_lost: 0,
@@ -1071,6 +1074,7 @@ impl MixEngine {
             midi: &self.midi,
             ports: self.midi_ports.as_deref(),
             midi_lost: self.midi_lost,
+            direct_monitor_available: self.direct_monitor_available,
             audition: &self.audition,
             audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
@@ -1192,6 +1196,9 @@ impl MixEngine {
         // that a punch edge splits lines up all but its input frames.
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
+            if st.direct_monitor {
+                continue;
+            }
             let ch = st.buf.len();
             let skip = st.heard_whole_block();
             let align = if skip { 0 } else { lmax_t.saturating_sub(st.latency) };
@@ -1395,7 +1402,12 @@ impl MixEngine {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
+        m.raise(&strip.input_level);
         m.plugin_failures = strip.failures;
+        if strip.direct_monitor {
+            m.late = Late::default();
+            return;
+        }
         m.late = Late {
             fader: strip.clock.late(),
             pre_fader_sends: blk.clock(strip.send_pre_age).late(),

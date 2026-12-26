@@ -295,6 +295,8 @@ pub(crate) struct AudioState {
     /// lets them be published (see [`super::latency::HeardStamps::record_beside`]).
     pending_beside: Option<super::latency::Beside>,
     input: Option<Arc<record::InputRing>>,
+    /// `input` is captured on the interface the output opened on, as [`Cmd::Input`] said.
+    one_interface: bool,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
     /// holds may be older than the device period, so the first callback that reads it again keeps
     /// only the newest input ([`record::InputRing::keep_latest`]).
@@ -467,6 +469,7 @@ impl AudioState {
             record_after: None,
             pending_beside: None,
             input: None,
+            one_interface: false,
             input_unread: false,
             recording: false,
             punch: None,
@@ -510,7 +513,10 @@ impl AudioState {
             let Ok(c) = self.rx.try_recv() else { break };
             answered += u64::from(matches!(c, Cmd::Play { .. } | Cmd::Stop | Cmd::Locate(_)));
             match c {
-                Cmd::Input(r) => self.input = Some(r),
+                Cmd::Input(r, direct) => {
+                    self.input = Some(r);
+                    self.one_interface = direct;
+                }
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
@@ -1237,6 +1243,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.next, n, &mut self.pending);
         // The block played the auditions.

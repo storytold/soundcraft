@@ -174,6 +174,7 @@ where
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
             }
+            note_reroute(&lost, &e);
             if crate::latency::rerouted(&e) {
                 moved_by.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -181,6 +182,13 @@ where
         },
         None,
     )
+}
+
+/// The output went on with another device: it is no longer known to be the one the input is on.
+pub(crate) fn note_reroute(shared: &Shared, e: &cpal::Error) {
+    if e.kind() == cpal::ErrorKind::DeviceChanged {
+        shared.one_device.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Why no candidate worked: whether any could be configured (then only its streams failed to
