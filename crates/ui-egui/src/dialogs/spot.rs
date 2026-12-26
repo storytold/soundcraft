@@ -7,9 +7,9 @@ use soundcraft_engine::cmd::{
     MAX_POSITION,
     folder_block::{Block, clips_in},
 };
-use soundcraft_engine::edit::{delta_for_end_at, delta_for_last_end_at, destinations, first_movable};
-use soundcraft_model::{Clip, ClipId, Session, SourceId, TrackId};
-use soundcraft_time::{Samples, TimeFormat, format_length};
+use soundcraft_engine::edit::{Moving, TimeCtx, delta_for_end_at, delta_for_last_end_at, destinations, first_movable, landing, lands, limited_move};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId};
+use soundcraft_time::{Range, Samples, TimeFormat, format_length};
 
 #[derive(Debug, Clone)]
 pub enum Target {
@@ -105,11 +105,46 @@ impl Spot {
         Some(Spot::new(s, Target::Source { source, track }, at, len, 0, Some(recorded_at(s, src.time_reference))))
     }
 
-    fn value(&self, field: usize) -> Samples {
+    /// The range the move command will give the displayed MIDI clip, or the whole folder block.
+    /// Start and Sync Point still describe the requested position; the preview does not change the command.
+    fn move_preview(&self, s: &Session) -> Option<Range> {
+        let time = TimeCtx::of(s);
+        match &self.target {
+            Target::Clips { clips, track, anchor, .. } => {
+                let first = first_movable(s, clips)?;
+                if !matches!(first.content, ClipContent::Midi { .. }) {
+                    return None;
+                }
+                let dest = move_destinations(s, clips, *track);
+                let (origin, by) = limited_move(s, clips, self.start.saturating_sub(first.start), &dest, *anchor);
+                let (from, _) = s.find_clip(first.id)?;
+                Some(landing(time, moving(s, lands(&dest, from), first), origin, by))
+            }
+            Target::MoveBlock { block, .. } => {
+                let clips = clips_in(s, block);
+                if !clips.iter().any(|(_, c)| matches!(c.content, ClipContent::Midi { .. })) {
+                    return None;
+                }
+                let delta = self.start.saturating_sub(block.range.start).max(block.range.start.saturating_neg());
+                let (origin, by) = limited_move(s, &block.clips, delta, &[], None);
+                clips
+                    .into_iter()
+                    .map(|(track, c)| landing(time, moving(s, track, c), origin, by))
+                    .reduce(|a, b| Range::new(a.start.min(b.start), a.end.max(b.end)))
+            }
+            _ => None,
+        }
+    }
+
+    fn duration_at(&self, s: &Session) -> (Samples, Samples) {
+        self.move_preview(s).map_or((self.start, self.len), |r| (r.start, r.len()))
+    }
+
+    fn value(&self, s: &Session, field: usize) -> Samples {
         match field {
             0 => self.start,
             1 => self.start.saturating_add(self.sync),
-            _ => self.start.saturating_add(self.len),
+            _ => self.move_preview(s).map_or_else(|| self.start.saturating_add(self.len), |r| r.end),
         }
     }
 
@@ -121,9 +156,7 @@ impl Spot {
             return Some(block.range.start.saturating_add(delta_for_last_end_at(s, &block.clips, end)?));
         }
         let Target::Clips { clips, track, anchor, .. } = &self.target else { return None };
-        // Where the tracks of the clips go, as `edit.move_clips` works it out from the first clip it finds.
-        let dest =
-            track.zip(clips.iter().find_map(|c| s.find_clip(*c))).and_then(|(to, (from, _))| destinations(s, clips, from, to)).unwrap_or_default();
+        let dest = move_destinations(s, clips, *track);
         let by = delta_for_end_at(s, clips, &dest, *anchor, end)?;
         Some(first_movable(s, clips)?.start.saturating_add(by))
     }
@@ -185,14 +218,23 @@ impl Spot {
                 ("edit.move_block".into(), json!({"track": folder.0, "at": block.range.start, "clips": clips, "by": by, "copy": copy}))
             }
             Target::Trim { clip, start: true } => ("edit.trim_clip".into(), json!({"clip": clip.0, "start": self.start})),
-            Target::Trim { clip, .. } => ("edit.trim_clip".into(), json!({"clip": clip.0, "end": self.value(2)})),
+            Target::Trim { clip, .. } => ("edit.trim_clip".into(), json!({"clip": clip.0, "end": self.value(s, 2)})),
             Target::TrimBlock { folder, block, clips, start } => {
-                let (key, to) = if *start { ("start", self.start) } else { ("end", self.value(2)) };
+                let (key, to) = if *start { ("start", self.start) } else { ("end", self.value(s, 2)) };
                 ("edit.trim_block".into(), json!({"track": folder.0, "at": block.range.start, "clips": clips, key: to}))
             }
             Target::Source { source, track } => ("clip.place_source".into(), json!({"source": source.0, "track": track.0, "at": self.start})),
         })
     }
+}
+
+/// Where the tracks of the clips go, as `edit.move_clips` works it out from the first clip it finds.
+fn move_destinations(s: &Session, clips: &[ClipId], track: Option<TrackId>) -> Vec<(TrackId, TrackId)> {
+    track.zip(clips.iter().find_map(|c| s.find_clip(*c))).and_then(|(to, (from, _))| destinations(s, clips, from, to)).unwrap_or_default()
+}
+
+fn moving(s: &Session, track: TrackId, c: &Clip) -> Moving {
+    Moving { range: c.range(), midi: matches!(c.content, ClipContent::Midi { .. }), on_bars: s.track(track).is_some_and(|t| t.ticks_timebase) }
 }
 
 /// Where `c` was recorded, by its file's time stamp.
@@ -220,7 +262,7 @@ fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str)
     if d.editable(i) {
         let id = Id::unique(("spot_field", i));
         if !ui.memory(|m| m.has_focus(id)) {
-            d.text[i] = show(d.value(i), d.format);
+            d.text[i] = show(d.value(s, i), d.format);
         }
         let r = ui.add(TextEdit::singleline(&mut d.text[i]).id(id).font(mono(13.0)).desired_width(150.0)).labelled_by(lab.id);
         if r.changed()
@@ -234,7 +276,7 @@ fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str)
             select_all(ui, id, &d.text[i]);
         }
     } else {
-        ui.label(RichText::new(show(d.value(i), d.format)).font(mono(13.0)));
+        ui.label(RichText::new(show(d.value(s, i), d.format)).font(mono(13.0)));
     }
     ui.end_row();
 }
@@ -267,8 +309,9 @@ pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
             }
             spot_field_row(ui, s, d, i, label);
         }
+        let (start, len) = d.duration_at(s);
         ui.label(crate::localization::text("Duration"));
-        ui.label(RichText::new(format_length(d.start, d.len, d.format, s.sample_rate, &s.tempo, s.frame_rate)).font(mono(13.0)));
+        ui.label(RichText::new(format_length(start, len, d.format, s.sample_rate, &s.tempo, s.frame_rate)).font(mono(13.0)));
         ui.end_row();
         if let Some(at) = d.stamp {
             original_time_stamp_row(ui, s, d, at);
@@ -280,4 +323,75 @@ fn select_all(ui: &Ui, id: Id, text: &str) {
     let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::default(), egui::text::CCursor::new(text.chars().count()))));
     state.store(ui.ctx(), id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_engine::Engine;
+
+    #[test]
+    fn spot_end_and_duration_follow_the_move_after_start_or_sync_is_entered() {
+        let mut e = Engine::default();
+        let sec = e.session().sample_rate.as_f64() as Samples;
+        let slow = 8 * sec;
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 60, "at": slow})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * sec})).unwrap()["clip"].as_u64().unwrap();
+        let clip = ClipId(clip);
+        let sync = sec / 4;
+        e.session_mut().find_clip_mut(clip).unwrap().sync_point = sync;
+        let s = e.session();
+        let starting_at = |by| Spot::clips(s, vec![clip], None, by).unwrap();
+        let mut by_start = starting_at(0);
+        by_start.set(s, 0, slow);
+        let mut by_sync = starting_at(0);
+        by_sync.set(s, 1, slow + sync);
+        assert_eq!(by_sync.value(s, 1), slow + sync);
+        let mut after_end = starting_at(0);
+        after_end.set(s, 2, 4 * sec);
+        after_end.set(s, 0, slow);
+        for (how, spot) in [("drag", starting_at(slow)), ("Start", by_start), ("Sync Point", by_sync), ("End then Start", after_end)] {
+            let (command, params) = spot.command(s).unwrap();
+            let mut dropped = Engine::new(s.clone());
+            dropped.execute(&command, &params).unwrap();
+            let actual = dropped.session().find_clip(clip).unwrap().1.range();
+            assert_eq!(spot.value(s, 2), actual.end, "{how}: displayed End agrees with the drop");
+            assert_eq!(spot.duration_at(s), (actual.start, actual.len()), "{how}: displayed Duration agrees with the drop");
+            assert!(actual.len() > 2 * sec);
+        }
+    }
+
+    #[test]
+    fn a_folder_spot_preview_follows_whichever_clip_ends_last_at_the_new_tempo() {
+        let demo = soundcraft_engine::demo::demo_engine();
+        let mut s = Session::new("Spot block", demo.session().sample_rate);
+        s.sources = demo.session().sources.clone();
+        let audio = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Take"));
+        let sec = s.sample_rate.as_f64() as Samples;
+        let mut take = demo.session().track_by_name("Kick").unwrap().clips()[0].clone();
+        (take.id, take.start, take.length) = (s.new_clip_id(), 0, 3 * sec);
+        s.track_mut(audio).unwrap().playlist_mut().unwrap().clips.push(take);
+        let mut e = Engine::new(s);
+        let slow = 8 * sec;
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * sec})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 60, "at": slow})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Take", "Keys"], "name": "Band"})).unwrap();
+        e.execute("track.folder_toggle", &json!({"track": "Band", "open": false})).unwrap();
+        let s = e.session();
+        let folder = s.track_by_name("Band").unwrap().id;
+        let block = soundcraft_engine::cmd::folder_block::block_at(s, folder, 0).unwrap();
+        for copy in [false, true] {
+            let mut spot = Spot::move_block(folder, block.clone(), 0, copy, s);
+            spot.set(s, 0, slow);
+            let (command, params) = spot.command(s).unwrap();
+            let mut dropped = Engine::new(s.clone());
+            dropped.execute(&command, &params).unwrap();
+            let after = soundcraft_engine::cmd::folder_block::block_at(dropped.session(), folder, slow).unwrap().range;
+            assert!(after.len() > block.range.len(), "MIDI becomes the longest clip in the block");
+            assert_eq!(spot.value(s, 2), after.end, "copy={copy}: displayed End agrees with the drop");
+            assert_eq!(spot.duration_at(s), (after.start, after.len()), "copy={copy}: displayed Duration agrees with the drop");
+        }
+    }
 }
