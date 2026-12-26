@@ -1421,6 +1421,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-audio-dsp"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
+
+[[package]]
 name = "craft-automation"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
@@ -6649,6 +6654,7 @@ version = "0.21.0"
 dependencies = [
  "chrono",
  "clap",
+ "craft-atomic",
  "craft-audio",
  "craft-automation",
  "craft-control",
@@ -6661,10 +6667,13 @@ dependencies = [
  "muda",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "soundcraft-automation",
  "soundcraft-clap-host",
+ "soundcraft-dsp",
  "soundcraft-engine",
  "soundcraft-playback",
  "soundcraft-ui-egui",
@@ -6727,6 +6736,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft-atomic",
  "craft-audio",
  "log",
  "same-file",
@@ -6744,6 +6754,7 @@ dependencies = [
 name = "soundcraft-dsp"
 version = "0.21.0"
 dependencies = [
+ "craft-audio-dsp",
  "log",
  "proptest",
  "rustfft",
@@ -6824,6 +6835,7 @@ dependencies = [
  "craft-audio",
  "log",
  "rayon",
+ "rustix 1.1.6",
  "soundcraft-au-host",
  "soundcraft-clap-host",
  "soundcraft-dsp",
@@ -6831,6 +6843,8 @@ dependencies = [
  "soundcraft-model",
  "soundcraft-time",
  "soundcraft-vst3-host",
+ "sysinfo",
+ "thread-priority",
 ]
 
 [[package]]
@@ -6844,6 +6858,7 @@ dependencies = [
 name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
+ "coreaudio-rs",
  "cpal",
  "craft-audio",
  "log",
@@ -6856,6 +6871,7 @@ dependencies = [
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "web-time",
 ]
 
 [[package]]
@@ -6869,11 +6885,13 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
+ "chrono",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
  "craft-control",
  "craft-host",
+ "craft-i18n",
  "craft-keymap",
  "craft-menu",
  "craft-mime",
@@ -7381,6 +7399,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "thread-priority"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d2e834949be5111506bb252643498af1514f600d9e1dceedaa42afae155b67f"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
+ "log",
+ "rustversion",
+ "windows",
 ]
 
 [[package]]

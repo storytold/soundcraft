@@ -57,8 +57,12 @@ offered. Discard still refuses to delete unrecognized files.
 
 The writer syncs new audio before publishing a numbered directory containing
 the session, its original path, the project file length, the base for relative
-media paths and any recording plan. A BLAKE3 checksum covers these fields. Recovery skips incomplete
-staging directories and checkpoints that fail verification.
+media paths and any recording plan. A BLAKE3 checksum covers these fields.
+When a recording is in progress, a second checksum also covers the session
+and its references separately. If only the plan is unreadable, SoundCraft
+opens the verified session as a copy, explains where to look for the take
+and keeps the recovery folder for another attempt. Recovery skips incomplete
+staging directories and sessions that fail verification.
 An earlier checkpoint can still reference a previous take after undo. The
 writer retires shared audio only when the last retained checkpoint referencing
 it expires.

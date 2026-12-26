@@ -119,7 +119,7 @@ impl SoundApp {
             *events = waiting;
         }
         // A press on nothing leaves egui free for the next one, such as a pen's after a palm's.
-        let free = held && !ctx.egui_is_using_pointer();
+        let free = !(held && ctx.egui_is_using_pointer());
         // Where in `events` that press is, if it came in this input.
         let mut came = None;
         let mut coming = std::mem::take(events).into_iter().peekable();
@@ -263,7 +263,7 @@ impl SoundApp {
                         let r = self.run("mix.sampler_load", json!({"track": track.0, "path": path}));
                         self.sample_loaded(track, path, r);
                     }
-                    Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
+                    Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
                 }
             } else {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
@@ -278,7 +278,7 @@ impl SoundApp {
             Ok(path) => {
                 let _ = self.run("mix.impulse_load", json!({"track": track.0, "slot": slot, "path": path}));
             }
-            Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
+            Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
         }
     }
 }

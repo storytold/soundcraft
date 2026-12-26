@@ -22,6 +22,20 @@ fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
     }
 }
 
+/// Where a plugin window that would stand at `window` goes instead if it covers the Insert Plugin panel there: beside the
+/// panel, so the search and the list stay in reach for the next plugin. Without room on either side, where it covers
+/// the least of it.
+fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
+    const GAP: f32 = 24.0;
+    let Some(panel) = crate::plugin_slot::shown_at(ctx).filter(|panel| panel.intersects(window)) else { return window.min };
+    let screen = ctx.content_rect();
+    let covered = |x: f32| ((x + window.width()).min(panel.right()) - x.max(panel.left())).max(0.0);
+    let left = (panel.left() - GAP - window.width()).max(screen.left());
+    let right = (panel.right() + GAP).min(screen.right() - window.width()).max(screen.left());
+    let x = [left, right].into_iter().fold(window.min.x, |best, x| if covered(x) < covered(best) { x } else { best });
+    egui::pos2(x, window.min.y)
+}
+
 /// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from
 /// the list. Each window's title says its track, slot and whether it is the reusable or a kept
 /// window (#2242), and its first control switches that.
@@ -58,29 +72,45 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let role_name = crate::localization::text(if role == Role::Reusable { "reusable window" } else { "kept window" });
         let focus_into = app.ui.plugin_window_focus.into == Some(at);
         let mut open = true;
+        let width = match info.view() {
+            Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
+            Some(_) => 560.0,
+            None => 340.0,
+        };
+        let eq = !instrument && ins.plugin == super::eq_panel::PLUGIN;
+        let size = if eq { super::eq_panel::WINDOW } else { egui::vec2(width, 300.0) };
+        let first = egui::Rect::from_min_size(egui::pos2(ctx.content_rect().width() - 380.0, 120.0), size);
         let mut window = egui::Window::new(format!("{place} · {} · {role_name}", info.name))
             .id(window_id(at))
             .open(&mut open)
-            .default_width(match info.view() {
-                Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
-                Some(_) => 560.0,
-                None => 340.0,
-            })
-            .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0));
+            .default_width(width)
+            .default_pos(clear_of_slot_panel(ctx, first));
         // EQ 7-Band has every control on show, so its window opens wide enough for them, and stays so when it takes the
         // place of a smaller one; a screen with less room scrolls them.
-        if !instrument && ins.plugin == super::eq_panel::PLUGIN {
+        if eq {
             let room = ctx.content_rect().size() - egui::vec2(24.0, 60.0);
             window = window.min_width(super::eq_panel::WINDOW.x.min(room.x)).default_height(super::eq_panel::WINDOW.y.min(room.y));
         }
-        // The reusable window now showing another plugin stays where it stood.
-        if let Some((new, old)) = app.ui.plugin_window_focus.replaced
-            && new == at
-        {
-            if let Some(r) = ctx.memory(|m| m.area_rect(window_id(old))) {
-                window = window.current_pos(r.min);
-            }
-            app.ui.plugin_window_focus.replaced = None;
+        // A window that just opened keeps clear of the Insert Plugin panel for its first passes, in which it grows to its
+        // contents. Later it stays where the user puts it. The reusable window now showing another plugin starts out
+        // where it stood.
+        const SETTLING_PASSES: u8 = 4;
+        let settling = window_id(at).with("settling");
+        let pass = ctx.cumulative_pass_nr();
+        let left = match ctx.data(|d| d.get_temp::<(u64, u8)>(settling)) {
+            Some((last, left)) if last + 1 >= pass => left,
+            _ => SETTLING_PASSES,
+        };
+        ctx.data_mut(|d| d.insert_temp(settling, (pass, left.saturating_sub(1))));
+        let replaced = app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at).map(|(_, old)| old);
+        let (own, stood) = ctx.memory(|m| (m.area_rect(window_id(at)), replaced.and_then(|old| m.area_rect(window_id(old)))));
+        let place_now = match stood {
+            Some(old) => Some(egui::Rect::from_min_size(old.min, own.map_or(size, |r| r.size()))),
+            None => own.filter(|_| left > 0),
+        };
+        if let Some(r) = place_now {
+            // A window that only its title bar drags keeps to where it stood, whatever `current_pos` says.
+            window = window.drag_area(egui::WindowDrag::Anywhere).current_pos(clear_of_slot_panel(ctx, r));
         }
         if focus_into {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window_id(at)));
@@ -127,13 +157,21 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 if !instrument {
                     ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
                     let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
-                    if ui.button(label).clicked() {
+                    let bypass = ui.button(label);
+                    bypass.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), ins.bypass, label));
+                    if bypass.clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
-                    let presets = ui.menu_button(crate::localization::text("Presets v"), |ui| {
+                    let presets = crate::widgets::menu_with_a_field(ui, crate::localization::text("Presets v"), |ui| {
                         popups.push((ui.layer_id(), at));
                         preset_menu(app, ui, tid, slot, info, &ins);
                         ui.will_parent_close()
+                    });
+                    // Read after the menu was shown: a click that closed it this frame has already said so.
+                    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&presets.response));
+                    ui.ctx().accesskit_node_builder(presets.response.id, |node| {
+                        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+                        node.set_expanded(menu_open);
                     });
                     // An item that closed the menu had the focus: it goes back to the menu's button.
                     if presets.inner == Some(true) {
@@ -156,7 +194,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         if open {
                             p.close_editor(tid, slot);
                         } else if let Err(e) = p.open_editor(tid, slot) {
-                            app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+                            app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                         }
                     }
                 }
@@ -265,19 +303,26 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         };
                         // The grid cell's painted label is not an accesskit name; tie the
                         // combo box or slider to it so screen readers and label queries find it.
-                        resp.labelled_by(label.id);
+                        let resp = resp.labelled_by(label.id);
                         // A built-in continuous parameter's value takes typed text. A third-party
                         // plugin's keeps the plugin's own readout, and so does a whole-number one
                         // (the sampler's notes, read by name, and velocities), which takes no fraction.
                         let whole = instrument && crate::sampler_window::whole_number(&ins.plugin, p.id);
                         let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
                         let x = edit_param(app, ui, &at_param, p, label_text, [v, x], typed.then_some(None));
-                        if !typed {
+                        if typed {
+                            // The field beside the slider writes the region's decimal mark, so the slider says it too.
+                            let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
+                            crate::widgets::say_value(&resp, || p.format(x).replace('.', decimal.encode_utf8(&mut [0; 4])));
+                        } else {
                             let shown = if instrument {
                                 crate::sampler_window::format_param(&ins.plugin, p, x)
                             } else {
                                 app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
                             };
+                            if p.choices.is_empty() {
+                                crate::widgets::say_value(&resp, || shown.clone());
+                            }
                             ui.label(egui::RichText::new(shown).font(mono(11.0)));
                         }
                         ui.end_row();
@@ -655,7 +700,9 @@ pub(crate) fn preset_file(dir: &std::path::Path, name: &str, write: bool) -> std
     Ok(file)
 }
 
-pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
+/// Writes the preset `name`. Without `replace`, one of that name stays as it is, also one that another window saves at
+/// the same moment, and the error is [`std::io::ErrorKind::AlreadyExists`].
+fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value, replace: bool) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -669,29 +716,51 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(std::io::Error::other("the preset is not a regular file"));
     }
-    let staged = dir.join(format!(".{name}.json.{}.tmp", std::process::id()));
+    let ending = format!(".json.{}.tmp", std::process::id());
+    let staged = dir.join(format!("{}{ending}", soundcraft_engine::io::fit_name(&format!(".{name}"), &ending)));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
-    if let Err(error) = file.write_all(body.to_string().as_bytes()) {
+    // On the disk before it takes the old preset's place, so a power cut can't leave an empty one.
+    if let Err(error) = file.write_all(body.to_string().as_bytes()).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&staged);
         return Err(error);
     }
     drop(file);
+    let moved = if replace { std::fs::rename(&staged, &target) } else { rename_preset(&staged, &target) };
     // A failed move leaves no staged copy behind, so the next save can stage again.
-    std::fs::rename(&staged, &target).inspect_err(|_| {
+    moved.inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
     })
 }
 
-/// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
-/// name. Saving again under the same name updates the preset; one that got a `_` in front never replaces another's.
-pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
-    let name = soundcraft_engine::io::sanitize_name(typed);
-    if name != soundcraft_engine::io::name_part(typed) && std::fs::symlink_metadata(dir.join(format!("{name}.json"))).is_ok() {
-        return Err(crate::localized_format!("{preset} already exists", preset = name));
+/// `typed` as the name of a preset's file, without its `.json`. A name that was cut doesn't end in the space that was in
+/// its middle: typed again, it would lose it and be another preset's.
+pub(crate) fn preset_name(typed: &str) -> String {
+    soundcraft_engine::io::fit_name(&soundcraft_engine::io::sanitize_name(typed), ".json").trim_end().to_owned()
+}
+
+/// The [`preset_name`] a plugin's preset typed as `typed` gets. Nothing typed is refused: every such preset would be
+/// called `untitled`, and the second would take the first one's place.
+pub(crate) fn typed_preset_name(typed: &str) -> Result<String, String> {
+    if typed.trim().trim_start_matches('.').trim().is_empty() {
+        return Err(crate::localization::text("type a name for it first").to_string());
     }
-    save_preset(dir, &name, body).map_err(|e| e.to_string())?;
-    Ok(name)
+    Ok(preset_name(typed))
+}
+
+/// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
+/// name. Saving again under the same name updates the preset; one that got a `_` in front or was cut never replaces
+/// another's.
+pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
+    let name = typed_preset_name(typed)?;
+    // Each character is kept or replaced by one, so a name with fewer was cut.
+    let cut = name.chars().count() < typed.trim().trim_start_matches('.').chars().count();
+    let own = !cut && name == soundcraft_engine::io::name_part(typed);
+    match save_preset(dir, &name, body, own) {
+        Ok(()) => Ok(name),
+        Err(e) if !own && e.kind() == std::io::ErrorKind::AlreadyExists => Err(crate::localized_format!("{preset} already exists", preset = name)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Renames a preset file without ever replacing one at `to`, even one that appears meanwhile: linked under the new
@@ -703,21 +772,33 @@ pub(crate) fn rename_preset(from: &std::path::Path, to: &std::path::Path) -> std
             let _ = std::fs::remove_file(to);
         }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => copy_to_new(from, to, || {}),
+        Err(_) => copy_to_new(from, to, std::io::Write::write_all, || {}),
     }
 }
 
 /// Moves a file's bytes to `to`, which is made new (refused if anything is there, however it got there), then
-/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`. When `from` changed after
-/// the copy (another window saved it), it isn't removed: both files are kept and the error says so.
-/// `before_remove` runs between the copy and the check (a test changes `from` there).
-fn copy_to_new(from: &std::path::Path, to: &std::path::Path, before_remove: impl FnOnce()) -> std::io::Result<()> {
-    use std::io::Write;
+/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`, but never takes a preset
+/// that another window saved at `to` in the meantime. When `from` changed after the copy (another window saved it), it isn't
+/// removed: both files are kept and the error says so.
+/// `write` puts the bytes in the new file and `before_remove` runs between the copy and the check (tests change the
+/// files there).
+fn copy_to_new(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    before_remove: impl FnOnce(),
+) -> std::io::Result<()> {
     let bytes = std::fs::read(from)?;
+    // The copy, whole or cut off, has only bytes of `from`, from the start. Another preset has others.
+    let undo = || {
+        if std::fs::read(to).is_ok_and(|there| bytes.starts_with(&there)) {
+            let _ = std::fs::remove_file(to);
+        }
+    };
     let mut out = std::fs::File::create_new(to)?;
-    if let Err(error) = out.write_all(&bytes).and_then(|()| out.sync_all()) {
+    if let Err(error) = write(&mut out, &bytes).and_then(|()| out.sync_all()) {
         drop(out);
-        let _ = std::fs::remove_file(to);
+        undo();
         return Err(error);
     }
     drop(out);
@@ -725,9 +806,7 @@ fn copy_to_new(from: &std::path::Path, to: &std::path::Path, before_remove: impl
     if std::fs::read(from)? != bytes {
         return Err(std::io::Error::other("the preset was saved again while it was being renamed; both copies are kept"));
     }
-    std::fs::remove_file(from).inspect_err(|_| {
-        let _ = std::fs::remove_file(to);
-    })
+    std::fs::remove_file(from).inspect_err(|_| undo())
 }
 
 /// Loads a preset file of a VST3 or Audio Unit plugin (`.vstpreset`, `.aupreset`).
@@ -769,6 +848,18 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
     ui.close();
 }
 
+/// The name field of an insert's Presets menu, for the plugin it was typed for.
+#[derive(Clone)]
+struct NameDraft {
+    plugin: &'static str,
+    /// What the menu opens with: the plugin's own suggestion, then the name last saved.
+    offered: String,
+    /// What the field holds while the menu stays open.
+    typed: String,
+    /// The last pass that drew the menu.
+    drawn: (egui::ViewportId, u64),
+}
+
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
 fn preset_menu(
     app: &mut SoundApp,
@@ -806,29 +897,39 @@ fn preset_menu(
     }
     ui.separator();
     let key = egui::Id::unique(("preset_name", tid.0, slot));
-    let mut name: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| format!("{} preset", info.name));
+    let draft = ui.ctx().memory(|m| m.data.get_temp::<NameDraft>(key)).filter(|d| d.plugin == info.id);
+    let mut offered = draft.as_ref().map_or_else(|| format!("{} preset", info.name), |d| d.offered.clone());
+    let typed = draft.filter(|d| crate::widgets::drawn_last_pass(ui.ctx(), d.drawn));
+    let mut name = typed.map_or_else(|| offered.clone(), |d| d.typed);
     ui.horizontal(|ui| {
-        crate::widgets::named_text_field(
+        let field = crate::widgets::named_text_field(
             ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0)),
             crate::localization::text("Preset name"),
         );
-        if ui.button(crate::localization::text("Save")).clicked() {
+        let enter = crate::widgets::entered(&field);
+        crate::widgets::menu_field_has_keys(&field);
+        if ui.button(crate::localization::text("Save")).clicked() || enter {
             let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
             let saved = save_preset_as(&dir, &name, &body);
-            app.ui.status = match &saved {
+            app.ui.say(match &saved {
                 Ok(clean) => crate::localized_format!("Saved preset {clean}", clean = clean),
                 Err(e) => crate::localized_format!("Could not save the preset: {e}", e = e),
-            };
+            });
             if let Ok(clean) = saved {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
                 // Saving again updates this preset, also when the name typed had to be changed.
-                name = clean;
+                offered = clean;
                 // The open pickers (Browser, Slot panel) list the new preset too.
                 app.plugin_browser.stale = true;
+                ui.close();
+            } else {
+                // The menu stays open for another name, and the keys stay with it.
+                field.request_focus();
             }
         }
     });
-    ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
+    let draft = NameDraft { plugin: info.id, offered, typed: name, drawn: crate::widgets::menu_pass(ui.ctx()) };
+    ui.ctx().memory_mut(|m| m.data.insert_temp(key, draft));
 }
 
 #[cfg(test)]
@@ -870,23 +971,74 @@ mod tests {
         }
         assert_eq!(level("Vox _bright__lead"), 6);
         assert_eq!(save("NUL", 4), Ok("_NUL".into()), "nothing is in the way");
+        // More bytes than a file name holds on Linux: cut, and what was cut never makes one preset of two.
+        let cut = save(&"か".repeat(100), 7).unwrap();
+        assert!(cut.len() + ".json".len() <= 255 && save(&"か".repeat(99), 8).is_err());
+        assert_eq!(save(&cut, 9), Ok(cut.clone()), "saved again under its own name");
+        assert_eq!(level(&cut), 9);
+        // Cut right after a space: the name it got is one it keeps.
+        let cut = save(&format!("{} き", "き".repeat(83)), 10).unwrap();
+        assert_eq!(cut, "き".repeat(83));
+        assert_eq!(save(&cut, 11), Ok(cut.clone()), "saved again under its own name");
+        assert_eq!(level(&cut), 11);
+        // More characters than a preset's name has: the 100 it keeps may be another preset's.
+        let full = "x".repeat(100);
+        assert_eq!(save(&full, 13), Ok(full.clone()));
+        assert!(save(&format!("{full}y"), 14).is_err());
+        assert_eq!(level(&full), 13);
+        let taken = save(&"か".repeat(99), 12).unwrap_err();
+        assert!(taken.ends_with("already exists"), "{taken}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The no-links way of renaming a preset moves it, and never writes over a file already at the new name.
     #[test]
     fn a_preset_copied_to_its_new_name_never_replaces_one_there() {
+        let copy = |from: &std::path::Path, to: &std::path::Path| super::copy_to_new(from, to, std::io::Write::write_all, || {});
         let dir = std::env::temp_dir().join(format!("sc-preset-copy-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b, c) = (dir.join("A.json"), dir.join("B.json"), dir.join("C.json"));
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
-        assert!(super::copy_to_new(&a, &b, || {}).is_err(), "B is there");
+        assert!(copy(&a, &b).is_err(), "B is there");
         assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()), "both as they were");
-        super::copy_to_new(&a, &c, || {}).unwrap();
+        copy(&a, &c).unwrap();
         assert!(!a.exists(), "moved away");
         assert_eq!(std::fs::read(&c).unwrap(), b"a".to_vec(), "with its bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy that fails, as on a full drive, leaves no preset under the new name, and one that another window saved
+    /// under that name in the meantime stays.
+    #[test]
+    fn a_failed_copy_removes_only_its_own_half_written_preset() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("sc-preset-copy-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, other) = (dir.join("A.json"), dir.join("B.json"), dir.join("other.tmp"));
+        std::fs::write(&a, br#"{"level": 1}"#).unwrap();
+        let fail_after = |written: usize, meanwhile: &dyn Fn()| {
+            let write = |out: &mut std::fs::File, bytes: &[u8]| {
+                out.write_all(&bytes[..written])?;
+                meanwhile();
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            };
+            assert!(super::copy_to_new(&a, &b, write, || {}).is_err());
+        };
+        // (some drives say only after the last byte that it isn't written)
+        for written in [5, 12] {
+            fail_after(written, &|| {});
+            assert!(a.exists() && !b.exists(), "only the original is left after {written} bytes");
+        }
+        fail_after(5, &|| {
+            std::fs::write(&other, br#"{"level": 2}"#).unwrap();
+            std::fs::rename(&other, &b).unwrap();
+        });
+        assert_eq!(std::fs::read(&b).unwrap(), br#"{"level": 2}"#.to_vec(), "the other window's preset");
+        assert!(a.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -898,7 +1050,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("A.json"), dir.join("B.json"));
         std::fs::write(&a, b"old").unwrap();
-        let err = super::copy_to_new(&a, &b, || std::fs::write(&a, b"newer save").unwrap()).unwrap_err();
+        let err = super::copy_to_new(&a, &b, std::io::Write::write_all, || std::fs::write(&a, b"newer save").unwrap()).unwrap_err();
         assert!(err.to_string().contains("both copies are kept"), "{err}");
         assert_eq!(std::fs::read(&a).unwrap(), b"newer save".to_vec(), "the newer save stays");
         assert_eq!(std::fs::read(&b).unwrap(), b"old".to_vec(), "beside the copy");

@@ -194,6 +194,13 @@ fn within_reach(index: &HashMap<TrackId, &Track>, t: &Track) -> bool {
     false
 }
 
+/// Whether track `id` can ever be shown, by the rule of `within_reach`: a hidden track, or one in
+/// a closed folder, still can, once revealed; one nested too deeply or in a cycle never can.
+pub(super) fn can_be_shown(s: &Session, id: TrackId) -> bool {
+    let index: HashMap<TrackId, &Track> = s.tracks.iter().map(|t| (t.id, t)).collect();
+    index.get(&id).is_some_and(|t| within_reach(&index, t))
+}
+
 /// The tracks in `users`, in session order, that no Show can show (see `within_reach`). Show
 /// reports them; Show only refuses when there is any, rather than hide the other tracks, and the
 /// menu offers it disabled then. One check for all three, so they agree.
@@ -308,11 +315,15 @@ mod tests {
         e.execute("track.output", &json!({"tracks": [on_main], "output": "main"})).unwrap();
         e.execute("track.output", &json!({"tracks": [by_name], "output": "Monitor", "create_bus": false})).unwrap();
         e.execute("track.output", &json!({"tracks": [elsewhere], "output": "none"})).unwrap();
+        // `track.output` takes the main path's name as the main route; a session saved by an
+        // older build can still hold the name.
+        let named = new_track(&mut e, "D", "audio");
+        e.session_mut().track_mut(TrackId(named)).unwrap().mixer.output = Route::Hardware("Monitor".into());
         let s = e.session();
         assert_eq!(s.track(TrackId(on_main)).unwrap().mixer.output, Route::Main);
-        assert_eq!(s.track(TrackId(by_name)).unwrap().mixer.output, Route::Hardware("Monitor".into()));
+        assert_eq!(s.track(TrackId(by_name)).unwrap().mixer.output, Route::Main);
         for path in [json!({"kind": "main"}), json!({"kind": "output", "name": "Monitor"}), json!("main"), json!("monitor")] {
-            assert_eq!(users(&mut e, path.clone()), [on_main, by_name], "{path}");
+            assert_eq!(users(&mut e, path.clone()), [on_main, by_name, named], "{path}");
         }
     }
 

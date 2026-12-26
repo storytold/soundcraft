@@ -58,6 +58,11 @@ pub struct OpsState {
     pub rtp_targets: Vec<soundcraft_model::TrackId>,
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
+    pub identify_beats: u32,
+    pub identify_meter_num: u32,
+    pub identify_meter_den: u32,
+    /// The span's start and the session meter the meter fields were last read from.
+    pub identify_meter_sel: Option<(i64, u32, u32)>,
     /// The MIDI Track Offset being dragged and its value so far: the track gets it on release, so
     /// playback jumps once instead of at every step of the drag.
     #[serde(skip)]
@@ -105,6 +110,10 @@ impl Default for OpsState {
             rtp_targets: Vec::new(),
             rtp_loaded: None,
             identify_bars: 1,
+            identify_beats: 0,
+            identify_meter_num: 4,
+            identify_meter_den: 4,
+            identify_meter_sel: None,
             offset_drag: None,
             offset_drag_void: false,
         }
@@ -138,6 +147,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     tempo_ops(app, ctx);
     time_ops(app, ctx);
     midi_ops(app, ctx);
+    crate::input_quantize::window(app, ctx);
     rtp(app, ctx);
     midi_track_offsets(app, ctx);
 }
@@ -295,7 +305,10 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(crate::localization::text("Analyses the captured range on the selected tracks."));
             let range = beat_analysis_range(ui, app);
-            ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")));
+            crate::widgets::add_slider(
+                ui,
+                egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")),
+            );
             crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
             crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
             ui.horizontal(|ui| {
@@ -314,13 +327,35 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
             ui.separator();
+            // The meter fields mirror the meter where the measured span starts (on open and whenever
+            // that start or that meter changes), so untouched controls send the meter already
+            // there and Set Tempo writes no redundant meter event.
+            let (span_start, meter_num, meter_den) = identify_meter(app);
+            sync_identify_meter_fields(&mut app.ops, span_start, meter_num, meter_den);
             ui.horizontal(|ui| {
                 ui.label(crate::localization::text("Identify Beat: selection (or up to the cursor) is"));
-                ui.add(egui::DragValue::new(&mut app.ops.identify_bars).range(1..=64))
+                ui.add(egui::DragValue::new(&mut app.ops.identify_bars).range(0..=999))
                     .accessible_name(crate::localization::text("Identify beat bars"));
                 ui.label(crate::localization::text("bar(s)"));
+                ui.add(egui::DragValue::new(&mut app.ops.identify_beats).range(0..=63))
+                    .accessible_name(crate::localization::text("Identify beat beats"));
+                ui.label(crate::localization::text("beat(s) at"));
+                ui.add(egui::DragValue::new(&mut app.ops.identify_meter_num).range(1..=64))
+                    .accessible_name(crate::localization::text("Identify meter numerator"));
+                ui.label(crate::localization::text("/"));
+                let den = egui::ComboBox::from_id_salt("identify_den").selected_text(app.ops.identify_meter_den.to_string()).show_ui(ui, |ui| {
+                    for d in [2u32, 4, 8, 16] {
+                        ui.selectable_value(&mut app.ops.identify_meter_den, d, d.to_string());
+                    }
+                });
+                den.response.accessible_name(crate::localization::text("Identify meter denominator"));
                 if ui.button(crate::localization::text("Set Tempo")).clicked() {
-                    let r = app.run("event.identify_beat", json!({"bars": app.ops.identify_bars}));
+                    let mut p = json!({"bars": app.ops.identify_bars, "beats": app.ops.identify_beats});
+                    if app.ops.identify_meter_num != meter_num || app.ops.identify_meter_den != meter_den {
+                        p["numerator"] = json!(app.ops.identify_meter_num);
+                        p["denominator"] = json!(app.ops.identify_meter_den);
+                    }
+                    let r = app.run("event.identify_beat", p);
                     app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
                 }
             });
@@ -331,6 +366,27 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_beat_detective = open;
+}
+
+/// Where Identify Beat's span starts, in ticks, and the session meter there. With only a cursor that is the last
+/// tempo change before it, not the cursor.
+fn identify_meter(app: &SoundApp) -> (i64, u32, u32) {
+    let s = app.engine.session();
+    let start = soundcraft_engine::cmd::identify_start_tick(&app.engine)
+        .unwrap_or_else(|| s.tempo.samples_to_ticks(s.edit.selection.start.max(0), s.sample_rate));
+    let m = s.tempo.meter_at_tick(start);
+    (start, m.numerator, m.denominator)
+}
+
+/// Reload the Identify Beat meter only when the span's start or the session meter there
+/// changes; otherwise a user's edits survive frames and closing/reopening the window.
+fn sync_identify_meter_fields(ops: &mut OpsState, span_start: i64, meter_num: u32, meter_den: u32) {
+    let key = (span_start, meter_num, meter_den);
+    if ops.identify_meter_sel != Some(key) {
+        ops.identify_meter_num = meter_num;
+        ops.identify_meter_den = meter_den;
+        ops.identify_meter_sel = Some(key);
+    }
 }
 
 /// Command the Tempo Operations Apply button sends. Stretch uses `factor = start / end`
@@ -488,14 +544,20 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                             ui.selectable_value(&mut app.ops.quant_grid, g.to_string(), g);
                         }
                     });
-                    ui.add(egui::Slider::new(&mut app.ops.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")));
-                    ui.add(egui::Slider::new(&mut app.ops.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")));
+                    crate::widgets::add_slider(
+                        ui,
+                        egui::Slider::new(&mut app.ops.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")),
+                    );
+                    crate::widgets::add_slider(
+                        ui,
+                        egui::Slider::new(&mut app.ops.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")),
+                    );
                 }
                 "transpose" => {
-                    ui.add(egui::Slider::new(&mut app.ops.transpose, -48..=48).text(crate::localization::text("Semitones")));
+                    crate::widgets::add_slider(ui, egui::Slider::new(&mut app.ops.transpose, -48..=48).text(crate::localization::text("Semitones")));
                 }
                 "change velocity" => {
-                    ui.add(egui::Slider::new(&mut app.ops.velocity_add, -127..=127).text(crate::localization::text("Add")));
+                    crate::widgets::add_slider(ui, egui::Slider::new(&mut app.ops.velocity_add, -127..=127).text(crate::localization::text("Add")));
                 }
                 "change duration" => {
                     let current = DURATION_MODES.iter().find(|(mode, _)| *mode == app.ops.duration_mode).unwrap_or(&DURATION_MODES[0]).1;
@@ -560,13 +622,24 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(crate::localization::text("Non-destructive, applied at playback to the selected MIDI tracks."));
             let mut changed = RtpChanged::default();
-            changed.velocity =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_velocity, -127..=127).text(crate::localization::text("Velocity +"))).changed();
+            changed.velocity = crate::widgets::add_slider(
+                ui,
+                egui::Slider::new(&mut app.ops.rtp_velocity, -127..=127).text(crate::localization::text("Velocity +")),
+            )
+            .changed();
             changed.transpose =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_transpose, -48..=48).text(crate::localization::text("Transpose"))).changed();
-            changed.duration =
-                ui.add(egui::Slider::new(&mut app.ops.rtp_duration, 1.0..=400.0).text(crate::localization::text("Duration %"))).changed();
-            changed.delay = ui.add(egui::Slider::new(&mut app.ops.rtp_delay, -960..=960).text(crate::localization::text("Delay (ticks)"))).changed();
+                crate::widgets::add_slider(ui, egui::Slider::new(&mut app.ops.rtp_transpose, -48..=48).text(crate::localization::text("Transpose")))
+                    .changed();
+            changed.duration = crate::widgets::add_slider(
+                ui,
+                egui::Slider::new(&mut app.ops.rtp_duration, 1.0..=400.0).text(crate::localization::text("Duration %")),
+            )
+            .changed();
+            changed.delay = crate::widgets::add_slider(
+                ui,
+                egui::Slider::new(&mut app.ops.rtp_delay, -960..=960).text(crate::localization::text("Delay (ticks)")),
+            )
+            .changed();
             if let Some(p) = rtp_params(changed, &app.ops) {
                 let _ = app.engine.execute_merged("event.midi_rtp", &p, "rtp");
             }
@@ -773,6 +846,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identify_meter_fields_follow_a_meter_change_at_the_same_selection() {
+        let mut ops = OpsState::default();
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (6, 8));
+
+        // Same selection and session meter: an edit is kept, including across close/reopen.
+        ops.identify_meter_num = 5;
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (5, 8));
+
+        // A meter edit or undo at the unchanged selection still refreshes the controls.
+        sync_identify_meter_fields(&mut ops, 48_000, 7, 4);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (7, 4));
+        sync_identify_meter_fields(&mut ops, 48_000, 6, 8);
+        assert_eq!((ops.identify_meter_num, ops.identify_meter_den), (6, 8));
+    }
+
+    #[test]
+    fn a_replacement_session_reloads_the_identify_meter_fields() {
+        fn key(app: &SoundApp) -> (i64, u32, u32) {
+            let s = app.engine.session();
+            let sel_start = s.edit.selection.start;
+            let t0 = s.tempo.samples_to_ticks(sel_start.max(0), s.sample_rate);
+            let m = s.tempo.meter_at_tick(t0);
+            (sel_start, m.numerator, m.denominator)
+        }
+
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let first = key(&app);
+        sync_identify_meter_fields(&mut app.ops, first.0, first.1, first.2);
+        app.ops.identify_meter_num = 6;
+        app.ops.identify_meter_den = 8;
+
+        app.run("session.new", json!({})).unwrap();
+        let replacement = key(&app);
+        assert_eq!(replacement, first, "the regression needs the same selection and meter across the replacement");
+        assert_eq!(app.ops.identify_meter_sel, None);
+
+        sync_identify_meter_fields(&mut app.ops, replacement.0, replacement.1, replacement.2);
+        assert_eq!((app.ops.identify_meter_num, app.ops.identify_meter_den), (replacement.1, replacement.2));
+    }
+
+    #[test]
     fn clip_does_not_split_a_multibyte_char() {
         // 'é' is 2 bytes, so byte 160 (and 300) falls inside one; slicing there used to panic.
         let s = format!("a{}", "é".repeat(400));
@@ -887,6 +1003,69 @@ mod tests {
         let s = h.state().engine.session();
         let bpm = |at: i64| s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, s.sample_rate));
         assert_eq!([bpm(0), bpm(48_000), bpm(480_000)], [120.0, 60.0, 120.0]);
+    }
+
+    /// Moving the song start back from the window says on the status line when changes went with the time, and only then.
+    #[test]
+    fn move_song_start_says_when_changes_went_with_the_time() {
+        use egui_kittest::kittest::Queryable;
+        for tempo_change in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
+            if tempo_change {
+                app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
+            }
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::point(0);
+            app.ops.time_op = "move song start".into();
+            app.ui.show_time_ops = true;
+            app.ui.status = String::new();
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| time_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.session().edit.value("song.start", -1.0), 0.0);
+            assert_eq!(h.state().ui.status.contains("Undo"), tempo_change, "{}", h.state().ui.status);
+            if tempo_change {
+                // Undo brings the changes back: the warning goes, and a status about something else stays.
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                h.state_mut().ui.status = "Something else".into();
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert_eq!(h.state().ui.status, "Something else");
+                // A later move that loses nothing clears the warning.
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                h.state_mut().ui.status = crate::localization::text(
+                    "The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.",
+                )
+                .into();
+                h.state_mut().run("event.move_song_start", json!({"to": 0})).unwrap();
+                assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+            }
+        }
+    }
+
+    /// The changes-lost note says Undo brings them back, so it goes once another edit is the next Undo, and a status
+    /// about something else stays.
+    #[test]
+    fn song_start_warning_goes_when_another_edit_follows_the_move() {
+        for later_edit in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
+            app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
+            app.run("event.move_song_start", json!({"to": 0})).unwrap();
+            assert!(app.ui.status.contains("Undo"), "{}", app.ui.status);
+            if later_edit {
+                app.run("event.tempo", json!({"bpm": 100, "at": 48_000})).unwrap();
+                assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            } else {
+                // Not an edit: the move is still the next Undo.
+                app.run("edit.select_all", json!({})).ok();
+                assert!(app.ui.status.contains("Undo"), "{}", app.ui.status);
+            }
+        }
     }
 
     /// One control moved: only its property is submitted, so the command cannot overwrite the

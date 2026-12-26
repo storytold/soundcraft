@@ -203,11 +203,19 @@ pub struct PluginManager {
     opening: bool,
     /// Put the keyboard in the search field when the window is next drawn.
     focus_search: bool,
+    /// Opened on request while docked behind another tab: the dock brings it to the front once.
+    pub(crate) reveal: bool,
     saved: bool,
     /// A folder typed in, where the app has no folder picker.
     folder: String,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
+    /// The progress the live region said last. The count that moves is drawn in its place.
+    scan_progress_said: String,
+    /// The background scan was started here, so its result is said here.
+    asked_scan: bool,
+    /// Drawn since the last frame began. Closed, or behind another tab, its live region says nothing.
+    drawn: bool,
     reads: u64,
     /// The search the live region last gave a count for.
     announced: Option<(Show, String)>,
@@ -237,7 +245,13 @@ impl PluginManager {
     /// The window was opened: read everything afresh.
     pub fn opened(&mut self) {
         self.reopened();
+        self.come_forward();
+    }
+
+    /// Asked for while it is open already: to the front, with the keyboard in the search. What it shows stays.
+    pub(crate) fn come_forward(&mut self) {
         self.focus_search = true;
+        self.reveal = true;
     }
 
     /// The window was put back by docking: read everything afresh, as an opening does (the new markers start again
@@ -253,6 +267,31 @@ impl PluginManager {
         (self.recount, self.acted) = (false, false);
     }
 
+    /// Whether a scan's start and result are said here: the window (`open`, and drawn last frame) started it, or no
+    /// Plugin Browser is on screen to say them (`browser`).
+    pub(crate) fn takes_scan(&mut self, open: bool, browser: bool) -> bool {
+        std::mem::take(&mut self.drawn) && open && (self.asked_scan || !browser)
+    }
+
+    pub(crate) fn scan_ended(&mut self) {
+        self.asked_scan = false;
+        self.stale = true;
+        if self.note == self.scan_progress_said {
+            self.note.clear();
+        }
+    }
+
+    pub(crate) fn say_scan_progress(&mut self, progress: String) {
+        self.note = progress;
+        self.scan_progress_said.clone_from(&self.note);
+    }
+
+    /// The rows change under the same search: the read that follows says how many match beside the result.
+    pub(crate) fn say_scan_result(&mut self, result: String) {
+        self.note = result;
+        (self.recount, self.acted) = (true, true);
+    }
+
     /// How many times the window has read `plugins.list`.
     pub fn lists_read(&self) -> u64 {
         self.reads
@@ -261,7 +300,7 @@ impl PluginManager {
 
 /// Whether the CLAP and VST3 hosts can scan here: not in the web build, where they are stubs.
 const SCAN_AVAILABLE: bool = !cfg!(target_arch = "wasm32");
-const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
+pub(crate) const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
 
 /// The search field's id.
 pub fn search_id() -> egui::Id {
@@ -463,7 +502,9 @@ enum Ask {
 }
 
 fn body(app: &mut SoundApp, ui: &mut Ui) {
+    app.plugin_manager.drawn = true;
     refresh(app);
+    let scan = app.plugin_browser.scan.clone();
     let t = Tokens::current();
     let mut asks: Vec<Ask> = Vec::new();
     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -502,18 +543,26 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         // An agent or script changed the catalog: the rows may have changed under the same search.
         // A warning the read gave (a settings file moved aside) stays, ahead of the count.
         // So does the result of this window's own action (a plugin hidden, a scan's count).
+        // A running scan's progress stays: the rows that came in so far are counted when it ends.
         let count = match_count(shown.len());
         let m = &mut app.plugin_manager;
+        let scanning = scan.running && m.note == m.scan_progress_said;
         let keep = std::mem::take(&mut m.read_warned) | std::mem::take(&mut m.acted);
-        m.note = if keep && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
+        if !scanning {
+            m.note = if keep && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
+        }
     }
     if asked != app.plugin_manager.announced {
         // The table changes away from the control that has the keyboard (the search, a chip): say how many match.
         // Not on the first frame, which keeps what opening the window said.
-        if app.plugin_manager.announced.is_some() {
-            app.plugin_manager.note = match_count(shown.len());
+        // What this window's own action just said (a scan's count) stays ahead of it.
+        let count = match_count(shown.len());
+        let m = &mut app.plugin_manager;
+        let keep = std::mem::take(&mut m.acted);
+        if m.announced.is_some() {
+            m.note = if keep && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
         }
-        app.plugin_manager.announced = asked;
+        m.announced = asked;
     }
     ui.horizontal(|ui| {
         let field = egui::TextEdit::singleline(&mut app.plugin_manager.search)
@@ -541,8 +590,20 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     });
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.label(egui::RichText::new(app.plugin_manager.note.as_str()).color(t.text_dim).font(regular(11.0)));
-    ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    // A running scan's count is drawn over it, in a label of its own, so it isn't read out at every file.
+    let m = &app.plugin_manager;
+    let line = |text: String| egui::RichText::new(text).color(t.text_dim).font(regular(11.0));
+    let note = ui.label(line(if scan.running { String::new() } else { m.note.clone() }));
+    ui.ctx().accesskit_node_builder(note.id, |node| {
+        node.set_value(m.note.as_str());
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+    if scan.running {
+        let progress = crate::mix_window::scanning_text(scan.done, scan.total);
+        let drawn = if m.note.is_empty() || m.note == m.scan_progress_said { progress } else { format!("{progress} · {}", m.note) };
+        let row = egui::Rect::from_min_size(note.rect.min, vec2(ui.available_width(), note.rect.height()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| ui.label(line(drawn)));
+    }
     if !app.plugin_manager.saved {
         ui.label(egui::RichText::new(crate::localization::text("Plugin settings are kept for this run only.")).color(t.text_dim).font(regular(11.0)));
     }
@@ -585,7 +646,7 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                         asks.push(Ask::RemoveFolder(format.to_string(), path.clone()));
                     }
                 }
-                ui.menu_button(crate::localization::text("Add folder…"), |ui| {
+                crate::widgets::menu_with_a_field(ui, crate::localization::text("Add folder…"), |ui| {
                     if app.services.pick_folder.is_some() {
                         for f in ["clap", "vst3"] {
                             let label = crate::localized_format!("{format} folder…", format = crate::localization::text(format_label(f)));
@@ -598,7 +659,8 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                         let m = &mut app.plugin_manager;
                         let field =
                             egui::TextEdit::singleline(&mut m.folder).hint_text(crate::localization::text("Folder to scan")).desired_width(260.0);
-                        crate::widgets::named_text_field(ui.add(field), crate::localization::text("Folder to scan"));
+                        let field = crate::widgets::named_text_field(ui.add(field), crate::localization::text("Folder to scan"));
+                        crate::widgets::menu_field_has_keys(&field);
                         ui.horizontal(|ui| {
                             for f in ["clap", "vst3"] {
                                 let label = crate::localized_format!("Add for {format}", format = crate::localization::text(format_label(f)));
@@ -814,6 +876,28 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }),
         Ask::RemoveFolder(format, path) => run_noted(app, "plugins.remove_folder", json!({"format": format, "path": path}))
             .map(|_| crate::localized_format!("{path} removed", path = path)),
+        Ask::Scan(_) if app.plugin_browser.scan.running => {
+            // The one that runs is followed; its progress is said again.
+            let now = &app.plugin_browser.scan;
+            app.plugin_manager.say_scan_progress(crate::mix_window::scanning_text(now.done, now.total));
+            return;
+        }
+        // On the hosts' own threads, so the window goes on; its result is said when it ends (`follow_scan`).
+        Ask::Scan(mut params) if app.engine.plugin_scan_blocked().is_none() => {
+            params["background"] = json!(true);
+            app.plugin_manager.asked_scan = true;
+            let before = app.engine.messages_total();
+            if run_noted(app, "plugins.scan", params).is_err() {
+                app.plugin_manager.asked_scan = false;
+                app.ui.status.clone_from(&app.plugin_manager.note);
+            } else {
+                app.plugin_browser.scan_warnings = app.engine.messages_since(before).to_vec();
+            }
+            // Asking changes no row, so the list isn't read again for it.
+            app.plugin_manager.changes_read = app.engine.plugin_changes();
+            return;
+        }
+        // Where no scan can run beside the window, it runs here.
         Ask::Scan(params) => run_noted(app, "plugins.scan", params).map(|v| match v["reason"].as_str() {
             Some(why) => crate::localized_format!("Couldn't load the file: {reason}", reason = why),
             None => {
@@ -857,6 +941,53 @@ mod tests {
         let mut versions = ["10.2", "1.10", "9.1", "1.9", "1.9.1", "2"];
         versions.sort_by_key(|v| super::version_key(v));
         assert_eq!(versions, ["1.9", "1.9.1", "1.10", "2", "9.1", "10.2"]);
+    }
+
+    /// While a scan runs, its count is drawn and not read out at every file, a second press starts no other scan, and
+    /// what else the window says stays readable beside it. The table doesn't move when the scan ends.
+    #[test]
+    fn a_running_scan_shows_its_progress_and_isnt_started_twice() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        // Drawn without the app's own frame, which would take the engine's word that nothing runs.
+        app.plugin_browser.scan = soundcraft_engine::plugin_scan::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                crate::fonts::install(ctx, true);
+            })
+            .with_size(egui::vec2(1000.0, 700.0))
+            .build_ui_state(|ui, app: &mut crate::SoundApp| super::show(app, ui), app);
+        h.run_steps(2);
+        let progress = crate::mix_window::scanning_text(3, 10);
+        let drawn = |h: &egui_kittest::Harness<'_, crate::SoundApp>, text: &str| {
+            let is = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text == text);
+            h.output().shapes.iter().filter(|s| is(s)).count()
+        };
+        assert_eq!(drawn(&h, &progress), 1, "drawn, though the live region says nothing yet");
+        assert!(!h.state().plugin_manager.note.contains(&progress));
+        h.get_by_label("Rescan all").click();
+        h.run_steps(2);
+        assert_eq!(h.state().plugin_manager.note, progress, "said on asking");
+        assert_eq!(drawn(&h, &progress), 1, "and still drawn once");
+        let head = |h: &egui_kittest::Harness<'_, crate::SoundApp>| h.get_by_label_contains("sorted ascending").rect().top();
+        let during = head(&h);
+        h.state_mut().plugin_manager.search = "zzz".into();
+        h.run_steps(2);
+        let both = format!("{progress} · {}", super::match_count(0));
+        assert_eq!(drawn(&h, &both), 1, "a search's answer goes beside it");
+        // The live region's own text, and what lies in it, never holds the count that moves.
+        let live = h.get_all_by(|n| n.live() == egui::accesskit::Live::Polite);
+        let mut texts: Vec<String> = Vec::new();
+        for n in live {
+            let node = n.accesskit_node();
+            texts.extend(std::iter::once(node).chain(node.children()).flat_map(|n| [n.label(), n.value()]).flatten().map(|s| s.to_string()));
+        }
+        assert!(texts.contains(&super::match_count(0)) && !texts.iter().any(|s| s.contains(&progress)), "{texts:?}");
+        h.state_mut().plugin_browser.scan.running = false;
+        h.run_steps(2);
+        assert_eq!(head(&h), during, "the table doesn't move when the scan ends");
+        assert_eq!(h.state_mut().engine.plugin_scan_status().finished, 0, "no other scan ran");
     }
 
     /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.

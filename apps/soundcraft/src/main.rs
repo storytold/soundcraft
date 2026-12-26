@@ -27,17 +27,44 @@ mod launch_profile;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
+#[cfg(all(test, target_os = "macos"))]
+mod native_menu_tests;
 mod nightly_session;
+#[cfg(any(windows, test))]
+mod overdue;
 mod process_identity;
 mod switch;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11_errors;
 
 use env::Env;
+use soundcraft_dsp::plugin_activity;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
-struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
+/// The window's app, its logger, the environment, the settings notice that a file still loading at
+/// launch may have replaced on the status line (put back once it is done), on macOS the menu, and on Windows what
+/// sends for overdue frames.
+struct App(
+    SoundApp,
+    Option<&'static logging::AppLogger>,
+    Env,
+    Option<String>,
+    #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>,
+    #[cfg(windows)] Option<overdue::Overdue>,
+);
+
+/// Adds `notice` after what the status line says and has screen readers hear the whole line.
+fn say_notice(ui: &mut UiState, notice: &str) {
+    let line = if ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", ui.status) };
+    ui.say(line);
+}
+
+/// Whether a session or audio file given at launch is still waiting for the notice about a plugin
+/// that crashed, or is being read or decoded.
+fn launch_files_busy(app: &SoundApp) -> bool {
+    !app.open_after_crash_notice.is_empty() || app.opening.busy() || app.imports.busy()
+}
 
 /// Sends the title only when it changes, remembered here as X11 and Wayland can't read it back.
 fn set_title(ctx: &egui::Context, title: String) {
@@ -46,6 +73,35 @@ fn set_title(ctx: &egui::Context, title: String) {
         ctx.data_mut(|d| d.insert_temp(id, title.clone()));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
+}
+
+/// Whether a frame may be sent for from now on: not while one runs, nor once the app ends.
+#[cfg(windows)]
+fn watch(overdue: Option<&overdue::Overdue>, on: bool) {
+    if let Some(overdue) = overdue {
+        soundcraft_vst3_host::Repainter::allow(on);
+        overdue.watch(on);
+    }
+}
+
+/// While a plugin window is open, a frame that doesn't come by itself is sent for (see [`overdue`]).
+#[cfg(windows)]
+fn watch_for_overdue_frames(app: &SoundApp, overdue: &mut Option<overdue::Overdue>, ctx: &egui::Context, frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let open = app.player().is_some_and(soundcraft_playback::Player::any_editor_open);
+    if open
+        && overdue.is_none()
+        && let Ok(RawWindowHandle::Win32(window)) = frame.window_handle().map(|h| h.as_raw())
+    {
+        let (ctx, hwnd) = (ctx.clone(), window.hwnd.get());
+        let Some(painter) = soundcraft_vst3_host::Repainter::new(hwnd) else { return };
+        *overdue = overdue::Overdue::new(move || {
+            // A hidden window isn't painted, but its work goes on when a repaint is asked for.
+            ctx.request_repaint();
+            painter.ask();
+        });
+    }
+    watch(overdue.as_ref(), open);
 }
 
 /// Tells the Video window where the connected monitors are, when it wants to know: only the real window can say.
@@ -70,13 +126,23 @@ impl eframe::App for App {
             logger.report_audio_thread();
         }
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &mut self.3 {
+        if let Some(menu) = &mut self.4 {
             menu.process(&mut self.0);
         }
+        #[cfg(windows)]
+        watch(self.4.as_ref(), false);
         hand_over_monitors(&mut self.0, frame);
         self.0.guarded(|app| app.logic(ctx));
+        // The files given at launch are done: a session opening or an import placed replaced the
+        // status line, so the settings notice goes back on it unless it is still there.
+        if self.3.is_some()
+            && !launch_files_busy(&self.0)
+            && let Some(notice) = self.3.take().filter(|notice| !self.0.ui.status.contains(notice.as_str()))
+        {
+            say_notice(&mut self.0.ui, &notice);
+        }
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &mut self.3 {
+        if let Some(menu) = &mut self.4 {
             menu.sync(&mut self.0);
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
@@ -113,20 +179,38 @@ impl eframe::App for App {
         set_title(ctx, title);
         // Last: the runtime's close path, which asks about unsaved changes before the window closes.
         self.0.close_path(ctx);
+        // `ui` doesn't follow while the window is hidden.
+        #[cfg(windows)]
+        watch_for_overdue_frames(&self.0, &mut self.4, ctx, frame);
     }
     /// Forward raw input to the shared app hook so scripted gestures and host-key protection behave like the desktop
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // First: the app's hook finds its scripted keys by their place after the host's input.
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.4 {
+            menu.raw_input(raw);
+        }
         #[cfg(any(target_os = "macos", windows))]
         drag_pointer::feed(ctx, raw);
         self.0.raw_input_hook(ctx, raw);
         self.0.before_input(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        watch(self.4.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.0.guarded(|app| app.ui(ui));
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.4 {
+            menu.after_ui(&mut self.0);
+        }
+        #[cfg(windows)]
+        watch_for_overdue_frames(&self.0, &mut self.4, ui.ctx(), frame);
     }
     fn on_exit(&mut self) {
+        #[cfg(windows)]
+        watch(self.4.as_ref(), false);
         if let Some(mut bounce) = self.0.bounce.take()
             && let Err(error) = bounce.wait_for_publication()
         {
@@ -154,22 +238,15 @@ fn prefs_path(env: &Env) -> Option<std::path::PathBuf> {
 }
 
 /// Runs without preferences (`SOUNDCRAFT_NO_PREFS`, agents' test runs) neither read nor write them.
-fn load_prefs(env: &Env) -> Option<UiState> {
+fn load_prefs(env: &Env) -> Option<config::Start> {
     if !env.prefs_enabled() {
         return None;
     }
-    let path = prefs_path(env)?;
-    match config::load_ui(&path) {
-        Ok(state) => state,
-        Err(error) => {
-            log::warn!("{error}");
-            None
-        }
-    }
+    prefs_path(env).map(|path| config::start_ui(&path))
 }
 
 fn save_prefs(env: &Env, ui: &UiState) {
-    if !env.prefs_enabled() {
+    if !env.prefs_enabled() || env.keep_settings_file {
         return;
     }
     if let Some(path) = prefs_path(env)
@@ -417,7 +494,7 @@ fn main() -> eframe::Result {
     let launch = launch_args::parse(launch_args::command_for_profile(launch_profile::current().is_nightly()), arguments).unwrap_or_else(|e| e.exit());
     // After the arguments and the logger: reading resolves the settings folder, which creates it,
     // and a malformed switch is logged.
-    let env = Env::read();
+    let mut env = Env::read();
     let (demo, no_audio, no_update_check, control_port) = (launch.demo, launch.no_audio, launch.no_update_check, launch.control_port);
     let files = launch.files;
     log::info!("SoundCraft {}", soundcraft_automation::args::long_version());
@@ -456,7 +533,8 @@ fn main() -> eframe::Result {
     if let Some(dir) = env.config_dir.as_ref().filter(|_| env.prefs_enabled()) {
         engine.set_settings_dir(dir);
     }
-    let prefs = load_prefs(&env).unwrap_or_default();
+    let config::Start { ui: prefs, notice: settings_notice, save } = load_prefs(&env).unwrap_or_default();
+    env.keep_settings_file = !save;
     #[cfg(any(unix, windows))]
     {
         engine.set_media_catalog(prefs.media_catalog.clone());
@@ -477,6 +555,13 @@ fn main() -> eframe::Result {
     };
     if let Some(icon) = app_icon() {
         options.viewport = options.viewport.with_icon(icon);
+    }
+    // The menu bar's key equivalents for the Mix window, whose input the app's hook doesn't see.
+    #[cfg(target_os = "macos")]
+    let other_viewports = std::sync::Arc::new(native_menu::OtherViewports::default());
+    #[cfg(target_os = "macos")]
+    {
+        options.viewport_hooks = Some(other_viewports.clone());
     }
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
@@ -524,24 +609,42 @@ fn main() -> eframe::Result {
         let shared = nightly_session.clone();
         let shown = unclean_notice_shown.clone();
         move || {
+            plugin_activity::finish();
             control_server::remove_token();
             nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
         }
     };
+    let plugin_activity_dir = env.config_dir.as_ref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-activity"));
     let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
         #[cfg(all(unix, not(target_os = "macos")))]
         x11_errors::ignore_other_connections(cc);
+        // Before anything loads a plugin, and only once there is a window to say it in.
+        if let Some(dir) = &plugin_activity_dir {
+            engine.plugin_crashes = plugin_activity::take_previous(dir);
+            if let Err(e) = plugin_activity::start(dir) {
+                log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
+            }
+        }
+        for n in &engine.plugin_crashes {
+            log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
+        }
+        let plugin_crash_notices = engine.plugin_crashes.clone();
         let player = if no_audio {
             None
         } else {
             Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
         };
         let mut app = SoundApp::new(engine, player, services());
+        app.plugin_crash_notices = plugin_crash_notices;
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
         app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
+        app.engine.recovery.folder.clone_from(&app.autosave_dir);
+        if app.autosave_dir.is_some() {
+            app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;
+        }
         app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
         app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
@@ -583,9 +686,19 @@ fn main() -> eframe::Result {
             );
             app.ui.status = if app.ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", app.ui.status) };
         }
+        // Last, so nothing written to the status line after it breaks the match with what screen
+        // readers hear. A file given at launch that is still loading replaces the status line when it
+        // is done, so the notice is kept to be put back then.
+        let mut settings_notice = settings_notice;
+        if let Some(notice) = &settings_notice {
+            say_notice(&mut app.ui, notice);
+            if !launch_files_busy(&app) {
+                settings_notice = None;
+            }
+        }
         // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
         #[cfg(target_os = "macos")]
-        let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {
+        let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx, other_viewports) {
             Ok(m) => {
                 app.native_menu_bar = true;
                 Some(m)
@@ -599,8 +712,11 @@ fn main() -> eframe::Result {
             app,
             logger,
             env,
+            settings_notice,
             #[cfg(target_os = "macos")]
             menu,
+            #[cfg(windows)]
+            None,
         )))
     };
     // Kept outside eframe, so a window whose graphics did not start can be opened again.
@@ -632,6 +748,7 @@ fn main() -> eframe::Result {
     };
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
+    plugin_activity::finish();
     control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
@@ -698,6 +815,18 @@ mod tests {
         assert_eq!(titles("Song — SoundCraft"), 1);
         assert_eq!(titles("Song — SoundCraft"), 0);
         assert_eq!(titles("Song * — SoundCraft"), 1);
+    }
+
+    /// A file given at launch waits while the notice about a plugin that crashed is up: the settings
+    /// notice is kept until it has been opened too, as its status line replaces the settings notice.
+    #[test]
+    fn a_file_waiting_for_the_crash_notice_keeps_the_settings_notice_pending() {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+        assert!(!super::launch_files_busy(&app));
+        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        soundcraft_ui_egui::dialogs::open_path(&mut app, std::path::Path::new("Launch.scraft"));
+        assert!(super::launch_files_busy(&app));
     }
 
     /// The save dialog keeps the extension of the name its command suggests: a filter for other files would replace it.

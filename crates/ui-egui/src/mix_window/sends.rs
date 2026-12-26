@@ -1,10 +1,11 @@
 use super::plugin_menu::{MenuSearch, menu_row};
-use super::routing::route_name;
+use super::routing::{free_bus_name, output_name, output_path_choices, route_name};
 use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
     text_toggle, vec2,
 };
+use crate::widgets::show_focus;
 use craft_ui::contract::{Politeness, announce};
 
 fn pre_fader_focus_key(ctx: &egui::Context) -> egui::Id {
@@ -84,7 +85,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let mark = Mark::Send { letter: (!compact).then_some(letter), pre_fader, muted };
     match &snd {
         Some(s) => {
-            let name = route_name(app, &s.target);
+            let name = output_name(app, &s.target);
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
             let color = if muted { t.mute } else { t.text };
             used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
@@ -102,12 +103,13 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 let mark_r = if compact { r } else { icon_r };
                 ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
+            show_focus(ui.painter(), level_r, &level_resp);
             let level_mute = mute_click(&level_resp);
             if level_mute {
                 let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
             } else if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
-                    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
+                    set_send_level(app, id, slot, 0.0);
                 } else {
                     app.ui.send_window = (!shown).then_some((id, slot));
                 }
@@ -118,9 +120,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 // Ctrl (Command on a Mac) gives fine control, as on a fader, and so does Shift.
                 let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl));
                 let db = dragged_send_db(s.level_db, dy, fine);
-                app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
-                let _ =
-                    app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
+                move_send_fader(app, id, slot, db);
             }
             let fine_drag = if mac { "⌘-drag" } else { "Ctrl-drag" };
             let mute_key = if mac { "Cmd" } else { "Ctrl" };
@@ -143,6 +143,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
+    show_focus(ui.painter(), route_resp.rect, &route_resp);
     super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, snd.is_some() && !compact);
     let route_resp = if snd.is_some() && !compact {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
@@ -220,7 +221,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(route_name(app, &send.target)).color(t.counter_text));
+                ui.label(egui::RichText::new(output_name(app, &send.target)).color(t.counter_text));
                 if let Route::Bus(bus) = send.target
                     && let Some(name) = app.engine.session().bus(bus).map(|b| b.name.clone())
                     && let Some(popup_id) = popup_id
@@ -304,27 +305,28 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": !send.mute}));
                     }
                 });
-                let mut pan = send.pan;
-                pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
-                if (pan - send.pan).abs() > f32::EPSILON {
-                    let _ = app.engine.execute_merged(
-                        "mix.send_level",
-                        &json!({"track": id.0, "slot": slot, "pan": pan}),
-                        &format!("send-pan:{}:{slot}", id.0),
-                    );
+                // A send is as wide as its destination: a mono send has no panner; send pan is
+                // for stereo and multichannel sends.
+                if destination_channels(app, &send.target) > 1 {
+                    let mut pan = send.pan;
+                    ui.add_enabled_ui(is_panned(app, id), |ui| {
+                        say_why_off(pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)"));
+                    });
+                    if (pan - send.pan).abs() > f32::EPSILON {
+                        let _ = app.engine.execute_merged(
+                            "mix.send_level",
+                            &json!({"track": id.0, "slot": slot, "pan": pan}),
+                            &format!("send-pan:{}:{slot}", id.0),
+                        );
+                    }
+                    ui.label(egui::RichText::new(pan_text(send.pan)).color(t.counter_text).small());
                 }
-                ui.label(egui::RichText::new(pan_text(send.pan)).color(t.counter_text).small());
                 let (fr, fresp) = ui.allocate_exact_size(vec2(56.0, 220.0), Sense::hover());
                 fresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, crate::localization::text("Send level")));
                 // Distinct from the strip's "Send A level for <track>" icon and from the slot's "Send level", so a
                 // label query while the window is open still picks one node.
                 if let Some(db) = fader(ui, fr, send.level_db, ui.scope_id().with("send_fader"), "Send level fader") {
-                    app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
-                    let _ = app.engine.execute_merged(
-                        "mix.send_level",
-                        &json!({"track": id.0, "slot": slot, "db": db}),
-                        &format!("send:{}:{slot}", id.0),
-                    );
+                    move_send_fader(app, id, slot, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
@@ -342,7 +344,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     },
                 );
                 if let Some(db) = typed {
-                    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db}));
+                    set_send_level(app, id, slot, db);
                 }
             });
         });
@@ -352,36 +354,151 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// Moves a send held with the mouse. When it is grabbed, the linked sends whose automation is written along move from
+/// the level they play, as grouped faders do: their stored level can be far from their curve. So does one that joins them
+/// while the send is held, at the next move. Also before Play, as the send may still be held then: a second move goes on
+/// from the level the first one left them at.
+pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
+    if !matches!(app.gesture, Some(crate::Gesture::SendFader { track, slot: s }) if track == id && s == slot) {
+        app.carried.clear();
+    }
+    let members: Vec<_> = super::ridden_members(app, id, Some(slot))
+        .filter(|t| t.mixer.sends.get(slot).is_some_and(Option::is_some))
+        .map(|t| (t.id, super::control_instance(app, t.id, Some(slot))))
+        // The held send itself is listed too: the ride the others join is the one of this send, not of what takes its slot.
+        .chain([(id, super::control_instance(app, id, Some(slot)))])
+        .collect();
+    let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": linked_levels(app, id, slot, true)});
+    let before = app.engine.session_arc();
+    let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
+    if moved {
+        app.carried = members.into_iter().collect();
+        keep_stopped_send_levels(app, id, slot, &before);
+    }
+    app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
+}
+
+/// The levels the curves of the linked sends play, for those that a move takes on from there: not one that was set while
+/// stopped, nor one that the held send (`held`) already carries along.
+fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<serde_json::Value> {
+    let position = app.position();
+    let stopped = !app.is_playing();
+    super::ridden_members(app, id, Some(slot))
+        .filter(|t| !held || !super::carries(app, t.id, Some(slot)))
+        .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
+        .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot, super::control_instance(app, t.id, Some(slot)))))
+        .filter_map(|t| {
+            let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
+            let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
+            Some(json!({"track": t.id.0, "db": lane.value_at(position, stored).clamp(-144.0, 12.0)}))
+        })
+        .collect()
+}
+
+/// A send level that was typed or picked, not dragged. While stopped the linked sends move from the level their curves
+/// play, as in a drag; during playback nothing is written along, so they keep moving from their stored one.
+fn picked_send_level(app: &SoundApp, id: TrackId, slot: usize, db: f32) -> serde_json::Value {
+    let linked = if app.is_playing() { Vec::new() } else { linked_levels(app, id, slot, false) };
+    json!({"track": id.0, "slot": slot, "db": db, "group_levels": linked})
+}
+
+/// Sets a send to a level that was typed or picked, not dragged.
+fn set_send_level(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
+    let before = app.engine.session_arc();
+    if app.run("mix.send_level", picked_send_level(app, id, slot, db)).is_ok() {
+        keep_stopped_send_levels(app, id, slot, &before);
+    }
+}
+
+/// After a send was moved by hand while stopped: it and the sends linked to it go on from where they are now. `before`
+/// is the session the move was made on.
+fn keep_stopped_send_levels(app: &mut SoundApp, id: TrackId, slot: usize, before: &std::sync::Arc<soundcraft_model::Session>) {
+    if app.is_playing() {
+        return;
+    }
+    let step = super::step_since(app, before);
+    let s = app.engine.session();
+    let sends = |t: &TrackId| s.track(*t).and_then(|t| t.mixer.sends.get(slot)).is_some_and(Option::is_some);
+    let linked: Vec<_> = soundcraft_engine::cmd::group_members(s, id, Some(slot)).into_iter().chain([id]).filter(sends).collect();
+    for t in linked {
+        let send = super::control_instance(app, t, Some(slot));
+        app.stopped_send_overrides.hold((t, slot, send), step);
+    }
+}
+
+/// Says why a wider track's send has its pan off: on hover, and to a screen reader as the control's description.
+fn say_why_off(pan: egui::Response) {
+    if !pan.enabled() {
+        let why = crate::localization::text("Only a mono track's send has a left/right pan: a wider track's channels keep their places.");
+        pan.ctx.accesskit_node_builder(pan.id, |node| node.set_description(why));
+        pan.on_disabled_hover_text(why);
+    }
+}
+
+/// Whether the mixer pans this track's sends: it does for a mono signal, and sends a wider one channel by channel.
+fn is_panned(app: &SoundApp, id: TrackId) -> bool {
+    let s = app.engine.session();
+    s.track(id).is_some_and(|t| soundcraft_mix::strip_processing_format(t, soundcraft_mix::main_channels(s)).channels() == 1)
+}
+
+/// Channels of a send's destination: the main mix, a bus or an output path (0 when it is missing).
+fn destination_channels(app: &SoundApp, target: &Route) -> usize {
+    let session = app.engine.session();
+    match target {
+        Route::Main => session.main_format().channels(),
+        Route::Bus(bus) => session.bus(*bus).map_or(0, |bus| bus.format.channels()),
+        Route::Hardware(name) => match session.outputs.iter().position(|path| path.name.eq_ignore_ascii_case(name)) {
+            Some(0) => session.main_format().channels(),
+            Some(index) => session.outputs[index].format.channels(),
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Secondary controls live behind the amount readout, separate from the bus selector like Logic.
 fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, send: &soundcraft_model::SendSlot) {
     ui.set_min_width(230.0);
-    ui.strong(crate::localized_format!("Send {} · {}", (b'A' + slot as u8) as char, route_name(app, &send.target)));
+    ui.strong(crate::localized_format!("Send {} · {}", (b'A' + slot as u8) as char, output_name(app, &send.target)));
     let before = send.level_db.max(-60.0);
     let mut db = f64::from(before);
     crate::widgets::FineSlider::new(&mut db, -60.0..=12.0).text(crate::localization::text("Level")).suffix(" dB").show(ui);
     let db = db as f32;
     if (db - before).abs() > f32::EPSILON {
-        let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
+        let params = picked_send_level(app, id, slot, db);
+        let before = app.engine.session_arc();
+        if app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok() {
+            keep_stopped_send_levels(app, id, slot, &before);
+        }
     }
     send_level_scale(ui, send.level_db);
     ui.horizontal(|ui| {
         for (label, delta) in [("−3", -3.0), ("−1", -1.0), ("+1", 1.0), ("+3", 3.0)] {
             if ui.small_button(label).clicked() {
                 let db = (send.level_db.max(-60.0) + delta).clamp(-60.0, 12.0);
-                let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db}));
+                set_send_level(app, id, slot, db);
             }
         }
         if ui.small_button(crate::localization::text("0 dB")).clicked() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
+            set_send_level(app, id, slot, 0.0);
         }
         if ui.small_button(crate::localization::text("−∞")).clicked() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": -144.0}));
+            set_send_level(app, id, slot, -144.0);
         }
     });
+    // A send to a mono destination has no pan.
+    let pan_shown = destination_channels(app, &send.target) > 1;
     let mut pan = f64::from(send.pan);
-    crate::widgets::FineSlider::new(&mut pan, -1.0..=1.0).text(crate::localization::text("Pan")).show(ui);
+    let panned = is_panned(app, id);
+    if pan_shown {
+        ui.add_enabled_ui(panned, |ui| {
+            // The number box is a control of its own, which would be off without saying why.
+            say_why_off(crate::widgets::FineSlider::new(&mut pan, -1.0..=1.0).text(crate::localization::text("Pan")).show_value(panned).show(ui));
+        });
+    }
     let pan = pan as f32;
-    if (pan - send.pan).abs() > f32::EPSILON {
+    // A fine drag moves the value once more in the frame that turns the slider off.
+    if pan_shown && panned && (pan - send.pan).abs() > f32::EPSILON {
         let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "pan": pan}), &format!("send-pan:{}:{slot}", id.0));
     }
     ui.horizontal(|ui| {
@@ -632,8 +749,19 @@ enum SendFooter {
     RemoveSend,
 }
 
-/// The send's destination menu: a title and the bus search on top, the matching buses in a list
-/// that scrolls, "new mono bus" / "new stereo bus" (and "Remove send" for an existing send) fixed under it.
+/// A row of the send's destination menu.
+enum SendRow {
+    /// A section title, shown while not searching.
+    Title(&'static str),
+    /// An output path: its label and the name `mix.send` is given as `output`.
+    Output(String, String),
+    /// A bus, by name.
+    Bus(soundcraft_model::BusId, String),
+}
+
+/// The send's destination menu: a title and the search on top, then the output paths in I/O
+/// Setup (as the track output selector lists them) and the buses in a list that scrolls,
+/// "new mono bus" / "new stereo bus" (and "Remove send" for an existing send) fixed under it.
 /// `current` is the send's destination and its name, if the slot has a send.
 fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: TrackId, slot: usize, current: Option<(Route, String)>) {
     let which = (b'A' + slot as u8) as char;
@@ -654,9 +782,18 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
                 ui.strong(crate::localized_format!("Send {which} · Choose destination", which = which));
             }
         }
-        let search = MenuSearch::show(ui, egui::Id::unique(("send-bus-search", id.0, slot)), crate::localization::text("Search buses…"));
-        let busses = &app.engine.session().busses;
-        let visible: Vec<_> = busses.iter().filter(|bus| search.matches(&bus.name)).collect();
+        let search = MenuSearch::show(ui, egui::Id::unique(("send-bus-search", id.0, slot)), crate::localization::text("Search outputs and buses…"));
+        let outputs = output_path_choices(app).into_iter().filter(|(label, _)| search.matches(label)).map(|(l, v)| SendRow::Output(l, v));
+        let busses = app.engine.session().busses.iter().filter(|bus| search.matches(&bus.name)).map(|bus| SendRow::Bus(bus.id, bus.name.clone()));
+        let mut visible = Vec::new();
+        if search.typing() {
+            visible.extend(outputs.chain(busses));
+        } else {
+            visible.push(SendRow::Title("Output"));
+            visible.extend(outputs);
+            visible.push(SendRow::Title("Bus"));
+            visible.extend(busses);
+        }
         (search, visible)
     };
     let target = current.as_ref().map(|(route, _)| route);
@@ -669,13 +806,35 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
         |(_, visible)| visible.len(),
         |ui, range, (search, visible)| {
             let n = visible.len();
-            let picked = search.list_rows(ui, range, n, |ui, i, highlighted| {
-                let is_current = matches!(target, Some(Route::Bus(bus_id)) if *bus_id == visible[i].id);
-                menu_row(ui, highlighted || (is_current && !search.typing()), &visible[i].name)
+            let picked = search.list_rows(ui, range, n, |ui, i, highlighted| match &visible[i] {
+                SendRow::Title(title) => {
+                    ui.add_sized(
+                        [ui.available_width(), ui.spacing().interact_size.y],
+                        egui::Label::new(egui::RichText::new(crate::localization::text(title)).strong()),
+                    );
+                    false
+                }
+                SendRow::Output(label, value) => {
+                    let is_current = match target {
+                        Some(Route::Main) => value == "main",
+                        Some(Route::Hardware(name)) => name.eq_ignore_ascii_case(value),
+                        _ => false,
+                    };
+                    menu_row(ui, highlighted || (is_current && !search.typing()), label)
+                }
+                SendRow::Bus(bus_id, name) => {
+                    let is_current = matches!(target, Some(Route::Bus(current)) if current == bus_id);
+                    menu_row(ui, highlighted || (is_current && !search.typing()), name)
+                }
             });
-            picked.map(|i| {
+            picked.and_then(|i| {
+                let pick = match visible.get(i)? {
+                    SendRow::Title(_) => return None,
+                    SendRow::Output(_, value) => ("output", value.clone()),
+                    SendRow::Bus(_, name) => ("bus", name.clone()),
+                };
                 ui.close();
-                visible[i].name.clone()
+                Some(pick)
             })
         },
         |ui| {
@@ -705,29 +864,22 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
         }
     };
     // A new send starts at the Sends Default to preference; re-targeting keeps the send's level.
-    let send_params = |app: &SoundApp, bus: &str| {
-        let mut p = json!({"track": id.0, "slot": slot, "bus": bus});
+    let send_params = |app: &SoundApp, key: &str, name: &str| {
+        let mut p = json!({"track": id.0, "slot": slot, key: name});
         if !has_send {
             p["level_db"] = json!(app.ui.sends_default.level_db());
         }
         p
     };
-    if let Some(bus) = picked
-        && app.run("mix.send", send_params(app, &bus)).is_ok()
+    if let Some((key, name)) = picked
+        && app.run("mix.send", send_params(app, key, &name)).is_ok()
     {
         show_new_send(app);
     }
     match footer {
         Some(SendFooter::NewBus(format)) => {
-            let busses = &app.engine.session().busses;
-            let mut n = busses.len() + 1;
-            while busses.iter().any(|bus| bus.name.eq_ignore_ascii_case(&format!("Bus {n}")))
-                || app.engine.session().track_by_name(&format!("Bus {n}")).is_some()
-            {
-                n += 1;
-            }
-            if app.run("mix.new_bus", json!({"name": format!("Bus {n}"), "format": format})).is_ok()
-                && app.run("mix.send", send_params(app, &format!("Bus {n}"))).is_ok()
+            let name = free_bus_name(app.engine.session());
+            if app.run("mix.new_bus", json!({"name": name, "format": format})).is_ok() && app.run("mix.send", send_params(app, "bus", &name)).is_ok()
             {
                 show_new_send(app);
             }
@@ -1269,6 +1421,53 @@ mod tests {
         (h, kick)
     }
 
+    /// A level typed while stopped moves the linked sends from the level their curves play, as a drag does, so a ride that
+    /// starts there keeps the balance.
+    #[test]
+    fn a_level_typed_while_stopped_moves_the_linked_sends_from_their_curves() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("mix.new_bus", json!({"name": "Aux"})).unwrap();
+        let id = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().id;
+        let (kick, snare) = (id(&app, "Kick"), id(&app, "Snare"));
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 0, "bus": "Aux", "level_db": 0.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        }
+        app.run("automation.set_point", json!({"track": snare.0, "param": "send_a_level", "at": 0, "value": -30.0})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_a_level"]})).unwrap();
+        let level = |app: &SoundApp| app.engine.session().track(snare).unwrap().mixer.sends[0].as_ref().unwrap().level_db;
+        set_send_level(&mut app, kick, 0, -5.0);
+        assert!((level(&app) - -35.0).abs() < 0.01, "typed: {}", level(&app));
+        move_send_fader(&mut app, kick, 0, -7.0);
+        assert!((level(&app) - -37.0).abs() < 0.01, "then dragged: {}", level(&app));
+    }
+
+    /// A send set with an Alt-click while stopped goes on from there when a linked one is moved next, not from its curve.
+    #[test]
+    fn a_linked_send_reset_while_stopped_keeps_its_level() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = kick_send_harness(true);
+        let app = &mut h.state_mut().0;
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.send", json!({"track": snare.0, "slot": 0, "bus": "Other"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send_level", json!({"track": t.0, "slot": 0, "db": -9.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+            app.run("automation.set_point", json!({"track": t.0, "param": "send_a_level", "at": 0, "value": -30.0})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_a_level"]})).unwrap();
+        h.run();
+        h.get_by_label("Other, Send A level for Kick").click_modifiers(egui::Modifiers::ALT);
+        h.run();
+        let app = &mut h.state_mut().0;
+        let levels = |app: &SoundApp| [kick, snare].map(|t| app.engine.session().track(t).unwrap().mixer.sends[0].as_ref().unwrap().level_db);
+        let before = levels(app);
+        assert_eq!(before[0], 0.0, "the click set the send");
+        move_send_fader(app, snare, 0, before[1] - 5.0);
+        let after = levels(app);
+        assert!((after[0] - before[0] - (after[1] - before[1])).abs() < 0.01, "{before:?} went to {after:?}");
+    }
+
     /// Creating a send opens its Send window, so the new send's fader is on screen right away (#1269).
     #[test]
     fn creating_a_send_opens_its_send_window() {
@@ -1327,12 +1526,84 @@ mod tests {
         h.run();
         h.get_by_label("a, Send A for Kick").click();
         h.run();
+        // The output paths come first in the list, so the bus is found with the search, not by scrolling to it.
+        h.event(egui::Event::Text("Aux".into()));
+        h.run();
         h.get_by_label("Aux").click();
         h.run();
         let (app, _) = h.state();
         let target = app.engine.session().track(kick).and_then(|t| t.mixer.sends.first().cloned().flatten()).map(|s| route_name(app, &s.target));
         assert_eq!(target.as_deref(), Some("Aux"), "the send moved");
         assert_eq!(app.ui.send_window, None, "no window opened");
+    }
+
+    /// The send selector
+    /// lists the output paths I/O Setup holds, as the track output selector does, and then the
+    /// buses: an interface pair with no path is not offered until I/O Setup has its path. A mono
+    /// destination's send has no panner.
+    #[test]
+    fn the_send_selector_lists_the_output_paths_in_io_setup_and_the_buses() {
+        let _palette = crate::theme::lock_test_palette();
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        engine.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "format": "mono", "first_channel": 4})).unwrap();
+        engine.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+        let vox = engine.session().track_by_name("Vox").unwrap().id;
+        let app = SoundApp::new(engine, None, Services::default());
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(32).build_ui_state(
+            move |ui, (app, vox): &mut (SoundApp, TrackId)| {
+                if !ready {
+                    crate::fonts::install(ui.ctx(), true);
+                    crate::theme::apply(ui.ctx(), false);
+                    ready = true;
+                    return;
+                }
+                let button = ui.button("Send A for Vox");
+                let current =
+                    app.engine.session().track(*vox).and_then(|t| t.mixer.sends[0].clone()).map(|s| (s.target.clone(), route_name(app, &s.target)));
+                send_route_menu(app, ui, &button, *vox, 0, current);
+                send_window_contents(app, ui.ctx());
+            },
+            (app, vox),
+        );
+        h.run();
+        h.get_by_label("Send A for Vox").click();
+        h.run();
+        for listed in ["Output", "Out 1-2", "Cue"] {
+            assert!(h.query_by_label(listed).is_some(), "{listed} is listed");
+        }
+        for missing in ["Out 3-4", "Out 9-10"] {
+            assert!(h.query_by_label(missing).is_none(), "{missing} has no path and is not listed");
+        }
+        for (name, first) in [("Out 3-4", 2), ("Out 9-10", 8)] {
+            h.state_mut().0.run("setup.io", json!({"action": "create_output", "name": name, "first_channel": first})).unwrap();
+        }
+        h.run();
+        assert!(h.query_by_label("Out 3-4").is_some(), "listed once I/O Setup has its path");
+        // The list scrolls; a search finds the buses after the outputs.
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("verb");
+        h.run();
+        assert!(h.query_by_label("Verb").is_some() && h.query_by_label("Out 1-2").is_none());
+        for _ in 0..4 {
+            h.key_press(egui::Key::Backspace);
+            h.run();
+        }
+        h.get_by_role(egui::accesskit::Role::TextInput).type_text("9-10");
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let (app, _) = h.state();
+        let send = app.engine.session().track(vox).and_then(|t| t.mixer.sends[0].clone()).expect("the send is made");
+        assert_eq!(send.target, Route::Hardware("Out 9-10".into()));
+        assert!(app.engine.session().busses.iter().all(|bus| bus.name == "Verb"), "no bus is made");
+        assert_eq!(app.ui.send_window, Some((vox, 0)), "the new send's window opens");
+        assert!(h.query_by_label("Send pan (drag; double-click centres)").is_some(), "a stereo send has a panner");
+
+        // To the mono path "Cue", the send is mono: no panner.
+        h.state_mut().0.run("mix.send", json!({"track": vox.0, "slot": 0, "output": "Cue"})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Send pan (drag; double-click centres)").is_none(), "a mono send has no panner");
     }
 
     /// Picks `item` from Kick's send A menu with the Sends Default to preference set to `default`,

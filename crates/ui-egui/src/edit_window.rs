@@ -17,6 +17,7 @@ mod automation;
 mod clips;
 mod drag;
 pub(crate) mod file_drop;
+mod folder_block;
 mod gain_line;
 mod header;
 mod input;
@@ -42,6 +43,7 @@ pub use drag::ClipDrag;
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub use folder_block::BlockDrag;
 pub(crate) use header::arrow;
 #[cfg(test)]
 use header::{header_column, header_selector};
@@ -57,19 +59,19 @@ pub use layout::{
 };
 use overlay::overlay;
 pub(crate) use overlay::playhead_colour;
-pub(crate) use rulers::DEFAULT_MARKER_COLOR;
 pub use rulers::ruler_height;
+pub(crate) use rulers::{DEFAULT_MARKER_COLOR, marker_has_keyboard};
 #[cfg(test)]
 use rulers::{arrow_half, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
-pub(crate) use scroll::leave_room_for_gutters;
 #[cfg(test)]
 use scroll::{FollowFrame, follow_update};
 use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
+pub(crate) use scroll::{leave_room_for_gutters, show_stopped};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
 #[cfg(test)]
 pub(crate) use tracks::track_menu_item_enabled;
-pub(crate) use tracks::{click_track, height_targets, track_context_menu};
+pub(crate) use tracks::{click_track, height_targets, track_context_menu_among};
 use tracks::{in_edit_window, track_row};
 use universe::universe;
 
@@ -256,7 +258,14 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);
     ui.painter().rect_filled(full, 0.0, t.window_bg);
+    let held = app.edit_layout.press_view.is_some();
+    app.edit_layout.note_press(ui, app.engine.session(), Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
+    if !held {
+        show_stopped(app, ui);
+    }
     scroll_and_zoom(app, ui, full, tl);
+    // What waited for a release is dropped by a wheel that turns right after it.
+    show_stopped(app, ui);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     views_button(app, ui, rulers_rect);
     column_titles(ui, app.engine.session(), rulers_rect, &cols);

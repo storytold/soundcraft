@@ -371,7 +371,18 @@ fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, 
         (track, path)
     });
     let files = files.collect();
-    (Recording { start: 120, pass: None, punch: None, rate, takes: vec![Take { track, path: first, channels: 1 }] }, files)
+    (
+        Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate,
+            takes: vec![Take { track, path: first, channels: 1 }],
+        },
+        files,
+    )
 }
 
 fn ramp(from: usize, frames: usize) -> Vec<f32> {
