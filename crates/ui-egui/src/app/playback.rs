@@ -1044,7 +1044,7 @@ impl SoundApp {
         (self.punch_reached, self.take_unread, self.take_just_ended, self.take_unsaved) = (false, false, false, false);
         self.take_notice = None;
         // A selection made during the pass stays, as after Stop.
-        if self.record_selection.take().is_some_and(|at_start| at_start != self.engine.session().edit.selection) {
+        if self.record_selection.take().is_some_and(|at_start| at_start != soundcraft_engine::playback_range(self.engine.session())) {
             self.selection_cued = true;
         }
         // The autosave goes on without the plan, so crash recovery has no take to bring back.
@@ -5340,6 +5340,19 @@ mod tests {
             assert_eq!(app.position(), stopped, "{how}: the timeline selection follows playback");
             assert_eq!(takes(&app).iter().find(|t| t.0 == 192_000), Some(&(192_000, 384_000, 1)), "{how}: the whole loop take");
         }
+    }
+
+    /// Unlinked, a cancelled take leaves the timeline selection to follow playback, as after Stop: the pass moved no selection.
+    #[test]
+    fn a_cancelled_unlinked_record_pass_follows_playback_as_stop_does() {
+        let mut app = unlinked_loop_pass();
+        app.handle_transport(0.5);
+        let stopped = app.engine.transport.position;
+        app.run("transport.cancel_take", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.engine.transport.recording && !app.is_playing());
+        assert!(takes(&app).iter().all(|t| t.0 != 192_000), "the take is discarded");
+        assert_eq!(app.position(), stopped, "the timeline selection follows playback");
     }
 
     /// Unlinked, the commands that move the transport do to a record pass what they do while linked: a locate ends it and plays
