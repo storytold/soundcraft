@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Session Data...",
             ["File", "Import"],
             Some("Alt+Shift+I"),
-            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, and the groups that link them) from another session",
+            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, movies, and the groups that link them) from another session",
             always,
             import_session_data
         ),
@@ -923,6 +923,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         map.insert(src.id.0, ns.id);
         s.sources.push(ns);
     }
+    let (movies, gone) = import_movies(s, &mut other, Path::new(&path), &picked);
+    missing.extend(gone);
     let mut out = Vec::new();
     // Times count samples: a session at another rate has other numbers for the same places.
     let from = other.sample_rate.hz();
@@ -951,6 +953,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                     && let Some(n) = map.get(&source.0)
                 {
                     *source = *n;
+                }
+                if let ClipContent::Video { source, .. } = &mut c.content {
+                    // A movie that the donor doesn't list gets a new id too: the old one can be that of a movie here.
+                    *source = movies.get(&source.0).copied().unwrap_or_else(|| SourceId(s.alloc()));
                 }
                 crate::edit::clip_at_rate(c, from, s);
                 c.auto_name = c.auto_name.and_then(|k| {
@@ -1004,7 +1010,36 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
-    Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
+    Ok(json!({"tracks": out, "sources": map.len() + movies.len(), "missing": missing}))
+}
+
+/// Adds the movies that `tracks` show to this session, under ids of their own. `donor` is the session they come from, read
+/// from `path`. A movie stays where it is: only its path comes along. Returns the new ids by the donor's, which can be those
+/// of its audio too, and the movies that aren't found.
+fn import_movies(
+    s: &mut Session,
+    donor: &mut Session,
+    path: &Path,
+    tracks: &[soundcraft_model::Track],
+) -> (std::collections::BTreeMap<u64, SourceId>, Vec<String>) {
+    let shown: Vec<SourceId> =
+        tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.video_source()))).collect();
+    donor.videos.retain(|v| shown.contains(&v.id));
+    // The place of a movie found beside the donor is then a whole path too, not one to be read from the donor's folder.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let missing = crate::io::relink_videos(donor, &path);
+    let mut map = std::collections::BTreeMap::new();
+    for mut movie in donor.videos.drain(..) {
+        let id = SourceId(s.alloc());
+        map.insert(movie.id.0, id);
+        movie.id = id;
+        // One that isn't found has its path as stored, and that can be relative to the donor's folder.
+        if let Ok(file) = crate::io::stored_path(&movie.path, &path) {
+            movie.path = file.to_string_lossy().into_owned();
+        }
+        s.videos.push(movie);
+    }
+    (map, missing)
 }
 
 /// A donor track's route to the output path `name` in this session, as Import Session Data
