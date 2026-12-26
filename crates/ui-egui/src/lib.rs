@@ -865,7 +865,8 @@ pub struct SoundApp {
     /// the user Undo brings them back, which holds only while that move is still the next Undo.
     song_start_warning_doc: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
-    /// next draws, so a window not on screen catches up when it is shown.
+    /// next draws, so a window not on screen catches up when it is shown. A window has a request only for a track
+    /// it has a row or strip for, and a replaced session drops both.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
     /// The strips the Mix window is narrowed to.

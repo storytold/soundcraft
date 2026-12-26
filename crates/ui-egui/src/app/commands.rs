@@ -552,6 +552,11 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    // Undo and Redo roll the id counter back too: a track made afterwards can take the id of one that went
+                    // while a window not on screen still had a scroll request for it.
+                    let s = self.engine.session();
+                    self.edit_scroll_into_view = self.edit_scroll_into_view.filter(|t| s.track(*t).is_some());
+                    self.mix_scroll_into_view = self.mix_scroll_into_view.filter(|t| s.track(*t).is_some());
                 }
                 bounce::explain_what_is_missing(self, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
@@ -566,6 +571,9 @@ impl SoundApp {
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "track.scroll_to" => {
+                        self.run("view.scroll_into_view", serde_json::json!({"track": v["track"], "reveal": true}))?;
+                    }
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "automation.copy_to_send" => self.announce_copy_to_send(&v),
