@@ -35,6 +35,8 @@ midir.workspace = true
 # The audio threads ask Windows for real-time priority, so a busy computer doesn't hold them up.
 [target.'cfg(windows)'.dependencies]
 cpal = { workspace = true, features = ["realtime"] }
+# Which ASIO drivers are installed (asio_drivers.rs), without loading any.
+windows-registry = "0.6"
 
 [features]
 # ASIO on Windows (cpal's ASIO host). Off by default: building it downloads Steinberg's ASIO SDK

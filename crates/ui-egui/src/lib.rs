@@ -18,6 +18,7 @@ pub mod aaf_import;
 pub mod agents;
 pub mod appearance;
 mod ara;
+pub mod audio_advice;
 mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
@@ -238,6 +239,8 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Don't say again that an ASIO driver is installed but not used.
+    pub asio_hint_off: bool,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -390,6 +393,7 @@ impl Default for UiState {
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             record_offset: 0,
+            asio_hint_off: false,
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -1092,6 +1096,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// The outboard hardware inserts' part of the app.
     pub relay: relay::RelayApp,
+    /// The search for the shortest buffer, and the ASIO drivers installed.
+    pub audio_advice: audio_advice::AudioAdvice,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     /// The session being read in the background, to open next.

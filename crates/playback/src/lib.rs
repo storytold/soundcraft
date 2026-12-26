@@ -28,6 +28,7 @@ pub fn loops(range: Range) -> bool {
     range.len() > 64
 }
 
+pub mod asio_drivers;
 mod asked;
 pub mod devices;
 pub mod latency;
@@ -235,6 +236,10 @@ struct Shared {
     audition: audition::AuditionQueue,
     /// Dropouts the output device reported: what is sent to outboard hardware comes back at another time after one.
     dropouts: AtomicU32,
+    /// A buffer size is being tried ([`Player::try_buffer`]): the share of the buffer to keep busy, in thousandths, and
+    /// how often the callback came too late.
+    burden: AtomicU32,
+    gaps: AtomicU32,
     /// The file being listened to ([`Player::preview`]).
     preview: Arc<preview::PreviewRing>,
 }
@@ -250,6 +255,8 @@ impl Shared {
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
             dropouts: AtomicU32::new(0),
+            burden: AtomicU32::new(0),
+            gaps: AtomicU32::new(0),
             preview: Arc::default(),
         })
     }
@@ -1150,6 +1157,21 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Capture(capture));
+    }
+
+    /// Tries whether the output keeps up: nothing is heard, and each callback takes `burden` of its buffer (0 to 1) longer
+    /// than it needs. 0 ends it. Counts afresh.
+    pub fn try_buffer(&self, burden: f32) {
+        self.shared.burden.store((burden.clamp(0.0, 0.9) * 1000.0) as u32, Ordering::Relaxed);
+        self.shared.gaps.store(0, Ordering::Relaxed);
+        let _ = self.take_audio_load();
+    }
+
+    /// Dropouts since [`Player::try_buffer`]: those the device reported, the callbacks that took too long, and, where
+    /// the device reports none, the callbacks that came too late.
+    pub fn dropouts_in_trial(&self) -> u64 {
+        let load = self.audio_load();
+        load.late + load.xruns.unwrap_or_else(|| u64::from(self.shared.gaps.load(Ordering::Relaxed)))
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.

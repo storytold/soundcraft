@@ -231,6 +231,7 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             relay: Default::default(),
+            audio_advice: Default::default(),
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -415,6 +416,7 @@ impl SoundApp {
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             self.follow_relay(ctx);
+            self.follow_audio_advice(ctx);
             opening::step(self);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]

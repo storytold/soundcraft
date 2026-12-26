@@ -27,6 +27,11 @@ l'aller et une fois au retour. Choisissez donc le plus petit buffer qui passe sa
 pour mixer). Avec les autres pilotes, RELAY observe la carte une demi-seconde, puis garde un demi-buffer de marge.
 Refaites la mesure après un changement de buffer.
 
+Configuration › Moteur de lecture › **Trouver la meilleure taille de tampon** le cherche pour vous : la session est lue sans son avec
+64, 128, 256 échantillons, etc., pendant que l'ordinateur est occupé 40 % du temps en plus, et la plus petite taille qui tient huit
+secondes sans décrochage est gardée. Si le pilote n'accepte qu'une taille, elle se règle dans son propre panneau de configuration.
+Sous Windows, la même fenêtre prévient quand un pilote ASIO est installé mais pas utilisé, et permet d'y passer.
+
 ## Bounce
 
 Un appareil externe joue en temps réel. Le bounce du mix se fait donc en temps réel dès qu'un RELAY est actif. L'export des stems,

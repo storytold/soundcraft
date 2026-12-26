@@ -6874,6 +6874,7 @@ dependencies = [
  "soundcraft-model",
  "soundcraft-time",
  "web-time",
+ "windows-registry",
 ]
 
 [[package]]

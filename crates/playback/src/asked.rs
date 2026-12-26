@@ -84,6 +84,8 @@ mod tests {
                 audition: Default::default(),
                 heard: Default::default(),
                 dropouts: Default::default(),
+                burden: Default::default(),
+                gaps: Default::default(),
                 preview: Default::default(),
             });
             let (tx, sent) = channel();

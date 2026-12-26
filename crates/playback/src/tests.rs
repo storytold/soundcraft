@@ -299,6 +299,8 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -500,6 +502,8 @@ fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -713,6 +717,8 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     };
     let fault = Fault::default();
@@ -837,6 +843,8 @@ fn audio_state_plays_and_stops_at_end() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -860,6 +868,8 @@ fn short_device_callbacks_render_short_mix_blocks() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -904,6 +914,8 @@ fn audio_output_state_with(
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1656,6 +1668,8 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1694,6 +1708,8 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2008,6 +2024,8 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
@@ -2037,6 +2055,8 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             heard: Default::default(),
             audition: Default::default(),
             dropouts: Default::default(),
+            burden: Default::default(),
+            gaps: Default::default(),
             preview: Default::default(),
         })
     };
@@ -2094,6 +2114,8 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2566,6 +2588,8 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2891,6 +2915,8 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2925,6 +2951,8 @@ fn looping_wraps() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2951,6 +2979,8 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2996,6 +3026,8 @@ fn locate_while_playing_drops_the_old_position_audio() {
             heard: Default::default(),
             audition: Default::default(),
             dropouts: Default::default(),
+            burden: Default::default(),
+            gaps: Default::default(),
             preview: Default::default(),
         });
         let (tx, rx) = channel();
@@ -3043,6 +3075,8 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             heard: Default::default(),
             audition: Default::default(),
             dropouts: Default::default(),
+            burden: Default::default(),
+            gaps: Default::default(),
             preview: Default::default(),
         });
         let (tx, rx) = channel();
@@ -3097,6 +3131,8 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -3140,6 +3176,8 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -3188,6 +3226,8 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -3229,6 +3269,8 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -3268,6 +3310,8 @@ fn monitor_session(
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -3387,6 +3431,8 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -3422,6 +3468,8 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -3716,6 +3764,8 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx2, rx) = channel();
@@ -3883,6 +3933,8 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     });
     let (tx, rx) = channel();
@@ -6291,6 +6343,8 @@ fn test_shared() -> Arc<Shared> {
         heard: Default::default(),
         audition: Default::default(),
         dropouts: Default::default(),
+        burden: Default::default(),
+        gaps: Default::default(),
         preview: Default::default(),
     })
 }

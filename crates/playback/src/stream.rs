@@ -77,6 +77,38 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
     None
 }
 
+/// The callback's part of [`super::Player::try_buffer`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Trial {
+    /// When the last callback began and how long its buffer lasts, in seconds.
+    last: Option<(std::time::Instant, f64)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Trial {
+    /// Keeps the callback that began at `started`, with a buffer of `lasts` seconds, busy for as long as is asked. False
+    /// when no size is being tried.
+    fn run(&mut self, shared: &Shared, started: std::time::Instant, lasts: f64) -> bool {
+        let burden = shared.burden.load(std::sync::atomic::Ordering::Relaxed);
+        if burden == 0 {
+            self.last = None;
+            return false;
+        }
+        if let Some((before, lasted)) = self.last.replace((started, lasts)) {
+            // The device holds about two buffers, and Windows' own mixer 20 ms.
+            if started.duration_since(before).as_secs_f64() > (lasted * 2.5).max(0.025) {
+                shared.gaps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(lasts * f64::from(burden) / 1000.0);
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+        true
+    }
+}
+
 /// What an output stream's callback shares with the player.
 pub(crate) struct Output<'a> {
     pub(crate) channels: usize,
@@ -111,6 +143,8 @@ where
     let meter = Arc::clone(out.load);
     let xruns = Arc::clone(out.load);
     let mut window = LoadWindow::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut trial = Trial::default();
     let host = device.id().ok().map(|id| id.host().name());
     let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
     let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
@@ -146,6 +180,10 @@ where
                 for (o, x) in out.iter_mut().zip(s.iter()) {
                     *o = T::from_sample(*x);
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if trial.run(&guard, started, (data.len() / frame) as f64 / rate) {
+                data.iter_mut().for_each(|x| *x = T::from_sample(0.0f32));
             }
             #[cfg(not(target_arch = "wasm32"))]
             {

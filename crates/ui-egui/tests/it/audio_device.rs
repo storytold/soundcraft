@@ -308,3 +308,38 @@ fn the_playback_engine_sets_the_memory_for_files_played_from_disk() {
     assert!(h.state().ui.status.contains("could not be saved"), "without a settings folder it says so: {}", h.state().ui.status);
     h.state_mut().run("setup.disk_cache", json!({"limit_mb": null})).unwrap();
 }
+
+/// The Playback Engine tells of an ASIO driver that isn't used and turns to it; when it doesn't open, the choice is the
+/// former one again.
+#[test]
+fn an_unused_asio_driver_is_offered_and_a_failed_change_is_taken_back() {
+    let mut app = new_app();
+    app.ui.show_playback_engine = true;
+    app.audio_advice.drivers = Some(vec!["Onyx Blackbird".into()]);
+    app.audio_advice.no_asio = false;
+    app.run("ui.audio_device", json!({"buffer_size": 256})).unwrap();
+    let before = app.ui.audio.clone();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(5);
+    h.get_by_label_contains("Its ASIO driver is installed");
+    h.get_by_label("Use “Onyx Blackbird”").click();
+    for _ in 0..200 {
+        h.run_steps(1);
+        if h.state().ui.audio == before && h.state().ui.status.contains("did not open with its ASIO driver") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(h.state().ui.audio, before, "{}", h.state().ui.status);
+    h.get_by_label("Don't tell me again").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Its ASIO driver is installed").is_none());
+    assert!(h.state().ui.asio_hint_off);
+}

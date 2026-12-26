@@ -385,8 +385,43 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Stop Preview" => "Arrêter la pré-écoute",
         "Trim Folder Block" => "Rogner le bloc de dossier",
         "The audio device's buffer is {buffer} samples: a smaller one shortens the round trip (Setup › Playback Engine)." => {
-            "Le buffer de la carte son est de {buffer} échantillons : un plus petit raccourcit l'aller-retour (Configuration › Moteur de lecture)."
+            "Le tampon de la carte son est de {buffer} échantillons : un plus petit raccourcit l'aller-retour (Configuration › Moteur de lecture)."
         }
+        "Your audio interface's ASIO driver is installed but not used: see Setup › Playback Engine for a shorter latency." => {
+            "Le pilote ASIO de votre carte son est installé mais n'est pas utilisé : voyez Configuration › Moteur de lecture pour réduire la latence."
+        }
+        "“{name}” is open with its ASIO driver." => "« {name} » est ouvert avec son pilote ASIO.",
+        "“{name}” did not open with its ASIO driver. Check that it is connected and that no other program uses it. The former driver is back." => {
+            "« {name} » ne s'est pas ouvert avec son pilote ASIO. Vérifiez qu'il est branché et qu'aucun autre logiciel ne l'utilise. L'ancien pilote est rétabli."
+        }
+        "The audio device is busy: try again in a moment" => "Le périphérique audio est occupé : réessayez dans un instant",
+        "No audio device is open" => "Aucun périphérique audio n'est ouvert",
+        "Cancelled: the buffer is as it was." => "Annulé : le tampon est resté comme avant.",
+        "Every buffer size dropped out, so nothing was changed. Close other programs, or choose the largest size." => {
+            "Toutes les tailles de tampon ont décroché, rien n'a donc été changé. Fermez d'autres logiciels ou choisissez la plus grande taille."
+        }
+        "{size} samples: the shortest buffer without dropouts here, with {spare}% of the computer's time to spare." => {
+            "{size} échantillons : le plus petit tampon sans décrochage ici, avec {spare} % de marge pour l'ordinateur."
+        }
+        "The driver only runs at {n} samples here. Change the size in the audio interface's own control panel, then use Reconnect audio device." => {
+            "Le pilote ne fonctionne ici qu'à {n} échantillons. Changez la taille dans le panneau de configuration de la carte son, puis utilisez Reconnecter le périphérique audio."
+        }
+        "The driver chooses the buffer itself. Change the size in the audio interface's own control panel, then use Reconnect audio device." => {
+            "Le pilote choisit lui-même le tampon. Changez la taille dans le panneau de configuration de la carte son, puis utilisez Reconnecter le périphérique audio."
+        }
+        "Trying {size} samples, without sound..." => "Essai de {size} échantillons, sans son...",
+        "Tries each buffer size with the session playing unheard, and keeps the shortest without dropouts. It takes up to a minute." => {
+            "Essaie chaque taille de tampon en lisant la session sans son, et garde la plus petite sans décrochage. Cela prend une minute au plus."
+        }
+        "Find the best buffer size" => "Trouver la meilleure taille de tampon",
+        "The audio interface is open with Windows' own driver. Its ASIO driver is installed and has a shorter latency." => {
+            "La carte son est ouverte avec le pilote ordinaire de Windows. Un pilote ASIO est installé et sa latence est plus courte."
+        }
+        "Installed: {names}. This build of Orion-Studio has no ASIO: build it with --features asio." => {
+            "Installé : {names}. Cette version d'Orion-Studio est compilée sans ASIO : compilez-la avec --features asio."
+        }
+        "Use “{name}”" => "Utiliser « {name} »",
+        "Don't tell me again" => "Ne plus m'avertir",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",

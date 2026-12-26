@@ -902,6 +902,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
             ui.end_row();
         });
+        crate::audio_advice::asio_note(app, ui);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(!waiting, egui::Button::new(crate::localization::text("Refresh devices"))).clicked() {
@@ -919,6 +920,12 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 draft = app.ui.audio.clone();
             }
         });
+        let choice = app.ui.audio.clone();
+        crate::audio_advice::buffer_row(app, ui, waiting || draft != choice);
+        if app.ui.audio != choice {
+            // The search or ASIO opened the device anew.
+            draft = app.ui.audio.clone();
+        }
         if draft != app.ui.audio {
             // A new edit: the replaced ones are no longer the news.
             ui.ctx().data_mut(|d| d.remove_temp::<bool>(replaced_id));
@@ -1049,7 +1056,8 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
-/// record offset without reopening them. Always returns the choice, the open device (with its `id`, the
+/// record offset without reopening them; `find_buffer?: true` looks for the shortest buffer without dropouts (`false`
+/// cancels it; `buffer_search` says how it stands). Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
 /// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
@@ -1066,6 +1074,11 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
                 .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))?,
         ),
     };
+    match p.get("find_buffer").and_then(Value::as_bool) {
+        Some(true) => app.begin_buffer_search()?,
+        Some(false) => app.cancel_buffer_search(),
+        None => {}
+    }
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
     for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
@@ -1103,6 +1116,8 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
         "record_offset": app.ui.record_offset,
+        "buffer_search": {"trying": app.buffer_search().map(|(size, _)| size), "found": app.audio_advice.found},
+        "unused_asio_drivers": app.unused_asio(),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         // Not while the output device has not answered: the audio system may be stuck, and
