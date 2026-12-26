@@ -625,7 +625,8 @@ struct Levels {
     /// Edits whose line is only close to the envelope, and those whose envelope moves too much for one.
     coarse: usize,
     too_detailed: usize,
-    /// Edits with a point above the gain line's range.
+    /// Edits with a point above the gain line's range. Its lower end is silence, which Logic Pro writes a little below it
+    /// (-144.2 dB), so a point down there is not a level that changed.
     limited: usize,
     /// Edits with a level that is not carried.
     left_out: usize,
@@ -692,7 +693,7 @@ impl Levels {
         }
         if self.left_out > 0 {
             warnings.push(format!(
-                "Clip levels are not transferred: {} edit(s) carry a level that is not an envelope of the Level parameter and play at their source level.",
+                "Clip levels are not transferred: {} edit(s) carry a level that is not a linear envelope of the Level parameter and play at their source level.",
                 self.left_out
             ));
         }
@@ -924,21 +925,19 @@ impl<F: Read + Seek> Builder<'_, F> {
                 continue;
             }
             let of_level = parameter.data(PID_PARAMETER_DEFINITION) == Some(LEVEL_PARAMETER.as_slice());
+            let linear = weak_key(&parameter, PID_VARYING_INTERPOLATION) == Some(LINEAR_INTERPOLATION.as_slice());
             level = match level {
-                EditLevel::Source if points.is_some() && of_level => EditLevel::Envelope(self.envelope(&parameter, length, track)?),
-                // A constant, another parameter, or a second envelope: not read.
+                EditLevel::Source if points.is_some() && of_level && linear => EditLevel::Envelope(self.envelope(&parameter, length, track)?),
+                // A constant, another parameter, steps or a curve, or a second envelope: not read.
                 _ => EditLevel::LeftOut,
             };
         }
         Ok((clip, level))
     }
 
-    /// The control points of a level envelope over an edit `length` long: where in the edit (in
+    /// The control points of a linear level envelope over an edit `length` long: where in the edit (in
     /// its own units) and the gain there.
     fn envelope(&mut self, parameter: &Obj, length: i64, track: &str) -> Result<Vec<(Q, f64)>> {
-        if weak_key(parameter, PID_VARYING_INTERPOLATION) != Some(LINEAR_INTERPOLATION.as_slice()) {
-            return Err(fail(format!("Unsupported level envelope in {track}: only linear interpolation is read")));
-        }
         let bad = |what: &str| fail(format!("Level envelope in {track}: {what}"));
         let mut points = Vec::new();
         for point in self.store.vector(parameter, PID_VARYING_POINTS, "control points", true)? {
@@ -1562,5 +1561,17 @@ mod tests {
         assert!(levels.line(EditLevel::Envelope(points), "Door", 0, Q::int(48_000), 48_000).unwrap().is_empty());
         levels.notes(&mut notes);
         assert!(matches!(notes.as_slice(), [n] if n.contains("not transferred: 1 edit(s)")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_level_above_the_range_is_said_and_logic_pros_silence_is_not() {
+        let note = |gain: f64| {
+            let (mut levels, mut notes) = (Levels::default(), Vec::new());
+            let points = vec![(Q::int(0), 1.0), (Q::int(48_000), gain)];
+            levels.line(EditLevel::Envelope(points), "Door", 0, Q::int(48_000), 48_000).unwrap();
+            levels.notes(&mut notes);
+            notes.iter().any(|n| n.contains("were limited to it on 1 edit(s)"))
+        };
+        assert_eq!([1e3, 6.146_7e-8, 0.0].map(note), [true, false, false]);
     }
 }

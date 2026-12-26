@@ -405,9 +405,9 @@ fn the_level_envelopes_of_a_logic_pro_export_become_clip_gain_lines() {
 }
 
 /// An envelope is read as straight lines between its points. One that says it is anything else
-/// (steps, a curve) is refused by name, not drawn wrong.
+/// (steps, a curve) is not drawn wrong: its edit comes in at its source level, and the notes say so.
 #[test]
-fn a_level_envelope_that_is_not_linear_is_refused() {
+fn a_level_envelope_that_is_not_linear_is_left_out_and_said() {
     // Linear interpolation's identifier as the file stores it.
     let linear = [0xa4, 0x85, 0x6c, 0x5b, 0xde, 0x0e, 0xd3, 0x11, 0x80, 0xa9, 0x00, 0x60, 0x08, 0x14, 0x3e, 0x6f];
     let mut bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logic-pro-shape.aaf")).unwrap();
@@ -419,9 +419,15 @@ fn a_level_envelope_that_is_not_linear_is_refused() {
         found += 1;
     }
     assert!(found > 4, "the interpolation is named by its definition and by each envelope: {found}");
-    let [shown, own] = LogicFolder::with(bytes).refusals();
-    assert!(shown.contains("in Door -L"), "{shown}");
-    assert!(own.contains("Unsupported level envelope in Door -L: only linear interpolation is read"), "{own}");
+    let f = LogicFolder::with(bytes);
+    let preview = f.preview().unwrap();
+    let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 6 edit(s)")), "{warnings:?}");
+
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+    let clips: Vec<_> = e.session().tracks.iter().flat_map(|t| t.clips()).collect();
+    assert!(clips.len() == 8 && clips.iter().all(|c| c.gain_db == 0.0 && c.gain_env.is_empty()));
 }
 
 /// An edit whose recording is missing doesn't play, so its level isn't counted among the lines.
