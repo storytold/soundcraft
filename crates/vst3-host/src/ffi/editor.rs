@@ -374,7 +374,9 @@ impl EditorLink {
     /// Closes the editor. Main thread only (no-op elsewhere).
     pub fn close(&self) {
         if window::on_main_thread() {
-            EditorLink::close_view(&mut self.lock());
+            let mut g = self.lock();
+            g.viewless = false;
+            EditorLink::close_view(&mut g);
         }
     }
 

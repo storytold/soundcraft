@@ -69,7 +69,8 @@ fn main() {
     println!("editor_main_thread: ok");
 }
 
-/// A plugin says that it has no view only when asked for one. No window opens for it.
+/// A plugin says that it has no view only when asked for one. No window opens for it; closing
+/// forgets that so reopening asks again.
 fn a_controller_without_a_view_has_no_window(dir: &std::path::Path) {
     let synth = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Synth").expect("fixture").id;
     let mut p = soundcraft_vst3_host::instantiate_plugin(&synth).expect("instantiate");
@@ -78,6 +79,10 @@ fn a_controller_without_a_view_has_no_window(dir: &std::path::Path) {
     assert!(ed.open().is_err());
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert!(!ed.has_window(), "the plugin has no view");
+        ed.close();
+        assert!(ed.has_window(), "closing forgets that it had no view");
+        assert!(ed.open().is_err());
+        assert!(!ed.has_window(), "asked again, it still has no view");
     }
 }
 
