@@ -1394,8 +1394,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             json!({"mode": mode.id()})
         }
         "ui.insert_slots" => {
-            let Some(layout) = p.get("layout").and_then(Value::as_str) else {
-                return Some(Ok(json!({"layout": app.ui.insert_slots.id()})));
+            let layout = match p.get("layout") {
+                None => return Some(Ok(json!({"layout": app.ui.insert_slots.id()}))),
+                Some(Value::String(layout)) => layout.as_str(),
+                Some(other) => return Some(Err(format!("insert slots layout must be the string \"sections\" or \"list\", not {other}"))),
             };
             let Some(layout) = crate::mix_window::InsertLayout::parse(layout) else {
                 return Some(Err(format!("unknown insert slots layout `{layout}` (sections or list)")));

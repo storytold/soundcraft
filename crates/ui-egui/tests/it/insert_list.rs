@@ -233,16 +233,118 @@ fn the_wheel_with_alt_held_over_a_list_scrolls_the_tracks() {
     }
 }
 
-/// The wheel turns in the same pass that the pointer comes from one list onto another.
+/// The wheel turns in the same pass that the pointer comes onto a list, from another one or from beside them.
 #[test]
 fn a_new_scroll_is_the_list_s_the_pointer_just_reached() {
-    let mut h = harness("window.mix");
-    let (vox, a, b) = (place(&h, 'A', "Vox"), place(&h, 'A', "Bass"), place(&h, 'B', "Bass"));
-    h.event(egui::Event::PointerMoved(vox));
+    for (window, from_a_list) in [("window.mix", true), ("window.mix", false), ("window.edit", true), ("window.edit", false)] {
+        let what = format!("{window}, from a list: {from_a_list}");
+        let mut h = harness(window);
+        for _ in 0..12 {
+            h.state_mut().run("track.new", json!({"name": "More"})).unwrap();
+        }
+        h.run_steps(4);
+        let (vox, a, b) = (place(&h, 'A', "Vox"), place(&h, 'A', "Bass"), place(&h, 'B', "Bass"));
+        h.event(egui::Event::PointerMoved(if from_a_list { vox } else { egui::pos2(1000.0, 300.0) }));
+        h.run_steps(3);
+        wheel_in_the_pass_of(&mut h, egui::Event::PointerMoved(b), -17.0, egui::Modifiers::NONE);
+        assert_eq!(place(&h, 'B', "Bass"), a, "{what}: the list under the pointer moved a slot");
+        assert_eq!(place(&h, 'A', "Vox"), vox, "{what}: nothing else moved");
+        assert_eq!(h.state().edit_layout.scroll_y, 0.0, "{what}: nor did the tracks");
+    }
+}
+
+/// One notch is one slot, whatever size the system or the browser gives it; a trackpad's movement counts in full.
+#[test]
+fn a_notch_of_any_size_moves_the_list_one_slot() {
+    use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit};
+    for (unit, source, y, slot_on_top) in [
+        (Unit::Line, Source::Wheel, 0.1, 'B'),
+        (Unit::Line, Source::Wheel, 14.0, 'B'),
+        (Unit::Line, Source::Unknown, 3.0, 'B'),
+        (Unit::Point, Source::Unknown, 100.0, 'B'),
+        (Unit::Point, Source::Trackpad, 51.0, 'D'),
+    ] {
+        let mut h = harness("window.mix");
+        let a = place(&h, 'A', "Vox");
+        h.event(egui::Event::PointerMoved(a));
+        h.run_steps(3);
+        h.event(egui::Event::MouseWheel { unit, delta: vec2(0.0, -y), phase: egui::TouchPhase::Move, source, modifiers: egui::Modifiers::NONE });
+        h.run_steps(20);
+        assert_eq!(place(&h, slot_on_top, "Vox"), a, "{y} {unit:?} from {source:?}");
+    }
+}
+
+/// A swipe down the tracks ends over a long list, its last movement and its end in one pass.
+#[test]
+fn the_end_of_a_swipe_over_the_tracks_leaves_the_list_alone() {
+    use egui::{MouseWheelSource as Source, TouchPhase as Phase};
+    let mut h = edit_with_a_long_chain(30, 3);
+    let from = place(&h, 'A', "T0");
+    let rows = &h.state().edit_layout.rows;
+    let gap = rows[3].1[1] - rows[0].1[1];
+    h.event(egui::Event::PointerMoved(from));
     h.run_steps(3);
-    wheel_in_the_pass_of(&mut h, egui::Event::PointerMoved(b), -17.0, egui::Modifiers::NONE);
-    assert_eq!(place(&h, 'B', "Bass"), a, "the list under the pointer moved a slot");
-    assert_eq!(place(&h, 'A', "Vox"), vox, "the one it left stays");
+    let none = egui::Modifiers::NONE;
+    swipe(&mut h, Source::Trackpad, Phase::Start, 0.0, none);
+    for _ in 0..10 {
+        swipe(&mut h, Source::Trackpad, Phase::Move, -gap / 10.0, none);
+    }
+    let on_top = place(&h, 'D', "T3").y - h.state().edit_layout.rows[3].1[1];
+    let event = |phase, y| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, y),
+        phase,
+        source: Source::Trackpad,
+        modifiers: none,
+    };
+    h.input_mut().events.extend([event(Phase::Move, -34.0), event(Phase::End, 0.0)]);
+    h.run_steps(5);
+    assert_eq!(place(&h, 'D', "T3").y - h.state().edit_layout.rows[3].1[1], on_top, "the list didn't scroll");
+}
+
+/// An Edit window too low for its rulers scrolls as a whole, but not with the wheel over a list.
+#[test]
+fn a_low_edit_window_stays_put_as_its_list_scrolls() {
+    let mut h = harness("window.edit");
+    let height = 620.0 - h.state().edit_layout.timeline[3] + h.state().edit_layout.timeline[1] + 60.0;
+    h.set_size(vec2(1200.0, height));
+    h.run_steps(4);
+    let (a, body) = (place(&h, 'A', "Vox"), h.state().edit_layout.body);
+    assert!(body[3] - body[1] > 0.0 && a.y < height, "the list is in view: {a:?} of {height}, {body:?}");
+    wheel_down(&mut h, a, 1);
+    assert_eq!(h.state().edit_layout.body, body, "the window's body stays");
+    assert_eq!(place(&h, 'B', "Vox"), a, "the list scrolls");
+    // Beside the list the wheel does scroll it: the window is low enough for this test.
+    wheel_down(&mut h, a + vec2(400.0, 0.0), 1);
+    assert_ne!(h.state().edit_layout.body, body);
+}
+
+/// The menu of a slot that has the focus opens where it can be seen, also with the slot scrolled out of view.
+#[test]
+fn the_menu_of_a_slot_out_of_view_opens_on_screen() {
+    let mut h = harness("window.mix");
+    let (a, b) = (place(&h, 'A', "Vox"), place(&h, 'B', "Vox"));
+    h.get_by_label(&slot('A', "Vox")).focus();
+    h.run_steps(3);
+    wheel_down(&mut h, b, 3);
+    assert!(place(&h, 'A', "Vox").y < a.y - 40.0, "slot A is out of view");
+    let before: Vec<_> = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().collect());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F10);
+    h.run_steps(4);
+    let menu = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().find(|l| !before.contains(l))).expect("the menu opened");
+    let rect = h.ctx.memory(|m| m.area_rect(menu.id)).expect("it has a place");
+    assert!(h.ctx.content_rect().contains_rect(rect), "{rect:?} is on screen");
+}
+
+/// A layout that isn't a string is refused, instead of read as a question for the current one.
+#[test]
+fn the_layout_command_refuses_what_is_not_a_layout() {
+    let mut h = harness("window.mix");
+    let app = h.state_mut();
+    for layout in [json!(1), json!(null), json!("rows")] {
+        assert!(app.run("ui.insert_slots", json!({"layout": layout})).is_err(), "{layout}");
+    }
+    assert_eq!(app.run("ui.insert_slots", json!({})).unwrap()["layout"], "list", "nothing changed");
 }
 
 /// In a Mix window too short for its strips, Shift+Tab onto a slot out of the list's view brings it into the Mix's too.

@@ -115,46 +115,73 @@ struct ListState {
 }
 
 /// Which list the wheel or trackpad scrolls, one per window: the one that was under the pointer as the scrolling began.
-/// So a swipe down the tracks that brings a list under the pointer goes on scrolling the tracks.
-#[derive(Debug, Clone, Copy, Default)]
-struct WheelOwner {
+/// So a swipe down the tracks that brings a list under the pointer goes on scrolling the tracks. Worked out once per
+/// pass, before anything scrolls, so the lists and the window around them agree.
+#[derive(Debug, Clone, Default)]
+struct Wheel {
     /// The pass this was last worked out in.
     pass: u64,
     source: Option<egui::MouseWheelSource>,
     owner: Option<egui::Id>,
+    /// The list under the pointer in this pass.
+    under: Option<egui::Id>,
+    /// The lists drawn in this pass that are longer than their view, for the next pass to find the pointer over.
+    lists: Vec<(egui::Id, egui::LayerId, Rect)>,
 }
 
-impl WheelOwner {
-    /// `list`, the one under the pointer in this pass, works out whose the wheel is. The glide after a trackpad swipe
-    /// stays with what the swipe scrolled, though the fingers were lifted in between.
-    fn next_pass(&mut self, pass: u64, source: Option<egui::MouseWheelSource>, list: egui::Id) {
-        if self.pass == pass {
-            return;
-        }
-        // With no list under the pointer in the pass before, the scrolling may have begun elsewhere.
-        let over_a_list = self.pass + 1 == pass;
-        if !over_a_list {
-            *self = Self::default();
-        }
+impl Wheel {
+    /// `source` drives the scrolling after this pass's events, `moved` made the last movement in them: a swipe that
+    /// ended in this pass has only the second. The glide after a trackpad swipe stays with what the swipe scrolled,
+    /// though the fingers were lifted in between.
+    fn next_pass(&mut self, source: Option<egui::MouseWheelSource>, moved: Option<egui::MouseWheelSource>, under: Option<egui::Id>) {
         let glide = Some(egui::MouseWheelSource::Momentum);
-        if source.is_some() && source != glide && (self.source.is_none() || self.source == glide) {
-            self.owner = over_a_list.then_some(list);
+        let scrolls = source.or(moved);
+        if scrolls.is_some() && scrolls != glide && (self.source.is_none() || self.source == glide) {
+            self.owner = under;
         }
-        self.pass = pass;
         self.source = source;
+        self.under = under;
     }
 }
 
-/// Whether the wheel is the list's, with the pointer over it: when nothing scrolls yet, the next movement will be.
-fn takes_wheel(ui: &Ui, list: egui::Id) -> bool {
-    let id = egui::Id::unique(("insert-list-wheel", ui.ctx().viewport_id()));
-    let pass = ui.ctx().cumulative_pass_nr();
-    let source = ui.input(egui::InputState::scroll_source);
-    ui.data_mut(|d| {
-        let wheel: &mut WheelOwner = d.get_temp_mut_or_default(id);
-        wheel.next_pass(pass, source, list);
-        source.is_none() || wheel.owner == Some(list)
-    })
+fn wheel_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("insert-list-wheel", ctx.viewport_id()))
+}
+
+/// The window's [`Wheel`] for this pass, as `(owner, under)`.
+fn wheel(ctx: &egui::Context) -> (Option<egui::Id>, Option<egui::Id>) {
+    let (id, pass) = (wheel_id(ctx), ctx.cumulative_pass_nr());
+    let mut wheel: Wheel = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    if wheel.pass != pass {
+        if wheel.pass + 1 != pass {
+            // Not drawn in between: what scrolls now may have begun elsewhere.
+            wheel = Wheel::default();
+        }
+        let lists = std::mem::take(&mut wheel.lists);
+        let under = lists.iter().find(|(_, layer, rect)| ctx.rect_contains_pointer(*layer, *rect)).map(|(list, ..)| *list);
+        let (source, moved) = ctx.input(|i| {
+            let moved = i.events.iter().rev().find_map(|e| match e {
+                egui::Event::MouseWheel { phase: egui::TouchPhase::Move, source, .. } => Some(*source),
+                _ => None,
+            });
+            (i.scroll_source(), moved)
+        });
+        wheel.next_pass(source, moved, under);
+        wheel.pass = pass;
+        if source.is_some() {
+            // egui notices that the scrolling is over in a pass after it.
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        ctx.data_mut(|d| d.insert_temp(id, wheel.clone()));
+    }
+    (wheel.owner, wheel.under)
+}
+
+/// Whether the list under the pointer takes the wheel, so that the window around it leaves it alone. With a key held it
+/// is the window's.
+pub(crate) fn list_takes_wheel(ui: &Ui) -> bool {
+    let (owner, under) = wheel(ui.ctx());
+    owner.is_some() && owner == under && ui.input(|i| i.modifiers.is_none())
 }
 
 /// How far a trackpad moves, in points, for one step.
@@ -182,8 +209,14 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         st.revealed = asked;
         st.first = place.first_showing(st.first, slot);
     }
-    let wheel = end > 0 && ui.rect_contains_pointer(place.area) && takes_wheel(&ui, state_id);
-    if wheel {
+    // Asked before the list is noted: the wheel goes by where the lists were in the pass before.
+    let owner = wheel(ui.ctx()).0;
+    if end > 0 {
+        let (id, drawn) = (wheel_id(ui.ctx()), (state_id, ui.layer_id(), ui.clip_rect()));
+        ui.data_mut(|d| d.get_temp_mut_or_default::<Wheel>(id).lists.push(drawn));
+    }
+    let scrolls = end > 0 && owner == Some(state_id) && ui.rect_contains_pointer(place.area);
+    if scrolls {
         let step = place.step();
         st.carry -= wheel_steps(&ui);
         let whole = st.carry.trunc();
@@ -208,7 +241,8 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         let at = slot as isize - first as isize;
         // A slot out of view reaches the list's edge with the frame of its dot: no part of it may take a click there.
         let in_view = (0..per * place.cols as isize).contains(&at);
-        ui.set_clip_rect(if in_view { clip } else { Rect::NOTHING });
+        // Empty but finite: a menu opened from a hidden slot is placed by this.
+        ui.set_clip_rect(if in_view { clip } else { Rect::from_min_max(clip.min, clip.min - vec2(1.0, 1.0)) });
         insert_slot(app, &mut ui, track, slot, cell(at));
         let ids = [("ins", track.id.0, slot), ("ins-dot", track.id.0, slot)].map(|id| ui.scope_id().with(id));
         if let Some(id) = ui.memory(|m| m.focused()).filter(|id| ids.contains(id)) {
@@ -233,20 +267,29 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         let t = Tokens::current();
         ui.painter().rect_filled(thumb.intersect(place.bar), 1.0, t.scroll_thumb(t.strip_section, false));
     }
-    let drawn = Drawn { first, scrolls: wheel && ui.input(|i| i.modifiers.is_none()) };
+    let drawn = Drawn { first, scrolls: scrolls && ui.input(|i| i.modifiers.is_none()) };
     ui.data_mut(|d| d.insert_temp(state_id, st));
     drawn
 }
 
-/// How many steps the wheel or trackpad moved up this frame. Sideways movement, and movement with a key held (zoom, or
+/// How many steps the wheel or trackpad moved up this frame. A notch of a mouse wheel is one step, however far the
+/// system says it went: macOS speeds a wheel up to many lines or slows it to a tenth of one, and a browser sends some
+/// 100 points, without telling a wheel from a trackpad. Sideways movement, and movement with a key held (zoom, or
 /// Shift to scroll sideways), is the window's.
 fn wheel_steps(ui: &Ui) -> f32 {
+    use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit};
     ui.input(|i| {
         i.events
             .iter()
             .map(|e| match e {
-                egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.is_none() && delta.y.abs() > delta.x.abs() => {
-                    if *unit == egui::MouseWheelUnit::Point { delta.y / STEP_POINTS } else { delta.y }
+                egui::Event::MouseWheel { unit, delta, source, modifiers, .. } if modifiers.is_none() && delta.y.abs() > delta.x.abs() => {
+                    match (unit, source) {
+                        (Unit::Point, Source::Unknown) => (delta.y / STEP_POINTS).clamp(-1.0, 1.0),
+                        (Unit::Point, _) => delta.y / STEP_POINTS,
+                        (_, Source::Wheel) => delta.y.signum(),
+                        // Parts of a notch add up.
+                        _ => delta.y.clamp(-1.0, 1.0),
+                    }
                 }
                 _ => 0.0,
             })

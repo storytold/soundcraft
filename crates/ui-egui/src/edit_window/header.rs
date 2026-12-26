@@ -1098,9 +1098,7 @@ pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track
     let area = r.with_max_y((r.min.y + rows as f32 * 18.0).min(r.max.y));
     let bar = Rect::from_min_max(pos2(r.max.x - 2.5, area.min.y), pos2(r.max.x - 0.5, area.max.y));
     let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar };
-    if insert_list(app, ui, track, &place).scrolls {
-        app.edit_layout.insert_lists.push(area.intersect(ui.clip_rect()));
-    }
+    insert_list(app, ui, track, &place);
 }
 
 /// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
