@@ -1271,15 +1271,17 @@ pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
 /// The outline of a control at rest, and a slider's rail: the panel mixed toward the text just far enough to stand
 /// out (3:1) from the panels and from the control's own fill. Taken from the visuals in force, so it also fits a
 /// window that keeps SoundCraft's own colours. When custom colours leave the text too close to the panels, it mixes
-/// toward black or white instead.
+/// toward the gray that stands out most instead: black or white, or one in between where some panels are light and
+/// others dark.
 pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
     const TARGET: f32 = 3.0;
     let apart = |c: Color32| [v.panel_fill, v.window_fill, v.extreme_bg_color].into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min);
-    let mut ink = v.widgets.inactive.fg_stroke.color;
+    // See-through text shows the panel behind it.
+    let mut ink = composite(v.widgets.inactive.fg_stroke.color, v.panel_fill);
     if apart(ink) < TARGET {
-        ink = if apart(Color32::BLACK) > apart(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
+        ink = (0..=255).step_by(3).map(Color32::from_gray).max_by(|a, b| apart(*a).total_cmp(&apart(*b))).unwrap_or(ink);
     }
-    // Halve toward the least mix that reaches the target.
+    // Halve toward the least mix that reaches the target. `hi` always does, if `ink` can.
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
     for _ in 0..8 {
         let mid = (lo + hi) / 2.0;
@@ -1288,9 +1290,11 @@ pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
     v.panel_fill.lerp_to_gamma(ink, hi)
 }
 
-/// The outline of the text field or colour swatch that has the keyboard: egui's own.
+/// The outline of the text field or colour swatch that has the keyboard: egui's own colour, but wider than the
+/// outline at rest, which it would hardly differ from in Light.
 pub(crate) fn focus_edge(light: bool) -> egui::Stroke {
-    if light { egui::Visuals::light() } else { egui::Visuals::dark() }.selection.stroke
+    let own = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    egui::Stroke::new(2.0, own.selection.stroke.color)
 }
 
 /// egui's own tick box style, with an outline where egui draws none.
@@ -1345,7 +1349,7 @@ impl egui::theme::StyleProvider<TextEditStyle> for FieldStyle {
         }
         let frame = &mut style.atom_layout.frame;
         if args.state == WidgetState::Active {
-            frame.stroke = self.focus;
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(self.focus, 0.0);
         } else if frame.stroke.width == 0.0 {
             let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
             *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
@@ -2145,6 +2149,38 @@ mod tests {
             let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
             let edge = control_edge(&visuals(&t, false));
             assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+        }
+    }
+
+    /// Panels, windows and fields each have a colour of their own to pick, so one can be light and another dark: then
+    /// neither black nor white shows on all of them, but a gray in between does.
+    #[test]
+    fn a_controls_edge_stands_out_on_light_and_dark_panels_at_once() {
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        let worst = |c: Color32, on: [Color32; 3]| on.into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min);
+        let mut between = 0;
+        for on in grays().flat_map(|a| grays().flat_map(move |b| [Color32::BLACK, Color32::from_gray(60), Color32::WHITE].map(|c| [a, b, c]))) {
+            let [panel_bg, panel_bg2, slot_bg] = on;
+            if !grays().any(|c| worst(c, on) >= 3.0) {
+                continue;
+            }
+            between += usize::from(worst(Color32::BLACK, on).max(worst(Color32::WHITE, on)) < 3.0);
+            let edge = control_edge(&visuals(&Tokens { panel_bg, panel_bg2, slot_bg, ..Tokens::DARK }, false));
+            assert!(worst(edge, on) >= 3.0, "{edge:?} on {on:?}");
+        }
+        assert!(between > 0);
+    }
+
+    #[test]
+    fn a_controls_edge_stands_out_with_see_through_text() {
+        for (panel, ink) in [(255, 255), (255, 0), (205, 0), (0, 255), (44, 255)] {
+            let panel = Color32::from_gray(panel);
+            for alpha in (0..=255).step_by(15) {
+                let text = Color32::from_rgba_unmultiplied(ink, ink, ink, alpha);
+                let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
+                let edge = composite(control_edge(&visuals(&t, false)), panel);
+                assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+            }
         }
     }
 }
