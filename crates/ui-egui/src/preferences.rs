@@ -900,7 +900,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("Cancel"))).clicked() {
                 action = Some(Action::Cancel);
             }
-            if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("OK")).fill(Tokens::current().accent_dark)).clicked() {
+            if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
                 action = Some(Action::Apply);
             }
         });
@@ -1023,7 +1023,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     if out.browsing.is_some() {
         // SoundCraft gives the shared page no file service: say so rather than do nothing.
-        app.ui.status = crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned();
+        app.ui.say(crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned());
     }
     if !out.changed {
         return;
@@ -1755,6 +1755,33 @@ mod tests {
             crate::windows::recall_configuration(&mut app, &saved).unwrap();
             assert_eq!((app.ui.undo_levels, app.engine.history_limit), (expected, expected));
         }
+    }
+
+    /// The record offset calibrates the interface: recalling a layout saved before or without it
+    /// keeps the current one.
+    #[test]
+    fn configuration_recall_keeps_the_record_offset() {
+        let mut older = serde_json::to_value(crate::UiState::default()).unwrap();
+        older.as_object_mut().unwrap().remove("record_offset");
+        let saved = crate::UiState { record_offset: 64, ..crate::UiState::default() };
+        for saved in [older, serde_json::to_value(saved).unwrap()] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.record_offset = -300;
+            crate::windows::recall_configuration(&mut app, &saved).unwrap();
+            assert_eq!(app.ui.record_offset, -300);
+        }
+    }
+
+    /// `ui.set` holds the record offset to the range Setup > Playback Engine allows: a punch
+    /// waits a negative offset out, so an unbounded one would never finish.
+    #[test]
+    fn ui_set_refuses_a_record_offset_out_of_range() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        assert!(app.run("ui.set", json!({"record_offset": i64::MIN})).is_err());
+        assert!(app.run("ui.set", json!({"record_offset": crate::RECORD_OFFSET_LIMIT + 1})).is_err());
+        assert_eq!(app.ui.record_offset, 0);
+        assert!(app.run("ui.set", json!({"record_offset": -crate::RECORD_OFFSET_LIMIT})).is_ok());
+        assert_eq!(app.ui.record_offset, -crate::RECORD_OFFSET_LIMIT);
     }
 
     /// Enter belongs to the focused search field and must not apply its window.

@@ -2,7 +2,7 @@
 
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
 use crate::theme::{Tokens, bold, mono, regular};
-use crate::widgets::{acts_on_release, icon_button, key, key_fill};
+use crate::widgets::{acts_on_release, icon_button, key, key_fill, key_unfocused, show_focus};
 use crate::{SoundApp, icons};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -20,25 +20,53 @@ fn group(ui: &mut Ui, w: f32, h: f32, add: impl FnOnce(&mut Ui, Rect)) {
     add(&mut child, r);
 }
 
+/// Between the groups. Narrow: with wider gaps they do not fit a 13-inch MacBook's window (#2605).
+pub(crate) const GAP: f32 = 4.0;
+
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.toolbar_bg);
+    // How wide the rest of the toolbar was, to tell whether Input Quantize still fits beside it.
+    let others_id = ui.scope_id().with("without_input_quantize");
+    let others = ui.data(|d| d.get_temp::<f32>(others_id)).unwrap_or(f32::INFINITY);
+    let fits = crate::input_quantize::fits(ui, others, full.width());
+    // Without room it goes behind the transport: switched on, it would push Record off the window.
+    let behind = !fits && crate::input_quantize::in_use(app, ui);
+    let mut now = others;
     // craft-ui's tool bar: the toolbar role and name, and a row too long for the window scrolls under an overlay bar.
     use craft_ui::bars::{Bar, BarKind};
     use craft_ui::contract::ShowContainer as _;
     Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
-        // Narrow gaps: with wider ones the groups do not fit a 13-inch MacBook's window (#2605).
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = GAP;
+        let start = ui.cursor().min.x;
+        let mut quantize_width = 0.0;
+        let mut quantize = |app: &mut SoundApp, ui: &mut Ui| {
+            let before = ui.cursor().min.x;
+            crate::input_quantize::toolbar_group(app, ui);
+            quantize_width = ui.cursor().min.x - before;
+        };
         edit_modes(app, ui);
         zoom_group(app, ui);
         tools(app, ui);
         counters(app, ui);
         grid_nudge(app, ui);
+        if fits {
+            quantize(app, ui);
+        }
         transport(app, ui);
+        if behind {
+            quantize(app, ui);
+        }
         tempo_meter(app, ui);
         output_meter(app, ui);
+        // Without the gap behind the last group, and with the 12 the bar's padding at both ends takes.
+        now = ui.cursor().min.x - start - quantize_width - GAP + 12.0;
     });
+    if (now - others).abs() > 0.5 || !others.is_finite() {
+        ui.data_mut(|d| d.insert_temp(others_id, now));
+        ui.ctx().request_repaint();
+    }
 }
 
 struct ModeCellState {
@@ -62,7 +90,7 @@ fn edit_mode_tooltip(m: EditMode, locked: bool, cmd: &str, fkey: &str) -> String
 fn draw_mode_cell(p: &egui::Painter, cell: Rect, resp: &egui::Response, t: &Tokens, m: EditMode, state: &ModeCellState, label: &str) {
     let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
     // `on` means `cur == m`, or Grid showing Relative Grid: the active colour is always cur's.
-    key(p, cell, resp, if on { t.edit_mode_on(state.cur) } else { t.mode_off });
+    key_unfocused(p, cell, resp, if on { t.edit_mode_on(state.cur) } else { t.mode_off });
     let fg = if on { t.mode_on_text } else { t.mode_off_text };
     if m == EditMode::Grid && state.snap {
         // The Snap to Grid outline wears the Grid colour, so it never reads as the green of Slip.
@@ -75,6 +103,8 @@ fn draw_mode_cell(p: &egui::Painter, cell: Rect, resp: &egui::Response, t: &Toke
         let txt = if m == EditMode::Grid && state.cur == EditMode::GridRelative { "REL GRID" } else { label };
         p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(txt), bold(10.5), fg);
     }
+    // Last, over the Snap to Grid outline.
+    show_focus(p, cell, resp);
 }
 
 /// The Shuffle, Spot, Slip and Grid mode selector with its keyboard hints and relative-grid state.
@@ -215,6 +245,8 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             let bracket = Rect::from_min_max(pos2(bx0 - 2.0, r.min.y + 1.0), pos2(bx1 + 2.0, r.min.y + 5.0));
             let resp = ui.interact(bracket.expand2(vec2(0.0, 2.0)), ui.scope_id().with("smart"), Sense::click());
             ui.painter().rect_filled(bracket, 1.0, if cur == Tool::Smart { t.accent } else { t.tool_bracket_off });
+            // All four sides of it: the toolbar cuts off what sticks out at the top.
+            show_focus(ui.painter(), resp.rect.intersect(ui.clip_rect()), &resp);
             if resp.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
                 let _ = app.run("edit.tool", json!({"tool": "smart"}));
             }
@@ -279,6 +311,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().text(pos2(main_r.max.x - 18.0, main_r.center().y), Align2::RIGHT_CENTER, txt, mono(26.0), t.counter_text);
     let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
     icons::draw(ui.painter(), Rect::from_center_size(pos2(main_r.max.x - 9.0, main_r.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
+    show_focus(ui.painter(), main_r, &resp);
     format_menu(app, &resp, main_fmt, "view.main_counter");
     // Start / End / Length.
     let s = app.engine.session();
@@ -300,6 +333,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
     let sub_r = Rect::from_min_max(pos2(r.min.x + 6.0, r.max.y - 20.0), pos2(r.min.x + 164.0, r.max.y - 2.0));
     let sub_resp = ui.interact(sub_r, ui.scope_id().with("sub_counter"), Sense::click());
     icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 158.0, y), vec2(8.0, 8.0)), "triangle_down", t.text_dim);
+    show_focus(ui.painter(), sub_r, &sub_resp);
     format_menu(app, &sub_resp, sub_fmt, "view.sub_counter");
     let st = if app.engine.is_dirty() { "modified" } else { "saved" };
     let dev = app.player().map_or("no audio engine", |p| if p.silent { "silent clock" } else { "audio on" });
@@ -325,7 +359,7 @@ fn clear_solos_key(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let resp = ui.interact(r, ui.scope_id().with("clear_solos"), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, name));
     let (fill, ink) = solo_key_colours(&t, lit, resp.hovered());
-    key(ui.painter(), r, &resp, fill);
+    key_unfocused(ui.painter(), r, &resp, fill);
     ui.painter().text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, "S", bold(11.0), ink);
     // Not colour alone: a lit key also underlines its letter.
     if let Some(bar) = solo_key_cue(r, lit) {
@@ -390,6 +424,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
     }
     ui.painter().text(pos2(gr.max.x - 14.0, gr.center().y), Align2::RIGHT_CENTER, crate::localization::text(&grid_label), mono(11.0), t.counter_text);
     let gresp = ui.interact(gr, ui.scope_id().with("grid_value"), Sense::click());
+    show_focus(ui.painter(), gr, &gresp);
     value_menu(app, &gresp, "view.grid", grid, grid_follow, clips_markers, true);
     ui.painter().text(pos2(r.min.x + 10.0, r.min.y + 44.0), Align2::LEFT_CENTER, crate::localization::text("Nudge"), regular(11.0), t.counter_label);
     let nr = Rect::from_min_max(pos2(r.min.x + 60.0, r.min.y + 34.0), pos2(r.max.x - 4.0, r.min.y + 54.0));
@@ -402,6 +437,7 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
         t.counter_text,
     );
     let nresp = ui.interact(nr, ui.scope_id().with("nudge_value"), Sense::click());
+    show_focus(ui.painter(), nr, &nresp);
     value_menu(app, &nresp, "view.nudge", nudge, nudge_follow, false, false);
     for rr in [gr, nr] {
         icons::draw(ui.painter(), Rect::from_center_size(pos2(rr.max.x - 6.0, rr.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
@@ -662,7 +698,7 @@ pub(crate) fn play_button(app: &mut SoundApp, ui: &mut Ui, size: egui::Vec2) {
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let name = crate::localization::text(if looped { "Play (Loop Playback)" } else { "Play" });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), playing, name));
-    key(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
+    key_unfocused(ui.painter(), r, &resp, if playing { Color32::from_rgb(40, 90, 50) } else { key_fill(&resp) });
     let ink = if playing { Color32::from_rgb(120, 255, 140) } else { t.counter_text };
     if looped {
         icons::draw(ui.painter(), r, "loop", ink);
@@ -819,7 +855,9 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     tap_key(app, ui, Rect::from_min_size(pos2(r.min.x + 76.0, r.min.y + 25.0), vec2(28.0, 13.0)));
     let clk = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 40.0), vec2(18.0, 18.0));
     icons::draw(ui.painter(), clk, "click", if click { t.counter_text } else { t.text_dim });
-    if ui.interact(clk.expand(NEAR), ui.scope_id().with("click"), Sense::click()).on_hover_text(crate::localization::text("Click")).clicked() {
+    let resp = ui.interact(clk.expand(NEAR), ui.scope_id().with("click"), Sense::click());
+    show_focus(ui.painter(), clk.expand(1.0), &resp);
+    if resp.on_hover_text(crate::localization::text("Click")).clicked() {
         let _ = app.run("options.click", json!({}));
     }
 }
@@ -864,7 +902,7 @@ fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     // Not further down: the tempo field starts right below, and a press there is no tap.
     let hit = Rect::from_min_max(rect.min - vec2(NEAR, 3.0), rect.max + vec2(NEAR, 0.0));
     let resp = ui.interact(hit, ui.scope_id().with("tap_tempo"), Sense::click());
-    key(ui.painter(), rect, &resp, t.counter_off);
+    key_unfocused(ui.painter(), rect, &resp, t.counter_off);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::localization::text("Tap"), bold(10.0), t.mode_off_text);
     // Keyboard users see which control Enter will activate, as on the other toolbar keys.
     if resp.has_focus() {

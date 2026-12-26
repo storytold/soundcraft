@@ -437,8 +437,8 @@ impl Tokens {
         border_light: Color32::from_rgb(64, 64, 66),
         edge_light: Color32::from_rgba_premultiplied(20, 20, 20, 20),
         text: Color32::from_rgb(214, 214, 214),
-        text_dim: Color32::from_rgb(150, 150, 152),
-        text_dark: Color32::from_rgb(16, 16, 16),
+        text_dim: Color32::from_rgb(178, 178, 180),
+        text_dark: Color32::from_rgb(8, 8, 8),
         header_text: Color32::from_rgb(196, 196, 198),
         counter_bg: Color32::from_rgb(4, 4, 4),
         counter_text: Color32::from_rgb(104, 220, 120),
@@ -458,7 +458,7 @@ impl Tokens {
         ruler_label_bg: Color32::from_rgb(40, 40, 41),
         ruler_text: Color32::from_rgb(178, 178, 180),
         ruler_tick: Color32::from_rgb(96, 96, 98),
-        tempo_ruler: Color32::from_rgb(52, 128, 88),
+        tempo_ruler: Color32::from_rgb(46, 116, 78),
         meter_ruler: Color32::from_rgb(44, 108, 140),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         playlist_bg: Color32::from_rgb(36, 36, 37),
@@ -475,10 +475,10 @@ impl Tokens {
         mute: Color32::from_rgb(232, 148, 40),
         rec: Color32::from_rgb(214, 52, 46),
         input: Color32::from_rgb(70, 170, 90),
-        auto_read: Color32::from_rgb(96, 200, 110),
-        auto_write: Color32::from_rgb(220, 70, 60),
+        auto_read: Color32::from_rgb(136, 226, 150),
+        auto_write: Color32::from_rgb(255, 150, 138),
         auto_touch: Color32::from_rgb(230, 170, 50),
-        auto_latch: Color32::from_rgb(160, 120, 220),
+        auto_latch: Color32::from_rgb(190, 160, 242),
         meter_green: Color32::from_rgb(60, 200, 80),
         meter_yellow: Color32::from_rgb(230, 210, 60),
         meter_red: Color32::from_rgb(230, 50, 40),
@@ -516,7 +516,7 @@ impl Tokens {
         section_label: Color32::from_rgb(200, 200, 200),
         slot_well: Color32::from_rgb(43, 43, 43),
         slot_empty: Color32::from_rgb(39, 39, 39),
-        slot_face: [Color32::from_rgb(92, 92, 92), Color32::from_rgb(75, 75, 75)],
+        slot_face: [Color32::from_rgb(74, 74, 74), Color32::from_rgb(58, 58, 58)],
         slot_pre_fader: Color32::from_rgb(132, 190, 231),
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
         slot_mark: Color32::from_rgb(159, 159, 159),
@@ -559,9 +559,9 @@ impl Tokens {
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
         on_selection: Color32::from_rgb(255, 255, 255),
-        mode_on: Color32::from_rgb(75, 158, 88),
+        mode_on: Color32::from_rgb(48, 128, 64),
         mode_on_text: Color32::from_rgb(255, 255, 255),
-        mode_off_text: Color32::from_rgb(38, 106, 52),
+        mode_off_text: Color32::from_rgb(20, 84, 34),
         button: Color32::from_rgb(214, 216, 220),
         button_hi: Color32::from_rgb(200, 203, 208),
         button_border: Color32::from_rgb(108, 111, 117),
@@ -588,10 +588,10 @@ impl Tokens {
         mute: Color32::from_rgb(194, 106, 22),
         rec: Color32::from_rgb(190, 42, 38),
         input: Color32::from_rgb(45, 126, 64),
-        auto_read: Color32::from_rgb(52, 142, 68),
-        auto_write: Color32::from_rgb(190, 50, 45),
-        auto_touch: Color32::from_rgb(180, 122, 24),
-        auto_latch: Color32::from_rgb(118, 80, 170),
+        auto_read: Color32::from_rgb(16, 92, 34),
+        auto_write: Color32::from_rgb(160, 30, 26),
+        auto_touch: Color32::from_rgb(116, 72, 0),
+        auto_latch: Color32::from_rgb(98, 62, 150),
         meter_green: Color32::from_rgb(36, 160, 58),
         meter_yellow: Color32::from_rgb(190, 162, 20),
         meter_red: Color32::from_rgb(195, 42, 35),
@@ -1016,6 +1016,11 @@ fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
     v.faint_bg_color = t.panel_bg2;
     v.selection.bg_fill = t.accent;
     v.selection.stroke.color = t.on_selection;
+    v.weak_text_color = Some(t.text_dim);
+    if light {
+        // egui's own light blue is made for a white page.
+        v.hyperlink_color = t.accent_dark;
+    }
     v.widgets.inactive.weak_bg_fill = t.button;
     v.widgets.inactive.bg_fill = t.button;
     v.widgets.hovered.weak_bg_fill = t.button_hi;
@@ -1642,6 +1647,50 @@ mod tests {
         apply(&egui::Context::default(), false);
     }
 
+    /// The button that carries out a dialog: its label on the accent.
+    #[test]
+    fn a_dialogs_ok_reads_on_its_fill() {
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            let shapes = painted(light, |ui| {
+                ui.add(crate::widgets::primary_button("OK"));
+            });
+            let text =
+                shapes.iter().find_map(|s| if let egui::Shape::Text(t) = s { t.galley.job.sections.first().map(|s| s.format.color) } else { None });
+            let ratio = contrast_ratio(text.expect("the button's text"), Tokens::current().accent);
+            assert!(ratio >= 4.5, "light {light}: {ratio:.2}");
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    /// Text and the faces SoundCraft paints under it, in both palettes. A face with light from above is measured at
+    /// its middle, where the text sits.
+    #[test]
+    fn small_text_reads_on_the_faces_it_is_painted_on() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let slot = t.slot_face[0].lerp_to_gamma(t.slot_face[1], 0.5);
+            let mut pairs = vec![
+                ("dimmed text on a panel", t.text_dim, t.panel_bg2),
+                ("dimmed text on a selected strip", t.text_dim, t.strip_selected),
+                ("dimmed text on a selector", t.text_dim, slot),
+                ("an active counter key", t.mode_on_text, t.mode_on),
+                ("an idle counter key", t.mode_off_text, t.counter_off),
+                ("the tempo ruler", t.marker_text, t.tempo_ruler),
+                ("the meter ruler", t.marker_text, t.meter_ruler),
+            ];
+            for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
+                pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
+            }
+            for lit in [t.solo, t.mute, t.input, t.accent] {
+                pairs.push(("a lit key", t.text_on(lit), lit));
+            }
+            for (what, ink, fill) in pairs {
+                let ratio = contrast_ratio(ink, fill);
+                assert!(ratio >= 4.5, "{name}, {what}: {ink:?} on {fill:?} is {ratio:.2}");
+            }
+        }
+    }
+
     #[test]
     fn text_on_a_custom_accent_reads() {
         for (mode, own) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
@@ -1667,6 +1716,30 @@ mod tests {
             let ratio = contrast_ratio(t.on_selection, composite(t.accent, t.panel_bg));
             assert!(ratio >= 4.5, "{mode:?} {accent}: {ratio:.2} to 1");
         }
+    }
+
+    /// A lit "a-z" or "PRE" key is filled with the accent, and a see-through one shows the panel behind it.
+    #[test]
+    fn a_lit_keys_letters_read_on_a_translucent_accent() {
+        let _palette = lock_test_palette();
+        for (light, mode) in [(false, Mode::Dark), (true, Mode::Light)] {
+            for accent in ["#3e74b440", "#3e74b480", "#fadc3c80", "#000000a0", "#ffffff60"] {
+                let mut look = crate::look::CustomLook::default();
+                look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+                set_custom_look(&look);
+                let shapes = painted(light, |ui| {
+                    crate::widgets::text_toggle(ui, egui::vec2(24.0, 16.0), "a-z", true, Tokens::current().accent, "Focus");
+                });
+                let t = Tokens::current();
+                let ink = shapes.iter().find_map(|s| if let egui::Shape::Text(s) = s { Some(s.fallback_color) } else { None });
+                let fill = composite(t.accent, t.panel_bg);
+                let ratio = contrast_ratio(ink.expect("the key's letters"), fill);
+                let best = [t.text, t.text_dark, t.mode_on_text].map(|c| contrast_ratio(c, fill)).into_iter().fold(0.0, f32::max);
+                set_custom_look(&crate::look::CustomLook::default());
+                assert!(ratio >= best, "{mode:?} {accent}: {ratio:.2} to 1, and {best:.2} is possible");
+            }
+        }
+        apply(&egui::Context::default(), false);
     }
 
     /// Selected rows in a window show the accent over the window's fill, not the panel's. With the two far apart no ink
