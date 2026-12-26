@@ -2,12 +2,12 @@ use super::{SoundApp, json, sampler_window};
 
 #[derive(Default)]
 pub(crate) struct HeldPress {
-    /// The press that egui holds: where it went down, and the finger that did it.
-    press: Option<(egui::Pos2, Option<egui::TouchId>)>,
+    /// The press that egui holds, or that a pinch took back while its finger rests: where it went down, and that finger.
+    pub(crate) press: Option<(egui::Pos2, Option<egui::TouchId>)>,
     /// What egui held after the window's last pass.
     held: Option<Held>,
-    /// The input since the system took that finger back. It waits until egui holds nothing.
-    waiting: Option<Vec<egui::Event>>,
+    /// The input since that finger was taken back, by the system or to zoom. It waits until egui holds nothing.
+    pub(crate) waiting: Option<Vec<egui::Event>>,
 }
 
 struct Held {
@@ -191,7 +191,7 @@ impl HeldPress {
                 // With the next finger's touch a browser repeats the first one's press.
                 Event::PointerButton { button: Primary, pressed: true, pos, .. }
                     if at.is_none_or(|at| {
-                        held.as_ref().is_some_and(|held| held.free)
+                        held.as_ref().is_none_or(|held| held.free)
                             && at.distance(pos) >= 2.0
                             && !matches!(coming.peek(), Some(Event::Touch { phase: TouchPhase::Start, .. }))
                     }) =>

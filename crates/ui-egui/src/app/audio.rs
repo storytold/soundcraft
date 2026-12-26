@@ -472,7 +472,14 @@ impl SoundApp {
         // Auditions that changed with the session (an insert moved while auditioned) go in the
         // same message, so playback never pairs the new session with the old slots.
         let auditions = self.audition_changes();
-        self.player.as_ref().is_some_and(|p| p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions))
+        self.player.as_ref().is_some_and(|p| {
+            // A command during playback can put audio not read from disk yet under the playhead: a
+            // new render, one Redo or unmuting brings back, or the copies Save As plays from.
+            if self.engine.transport.playing {
+                soundcraft_mix::prime_streams(self.engine.session(), self.engine.transport.position, self.play_loop.map(|l| l.start));
+            }
+            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions)
+        })
     }
 
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,

@@ -195,6 +195,14 @@ track) brings the track to the top of the Edit window and the left of the Mix wi
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown. With `"reveal":true`, a hidden track, or one in a closed folder, is
 shown first (`track.reveal`), as the Groups list's Tracks submenu does.
 
+`view.mix_find {"text":"pad, keys"}` keeps only the Mix window strips whose names contain one of the
+words between the commas; `null` or an empty text ends it, and without `text` the Find strips field in
+the Mix window's TRACKS heading takes the keyboard. `view.mix_spill {"track":"Drums"}` keeps a folder, VCA or aux strip with the tracks that go
+into it and the master (without `track`, the first selected track); `{"track":null}` ends it. Both
+reach into closed folders but not hidden tracks, work together, and change only what the Mix window shows: they
+are not saved, and opening another session ends them. Both bring up the Tracks panel, whose heading says what is
+kept; closing it shows every strip again.
+
 `meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
 master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
 `max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
