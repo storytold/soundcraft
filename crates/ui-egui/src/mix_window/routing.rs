@@ -238,7 +238,7 @@ fn same_inputs(a: &str, b: &str, width: usize) -> bool {
 }
 
 /// Input or output menu: no route and buses on both, plus the hardware inputs, or the output paths in I/O Setup and
-/// the Track submenu. `channels` is the device's input count (0 when unknown). Its search field takes typing at once
+/// the Track submenu (not on a Master fader, whose output can't go to a track). `channels` is the device's input count (0 when unknown). Its search field takes typing at once
 /// and finds any of them, not just the buses: the tracks an output can go into show as "Track: name" rows.
 fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channels: usize) {
     let hint = crate::localization::text(if input { "Search inputs…" } else { "Search outputs…" });
@@ -271,6 +271,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     } else {
         fixed.extend(output_path_choices(app));
     }
+    let to_tracks = !input && app.engine.session().track(id).is_some_and(|track| soundcraft_engine::cmd::output_routes_to_track(track.kind));
     let (used_paths, used_busses) = used_by_others(app.engine.session(), id, input);
     // A row of several inputs is used when another track has any of them.
     let path_used = |value: &str| {
@@ -285,10 +286,10 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         let visible: Vec<(&String, &String, bool)> =
             fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
         // The tracks the output can go into through a bus, found by name like the rest.
-        let tracks: Vec<(TrackId, String)> = if input {
-            Vec::new()
-        } else {
+        let tracks: Vec<(TrackId, String)> = if to_tracks {
             track_destinations(app.engine.session(), id).into_iter().filter(|(_, name)| search.matches(name)).collect()
+        } else {
+            Vec::new()
         };
         let track_label = crate::localization::text("Track");
         let rows = visible.len() + tracks.len();
@@ -372,7 +373,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         ui.close();
         return;
     }
-    if !input && let Some(destination) = track_submenu(app, ui, id) {
+    if to_tracks && let Some(destination) = track_submenu(app, ui, id) {
         assign_to_track(app, ui, id, destination);
         ui.close();
     }

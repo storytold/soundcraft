@@ -3050,7 +3050,7 @@ pub(crate) use linked_moves::LinkedMoves;
 mod send_transfer;
 
 mod route_to_track;
-pub use route_to_track::{route_to_track_destinations, route_to_track_refusal};
+pub use route_to_track::{output_routes_to_track, route_to_track_destinations, route_to_track_refusal};
 
 #[cfg(test)]
 mod tests;
