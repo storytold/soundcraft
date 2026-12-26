@@ -1186,7 +1186,11 @@ impl SoundApp {
         let playing = self.is_playing();
         let may_write =
             playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
-        self.engine.hold_merge(may_write.then_some(PASS));
+        if !may_write {
+            self.engine.hold_merge(None);
+        }
+        // Already playing when a fader is taken: the move that starts the writing is part of the pass.
+        let running = may_write && !self.write_pass.levels.is_empty();
         if !self.pointer_down {
             self.write_pass.held_over_wrap = false;
         }
@@ -1215,6 +1219,14 @@ impl SoundApp {
         }
         let points = self.pass_points();
         self.write_pass.wrote |= !points.is_empty();
+        // Until something is written, each edit made meanwhile is an undo step of its own.
+        if may_write && !points.is_empty() {
+            if running && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+                self.engine.hold_merge_from_gesture(PASS);
+            } else {
+                self.engine.hold_merge(Some(PASS));
+            }
+        }
         if playing {
             self.release_lanes(&points, pos, from);
         }
