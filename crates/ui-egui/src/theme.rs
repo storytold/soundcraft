@@ -1487,7 +1487,7 @@ fn seen(v: &egui::Visuals, own: egui::Stroke) -> egui::Stroke {
     if edge_contrast(v, own.color) >= EDGE_CONTRAST {
         return own;
     }
-    let text = v.widgets.inactive.fg_stroke.color;
+    let text = composite(v.widgets.inactive.fg_stroke.color, v.panel_fill);
     egui::Stroke::new(own.width, if edge_contrast(v, text) >= EDGE_CONTRAST { text } else { control_edge(v) })
 }
 
@@ -2652,6 +2652,19 @@ mod tests {
         }
         apply(&egui::Context::default(), false);
         assert!(faint.is_empty(), "{faint:?}");
+    }
+
+    #[test]
+    fn an_outline_in_use_stands_out_with_see_through_text() {
+        for (panel, ink) in [(255, 255), (205, 0), (90, 255)] {
+            let panel = Color32::from_gray(panel);
+            for alpha in (0..=255).step_by(15) {
+                let text = Color32::from_rgba_unmultiplied(ink, ink, ink, alpha);
+                let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
+                let edge = composite(seen(&visuals(&t, false), egui::Stroke::new(1.0, panel)).color, panel);
+                assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+            }
+        }
     }
 
     /// SoundCraft's own colours keep the colours of egui's outlines.
