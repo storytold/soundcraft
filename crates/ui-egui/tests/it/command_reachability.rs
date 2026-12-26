@@ -140,6 +140,18 @@ fn every_ruler_can_be_shown_and_hidden_from_the_view_menu() {
 }
 
 #[test]
+fn get_info_opens_the_session_info_window() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, soundcraft_ui_egui::Services::default());
+    let path = "File > Get Info...";
+    let id = menus::command_for_path(path, &menus::ui_aliases()).unwrap();
+    menus::invoke_menu(&mut app, &id, path);
+    assert!(app.ui.show_session_info);
+    app.ui.show_session_info = false;
+    assert!(menus::invoke_shortcut_dialog(&mut app, &id), "a key given to it does the same");
+    assert!(app.ui.show_session_info);
+}
+
+#[test]
 fn new_midi_clip_is_in_the_clip_menu() {
     let extra = menus::ui_aliases();
     assert_eq!(catalog::implemented_by("Clip > New MIDI Clip", &extra).as_deref(), Some("midi.new_clip"));

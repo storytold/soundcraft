@@ -4,9 +4,10 @@ use super::instance::Instance;
 use super::run_loop;
 use super::sizer::{ViewSizer, rect_size};
 use super::{
-    Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
-    STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
+    Arc, AtomicU32, Class, ComPtr, ComWrapper, IAudioProcessorTrait, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex,
+    Ordering, PoisonError, STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
+use soundcraft_dsp::plugin_activity::{Action, note};
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
 
@@ -130,6 +131,9 @@ pub(super) struct EditorInner {
     pub(super) component: Option<ComPtr<sv::IComponent>>,
     /// `None` once the instance is gone, or without an edit controller.
     pub(super) controller: Option<ComPtr<sv::IEditController>>,
+    /// `None` while the plugin isn't set up (its latency means nothing then), and once the
+    /// instance is gone.
+    pub(super) processor: Option<ComPtr<sv::IAudioProcessor>>,
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
@@ -139,13 +143,15 @@ pub(super) struct EditorInner {
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
     /// torn down once that call returns (by the next `idle`).
     pub(super) closing: bool,
+    /// The plugin's name, for the note that its view is being taken away.
+    pub(super) title: String,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
 /// the audio thread while the editor (the edit controller's `IPlugView`) is driven and the state
 /// read from the main thread, which is VST3's own threading model (controller, views and
 /// `getState` on the UI thread). All such calls happen under this lock, and the instance closes
-/// the view and drops the component and controller references under the same lock before it
+/// the view and drops its references to the plugin under the same lock before it
 /// terminates, so a handle never calls into a dead plugin.
 #[derive(Default)]
 pub(crate) struct EditorLink {
@@ -216,6 +222,7 @@ impl EditorLink {
         }
         let platform = window::PLATFORM_TYPE.ok_or_else(|| "VST3 editors are not hosted on this platform yet".to_string())?;
         let mut g = self.lock();
+        g.title = title.to_owned();
         if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
             if let Some(w) = &g.window {
                 w.raise();
@@ -298,6 +305,7 @@ impl EditorLink {
     }
 
     fn teardown(g: &mut EditorInner) {
+        let _activity = g.view.is_some().then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the view once it is being removed.
         if let Some(f) = &g.frame {
@@ -396,15 +404,38 @@ impl EditorLink {
         let mut g = self.lock();
         if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);
-        } else {
-            // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
-            // the transport keeps the queue busy (#1447)
-            if let Some(w) = &g.window {
-                w.service();
-            }
-            if let Some(f) = &g.frame {
-                f.dispatch();
-            }
+        } else if let Some(f) = &g.frame {
+            f.dispatch();
+        }
+    }
+
+    /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
+    /// keeps the message queue busy (#1447). Main thread only.
+    pub fn service_window(&self) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.service();
+        }
+    }
+
+    /// Gives the handles the processor of a plugin that is set up, or takes it back.
+    pub(super) fn set_processor(&self, p: Option<ComPtr<sv::IAudioProcessor>>) {
+        self.lock().processor = p;
+    }
+
+    /// Asks a plugin that is set up for its latency, which the API allows on the main thread while
+    /// the plugin processes. Does nothing on another thread, or once the plugin is gone.
+    pub fn refresh_latency(&self, latency: &AtomicU32) {
+        if !window::on_main_thread() {
+            return;
+        }
+        // Stored under the lock, so an answer from before a new setup can't replace the one after.
+        let g = self.lock();
+        if let Some(p) = &g.processor {
+            // SAFETY: valid processor, set up; the lock keeps it from being deactivated or terminated.
+            latency.store(unsafe { p.getLatencySamples() }, Ordering::Relaxed);
         }
     }
 
@@ -527,6 +558,7 @@ impl EditorLink {
         let wait = made_on_ui || open;
         if wait {
             g.component = None;
+            g.processor = None;
             g.controller = None;
             g.closing = open;
             if let Some(f) = &g.frame {
@@ -573,6 +605,7 @@ impl EditorLink {
             }
         }
         g.component = None;
+        g.processor = None;
         g.controller = None;
         drop(g);
         // Not under the link's lock: a user resize on the main thread holds the view's lock while
