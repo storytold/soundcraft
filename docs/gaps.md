@@ -308,7 +308,8 @@ cannot be hosted (#109): Avid's AAX SDK licence and PACE signing; owner decision
 on Windows and macOS on `main`, and on pull requests that change the plugin hosts, playback, the
 app's start-up code or the build setup. On pull requests, `freebsd.yml` and `windows-arm64.yml` run only for
 packaging and workflow files. Windows and Linux have startup and rendering reports (#41, #45, #107,
-#142). ≈ 20–40 h (runtime smoke tests on three OSes).
+#142). `smoke.yml` starts a release build on Linux, Windows and macOS every night, and checks that it
+draws and bounces the demo song. ≈ 20–40 h (mostly the Windows and macOS tests on every pull request).
 
 ### G-15. Elastic Audio depth
 
