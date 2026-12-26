@@ -126,6 +126,7 @@ impl SoundApp {
             ctx.input_mut(|i| i.pointer = Default::default());
             ctx.stop_dragging();
             // The mouse can drag something in the main window meanwhile.
+            self.pointer_down = ctx.input_for(egui::ViewportId::ROOT, |i| i.pointer.any_down());
             if !self.pointer_down {
                 egui::DragAndDrop::clear_payload(ctx);
             }
