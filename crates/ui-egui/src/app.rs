@@ -17,6 +17,7 @@ mod playback;
 mod plugins;
 
 pub(crate) use audio::{LowLatency, SignalWatch};
+pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
@@ -52,11 +53,16 @@ impl SoundApp {
             punch: None,
             selection_cued: false,
             record_selection: None,
+            midi_punch: None,
+            pass_moved: false,
+            pass_ended: false,
+            play_end: None,
             punch_reached: false,
             recorder_failed: false,
             low_latency_said: None,
             stop_note: Vec::new(),
             output_wait_said: false,
+            audio_problem: None,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
             signal: Default::default(),
@@ -69,12 +75,14 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            take_tail: None,
             take_unread: false,
             take_notice: None,
             take_just_ended: false,
             take_unsaved: false,
             ui: UiState::default(),
             document_command_status: None,
+            copy_to_send_status: None,
             save_note: None,
             audio_health_report: None,
             services,
@@ -87,11 +95,13 @@ impl SoundApp {
             plugin_crash_notices: Vec::new(),
             open_after_crash_notice: Vec::new(),
             panic_rev: 0,
+            autosave_failure_heard: false,
             preset_dir: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
             plugin_manager: crate::plugin_manager::PluginManager::default(),
             plugin_browser: crate::plugin_browser::PluginBrowser::default(),
+            workspace: Default::default(),
             plugin_slot: crate::plugin_slot::SlotPanel::default(),
             aaf_import: aaf_import::ImportState::default(),
             updates_rt: updates_ui::Runtime::default(),
@@ -99,17 +109,20 @@ impl SoundApp {
             main_meter: MeterDisplay::default(),
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
-            stopped_volume_overrides: HashSet::new(),
+            stopped_volume_overrides: Default::default(),
+            stopped_send_overrides: Default::default(),
+            carried: std::collections::HashMap::new(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),
             extra: extra_windows::ExtraState::default(),
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
-            focus_mix: false,
+            forward: None,
             text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),
+            song_start_warning_doc: None,
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
             synthetic: Vec::new(),
@@ -174,12 +187,13 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            take_at_quit: false,
             quit_keeps_work: false,
             bounce_close_pending: false,
             bounce_close_decided: false,
             arrange_request: false,
             write_start: 0,
-            touched: std::collections::HashSet::new(),
+            touched: HashSet::new(),
             keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
@@ -217,6 +231,8 @@ impl SoundApp {
             captured_generation_for_test: None,
             #[cfg(test)]
             synthetic_applied_batches: 0,
+            #[cfg(test)]
+            take_finished_at_speed: None,
         };
         // Loading a hosted plugin to read parameter text would stall the window: the app reads
         // text only through the running instance.
@@ -261,6 +277,7 @@ impl SoundApp {
     /// in the session it is given.
     pub fn set_player(&mut self, player: Option<Player>) {
         self.retire_player();
+        self.audio_problem = None;
         self.player = None;
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
@@ -312,6 +329,10 @@ impl SoundApp {
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // Saved preferences are read as they are: a record offset out of range would place every
+        // take that far off, and a punch would wait that long for it.
+        self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
+        self.follow_record_offset();
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
@@ -332,7 +353,11 @@ impl SoundApp {
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
         // or hold a transient fader gesture (loss of visibility cancels a Touch drag by design).
         // `ui` (the known UI phase) caches this pass's real state for the next `logic` call.
-        let hidden = !ctx.input(|i| i.viewport().visible()).unwrap_or(true);
+        // Behind a separate Mix window that can be seen, the main window still gets its UI passes: Mix is drawn in them.
+        let mix_seen = |i: &egui::InputState| {
+            self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
+        };
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
@@ -392,11 +417,20 @@ impl SoundApp {
                 self.end_idle_merge();
             }
         }
+        // A punch's tail ends on a frame of its own: the input took in all the punch needs.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         self.watch_output();
         self.watch_input();
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
+        // idle or hidden window would finish the take only at the next idle tick, up to a second on.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.update_player_session();
@@ -543,20 +577,7 @@ impl SoundApp {
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
         self.pointer_down = ctx.input(|i| i.pointer.any_down());
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
-        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
-        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
-        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
-        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
-        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
-        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
-        // step ends before them, and theirs stays open for what is typed next.
-        let typed_after = drag_over && ctx.input(typed_after_release);
-        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
-        // its own step at its release, after writing what the pointer crossed before it.
-        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
-            self.end_idle_merge();
-        }
-        if drag_over && !typed_after {
+        if self.end_step_at_new_gesture(&ctx) {
             self.wants_keyboard = false;
         }
         // The integration creates this Ui before logic resolves the current frame's palette.
@@ -588,6 +609,8 @@ impl SoundApp {
         crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
+            ctx.input(|i| self.edit_layout.release_presses(i));
+            edit_window::show_stopped(self, ui);
             self.edit_layout.cancel_middle_pan();
             // An Edit window drag let go here has nowhere to land. One still held goes on when that window is back.
             let let_go = !self.pointer_down || ctx.input(starts_gesture);
@@ -599,10 +622,12 @@ impl SoundApp {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
         }
-        status_live_region(ui, &self.ui, false);
+        // Here as well as after the last window: one that fails in every pass ends the pass before that.
+        status_live_region(ui, &mut self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
+        let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
         let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
@@ -610,7 +635,7 @@ impl SoundApp {
         video_window::show(self, &ctx);
         ops_windows::show(self, &ctx);
         extra_windows::show(self, &ctx);
-        plugin_crash::show(self, &ctx);
+        plugin_crash::show(self, &ctx, over_notice);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);
@@ -628,6 +653,8 @@ impl SoundApp {
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
         shortcuts::run_after_panels(self, &ctx);
+        // After everything that can say something, dropped files too: the next message can't take its place unheard.
+        status_live_region(ui, &mut self.ui, false);
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
         crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
@@ -745,12 +772,32 @@ impl SoundApp {
             }
         }
     }
+
+    /// Ends the open undo step when this pass of a window (the main one or the separate Mix window, each with a pointer
+    /// of its own) starts another one, before its widgets run. Returns whether a drag ended in this pass and nothing was
+    /// typed after it.
+    pub(crate) fn end_step_at_new_gesture(&mut self, ctx: &egui::Context) -> bool {
+        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
+        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
+        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
+        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
+        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
+        // step ends before them, and theirs stays open for what is typed next.
+        let typed_after = drag_over && ctx.input(typed_after_release);
+        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
+        // its own step at its release, after writing what the pointer crossed before it.
+        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
+            self.end_idle_merge();
+        }
+        drag_over && !typed_after
+    }
 }
 
 /// Whether this pass presses a mouse button with no other one down, which starts a new gesture, also when the last one
 /// was let go in this same pass. The framework lets one press into a pass, as its last pointer event, so the buttons
 /// down now are those down at the press.
-fn starts_gesture(input: &egui::InputState) -> bool {
+pub(crate) fn starts_gesture(input: &egui::InputState) -> bool {
     use egui::PointerButton as Button;
     let alone = |pressed: Button| {
         let all = [Button::Primary, Button::Secondary, Button::Middle, Button::Extra1, Button::Extra2];
@@ -777,23 +824,32 @@ fn typed_after_release(input: &egui::InputState) -> bool {
 /// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
 /// its own window, only one window publishes it, the Mix window while it has focus and the main
 /// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.
-pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separate_mix: bool) {
-    let announcement = &state.announcement;
-    if announcement.is_empty() || state.status != *announcement {
-        return;
-    }
+/// An announcement of `UiState::say_for_sure` is published the same way, for a while after the status line moved on.
+pub(crate) fn status_live_region(ui: &egui::Ui, state: &mut crate::UiState, in_separate_mix: bool) {
     if state.mix_separate {
         let mix_focused = ui.ctx().input_for(crate::mix_window::separate_viewport(), |i| i.viewport().focused) == Some(true);
         if in_separate_mix != mix_focused {
             return;
         }
     }
-    let id = ui.unique_id().with(("status_live_region", state.announcements));
     let ctx = ui.ctx();
-    ctx.register_accesskit_parent(id, ui.unique_id());
-    let _ = ctx.accesskit_node_builder(id, |node| {
-        node.set_role(egui::accesskit::Role::Status);
-        node.set_live(egui::accesskit::Live::Polite);
-        node.set_label(announcement.to_string());
-    });
+    let publish = |number: u64, message: &str| {
+        let id = ui.unique_id().with(("status_live_region", number));
+        ctx.register_accesskit_parent(id, ui.unique_id());
+        let _ = ctx.accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_label(message.to_string());
+        });
+    };
+    let now = ctx.input(|i| i.time);
+    state.kept_announcements.retain(|kept| kept.until.is_none_or(|until| now < until));
+    for kept in &mut state.kept_announcements {
+        kept.until.get_or_insert(now + crate::plugin_windows::ANNOUNCEMENT_SECS);
+        publish(kept.number, &kept.message);
+    }
+    let shown = !state.announcement.is_empty() && state.status == state.announcement;
+    if shown && !state.kept_announcements.iter().any(|kept| kept.number == state.announcements) {
+        publish(state.announcements, &state.announcement);
+    }
 }
