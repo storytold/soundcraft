@@ -1524,7 +1524,7 @@ fn a_bounce_through_a_track_that_monitors_a_bus_names_no_clip_it_does_not_play()
 }
 
 /// "Vox" and "Bass" play into the return "First", which plays into "Second", by outputs or by sends. "First" is an aux
-/// or a folder. No return is Solo Safe, as in a song from before new auxes were.
+/// or folder, or an audio track monitoring its input. No return is Solo Safe, as in a song from before new auxes were.
 fn two_returns_in_a_row(first: &str, by_send: bool) -> soundcraft_engine::Engine {
     use serde_json::json;
     let mut s = soundcraft_model::Session::new("Song", soundcraft_time::SampleRate::new(8_000).unwrap());
@@ -1551,13 +1551,17 @@ fn two_returns_in_a_row(first: &str, by_send: bool) -> soundcraft_engine::Engine
             run("track.output", json!({"tracks": [from], "output": to}));
         }
     }
+    if first == "audio" {
+        let id = e.session().track_by_name("First").unwrap().id;
+        e.session_mut().track_mut(id).unwrap().mixer.input_monitor = true;
+    }
     e
 }
 
 /// The mix is the sum of its stems, so nothing of a track is missing from its stem and nothing is in two.
 #[test]
 fn stems_hold_what_comes_through_several_returns_in_a_row() {
-    for first in ["aux", "folder"] {
+    for first in ["aux", "folder", "audio"] {
         for by_send in [false, true] {
             let e = two_returns_in_a_row(first, by_send);
             let range = Range::new(0, 2_000);
@@ -1566,8 +1570,8 @@ fn stems_hold_what_comes_through_several_returns_in_a_row() {
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let files = bounce_stems(&e, &dir.path().to_string_lossy(), range, &opts).unwrap();
             let stems: Vec<_> = files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1).collect();
-            assert_eq!(stems.len(), 2);
-            assert!(stems.iter().all(|stem| stem.peak() > 0.1), "{first}, by send {by_send}: a stem is silent");
+            assert_eq!(stems.len(), if first == "audio" { 3 } else { 2 });
+            assert_eq!(stems.iter().filter(|stem| stem.peak() > 0.1).count(), 2, "{first}, by send {by_send}");
             for (ch, mixed) in mix.iter().enumerate() {
                 for (i, x) in mixed.iter().enumerate() {
                     let sum: f32 = stems.iter().map(|stem| stem.channels[ch][i]).sum();
@@ -1576,6 +1580,20 @@ fn stems_hold_what_comes_through_several_returns_in_a_row() {
             }
         }
     }
+}
+
+#[test]
+fn a_muted_source_still_has_a_stem_through_a_monitored_bus() {
+    let mut e = two_returns_in_a_row("audio", true);
+    let vox = e.session().track_by_name("Vox").unwrap().id;
+    let mixer = &mut e.session_mut().track_mut(vox).unwrap().mixer;
+    mixer.mute = true;
+    mixer.sends[0].as_mut().unwrap().pre_fader = true;
+    let dir = tempfile::tempdir().unwrap();
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    let files = bounce_stems(&e, &dir.path().to_string_lossy(), Range::new(0, 2_000), &opts).unwrap();
+    let path = files.iter().find(|p| p.ends_with("Vox.wav")).expect("Vox stem");
+    assert!(craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.peak() > 0.1);
 }
 
 /// A return that makes a sound of its own, behind a send or return that stays silent, is in no stem. One that is

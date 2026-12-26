@@ -312,3 +312,20 @@ fn a_track_that_hears_a_bus_lines_up_where_it_goes() {
         assert!(alone > 0.1 && both < 1e-3, "to {output:?}: {alone} alone, {both} left of both");
     }
 }
+
+#[test]
+fn monitoring_a_bus_preserves_the_next_returns_automation_clock() {
+    let Setup { mut s, source, rec, .. } = setup();
+    s.track_mut(source).unwrap().mixer.inserts[0] = delay();
+    let bus = s.add_bus("Return", ChannelFormat::Stereo);
+    s.track_mut(rec).unwrap().mixer.output = Route::Bus(bus);
+    let id = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let ret = s.track_mut(id).unwrap();
+    ret.mixer.input = Route::Bus(bus);
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Mute);
+    lane.set_point(0, 0.0);
+    lane.set_point(2_000, 1.0);
+    ret.automation.push(lane);
+    let mix = render_range(&s, ALL, 512);
+    assert_eq!(mix[0].iter().position(|&sample| sample == 0.0), Some(2_000));
+}

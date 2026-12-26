@@ -1171,7 +1171,11 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
         // Its input is a bus: no audio input device is needed to hear that (#1931).
-        TrackKind::Audio if hears_bus(s, t, live) => (input_age, ends_on_input) = hear_bus(s, t, strip, busses, live, blk),
+        TrackKind::Audio if hears_bus(s, t, live) => {
+            (input_age, ends_on_input) = hear_bus(s, t, strip, busses, live, blk);
+            // A monitored bus is already aligned. No frames bypassed delay compensation.
+            heard = frames..frames;
+        }
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
         TrackKind::Audio
             if !live.input.is_empty()

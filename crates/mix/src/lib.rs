@@ -120,7 +120,7 @@ pub use pan::{itu_stereo_fold, mono_instrument_pan};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 use routing::{active_vca, processing_order, solo_muted_tracks};
-pub use routing::{can_play_bus, feeds_itself, hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
+pub use routing::{can_play_bus, feeds_itself, hears_audio_input, plays_its_bus, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};

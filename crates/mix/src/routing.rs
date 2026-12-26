@@ -16,6 +16,11 @@ pub fn can_play_bus(t: &Track) -> bool {
     reads_bus(t) || (t.kind == TrackKind::Audio && matches!(t.mixer.input, Route::Bus(_)))
 }
 
+/// Whether the track uses its bus input during playback without recording.
+pub fn plays_its_bus(t: &Track) -> bool {
+    reads_bus(t) || (t.mixer.input_monitor && can_play_bus(t))
+}
+
 /// Whether what `t` plays leads back into the bus that is its input: over its output or a send, and the tracks that can
 /// play the busses on the way. Whether these are active and hear their input doesn't count: both can change while `t` is
 /// recorded.
@@ -247,8 +252,7 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
             if (!muted && reaches(&routes, &t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
             {
                 heard.insert(t.id);
-                let plays_input = reads_bus(t) || (can_play_bus(t) && t.mixer.input_monitor);
-                if plays_input && matches!(t.mixer.input, Route::Bus(_)) {
+                if plays_its_bus(t) && matches!(t.mixer.input, Route::Bus(_)) {
                     routes.push(t.mixer.input.clone());
                 }
             }
@@ -298,7 +302,7 @@ fn feeds(from: &Track, to: &Track) -> bool {
     from.mixer.output == Route::Bus(*b) || from.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))
 }
 
-/// The auxes and folders that the sound of `track` goes through over `range`, however many come one behind the other:
+/// The returns that the sound of `track` goes through over `range`, however many come one behind the other:
 /// those its output or a send feeds, those that these feed, and so on. A track or send that is muted or turned down all
 /// through the range leads nowhere; one that automation opens for a part of it does.
 pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<TrackId> {
@@ -318,7 +322,7 @@ pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<Trac
         if !muted {
             routes.push(&from.mixer.output);
         }
-        for t in s.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder) && !t.inactive) {
+        for t in s.tracks.iter().filter(|t| plays_its_bus(t) && !t.inactive) {
             if matches!(t.mixer.input, Route::Bus(_)) && routes.contains(&&t.mixer.input) && reached.insert(t.id) {
                 next.push(t.id);
             }
