@@ -3886,6 +3886,17 @@ fn a_render_goes_on_for_a_delay_that_goes_up_on_the_way() {
         let out = render_range(&s, Range::new(0, n as i64), block);
         assert_eq!((out[0].len(), impulse_at(&out[0])), (n + 240, vec![100, 8240]), "blocks of {block}");
     }
+    // Down again before the end of the range, also in its last block: the click after the range stays out.
+    for down in [5000, 7000] {
+        let lane = &mut s.track_mut(slow).unwrap().automation[0];
+        lane.points.truncate(2);
+        lane.set_point(down - 1, 5.0);
+        lane.set_point(down, 0.0);
+        for block in [512, 1000] {
+            let out = render_range(&s, Range::new(0, 7_900), block);
+            assert_eq!((out[0].len(), impulse_at(&out[0])), (7_900, vec![100]), "down at {down}, blocks of {block}");
+        }
+    }
 }
 
 /// A fader that opens only after the range ends doesn't make its track heard in the range, even when another

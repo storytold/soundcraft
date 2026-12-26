@@ -6,7 +6,7 @@ use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, S
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
 /// 93 minutes of stereo at 48 kHz. Longer requests are truncated rather than exhausting memory;
-/// [`RangeRender`] streams any length.
+/// [`RangeRender`] streams any length. A latency that goes up on the way adds its own few samples to that.
 pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 
 /// Offline render of the main mix over `range` (planar, [`main_channels`] channels in SMPTE/WAV
@@ -78,11 +78,11 @@ pub struct RangeRender {
     tmp: Vec<Vec<f32>>,
     start: Samples,
     done: usize,
-    /// The range and the flush of the longest latency so far.
+    /// The range, and the flush of the latency that its last block had, or of a longer one since.
     total: usize,
     /// The first block's latency, which is trimmed off the head.
     latency: usize,
-    /// How much longer than that the latency has been since.
+    /// How much longer than that the latency was in the range's last block, or has been since.
     grown: usize,
 }
 
@@ -202,11 +202,16 @@ impl RangeRender {
             // The first block tells the mix's latency: render that much more and drop the head.
             self.latency = latency;
             self.total = self.total.saturating_add(latency);
-        } else if let Some(more) = latency.checked_sub(self.latency + self.grown) {
-            // From this block on every track is held back that much further: go on until they are through.
-            self.grown += more;
-            self.total = self.total.saturating_add(more);
+        } else {
+            // Every track is held back that much further than at the start: go on until the end of the range is through,
+            // and no longer, as what comes after the range would be heard. So only the latency at its end counts.
+            let more = latency.saturating_sub(self.latency);
+            let range = self.total - self.latency - self.grown;
+            self.grown = if self.done < range { more } else { more.max(self.grown) };
+            self.total = range.saturating_add(self.latency).saturating_add(self.grown);
         }
+        // The latency can have gone down in a block that reaches past the range.
+        let n = n.min(self.total.saturating_sub(self.done));
         let skip = self.latency.saturating_sub(self.done).min(n);
         self.done += n;
         if skip > 0 && skip < n {

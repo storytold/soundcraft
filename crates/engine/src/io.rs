@@ -1020,6 +1020,8 @@ pub const LOUDNESS_TOLERANCE_LU: f32 = 0.5;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bounced {
     pub bytes: u64,
+    /// Its length, which is more than [`Bounce::frames`] when a plugin's latency went up on the way.
+    pub frames: usize,
     pub peak_db: f32,
     pub lufs: f32,
     pub true_peak_db: f32,
@@ -1434,6 +1436,7 @@ impl Bounce {
         }
         let mut done = Bounced {
             bytes: 0,
+            frames: if self.conversion.is_some() { self.delivered_at } else { self.done },
             peak_db: soundcraft_dsp::gain_to_db(self.peak),
             lufs,
             true_peak_db: true_peak,
@@ -1860,6 +1863,7 @@ mod bounce_publication_tests {
             copy_new_bounce(&mut &b"completed mix"[..], &output, 13).map_err(|err| EngineError::Io(err.to_string()))?;
             Ok(Bounced {
                 bytes: 13,
+                frames: 0,
                 peak_db: 0.0,
                 lufs: 0.0,
                 true_peak_db: 0.0,

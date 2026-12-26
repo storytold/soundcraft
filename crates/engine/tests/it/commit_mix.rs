@@ -224,6 +224,10 @@ fn the_curves_follow_a_delay_that_changes_along_the_timeline() {
         let mut after = Engine::new(before.session().clone());
         run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
         assert!(!far_apart_in_blocks(&before, &after, 64), "compensation: {delay_compensation}");
+        // Two seconds past the source's end, and what the delay held back (8 ms).
+        let clip = &after.session().tracks.iter().find(|t| t.name == "Vox.cm").unwrap().clips()[0];
+        let held = if delay_compensation { 64 } else { 0 };
+        assert_eq!(clip.length, FRAMES as i64 + 16_000 + held, "compensation: {delay_compensation}");
     }
 }
 

@@ -829,16 +829,16 @@ fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Rang
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     let job = bounce_job(e, p)?;
     let path = job.path().to_string_lossy().into_owned();
-    let (sample_rate, frames) = (job.sample_rate(), job.frames());
-    let seconds = frames as f64 / sample_rate.as_f64();
+    let sample_rate = job.sample_rate();
     let target = loudness_target(p)?;
     let done = job.run()?;
+    let seconds = done.frames as f64 / sample_rate.as_f64();
     let mut out = json!({
         "path": path,
         "bytes": done.bytes,
         "seconds": seconds,
         "sample_rate": sample_rate.hz(),
-        "frames": frames,
+        "frames": done.frames,
         "peak_db": done.peak_db,
         "lufs": done.lufs,
         "true_peak_db": done.true_peak_db,

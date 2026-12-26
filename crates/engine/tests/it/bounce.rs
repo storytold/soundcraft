@@ -1655,7 +1655,8 @@ fn a_bounce_goes_on_for_a_delay_that_goes_up_on_the_way() {
             let params = serde_json::json!({
                 "path": path, "bit_depth": "32f", "dither": false, "normalize": normalize, "sample_rate": rate, "start": 0, "end": frames,
             });
-            e.execute("file.bounce_mix", &params).unwrap();
+            let told = e.execute("file.bounce_mix", &params).unwrap();
+            assert_eq!((&told["frames"], &told["seconds"]), (&serde_json::json!(long), &serde_json::json!(0.205)));
             let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
             let left = &file.channels[0];
             let loudest = (0..left.len()).max_by(|a, b| left[*a].abs().total_cmp(&left[*b].abs())).unwrap();
