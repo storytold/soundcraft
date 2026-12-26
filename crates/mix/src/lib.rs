@@ -594,10 +594,17 @@ impl MixEngine {
 
     /// While stopped: lets one hosted plugin that a reset stopped start again ([`Plugin::start_ahead`]),
     /// so that the first block of the next pass does not have to start them all. One per call,
-    /// as each may take a good part of a block. No allocation.
-    pub fn start_one_ahead(&mut self) {
-        let mut plugins = self.strips.values_mut().flat_map(|s| s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()));
-        plugins.any(|p| !p.failed && p.plugin.start_ahead());
+    /// as each may take a good part of a block. Only those the next block runs: not a bypassed or
+    /// inactive insert, nor anything on an inactive track. No allocation.
+    pub fn start_one_ahead(&mut self, s: &Session) {
+        for t in s.tracks.iter().filter(|t| !t.inactive) {
+            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let inserts = t.mixer.inserts.iter().zip(&mut strip.plugins);
+            let playing = inserts.filter(|(ins, _)| ins.as_ref().is_some_and(|i| i.active && !i.bypass)).filter_map(|(_, p)| p.as_mut());
+            if playing.chain(strip.instrument.as_mut()).any(|p| !p.failed && p.plugin.start_ahead()) {
+                return;
+            }
+        }
     }
 
     /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
