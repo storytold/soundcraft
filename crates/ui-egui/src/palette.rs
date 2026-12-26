@@ -25,15 +25,36 @@ struct Command {
     id: &'static str,
     label: &'static str,
     path: Vec<&'static str>,
+    /// A UI command (`menus::UI_COMMANDS`), not an engine one.
+    ui: bool,
+}
+
+impl Command {
+    /// The path of its menu item. A UI command's path is the item's own, empty when it has no menu item; an engine
+    /// command's ends in the menu that holds it.
+    fn menu_item(&self) -> String {
+        if self.ui {
+            return self.path.iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" > ");
+        }
+        let label = (self.path.last() != Some(&self.label)).then_some(&self.label);
+        self.path.iter().chain(label).copied().collect::<Vec<_>>().join(" > ")
+    }
 }
 
 /// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
-/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`) are left out.
+/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`, or a menu item not available yet) are left out.
 fn commands() -> Vec<Command> {
     let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
-    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec() });
-    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, _)| Command { id, label, path: path.split(" > ").collect() });
-    engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
+    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), ui: false });
+    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, _)| Command { id, label, path: path.split(" > ").collect(), ui: true });
+    engine
+        .chain(ui)
+        .filter(|c| {
+            let item = format!("{} > {}", c.path.join(" > "), c.label);
+            !crate::menus::NOT_AVAILABLE_YET.iter().any(|(path, _)| *path == item)
+        })
+        .filter(|c| seen.insert(c.id))
+        .collect()
 }
 
 /// Every command as the runtime's app catalog, so the palette shows each one's chord and runs it when picked. The
@@ -45,13 +66,15 @@ pub(crate) fn catalog(mac: bool) -> Option<AppCatalog> {
     static CATALOGS: [OnceLock<Option<AppCatalog>>; 2] = [OnceLock::new(), OnceLock::new()];
     CATALOGS[usize::from(mac)]
         .get_or_init(|| {
+            // The defaults of this platform: on macOS ⌘, is Preferences.
+            let defaults = crate::keymap::Rebinds::default();
             let defs = commands()
                 .into_iter()
                 .map(|c| {
                     let def = CommandDef::new(c.id, c.label, Scope::app())
                         .with_dispatch(Dispatch::App)
                         .with_path(c.path.iter().map(|p| p.to_string()).collect());
-                    let chord = crate::menus::shortcut_on(c.id, mac).map(|s| crate::shortcuts::shortcut_label(s, mac)).filter(|s| !s.is_empty());
+                    let chord = defaults.shortcut_on(c.id, mac).map(|s| crate::shortcuts::shortcut_label(&s, mac)).filter(|s| !s.is_empty());
                     match chord.and_then(|s| Binding::parse(&s).ok()) {
                         Some(binding) => def.with_default(binding),
                         None => def,
@@ -103,7 +126,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.ui.show_search = false;
     }
     if let Some(command) = out.picked {
-        let path = commands().into_iter().find(|c| c.id == command.id).map(|c| c.path.join(" > ")).unwrap_or_default();
+        let path = commands().into_iter().find(|c| c.id == command.id).map(|c| c.menu_item()).unwrap_or_default();
         crate::menus::invoke_menu(app, &command.id, &path);
         // After the command: picking Window › Search toggles the flag, and the palette must still close.
         app.ui.show_search = false;
@@ -125,5 +148,6 @@ mod tests {
         for (id, _) in crate::menus::NOT_IMPLEMENTED {
             assert!(!listed.contains(id), "Search offers {id}");
         }
+        assert!(!listed.contains(&"setup.disk_allocation"), "Search offers Disk Allocation, which has no window");
     }
 }

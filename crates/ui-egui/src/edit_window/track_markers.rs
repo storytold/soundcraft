@@ -194,7 +194,7 @@ fn band_label(painter: &egui::Painter, clip: Rect, b: &Band, left: f32, right: f
     }
 }
 
-fn position_line(s: &Session, m: &MemoryLocation) -> String {
+pub(super) fn position_line(s: &Session, m: &MemoryLocation) -> String {
     let at = s.format_position(m.start, s.edit.main_counter);
     crate::localized_format!("{name} at {at}.", name = m.name, at = at)
 }

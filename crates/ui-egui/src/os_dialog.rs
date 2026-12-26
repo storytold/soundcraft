@@ -184,6 +184,17 @@ pub(crate) fn show(ctx: &Context, window: egui::Window<'_>, title: &str, modal: 
     closed
 }
 
+/// Shows a tool window, modeless, that `open` says is shown: [`show`], closed by its close button or, where it is an
+/// egui window, by Escape too (`panels::escape`).
+pub(crate) fn tool(ctx: &Context, window: egui::Window<'_>, open: &mut bool, title: &str, size: Size, body: impl FnMut(&mut Ui)) {
+    if native(ctx) {
+        *open &= !show(ctx, window, title, false, size, body);
+    } else {
+        let shown = window.open(&mut *open).show(ctx, body);
+        crate::panels::escape_window(ctx, &shown, open);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

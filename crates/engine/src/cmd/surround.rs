@@ -168,9 +168,10 @@ fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
     if !(2..=16).contains(&fmt.channels()) {
         return Err(bad(id, format!("the main output must have 2 to 16 channels (`{}` has {})", fmt.label(), fmt.channels())));
     }
-    let s = e.session_mut();
-    set_main_format(s, fmt);
-    Ok(json!({"format": fmt.label(), "channels": fmt.channels(), "output": s.outputs.first().map(|o| o.name.clone())}))
+    let before = e.session_arc();
+    set_main_format(e.session_mut(), fmt);
+    e.replace_rewidened_states(&before);
+    Ok(json!({"format": fmt.label(), "channels": fmt.channels(), "output": e.session().outputs.first().map(|o| o.name.clone())}))
 }
 
 #[cfg(test)]
@@ -247,11 +248,15 @@ mod tests {
         assert_eq!(buf.channels.len(), 8);
         assert!((buf.channels[2][1000] - 0.25).abs() < 1e-5, "front centre lands on C");
         // ITU stereo fold-down.
-        e.execute("file.bounce_mix", &json!({"path": ps, "start": 0, "end": 4800, "bit_depth": "32f", "fold_down": "stereo"})).unwrap();
-        let (_, buf) = craft_audio::decode(&std::fs::read(&path).unwrap(), Some("wav")).unwrap();
+        let folded = dir.join("folded.wav");
+        e.execute("file.bounce_mix", &json!({"path": folded, "start": 0, "end": 4800, "bit_depth": "32f", "fold_down": "stereo"})).unwrap();
+        let (_, buf) = craft_audio::decode(&std::fs::read(&folded).unwrap(), Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 2);
         assert!((buf.channels[0][1000] - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
-        assert!(e.execute("file.bounce_mix", &json!({"path": ps, "fold_down": "quad"})).is_err());
+        let invalid = dir.join("invalid.wav");
+        let error = e.execute("file.bounce_mix", &json!({"path": invalid, "fold_down": "quad"})).unwrap_err();
+        assert!(error.to_string().contains("fold_down"), "{error}");
+        assert!(!invalid.exists());
         // Stems follow the main format too.
         let sdir = dir.join("stems");
         let r = e.execute("file.bounce_stems", &json!({"dir": sdir.to_string_lossy(), "start": 0, "end": 4800})).unwrap();
