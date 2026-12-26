@@ -424,6 +424,8 @@ pub struct DeEsser {
     listen: Switch,
     /// What Listen plays, one chunk per channel.
     heard: Vec<[f32; DEESS_CHUNK]>,
+    /// The last block was silent and left nothing ringing in the filters.
+    quiet: bool,
 }
 
 impl Default for DeEsser {
@@ -446,6 +448,7 @@ impl DeEsser {
             gr_meter: 0.0,
             listen: Switch::new(),
             heard: Vec::new(),
+            quiet: false,
         };
         d.update();
         d
@@ -469,32 +472,13 @@ impl DeEsser {
             b.coeffs = c;
         }
     }
-}
 
-impl Plugin for DeEsser {
-    param_plumbing!(DEESS_INFO);
-
-    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
-        self.sr = sane_sr(sample_rate);
-        let ch = sane_channels(channels);
-        self.hp = vec![Biquad::default(); ch];
-        self.shelf = vec![Biquad::default(); ch];
-        self.heard = vec![[0.0; DEESS_CHUNK]; ch];
-        self.listen.prepare(self.sr);
-        self.update();
-        self.reset();
+    /// Whether nothing rings, the shelf is flat and stays so, and Listen has come to where it is set.
+    fn at_rest(&self) -> bool {
+        self.quiet && self.shelf_gr == 0.0 && gain_to_db(self.env) <= self.p.v(2) && self.listen.fade_left(usize::from(self.p.on(3))) == 0
     }
 
-    fn reset(&mut self) {
-        self.hp.iter_mut().for_each(Biquad::reset);
-        self.shelf.iter_mut().for_each(Biquad::reset);
-        self.env = 0.0;
-        self.gr_meter = 0.0;
-        self.listen.reset();
-        self.set_shelf(0.0);
-    }
-
-    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.hp.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let (thr, range, listen) = (self.p.v(2), self.p.v(1), usize::from(self.p.on(3)));
@@ -539,6 +523,49 @@ impl Plugin for DeEsser {
             n += len;
         }
         self.gr_meter = max_gr;
+    }
+}
+
+impl Plugin for DeEsser {
+    param_plumbing!(DEESS_INFO);
+
+    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
+        self.sr = sane_sr(sample_rate);
+        let ch = sane_channels(channels);
+        self.hp = vec![Biquad::default(); ch];
+        self.shelf = vec![Biquad::default(); ch];
+        self.heard = vec![[0.0; DEESS_CHUNK]; ch];
+        self.listen.prepare(self.sr);
+        self.update();
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.hp.iter_mut().for_each(Biquad::reset);
+        self.shelf.iter_mut().for_each(Biquad::reset);
+        self.env = 0.0;
+        self.gr_meter = 0.0;
+        self.listen.reset();
+        self.quiet = false;
+        self.set_shelf(0.0);
+    }
+
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.hp.len().min(io.len());
+        let silent = is_silent(io, frames, ch);
+        if silent && self.at_rest() {
+            for _ in 0..frames_in(io, frames, ch) {
+                self.env = ballistic(self.env, 0.0, self.att, self.rel);
+            }
+            // Far below any threshold.
+            if self.env < 1.0e-20 {
+                self.env = 0.0;
+            }
+            self.gr_meter = 0.0;
+            return;
+        }
+        self.render(io, frames);
+        self.quiet = silent && self.hp.iter().chain(&self.shelf).all(Biquad::at_rest);
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -752,6 +779,11 @@ mod tests {
     #[test]
     fn a_compressor_resting_on_silence_does_not_change_the_sound() {
         rests_like_the_full_render(Compressor::new, Compressor::render, Compressor::at_rest);
+    }
+
+    #[test]
+    fn the_de_esser_rests_on_silence_and_sounds_as_if_it_never_did() {
+        rests_like_the_full_render(DeEsser::new, DeEsser::render, DeEsser::at_rest);
     }
 
     /// The window minimum as first written: the last `la` requests in a ring, scanned whole.

@@ -3,7 +3,7 @@
 
 use crate::biquad::{Biquad, FilterType};
 use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
-use crate::util::{DcBlocker, Rng, Smoother, Switch, flush, frames_in, sane_channels, sane_sr, time_coef};
+use crate::util::{DcBlocker, GONE, Rng, Smoother, Switch, flush, frames_in, is_silent, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 static SAT_PARAMS: [ParamInfo; 5] = [
@@ -416,7 +416,8 @@ impl SubBand {
         let b = self.band.process_sample(x);
         let a = b.abs();
         self.env = flush(if a > self.env { a } else { self.env * rel });
-        let th = self.env * SUB_HYSTERESIS;
+        // Not on the rounding noise a narrow filter keeps, so silence leaves the divider where it is.
+        let th = (self.env * SUB_HYSTERESIS).max(GONE);
         if b < -th {
             self.armed = true;
         } else if self.armed && b > th {
@@ -453,6 +454,13 @@ impl SubChannel {
     }
 }
 
+impl SubChannel {
+    /// Whether nothing rings in the filters. What the DC blocker holds goes on for long, unheard.
+    fn at_rest(&self) -> bool {
+        self.bands.iter().flat_map(|b| [&b.band, &b.smooth]).chain([&self.direct, &self.hp, &self.lp]).all(Biquad::at_rest) && self.dc.is_below(GONE)
+    }
+}
+
 /// Subharmonic synthesizer. The Range sets a lower and an upper band frequency. Each band
 /// band-passes the input at its frequency, and a divide-by-two flip-flop on the band's rising zero
 /// crossings multiplies the band, which moves it an octave down at a level that follows the band.
@@ -476,6 +484,8 @@ pub struct SubHarmonic {
     wet: Smoother,
     out: Smoother,
     env_rel: f32,
+    /// The last block was silent and left nothing ringing.
+    quiet: bool,
 }
 
 impl Default for SubHarmonic {
@@ -497,6 +507,7 @@ impl SubHarmonic {
             wet: Smoother::new(1.0),
             out: Smoother::new(1.0),
             env_rel: 0.0,
+            quiet: false,
         };
         s.update();
         s
@@ -550,40 +561,13 @@ impl SubHarmonic {
     fn smoothers(&mut self) -> impl Iterator<Item = &mut Smoother> {
         [&mut self.input, &mut self.drive, &mut self.dry, &mut self.wet, &mut self.out].into_iter().chain(self.bands.iter_mut())
     }
-}
 
-/// Saturation curve of each Drive Character (index into `SUB_CHARACTERS`).
-fn sub_saturate(character: usize, x: f32) -> f32 {
-    match character {
-        1 => x / (1.0 + x * x).sqrt(),
-        4 => ((x + SUB_ASYM).tanh() - SUB_ASYM.tanh()) / (1.0 + SUB_ASYM.tanh()),
-        5 => x.clamp(-1.0, 1.0),
-        _ => x.tanh(),
-    }
-}
-
-impl Plugin for SubHarmonic {
-    param_plumbing!(SUB_INFO);
-
-    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
-        self.sr = sane_sr(sample_rate);
-        self.ch = vec![SubChannel::new(self.sr); sane_channels(channels)];
-        let sr = self.sr;
-        for s in self.smoothers() {
-            s.set_time(20.0, sr);
-        }
-        self.update();
-        self.reset();
+    /// Whether nothing rings and no setting is on its way.
+    fn at_rest(&self) -> bool {
+        self.quiet && [&self.input, &self.drive, &self.dry, &self.wet, &self.out].into_iter().chain(&self.bands).all(|s| s.is_still())
     }
 
-    fn reset(&mut self) {
-        self.ch.iter_mut().for_each(SubChannel::reset);
-        for s in self.smoothers() {
-            s.snap();
-        }
-    }
-
-    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let character = self.p.choice(9);
@@ -612,6 +596,55 @@ impl Plugin for SubHarmonic {
             }
         }
     }
+}
+
+/// Saturation curve of each Drive Character (index into `SUB_CHARACTERS`).
+fn sub_saturate(character: usize, x: f32) -> f32 {
+    match character {
+        1 => x / (1.0 + x * x).sqrt(),
+        4 => ((x + SUB_ASYM).tanh() - SUB_ASYM.tanh()) / (1.0 + SUB_ASYM.tanh()),
+        5 => x.clamp(-1.0, 1.0),
+        _ => x.tanh(),
+    }
+}
+
+impl Plugin for SubHarmonic {
+    param_plumbing!(SUB_INFO);
+
+    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
+        self.sr = sane_sr(sample_rate);
+        self.ch = vec![SubChannel::new(self.sr); sane_channels(channels)];
+        let sr = self.sr;
+        for s in self.smoothers() {
+            s.set_time(20.0, sr);
+        }
+        self.update();
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.ch.iter_mut().for_each(SubChannel::reset);
+        self.quiet = false;
+        for s in self.smoothers() {
+            s.snap();
+        }
+    }
+
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.ch.len().min(io.len());
+        let silent = is_silent(io, frames, ch);
+        if silent && self.at_rest() {
+            let rel = self.env_rel;
+            for band in self.ch.iter_mut().flat_map(|c| &mut c.bands).filter(|b| b.env > 0.0) {
+                for _ in 0..frames_in(io, frames, ch) {
+                    band.env = flush(band.env * rel);
+                }
+            }
+            return;
+        }
+        self.render(io, frames);
+        self.quiet = silent && self.ch.iter().all(SubChannel::at_rest);
+    }
 
     fn tail_samples(&self) -> usize {
         // Time for the slowest, most resonant filter to ring down by 60 dB (6.9 time constants).
@@ -619,5 +652,16 @@ impl Plugin for SubHarmonic {
         let f = self.p.v(10).min(self.p.v(12)).min(lo * SUB_SMOOTH).max(1.0);
         let q = self.p.v(11).max(self.p.v(13)).max(self.smooth_q()).max(SUB_BAND_Q);
         (6.9 * q / (std::f32::consts::PI * f) * self.sr) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::rest_tests::rests_once_the_tail_has_ended;
+    use super::*;
+
+    #[test]
+    fn the_subharmonic_rests_on_silence_and_sounds_as_if_it_never_did() {
+        rests_once_the_tail_has_ended(SubHarmonic::new, SubHarmonic::render, SubHarmonic::at_rest, &[]);
     }
 }

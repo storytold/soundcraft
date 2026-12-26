@@ -416,6 +416,11 @@ impl DcBlocker {
         self.y1 = 0.0;
     }
 
+    /// Whether what is left in it is smaller than `level`.
+    pub(crate) fn is_below(&self, level: f32) -> bool {
+        self.x1.abs() < level && self.y1.abs() < level
+    }
+
     #[inline]
     pub(crate) fn process(&mut self, x: f32) -> f32 {
         let y = x - self.x1 + self.r * self.y1;
