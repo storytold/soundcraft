@@ -445,17 +445,18 @@ pub fn resample_response(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
     if from == 0 || to == 0 || from == to {
         return ch.to_vec();
     }
-    // Silence in front, longer than the kernel reaches and a whole number of samples at both rates.
-    let common = gcd(from, to);
-    let (step, step_out) = ((from / common) as usize, (to / common) as usize);
-    let steps = (64 * from.div_ceil(to) as usize).div_ceil(step);
-    let padded: Vec<Vec<f32>> = ch.iter().map(|c| [&vec![0.0; steps * step], c.as_slice()].concat()).collect();
-    let mut out = resample(&padded, from, to);
-    for c in &mut out {
-        let early: f32 = c.drain(..(steps * step_out).min(c.len())).sum();
-        if let Some(first) = c.first_mut() {
-            *first += early;
-        }
+    let ratio = f64::from(to) / f64::from(from);
+    let table = SincTable::new(if ratio < 1.0 { ratio * 0.94 } else { 0.97 });
+    let mut out = resample(ch, from, to);
+    for (c, converted) in ch.iter().zip(&mut out) {
+        let Some(first) = converted.first_mut() else { continue };
+        // What output sample `-n` would be, `ahead` input samples before the first one.
+        let before = |n: u32| {
+            let ahead = f64::from(n) / ratio;
+            let heard = c.iter().take((table.half_width - ahead) as usize + 1);
+            heard.enumerate().map(|(j, v)| v * table.at(ahead + j as f64)).sum::<f32>()
+        };
+        *first += (1..=(table.half_width * ratio) as u32).map(before).sum::<f32>();
     }
     out
 }
