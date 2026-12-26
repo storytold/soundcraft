@@ -330,3 +330,19 @@ fn a_paste_with_a_gap_in_the_clipboard_holds_its_level_up_to_a_trimmed_edge() {
     assert!((c.env_db_at(5) + 12.0).abs() < 0.1, "{:?}", c.gain_env);
     assert!((c.env_db_at(-25) + 3.0).abs() < 0.2, "the hidden curve stays: {:?}", c.gain_env);
 }
+
+/// A cut clip whose track volume went into the clip gain as a whole plays the same level on both sides of a crossfade at the cut.
+#[test]
+fn a_crossfade_after_volume_to_clip_gain_keeps_the_level_of_both_clips() {
+    let (mut e, track, _) = one_clip(vec![(0, 0.0), (1_000, 0.0)], 1_000);
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+    lane.set_point(0, -12.0);
+    lane.set_point(1_000, -12.0);
+    e.execute("edit.separate", &json!({"tracks": [track.0], "at": 500})).unwrap();
+    e.execute("automation.volume_to_clip_gain", &json!({"track": track.0, "start": 0, "end": 1_000})).unwrap();
+    e.execute("edit.fades_create", &json!({"tracks": [track.0], "start": 400, "end": 600})).unwrap();
+    for c in e.session().track(track).unwrap().clips() {
+        let level = [0, c.length / 2, c.length - 1].map(|at| c.env_db_at(at));
+        assert!(level.iter().all(|db| (db + 12.0).abs() < 0.1), "the clip at {} plays {level:?} dB", c.start);
+    }
+}
