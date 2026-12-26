@@ -1078,8 +1078,8 @@ impl SoundApp {
     /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
     /// every pass of it goes. Destructive Record does not allow it. While only playing it is Stop;
     /// stopped, it changes nothing. Returns what it did, for the reply to a control request
-    /// ([`Self::run`]).
-    pub(super) fn cancel_take(&mut self) -> serde_json::Value {
+    /// ([`Self::cancel_take_requested`]).
+    fn cancel_take(&mut self) -> serde_json::Value {
         if !self.engine.transport.recording {
             if self.is_playing() {
                 self.stop_play();
@@ -1105,7 +1105,21 @@ impl SoundApp {
             log::warn!("cancelled take: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
-        json!({"result": "cancelled", "status": self.ui.status, "not_deleted": kept})
+        json!({"result": "cancelled", "status": self.ui.status, "problems": kept})
+    }
+
+    /// [`Self::cancel_take`] for a control request, carried out at once instead of in the frame's
+    /// transport pass ([`Self::run`]). The player's Stop resets the instruments, so a note the
+    /// editor shows as sounding goes dark, as after a Stop request.
+    pub(super) fn cancel_take_requested(&mut self) -> serde_json::Value {
+        let cuts = self.audition_cuts();
+        let reply = self.cancel_take();
+        if self.audition_cuts() != cuts {
+            let waiting = std::mem::take(&mut self.engine.transport_requests);
+            crate::panels::midi_editor::audition_cancelled(self, &waiting);
+            self.engine.transport_requests = waiting;
+        }
+        reply
     }
 
     /// Ends recording without placing anything: the audio input and the MIDI pass stop as for
@@ -5580,6 +5594,7 @@ mod tests {
         drop(app.autosaver.take());
         let left = soundcraft_engine::autosave::leftovers(root.path());
         assert!(!left.is_empty(), "the autosave is still there to recover from");
+        assert!(left.iter().all(|l| !l.recording), "the plan went before the take's file did");
         for l in &left {
             let mut r = soundcraft_engine::Engine::default();
             let _ = soundcraft_engine::autosave::recover(&mut r, l);
@@ -5627,6 +5642,7 @@ mod tests {
         app.run("options.destructive_record", json!({"value": false})).unwrap();
         let reply = app.run("transport.cancel_take", json!({})).unwrap();
         assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert!(reply["problems"].is_null(), "every file went and the autosave was updated: {reply}");
         assert!(!app.engine.transport.recording && !take.exists());
         assert!(app.engine.transport_requests.is_empty(), "carried out, not left queued");
         let reply = app.run("transport.cancel_take", json!({})).unwrap();

@@ -358,7 +358,7 @@ impl SoundApp {
         if id == "transport.cancel_take" && self.remote_request && self.engine.transport_requests == [soundcraft_engine::TransportRequest::CancelTake]
         {
             self.engine.transport_requests.clear();
-            return Ok(self.cancel_take());
+            return Ok(self.cancel_take_requested());
         }
         Ok(result)
     }
