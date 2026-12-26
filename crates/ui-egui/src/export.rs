@@ -36,7 +36,10 @@ impl SoundApp {
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
             return poll(&mut Vec::new()).0;
         }
-        self.player.as_ref().map_or_else(Vec::new, |p| p.idle())
+        self.player.as_ref().map_or_else(Vec::new, |p| {
+            p.service_every_window();
+            p.idle()
+        })
     }
 
     // idle drains native reports. Keep them until the normal poll can run the gesture
