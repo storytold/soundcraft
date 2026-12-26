@@ -589,7 +589,7 @@ impl MixEngine {
         let heard = |t: &soundcraft_model::Track| match t.kind {
             TrackKind::Aux | TrackKind::Folder | TrackKind::Master => true,
             // Record-enable alone doesn't make an input heard.
-            TrackKind::Audio => t.mixer.input_monitor || (t.mixer.record_arm && armed_heard),
+            TrackKind::Audio => !t.inactive && (t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)),
             _ => midi_thru(t),
         };
         for t in s.tracks.iter().filter(|t| !heard(t)) {

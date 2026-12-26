@@ -7063,6 +7063,23 @@ fn a_monitored_input_is_heard_past_the_end_of_a_tail() {
     assert_eq!(play(&mut st, 0.0, 30), 0.0, "nothing of the tail is left");
     assert!(play(&mut st, 0.25, 30) > 0.1, "the input is heard");
 
+    // Nor in a track that is made inactive while it rings, and active again later.
+    let set = |st: &AudioState, inactive: bool| {
+        let mut s = Session::clone(&st.session);
+        s.tracks[0].inactive = inactive;
+        s.tracks[0].mixer.input_monitor = inactive;
+        tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    };
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    play(&mut st, 0.0, 40);
+    tx.send(Cmd::Stop).unwrap();
+    assert!(play(&mut st, 0.0, 100) > 0.05, "the delay repeats");
+    set(&st, true);
+    play(&mut st, 0.0, 3_000);
+    assert!(!st.shared.ringing.load(Ordering::Relaxed));
+    set(&st, false);
+    assert_eq!((0..30).map(|_| play(&mut st, 0.0, 1)).fold(0.0, f32::max), 0.0, "nothing of the tail is left");
+
     // A new pass, stopped where the input is heard, and the playhead moved to where it is muted.
     tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
     play(&mut st, 0.25, 10);
