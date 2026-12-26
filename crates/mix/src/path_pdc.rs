@@ -180,6 +180,7 @@ struct Edge {
 }
 
 struct Node {
+    aux: bool,
     track: TrackId,
     input: Option<usize>,
     first: usize,
@@ -196,8 +197,8 @@ pub struct PreparedPathPdc {
     delay_capacity: usize,
     buses: HashMap<BusId, usize>,
     arrivals: Vec<usize>,
-    monitor_limits: Vec<Option<usize>>,
-    monitoring: bool,
+    /// When each bus has to be ready for its earliest reader.
+    deadlines: Vec<usize>,
     device_channels: usize,
     output_spans: Vec<(usize, usize, usize)>,
     nodes: Vec<Node>,
@@ -284,7 +285,7 @@ impl PreparedPathPdc {
                 };
                 edge_meta.push((Key { track: t.id, slot, dest, format: fmt }, target, nodes.len(), ch));
             }
-            nodes.push(Node { track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0 });
+            nodes.push(Node { aux: is_aux(t), track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0 });
         }
         // Prepare even without returns. Adding the first folder or restoring the
         // last one must not switch unrelated playback onto cold delay lines.
@@ -343,8 +344,7 @@ impl PreparedPathPdc {
             edges,
             nodes,
             buses,
-            monitor_limits: vec![None; s.busses.len() + 1],
-            monitoring: false,
+            deadlines: vec![0; s.busses.len() + 1],
             arrivals: vec![0; s.busses.len() + s.outputs.len().max(1)],
             device_channels: 0,
             output_spans: Vec::with_capacity(s.outputs.len()),
@@ -377,44 +377,18 @@ impl PreparedPathPdc {
         }
     }
 
-    pub(crate) fn reset_monitors(&mut self) {
-        if self.monitoring {
-            self.monitor_limits.fill(None);
-            self.monitoring = false;
-        }
-    }
-
-    pub(crate) fn monitor_from(&mut self, id: TrackId) {
-        if let Some(&i) = self.tracks.get(&id) {
-            let n = &self.nodes[i];
-            for edge in &self.edges[n.first..n.end] {
-                if edge.dest != 0 && edge.dest < self.monitor_limits.len() {
-                    self.monitor_limits[edge.dest] = Some(usize::MAX);
-                    self.monitoring = true;
-                }
-            }
-        }
-    }
-
     /// Move the common part of a return's wait to its inputs. There the live
     /// span alone can skip it, without advancing playback mixed into the bus.
-    /// Use the earliest deadline across all consumers of a shared bus.
-    fn align_monitor_inputs(&mut self) {
-        for n in &self.nodes {
-            if n.input.is_some_and(|i| self.monitor_limits[i].is_some()) {
-                for edge in &self.edges[n.first..n.end] {
-                    if edge.dest != 0 && edge.dest < self.monitor_limits.len() {
-                        self.monitor_limits[edge.dest] = Some(usize::MAX);
-                    }
-                }
-            }
-        }
+    /// Use the earliest deadline across all consumers of a shared bus. It is so for every return,
+    /// whatever feeds it: a wait that moved behind it, once a feed is switched off or routed
+    /// elsewhere, would play the last of that feed again, and move the clips beside it.
+    fn wait_before_returns(&mut self) {
+        self.deadlines.fill(usize::MAX);
         for n in self.nodes.iter().rev() {
             let Some(i) = n.input else { continue };
-            let Some(limit) = self.monitor_limits[i] else { continue };
             let latest = self.edges[n.first..n.end].iter().map(|e| self.arrivals[e.dest] - n.intrinsic).min().unwrap_or(self.arrivals[i]);
-            self.arrivals[i] = limit.min(latest);
-            self.monitor_limits[i] = Some(self.arrivals[i]);
+            self.arrivals[i] = self.deadlines[i].min(latest);
+            self.deadlines[i] = self.arrivals[i];
         }
         for n in &mut self.nodes {
             if let Some(i) = n.input {
@@ -457,6 +431,9 @@ impl PreparedPathPdc {
             }
         }
         self.arrivals[0] += master;
+        if !self.output_spans.is_empty() {
+            self.align_stems();
+        }
         super::overlap_groups(&self.output_spans, |group| {
             let latest = group.iter().map(|&(_, _, dest)| self.arrivals[dest]).max().unwrap_or(0);
             for &(_, _, dest) in group {
@@ -468,9 +445,7 @@ impl PreparedPathPdc {
         }
         self.arrivals[0] -= master;
         self.main = self.arrivals[0];
-        if self.monitoring {
-            self.align_monitor_inputs();
-        }
+        self.wait_before_returns();
         for e in &mut self.edges {
             e.delay = self.arrivals[e.dest] - self.nodes[e.src].arrival;
             // Extra retention is for future plans only. Keep the existing fallback boundary.
@@ -479,6 +454,26 @@ impl PreparedPathPdc {
             }
         }
         true
+    }
+
+    /// Separate stem outputs share a track clock. As in the fallback mixer,
+    /// outputs fed by returns also share the latest return clock. Master-only
+    /// latency is shared through overlapping channels in solve().
+    fn align_stems(&mut self) {
+        let output = |i: usize| i == 0 || i > self.buses.len();
+        let mut track = 0;
+        let mut returned = 0;
+        for node in &self.nodes {
+            if !node.aux {
+                track = track.max(node.arrival);
+            } else if self.edges[node.first..node.end].iter().any(|e| output(e.dest)) {
+                returned = returned.max(node.arrival);
+            }
+        }
+        for edge in self.edges.iter().filter(|e| output(e.dest)) {
+            let wait = if self.nodes[edge.src].aux { track.max(returned) } else { track };
+            self.arrivals[edge.dest] = self.arrivals[edge.dest].max(wait);
+        }
     }
 
     /// How much history a route that waits and has none yet can take from the strip's own delay
@@ -504,6 +499,11 @@ impl PreparedPathPdc {
     pub(crate) fn edge(&self, id: TrackId, slot: usize) -> Option<usize> {
         self.edge_indices.get(&(id, slot)).copied()
     }
+    #[cfg(test)]
+    pub(crate) fn send_waits(&self, id: TrackId, slot: usize) -> bool {
+        self.edge(id, slot + 1).is_some_and(|i| self.edges[i].delay > 0)
+    }
+
     pub(crate) fn scratch(&mut self, edge: usize, frames: usize, front_only: bool) -> &mut [Vec<f32>] {
         let e = &mut self.edges[edge];
         e.ring.front_only &= front_only;
@@ -520,6 +520,7 @@ impl PreparedPathPdc {
         dst: &mut [Vec<f32>],
         frames: usize,
         source_age: SignalAge,
+        feeding: bool,
         heard: std::ops::Range<usize>,
     ) -> SignalAge {
         let e = &mut self.edges[edge];
@@ -555,6 +556,9 @@ impl PreparedPathPdc {
             (true, false) => source_age.delayed(e.delay),
             (false, true) => source_age,
             (true, true) => SignalAge::Mixed,
+            // A running route still has a clock during silent preroll.
+            // A closed tap only contributes while its queued audio drains.
+            (false, false) if feeding => source_age.delayed(e.delay),
             (false, false) => SignalAge::Empty,
         }
     }

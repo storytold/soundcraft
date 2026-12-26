@@ -679,3 +679,74 @@ fn leaving_the_feedback_fallback_keeps_unchanged_tracks_on_time() {
     let wrong = misplaced_after_edits(s, &signal, &[(1024, &remove), (2048, &restore)]);
     assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
 }
+
+/// A track's input is monitored through a folder beside a clip, while another track is slower.
+/// Turning the monitor switch on or off neither plays the input a second time nor moves the clip.
+#[test]
+fn a_monitor_switch_repeats_no_input_and_does_not_move_a_folder() {
+    // The slower track is the first one, which waits 240 frames; the second plays `signal`.
+    let (mut s, _, signal) = delayed_send_session();
+    let clip = s.tracks[1].id;
+    let folder = s.add_bus("Folder", ChannelFormat::Stereo);
+    node(&mut s, TrackKind::Folder, "Folder", folder, Route::Main);
+    let mixer = &mut s.track_mut(clip).unwrap().mixer;
+    mixer.sends[0] = None;
+    mixer.output = Route::Bus(folder);
+    let vox = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Vox"));
+    let mixer = &mut s.track_mut(vox).unwrap().mixer;
+    mixer.input = Route::Hardware("In 1-2".into());
+    mixer.output = Route::Bus(folder);
+    let mut engine = MixEngine::new(48_000.0, 256);
+    let mut out = vec![vec![0.0; 256]; 2];
+    for block in 0..12 {
+        let on = (4..8).contains(&block);
+        s.track_mut(vox).unwrap().mixer.input_monitor = on;
+        engine.input = vec![vec![2.0; 256]; 2];
+        engine.render(&s, block as i64 * 256, 256, &mut out);
+        for (i, &x) in out[1].iter().enumerate() {
+            let want = (block * 256 + i).checked_sub(240).map_or(0.0, |at| signal[at]) + if on { 2.0 } else { 0.0 };
+            assert!((x - want).abs() < 1e-3, "block {block}, frame {i}: {x}, want {want}");
+        }
+    }
+}
+
+/// A monitored track plays through one folder and moves to another, beside a slower track. The folder it
+/// left plays nothing of it again.
+#[test]
+fn a_folder_that_loses_its_last_feed_plays_nothing_again() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let late = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Late"));
+    s.track_mut(late).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    let [first, second] = ["First", "Second"].map(|name| s.add_bus(name, ChannelFormat::Stereo));
+    node(&mut s, TrackKind::Folder, "First", first, Route::Main);
+    node(&mut s, TrackKind::Folder, "Second", second, Route::Main);
+    let synth = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Synth"));
+    let mixer = &mut s.track_mut(synth).unwrap().mixer;
+    mixer.input = Route::Hardware("In 1-2".into());
+    mixer.input_monitor = true;
+    mixer.output = Route::Bus(first);
+    let mut engine = MixEngine::new(48_000.0, 512);
+    engine.input = vec![vec![0.5; 512]; 2];
+    let mut out = vec![vec![0.0; 512]; 2];
+    for block in 0..8 {
+        if block == 4 {
+            s.track_mut(synth).unwrap().mixer.output = Route::Bus(second);
+        }
+        engine.render(&s, block * 512, 512, &mut out);
+        assert!(out[0].iter().all(|x| (x - 0.5).abs() < 1e-3), "block {block}: {:?}", out[0].iter().find(|x| (**x - 0.5).abs() >= 1e-3));
+    }
+}
+
+#[test]
+fn moving_playback_between_folders_and_main_keeps_every_sample() {
+    let (mut s, reference, signal) = late_and_changing_reference();
+    let [a, b] = ["A", "B"].map(|name| {
+        let bus = s.add_bus(name, ChannelFormat::Stereo);
+        node(&mut s, TrackKind::Folder, name, bus, Route::Main);
+        bus
+    });
+    let route = |target: Route| move |s: &mut Session| s.track_mut(reference).unwrap().mixer.output = target.clone();
+    let wrong = misplaced_after_edits(s, &signal, &[(768, &route(Route::Bus(a))), (1536, &route(Route::Bus(b))), (2304, &route(Route::Main))]);
+    assert!(wrong.is_empty(), "{} misplaced samples, starting at {:?}", wrong.len(), wrong.first());
+}

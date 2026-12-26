@@ -19,6 +19,7 @@ mod master_insert_latency;
 mod midi_clip_start;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod parallel_folder_pdc;
+mod plugin_automation_steps;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod prefader_sends;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

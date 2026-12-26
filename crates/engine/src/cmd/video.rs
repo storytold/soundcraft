@@ -229,7 +229,8 @@ mod tests {
 
         let staggered = soundcraft_video::synth::h264_mkv(0, Some(20_000_000)).unwrap();
         let mut audio_only = Engine::default();
-        let result = crate::io::import_video_bytes(&mut audio_only, &path.to_string_lossy(), staggered, at).unwrap();
+        std::fs::write(&path, staggered).unwrap();
+        let result = audio_only.execute("file.import_video", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
         assert!(result["audio"].is_object() && result["video"].is_null(), "{result}");
         assert!(result["video_error"].as_str().is_some_and(|error| error.contains("start together")), "{result}");
         assert!(audio_only.session().videos.is_empty());
@@ -299,7 +300,7 @@ mod tests {
         let path = movie.to_string_lossy().into_owned();
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        let prepared = crate::io::prepare_movie(&path, rate).unwrap();
+        let prepared = crate::io::prepare_movie(&path, rate, None).unwrap();
         assert!(!prepared.is_empty());
         // What is on disk now is no movie, at the length and time of the one that was read: only the offer can
         // import a picture.
@@ -342,6 +343,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A movie with a second of stereo sound, and the same file with its picture track marked as something else, so
+    /// that only the sound is left.
+    fn movie_and_talk(dir: &std::path::Path) -> (String, String) {
+        let sound: Vec<[i16; 2]> = (0..48_000).map(|i| [(i % 1_000) as i16; 2]).collect();
+        let movie = soundcraft_video::synth::h264_mp4_with_sound(3, 3, &sound).unwrap();
+        let mut talk = movie.clone();
+        let picture = talk.windows(4).position(|w| w == b"vide").unwrap();
+        talk[picture..picture + 4].copy_from_slice(b"meta");
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        (file("movie.mp4", &movie), file("talk.mp4", &talk))
+    }
+
+    /// A soundtrack too long to hold in memory comes in with its movie, converted to a file of the session that it
+    /// plays from; so does such sound in a file without a picture. What it plays is what a short soundtrack gives.
+    #[test]
+    fn a_long_soundtrack_is_converted_to_a_file_of_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, talk) = movie_and_talk(dir.path());
+        let mut e = Engine::default();
+        let saved = dir.path().join("song.scraft");
+        e.execute("session.save_as", &json!({"path": saved.to_string_lossy()})).unwrap();
+        let short = e.execute("file.import_video", &json!({"path": movie})).unwrap();
+        let held = e.session().pool.get(e.session().sources[0].id).unwrap().buffer.channels.clone();
+        assert_eq!(held[0].len(), 48_000);
+
+        let _limit = crate::io::ImportLimit::set(10_000);
+        for (path, picture) in [(&movie, true), (&talk, false)] {
+            let r = e.execute("file.import_video", &json!({"path": path, "at": 4_800})).unwrap();
+            assert_eq!(r["video"].is_object(), picture, "{r}");
+            assert_eq!((&r["audio"]["frames"], &r["audio"]["channels"]), (&short["audio"]["frames"], &short["audio"]["channels"]), "{r}");
+            let src = e.session().sources.last().unwrap();
+            let file = std::path::PathBuf::from(&src.path);
+            assert_eq!(file.parent(), Some(dir.path().join("Audio Files").as_path()), "{}", src.path);
+            assert!(!src.unsaved, "it is the session's file already");
+            let (_, converted) = craft_audio::decode(&std::fs::read(&file).unwrap(), Some("wav")).unwrap();
+            assert_eq!(converted.channels, held);
+        }
+        let videos = e.session().videos.len();
+        assert_eq!(videos, 2, "the sound of the last one has no picture");
+    }
+
+    /// Without a folder to convert into, only a soundtrack that is too long is left out, with the reason.
+    #[test]
+    fn a_long_soundtrack_without_a_folder_leaves_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, talk) = movie_and_talk(dir.path());
+        let _limit = crate::io::ImportLimit::set(10_000);
+        let mut e = Engine::default();
+        let r = e.execute("file.import_video", &json!({"path": movie})).unwrap();
+        assert!(r["video"].is_object() && r["audio"].is_null(), "{r}");
+        assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("too large")), "{r}");
+        assert!(e.execute("file.import_video", &json!({"path": talk})).is_err());
+        let why =
+            |path: &str| crate::io::prepare_movie(path, 48_000, None).unwrap().without_a_folder("the disk is full").audio.unwrap_err().to_string();
+        assert!(why(&movie).contains("the disk is full"));
+        let silent = dir.path().join("silent.mp4");
+        std::fs::write(&silent, soundcraft_video::synth::h264_mp4(3, 3).unwrap()).unwrap();
+        assert!(!why(&silent.to_string_lossy()).contains("the disk is full"), "it has no soundtrack to convert");
+    }
+
+    /// Linux counts the bytes that each thread reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_movie_is_not_read_whole() {
+        const EXTRA: u32 = 4 << 20;
+        let read_so_far = || -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            io.lines().find_map(|line| line.strip_prefix("rchar: ")).unwrap().parse().unwrap()
+        };
+        // The same silent movie, followed by data that belongs to neither picture nor sound.
+        let mut bytes = soundcraft_video::synth::h264_mp4(3, 3).unwrap();
+        bytes.extend((EXTRA + 8).to_be_bytes());
+        bytes.extend(b"free");
+        bytes.resize(bytes.len() + EXTRA as usize, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silent.mp4");
+        std::fs::write(&path, bytes).unwrap();
+
+        let before = read_so_far();
+        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, None).unwrap();
+        let read = read_so_far() - before;
+        assert!(movie.picture.is_ok() && movie.audio.is_err());
+        assert!(read < u64::from(EXTRA), "{read} bytes were read to find no soundtrack");
+    }
+
+    /// A movie that is not placed, or whose import is cancelled, leaves no converted file behind.
+    #[test]
+    fn a_movie_that_is_not_placed_leaves_no_converted_soundtrack() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, _) = movie_and_talk(dir.path());
+        let _limit = crate::io::ImportLimit::set(10_000);
+        let audio = dir.path().join("Audio Files");
+        let large = crate::io::LargeImport { dir: audio.clone(), owner_only: false, cancel: Default::default(), named: Default::default() };
+        let files = || std::fs::read_dir(&audio).map_or(0, |d| d.flatten().count());
+        let prepared = crate::io::prepare_movie(&movie, 48_000, Some(&large)).unwrap();
+        assert_eq!(files(), 1);
+        let mut e = Engine::default();
+        std::fs::write(&movie, b"another file by now").unwrap();
+        e.offer_movie(prepared);
+        assert!(e.execute("file.import_video", &json!({"path": movie})).is_err());
+        e.drop_offered_imports();
+        assert_eq!(files(), 0);
+
+        let (movie, _) = movie_and_talk(dir.path());
+        large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(crate::io::prepare_movie(&movie, 48_000, Some(&large)).is_err());
+        assert_eq!(files(), 0);
+    }
+
     /// The path the import queue asks with may name another file by the time the command runs (a link pointed
     /// elsewhere, a folder renamed): nothing was prepared for that file. The command does not take this for a
     /// direct call, which would read and decode it on the UI thread.
@@ -358,7 +472,7 @@ mod tests {
         let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        e.offer_movie(crate::io::prepare_movie(&read, rate).unwrap());
+        e.offer_movie(crate::io::prepare_movie(&read, rate, None).unwrap());
         let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
         assert!(err.contains("changed while it was being imported"), "{err}");
         assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");
@@ -368,5 +482,124 @@ mod tests {
         let r = e.execute("file.import_video", &json!({"path": named_now})).unwrap();
         assert_eq!(r["video"]["length"], 120_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new folder `name`, with the session file `Song.scraft` in it: a Video track that shows `movie`, and `Vox`.
+    fn song_with_a_movie(name: &str, movie: &str) -> (std::path::PathBuf, Engine) {
+        let dir = std::env::temp_dir().join(format!("sc-video-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(movie), soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_video", &json!({"path": dir.join(movie).to_string_lossy()})).unwrap();
+        e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+        e.execute("session.save_as", &json!({"path": dir.join("Song.scraft").to_string_lossy()})).unwrap();
+        (dir, e)
+    }
+
+    /// In the session it is from, each of the two movies has the same number.
+    #[test]
+    fn an_imported_video_track_shows_its_own_movie() {
+        let (dir, mut e) = song_with_a_movie("import-here", "here.mp4");
+        let (donor, _) = song_with_a_movie("import-there", "there.mp4");
+        e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy()})).unwrap();
+        let s = e.session();
+        let shown = s.tracks.iter().filter_map(|t| t.clips().first()?.video_source()).map(|id| s.video(id).map(|v| v.name.as_str()));
+        assert_eq!(shown.collect::<Vec<_>>(), [Some("here.mp4"), Some("there.mp4")]);
+        for dir in [dir, donor] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Only a session that another program wrote has such numbers.
+    #[test]
+    fn an_import_tells_a_movie_from_a_sound_with_the_same_number() {
+        let (donor, mut e) = song_with_a_movie("import-same", "there.mp4");
+        let s = e.session_mut();
+        let beep = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+        let sound = crate::io::add_source(s, "beep.wav", beep, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "beep", sound, 0, 0, 480);
+        s.tracks[1].playlist_mut().unwrap().clips.push(clip);
+        s.videos[0].id = sound;
+        if let ClipContent::Video { source, .. } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content {
+            *source = sound;
+        }
+        let song = json!({"path": donor.join("Song.scraft").to_string_lossy()});
+        e.execute("session.save_as", &song).unwrap();
+        let mut e = Engine::default();
+        let sources = e.execute("file.import_session_data", &song).unwrap()["sources"].clone();
+        let s = e.session();
+        let movie = s.video(s.tracks[0].clips()[0].video_source().unwrap()).map(|v| v.name.as_str());
+        let sound = s.source(s.tracks[1].clips()[0].source().unwrap()).map(|a| a.name.as_str());
+        assert_eq!((sources, movie, sound), (json!(2), Some("there.mp4"), Some("beep")));
+        let _ = std::fs::remove_dir_all(donor);
+    }
+
+    /// An earlier import can have left the movie behind.
+    #[test]
+    fn an_imported_clip_without_a_movie_shows_none_of_this_session() {
+        let (dir, mut e) = song_with_a_movie("import-kept", "here.mp4");
+        let (donor, mut other) = song_with_a_movie("import-lost", "lost.mp4");
+        other.session_mut().videos.clear();
+        let song = json!({"path": donor.join("Song.scraft").to_string_lossy()});
+        other.execute("session.save_as", &song).unwrap();
+        e.execute("file.import_session_data", &song).unwrap();
+        let s = e.session();
+        let shown = s.tracks.iter().filter_map(|t| t.clips().first()?.video_source()).map(|id| s.video(id).map(|v| v.name.as_str()));
+        assert_eq!(shown.collect::<Vec<_>>(), [Some("here.mp4"), None]);
+        for dir in [dir, donor] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The donor's folder has moved, and is given from the working folder on.
+    #[test]
+    fn an_imported_movie_found_beside_its_session_is_shown_from_there() {
+        let (old, _) = song_with_a_movie("import-moved", "there.mp4");
+        let donor = std::path::PathBuf::from(format!("sc-video-import-moved-{}", std::process::id()));
+        std::fs::create_dir_all(&donor).unwrap();
+        for file in ["there.mp4", "Song.scraft"] {
+            std::fs::copy(old.join(file), donor.join(file)).unwrap();
+        }
+        std::fs::remove_dir_all(old).unwrap();
+        let mut e = Engine::default();
+        let r = e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy()}));
+        let movie = e.session().videos.first().map(|v| std::path::PathBuf::from(&v.path));
+        let shown = movie.as_ref().is_some_and(|movie| movie.is_absolute() && movie.is_file());
+        let _ = std::fs::remove_dir_all(donor);
+        assert!(shown, "{movie:?}: {r:?}");
+    }
+
+    #[test]
+    fn an_import_names_a_movie_that_is_gone() {
+        let (donor, _) = song_with_a_movie("import-gone", "gone.mp4");
+        std::fs::remove_file(donor.join("gone.mp4")).unwrap();
+        let mut e = Engine::default();
+        let r = e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy()})).unwrap();
+        assert!(r["missing"][0].as_str().is_some_and(|m| m.contains("gone.mp4")), "{r}");
+        let _ = std::fs::remove_dir_all(donor);
+    }
+
+    /// A session can store the place of a movie from its own folder on.
+    #[test]
+    fn an_imported_movie_that_is_gone_is_looked_for_in_the_folder_it_is_from() {
+        let (donor, mut e) = song_with_a_movie("import-place", "gone.mp4");
+        std::fs::remove_file(donor.join("gone.mp4")).unwrap();
+        e.session_mut().videos[0].path = "gone.mp4".into();
+        let song = donor.join("Song.scraft");
+        e.execute("session.save_as", &json!({"path": song.to_string_lossy()})).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path": song.to_string_lossy()})).unwrap();
+        assert_eq!(e.session().videos[0].path, crate::io::stored_path("gone.mp4", &song).unwrap().to_string_lossy());
+        let _ = std::fs::remove_dir_all(donor);
+    }
+
+    #[test]
+    fn an_import_leaves_the_movie_of_a_track_that_stays_behind() {
+        let (donor, _) = song_with_a_movie("import-some", "there.mp4");
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy(), "tracks": ["Vox"]})).unwrap();
+        assert_eq!(e.session().videos, []);
+        let _ = std::fs::remove_dir_all(donor);
     }
 }
