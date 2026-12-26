@@ -157,14 +157,20 @@ disables persistence. Without an override, Stable uses the user profile or a wri
 `SoundCraftData` beside the executable in portable mode. Nightly needs an explicit
 `SOUNDCRAFT_CONFIG_DIR` to persist these settings.
 
-The desktop app also reads `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND` (Linux) and
-`RUST_LOG` (see the [README](../README.md#logs) and [the control protocol](control-protocol.md)).
+The desktop app also reads `SOUNDCRAFT_NO_SYSTEM_FONTS`, `SOUNDCRAFT_WAYLAND` (Linux),
+`SOUNDCRAFT_RENDERER` (macOS) and `RUST_LOG` (see the [README](../README.md#logs) and [the control protocol](control-protocol.md)).
 `soundcraft --help` lists them.
 
 `SOUNDCRAFT_NO_PREFS`, `SOUNDCRAFT_NO_SYSTEM_FONTS` and `SOUNDCRAFT_WAYLAND` are on/off switches with
 one rule: `1/on/true/yes` is on, `0/off/false/no` is off (any case, spaces ignored), and unset or
 blank is the default (off). A value that isn't one of these spellings is ignored (the default applies).
 The desktop app logs a warning that names the variable.
+
+`SOUNDCRAFT_RENDERER` picks the window's renderer on macOS: `wgpu` uses wgpu only, and `gl` (also
+`opengl` or `glow`) uses eframe's OpenGL renderer from the start. Unset, SoundCraft starts with wgpu
+and, if wgpu can't get a GPU device before the app is created, starts again with OpenGL. The log
+says which renderer started (`renderer: …`). Other platforms always use wgpu. Any other value is
+ignored, with a warning that names the variable.
 
 ## Desktop app launch flags
 

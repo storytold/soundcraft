@@ -33,6 +33,7 @@ mod nightly_session;
 #[cfg(any(windows, test))]
 mod overdue;
 mod process_identity;
+mod renderer;
 mod switch;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11_errors;
@@ -114,6 +115,33 @@ fn hand_over_monitors(app: &mut SoundApp, frame: &eframe::Frame) {
             video_window::monitor([at.x as f32, at.y as f32], [size.width as f32, size.height as f32], m.scale_factor() as f32)
         });
         video_window::set_monitors(app, monitors.collect());
+    }
+}
+
+impl App {
+    /// What the app does as it leaves, from eframe's `on_exit`.
+    fn exit(&mut self) {
+        #[cfg(windows)]
+        watch(self.4.as_ref(), false);
+        if let Some(mut bounce) = self.0.bounce.take()
+            && let Err(error) = bounce.wait_for_publication()
+        {
+            log::warn!("bounce publication on exit: {error}");
+        }
+        self.0.close_autosave();
+        save_prefs(&self.2, &self.0.ui);
+        if let Some(logger) = self.1 {
+            logger.report_audio_thread();
+        }
+        // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
+        // returns: release the player's plugin instances and shut plugin hosting down here, and
+        // start the helper of an update that waits for the app to close.
+        self.0.set_player(None);
+        soundcraft_engine::shutdown_plugin_hosts();
+        self.0.start_pending_update();
+        // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
+        // process from inside AppKit's terminate, so this is that channel's only exit path.
+        self.0.services.run_exit_hook();
     }
 }
 
@@ -208,28 +236,15 @@ impl eframe::App for App {
         #[cfg(windows)]
         watch_for_overdue_frames(&self.0, &mut self.4, ui.ctx(), frame);
     }
+    #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self) {
-        #[cfg(windows)]
-        watch(self.4.as_ref(), false);
-        if let Some(mut bounce) = self.0.bounce.take()
-            && let Err(error) = bounce.wait_for_publication()
-        {
-            log::warn!("bounce publication on exit: {error}");
-        }
-        self.0.close_autosave();
-        save_prefs(&self.2, &self.0.ui);
-        if let Some(logger) = self.1 {
-            logger.report_audio_thread();
-        }
-        // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
-        // returns: release the player's plugin instances and shut plugin hosting down here, and
-        // start the helper of an update that waits for the app to close.
-        self.0.set_player(None);
-        soundcraft_engine::shutdown_plugin_hosts();
-        self.0.start_pending_update();
-        // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
-        // process from inside AppKit's terminate, so this is that channel's only exit path.
-        self.0.services.run_exit_hook();
+        self.exit();
+    }
+    /// macOS builds eframe's OpenGL renderer too (see renderer.rs), which changes this signature; the
+    /// context is unused.
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.exit();
     }
 }
 
@@ -540,38 +555,11 @@ fn main() -> eframe::Result {
         engine.set_media_catalog(prefs.media_catalog.clone());
         engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
     }
-    let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(os_window::name_for(os_window::identity()))
-            .with_inner_size(sane_window_size(prefs.window_size))
-            .with_maximized(prefs.window_maximized)
-            .with_min_inner_size([960.0, 600.0])
-            .with_drag_and_drop(true)
-            .with_app_id(os_window::app_id()),
-        // Cmd/Ctrl+X/C/V arrive as keys, for Edit › Cut, Copy and Paste on clips; text fields get
-        // them back as clipboard events from `shortcuts::clipboard_keys` (#1473).
-        clipboard_shortcuts: false,
-        ..Default::default()
-    };
-    if let Some(icon) = app_icon() {
-        options.viewport = options.viewport.with_icon(icon);
-    }
     // The menu bar's key equivalents for the Mix window, whose input the app's hook doesn't see.
     #[cfg(target_os = "macos")]
     let other_viewports = std::sync::Arc::new(native_menu::OtherViewports::default());
     #[cfg(target_os = "macos")]
-    {
-        options.viewport_hooks = Some(other_viewports.clone());
-    }
-    // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
-    // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
-    #[cfg(target_os = "windows")]
-    let renderer = graphics::prepare(&mut options);
-    #[cfg(target_os = "windows")]
-    let fallback_options = options.clone();
-    // Set when OpenGL could not start and DirectX 12 draws on Windows' software renderer instead.
-    #[cfg(target_os = "windows")]
-    let software_notice = &std::cell::Cell::new(false);
+    let menu_viewports = other_viewports.clone();
     // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
     // manager showed a "no" cursor. Run through XWayland when it's there; SOUNDCRAFT_WAYLAND=1
     // keeps the native Wayland backend.
@@ -579,13 +567,46 @@ fn main() -> eframe::Result {
     let forced_x11 = env.use_xwayland(std::env::var_os("DISPLAY").as_ref());
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let forced_x11 = false;
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if forced_x11 {
-        options.event_loop_builder = Some(Box::new(|b| {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            b.with_x11();
-        }));
-    }
+    let (window_size, window_maximized) = (sane_window_size(prefs.window_size), prefs.window_maximized);
+    // The window options for one attempt with `renderer` (macOS may make a second, see renderer.rs).
+    let options = move |renderer: renderer::Renderer| {
+        let mut options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title(os_window::name_for(os_window::identity()))
+                .with_inner_size(window_size)
+                .with_maximized(window_maximized)
+                .with_min_inner_size([960.0, 600.0])
+                .with_drag_and_drop(true)
+                .with_app_id(os_window::app_id()),
+            // Set explicitly: with the OpenGL renderer built in (macOS), eframe would default to it.
+            renderer: eframe_renderer(renderer),
+            // Cmd/Ctrl+X/C/V arrive as keys, for Edit › Cut, Copy and Paste on clips; text fields get
+            // them back as clipboard events from `shortcuts::clipboard_keys` (#1473).
+            clipboard_shortcuts: false,
+            ..Default::default()
+        };
+        if let Some(icon) = app_icon() {
+            options.viewport = options.viewport.with_icon(icon);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            options.viewport_hooks = Some(menu_viewports.clone());
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if forced_x11 {
+            options.event_loop_builder = Some(Box::new(|b| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                b.with_x11();
+            }));
+        }
+        options
+    };
+    let renderer_choice = env.renderer;
+    // Set when OpenGL could not start and DirectX 12 draws on Windows' software renderer instead.
+    #[cfg(target_os = "windows")]
+    let software_notice = std::rc::Rc::new(std::cell::Cell::new(false));
+    #[cfg(target_os = "windows")]
+    let software_notice_in_app = std::rc::Rc::clone(&software_notice);
     // Nightly session health: an owned lease plus a record removed only by a clean exit, so the
     // next start can say when the previous one did not finish. Stable and a secondary window keep
     // their existing behaviour and touch nothing. No document names or paths are collected.
@@ -615,7 +636,9 @@ fn main() -> eframe::Result {
         }
     };
     let plugin_activity_dir = env.config_dir.as_ref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-activity"));
-    let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
+    // Everything the window starts (audio, the control server, agents) is in here, run once by
+    // whichever attempt gets as far as creating the app.
+    let create: eframe::AppCreator<'static> = Box::new(move |cc| {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
         #[cfg(all(unix, not(target_os = "macos")))]
         x11_errors::ignore_other_connections(cc);
@@ -675,7 +698,7 @@ fn main() -> eframe::Result {
             dialogs::open_path(&mut app, f);
         }
         #[cfg(target_os = "windows")]
-        if software_notice.get() {
+        if software_notice_in_app.get() {
             let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
             let notice = soundcraft_ui_egui::localization::text(
                 "Windows is drawing SoundCraft on the CPU, which is slow and keeps the processor busy. Updating the graphics driver should fix this.",
@@ -714,40 +737,80 @@ fn main() -> eframe::Result {
             #[cfg(windows)]
             None,
         )))
-    };
-    // Kept outside eframe, so a window whose graphics did not start can be opened again.
-    let create_app = std::cell::RefCell::new(Some(create_app));
-    let open_window = |options| {
-        eframe::run_native(
-            os_window::name_for(os_window::identity()),
-            options,
-            Box::new(|cc| match create_app.borrow_mut().take() {
-                Some(create_app) => create_app(cc),
-                None => Err("SoundCraft's window was already created".into()),
-            }),
-        )
-    };
-    let result = open_window(options);
-    // OpenGL failed before SoundCraft was created (for example, when only Windows' own OpenGL 1.1
-    // is there): open the window again on DirectX 12, which then draws on Windows' software
-    // renderer, and say so once.
-    #[cfg(target_os = "windows")]
-    let result = match result {
-        Err(eframe::Error::Wgpu(error)) if renderer == graphics::Renderer::Gl && create_app.borrow().is_some() => {
-            log::warn!("Windows graphics: OpenGL could not start ({error}); falling back to DirectX 12 on the software renderer");
-            software_notice.set(true);
-            let mut options = fallback_options;
-            graphics::configure(&mut options, &graphics::Renderer::Dx12, eframe::wgpu::Dx12Compiler::from_env());
-            open_window(options)
-        }
-        result => result,
-    };
+    });
+    // wgpu first; on macOS, OpenGL if wgpu can't start before the app is created (renderer.rs).
+    let result = renderer::start(
+        renderer_choice,
+        cfg!(target_os = "macos"),
+        create,
+        |renderer, once| {
+            let open_window = |options| {
+                let once = once.clone();
+                eframe::run_native(
+                    os_window::name_for(os_window::identity()),
+                    options,
+                    Box::new(move |cc| {
+                        let create = once.take().ok_or("the SoundCraft window was already created")?;
+                        log_renderer(renderer, cc);
+                        create(cc)
+                    }),
+                )
+            };
+            #[cfg(not(target_os = "windows"))]
+            let result = open_window(options(renderer));
+            // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
+            // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
+            #[cfg(target_os = "windows")]
+            let result = {
+                let mut first = options(renderer);
+                let backend = graphics::prepare(&mut first);
+                match open_window(first) {
+                    // OpenGL failed before SoundCraft was created (for example, when only Windows' own
+                    // OpenGL 1.1 is there): open the window again on DirectX 12, which then draws on
+                    // Windows' software renderer, and say so once.
+                    Err(eframe::Error::Wgpu(error)) if backend == graphics::Renderer::Gl && !once.taken() => {
+                        log::warn!("Windows graphics: OpenGL could not start ({error}); falling back to DirectX 12 on the software renderer");
+                        software_notice.set(true);
+                        let mut second = options(renderer);
+                        graphics::configure(&mut second, &graphics::Renderer::Dx12, eframe::wgpu::Dx12Compiler::from_env());
+                        open_window(second)
+                    }
+                    result => result,
+                }
+            };
+            result
+        },
+        |e| matches!(e, eframe::Error::Wgpu(_)),
+    );
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
     plugin_activity::finish();
     control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
+}
+
+/// eframe's renderer for `renderer`. Only macOS builds the OpenGL one; elsewhere `renderer::start`
+/// never asks for it.
+fn eframe_renderer(renderer: renderer::Renderer) -> eframe::Renderer {
+    match renderer {
+        renderer::Renderer::Wgpu => eframe::Renderer::Wgpu,
+        #[cfg(target_os = "macos")]
+        renderer::Renderer::Glow => eframe::Renderer::Glow,
+        #[cfg(not(target_os = "macos"))]
+        renderer::Renderer::Glow => eframe::Renderer::Wgpu,
+    }
+}
+
+/// Logs which renderer started the window (and wgpu's backend and GPU), so a tester can report it.
+fn log_renderer(renderer: renderer::Renderer, cc: &eframe::CreationContext<'_>) {
+    match &cc.wgpu_render_state {
+        Some(state) => {
+            let info = state.adapter.get_info();
+            log::info!("renderer: wgpu, {:?} on {} ({:?})", info.backend, info.name, info.device_type);
+        }
+        None => log::info!("renderer: {}", renderer.label()),
+    }
 }
 
 /// A saved window size, or the default when the prefs file holds nonsense (NaN, negative, tiny).
