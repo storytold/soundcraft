@@ -1446,6 +1446,38 @@ fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
     assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
 }
 
+/// Another response while the track plays: the reverb that takes over has its settings from its first
+/// sample. On the way there from the default Mix, it would let the dry track through.
+#[test]
+fn a_reverb_handed_over_while_the_track_plays_starts_at_its_mix() {
+    let (mut s, t) = session_with_dc(0.5, 48_000 * 4);
+    // Both answer a tenth of a second late: until then a reverb that is all wet is silent.
+    let mut late = vec![0.0; 4801];
+    late[4800] = 1.0;
+    let mut ins = Insert::new("ir_reverb");
+    ins.params.insert("mix".into(), 100.0);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut pos = 0;
+    for id in [SourceId(910), SourceId(911)] {
+        s.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![late.clone()] })));
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(id);
+        let spec = instance_specs(&s).remove(0);
+        let plugin = create_spec_instance(&spec, &s, 48_000.0, 512).unwrap().plugin;
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: spec.id, ch: spec.ch, plugin }]);
+        let mut peaks = Vec::new();
+        for _ in 0..20 {
+            eng.render(&s, pos, 512, &mut out);
+            pos += 512;
+            peaks.push(out[0].iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        }
+        assert!(peaks[..9].iter().all(|p| *p < 1e-4), "the dry track is heard: {peaks:?}");
+        assert!(peaks[10] > 0.3, "then the room answers: {peaks:?}");
+    }
+}
+
 struct Nan(Box<dyn Plugin>);
 
 impl Plugin for Nan {
@@ -5446,6 +5478,51 @@ fn a_fader_move_between_blocks_ramps_across_the_next_block() {
     // The level holds once it is reached.
     mixer.render(&s, 1024, 512, &mut out);
     assert!(out[0].iter().all(|x| (x - quiet).abs() < 1e-5));
+}
+
+/// While a fader's ride is written, the level that its lane ends on moves with the fader.
+#[test]
+fn a_ride_that_is_being_written_ramps_like_the_fader() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let mut mixer = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    set_level(&mut s, t, true, 0.0);
+    mixer.render(&s, 0, 512, &mut out);
+    let unity = out[0][511];
+    s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(512, -12.0);
+    mixer.render(&s, 512, 512, &mut out);
+    assert!((out[0][0] - unity).abs() < 1e-5, "{} from {unity}", out[0][0]);
+    assert!((out[0][511] - unity * db_to_gain(-12.0)).abs() < 1e-5, "{}", out[0][511]);
+}
+
+/// A ride starts over a curve that still moves: the level goes on from the curve to the ride, on a track and under a VCA
+/// Master. A curve that comes to its end by itself plays as it is drawn.
+#[test]
+fn the_first_block_of_a_ride_goes_on_from_the_curve_it_replaces() {
+    let curve = |points: &[(i64, f32)]| points.iter().map(|&(at, value)| soundcraft_model::AutomationPoint { at, value }).collect::<Vec<_>>();
+    for vca in [false, true] {
+        let (mut s, member, fader) = session_under(TrackKind::Vca);
+        let on = if vca { fader } else { member };
+        let mut out = vec![vec![0.0; 512]; 2];
+        MixEngine::new(48_000.0, 512).render(&s, 0, 512, &mut out);
+        let unity = out[0][511];
+        let is = |heard: f32, db: f32| assert!((heard - unity * db_to_gain(db)).abs() < 1e-5, "VCA {vca}: {heard}, not at {db} dB");
+        // 0.01 dB a sample.
+        s.track_mut(on).unwrap().lane_mut(&AutoParam::Volume).points = curve(&[(0, 0.0), (1100, -11.0)]);
+        let mut mixer = MixEngine::new(48_000.0, 512);
+        for start in [0, 512, 1024] {
+            mixer.render(&s, start, 512, &mut out);
+            is(out[0][0], -0.01 * start as f32);
+            is(out[0][511], (-0.01 * (start + 511) as f32).max(-11.0));
+        }
+        let mut mixer = MixEngine::new(48_000.0, 512);
+        mixer.render(&s, 0, 512, &mut out);
+        s.track_mut(on).unwrap().lane_mut(&AutoParam::Volume).points = curve(&[(0, 0.0), (500, -30.0)]);
+        mixer.adopt(Vec::new()); // The player hands every edit over like this, and the mixer syncs to it.
+        mixer.render(&s, 512, 512, &mut out);
+        is(out[0][0], -5.12);
+        is(out[0][511], -30.0);
+    }
 }
 
 /// A steady track under another fader at 0 dB: the Master, or the track's VCA Master.

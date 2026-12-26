@@ -920,7 +920,7 @@ fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
         // leave the gap between the selected clips in place.
         let others = s.track(t).map(|tr| tr.clips().iter().filter(|x| x.id != id).collect::<Vec<_>>()).unwrap_or_default();
         if next {
-            others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| st - c.end())
+            others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| ops::delta_to_end_at(s, t, c, st))
         } else {
             others.iter().filter(|x| x.end() <= c.start).map(|x| x.end()).max().map(|en| en - c.start)
         }
@@ -1006,8 +1006,9 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     if c.time_locked || c.edit_locked {
         return Err(bad(id, "the clip is locked"));
     }
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
-    let Some(src) = render_stretched(s, id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
+    let Some(src) = render_stretched(s, folder.as_ref(), id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
     let ratio = target.len() as f64 / c.length.max(1) as f64;
     let scale = |x: Samples| soundcraft_time::to_samples(x as f64 * ratio);
     let mut nc = c.clone();

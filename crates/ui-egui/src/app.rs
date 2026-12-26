@@ -16,7 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
-pub(crate) use audio::{LowLatency, SignalWatch};
+pub(crate) use audio::{LowLatency, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
@@ -61,6 +61,8 @@ impl SoundApp {
             recorder_failed: false,
             low_latency_said: None,
             stop_note: Vec::new(),
+            lost_refusal: None,
+            stall: None,
             output_wait_said: false,
             audio_problem: None,
             presses_after_panels: Vec::new(),
@@ -125,6 +127,7 @@ impl SoundApp {
             song_start_warning_doc: None,
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
+            mix_find: mix_window::MixFind::default(),
             synthetic: Vec::new(),
             synthetic_batch: None,
             synthetic_pointer_active: false,

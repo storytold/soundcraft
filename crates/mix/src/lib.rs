@@ -126,8 +126,9 @@ pub use stream::playback_reading;
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, open_streamed,
-    open_streamed_until, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses, set_stream_cache_limit,
-    source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
+    open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
+    set_stream_cache_limit, source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures,
+    whole,
 };
 use strip::{
     ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
@@ -1496,7 +1497,9 @@ impl MixEngine {
         let frames = blk.frames;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             // For every slot, also one that isn't heard now: its fader may move meanwhile.
-            let ramp = strip.send_faders.get_mut(i).and_then(|before| send_ramp(before, send_fader(t, i), frames));
+            let age = if snd.as_ref().is_some_and(|snd| snd.pre_fader) { strip.send_pre_age } else { strip.send_post_age };
+            let fader = send_fader(t, i, blk.clock(age), frames);
+            let ramp = strip.send_faders.get_mut(i).and_then(|before| send_ramp(before, fader, frames));
             let Some(snd) = snd else {
                 if let Some(line) = strip.send_extra.get_mut(i) {
                     line.clear();
@@ -1524,7 +1527,6 @@ impl MixEngine {
                 continue;
             }
             let tap: &[Vec<f32>] = if delayed { &strip.outbuf } else { tap };
-            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
             let aligned_by = if snd.pre_fader { strip.align_pre.len } else { strip.align.len };
             let waited = age.delayed(if delayed { wait } else { 0 });
             // A send goes to a bus or to an output path, in that path's width.

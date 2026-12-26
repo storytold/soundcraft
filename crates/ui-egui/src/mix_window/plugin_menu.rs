@@ -274,10 +274,11 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
         ui.menu_button(label, |ui| {
             // Built only while the submenu is open.
             let s = app.engine.session();
+            let shown = super::find::shown(s, &app.mix_find);
             let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = s
                 .tracks
                 .iter()
-                .filter(|t| super::in_mix(s, t))
+                .filter(|t| super::in_mix(s, t) || shown.contains(&t.id))
                 .map(|t| {
                     let names = t
                         .mixer

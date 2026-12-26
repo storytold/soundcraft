@@ -737,6 +737,62 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None));
 }
 
+/// A player on the silent clock, which needs no audio device.
+fn silent_player() -> Player {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    Player::silent_clock(Shared::new(), tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx)
+}
+
+#[test]
+fn a_lost_output_refuses_play_even_after_the_loss_was_reported() {
+    let p = silent_player();
+    assert!(!p.lost());
+    assert!(p.play(0, None, None));
+    assert!(p.is_playing());
+    p.stop();
+    p.fault.gone.store(true, Ordering::Relaxed);
+    assert_eq!(p.trouble(), Some(OutputTrouble::Gone));
+    assert_eq!(p.trouble(), None, "reported once");
+    assert!(p.lost(), "still lost after it was reported");
+    assert!(!p.play(0, None, None), "a lost output does not start");
+    assert!(!p.is_playing(), "the transport must not sit at a playhead nothing advances");
+}
+
+/// An output that stopped asking for audio (seen on Windows right after a Model 12 replug) is
+/// as unusable as a lost one: once the stall is reported, Play is refused until a reconnect,
+/// instead of a transport stuck at 0 and a take of nothing.
+#[test]
+fn a_stalled_output_stays_lost_after_the_stall_was_reported() {
+    let fault = Fault::default();
+    assert!(!fault.lost());
+    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled));
+    assert!(fault.lost(), "a stalled output cannot play");
+    assert_eq!(fault.trouble(false), None, "reported once");
+    assert!(fault.lost(), "still lost once the transport stopped and the stall is no longer measured");
+}
+
+#[test]
+fn a_player_made_lost_or_stalled_for_tests_refuses_play() {
+    let session = Arc::new(soundcraft_model::Session::default());
+    for stalled in [false, true] {
+        let p = Player::lost_for_tests(Arc::clone(&session), "UFX", stalled);
+        assert!(p.lost());
+        assert!(!p.play(0, None, None));
+        assert_eq!(p.device_name, "UFX");
+    }
+}
+
+#[test]
+fn an_output_whose_engine_failed_refuses_play() {
+    let p = silent_player();
+    let mut out = [0.0f32; 8];
+    guarded_block(&p.fault, &p.shared, &mut out, |_| std::panic::panic_any("a bug in the mix"));
+    assert!(p.lost());
+    assert!(!p.play(0, None, None));
+    assert!(!p.is_playing());
+}
+
 #[test]
 fn underruns_and_late_callbacks_are_counted_until_taken() {
     use std::time::Duration;
@@ -1819,6 +1875,62 @@ fn slow_plugin_windows_take_turns() {
         side.service_windows();
     }
     assert_eq!(counts(), [2, 2, 2, 2, 1]);
+}
+
+/// A window whose plugin sets a value and writes the window's size into its state once it gets its first turn.
+struct SetsUpAtItsTurn {
+    open: bool,
+    size: Arc<AtomicU64>,
+    report: Vec<(String, f32)>,
+}
+
+impl PluginEditor for SetsUpAtItsTurn {
+    fn open(&mut self) -> Result<(), String> {
+        self.open = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.open = false;
+    }
+    fn is_open(&self) -> bool {
+        self.open
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut self.report)
+    }
+    fn service_window(&mut self) {
+        if self.size.swap(1, Ordering::Relaxed) == 0 {
+            self.report.push(("gain".into(), 1.0));
+        }
+    }
+}
+
+/// Behind many slow windows a new one can still wait for its first turn when it has been open for a moment. What its
+/// plugin does then is no edit of the user's, and no reason to save its defaults over settings it refused.
+#[test]
+fn a_window_that_waited_for_its_first_turn_brings_no_edit() {
+    let mut side = Side::new(48_000.0, channel().1);
+    for slot in 0..3 {
+        side.editors.insert((TrackId(1), slot), Box::new(SlowWindow(Arc::default())));
+    }
+    let k = (TrackId(2), 0);
+    let size = Arc::new(AtomicU64::new(0));
+    let live = Arc::clone(&size);
+    side.states.insert(k, Box::new(move || Some(live.load(Ordering::Relaxed).to_le_bytes().to_vec())));
+    side.editors.insert(k, Box::new(SetsUpAtItsTurn { open: false, size: Arc::clone(&size), report: Vec::new() }));
+    side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
+    side.open_editor(k).unwrap();
+    side.service_windows();
+    assert_eq!(size.load(Ordering::Relaxed), 0, "still waiting");
+    side.heard.get_mut(&k).unwrap().opened = std::time::Instant::now().checked_sub(OPENING * 2);
+    let mut edits = side.editor_edits();
+    for _ in 0..side.editors.len() {
+        side.service_windows();
+        edits.extend(side.editor_edits());
+    }
+    assert_ne!(size.load(Ordering::Relaxed), 0, "it had its turn");
+    assert!(edits.iter().all(|(track, ..)| *track != k.0), "{edits:?}");
+    assert!(side.capture_states().is_empty(), "the refused settings stay");
 }
 
 /// An editor that records the values it is shown, and says whether it can show them.

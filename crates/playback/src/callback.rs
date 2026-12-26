@@ -18,6 +18,13 @@ pub(crate) struct Fault {
     pub(crate) failed: AtomicBool,
     /// The device went away or the stream was invalidated: only a reconnect can restore audio.
     pub(crate) gone: AtomicBool,
+    /// The device stopped asking for audio while playing (reported as `Stalled`): only a
+    /// reconnect can restore audio, as for a lost stream. Kept on every audio system, from one
+    /// observation: on Windows (WASAPI, a Model 12 just replugged) Play was accepted after the
+    /// stall with the position stuck at 0. Also seen after a Windows sleep and wake (Model 12):
+    /// the output stalled, and again after each Reconnect until the interface was replugged (see
+    /// the UI's `STALLED_AGAIN`).
+    stalled: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// One more than `beats` was where the output was last found stalled; 0 if it never was.
@@ -50,13 +57,22 @@ pub struct AudioHealth {
 }
 
 impl Fault {
+    /// True while the output cannot play: a block panicked, the stream was lost, or the device
+    /// stopped asking for audio. Unlike [`Fault::trouble`], it keeps answering after the UI has
+    /// been told.
+    pub(crate) fn lost(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) || self.gone.load(Ordering::Relaxed) || self.stalled.load(Ordering::Relaxed)
+    }
+
     /// What stopped the output, once.
     pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
-        } else if stalled {
+        } else if stalled || self.stalled.load(Ordering::Relaxed) {
+            // Kept: the stall is measured only while playing, and the transport stops on it.
+            self.stalled.store(true, Ordering::Relaxed);
             OutputTrouble::Stalled
         } else {
             return None;
@@ -2167,7 +2183,7 @@ impl Side {
         open.sort_unstable();
         let next = self.served.map_or(0, |last| open.partition_point(|key| *key <= last));
         open.rotate_left(next);
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         for key in open {
             if let Some(e) = self.editors.get_mut(&key) {
                 e.service_window();
@@ -2176,6 +2192,14 @@ impl Side {
             if started.elapsed() >= WINDOWS_FOR {
                 break;
             }
+        }
+    }
+
+    /// Gives every open editor window its turn, however long that takes: what a plugin reports only
+    /// from its window's timer can't wait for a next call when its instance is about to go away.
+    pub(crate) fn service_every_window(&mut self) {
+        for e in self.editors.values_mut().filter(|e| e.is_open()) {
+            e.service_window();
         }
     }
 
@@ -2194,6 +2218,12 @@ impl Side {
             } else {
                 None
             };
+            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
+            if settled && !heard.was_settled && e.is_open() {
+                // Among many slow windows it may not have had its turn yet (see `service_windows`). What the plugin
+                // does as its window opens belongs to this look: later it would pass for the user's edit.
+                e.service_window();
+            }
             // Before the reports are read: those of every block counted here are among them.
             let blocks = e.blocks_run();
             let mut edits = e.idle();
@@ -2208,7 +2238,6 @@ impl Side {
                 heard.start = None;
             }
             heard.drop_start_values(&mut edits);
-            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
             let is_open = e.is_open();
             let note_open = is_open && settled && std::mem::take(&mut heard.first_open);
             if is_open && settled {

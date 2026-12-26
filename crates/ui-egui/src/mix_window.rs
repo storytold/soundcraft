@@ -12,6 +12,7 @@ use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 pub(crate) mod drop_notice;
+mod find;
 mod insert_drag;
 mod instrument_drag;
 mod modifiers;
@@ -23,6 +24,7 @@ mod send_drag;
 mod sends;
 mod slots;
 
+pub(crate) use find::{MixFind, command as find_command, heading as find_heading};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
@@ -258,12 +260,12 @@ fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
     chain
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each folder's own strip
+/// Draw the horizontal Mix window strips for visible non-video tracks, or those of them it keeps, with a frame round each folder's own strip
 /// and its members (a closed or empty folder's frame holds only its strip), scroll one requested strip into view and open New Tracks when the space past the last strip is
 /// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
+    let ids = find::update(app, ui.ctx());
     let s = app.engine.session();
-    let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
     let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
     let folders: Vec<bool> = ids.iter().map(|id| s.track(*id).is_some_and(Track::is_folder)).collect();
     // A cyclic chain is cut at 64 links by `enclosing_folders`, so a hostile file can't make this unbounded. A
@@ -1686,12 +1688,19 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         ui.painter().rect_stroke(nr, CornerRadius::same(2), Stroke::new(FOCUS_RING_W, ring), StrokeKind::Inside);
     }
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
+        // Shift adds only strips on screen, not ones Find or Spill left out between them.
+        let shown = find::shown(app.engine.session(), &app.mix_find);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| shown.contains(&t.id));
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
-    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    nresp.context_menu(|ui| {
+        find::spill_item(app, ui, id);
+        let session = app.engine.session();
+        let selected = find::in_reach(session, &app.mix_find, session.edit.selected_tracks.clone());
+        crate::edit_window::track_context_menu_among(app, ui, id, nresp.id, &selected);
+    });
     // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
     crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));
