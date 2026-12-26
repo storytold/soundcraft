@@ -3247,6 +3247,78 @@ fn low_latency_monitoring_lasts_through_another_sample_rate_and_ends_with_the_in
     assert!(!silent(&mut st), "the new output isn't the input's interface");
 }
 
+/// Muting the software copy of an input takes nothing from the mix's delay, though the muted track is the slowest one:
+/// a take lands where it does with Low Latency Monitoring off. So it does in a punch, in a loop, and when the option is
+/// switched or the output moves to another device during the take.
+#[test]
+fn low_latency_monitoring_does_not_move_a_take() {
+    use std::time::{Duration, Instant};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum During {
+        Nothing,
+        Switched,
+        OutputMoved,
+    }
+    let t0 = Instant::now();
+    let lands = |on: bool, punch: Option<Range>, looped: Option<Range>, during: During| {
+        let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+        s.edit.delay_compensation = true;
+        s.edit.set_flag("options.low_latency_monitoring", on);
+        maximizers(&mut s, t, 2);
+        let mixer = &mut s.track_mut(t).unwrap().mixer;
+        (mixer.record_arm, mixer.input_monitor) = (true, true);
+        tx.send(Cmd::Input(Arc::clone(&ring), true)).unwrap();
+        tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
+        st.shared.output_latency.observe(Some(Duration::from_micros(6_750)), 480, 48_000);
+        let mut quiet = true;
+        let callback = |st: &mut AudioState, k: u32, clock: bool| {
+            ring.push(&[0.5; 256]);
+            st.callback_at = Some(t0 + Duration::from_micros(u64::from(k) * 16_000 / 3));
+            st.playback_clock = clock.then(|| 100.0 + f64::from(k) * 256.0 / 48_000.0);
+            let mut out = [0.0f32; 512];
+            st.fill(&mut out, 2);
+            out.iter().all(|x| *x == 0.0)
+        };
+        // The input is heard for a while before the pass, as it is when a track is armed.
+        (0..10).for_each(|k| quiet &= callback(&mut st, k, true));
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::Punch(punch)).unwrap();
+        tx.send(Cmd::Play { from: 0, end: None, looped }).unwrap();
+        (10..30).for_each(|k| quiet &= callback(&mut st, k, true));
+        match during {
+            During::Nothing => {}
+            During::Switched => {
+                s.edit.set_flag("options.low_latency_monitoring", !on);
+                tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+            }
+            During::OutputMoved => stream::note_reroute(&st.shared, &cpal::Error::new(cpal::ErrorKind::DeviceChanged)),
+        }
+        // A moved output no longer tells the stream clock's time (see `latency::clock_still_usable`).
+        let quiet_after = (30..70).filter(|k| !callback(&mut st, *k, during != During::OutputMoved)).count() == 0;
+        let captured = latency::Moment { at: t0 + Duration::from_millis(50), clock: Some(100.05) };
+        let start = punch.map_or(0, |p| p.start);
+        let heard = &st.shared.heard;
+        let round = looped.map(|l| l.len() as f64);
+        let (at, _) = heard.take_start_heard(start as f64, 48_000.0, round, Some(captured), None).unwrap();
+        let offset = latency::placement_offset(at, captured, 48_000.0, Some(Duration::from_millis(14)));
+        let kept = heard.punch_compensation(start as f64, 48_000.0);
+        let compensation = heard.take_start_compensation(start as f64, 48_000.0);
+        assert_eq!(compensation, 2 * MAXIMIZER, "on: {on}, punch {punch:?}, loop {looped:?}, {during:?}");
+        ((quiet, quiet_after), (offset, compensation, kept, st.shared.position.load(Ordering::Relaxed)))
+    };
+    let (punch, looped) = (Range::new(2_000, 9_000), Range::new(0, 4_800));
+    for (punch, looped) in [(None, None), (Some(punch), None), (None, Some(looped))] {
+        for during in [During::Nothing, During::Switched, During::OutputMoved] {
+            let (off, on) = (lands(false, punch, looped, during), lands(true, punch, looped, during));
+            let at = format!("punch {punch:?}, loop {looped:?}, {during:?}");
+            assert_eq!(off.0, (false, during == During::Switched), "off, {at}: who plays the input");
+            assert_eq!(on.0, (true, during == During::Nothing), "on, {at}: who plays the input");
+            assert_eq!(on.1, off.1, "{at}: the take moved");
+        }
+    }
+}
+
 /// In a session at twice the device rate, monitoring that starts again keeps a whole callback of
 /// the newest input: the callback's device frames are counted in session frames before trimming,
 /// so the input lasts to the end of the callback instead of running out halfway.
