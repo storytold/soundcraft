@@ -50,9 +50,12 @@ pub fn specs() -> Vec<CommandSpec> {
             let path = str_param(p, "path").filter(|p| !p.trim().is_empty()).ok_or_else(|| bad("session.save_copy", "`path` required"))?.to_string();
             let file = crate::io::session_file(&path);
             refuse_replacing(e, "session.save_copy", &file, p)?;
-            let written = crate::io::save_session_copy_to(e, file)?;
+            let (destination,written) = crate::io::save_session_copy_to(e, file)?;
+            if cfg!(target_arch="wasm32"){
+                return Ok(json!({"path":destination,"delivery":"download_requested","bundled_sources":written,"full_session_portability":"not_assessed"}));
+            }
             let linked = e.session().sources.iter().filter(|src| crate::io::linked(src)).count();
-            Ok(json!({"path":path, "audio_files_written":written, "linked_audio":linked, "audio_complete":linked == 0, "full_session_portability":"not_assessed"}))
+            Ok(json!({"path":destination, "audio_files_written":written, "linked_audio":linked, "audio_complete":linked == 0, "full_session_portability":"not_assessed"}))
         }),
         cmd!(noundo "session.save_template", "Save As Template...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_template", "`path` required"))?.to_string();

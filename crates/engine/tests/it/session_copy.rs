@@ -181,3 +181,28 @@ fn a_linked_source_is_reported_and_stays_external_on_reopen() {
     assert_eq!(PathBuf::from(&reopened.session().sources[0].path), wav);
     assert!(reopened.session().sources[0].reference.external);
 }
+
+#[test]
+fn a_same_folder_copy_preserves_unrelated_staging_files_and_restores_changed_pcm() {
+    let dir = Scratch::new("changed-pcm");
+    let mut e = fixture();
+    let original = dir.0.join("Original.scraft");
+    e.execute("session.save_as", &json!({"path":original})).unwrap();
+    let src = &e.session().sources[0];
+    let id = src.id;
+    let input = dir.0.join(&src.path);
+    let sentinel = dir.0.join("Copy.scraft.tmp");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    let expected: Vec<_> = e.session().pool.get(id).unwrap().buffer.channels[0].iter().map(|x| x.to_bits()).collect();
+    let copy = dir.0.join("Copy.scraft");
+    let intact = e.execute("session.save_copy", &json!({"path":copy})).unwrap();
+    assert_eq!(intact["audio_files_written"], 0);
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+    std::fs::write(&input, b"cut").unwrap();
+    let next = dir.0.join("Next.scraft");
+    e.execute("session.save_copy", &json!({"path":next})).unwrap();
+    assert_eq!(std::fs::read(input).unwrap(), b"cut");
+    let mut opened = Engine::default();
+    assert!(io::open_session(&mut opened, next).unwrap().is_empty());
+    assert_eq!(opened.session().pool.get(id).unwrap().buffer.channels[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), expected);
+}

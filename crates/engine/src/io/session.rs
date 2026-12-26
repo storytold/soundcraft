@@ -313,12 +313,12 @@ pub fn session_copy_preview(e: &Engine) -> serde_json::Value {
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    save_session_copy_to(e, super::session_file(path))
+    save_session_copy_to(e, super::session_file(path)).map(|(_, count)| count)
 }
 
 /// Save to the same resolved name checked by the command, including an extensionless file that
 /// may disappear between the replace confirmation and the write.
-pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
+pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<(PathBuf, usize)> {
     let preview = session_copy_preview(e);
     if preview["ready"] != true {
         return Err(EngineError::BadParams(
@@ -332,10 +332,10 @@ pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
         if let Some(stem) = file.file_stem().and_then(OsStr::to_str).filter(|s| !s.is_empty()) {
             session.name = stem.into();
         }
-        let (bytes, _) = super::bundle::session_bundle(&session)?;
+        let (bytes, bundled) = super::bundle::session_bundle(&session)?;
         let file = format!("{}.{}", super::sanitize_name(&session.name), super::bundle::BUNDLE_EXTENSION);
         super::write_file(&file, &bytes)?;
-        return Ok(session.sources.len());
+        return Ok((PathBuf::from(file), bundled.sources.iter().filter(|x| bundled.pool.contains(x.id)).count()));
     }
     let bad = |message: &str| EngineError::BadParams("session.save_copy".into(), message.into());
     crate::file_access::check_write(&file).map_err(EngineError::Io)?;
@@ -351,7 +351,7 @@ pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
     {
         return Err(bad("choose a destination other than the open session"));
     }
-    write_session_at(e.session(), file, false, &mut NewFiles::new(), true).map(|(_, n, _)| n)
+    write_session_at(e.session(), file, false, &mut NewFiles::new(), true).map(|(_, n, path)| (path, n))
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
