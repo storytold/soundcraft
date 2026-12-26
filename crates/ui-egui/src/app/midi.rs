@@ -103,6 +103,9 @@ impl SoundApp {
         {
             let start = std::time::Instant::now();
             while !m.feed().captured(pass) && start.elapsed() < std::time::Duration::from_millis(100) {
+                if let Some(p) = &self.player {
+                    p.send_waiting();
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             m.feed().captured(pass)
