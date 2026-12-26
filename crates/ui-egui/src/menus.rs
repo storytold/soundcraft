@@ -103,6 +103,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.mix_find", "Find Mix Strips", "", None),
+    ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
@@ -1162,26 +1164,27 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.mix" => {
             app.ui.window = MainWindow::Mix;
-            app.focus_mix = app.ui.mix_separate;
+            crate::mix_window::bring_forward(app, MainWindow::Mix);
             json!({"window": "mix"})
         }
         "window.mix_separate" => {
             let v = toggle(&mut app.ui.mix_separate);
-            app.focus_mix = app.ui.mix_separate;
+            crate::mix_window::bring_forward(app, MainWindow::Mix);
             v
         }
         "window.edit" => {
             app.ui.window = MainWindow::Edit;
+            crate::mix_window::bring_forward(app, MainWindow::Edit);
             json!({"window": "edit"})
         }
         "window.toggle_mix_edit" => {
-            if app.ui.mix_separate {
-                // Both are on screen: bring the Mix window forward instead.
-                app.focus_mix = true;
-            } else {
-                app.ui.window = if app.ui.window == MainWindow::Edit { MainWindow::Mix } else { MainWindow::Edit };
+            let other = if crate::mix_window::in_front(app) { MainWindow::Edit } else { MainWindow::Mix };
+            // With both on screen the main window keeps Edit, and the other one comes forward instead.
+            if !app.ui.mix_separate {
+                app.ui.window = other;
             }
-            json!({"window": app.ui.window})
+            crate::mix_window::bring_forward(app, other);
+            json!({"window": other})
         }
         "window.transport" => toggle(&mut app.ui.show_transport),
         "window.big_counter" => toggle(&mut app.ui.show_big_counter),
@@ -1388,6 +1391,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.mix_scroll_into_view = Some(track);
             json!({"track": track.0})
         }
+        "view.mix_find" | "view.mix_spill" => return Some(crate::mix_window::find_command(app, id, p)),
         "ui.new_tracks_dialog" => {
             return Some(Err("ui.new_tracks_dialog opens a dialog from the menu only; call track.new with parameters".into()));
         }

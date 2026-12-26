@@ -283,8 +283,7 @@ impl SoundApp {
         // before anything is read, the editors included.
         let before = self.stored_plugin_states();
         // The new player makes its plugins from the stored states and parameters.
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let polled = self.stored_plugin_states();
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
@@ -328,8 +327,7 @@ impl SoundApp {
         // state now keeps what the session last stored for it, and the user is told which. A state
         // that its new instance refuses is taken back, as in `reopen_player`.
         let before = self.stored_plugin_states();
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let polled = self.stored_plugin_states();
         let unread = self.capture_plugin_states_checked();
         let captured = self.stored_plugin_states();
@@ -474,7 +472,18 @@ impl SoundApp {
         // Auditions that changed with the session (an insert moved while auditioned) go in the
         // same message, so playback never pairs the new session with the old slots.
         let auditions = self.audition_changes();
-        self.player.as_ref().is_some_and(|p| p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions))
+        if self.player.is_none() {
+            return false;
+        }
+        let session = self.session_to_play();
+        self.player.as_ref().is_some_and(|p| {
+            // A command during playback can put audio not read from disk yet under the playhead: a
+            // new render, one Redo or unmuting brings back, or the copies Save As plays from.
+            if self.engine.transport.playing {
+                soundcraft_mix::prime_streams(&session, self.engine.transport.position, self.play_loop.map(|l| l.start));
+            }
+            p.update_session_with(session, self.engine.state_generations(), auditions)
+        })
     }
 
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,

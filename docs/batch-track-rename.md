@@ -7,7 +7,8 @@ in Edit, Mix or Track List. In the Track List, focus a track and press **Shift+F
 On Mac keyboards that use F10 for volume, hold **Fn** or **Globe** as well.
 The direct shortcut is **Option+Shift+R** on macOS and **Alt+Shift+R** elsewhere.
 A context action on a selected track retains the selected group; on an unselected track it selects
-that track alone. Numbering follows session track order, including explicit command targets.
+that track alone. While Find or Spill narrows the Mix window, its context action leaves out selected
+tracks whose strips aren't shown. Numbering follows session track order, including explicit command targets.
 
 Enable the stages you need. They run in this order:
 

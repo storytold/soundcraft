@@ -315,8 +315,7 @@ impl SoundApp {
         } else {
             Default::default()
         };
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let failed = self.capture_plugin_states_checked();
         self.keep_replaced_states(before);
         if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
@@ -373,8 +372,7 @@ impl SoundApp {
         // An edit made in a plugin's editor that the next poll would commit becomes the newest step, which is the one
         // Undo takes back: settle it before the slots are chosen, or they would be those of another step.
         if id == "edit.undo" {
-            self.editor_poll_due = true;
-            self.apply_editor_edits();
+            self.apply_last_editor_edits();
         }
         let slots = self.engine.plugin_slots_taken(id, params);
         let rewidens = matches!(id, "track.change_width" | "setup.main_format");
@@ -434,8 +432,7 @@ impl SoundApp {
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
             // the newer state.
-            self.editor_poll_due = true;
-            self.apply_editor_edits();
+            self.apply_last_editor_edits();
             unread = self.capture_plugin_states_checked();
         } else {
             self.store_taken_plugin_states(id, &params)?;
@@ -550,6 +547,8 @@ impl SoundApp {
                     self.dialogs.history_moved();
                 }
                 bounce::explain_what_is_missing(self, &v);
+                // Any other edit (or a replaced document) makes the next Undo something else.
+                self.expire_song_start_warning();
                 self.report_settings_not_saved(id, &unread, &mut v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
@@ -566,6 +565,8 @@ impl SoundApp {
                     "edit.fades_create" => self.report_fades(&v),
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),
+                    "event.move_song_start" => self.report_song_start(&v),
+                    "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
                     "track.split_into_mono" => self.report_split(&v),
                     "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
                     _ => {}
@@ -573,6 +574,7 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.mix_find.follow(self.engine.session());
                 Ok(v)
             }
             Err(e) => {
@@ -702,6 +704,38 @@ impl SoundApp {
             self.ui.announce_status();
         }
     }
+
+    /// Says when moving the song start back took changes away with the time before the new start.
+    fn report_song_start(&mut self, v: &Value) {
+        if v["changes_lost"] == true {
+            self.ui.status = song_start_changes_lost().to_string();
+            self.song_start_warning_doc = Some(self.engine.session_arc());
+            self.ui.announce_status();
+        } else {
+            self.forget_song_start_warning();
+        }
+    }
+
+    /// Clears the changes-lost warning once the document is no longer the one the move left (another edit came after it).
+    fn expire_song_start_warning(&mut self) {
+        if self.song_start_warning_doc.as_ref().is_some_and(|doc| self.engine.edited_since(doc)) {
+            self.forget_song_start_warning();
+        }
+    }
+
+    /// Clears the changes-lost warning when it no longer applies (Undo or Redo moved the history, another edit
+    /// came after the move, or a later move lost nothing), and leaves any other status alone.
+    fn forget_song_start_warning(&mut self) {
+        self.song_start_warning_doc = None;
+        if self.ui.status == song_start_changes_lost() {
+            self.ui.status.clear();
+        }
+    }
+}
+
+/// What the status line says when moving the song start back took changes away.
+fn song_start_changes_lost() -> &'static str {
+    crate::localization::text("The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.")
 }
 
 /// What the status line says of the automation a paste, move or copy left out (`skipped_lanes`).

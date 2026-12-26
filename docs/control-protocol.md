@@ -149,6 +149,8 @@ A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`
 
 The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4, 8, 16, 32 or 64, including whole-number JSON values such as `4.0`. The command rejects unsupported denominators and non-boolean `dotted` values before changing any setting. For example, `{"note_value":4,"dotted":true}` selects a dotted-quarter click, giving two clicks per 6/8 bar. Omit `note_value` to keep the stored denominator or pass `null` to restore the meter-denominator click. The separate `dotted` flag remains stored and is used when an explicit note value is selected again. When a session contains an unsupported stored denominator, readback reports `null` to match the meter-based playback fallback.
 
+`mix.impulse_list {folder}` names the impulse responses in a folder and the folders in it, and `mix.impulse_step {track?, slot, folder, by?}` has the IR Reverb in that insert slot play the next one in the same order (`by: 1`, the default), the previous one (`by: -1`) or one further on. The order is by name, folder by folder. A folder that holds a single response, however deep, is one entry under the folder's name (two that would get the same name, such as `Hall.wav` beside a folder `Hall`, go by their file names); hidden files, links and files that aren't audio are left out; four mono files that make one true-stereo response are one entry with an `error`, as they can't be loaded yet. A step passes over files that can't be loaded and gives the reasons in `skipped`; `place` and `of` say where it is in the list (12 of 300); at the end of the folder it changes nothing and `source` is `null`. Steps in a row in one reverb are one undo step, which brings back the response from before them. The response the last step brought in leaves the session when the next step or `mix.impulse_load` replaces it, unless a clip, the clipboard, another plugin, the room tone or a track preset saved meanwhile uses it. The response from before the steps stays, and so does a file already saved with the session.
+
 The `setup.current_timecode` command refuses a `timecode` the session's timecode rate doesn't have, and leaves the session start as it was: minutes or seconds past 59, a frame number past the rate's last, such as `01:00:00:30` at 30 fps, or a label drop-frame skips, such as `01:01:00;00` at 29.97 Drop. The fields are separated by `:`, `;` or `.`; bare digits, such as `100`, are refused too.
 
 ## Positions and references
@@ -195,6 +197,14 @@ track) brings the track to the top of the Edit window and the left of the Mix wi
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown. With `"reveal":true`, a hidden track, or one in a closed folder, is
 shown first (`track.reveal`), as the Groups list's Tracks submenu does.
 
+`view.mix_find {"text":"pad, keys"}` keeps only the Mix window strips whose names contain one of the
+words between the commas; `null` or an empty text ends it, and without `text` the Find strips field in
+the Mix window's TRACKS heading takes the keyboard. `view.mix_spill {"track":"Drums"}` keeps a folder, VCA or aux strip with the tracks that go
+into it and the master (without `track`, the first selected track); `{"track":null}` ends it. Both
+reach into closed folders but not hidden tracks, work together, and change only what the Mix window shows: they
+are not saved, and opening another session ends them. Both bring up the Tracks panel, whose heading says what is
+kept; closing it shows every strip again.
+
 `meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
 master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
 `max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
@@ -209,6 +219,13 @@ renders. The two can differ a little: a bounce of a range also renders the tail 
 leaves after the range's end, which playback of the range stops before; and for a main of 7.1 or wider
 the bounce does not yet weight the speakers as this meter does (#2257), so there the readings agree
 exactly only for stereo and 5.1.
+
+Mix in a window of its own (#635): `window.mix_separate {"value"?: bool}` opens or closes it. While it
+is open, `window.edit` brings the main window, which shows Edit, to the front, `window.mix` the Mix
+window, and `window.toggle_mix_edit` whichever of the two isn't in front or on its way there; with one
+window they change what it shows. `window.toggle_mix_edit` answers which one it chose, `{"window": "Edit"}`
+or `{"window": "Mix"}`. The answer doesn't say that the window has come forward: the system may leave it
+where it is, as Wayland does.
 
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
