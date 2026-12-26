@@ -294,18 +294,51 @@ fn copy_to_send_rejects_an_invalid_send_slot() {
     let history = e.undo_history().len();
     let lanes = |e: &Engine| e.session().tracks.iter().filter(|t| t.lane(&AutoParam::SendLevel(0)).is_some_and(|l| !l.points.is_empty())).count();
     let before = lanes(&e);
-    for bad_params in [json!({"track": "Kick", "send": 99}), json!({"track": "Kick", "send": "zz"})] {
+    for bad_params in [json!({"track": "Snare", "send": 99}), json!({"track": "Snare", "send": "zz"})] {
         let r = e.execute("automation.copy_to_send", &bad_params);
         assert!(r.is_err(), "{bad_params} accepted: {r:?}");
         assert_eq!(e.undo_history().len(), history, "{bad_params} pushed an undo step");
         assert_eq!(lanes(&e), before, "{bad_params} edited Send A");
     }
     // No `send` (the menu item's call) still means Send A.
-    e.execute("automation.copy_to_send", &json!({"track": "Kick"})).unwrap();
+    e.execute("automation.copy_to_send", &json!({"track": "Snare"})).unwrap();
     assert_eq!(lanes(&e), before + 1);
     // A valid slot still copies.
-    e.execute("automation.copy_to_send", &json!({"track": "Kick", "send": "a"})).unwrap();
+    e.execute("automation.copy_to_send", &json!({"track": "Snare", "send": "a"})).unwrap();
     assert_eq!(lanes(&e), before + 1);
+}
+
+/// The send follows the volume from then on: nothing of the curve it had stays in between.
+#[test]
+fn copy_to_send_replaces_the_curve_of_the_send() {
+    let mut e = crate::demo::demo_engine();
+    let t = e.session().track_by_name("Snare").unwrap().id;
+    e.execute("automation.set_point", &json!({"track": t.0, "param": "send_a_level", "at": 200, "value": -40.0})).unwrap();
+    let send = |e: &Engine| e.session().track(t).unwrap().lane(&AutoParam::SendLevel(0)).unwrap().points.clone();
+    e.execute("automation.copy_to_send", &json!({"track": t.0})).unwrap();
+    let fader = e.session().track(t).unwrap().mixer.volume_db;
+    assert_eq!(send(&e).iter().map(|p| (p.at, p.value)).collect::<Vec<_>>(), [(0, fader)], "without volume automation");
+
+    for (at, value) in [(100, -10.0), (300, -2.0)] {
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": at, "value": value})).unwrap();
+    }
+    e.execute("automation.copy_to_send", &json!({"track": t.0})).unwrap();
+    assert_eq!(send(&e), e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().points);
+}
+
+/// A curve for an empty slot would show nowhere, and take over a send put there later.
+#[test]
+fn copy_to_send_leaves_a_track_without_that_send_alone() {
+    let mut e = crate::demo::demo_engine();
+    let r = e.execute("automation.copy_to_send", &json!({"tracks": ["Kick", "Snare"]})).unwrap();
+    let id = |name: &str| e.session().track_by_name(name).unwrap().id;
+    assert_eq!(r, json!({"tracks": [id("Snare")], "slot": 0, "skipped": [id("Kick")]}));
+    assert!(e.session().track_by_name("Kick").unwrap().lane(&AutoParam::SendLevel(0)).is_none());
+
+    let (before, steps) = (e.session_arc(), e.undo_history().len());
+    let err = e.execute("automation.copy_to_send", &json!({"track": "Snare", "send": "c"})).unwrap_err().to_string();
+    assert!(err.contains("slot C"), "{err}");
+    assert_eq!((e.session_arc(), e.undo_history().len()), (before, steps));
 }
 
 #[test]
@@ -3581,6 +3614,139 @@ fn clip_gain_to_volume_keeps_an_overlap_louder_than_the_volume_line_can_play() {
                 let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
                 assert!(delta.abs() < 0.2, "{command}, trim {trim}: {start} changed by {delta} dB");
             }
+        }
+    }
+}
+
+const CLIP_GAIN_TO_VOLUME: [&str; 2] = ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"];
+
+#[test]
+fn clip_gain_to_volume_keeps_what_the_volume_line_cannot_play_as_clip_gain() {
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    // The clip's gain and gain line, the volume line, the trim line and the VCA's level.
+    type Case<'a> = (f32, &'a [(i64, f32)], &'a [(i64, f32)], &'a [(i64, f32)], f32);
+    let cases: [Case; 8] = [
+        (18.0, &[], &[], &[], 0.0),
+        (18.0, &[(1000, 0.0), (5000, -20.0), (7000, 0.0)], &[], &[], 0.0),
+        (9.0, &[], &[(0, -20.0), (8191, 9.0)], &[], 0.0),
+        // The trim takes the fader past its stop halfway, and back.
+        (9.0, &[], &[], &[(0, -6.0), (4000, 30.0), (8191, -6.0)], 0.0),
+        (-9.0, &[], &[], &[(0, 0.0), (8191, 30.0)], 0.0),
+        // The VCA leaves room, but a point of the line holds no more than 12 dB.
+        (24.0, &[], &[], &[], -20.0),
+        // A clip's own gain stops at 48 dB.
+        (36.0, &[], &[(0, -40.0)], &[], 0.0),
+        (36.0, &[(1000, 0.0), (7000, 36.0)], &[(0, -40.0)], &[], 0.0),
+    ];
+    for command in CLIP_GAIN_TO_VOLUME {
+        for (i, (gain, env, volume, trims, vca_db)) in cases.into_iter().enumerate() {
+            let (mut e, t) = tone_session(volume);
+            let vca = e.session_mut().add_track(TrackKind::Vca, ChannelFormat::Mono, Some("Master"));
+            e.session_mut().track_mut(vca).unwrap().mixer.volume_db = vca_db;
+            let tr = e.session_mut().track_mut(t).unwrap();
+            tr.mixer.vca = Some(vca.0);
+            for &(at, db) in trims {
+                tr.lane_mut(&trim).set_point(at, db);
+            }
+            let c = &mut tr.playlist_mut().unwrap().clips[0];
+            c.gain_db = gain;
+            c.gain_env = env.to_vec();
+            e.session_mut().edit.selection = Range::new(0, 8192);
+            let before = rendered(e.session());
+            e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+            let after = rendered(e.session());
+            for start in (0..8192).step_by(512) {
+                let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+                assert!(delta.abs() < 0.2, "{command}, case {i}: {start} changed by {delta} dB");
+            }
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_leaves_a_plain_clip_gain_for_the_rest_also_on_muted_and_overlapping_clips() {
+    for command in CLIP_GAIN_TO_VOLUME {
+        for muted in [false, true] {
+            let (mut e, t) = crossfade_on_the_gain_lines();
+            for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+                (c.gain_db, c.muted) = (18.0, muted);
+                c.gain_env.clear();
+            }
+            e.session_mut().edit.selection = Range::new(0, 8192);
+            e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+            for c in e.session().track(t).unwrap().clips() {
+                // The fader is at -3 dB, so 15 dB fit on the volume line.
+                assert!((c.gain_db - 3.0).abs() < 0.01 && c.gain_env.is_empty(), "{command}, muted {muted}: {} dB, {:?}", c.gain_db, c.gain_env);
+            }
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_is_refused_while_the_track_does_not_play_its_volume_line() {
+    use soundcraft_model::AutomationMode;
+    for command in CLIP_GAIN_TO_VOLUME {
+        for (mode, plays) in
+            [(AutomationMode::Off, false), (AutomationMode::Write, false), (AutomationMode::Read, true), (AutomationMode::Touch, true)]
+        {
+            let (mut e, t) = tone_session(&[]);
+            let reading = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Reading"));
+            let id = e.session_mut().new_clip_id();
+            let mut clip = Clip::audio(id, "other", SourceId(910), 0, 0, 8192);
+            clip.gain_db = 6.0;
+            e.session_mut().track_mut(reading).unwrap().playlist_mut().unwrap().clips.push(clip);
+            let tr = e.session_mut().track_mut(t).unwrap();
+            tr.mixer.automation_mode = mode;
+            tr.playlist_mut().unwrap().clips[0].gain_db = 6.0;
+            e.session_mut().edit.selection = Range::new(0, 8192);
+            let (session, before) = (e.session_arc(), rendered(e.session()));
+            let result = e.execute(command, &json!({"tracks": [reading.0, t.0], "start": 0, "end": 8192}));
+            assert_eq!(result.is_ok(), plays, "{command}, {mode:?}: {result:?}");
+            let delta = rms_db(&before, &rendered(e.session()));
+            assert!(delta.abs() < 0.05, "{command}, {mode:?}: changed by {delta} dB");
+            if let Err(error) = result {
+                assert!(error.to_string().contains("Tone"), "{error}");
+                assert!(std::sync::Arc::ptr_eq(&session, &e.session_arc()), "{command}, {mode:?}: something changed");
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_level() {
+    let commands = [
+        "automation.clip_gain_to_volume",
+        "automation.volume_to_clip_gain",
+        "edit.automation_coalesce_clip_gain_to_volume",
+        "edit.automation_coalesce_volume_to_clip_gain",
+    ];
+    for command in commands {
+        let (mut e, audio) = tone_session(&[]);
+        let s = e.session_mut();
+        let synth = s.add_track(TrackKind::Instrument, ChannelFormat::Mono, Some("Synth"));
+        let id = s.new_clip_id();
+        let mut clip = Clip::midi(id, "notes", 0, 8192, Default::default());
+        clip.gain_db = 12.0;
+        clip.gain_env = vec![(0, 0.0), (8000, 6.0)];
+        let tr = s.track_mut(synth).unwrap();
+        tr.playlist_mut().unwrap().clips.push(clip);
+        tr.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        let bus = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Bus"));
+        s.track_mut(bus).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        let level = |e: &Engine| {
+            [synth, bus].map(|id| {
+                let t = e.session().track(id).unwrap();
+                t.lane(&AutoParam::Volume).map(|l| [0, 4000, 8191].map(|at| l.value_at(at, t.mixer.volume_db)))
+            })
+        };
+        let before = level(&e);
+        // Together with an audio track the others are passed over; on their own the Convert commands say why not.
+        e.execute(command, &json!({"tracks": [synth.0, bus.0, audio.0], "start": 0, "end": 8192})).unwrap();
+        assert_eq!(level(&e), before, "{command}");
+        for track in [synth, bus] {
+            let alone = e.execute(command, &json!({"tracks": [track.0], "start": 0, "end": 8192}));
+            assert_eq!(alone.is_err(), command.starts_with("automation."), "{command}: {alone:?}");
+            assert_eq!(level(&e), before, "{command}");
         }
     }
 }

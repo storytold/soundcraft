@@ -30,6 +30,9 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("An import is using that file: wait for it to finish, or cancel it").to_owned());
         return false;
     }
+    // A punch still in its tail is placed first, so the bounce holds it (the dialog comes here
+    // without `run`, which does the same for the command).
+    app.settle_take_tail();
     app.take_editor_edits_for_export();
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
@@ -65,6 +68,8 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
         return Err(app.ui.status.clone());
     }
+    // As in [`start`]: a control request comes here without `run`, too.
+    app.settle_take_tail();
     app.take_editor_edits_for_export();
     let first = soundcraft_engine::cmd::stems_job(&app.export_engine(), params).and_then(|mut stems| Ok((stems.next_stem()?, stems)));
     match first {
@@ -254,7 +259,7 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
         app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
         return Some(Ok(serde_json::json!({})));
     }
-    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause"));
+    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause" | "cancel_take"));
     if !stops_playback && refuse_during_publication(app) {
         return Some(Err(app.ui.status.clone()));
     }

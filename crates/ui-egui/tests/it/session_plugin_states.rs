@@ -471,6 +471,73 @@ fn a_plugin_that_never_gives_its_settings_does_not_hold_a_width_change_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Another plugin's settings can hold back a plugin that would make a mono aux stereo. Tried again after a knob was turned,
+/// it still leaves the first plugin with settings it takes.
+#[test]
+fn a_plugin_put_on_a_mono_aux_again_still_goes_back_to_the_settings_the_others_take() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-widened-again-{}", std::process::id()));
+    let inserted = json!({"track": "Verb", "slot": "c", "plugin": "plate_reverb"});
+    let dragged = json!({"track": "Other", "slot": "a", "to_track": "Verb", "to_slot": "c"});
+    for (id, params) in [("mix.insert", inserted), ("mix.insert_transfer", dragged)] {
+        let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
+            e.execute("track.new", &json!({"name": "Verb", "kind": "aux", "format": "mono"})).unwrap();
+            for slot in ["a", "b"] {
+                e.execute("mix.insert", &json!({"track": "Verb", "slot": slot, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+                e.execute("mix.insert_state", &json!({"track": "Verb", "slot": slot, "state": b64::encode(&gain_state(gain))})).unwrap();
+            }
+            e.execute("track.new", &json!({"name": "Other", "kind": "aux", "format": "stereo"})).unwrap();
+            e.execute("mix.insert", &json!({"track": "Other", "slot": "a", "plugin": "plate_reverb"})).unwrap();
+        });
+        app.run("session.open", json!({"path": first})).unwrap();
+        let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+        h.run_steps(2);
+        let app = h.state_mut();
+        let verb = app.engine.session().tracks[0].id;
+        app.player().unwrap().set_state_reader(verb, 0, Box::new(|| Some(vec![0xff; 16])));
+        app.player().unwrap().set_state_reader(verb, 1, Box::new(|| None));
+        assert!(app.run(id, params.clone()).is_err(), "{id}");
+        app.player().unwrap().set_state_reader(verb, 0, Box::new(|| Some(vec![0xfe; 16])));
+        app.player().unwrap().set_state_reader(verb, 1, Box::new(|| Some(gain_state(1.5))));
+        app.run(id, params).unwrap();
+        h.run_steps(2);
+        let states = h.state().player().unwrap().capture_states();
+        assert_eq!(
+            states.into_iter().map(|(_, slot, state)| (slot, state)).collect::<Vec<_>>(),
+            [(0, gain_state(0.5)), (1, gain_state(1.5))],
+            "{id}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed output takes no session and makes no plugin again, so a refusal from before it says nothing about the
+/// settings the session holds since.
+#[test]
+fn plugin_settings_stay_in_the_session_while_the_output_has_failed() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-failed-output-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(2);
+    let vox = h.state().engine.session().tracks[0].id;
+    for (format, gain) in [("mono", 1.0), ("stereo", 1.5)] {
+        let app = h.state_mut();
+        app.player().unwrap().set_state_reader(vox, 0, Box::new(move || Some(gain_state(gain))));
+        app.run("track.change_width", json!({"tracks": ["Vox"], "format": format})).unwrap();
+        h.run_steps(2);
+    }
+    assert_eq!(stored(h.state()), Some(gain_state(1.5)));
+    let player = h.state().player().unwrap();
+    player.set_state_refused(vox, 0);
+    player.fail_output();
+    for _ in 0..2 {
+        h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+        h.run_steps(2);
+        assert_eq!(stored(h.state()), Some(gain_state(1.5)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A plugin that makes a mono aux stereo has the aux's other plugins made again, as a width change does.
 #[test]
 fn a_plugin_that_refuses_its_own_settings_on_a_widened_aux_goes_back_to_the_stored_ones() {

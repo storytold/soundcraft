@@ -202,17 +202,6 @@ impl Instance {
         v.is_finite().then_some(v)
     }
 
-    /// Plain → normalized, clamped to 0..1.
-    pub fn to_normalized(&self, id: u32, plain: f64) -> Option<f64> {
-        let c = self.controller.as_ref()?;
-        if !plain.is_finite() {
-            return None;
-        }
-        // SAFETY: valid controller.
-        let v = unsafe { c.plainParamToNormalized(id, plain) };
-        v.is_finite().then(|| v.clamp(0.0, 1.0))
-    }
-
     pub fn normalized_value(&self, id: u32) -> Option<f64> {
         let c = self.controller.as_ref()?;
         // SAFETY: valid controller.
@@ -742,11 +731,14 @@ impl Drop for Instance {
 
 /// Splits a state blob into (component, controller) parts. A blob without SoundCraft's container
 /// header is taken as a bare component state.
-pub(super) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    if data.len() > MAX_STATE_BYTES.saturating_mul(2) {
+pub(crate) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let Some(rest) = data.strip_prefix(STATE_MAGIC) else {
+        return (!data.is_empty() && data.len() <= MAX_STATE_BYTES.saturating_mul(2)).then_some((data, &[][..]));
+    };
+    // The two sections, each with its 4-byte length: the magic is not counted against their limit.
+    if rest.len() > MAX_STATE_BYTES.saturating_mul(2).saturating_add(8) {
         return None;
     }
-    let Some(rest) = data.strip_prefix(STATE_MAGIC) else { return (!data.is_empty()).then_some((data, &[][..])) };
     let take = |b: &[u8]| -> Option<(usize, usize)> {
         let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
         (n <= MAX_STATE_BYTES && b.len() >= 4 + n).then_some((4, 4 + n))
