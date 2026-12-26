@@ -219,11 +219,16 @@ struct Svf {
 }
 
 impl Svf {
+    /// What [`Self::step`] needs for the filter gain `g` and the damping `k`.
     #[inline]
-    fn lowpass(&mut self, x: f32, g: f32, k: f32) -> f32 {
+    fn coefs(g: f32, k: f32) -> [f32; 3] {
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
-        let a3 = g * a2;
+        [a1, a2, g * a2]
+    }
+
+    #[inline]
+    fn step(&mut self, x: f32, [a1, a2, a3]: [f32; 3]) -> f32 {
         let v3 = x - self.ic2;
         let v1 = a1 * self.ic1 + a2 * v3;
         let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
@@ -287,19 +292,27 @@ impl Voice {
         // The voice stops with its envelope, so that sets how far the other steps go.
         let mut amp = [0.0f32; RUN];
         let mut len = 0;
-        for (a, _) in amp.iter_mut().zip(out.iter()) {
-            if !self.active() {
-                break;
+        if self.amp.stage == Stage::Sustain {
+            // Until the note is let go, which is between runs.
+            amp.fill(self.amp.next(amp_rates));
+            len = out.len().min(RUN);
+        } else {
+            for (a, _) in amp.iter_mut().zip(out.iter()) {
+                if !self.active() {
+                    break;
+                }
+                *a = self.amp.next(amp_rates);
+                len += 1;
             }
-            *a = self.amp.next(amp_rates);
-            len += 1;
         }
-        let (mut inc1, mut inc2) = ([0.0f32; RUN], [0.0f32; RUN]);
-        for (i1, i2) in inc1.iter_mut().zip(&mut inc2).take(len) {
-            self.freq = if tone.glide_coef > 0.0 { self.target + (self.freq - self.target) * tone.glide_coef } else { self.target };
-            *i1 = self.freq * tone.bend / tone.sr;
-            *i2 = self.freq * tone.bend * tone.ratio2 / tone.sr;
+        let mut freq = [self.target; RUN];
+        if tone.glide_coef > 0.0 {
+            glide(&mut self.freq, self.target, tone.glide_coef, freq.get_mut(..len).unwrap_or_default());
+        } else {
+            self.freq = self.target;
         }
+        let inc1 = freq.map(|f| f * tone.bend / tone.sr);
+        let inc2 = freq.map(|f| f * tone.bend * tone.ratio2 / tone.sr);
         let (mut raw, mut second) = ([0.0f32; RUN], [0.0f32; RUN]);
         self.osc1.fill(tone.wave1, inc1.get(..len).unwrap_or(&[]), &mut raw);
         self.osc2.fill(tone.wave2, inc2.get(..len).unwrap_or(&[]), &mut second);
@@ -321,11 +334,30 @@ impl Voice {
             };
             last = Some((at, *g));
         }
-        for (((y, x), g), a) in out.iter_mut().zip(&raw).zip(&g).zip(&amp).take(len) {
-            self.vel = self.vel_target + (self.vel - self.vel_target) * tone.vel_coef;
-            *y += self.svf.lowpass(*x, *g, tone.k) * a * self.vel;
+        let mut vel = [self.vel_target; RUN];
+        if self.vel != self.vel_target {
+            glide(&mut self.vel, self.vel_target, tone.vel_coef, vel.get_mut(..len).unwrap_or_default());
+        }
+        let coefs = g.map(|g| Svf::coefs(g, tone.k));
+        let mut svf = self.svf;
+        for (x, c) in raw.iter_mut().zip(coefs).take(len) {
+            *x = svf.step(*x, c);
+        }
+        self.svf = svf;
+        for (((y, x), a), vel) in out.iter_mut().zip(&raw).zip(&amp).zip(&vel).take(len) {
+            *y += x * a * vel;
         }
     }
+}
+
+/// Fills `out` with the way from `cur` towards `target`, one step per sample.
+fn glide(cur: &mut f32, target: f32, coef: f32, out: &mut [f32]) {
+    let mut at = *cur;
+    for o in out {
+        at = target + (at - target) * coef;
+        *o = at;
+    }
+    *cur = at;
 }
 
 /// Frames a voice renders at a time.
@@ -717,7 +749,7 @@ mod run_tests {
             let raw = s1 * (1.0 - mix) + s2 * mix;
             let fc = (cutoff * 2f32.powf(env_oct * fe)).clamp(20.0, nyq);
             let g = (std::f32::consts::PI * fc / sr).tan();
-            let y = v.svf.lowpass(raw, g, k);
+            let y = v.svf.step(raw, Svf::coefs(g, k));
             out += y * a * v.vel;
         }
         out * 0.3
