@@ -222,6 +222,8 @@ struct Shared {
     /// asked for since is in [`Player::asked`].
     position: AtomicI64,
     playing: AtomicBool,
+    /// Whether a tail rings out after a stop.
+    ringing: AtomicBool,
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
@@ -241,6 +243,7 @@ impl Shared {
         Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            ringing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
@@ -1181,6 +1184,11 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutTails);
+    }
+
+    /// Whether what played before the last stop still rings out.
+    pub fn tail_rings(&self) -> bool {
+        self.shared.ringing.load(Ordering::Relaxed)
     }
 
     /// Stop. Reverbs, delays and released notes ring out; another Stop cuts them. Auditions sent before this never sound after it, even when they reach the audio

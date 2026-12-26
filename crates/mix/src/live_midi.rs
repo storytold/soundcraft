@@ -678,6 +678,14 @@ impl LiveNotes {
         }
     }
 
+    /// Release every auditioned note, and leave its tail to the transport's, which rings out too: the
+    /// instrument goes on with what else sounds on it.
+    pub(crate) fn release_auditions(&mut self, inst: &mut dyn Plugin) {
+        self.audition_all_off(inst);
+        self.audition_tail = 0;
+        self.end_ringing();
+    }
+
     /// Whether an auditioned note is held, or one was released so recently that its tail may
     /// still ring: a stopped engine keeps rendering the instrument meanwhile.
     pub(crate) fn auditioning(&self) -> bool {

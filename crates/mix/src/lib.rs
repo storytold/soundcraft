@@ -574,11 +574,21 @@ impl MixEngine {
     /// Let go of the notes the editor auditions, and leave everything else sounding. Never allocates.
     pub fn release_auditions(&mut self) {
         for st in self.strips.values_mut().filter(|st| st.live.auditioning()) {
-            let reset = match &mut st.instrument {
-                Some(i) => st.live.drop_auditions(Some(i.plugin.as_mut())),
-                None => st.live.drop_auditions(None),
-            };
-            st.restore_controllers |= reset;
+            match &mut st.instrument {
+                Some(i) => st.live.release_auditions(i.plugin.as_mut()),
+                None => _ = st.live.drop_auditions(None),
+            }
+        }
+    }
+
+    /// The tail that rings out is over, but something is heard live: reset the tracks that have no part in that, so
+    /// that nothing of the tail goes on in them. Auxes, folders and masters may carry both, and are left as they are.
+    /// Never allocates.
+    pub fn end_tail(&mut self, s: &Session) {
+        for t in s.tracks.iter().filter(|t| !matches!(t.kind, TrackKind::Aux | TrackKind::Folder | TrackKind::Master) && !midi_thru(t)) {
+            if let Some(st) = self.strips.get_mut(&t.id).filter(|st| !st.listening && !st.live.auditioning()) {
+                st.reset();
+            }
         }
     }
 
@@ -594,32 +604,7 @@ impl MixEngine {
 
     /// Reset all plugin state (on stop / seek).
     pub fn reset(&mut self) {
-        for s in self.strips.values_mut() {
-            for p in s.plugins.iter_mut().flatten() {
-                p.plugin.reset();
-                if p.failed && !p.retried {
-                    p.failed = false;
-                    p.retried = true;
-                }
-            }
-            if let Some(i) = &mut s.instrument {
-                i.plugin.all_notes_off();
-                i.plugin.reset();
-                if i.failed && !i.retried {
-                    i.failed = false;
-                    i.retried = true;
-                }
-            }
-            s.held.clear();
-            s.chase = true;
-            s.forget_faders();
-            s.live.clear();
-            s.forget_delay();
-            s.lfe.reset();
-            for fx in s.clip_fx.values_mut() {
-                fx.reset();
-            }
-        }
+        self.strips.values_mut().for_each(|s| s.reset());
         // Playback starts anew, also when it goes on from where it stopped.
         self.last_end = Samples::MIN;
         // Zeroed in place: rebuilding the entries would allocate on the audio thread at every
@@ -1317,6 +1302,7 @@ impl MixEngine {
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
                         && slot.plays(ins)
+                        && !(self.hush_generators && soundcraft_dsp::is_generator(&slot.id))
                     {
                         let clock = blk.clock(age);
                         apply_params(slot, ins, t, i, clock.at(0));

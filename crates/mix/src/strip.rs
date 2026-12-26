@@ -468,6 +468,34 @@ impl Strip {
         self.listening && self.heard.start == 0
     }
 
+    /// Drop all the state of its plugins, notes, faders and delay lines. Never allocates.
+    pub(crate) fn reset(&mut self) {
+        for p in self.plugins.iter_mut().flatten() {
+            p.plugin.reset();
+            if p.failed && !p.retried {
+                p.failed = false;
+                p.retried = true;
+            }
+        }
+        if let Some(i) = &mut self.instrument {
+            i.plugin.all_notes_off();
+            i.plugin.reset();
+            if i.failed && !i.retried {
+                i.failed = false;
+                i.retried = true;
+            }
+        }
+        self.held.clear();
+        self.chase = true;
+        self.forget_faders();
+        self.live.clear();
+        self.forget_delay();
+        self.lfe.reset();
+        for fx in self.clip_fx.values_mut() {
+            fx.reset();
+        }
+    }
+
     /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
     /// Nothing that came in late is left then.
     pub(crate) fn forget_delay(&mut self) {

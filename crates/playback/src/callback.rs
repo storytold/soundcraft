@@ -1272,7 +1272,8 @@ impl AudioState {
         self.mix.punch = self.punch;
         self.mix.ringing = self.ring.is_some();
         self.mix.hush_generators = self.ring.is_some() && !self.live;
-        let at = self.ring.as_ref().map_or(self.next, |r| r.at);
+        // What is heard live goes by the automation where the playhead is.
+        let at = self.ring.as_ref().filter(|_| !self.live).map_or(self.next, |r| r.at);
         self.mix.render(&self.session, at, n, &mut self.pending);
         if let Some(ring) = &mut self.ring
             && let Some((from, to)) = ring.rendered(self.mix.output_peak(n), n, self.session.sample_rate.as_f64(), self.live)
@@ -1548,11 +1549,14 @@ impl AudioState {
         self.live = midi_live || auditioning || audio_monitoring;
         if self.ring.as_ref().is_some_and(|r| r.over) {
             self.ring = None;
-            // Left as it is under what else is heard, which a reset would cut.
-            if !self.live {
+            if self.live {
+                // A reset would cut what else is heard.
+                self.mix.end_tail(&self.session);
+            } else {
                 self.mix.reset();
             }
         }
+        self.shared.ringing.store(self.ring.is_some(), Ordering::Relaxed);
         let monitoring = self.live || self.ring.is_some();
         if !self.playing && !monitoring {
             self.drop_midi();

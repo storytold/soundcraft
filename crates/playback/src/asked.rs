@@ -78,6 +78,7 @@ mod tests {
             let shared = Arc::new(Shared {
                 position: AtomicI64::new(0),
                 playing: AtomicBool::new(false),
+                ringing: AtomicBool::new(false),
                 speed: AtomicU32::new(1000),
                 meters: Mutex::default(),
                 output_latency: latency::ReportedLatency::default(),

@@ -18,9 +18,10 @@ impl SoundApp {
         self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
     }
 
-    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::hears_audio_input`]).
+    /// Whether the meters are live: while playing or ringing out after it, and while inputs are heard ([`soundcraft_mix::hears_audio_input`]).
     pub(crate) fn meters_live(&self) -> bool {
         self.engine.transport.playing
+            || self.player.as_ref().is_some_and(soundcraft_playback::Player::tail_rings)
             || (self.recorder.is_some() && soundcraft_mix::hears_audio_input(self.engine.session()))
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
