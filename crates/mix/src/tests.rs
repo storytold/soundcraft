@@ -1446,6 +1446,38 @@ fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
     assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
 }
 
+/// Another response while the track plays: the reverb that takes over has its settings from its first
+/// sample. On the way there from the default Mix, it would let the dry track through.
+#[test]
+fn a_reverb_handed_over_while_the_track_plays_starts_at_its_mix() {
+    let (mut s, t) = session_with_dc(0.5, 48_000 * 4);
+    // Both answer a tenth of a second late: until then a reverb that is all wet is silent.
+    let mut late = vec![0.0; 4801];
+    late[4800] = 1.0;
+    let mut ins = Insert::new("ir_reverb");
+    ins.params.insert("mix".into(), 100.0);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut pos = 0;
+    for id in [SourceId(910), SourceId(911)] {
+        s.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![late.clone()] })));
+        s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(id);
+        let spec = instance_specs(&s).remove(0);
+        let plugin = create_spec_instance(&spec, &s, 48_000.0, 512).unwrap().plugin;
+        eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: spec.id, ch: spec.ch, plugin }]);
+        let mut peaks = Vec::new();
+        for _ in 0..20 {
+            eng.render(&s, pos, 512, &mut out);
+            pos += 512;
+            peaks.push(out[0].iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        }
+        assert!(peaks[..9].iter().all(|p| *p < 1e-4), "the dry track is heard: {peaks:?}");
+        assert!(peaks[10] > 0.3, "then the room answers: {peaks:?}");
+    }
+}
+
 struct Nan(Box<dyn Plugin>);
 
 impl Plugin for Nan {
@@ -3120,6 +3152,11 @@ fn first_edits_of_a_track_need_no_new_buffers_in_realtime_use() {
     assert!(eng.strips[&b].align.len > latency, "the other track waits for the lookahead");
 }
 
+/// A send to the main mix at 0 dB: a new one is silent.
+fn audible_send() -> soundcraft_model::SendSlot {
+    soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Main) }
+}
+
 /// Parts made ahead are the ones the engine would make itself: the same edits sound the same with and without them.
 #[test]
 fn parts_made_ahead_sound_like_the_engines_own() {
@@ -3152,11 +3189,11 @@ fn parts_made_ahead_sound_like_the_engines_own() {
         match step {
             10 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("compressor")),
             // Sends that wait as a track output does: a first one, another next to it, in both widths below, and none.
-            12 => s.track_mut(first).unwrap().mixer.sends[1] = Some(soundcraft_model::SendSlot::new(Route::Main)),
-            40 => s.track_mut(first).unwrap().mixer.sends[3] = Some(soundcraft_model::SendSlot::new(Route::Main)),
+            12 => s.track_mut(first).unwrap().mixer.sends[1] = Some(audible_send()),
+            40 => s.track_mut(first).unwrap().mixer.sends[3] = Some(audible_send()),
             64 => s.track_mut(first).unwrap().mixer.sends[1] = None,
             68 => s.track_mut(first).unwrap().mixer.sends.truncate(2),
-            74 => s.track_mut(first).unwrap().mixer.sends[1] = Some(soundcraft_model::SendSlot::new(Route::Main)),
+            74 => s.track_mut(first).unwrap().mixer.sends[1] = Some(audible_send()),
             15 => second = Some(add(&mut s)),
             20 => s.track_mut(first).unwrap().mixer.output = Route::Bus(bus),
             25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
@@ -3190,6 +3227,107 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     }
     assert_eq!(engines[0].parts_made_here(), 0);
     assert!(engines[1].parts_made_here() > 0);
+}
+
+/// A track made wider and given another send, both before the next block: its first send, which waits for an aux, plays on
+/// with the sound it holds.
+#[test]
+fn a_waiting_send_keeps_its_sound_when_two_edits_come_at_once() {
+    let mut s = Session::default();
+    let noise = (0..48_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
+    s.pool.insert(SourceId(907), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let clip = Clip::audio(s.new_clip_id(), "x", SourceId(907), 0, 0, 48_000);
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(audible_send());
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let aux = s.track_mut(aux).unwrap();
+    aux.mixer.input = Route::Bus(bus);
+    aux.mixer.inserts[0] = Some(Insert::new("pitch_shifter"));
+    let mut wider = s.clone();
+    wider.track_mut(t).unwrap().format = ChannelFormat::Stereo;
+    let mut both = wider.clone();
+    both.track_mut(t).unwrap().mixer.sends[1] = Some(audible_send());
+    let [ahead, own] = [true, false].map(|ahead| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        let mut maker = PartsMaker::default();
+        let mut out = vec![vec![0.0; 512]; 2];
+        for block in 0..13 {
+            let sent = match block {
+                0 => vec![&s],
+                12 => vec![&wider, &both],
+                _ => Vec::new(),
+            };
+            for s in sent.into_iter().filter(|_| ahead) {
+                let (parts, now) = maker.parts(s, 48_000.0, 512, &[], &[]).unwrap();
+                assert!(eng.offer(parts).is_none());
+                maker = now;
+            }
+            eng.render(if block < 12 { &s } else { &both }, block * 512, 512, &mut out);
+            eng.take_offered(&mut offers());
+        }
+        assert!(eng.strips[&t].send_extra[0].len > 0, "the send waits");
+        assert!(!ahead || eng.parts_made_here() == 0);
+        out
+    });
+    assert_eq!(ahead, own);
+}
+
+/// A send that goes from the main mix to a bus while its track gets wider: the audio thread makes nothing for its line,
+/// and back on the main mix it doesn't play what it held before.
+#[test]
+fn a_send_moved_to_a_bus_on_a_wider_track_takes_no_memory_and_forgets_its_sound() {
+    let mut s = Session::default();
+    s.pool.insert(SourceId(908), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 6_144]] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let clip = Clip::audio(s.new_clip_id(), "x", SourceId(908), 0, 0, 6_144);
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(audible_send());
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let aux = s.track_mut(aux).unwrap();
+    aux.mixer.input = Route::Bus(bus);
+    aux.mixer.inserts[0] = Some(Insert::new("pitch_shifter"));
+    let mut on_bus = s.clone();
+    let track = on_bus.track_mut(t).unwrap();
+    track.format = ChannelFormat::Stereo;
+    track.mixer.sends[0] = Some(soundcraft_model::SendSlot { target: Route::Bus(bus), ..audible_send() });
+    let mut back = on_bus.clone();
+    back.track_mut(t).unwrap().mixer.sends[0] = Some(audible_send());
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut rings = Vec::new();
+    // The clip ends as the send moves, and all the rest has rung out by the time it moves back.
+    for block in 0..60 {
+        let now = match block {
+            0..12 => &s,
+            12..40 => &on_bus,
+            _ => &back,
+        };
+        if [0, 12, 40].contains(&block) {
+            let (parts, next) = maker.parts(now, 48_000.0, 512, &[], &[]).unwrap();
+            assert!(eng.offer(parts).is_none());
+            maker = next;
+        }
+        eng.render(now, block * 512, 512, &mut out);
+        eng.take_offered(&mut offers());
+        let line = &eng.strips[&t].send_extra[0];
+        let places: Vec<_> = line.bufs.iter().map(crate::strip::place).collect();
+        match block {
+            11 => {
+                assert!(line.len > 0, "the send waits");
+                rings = places;
+            }
+            12 => assert_eq!(places, rings, "nothing is made for a send that doesn't wait"),
+            40.. => assert!(out.iter().flatten().all(|x| x.abs() < 1e-3), "old sound in block {block}"),
+            _ => {}
+        }
+    }
+    assert_eq!(eng.parts_made_here(), 0);
 }
 
 /// Edits that are taken back before the audio thread sees them change nothing, also not what a clip's effects are in the
@@ -4991,6 +5129,51 @@ fn a_fader_move_between_blocks_ramps_across_the_next_block() {
     // The level holds once it is reached.
     mixer.render(&s, 1024, 512, &mut out);
     assert!(out[0].iter().all(|x| (x - quiet).abs() < 1e-5));
+}
+
+/// While a fader's ride is written, the level that its lane ends on moves with the fader.
+#[test]
+fn a_ride_that_is_being_written_ramps_like_the_fader() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let mut mixer = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    set_level(&mut s, t, true, 0.0);
+    mixer.render(&s, 0, 512, &mut out);
+    let unity = out[0][511];
+    s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(512, -12.0);
+    mixer.render(&s, 512, 512, &mut out);
+    assert!((out[0][0] - unity).abs() < 1e-5, "{} from {unity}", out[0][0]);
+    assert!((out[0][511] - unity * db_to_gain(-12.0)).abs() < 1e-5, "{}", out[0][511]);
+}
+
+/// A ride starts over a curve that still moves: the level goes on from the curve to the ride, on a track and under a VCA
+/// Master. A curve that comes to its end by itself plays as it is drawn.
+#[test]
+fn the_first_block_of_a_ride_goes_on_from_the_curve_it_replaces() {
+    let curve = |points: &[(i64, f32)]| points.iter().map(|&(at, value)| soundcraft_model::AutomationPoint { at, value }).collect::<Vec<_>>();
+    for vca in [false, true] {
+        let (mut s, member, fader) = session_under(TrackKind::Vca);
+        let on = if vca { fader } else { member };
+        let mut out = vec![vec![0.0; 512]; 2];
+        MixEngine::new(48_000.0, 512).render(&s, 0, 512, &mut out);
+        let unity = out[0][511];
+        let is = |heard: f32, db: f32| assert!((heard - unity * db_to_gain(db)).abs() < 1e-5, "VCA {vca}: {heard}, not at {db} dB");
+        // 0.01 dB a sample.
+        s.track_mut(on).unwrap().lane_mut(&AutoParam::Volume).points = curve(&[(0, 0.0), (1100, -11.0)]);
+        let mut mixer = MixEngine::new(48_000.0, 512);
+        for start in [0, 512, 1024] {
+            mixer.render(&s, start, 512, &mut out);
+            is(out[0][0], -0.01 * start as f32);
+            is(out[0][511], (-0.01 * (start + 511) as f32).max(-11.0));
+        }
+        let mut mixer = MixEngine::new(48_000.0, 512);
+        mixer.render(&s, 0, 512, &mut out);
+        s.track_mut(on).unwrap().lane_mut(&AutoParam::Volume).points = curve(&[(0, 0.0), (500, -30.0)]);
+        mixer.adopt(Vec::new()); // The player hands every edit over like this, and the mixer syncs to it.
+        mixer.render(&s, 512, 512, &mut out);
+        is(out[0][0], -5.12);
+        is(out[0][511], -30.0);
+    }
 }
 
 /// A steady track under another fader at 0 dB: the Master, or the track's VCA Master.
@@ -7110,6 +7293,55 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((rear - front).abs() < 0.01, "rear {rear} front {front}");
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
+}
+
+/// A plugin that left the session's value by itself (its own window) gets it again when asked, and
+/// only that value: resending others can disturb what sounds.
+#[test]
+fn a_value_is_sent_again_on_request_only() {
+    #[derive(Clone, Default)]
+    struct Sets(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Plugin for Sets {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            soundcraft_dsp::plugin_info("gain").unwrap()
+        }
+        fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, id: &str, _: f32) -> bool {
+            self.0.lock().unwrap().push(id.to_string());
+            true
+        }
+        fn param(&self, _: &str) -> Option<f32> {
+            None
+        }
+        fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+    }
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut ins = Insert::new("clap:test.sets");
+    ins.params.extend([("a".to_string(), 1.0), ("b".to_string(), 2.0)]);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let sets = Sets::default();
+    let mut eng = MixEngine::new(48_000.0, 256);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.sets".into(), ch: 1, plugin: Box::new(sets.clone()) }]);
+    let mut out = vec![vec![0.0; 256]; 2];
+    eng.render(&s, 0, 256, &mut out);
+    sets.0.lock().unwrap().clear();
+    eng.render(&s, 256, 256, &mut out);
+    assert!(sets.0.lock().unwrap().is_empty());
+    eng.resend_param(&s, t, 0, "b");
+    eng.render(&s, 512, 256, &mut out);
+    assert_eq!(*sets.0.lock().unwrap(), ["b"]);
+}
+
+/// The bytes of another plugin's state can look like the two parts of a VST3 state.
+#[test]
+fn only_the_state_of_a_vst3_plugin_has_a_part_that_is_not_compared() {
+    let state = |view: u8| [&b"SCV3"[..], &[1, 0, 0, 0, b's', 1, 0, 0, 0, view]].concat();
+    let same = |id: &str| same_settings(id, &state(1), &state(2));
+    assert!(same("vst3:00000000000000000000000000000001"));
+    assert!(!same("clap:a.synth") && !same("au:aumu:syn1:test"));
 }
 
 /// A hosted gain that glides to a new value. Its state is the value it was last given. With `relayed`

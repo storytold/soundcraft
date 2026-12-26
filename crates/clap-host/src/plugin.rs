@@ -123,6 +123,16 @@ impl ClapPlugin {
     }
 }
 
+/// Drops the first `count` events, which a block had. When it failed (`ok` is false), the plugin may not have read them:
+/// the parameter changes among them stay for the next block, and its notes are gone.
+fn finish_block(queue: &mut Vec<Event>, count: usize, ok: bool) {
+    let mut i = 0;
+    queue.retain(|e| {
+        i += 1;
+        i > count || (!ok && matches!(e, Event::Param { .. }))
+    });
+}
+
 /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
 /// allocates on the audio thread). Only a `release` may take the last [`RELEASE_RESERVE`] slots.
 /// Returns whether the event was queued.
@@ -463,7 +473,7 @@ impl Plugin for ClapPlugin {
                     transport: self.transport.as_ref(),
                 },
             );
-            self.queue.drain(..k);
+            finish_block(&mut self.queue, k, r.is_ok());
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             match (r, self.out_main) {
                 (Ok(_), Some(p)) => {
@@ -691,6 +701,18 @@ impl PluginEditor for ClapEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The next block gets the parameter changes of a failed one, but not its notes.
+    #[test]
+    fn a_failed_block_leaves_its_parameter_changes_for_the_next_one() {
+        let param = Event::Param { time: 0, id: 4, value: 0.5 };
+        let later = Event::NoteOff { time: 32, key: 60 };
+        let mut queue = vec![Event::NoteOn { time: 0, key: 60, velocity: 1.0 }, param, later];
+        finish_block(&mut queue, 2, false);
+        assert_eq!(queue, [param, later]);
+        finish_block(&mut queue, 1, true);
+        assert_eq!(queue, [later]);
+    }
 
     #[test]
     fn parameter_bursts_leave_room_for_note_ons_and_releases() {

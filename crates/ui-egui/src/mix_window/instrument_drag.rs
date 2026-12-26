@@ -103,10 +103,11 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
 /// Mix window shows, the kinds `mix.instrument_transfer` accepts.
 pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let from = InstrumentDrag { track: id };
+    let shown = super::find::shown(app.engine.session(), &app.mix_find);
     let targets = |s: &soundcraft_model::Session| -> Vec<(TrackId, String)> {
         s.tracks
             .iter()
-            .filter(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && t.id != id && super::in_mix(s, t))
+            .filter(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && t.id != id && (super::in_mix(s, t) || shown.contains(&t.id)))
             .map(|t| (t.id, t.name.clone()))
             .collect()
     };

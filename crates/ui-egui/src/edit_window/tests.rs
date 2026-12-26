@@ -1309,6 +1309,212 @@ fn a_finger_the_system_takes_back_takes_no_other_press_with_it() {
     }
 }
 
+/// A finger next to the first one, which is at `first`. A browser reports its press too, and then the first one's with each touch.
+fn next_finger(browser: bool, id: u64, first: Pos2, phase: egui::TouchPhase, pos: Pos2) -> Inputs {
+    use egui::Event::{PointerButton, PointerMoved, Touch};
+    let mut inputs = finger(browser, id, phase, pos);
+    let last = inputs.last_mut().unwrap();
+    last.retain(|event| browser || matches!(event, Touch { .. }));
+    for event in last {
+        if let PointerMoved(at) | PointerButton { pos: at, .. } = event {
+            *at = first;
+        }
+    }
+    inputs
+}
+
+fn samples_per_px(h: &Harness<SoundApp>) -> f64 {
+    h.state().engine.session().edit.zoom.samples_per_px
+}
+
+fn track_list(h: &Harness<SoundApp>) -> Pos2 {
+    timeline(h).left_center() - vec2(60.0, 0.0)
+}
+
+/// Each pinch moved the clip or selected something as well. With a thumb on the edge of the screen there was no zoom.
+#[test]
+fn two_fingers_on_the_timeline_zoom_it_and_edit_nothing() {
+    use egui::TouchPhase::{End, Move, Start};
+    let made = |h: &Harness<SoundApp>| {
+        let (s, transport) = (h.state().engine.session(), &h.state().engine.transport);
+        let edit = soundcraft_model::EditState { zoom: Default::default(), ..s.edit.clone() };
+        (s.tracks.clone(), edit, transport.position)
+    };
+    let thumbs: [fn(&Harness<SoundApp>) -> Pos2; 2] = [status_bar, track_list];
+    // How long the first finger is alone, and how far it gets. In a browser the next one's press ends the gain's undo step (#3820).
+    let kinds = [("a clip", 20, vec2(3.0, 0.0)), ("a ruler", 0, vec2(8.0, 0.0)), ("a clip's gain", 0, vec2(0.0, 12.0))];
+    for ((what, alone, by), browser) in kinds.into_iter().flat_map(|kind| [(kind, false), (kind, true)]).take(5) {
+        let zooms = |thumb: Option<fn(&Harness<SoundApp>) -> Pos2>| {
+            let (mut h, mut at, _) = drag_for(if what == "a ruler" { "a clip" } else { what });
+            if what == "a ruler" {
+                at.y = h.state().edit_layout.body[1] + 10.0;
+                h.state_mut().engine.session_mut().edit.link_timeline_edit = false;
+            }
+            let thumb = thumb.map(|at| at(&h));
+            let other = h.state().engine.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+            for select in [json!({"clips": [other]}), json!({"tracks": ["Hats"], "exact": true})] {
+                h.state_mut().engine.execute("edit.select", &select).unwrap();
+            }
+            let between = |h: &Harness<SoundApp>| sample_at(h.state().engine.session(), timeline(h), at.x + 30.0);
+            let (before, wide, middle) = (made(&h), samples_per_px(&h), between(&h));
+            let first = |phase, by| match thumb {
+                Some(thumb) => next_finger(browser, 1, thumb, phase, at + by),
+                None => finger(browser, 1, phase, at + by),
+            };
+            let second = |from: f32, phase, x: f32| next_finger(browser, 2, thumb.unwrap_or(at + vec2(from, 0.0)), phase, at + vec2(x, 90.0));
+            let below = status_bar(&h) - vec2(300.0, 0.0);
+            let another = |id, from: f32| next_finger(browser, id, thumb.unwrap_or(at + vec2(from, 0.0)), Start, below);
+            let spread = |from: f32, next: Inputs| {
+                let moved = |by: f32| [first(Move, vec2(from - by, 0.0)), second(from - by, Move, from + 60.0 + by)].concat();
+                [second(from, Start, from + 60.0), next, moved(10.0), moved(20.0)].concat()
+            };
+            feed(&mut h, thumb.map_or_else(Vec::new, |thumb| finger(browser, 3, Start, thumb)));
+            feed(&mut h, first(Start, egui::Vec2::ZERO));
+            h.run_steps(alone);
+            feed(&mut h, [first(Move, by), spread(0.0, vec![])].concat());
+            let (once, moved) = (samples_per_px(&h), between(&h) - middle);
+            assert!((moved as f64).abs() < 2.0 * wide, "{what}, in a browser: {browser}, thumb: {thumb:?}: {moved} samples off");
+            feed(&mut h, [second(-20.0, End, 80.0), first(Move, vec2(30.0, 0.0)), spread(30.0, another(4, 30.0))].concat());
+            let twice = samples_per_px(&h);
+            feed(&mut h, [another(5, 10.0), first(Move, vec2(-10.0, 0.0)), second(-10.0, End, 110.0), first(End, vec2(-10.0, 0.0))].concat());
+            feed(&mut h, thumb.map_or_else(Vec::new, |thumb| finger(browser, 3, End, thumb)));
+            assert!(made(&h) == before, "{what}, in a browser: {browser}, thumb: {thumb:?}");
+            [wide, once, twice]
+        };
+        let alone = zooms(None);
+        assert!(alone.is_sorted_by(|a, b| a > b), "{what}, in a browser: {browser}: {alone:?}");
+        for thumb in thumbs.into_iter().filter(|_| what == "a clip") {
+            let beside = zooms(Some(thumb));
+            assert!(beside.iter().zip(alone).all(|(a, b)| (a / b - 1.0).abs() < 1e-6), "{what}, in a browser: {browser}: {beside:?}, not {alone:?}");
+        }
+    }
+}
+
+#[test]
+fn a_finger_on_a_menu_over_the_timeline_does_not_zoom_it() {
+    use egui::TouchPhase::{Move, Start};
+    let (mut h, at, _) = drag_for("a clip");
+    feed(&mut h, finger(false, 1, Start, at));
+    h.run_steps(60);
+    let (menu, wide) = (h.get_by_label("Rename...").rect().center(), samples_per_px(&h));
+    let second = |phase, x: f32| next_finger(false, 2, at, phase, menu + vec2(x, 0.0));
+    feed(&mut h, [second(Start, 0.0), second(Move, 30.0)].concat());
+    assert_eq!(samples_per_px(&h), wide);
+}
+
+#[test]
+fn a_finger_that_left_while_the_mix_window_was_shown_does_not_zoom() {
+    use egui::TouchPhase::{End, Move, Start};
+    let (mut h, at, to) = drag_for("a clip");
+    let (thumb, wide) = (status_bar(&h), samples_per_px(&h));
+    feed(&mut h, [finger(false, 1, Start, thumb), next_finger(false, 2, thumb, Start, at)].concat());
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    feed(&mut h, next_finger(false, 2, thumb, End, at));
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    feed(&mut h, [next_finger(false, 3, thumb, Start, at), next_finger(false, 3, thumb, Move, to)].concat());
+    assert_eq!(samples_per_px(&h), wide);
+}
+
+#[test]
+fn two_fingers_zoom_while_another_one_holds_something_else() {
+    use egui::TouchPhase::{Move, Start};
+    for (what, browser) in ["a track's height", "a level over the timeline"].into_iter().flat_map(|what| [(what, false), (what, true)]) {
+        let after = |pinch: bool| {
+            let (mut h, at, _) = drag_for("a clip");
+            let (from, by) = if what == "a track's height" {
+                let bottom = clip_on_screen(&h, |xs, xe| (xs..xe).contains(&at.x)).1.max.y;
+                (pos2(track_list(&h).x, bottom), vec2(0.0, 40.0))
+            } else {
+                h.state_mut().run("view.edit_io", json!({})).unwrap();
+                h.run_steps(3);
+                h.get_by_role_and_label(Role::Button, "Kick volume -3.0").click();
+                h.run_steps(3);
+                (h.get_by_label("Kick level").rect().center(), vec2(0.0, -12.0))
+            };
+            let held = |phase, times: f32| finger(browser, 3, phase, from + times * by);
+            let zoom = |id, phase, x: f32| next_finger(browser, id, from + by, phase, at + vec2(x, 0.0));
+            feed(&mut h, [held(Start, 0.0), held(Move, 1.0)].concat());
+            if pinch {
+                feed(&mut h, zoom(1, Start, 0.0));
+                h.run_steps(20);
+                feed(&mut h, [zoom(1, Move, 8.0), zoom(2, Start, 60.0), zoom(2, Move, 90.0)].concat());
+            }
+            let paused = h.state().engine.session().tracks.clone();
+            feed(&mut h, held(Move, 4.0));
+            let tracks = h.state().engine.session().tracks.clone();
+            (tracks != paused, tracks, samples_per_px(&h))
+        };
+        let ((_, tracks, wide), (follows, pinched, narrow)) = (after(false), after(true));
+        // In a browser the next finger's press moves what the first one holds (#3820).
+        assert!(follows && (browser || pinched == tracks) && narrow < wide, "{what}, in a browser: {browser}: {narrow} of {wide}");
+    }
+}
+
+#[test]
+fn fingers_on_the_timeline_leave_the_mouse_alone() {
+    use egui::TouchPhase::{Cancel, End, Start};
+    let moved = |to| vec![vec![egui::Event::PointerMoved(to)]];
+    for (what, browser) in ["a clip", "a selection"].into_iter().flat_map(|what| [(what, false), (what, true)]) {
+        let after = |before: &dyn Fn(Pos2) -> Inputs, during: &dyn Fn(Pos2) -> Inputs| {
+            let (mut h, from, to) = drag_for(what);
+            let press = vec![vec![egui::Event::PointerMoved(from), button(from, egui::PointerButton::Primary, true)]];
+            let drop = [moved(to), moved(to), vec![vec![release(to)]]].concat();
+            feed(&mut h, before(from));
+            feed(&mut h, [press, moved(from.lerp(to, 0.5)), during(from), drop].concat());
+            let s = h.state().engine.session();
+            if what == "a clip" { json!(s.tracks) } else { json!(s.edit.selection) }
+        };
+        let second = |phase, from: Pos2| next_finger(browser, 2, from + vec2(100.0, 150.0), phase, from + vec2(200.0, 150.0));
+        let two = |from: Pos2| [finger(browser, 1, Start, from + vec2(100.0, 150.0)), second(Start, from)].concat();
+        let again = |from: Pos2| [two(from), second(End, from), second(Start, from)].concat();
+        let none = |_: Pos2| Vec::new();
+        let taken_back = |from: Pos2| finger(browser, 1, Cancel, from + vec2(100.0, 150.0));
+        let alone = after(&none, &none);
+        assert!(after(&none, &two) == alone, "{what}, in a browser: {browser}, two fingers come");
+        assert!(after(&two, &none) == alone, "{what}, in a browser: {browser}, two fingers rest");
+        assert!(after(&two, &taken_back) == alone, "{what}, in a browser: {browser}, the system takes one back");
+        assert!(after(&again, &|from| second(Cancel, from)) == alone, "{what}, in a browser: {browser}, one that came back is taken back");
+    }
+}
+
+#[test]
+fn a_finger_that_moves_while_the_mouse_drags_zooms_only_after_that() {
+    use egui::TouchPhase::{End, Move, Start};
+    let (mut h, from, to) = drag_for("a clip");
+    let first = |phase| finger(false, 1, phase, from + vec2(100.0, 150.0));
+    let second = |phase, x| next_finger(false, 2, from + vec2(100.0, 150.0), phase, from + vec2(x, 150.0));
+    let mouse = |to| vec![vec![egui::Event::PointerMoved(to)]];
+    let wide = samples_per_px(&h);
+    let press = vec![vec![egui::Event::PointerMoved(from), button(from, egui::PointerButton::Primary, true)]];
+    feed(&mut h, [first(Start), second(Start, 200.0), press, mouse(to), second(Move, 260.0)].concat());
+    h.run_steps(20);
+    assert_eq!(samples_per_px(&h), wide, "the mouse drags");
+    feed(&mut h, [vec![vec![release(to)]], first(End), first(Start), second(Move, 320.0)].concat());
+    assert!(samples_per_px(&h) < wide, "the mouse has let go");
+}
+
+/// A thumb that rests on the edge of the screen made a pinch of every drag.
+#[test]
+fn a_finger_that_comes_during_a_drag_does_not_zoom() {
+    use egui::TouchPhase::{End, Move, Start};
+    let thumbs: [fn(&Harness<SoundApp>) -> Pos2; 3] = [status_bar, track_list, |h| timeline(h).center()];
+    for browser in [false, true] {
+        let after = |thumb: Option<fn(&Harness<SoundApp>) -> Pos2>| {
+            let (mut h, from, to) = drag_for("a clip");
+            let half = from.lerp(to, 0.5);
+            let thumb = thumb.map_or_else(Vec::new, |at| next_finger(browser, 2, half, Start, at(&h)));
+            feed(&mut h, [finger(browser, 1, Start, from), finger(browser, 1, Move, half)].concat());
+            h.run_steps(20);
+            feed(&mut h, [thumb, finger(browser, 1, Move, to), finger(browser, 1, End, to)].concat());
+            (h.state().engine.session().tracks.clone(), samples_per_px(&h))
+        };
+        let alone = after(None);
+        for (i, thumb) in thumbs.into_iter().enumerate() {
+            assert!(after(Some(thumb)) == alone, "thumb {i}, in a browser: {browser}");
+        }
+    }
+}
+
 #[test]
 fn a_click_after_a_drag_does_not_move_its_end_in_a_slow_frame() {
     let press = |at| button(at, egui::PointerButton::Primary, true);
@@ -4168,7 +4374,15 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
     for pass in [None, Some(1_000)] {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.record_start = 2_000;
-        app.take_plan = Some(soundcraft_engine::io::Recording { start: 2_000, pass, punch: None, rate: 48_000, takes: Vec::new() });
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 2_000,
+            pass,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+        });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
         let edit = &mut app.engine.session_mut().edit;
@@ -7795,8 +8009,41 @@ fn bodies_in_row(h: &Harness<SoundApp>, i: usize, x0: f32) -> Vec<(Rect, Color32
 /// Where the current clip drag will leave `clip`: its track and start.
 fn move_landing(h: &Harness<SoundApp>, clip: ClipId) -> (TrackId, Samples) {
     let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
-    let (_, t, start) = super::drag::move_landings(&drag.plan, drag.delta, drag.copy).into_iter().find(|l| l.0 == clip).expect("the clip moves");
-    (t, start)
+    let (_, t, there) = super::drag::move_landings(&drag.plan, drag.delta, drag.copy).into_iter().find(|l| l.0 == clip).expect("the clip moves");
+    (t, there.start)
+}
+
+#[test]
+fn a_midi_clip_dragged_with_another_one_lands_on_the_bar_it_was_dropped_on() {
+    // Two bars at 120 bpm on a track that counts in bars and beats. From 8 s on the tempo is 60.
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": true})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": 384_000})).unwrap();
+    let [a, b] = [0, 96_000].map(|at| {
+        let r = e.execute("midi.new_clip", &json!({"track": "Keys", "start": at, "length": 96_000})).unwrap();
+        ClipId(r["clip"].as_u64().unwrap())
+    });
+    e.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": "grid"})).unwrap();
+    e.execute("view.zoom_set", &json!({"samples_per_px": 1000})).unwrap();
+    e.execute("view.scroll", &json!({"to": 0})).unwrap();
+    e.execute("edit.select", &json!({"clips": [a.0, b.0]})).unwrap();
+    let mut h = harness_with(e);
+    h.run_steps(2);
+    // The second clip is grabbed and dropped on bar 6, at 12 s.
+    let from = pos2(clip_x(&h, 96_000) + 40.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, 576_000) + 40.0, from.y);
+    hold_drag(&mut h, from, to);
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+    let mut shown = super::drag::move_landings(&drag.plan, drag.delta, drag.copy);
+    shown.sort_by_key(|l| l.0.0);
+    assert_eq!(shown[1].2.start, 576_000, "shown on the bar line");
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    let landed = [a, b].map(|c| s.find_clip(c).unwrap().1.range());
+    assert_eq!([shown[0].2, shown[1].2], landed, "both land where the drag showed them, as long as it showed them");
 }
 
 #[test]
@@ -8044,7 +8291,7 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     let tracks = app.engine.session().tracks.len();
     let mut h = Harness::builder()
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
-        .build_ui_state(|ui, app: &mut SoundApp| track_context_menu(app, ui, kick, egui::Id::unique("context-menu-delete")), app);
+        .build_ui_state(|ui, app: &mut SoundApp| tracks::track_context_menu(app, ui, kick, egui::Id::unique("context-menu-delete")), app);
     h.run();
     h.get_by_role_and_label(Role::Button, "Delete").click();
     h.run();
@@ -8314,6 +8561,75 @@ fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
     assert!(announced(&h, &status), "and the live region speaks it");
 }
 
+/// A stereo track with a clip of a stereo file, above an empty mono track.
+fn width_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId) {
+    use soundcraft_model::ChannelFormat;
+    let mut s = Session::default();
+    let wide = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Wide"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Narrow"));
+    let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 480_000]; 2] };
+    let src = soundcraft_engine::io::add_source(&mut s, "Door", buf, None, soundcraft_model::FileFormat::Wav);
+    let clip = s.new_clip_id();
+    ops::place_clip(&mut s, wide, Clip::audio(clip, "Door", src, 0, 0, 480_000));
+    let mut e = soundcraft_engine::Engine::new(s);
+    e.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+    (harness_with(e), clip)
+}
+
+/// #3302: the drag shows no landing and the drop says which widths don't match, also in Spot mode, before it asks where.
+#[test]
+fn a_stereo_clip_dragged_over_a_mono_track_does_not_land() {
+    for mode in ["slip", "spot"] {
+        let (mut h, clip) = width_harness(mode);
+        let from = pos2(timeline(&h).min.x + 60.0, row(&h, 0).center().y);
+        let to = pos2(from.x + 80.0, row(&h, 1).center().y);
+        let (before, steps) = (h.state().engine.session().tracks.clone(), h.state().engine.undo_history().len());
+        hold_drag(&mut h, from, to);
+        let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+        assert_eq!(super::drag::ghost_landings(drag).count(), 0, "{mode}: no ghost of {clip:?}");
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::NotAllowed, "{mode}");
+        h.drop_at(to);
+        h.step();
+        assert!(h.state().dialogs.open.is_none(), "{mode}: nothing is asked");
+        assert_eq!(h.state().engine.session().tracks, before, "{mode}");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "{mode}");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("2 channels on the 1-channel track Narrow"), "{mode}: {status}");
+        assert!(announced(&h, &status), "{mode}: and the live region speaks it");
+    }
+}
+
+/// #3302: the same for a file from the Clip List. The lane is outlined only where the file can land.
+#[test]
+fn a_stereo_file_dragged_from_the_clip_list_lands_only_where_it_fits() {
+    for mode in ["slip", "spot"] {
+        let (mut h, _) = width_harness(mode);
+        let is_file = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().is_some_and(|l| l == "Door (2ch)");
+        let from = h.get_all_by_role(Role::ListBoxOption).find(is_file).expect("the file's row").rect().center();
+        let outlined = |h: &Harness<SoundApp>, i: usize| {
+            let lane = Stroke::new(2.0, Tokens::current().accent);
+            h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r) if r.stroke == lane && row(h, i).contains(r.rect.center())))
+        };
+        let over = |h: &Harness<SoundApp>, i: usize| pos2(timeline(h).min.x + 60.0, row(h, i).center().y);
+        let (wide, narrow) = (over(&h, 0), over(&h, 1));
+        hold_drag(&mut h, from, wide);
+        assert!(outlined(&h, 0), "{mode}: the stereo track takes it");
+        h.hover_at(narrow);
+        h.step();
+        assert!(!outlined(&h, 1), "{mode}: the mono track doesn't");
+        let steps = h.state().engine.undo_history().len();
+        h.drop_at(narrow);
+        h.step();
+        assert!(h.state().dialogs.open.is_none(), "{mode}: nothing is asked");
+        assert!(h.state().engine.session().tracks[1].clips().is_empty(), "{mode}");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "{mode}");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("2 channels on the 1-channel track Narrow"), "{mode}: {status}");
+        assert!(announced(&h, &status), "{mode}: and the live region speaks it");
+    }
+}
+
 #[test]
 fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
     let (mut h, a, _) = move_harness("spot");
@@ -8336,6 +8652,75 @@ fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
     assert_eq!(s.find_clip(a).map(|(_, c)| c), Some(&old_a), "the original stays");
     let copies = s.tracks[0].clips().iter().filter(|c| c.id != a && c.source_offset() == old_a.source_offset() && c.length == old_a.length).count();
     assert_eq!(copies, 1, "and a copy of it lands where the dialog says");
+}
+
+/// A MIDI clip fits the tempo where it lands, so the End typed into the Spot dialog is where it ends there, not the Start less
+/// its length now.
+#[test]
+fn a_typed_spot_end_is_where_a_midi_clip_ends_at_a_slower_tempo() {
+    let slow = 8 * 48_000;
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": slow})).unwrap();
+    let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 96_000})).unwrap()["clip"].as_u64().unwrap();
+    let clip = soundcraft_model::ClipId(clip);
+    for end in [slow + 4 * 48_000, slow + 5 * 48_000 + 3] {
+        let mut spot = crate::spot::Spot::clips(e.session(), vec![clip], None, 0).unwrap();
+        spot.set(e.session(), 2, end);
+        let (command, params) = spot.command(e.session()).unwrap();
+        e.execute(&command, &params).unwrap();
+        let landed = e.session().find_clip(clip).unwrap().1.end();
+        assert!(landed <= end && end - landed <= 1, "it ends at {landed}, not at {end}");
+    }
+}
+
+/// The same for a block on a closed folder's lane, whose clips on bars and beats and on samples fit the tempo differently,
+/// next to one that keeps its length: the last of them ends at the End typed in, whichever that is there.
+#[test]
+fn a_typed_spot_end_is_where_a_folder_block_ends_at_another_tempo() {
+    let sec = 48_000;
+    let (there, slow) = (8 * sec, 60);
+    let take = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].clone();
+    for (bpm, ticks) in [(slow, [true, true]), (slow, [true, false]), (slow, [false, false]), (240, [true, false])] {
+        for audio in [None, Some(3 * sec)] {
+            for end in [there + 6 * sec, there + 7 * sec + 3] {
+                for copy in [false, true] {
+                    let mut e = soundcraft_engine::Engine::default();
+                    let folder = e.execute("track.new", &json!({"kind": "folder", "name": "Band"})).unwrap()["tracks"][0].clone();
+                    for (name, ticks, start, length) in [("Keys", ticks[0], 0, 2 * sec), ("Bass", ticks[1], sec, 3 * sec / 2)] {
+                        e.execute("track.new", &json!({"kind": "instrument", "name": name})).unwrap();
+                        e.execute("track.timebase", &json!({"tracks": [name], "ticks": ticks})).unwrap();
+                        e.execute("midi.new_clip", &json!({"track": name, "start": start, "length": length})).unwrap();
+                    }
+                    e.execute("event.tempo", &json!({"bpm": bpm, "at": there})).unwrap();
+                    let s = e.session_mut();
+                    if let Some(length) = audio {
+                        let mut c = take.clone();
+                        (c.id, c.start, c.length) = (s.new_clip_id(), 0, length);
+                        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Take"));
+                        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c);
+                    }
+                    let folder = serde_json::from_value::<TrackId>(folder).unwrap();
+                    for t in s.tracks.iter_mut().filter(|t| t.id != folder) {
+                        t.folder = Some(folder);
+                    }
+                    let blocks = soundcraft_engine::cmd::folder_block::blocks;
+                    let block = blocks(s, folder).remove(0);
+                    let mut spot = crate::spot::Spot::move_block(folder, block, 0, copy, s);
+                    spot.set(s, 2, end);
+                    let (command, params) = spot.command(s).unwrap();
+                    let start = spot.start;
+                    e.execute(&command, &params).unwrap();
+                    // At a faster tempo the clips on samples can land apart, as more than one block.
+                    let there = blocks(e.session(), folder).into_iter().map(|b| b.range).filter(|r| r.start >= there);
+                    let landed = there.reduce(|a, b| Range::new(a.start.min(b.start), a.end.max(b.end))).unwrap();
+                    let case = format!("{bpm} bpm, ticks {ticks:?}, audio {audio:?}, copy {copy}");
+                    assert!(landed.end <= end && end - landed.end <= 1, "{case}: it ends at {}, not at {end}", landed.end);
+                    assert_eq!(landed.start, start, "{case}: it starts where the dialog says");
+                }
+            }
+        }
+    }
 }
 
 #[test]

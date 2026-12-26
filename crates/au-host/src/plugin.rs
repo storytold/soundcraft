@@ -39,7 +39,6 @@ pub struct AuPlugin {
     /// Accepts MIDI (instruments and music effects).
     takes_midi: bool,
     channels: usize,
-    latency: usize,
     tail: usize,
 }
 
@@ -69,7 +68,6 @@ impl AuPlugin {
             has_input,
             takes_midi,
             channels: 2,
-            latency: 0,
             tail: 0,
         }
     }
@@ -138,16 +136,8 @@ impl Plugin for AuPlugin {
         let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         self.channels = channels.clamp(1, MAX_CHANNELS);
-        match self.inst.configure(sr, max_block, self.channels) {
-            Ok(_) => {
-                self.latency = self.inst.latency();
-                self.tail = self.inst.tail();
-            }
-            Err(e) => {
-                log::warn!("{}: {e}", self.info.id);
-                self.latency = 0;
-                self.tail = 0;
-            }
+        if let Err(e) = self.inst.configure(sr, max_block, self.channels) {
+            log::warn!("{}: {e}", self.info.id);
         }
         // A unit may only report its values once initialized: read the ones it could not report
         // at creation, so the re-send below does not push reported defaults onto it.
@@ -160,6 +150,9 @@ impl Plugin for AuPlugin {
         for (id, v) in self.known_values() {
             self.inst.set_param(id, v);
         }
+        // Asked after that: the values may set the latency and the tail.
+        self.inst.refresh_latency();
+        self.tail = if self.inst.is_ready() { self.inst.tail() } else { 0 };
     }
 
     fn set_offline(&mut self, offline: bool) {
@@ -278,7 +271,13 @@ impl Plugin for AuPlugin {
     }
 
     fn latency(&self) -> usize {
-        self.latency
+        self.inst.latency()
+    }
+
+    fn idle(&mut self) {
+        // Ask rather than wait for the unit to say so: AUPeakLimiter never does, and others do on
+        // the thread that changed the setting, which may be the audio thread.
+        self.inst.refresh_latency();
     }
 
     fn set_transport(&mut self, transport: &Transport) {
@@ -376,13 +375,14 @@ impl Plugin for AuPlugin {
 }
 
 /// An Audio Unit's editor (its Cocoa view in a host window), driven from the main thread, and
-/// its parameter text and current values, usable on the UI thread while the instance renders.
+/// its parameter text, current values and latency, usable on the UI thread while the instance
+/// renders.
 struct AuEditor {
     link: Arc<StateLink>,
     info: &'static PluginInfo,
     /// Audio Unit id of each `info.params` entry (same order).
     ids: Vec<u32>,
-    /// The unit has a view and its edits are heard; without it the handle only converts text.
+    /// The unit has a view and its edits are heard; without it the handle opens no window.
     windowed: bool,
 }
 
@@ -413,6 +413,8 @@ impl PluginEditor for AuEditor {
         let closing = self.link.close_pending().then(|| note(crate::FORMAT, self.info.name, Action::CloseWindow));
         self.link.idle();
         drop(closing);
+        // As in `AuPlugin::idle`: the playing instance takes a new latency from here.
+        self.link.refresh_latency();
         let mut out = Vec::new();
         for (aid, v) in self.link.take_edits() {
             let Some(i) = self.ids.iter().position(|&x| x == aid) else { continue };

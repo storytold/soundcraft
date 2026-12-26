@@ -82,7 +82,10 @@ mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 mod overview;
 mod pan;
+mod param_steps;
 mod parts;
+#[cfg(target_os = "linux")]
+mod priority;
 mod routing;
 mod send_automation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -99,7 +102,7 @@ use automation::{
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
-    instance_specs, is_third_party, made_outside, param_text_on_this_thread,
+    instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
@@ -117,17 +120,21 @@ pub use offline::{
 pub use overview::{BuiltOverview, Keep, OverviewStore};
 use pan::{PanSpec, apply_matrix_span, build_matrix};
 pub use pan::{itu_stereo_fold, mono_instrument_pan};
+use param_steps::run_plugin;
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
+#[cfg(target_os = "linux")]
+pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{active_vca, processing_order, solo_muted_tracks};
-pub use routing::{hears_audio_input, plays_live_input, reads_bus, solo_mutes};
+pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, open_streamed,
-    open_streamed_until, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses, set_stream_cache_limit,
-    source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
+    open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
+    set_stream_cache_limit, source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures,
+    whole,
 };
 use strip::{
     ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
@@ -462,6 +469,20 @@ impl MixEngine {
         self.synced = (usize::MAX, usize::MAX, usize::MAX);
     }
 
+    /// Sends the value `s` stores for a parameter to its plugin again in the next block. A plugin that
+    /// changed it by itself may not have it any more, though the session didn't change. Does not
+    /// allocate.
+    pub fn resend_param(&mut self, s: &Session, track: TrackId, slot: usize, id: &str) {
+        let (Some(t), Some(strip)) = (s.track(track), self.strips.get_mut(&track)) else { return };
+        let (ins, live) = if slot == INSTRUMENT_SLOT {
+            (t.instrument.as_ref(), strip.instrument.as_mut())
+        } else {
+            (t.mixer.inserts.get(slot).and_then(Option::as_ref), strip.plugins.get_mut(slot).and_then(Option::as_mut))
+        };
+        let (Some(ins), Some(live)) = (ins, live) else { return };
+        live.send_again(ins, id);
+    }
+
     /// Instances taken out of service since the last call (drop them off the audio thread).
     /// Does not allocate.
     pub fn take_retired(&mut self) -> Vec<Box<dyn Plugin>> {
@@ -774,6 +795,7 @@ impl MixEngine {
                     strip.make_room(ch, mb);
                 } else {
                     strip.buf = vec![vec![0.0; mb]; ch];
+                    strip.steps = param_steps::room(ch);
                 }
             }
             cx.offered.place_send_lines(t.id, ch, strip);
@@ -1264,15 +1286,16 @@ impl MixEngine {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
                         && slot.plays(ins)
                     {
-                        apply_params(slot, ins, t, i, blk.clock(age).at(0));
+                        let clock = blk.clock(age);
+                        apply_params(slot, ins, t, i, clock.at(0));
                         slot.plugin.set_transport(&transport);
-                        slot.plugin.process(&mut strip.buf, frames);
+                        let ran = run_plugin(slot, ins, t, i, (clock, frames, transport.playing), &mut strip.buf, &mut strip.steps);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
                         } else {
-                            age = age.delayed(slot.plugin.latency());
+                            age = age.delayed(ran.latency);
                             if strip.gr == 0.0 {
-                                strip.gr = slot.plugin.gain_reduction_db();
+                                strip.gr = ran.gain_reduction_db;
                             }
                         }
                     }
@@ -1492,7 +1515,9 @@ impl MixEngine {
         let frames = blk.frames;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             // For every slot, also one that isn't heard now: its fader may move meanwhile.
-            let ramp = strip.send_faders.get_mut(i).and_then(|before| send_ramp(before, send_fader(t, i), frames));
+            let age = if snd.as_ref().is_some_and(|snd| snd.pre_fader) { strip.send_pre_age } else { strip.send_post_age };
+            let fader = send_fader(t, i, blk.clock(age), frames);
+            let ramp = strip.send_faders.get_mut(i).and_then(|before| send_ramp(before, fader, frames));
             let Some(snd) = snd else {
                 if let Some(line) = strip.send_extra.get_mut(i) {
                     line.clear();
@@ -1520,7 +1545,6 @@ impl MixEngine {
                 continue;
             }
             let tap: &[Vec<f32>] = if delayed { &strip.outbuf } else { tap };
-            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
             let aligned_by = if snd.pre_fader { strip.align_pre.len } else { strip.align.len };
             let waited = age.delayed(if delayed { wait } else { 0 });
             // A send goes to a bus or to an output path, in that path's width.
@@ -1690,8 +1714,9 @@ fn delay_send(
     frames: usize,
     heard: std::ops::Range<usize>,
 ) -> bool {
-    if wait == 0 && !line.has_rings() {
-        // A send to a bus never waits, so it may be without rings.
+    if wait == 0 && !line.has_room(tap.len()) {
+        // A send to a bus never waits, so it may be without rings, or have those of another width.
+        line.clear();
         return false;
     }
     line.set(wait, tap.len());

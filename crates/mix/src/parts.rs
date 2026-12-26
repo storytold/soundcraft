@@ -186,7 +186,12 @@ impl Offered {
             }
             // Room an earlier offer brought, which the last one left out.
             for (own, other) in strip.send_extra.iter_mut().zip(lines) {
-                if !own.has_room(ch) && other.has_room(ch) {
+                if own.has_room(ch) || !other.has_room(ch) {
+                    continue;
+                }
+                if own.has_rings() {
+                    own.move_to(other);
+                } else {
                     std::mem::swap(own, other);
                 }
             }
