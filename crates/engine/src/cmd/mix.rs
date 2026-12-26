@@ -273,7 +273,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Automation",
             [],
             None,
-            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, length?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). Without start, end or length, a track the edit selection is on is cleared within it, and any other track from start to end.",
+            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, length?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). Without start, end or length, a track the edit selection is on is cleared within the selected time, if there is any; otherwise the whole lane is cleared.",
             has_selection,
             clear_lane
         ),
