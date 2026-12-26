@@ -1031,6 +1031,8 @@ pub struct SoundApp {
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
+    /// Plugins whose own window is open, compared for changes they don't report (see `watch_plugin_windows`).
+    watched_plugins: std::collections::BTreeMap<(TrackId, usize), app::plugin_watch::Watched>,
     /// Reports drained by a detached export, still owed to the next ordinary editor poll.
     export_edits: Vec<export::PendingEdit>,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.

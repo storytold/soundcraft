@@ -563,6 +563,10 @@ static NOTES: clap_plugin_note_ports = clap_plugin_note_ports { count: Some(note
 
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let f = unsafe { fx(p) };
+    // As some plugins do: the state is said to have changed while it is asked for.
+    let host = unsafe { &*f.host };
+    let more = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_STATE.as_ptr()) } as *const clap_host_state;
+    unsafe { (more.as_ref().expect("host state extension").mark_dirty.unwrap())(f.host) };
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&f.gain.to_le_bytes());
     bytes[8..].copy_from_slice(&f.mode.to_le_bytes());

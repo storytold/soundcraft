@@ -820,7 +820,7 @@ impl Plugin for Vst3Plugin {
                     link.sync_param(id, f64::from_bits(bits));
                 }
             }
-            link.save_state()
+            HostContext::while_read(|| link.save_state())
         }))
     }
 }
@@ -901,6 +901,10 @@ impl PluginEditor for Vst3Editor {
             }
         }
         out
+    }
+
+    fn state_changed(&mut self) -> bool {
+        self.host.dirty.swap(false, Ordering::Relaxed)
     }
 
     fn shows_host_values(&self) -> bool {

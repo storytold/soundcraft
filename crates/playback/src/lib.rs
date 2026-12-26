@@ -1006,6 +1006,11 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
+    /// The slots whose plugin has its window open.
+    pub fn open_editors(&self) -> Vec<(TrackId, usize)> {
+        self.side().editors.iter().filter(|(_, e)| e.is_open()).map(|(&k, _)| k).collect()
+    }
+
     /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {

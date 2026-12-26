@@ -43,7 +43,8 @@
 //! registered UI thread while the instance processes on the audio thread (VST3's own threading
 //! model: the controller and its views live on the UI thread). Parameter edits made in the editor
 //! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
-//! them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
+//! them into the session, and a change the parameters don't show (`IComponentHandler2::setDirty`)
+//! by its `state_changed`. The host creates `IMessage`/`IAttributeList` objects for the plugin
 //! and proxies the component and controller connection points: their `notify` calls queue on the
 //! sender's side and are delivered on the registered UI thread, so a processor posting every
 //! block never runs controller work on the audio thread.

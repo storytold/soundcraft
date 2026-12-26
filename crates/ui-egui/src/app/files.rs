@@ -9,6 +9,7 @@ impl SoundApp {
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
         self.replaced_states.clear();
+        self.watched_plugins.clear();
         self.export_edits.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
@@ -82,7 +83,8 @@ impl SoundApp {
     }
 
     /// Autosave a modified session within a second of every change, also while recording. The
-    /// plugins' own state reaches the session every two minutes (`autosave`).
+    /// plugins' own state reaches the session when it changes in their windows (`apply_editor_edits`,
+    /// `watch_plugin_windows`), and all of it every two minutes (`autosave`).
     pub(crate) fn autosave_changes(&mut self) {
         if self.autosaver.as_ref().is_some_and(soundcraft_engine::autosave::Autosaver::worked) {
             self.autosave_failure_heard = false;

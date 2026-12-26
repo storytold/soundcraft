@@ -1,7 +1,7 @@
 use super::module::tuid_bytes;
 use super::{
-    Arc, AtomicBool, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IConnectionPointTrait, IHostApplicationTrait,
-    Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
+    Arc, AtomicBool, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandler2Trait, IComponentHandlerTrait, IConnectionPointTrait,
+    IHostApplicationTrait, Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
 };
 use std::collections::VecDeque;
 
@@ -9,10 +9,13 @@ use std::collections::VecDeque;
 
 /// The host context handed to `initialize` (`IHostApplication`) and to the controller
 /// (`IComponentHandler`: parameter edits made in the plugin's editor are queued for the UI, which
-/// writes them into the session, from where they reach the processor).
+/// writes them into the session, from where they reach the processor; `IComponentHandler2`: a
+/// change its parameters don't show).
 pub(crate) struct HostContext {
     pub latency_changed: AtomicBool,
     pub restart_requested: AtomicBool,
+    /// The plugin said its state changed (`setDirty`).
+    pub dirty: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
 }
@@ -22,12 +25,27 @@ impl Default for HostContext {
         HostContext {
             latency_changed: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
         }
     }
 }
 
+thread_local! {
+    /// This thread is reading a plugin's state (see [`HostContext::while_read`]).
+    static READING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl HostContext {
+    /// Runs `read`, which asks a plugin for its state. A `setDirty` from inside it says nothing new: heard, it
+    /// would ask for the next read, and so on.
+    pub fn while_read<T>(read: impl FnOnce() -> T) -> T {
+        let was = READING.replace(true);
+        let out = read();
+        READING.set(was);
+        out
+    }
+
     /// Takes the queued editor edits.
     pub fn take_edits(&self) -> Vec<(u32, f64)> {
         let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -38,7 +56,7 @@ impl HostContext {
 }
 
 impl Class for HostContext {
-    type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sv::IComponentHandler2);
 }
 
 impl IHostApplicationTrait for HostContext {
@@ -107,6 +125,25 @@ impl IComponentHandlerTrait for HostContext {
         }
         self.restart_requested.store(true, Ordering::Relaxed);
         sb::kResultOk
+    }
+}
+
+/// Only `setDirty`: a plugin that asks for the rest is told that it isn't there.
+impl IComponentHandler2Trait for HostContext {
+    unsafe fn setDirty(&self, state: sb::TBool) -> sb::tresult {
+        if state != 0 && !READING.get() {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        sb::kResultOk
+    }
+    unsafe fn requestOpenEditor(&self, _name: sb::FIDString) -> sb::tresult {
+        sb::kNotImplemented
+    }
+    unsafe fn startGroupEdit(&self) -> sb::tresult {
+        sb::kNotImplemented
+    }
+    unsafe fn finishGroupEdit(&self) -> sb::tresult {
+        sb::kNotImplemented
     }
 }
 

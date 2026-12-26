@@ -422,7 +422,7 @@ pub trait PluginEditor: Send {
     /// Main thread only.
     fn service_window(&mut self) {}
     /// True once after the plugin said its state changed in a way its parameters don't show
-    /// (CLAP `state.mark_dirty`), so the session stores the new state.
+    /// (CLAP `state.mark_dirty`, VST3 `setDirty`), so the session stores the new state.
     fn state_changed(&mut self) -> bool {
         false
     }
