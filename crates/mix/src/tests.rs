@@ -3258,6 +3258,34 @@ fn low_latency_monitoring_keeps_the_input_meter_moving_in_a_punch() {
     assert_eq!(levels(true), levels(false));
 }
 
+/// An aux or folder that plays a hardware input does so with Low Latency Monitoring on too, also while it waits for a
+/// slower aux: nobody records it, and the interface's own monitor mix doesn't replace its effects.
+#[test]
+fn low_latency_monitoring_leaves_an_aux_on_a_hardware_input_alone() {
+    for kind in [TrackKind::Aux, TrackKind::Folder] {
+        let mut s = Session::default();
+        s.edit.click = false;
+        let slow = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let mut comp = Insert::new("compressor");
+        comp.params.extend([("lookahead".into(), 5.0), ("ratio".into(), 1.0)]);
+        s.track_mut(slow).unwrap().mixer.inserts[0] = Some(comp);
+        let live = s.add_track(kind, ChannelFormat::Mono, None);
+        s.track_mut(live).unwrap().mixer.input = Route::Hardware("In 1".into());
+        let play = |on: bool| {
+            let mut s = s.clone();
+            s.edit.set_flag("options.low_latency_monitoring", on);
+            let mut eng = MixEngine::new(48_000.0, 512);
+            (eng.direct_monitor_available, eng.input) = (true, vec![vec![0.25; 512]]);
+            let mut out = vec![vec![0.0; 512]; 2];
+            (0..4).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+            out.swap_remove(0)
+        };
+        let (off, on) = (play(false), play(true));
+        assert!(off.iter().all(|x| *x > 0.1), "{kind:?}: its input is heard");
+        assert_eq!(on, off, "{kind:?}: {} of 512 samples are silent", on.iter().filter(|x| **x == 0.0).count());
+    }
+}
+
 /// A track without an input has nothing the interface could play: what its inserts make is heard.
 #[test]
 fn low_latency_monitoring_keeps_a_generator_on_a_track_without_input() {
