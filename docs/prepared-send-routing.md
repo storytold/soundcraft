@@ -1,21 +1,14 @@
-# Reused send-routing coefficients
+# Send routing for matching layouts
 
-The mix engine retains one boxed channel-conversion matrix for each send slot
-within the nominal send limit. Rendering compares the effective source and bus
-formats, actual buffer widths, pan law, stereo pan and resolved surround fields.
-Unchanged keys reuse coefficients; changed keys update the existing matrix.
+A stereo send routes left to left and right to right. Wider sends with the
+same source and destination layout also have one unity tap per channel.
+For these mappings the mixer adds the selected pre- or post-fader samples
+directly to the current destination over the active span, using the live
+send gain. This avoids constructing and scanning a matrix for each block.
+It adds no stored state or per-slot allocation.
 
-The strip's pointer table stays bounded at the nominal send-slot count. Sends
-beyond that count continue through the existing uncached conversion. The table
-also covers slot movement and send-vector growth that do not change the routing
-fingerprint. Cached entries hold no destination or sample-buffer references.
-
-Gain, mute, target lookup and pre/post buffer selection remain live. Mono sends
-keep their own pan, stereo sends keep hard left/right routing, and explicit
-surround settings take precedence over following the track's surround position.
-
-The first eligible use of a cached slot may allocate its matrix on the rendering
-owner. Warm unchanged sends construct no additional matrices; this does not
-establish a measured latency improvement or move preparation off the callback.
-Output conversion, Aux input preparation, automation, PDC and other runtime work
-remain separate.
+Mono pan automation, mute automation, different layouts and possible
+filtered LFE contributions retain the existing processing paths. The
+destination is resolved each block, so moving a send or changing its target
+requires no cache invalidation. The signal clock and tap selection are
+unchanged.
