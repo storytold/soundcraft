@@ -550,6 +550,8 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
         gr.active = !gr.active;
         active = gr.active;
     }
+    // Chosen by hand during a suspension: resuming leaves the group as it is now.
+    s.edit.set_flag(&suspended_flag(g), false);
     Ok(json!({"active": active}))
 }
 
@@ -3099,6 +3101,29 @@ mod tests {
         e.execute("track.group_toggle", &json!({"group": drums})).unwrap();
         e.execute("track.group_suspend_all", &json!({})).unwrap();
         assert_eq!(e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>(), [true, true]);
+    }
+
+    /// #4020: a group the suspension turned off, and the user then switched on and off again, stays off. One undo brings
+    /// back both the group and what resuming does with it.
+    #[test]
+    fn resuming_leaves_a_group_off_that_was_switched_on_and_off_during_the_suspension() {
+        let mut e = crate::demo::demo_engine();
+        let drums = e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].clone();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        for on in [true, false] {
+            assert_eq!(e.execute("track.group_toggle", &json!({"group": drums})).unwrap()["active"], on);
+        }
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [false, true]);
+        // Back to before the group was touched: the resume, the click off and the click on.
+        for _ in 0..3 {
+            assert!(e.undo());
+        }
+        assert_eq!(active(&e), [false, false]);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [true, true]);
     }
 
     /// Chosen playlists go from any tracks in one undo step, the active ones stay active, and a list that no longer
