@@ -1276,8 +1276,10 @@ fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock):
 
 /// [`follow_automation`] for a Shuffle trim: the points from `from` (the cut, or the clip's start when it comes out)
 /// up to the clip's old end move by `head` with its audio, and those from there up to the lock by `by`, each by where it
-/// was before the trim. The points under a trimmed head or the last `-tail` of the clip go. What is heard on either side
-/// of the clip's start keeps its value, as for [`cut_time_from_lane`].
+/// was before the trim. The points under a trimmed head or the last `-tail` of the clip go. When the start moves, each
+/// stretch that moves by its own amount (before the clip, its kept audio, what was after it up to the lock, and the
+/// lock on) keeps the values heard at its edges, as for [`cut_time_from_lane`], so every sample that stays is heard at
+/// the level it had. The new audio of a start pulled out has the clip's level at its start.
 fn follow_trim_automation(
     s: &mut Session,
     track: TrackId,
@@ -1289,27 +1291,46 @@ fn follow_trim_automation(
     }
     // The clip starts here.
     let start = from.saturating_add(head.min(0));
+    // What was after the clip moving right goes up to the lock and no further: the rest of it is silence, as a clip
+    // there could not move, and it would land on the locked clip.
+    let reach = if head != 0 && by > 0 && lock != Samples::MAX { lock.saturating_sub(by).max(end) } else { lock };
+    // The stretches of the old timeline that stay, each with how far it moves.
+    let kept = [(Samples::MIN, start, 0), (from, end.saturating_add(tail.min(0)).max(from), head), (end, reach, by), (lock, Samples::MAX, 0)];
     let Some(t) = s.track_mut(track) else { return };
     for l in t.automation.iter_mut().filter(|l| !l.points.is_empty()) {
-        let (before, after) = (l.value_at(start.saturating_sub(1), 0.0), l.value_at(from, 0.0));
+        // What is heard at the edges of each stretch, and where that is after the trim.
+        let mut edges = Vec::new();
+        for &(a, b, by) in kept.iter().filter(|k| head != 0 && k.0 < k.1) {
+            if a != Samples::MIN {
+                edges.push((a.saturating_add(by), l.value_at(a, 0.0)));
+            }
+            if b != Samples::MAX {
+                edges.push((b.saturating_sub(1).saturating_add(by), l.value_at(b.saturating_sub(1), 0.0)));
+            }
+        }
+        if head > 0 {
+            edges.push((start, l.value_at(from, 0.0)));
+        }
+        edges.retain(|e| e.0 >= 0);
         if head < 0 {
             l.clear_range(from.saturating_add(head), from);
         }
         if tail < 0 {
             l.clear_range(end.saturating_add(tail).max(from), end);
         }
+        l.clear_range(reach, lock);
         for p in l.points.iter_mut().filter(|p| p.at >= from && p.at < lock) {
             p.at = p.at.saturating_add(if p.at < end { head } else { by });
         }
         l.points.sort_by_key(|p| p.at);
         l.points.dedup_by_key(|p| p.at);
-        // Points go in only where the level would change otherwise.
-        let edges = [(start.saturating_sub(1), before), (start, after), (from.saturating_add(head), after)];
-        let changed = |l: &AutomationLane| edges.iter().any(|&(at, v)| (l.value_at(at, 0.0) - v).abs() > 1e-4);
-        if head != 0 && (l.points.is_empty() || changed(l)) {
-            for (at, v) in edges.into_iter().filter(|e| e.0 >= 0) {
-                l.set_point(at, v);
-            }
+        // Points go in only where the level would change otherwise, one at a time, as each can change the others.
+        if let (true, Some(&(at, v))) = (l.points.is_empty(), edges.first()) {
+            l.set_point(at, v);
+        }
+        for _ in 0..edges.len() {
+            let Some(&(at, v)) = edges.iter().find(|&&(at, v)| (l.value_at(at, 0.0) - v).abs() > 1e-4) else { break };
+            l.set_point(at, v);
         }
     }
 }
