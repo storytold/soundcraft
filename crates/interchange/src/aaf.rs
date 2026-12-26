@@ -645,7 +645,7 @@ impl Levels {
             EditLevel::Envelope(points) => points,
         };
         // Each point is rounded where it lies on the timeline, as the ends of the edit are, so that none falls off the clip.
-        let sample = |at: Q| Q::int(start).add(at)?.div(rr).and_then(|at| crate::samples(at.n, at.d, hz));
+        let sample = |at: Q| Q::int(start).add(at)?.div(rr).and_then(|at| crate::sample(at.n, at.d, at.d / 2, hz));
         let begins = sample(Q::int(0))?;
         let mut line: Vec<(i64, f64)> = Vec::with_capacity(points.len());
         for &(at, gain) in &points {

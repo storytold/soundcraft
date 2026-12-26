@@ -162,7 +162,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     if bypass.clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
-                    let presets = ui.menu_button(crate::localization::text("Presets v"), |ui| {
+                    let presets = crate::widgets::menu_with_a_field(ui, crate::localization::text("Presets v"), |ui| {
                         popups.push((ui.layer_id(), at));
                         preset_menu(app, ui, tid, slot, info, &ins);
                         ui.will_parent_close()
@@ -700,7 +700,9 @@ pub(crate) fn preset_file(dir: &std::path::Path, name: &str, write: bool) -> std
     Ok(file)
 }
 
-pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
+/// Writes the preset `name`. Without `replace`, one of that name stays as it is, also one that another window saves at
+/// the same moment, and the error is [`std::io::ErrorKind::AlreadyExists`].
+fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value, replace: bool) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -714,7 +716,8 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(std::io::Error::other("the preset is not a regular file"));
     }
-    let staged = dir.join(format!(".{name}.json.{}.tmp", std::process::id()));
+    let ending = format!(".json.{}.tmp", std::process::id());
+    let staged = dir.join(format!("{}{ending}", soundcraft_engine::io::fit_name(&format!(".{name}"), &ending)));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staged)?;
     // On the disk before it takes the old preset's place, so a power cut can't leave an empty one.
     if let Err(error) = file.write_all(body.to_string().as_bytes()).and_then(|()| file.sync_all()) {
@@ -723,21 +726,41 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
         return Err(error);
     }
     drop(file);
+    let moved = if replace { std::fs::rename(&staged, &target) } else { rename_preset(&staged, &target) };
     // A failed move leaves no staged copy behind, so the next save can stage again.
-    std::fs::rename(&staged, &target).inspect_err(|_| {
+    moved.inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
     })
 }
 
-/// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
-/// name. Saving again under the same name updates the preset; one that got a `_` in front never replaces another's.
-pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
-    let name = soundcraft_engine::io::sanitize_name(typed);
-    if name != soundcraft_engine::io::name_part(typed) && std::fs::symlink_metadata(dir.join(format!("{name}.json"))).is_ok() {
-        return Err(crate::localized_format!("{preset} already exists", preset = name));
+/// `typed` as the name of a preset's file, without its `.json`. A name that was cut doesn't end in the space that was in
+/// its middle: typed again, it would lose it and be another preset's.
+pub(crate) fn preset_name(typed: &str) -> String {
+    soundcraft_engine::io::fit_name(&soundcraft_engine::io::sanitize_name(typed), ".json").trim_end().to_owned()
+}
+
+/// The [`preset_name`] a plugin's preset typed as `typed` gets. Nothing typed is refused: every such preset would be
+/// called `untitled`, and the second would take the first one's place.
+pub(crate) fn typed_preset_name(typed: &str) -> Result<String, String> {
+    if typed.trim().trim_start_matches('.').trim().is_empty() {
+        return Err(crate::localization::text("type a name for it first").to_string());
     }
-    save_preset(dir, &name, body).map_err(|e| e.to_string())?;
-    Ok(name)
+    Ok(preset_name(typed))
+}
+
+/// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
+/// name. Saving again under the same name updates the preset; one that got a `_` in front or was cut never replaces
+/// another's.
+pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
+    let name = typed_preset_name(typed)?;
+    // Each character is kept or replaced by one, so a name with fewer was cut.
+    let cut = name.chars().count() < typed.trim().trim_start_matches('.').chars().count();
+    let own = !cut && name == soundcraft_engine::io::name_part(typed);
+    match save_preset(dir, &name, body, own) {
+        Ok(()) => Ok(name),
+        Err(e) if !own && e.kind() == std::io::ErrorKind::AlreadyExists => Err(crate::localized_format!("{preset} already exists", preset = name)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Renames a preset file without ever replacing one at `to`, even one that appears meanwhile: linked under the new
@@ -815,6 +838,18 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
     ui.close();
 }
 
+/// The name field of an insert's Presets menu, for the plugin it was typed for.
+#[derive(Clone)]
+struct NameDraft {
+    plugin: &'static str,
+    /// What the menu opens with: the plugin's own suggestion, then the name last saved.
+    offered: String,
+    /// What the field holds while the menu stays open.
+    typed: String,
+    /// The last pass that drew the menu.
+    drawn: (egui::ViewportId, u64),
+}
+
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
 fn preset_menu(
     app: &mut SoundApp,
@@ -852,13 +887,18 @@ fn preset_menu(
     }
     ui.separator();
     let key = egui::Id::unique(("preset_name", tid.0, slot));
-    let mut name: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| format!("{} preset", info.name));
+    let draft = ui.ctx().memory(|m| m.data.get_temp::<NameDraft>(key)).filter(|d| d.plugin == info.id);
+    let mut offered = draft.as_ref().map_or_else(|| format!("{} preset", info.name), |d| d.offered.clone());
+    let typed = draft.filter(|d| crate::widgets::drawn_last_pass(ui.ctx(), d.drawn));
+    let mut name = typed.map_or_else(|| offered.clone(), |d| d.typed);
     ui.horizontal(|ui| {
-        crate::widgets::named_text_field(
+        let field = crate::widgets::named_text_field(
             ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0)),
             crate::localization::text("Preset name"),
         );
-        if ui.button(crate::localization::text("Save")).clicked() {
+        let enter = crate::widgets::entered(&field);
+        crate::widgets::menu_field_has_keys(&field);
+        if ui.button(crate::localization::text("Save")).clicked() || enter {
             let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
             let saved = save_preset_as(&dir, &name, &body);
             app.ui.say(match &saved {
@@ -868,13 +908,18 @@ fn preset_menu(
             if let Ok(clean) = saved {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
                 // Saving again updates this preset, also when the name typed had to be changed.
-                name = clean;
+                offered = clean;
                 // The open pickers (Browser, Slot panel) list the new preset too.
                 app.plugin_browser.stale = true;
+                ui.close();
+            } else {
+                // The menu stays open for another name, and the keys stay with it.
+                field.request_focus();
             }
         }
     });
-    ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
+    let draft = NameDraft { plugin: info.id, offered, typed: name, drawn: crate::widgets::menu_pass(ui.ctx()) };
+    ui.ctx().memory_mut(|m| m.data.insert_temp(key, draft));
 }
 
 #[cfg(test)]
@@ -916,6 +961,24 @@ mod tests {
         }
         assert_eq!(level("Vox _bright__lead"), 6);
         assert_eq!(save("NUL", 4), Ok("_NUL".into()), "nothing is in the way");
+        // More bytes than a file name holds on Linux: cut, and what was cut never makes one preset of two.
+        let cut = save(&"か".repeat(100), 7).unwrap();
+        assert!(cut.len() + ".json".len() <= 255 && save(&"か".repeat(99), 8).is_err());
+        assert_eq!(save(&cut, 9), Ok(cut.clone()), "saved again under its own name");
+        assert_eq!(level(&cut), 9);
+        // Cut right after a space: the name it got is one it keeps.
+        let cut = save(&format!("{} き", "き".repeat(83)), 10).unwrap();
+        assert_eq!(cut, "き".repeat(83));
+        assert_eq!(save(&cut, 11), Ok(cut.clone()), "saved again under its own name");
+        assert_eq!(level(&cut), 11);
+        // More characters than a preset's name has: the 100 it keeps may be another preset's.
+        let full = "x".repeat(100);
+        assert_eq!(save(&full, 13), Ok(full.clone()));
+        assert!(save(&format!("{full}y"), 14).is_err());
+        assert_eq!(level(&full), 13);
+        let taken = save(&"か".repeat(99), 12).unwrap_err();
+        assert!(taken.ends_with("already exists"), "{taken}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
