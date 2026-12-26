@@ -143,6 +143,9 @@ fn finite(x: f32) -> f32 {
     if x.is_finite() { x } else { 0.0 }
 }
 
+/// No channel is tuned (see [`Recorder::tune`]).
+const NOT_TUNING: usize = usize::MAX;
+
 struct Shared {
     armed: AtomicBool,
     ring: CaptureRing,
@@ -180,10 +183,14 @@ struct Shared {
     taken: AtomicU64,
     /// Frames in the input's latest callback (see [`Recorder::input_period`]).
     period: AtomicU64,
+    /// The device channel the tuner hears, [`NOT_TUNING`] for none, and its sound not yet taken.
+    tuning: AtomicUsize,
+    tuned: Mutex<std::collections::VecDeque<f32>>,
 }
 
 impl Shared {
-    fn new(ring: CaptureRing, channels: usize) -> Shared {
+    /// At `rate`, 0 when it is unknown.
+    fn new(ring: CaptureRing, channels: usize, rate: u32) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
         Shared {
             armed: AtomicBool::new(false),
@@ -198,6 +205,8 @@ impl Shared {
             first_capture_latency: AtomicU64::new(0),
             taken: AtomicU64::new(0),
             period: AtomicU64::new(0),
+            tuning: AtomicUsize::new(NOT_TUNING),
+            tuned: Mutex::new(std::collections::VecDeque::with_capacity(rate as usize / 2)),
             heard: AtomicBool::new(false),
             silent_frames: AtomicU64::new(0),
             frames: AtomicU64::new(0),
@@ -259,6 +268,18 @@ impl Shared {
         let frame = frame.max(1);
         let n = (block.len() / frame) as u64;
         let end = self.frames.fetch_add(n, Ordering::Relaxed).wrapping_add(n);
+        let tuning = self.tuning.load(Ordering::Relaxed);
+        if tuning < frame
+            && let Ok(mut tuned) = self.tuned.try_lock()
+        {
+            for x in block.iter().skip(tuning).step_by(frame) {
+                // Full: the oldest goes, so the queue never grows here.
+                if tuned.len() == tuned.capacity() && tuned.pop_front().is_none() {
+                    break;
+                }
+                tuned.push_back(finite(*x));
+            }
+        }
         for (channel, (watched, heard)) in self.watched.iter().zip(self.last_heard.iter()).enumerate() {
             if watched.load(Ordering::Relaxed) && block.iter().skip(channel).step_by(frame).any(|x| not_zero(*x)) {
                 heard.store(end, Ordering::Relaxed);
@@ -503,7 +524,7 @@ fn open_input(
     config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
     let channels = usize::from(config.channels).max(1);
     let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
-    let shared = Arc::new(Shared::new(ring, channels));
+    let shared = Arc::new(Shared::new(ring, channels, config.sample_rate));
     let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
     let build = |config: cpal::StreamConfig| match format {
         cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
@@ -743,7 +764,7 @@ impl Recorder {
     #[doc(hidden)]
     pub fn detached(device_name: &str, sample_rate: u32, channels: usize) -> Recorder {
         Recorder {
-            shared: Arc::new(Shared::new(CaptureRing::new(1 << 16), channels)),
+            shared: Arc::new(Shared::new(CaptureRing::new(1 << 16), channels, sample_rate)),
             monitor: InputRing::new(channels, sample_rate),
             _stream: None,
             device_name: device_name.into(),
@@ -779,6 +800,23 @@ impl Recorder {
         self.shared.taken.load(Ordering::Acquire)
     }
 
+    /// Keep the sound of a device `channel` for [`Recorder::take_tuned`] from now on; `None` keeps nothing.
+    pub fn tune(&self, channel: Option<usize>) {
+        let channel = channel.unwrap_or(NOT_TUNING);
+        if self.shared.tuning.swap(channel, Ordering::Relaxed) != channel {
+            self.take_tuned();
+        }
+    }
+
+    /// The tuned channel's sound since the last call, at most its latest half second.
+    pub fn take_tuned(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.sample_rate as usize / 2);
+        // The input callback skips its block while this holds the lock, so only copy here.
+        let mut tuned = self.shared.tuned.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        out.extend(tuned.drain(..));
+        out
+    }
+
     /// How long the input's callbacks are, from its latest one; `None` before the first.
     pub fn input_period(&self) -> Option<std::time::Duration> {
         let frames = self.shared.period.load(Ordering::Relaxed);
@@ -792,7 +830,7 @@ impl Recorder {
         let channels = channels.max(1);
         let ring = CaptureRing::new((sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
         Recorder {
-            shared: Arc::new(Shared::new(ring, channels)),
+            shared: Arc::new(Shared::new(ring, channels, sample_rate)),
             monitor: InputRing::new(channels, sample_rate),
             _stream: None,
             device_name: "No input device".into(),
@@ -1120,7 +1158,7 @@ mod tests {
 
     #[test]
     fn a_full_ring_owes_the_lost_samples_as_silence() {
-        let shared = Shared::new(CaptureRing::new(8), 2);
+        let shared = Shared::new(CaptureRing::new(8), 2, 0);
         let (mut owed, mut out) = (0, Vec::new());
         shared.capture(&[1.0; 6], &mut owed);
         shared.capture(&[2.0; 4], &mut owed);
@@ -1135,7 +1173,7 @@ mod tests {
     /// capture moment, even once a later callback reports one: the latched moment lacks it.
     #[test]
     fn a_first_capture_latched_without_the_input_latency_is_not_a_capture_moment() {
-        let shared = Shared::new(CaptureRing::new(8), 1);
+        let shared = Shared::new(CaptureRing::new(8), 1, 0);
         let t = std::time::Instant::now();
         let ms = std::time::Duration::from_millis;
         shared.latch_first_capture(t, Some(10.0), None);
@@ -1157,7 +1195,7 @@ mod tests {
     /// since (its report cleared) or a later report does not change what timed that sample.
     #[test]
     fn a_first_capture_keeps_the_input_latency_it_was_latched_with() {
-        let shared = Shared::new(CaptureRing::new(8), 1);
+        let shared = Shared::new(CaptureRing::new(8), 1, 0);
         let ms = std::time::Duration::from_millis;
         shared.input_latency.observe(Some(ms(6)), 480, 48_000);
         shared.latch_first_capture(std::time::Instant::now(), None, shared.input_latency.get());
@@ -1174,7 +1212,7 @@ mod tests {
     /// the take keeps its device timing; only the shown figure goes.
     #[test]
     fn an_input_marked_lost_still_times_its_first_capture() {
-        let shared = Shared::new(CaptureRing::new(8), 1);
+        let shared = Shared::new(CaptureRing::new(8), 1, 0);
         let ms = std::time::Duration::from_millis;
         shared.input_latency.observe(Some(ms(6)), 480, 48_000);
         shared.input_latency.lose();
@@ -1203,7 +1241,7 @@ mod tests {
 
     #[test]
     fn nan_and_infinite_input_records_as_silence() {
-        let shared = Shared::new(CaptureRing::new(8), 2);
+        let shared = Shared::new(CaptureRing::new(8), 2, 0);
         let (mut owed, mut out) = (0, Vec::new());
         shared.capture(&[0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5], &mut owed);
         shared.ring.pop_all(&mut out);
@@ -1271,7 +1309,7 @@ mod tests {
     /// the latest one's.
     #[test]
     fn the_take_counts_the_frames_the_input_delivered() {
-        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
         let r = recorder(&shared);
         assert_eq!(r.input_period(), None);
         r.feed(&[0.0; 480]);
@@ -1287,7 +1325,7 @@ mod tests {
     /// Stopping the capture disarms the input at once; the take is still finished afterwards.
     #[test]
     fn stop_capture_disarms_the_input_before_the_take_is_finished() {
-        let shared = Arc::new(Shared::new(CaptureRing::new(64), 1));
+        let shared = Arc::new(Shared::new(CaptureRing::new(64), 1, 0));
         let mut r = recorder(&shared);
         shared.armed.store(true, Ordering::Release);
         r.stop_capture();
@@ -1301,7 +1339,7 @@ mod tests {
     /// makes it heard for the rest of the stream.
     #[test]
     fn an_input_of_exact_zeros_for_a_second_is_silent_and_any_signal_ends_it() {
-        let shared = Shared::new(CaptureRing::new(64), 2);
+        let shared = Shared::new(CaptureRing::new(64), 2, 0);
         let block = [0.0f32, -0.0, 0.0, -0.0];
         assert_eq!(shared.signal(1_000), InputSignal::Waiting);
         for _ in 0..249 {
@@ -1319,7 +1357,7 @@ mod tests {
             shared.listen(&block, 2);
         }
         assert_eq!(shared.signal(1_000), InputSignal::Heard, "real silence after a signal is not flagged");
-        let noisy = Shared::new(CaptureRing::new(64), 2);
+        let noisy = Shared::new(CaptureRing::new(64), 2, 0);
         noisy.listen(&[0.0, 0.0, 1e-30, 0.0], 2);
         assert_eq!(noisy.signal(1_000), InputSignal::Heard, "a denormal is a signal");
         let r = recorder(&Arc::new(noisy));
@@ -1415,7 +1453,7 @@ mod tests {
     /// Watching costs nothing on a channel nothing records, and the per-input check is not sticky.
     #[test]
     fn only_watched_channels_are_scanned_and_their_silence_counts_from_the_last_signal() {
-        let shared = Shared::new(CaptureRing::new(8), 3);
+        let shared = Shared::new(CaptureRing::new(8), 3, 0);
         shared.listen(&[0.0, 1.0, 0.0, 0.0, 1.0, 0.0], 3);
         shared.watch(&[0, 2, NO_INPUT]);
         assert_eq!(shared.silence(), [(0, 0), (2, 0)]);
@@ -1431,7 +1469,7 @@ mod tests {
     /// not recording does not.
     #[test]
     fn a_bug_a_stall_or_a_lost_device_is_trouble() {
-        let shared = Arc::new(Shared::new(CaptureRing::new(64), 2));
+        let shared = Arc::new(Shared::new(CaptureRing::new(64), 2, 0));
         let mut r = recorder(&shared);
         shared.armed.store(true, Ordering::Release);
         assert_eq!(r.trouble(), None);
@@ -1447,7 +1485,7 @@ mod tests {
         shared.guarded(|| ran = true);
         assert!(!ran);
         assert_eq!(r.trouble(), Some(Trouble::Device("the audio input hit an internal error (see the log)".into())));
-        let gone = Arc::new(Shared::new(CaptureRing::new(64), 2));
+        let gone = Arc::new(Shared::new(CaptureRing::new(64), 2, 0));
         gone.fault.store(GONE, Ordering::Relaxed);
         assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable.".into())));
     }
@@ -1458,7 +1496,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, ONE_FILE).unwrap();
         take.file = File::open(&take.path).unwrap();
-        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 2));
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 2, 0));
         shared.armed.store(true, Ordering::Release);
         let mut r = recorder(&shared);
         let sh = Arc::clone(&shared);
@@ -1487,7 +1525,7 @@ mod tests {
         vox.write(&[0.25; 150], 3);
         assert_eq!(decode(&dir.join("Vox_01.wav"))[0].len(), 100, "the header covers what it has seen");
 
-        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16), 2));
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16), 2, 0));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
         let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
@@ -1529,7 +1567,7 @@ mod tests {
                 tracks.push((TrackId(track), left..left + width));
             }
 
-            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 18), inputs));
+            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 18), inputs, 0));
             let mut recorder = recorder(&shared);
             recorder.channels = inputs;
             let plan = io::plan_takes(&e, &dir, inputs).unwrap();
@@ -1589,7 +1627,7 @@ mod tests {
         let gtr = TakeWriter::create(TrackId(1), vec![1, 2], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
         let vox = TakeWriter::create(TrackId(2), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
         let live = Arc::clone(&gtr.live);
-        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 2));
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 2, 0));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
         let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
@@ -1627,7 +1665,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let vox = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
         std::fs::write(dir.join("Vox_01-2.wav"), b"someone else's").unwrap();
-        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 2));
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 2, 0));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
         let writer = std::thread::spawn(move || write_takes(&sh, vec![vox], 1));
@@ -1712,7 +1750,7 @@ mod tests {
     fn a_panic_in_the_take_writer_keeps_the_takes_and_says_so() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-panic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
         let mut r = recorder(&shared);
         let (gtr, vox) = (dir.join("Gtr_01.wav"), dir.join("Vox_01.wav"));
         let files = TakeFiles { samples: 100, part: part_with_a_bug, ..ONE_FILE };
@@ -1737,7 +1775,7 @@ mod tests {
     fn a_panic_at_stop_keeps_every_take() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-stop-panic-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
         let mut r = recorder(&shared);
         let takes = [(TrackId(1), dir.join("Gtr_01.wav")), (TrackId(2), dir.join("Vox_01.wav"))];
         let files = TakeFiles { header: header_with_a_bug, ..ONE_FILE };
@@ -1761,7 +1799,7 @@ mod tests {
         let mut take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
         // What `summarize` panics at in tests.
         take.before = u64::MAX;
-        let shared = Shared::new(CaptureRing::new(1 << 12), 1);
+        let shared = Shared::new(CaptureRing::new(1 << 12), 1, 0);
         shared.armed.store(true, Ordering::Release);
         shared.capture(&[0.25; 480], &mut 0);
         shared.armed.store(false, Ordering::Release);
@@ -1786,7 +1824,7 @@ mod tests {
         for (first, n) in [(&vox, 4), (&gtr, 2)] {
             std::fs::write(part(first, n), b"somebody else's").unwrap();
         }
-        let mut r = recorder(&Arc::new(Shared::new(CaptureRing::new(64), 1)));
+        let mut r = recorder(&Arc::new(Shared::new(CaptureRing::new(64), 1, 0)));
         let takes = [&long, &short].map(|t| (t.id, Arc::clone(&t.made), Arc::clone(&t.live))).to_vec();
         r.writer = Some((std::thread::spawn(|| std::panic::panic_any("a bug in the take writer")), takes));
         let (done, problem) = r.finish();

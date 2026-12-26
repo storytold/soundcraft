@@ -15,6 +15,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     super::color_palette::show(app, ctx);
     disk_usage(app, ctx);
     system_usage(app, ctx);
+    super::tuner::show(app, ctx);
     task_manager(app, ctx);
     metadata(app, ctx);
     event_list(app, ctx);

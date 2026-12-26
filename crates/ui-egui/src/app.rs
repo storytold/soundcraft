@@ -49,6 +49,7 @@ impl SoundApp {
             engine,
             player: None,
             recorder: None,
+            tuner: Default::default(),
             record_start: 0,
             record_heard_lag: 0,
             punch: None,
@@ -470,7 +471,11 @@ impl SoundApp {
         // through the audio system that has not answered, and would hold the window up as the
         // output did (#2222). It opens on the first frame after the output is settled.
         let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
-        if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        if !output_pending
+            && self.recorder.is_none()
+            && !self.recorder_failed
+            && (self.ui.show_tuner || audio::wants_audio_input(self.engine.session()))
+        {
             self.ensure_input();
         }
         self.say_low_latency_monitoring();
