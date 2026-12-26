@@ -13,6 +13,7 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        (self.edit_layout.press_view, self.edit_layout.stopped) = (None, None);
         self.stopped_volume_overrides.clear();
         self.stopped_send_overrides.clear();
         // The Output window shows a track of the old session: a track of the new one can have
@@ -246,18 +247,31 @@ impl SoundApp {
         }
     }
 
+    /// SoundCraft's Quit, from the command or the control channel: the window closes without
+    /// asking. A take still recording or in its punch tail then is noted, so it stays (see
+    /// `close_autosave`) even when its tail ends before the window closes.
+    pub(crate) fn request_quit(&mut self) {
+        self.take_at_quit |= self.engine.transport.recording || self.take_tail.is_some();
+        self.quit_requested = true;
+    }
+
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
     /// launch, unless the user quit with SoundCraft's Quit (one a script sent asks nobody, so it
-    /// keeps them, see `control`); a take still recording is finished and always stays. The plan of a take Stop couldn't read always stays too, Quit or not:
-    /// without it nothing knows where to place the take. (With no autosave folder nothing stays:
-    /// Stop and a session switch drop that plan, [`Self::drop_plan_without_autosave`].)
+    /// keeps them, see `control`); a take still recording, or still
+    /// taking in its punch tail (when Quit was asked for, or now), is finished and always stays.
+    /// The plan of a take Stop couldn't read always stays too, Quit or not: without it nothing
+    /// knows where to place the take. (With no autosave folder nothing stays: Stop and a session
+    /// switch drop that plan, [`Self::drop_plan_without_autosave`].)
     pub fn close_autosave(&mut self) {
-        let recording = self.engine.transport.recording;
-        if recording {
+        let recording = self.take_at_quit || self.engine.transport.recording || self.take_tail.is_some();
+        if self.engine.transport.recording {
             self.stop_play_unasked();
         }
+        self.settle_take_tail();
         let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested || self.quit_keeps_work));
         if keep {
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
             self.capture_plugin_states();
             self.write_autosave();
         }
@@ -293,6 +307,7 @@ impl SoundApp {
             self.offer_again(left);
             return;
         }
+        self.settle_take_tail();
         let Ok((mut keep_current, take_note)) = self.preserve_unplaced_take() else {
             self.offer_again(left);
             return;
@@ -320,7 +335,8 @@ impl SoundApp {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
-                // One with a take on a drive that isn't connected is kept to be recovered again.
+                // One with a take on a drive that isn't connected, or with a plan that can't be read,
+                // is kept to be recovered again.
                 if self.write_autosave() && keep_plan.is_none() {
                     soundcraft_engine::autosave::discard(left);
                 }
@@ -345,6 +361,11 @@ impl SoundApp {
                         ),
                         PlanKept::Away => crate::localized_format!(
                             "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
+                        PlanKept::Unreadable => crate::localized_format!(
+                            "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. SoundCraft offers “{name}” again at every start until you discard it.",
+                            folder = soundcraft_engine::autosave::takes_folder(left).display(),
                             name = left.name
                         ),
                     };
@@ -441,7 +462,8 @@ mod tests {
         std::fs::write(&blocked, b"x").unwrap();
         let mut app = edited(&blocked);
         let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1 };
-        app.take_plan = Some(io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        app.take_plan =
+            Some(io::Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);
         assert_eq!(app.leftovers, left);

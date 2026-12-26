@@ -403,32 +403,59 @@ fn a_stem_does_not_pick_up_the_pre_fader_send_of_a_solo_muted_aux() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Names that give the same file name, or two names for one file on a disk that ignores case or how a letter is
-/// composed, still give every track a stem of its own. A second bounce replaces the files of the first.
-#[test]
-fn every_track_gets_a_stem_of_its_own_whatever_the_names_are() {
+/// A session with a track for each of `names`, every one louder than the one before.
+fn louder_and_louder(names: &[&str]) -> soundcraft_engine::Engine {
     let mut e = soundcraft_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
-    // The last one has the name the second one's file gets.
-    let names = ["Vox?", "Vox*", "Vox:", "Kick", "kick", "\u{ac00}", "\u{1100}\u{1161}", "Vox_-2"];
     let s = e.session_mut();
-    for (i, name) in names.into_iter().enumerate() {
+    for (i, &name) in names.iter().enumerate() {
         let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![vec![0.1 * (i + 1) as f32; 480]; 2] };
         let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
         let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
         let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 480);
         soundcraft_engine::edit::place_clip(s, track, clip);
     }
+    e
+}
+
+/// Names that give the same file name, or two names for one file on a disk that ignores case or how a letter is
+/// composed, still give every track a stem of its own. A second bounce replaces the files of the first.
+#[test]
+fn every_track_gets_a_stem_of_its_own_whatever_the_names_are() {
+    // The last one has the name the second one's file gets.
+    let names = ["Vox?", "Vox*", "Vox:", "Kick", "kick", "\u{ac00}", "\u{1100}\u{1161}", "Vox_-2"];
+    let e = louder_and_louder(&names);
     let dir = scratch("bounce-stems-names");
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
     let bounce = || bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, 480), &opts).unwrap();
     let files = bounce();
-    let peaks: Vec<f32> = files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1.peak()).collect();
+    let peaks: Vec<f32> = files.iter().map(|f| peak(f)).collect();
     assert_eq!(peaks.len(), names.len());
     assert!(peaks.is_sorted_by(|a, b| a < b), "each file holds its own track, louder than the one before: {files:?} {peaks:?}");
     assert_eq!(bounce(), files, "the same tracks go to the same files again");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn peak(file: &str) -> f32 {
+    craft_audio::decode(&std::fs::read(file).unwrap(), None).unwrap().1.peak()
+}
+
+/// The song's name and the track's make one file name, which holds 255 bytes on Linux: with two long ones every
+/// track still has a file of its own there, with the start of both names, and a short track name is whole.
+#[test]
+fn stems_of_a_song_and_tracks_with_long_names_are_written() {
+    let (song, long) = ("歌".repeat(100), "声".repeat(90));
+    let mut e = louder_and_louder(&[&long, &format!("{long}1"), &format!("{long}2"), "Kick"]);
+    e.session_mut().name = song;
+    let dir = scratch("bounce-stems-long-names");
+    let files = bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, 480), &EncodeOptions::default()).unwrap();
+    let peaks: Vec<f32> = files.iter().map(|f| peak(f)).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(peaks.len() == 4 && peaks.is_sorted_by(|a, b| a < b), "each file holds its own track: {files:?} {peaks:?}");
+    let names: Vec<&str> = files.iter().map(|f| std::path::Path::new(f).file_name().unwrap().to_str().unwrap()).collect();
+    assert!(names.iter().all(|n| n.len() <= 255 && n.starts_with("歌歌歌")), "{names:?}");
+    assert!(names[..3].iter().all(|n| n.contains(" - 声声声")) && names[3].ends_with(" - Kick.wav"), "{names:?}");
 }
 
 #[test]
@@ -1471,4 +1498,91 @@ fn track_bounce_refuses_audio_that_is_missing() {
     assert!(err.contains("Vox take"), "{err}");
     let old = e.session().track(vox).unwrap();
     assert!(!old.inactive && !old.hidden, "the original stays");
+}
+
+/// "Vox" and "Bass" play into the return "First", which plays into "Second", by outputs or by sends. "First" is an aux
+/// or a folder. No return is Solo Safe, as in a song from before new auxes were.
+fn two_returns_in_a_row(first: &str, by_send: bool) -> soundcraft_engine::Engine {
+    use serde_json::json;
+    let mut s = soundcraft_model::Session::new("Song", soundcraft_time::SampleRate::new(8_000).unwrap());
+    for (n, name) in ["Vox", "Bass"].into_iter().enumerate() {
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+        let tone: Vec<f32> = (0..2_000).map(|i| 0.25 * (0.1 * (n + 2) as f32 * i as f32).sin()).collect();
+        let audio = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![tone.clone(), tone] };
+        let source = soundcraft_engine::io::add_source(&mut s, name, audio, None, FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 2_000);
+        soundcraft_engine::edit::place_clip(&mut s, track, clip);
+    }
+    let mut e = soundcraft_engine::Engine::new(s);
+    let mut run = |id: &str, params: serde_json::Value| e.execute(id, &params).unwrap_or_else(|err| panic!("{id} {params}: {err}"));
+    for (kind, name, bus) in [(first, "First", "A"), ("aux", "Second", "B")] {
+        run("mix.new_bus", json!({"name": bus}));
+        run("track.new", json!({"kind": kind, "name": name}));
+        run("track.input", json!({"tracks": [name], "input": bus}));
+        run("mix.solo_safe", json!({"tracks": [name], "value": false}));
+    }
+    for (from, to) in [("Vox", "A"), ("Bass", "A"), ("First", "B")] {
+        if by_send {
+            run("mix.send", json!({"track": from, "slot": 0, "bus": to, "level_db": 0.0}));
+        } else {
+            run("track.output", json!({"tracks": [from], "output": to}));
+        }
+    }
+    e
+}
+
+/// The mix is the sum of its stems, so nothing of a track is missing from its stem and nothing is in two.
+#[test]
+fn stems_hold_what_comes_through_several_returns_in_a_row() {
+    for first in ["aux", "folder"] {
+        for by_send in [false, true] {
+            let e = two_returns_in_a_row(first, by_send);
+            let range = Range::new(0, 2_000);
+            let mix = soundcraft_mix::render_range(e.session(), range, 1024);
+            let dir = tempfile::tempdir().unwrap();
+            let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+            let files = bounce_stems(&e, &dir.path().to_string_lossy(), range, &opts).unwrap();
+            let stems: Vec<_> = files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1).collect();
+            assert_eq!(stems.len(), 2);
+            assert!(stems.iter().all(|stem| stem.peak() > 0.1), "{first}, by send {by_send}: a stem is silent");
+            for (ch, mixed) in mix.iter().enumerate() {
+                for (i, x) in mixed.iter().enumerate() {
+                    let sum: f32 = stems.iter().map(|stem| stem.channels[ch][i]).sum();
+                    assert!((sum - x).abs() < 1e-4, "{first}, by send {by_send}, sample {i}: {sum}, not {x}");
+                }
+            }
+        }
+    }
+}
+
+/// A return that makes a sound of its own, behind a send or return that stays silent, is in no stem. One that is
+/// opened later is.
+#[test]
+fn stems_leave_out_a_return_that_nothing_reaches() {
+    use serde_json::json;
+    use soundcraft_model::AutoParam;
+    /// Whether the tone of "Second" is in the stems of "Vox" and "Bass".
+    fn tone_in_stems(change: impl Fn(&mut soundcraft_model::Track)) -> Vec<bool> {
+        let mut e = two_returns_in_a_row("aux", true);
+        let stems = |e: &soundcraft_engine::Engine| -> Vec<_> {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+            let files = bounce_stems(e, &dir.path().to_string_lossy(), Range::new(0, 2_000), &opts).unwrap();
+            files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1.channels).collect()
+        };
+        change(e.session_mut().tracks.iter_mut().find(|t| t.name == "First").unwrap());
+        let without = stems(&e);
+        e.execute("mix.insert", &json!({"track": "Second", "slot": 0, "plugin": "signal_generator"})).unwrap();
+        stems(&e).iter().zip(&without).map(|(with, without)| with != without).collect()
+    }
+    let send_muted = |t: &mut soundcraft_model::Track| t.mixer.sends[0].as_mut().unwrap().mute = true;
+    assert_eq!(tone_in_stems(send_muted), [false, false], "a muted send");
+    assert_eq!(tone_in_stems(|t| t.mixer.mute = true), [false, false], "a muted return");
+    let opened_later = |t: &mut soundcraft_model::Track| {
+        send_muted(t);
+        t.lane_mut(&AutoParam::SendMute(0)).set_point(0, 1.0);
+        t.lane_mut(&AutoParam::SendMute(0)).set_point(1_000, 0.0);
+    };
+    assert_eq!(tone_in_stems(opened_later), [true, true], "a send that automation opens");
+    assert_eq!(tone_in_stems(|_| {}), [true, true], "an open send");
 }
