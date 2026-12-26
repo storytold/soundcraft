@@ -22,6 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
         cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Record); Ok(json!({})) }),
+        cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording, stops and discards the take (Loop Record: every pass); otherwise stops", always, |e, _| cancel_take(e)),
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
@@ -35,6 +36,16 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.status", "Transport Status", [], None, "{}", always, |e, _| Ok(json!(e.transport))),
     ]
+}
+
+/// A cancelled take is gone for good, and its files may lie outside the folders an agent may write to: only the person
+/// throws one away. An agent's request, input it queued included, runs with those folders in force.
+fn cancel_take(e: &mut Engine) -> Result<Value> {
+    if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
+        return Err(bad("transport.cancel_take", "it deletes the take for good, so only the person can do that; `transport.stop` keeps the take"));
+    }
+    e.transport_requests.push(TransportRequest::CancelTake);
+    Ok(json!({}))
 }
 
 fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
@@ -330,5 +341,19 @@ mod tests {
             assert_step(&mut e, 96_000, "transport.rewind", json!({}), 48_000);
             assert_step(&mut e, 96_000, "transport.fast_forward", json!({}), 144_000);
         }
+    }
+
+    /// An agent can stop a take, which keeps it, but not throw it away.
+    #[test]
+    fn an_agent_cannot_cancel_the_persons_take() {
+        use crate::file_access::{AutomationRoots, confine};
+        let mut e = Engine::default();
+        confine(Some(&AutomationRoots::none()), || {
+            assert!(e.execute("transport.cancel_take", &json!({})).is_err());
+            assert!(e.transport_requests.is_empty());
+            e.execute("transport.stop", &json!({})).unwrap();
+        });
+        e.execute("transport.cancel_take", &json!({})).unwrap();
+        assert_eq!(e.transport_requests, [TransportRequest::Stop, TransportRequest::CancelTake]);
     }
 }

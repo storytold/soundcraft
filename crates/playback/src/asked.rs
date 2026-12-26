@@ -81,7 +81,10 @@ mod tests {
                 speed: AtomicU32::new(1000),
                 meters: Mutex::default(),
                 output_latency: latency::ReportedLatency::default(),
+                one_device: AtomicBool::new(true),
                 audition: Default::default(),
+                heard: Default::default(),
+                preview: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();

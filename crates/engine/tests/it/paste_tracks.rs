@@ -405,6 +405,50 @@ fn merge_midi_inside_a_muted_clip_keeps_the_notes_after_the_clip_silent() {
     assert_eq!(ends, [(0, 288_000, true), (96_000, 192_000, false)]);
 }
 
+/// With three clips over each other too, the notes that fall only on a muted clip go into it, and the clips keep their
+/// lengths: a clip inside another one, both inside a muted clip, and a muted clip inside a longer muted one.
+#[test]
+fn merge_midi_after_nested_clips_in_a_muted_one_stays_silent() {
+    let muted = (0, 288_000, 72, true, false);
+    let nested = [
+        ([muted, (96_000, 240_000, 74, false, false), (144_000, 192_000, 76, false, false)], 6),
+        ([muted, (96_000, 240_000, 74, true, false), (144_000, 192_000, 76, true, false)], 0),
+        ([muted, (96_000, 240_000, 74, true, false), (144_000, 192_000, 76, false, false)], 2),
+    ];
+    for (there, copied) in nested {
+        let (e, onto, before, after) = merged_over(&there);
+        assert!(before.iter().all(|n| after.contains(n)), "{there:?}: {after:?}");
+        assert_eq!(after.len(), before.len() + copied, "{there:?}: {after:?}");
+        let clips: Vec<_> = e.session().track(onto).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+        assert_eq!(clips, there.map(|(start, end, ..)| (start, end)));
+    }
+}
+
+/// The clips Merge MIDI adds beside a muted clip carry the Clip Effects of the clip that was copied.
+#[test]
+fn merge_midi_beside_a_muted_clip_keeps_the_copied_clip_effects() {
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = |i| soundcraft_midi::Note { start: i * 960, length: 480, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+    let notes = soundcraft_midi::Sequence { notes: (0..12i64).map(note).collect(), ..Default::default() };
+    let id = s.new_clip_id();
+    ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, notes));
+    s.edit.values.insert(format!("clip_fx.{}.gain", id.0), -6.0);
+    let mut muted = Clip::midi(s.new_clip_id(), "there", 96_000, 96_000, Default::default());
+    muted.muted = true;
+    let there = muted.id;
+    s.track_mut(onto).unwrap().playlist_mut().unwrap().clips.push(muted);
+    let mut e = Engine::new(s);
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 288_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    let added: Vec<_> = e.session().track(onto).unwrap().clips().iter().filter(|c| c.id != there).map(|c| c.id).collect();
+    assert!(!added.is_empty(), "the notes beside the muted clip get clips of their own");
+    for clip in added {
+        assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.gain", clip.0)), Some(&-6.0), "clip {}", clip.0);
+    }
+}
+
 /// A copied note just before a muted clip is heard, also when the clip starts on no tick and the nearest is the note's.
 #[test]
 fn merge_midi_just_before_a_muted_clip_is_heard() {
@@ -471,6 +515,50 @@ fn merge_midi_cuts_a_note_where_the_next_clip_starts_when_they_overlap() {
     let soundcraft_model::ClipContent::Midi { sequence } = &first.content else { panic!("a MIDI clip") };
     let lengths: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.length)).collect();
     assert_eq!(lengths, [(2880, 960)], "cut at tick 3840, where the next clip starts");
+}
+
+/// A pasted note that starts in a short clip inside a longer one keeps its length, in the longer clip, and the short
+/// clip doesn't get longer. Where only a muted clip goes on, it is cut at the short clip's end.
+#[test]
+fn merge_midi_keeps_a_held_note_that_outlasts_a_clip_inside_a_longer_one() {
+    let held = 3840;
+    for (there, plays) in [
+        (vec![(0, 288_000, false), (96_000, 192_000, false)], held),
+        (vec![(0, 288_000, false), (48_000, 216_000, false), (96_000, 192_000, false)], held),
+        // At the same start, and on no tick.
+        (vec![(96_001, 288_000, false), (96_001, 192_001, false)], held),
+        (vec![(0, 288_000, true), (96_000, 192_000, false)], 1920),
+    ] {
+        for shared_start in [false, true] {
+            let mut s = Session::default();
+            let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            let start = if shared_start { 3840 } else { 5760 };
+            let (length, plays) = if shared_start { (held + 1920, plays + 1920) } else { (held, plays) };
+            let note = soundcraft_midi::Note { start, length, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+            let notes = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+            let id = s.new_clip_id();
+            ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, notes));
+            for &(start, end, muted) in &there {
+                let mut clip = Clip::midi(s.new_clip_id(), "there", start, end - start, Default::default());
+                clip.muted = muted;
+                s.track_mut(onto).unwrap().playlist_mut().unwrap().clips.push(clip);
+            }
+            let mut e = Engine::new(s);
+            e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 288_000})).unwrap();
+            e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+            let clips = e.session().track(onto).unwrap().clips();
+            assert_eq!(clips.iter().map(|c| c.end()).collect::<Vec<_>>(), there.iter().map(|c| c.1).collect::<Vec<_>>(), "{there:?}");
+            let s = e.session();
+            let mut lengths = Vec::new();
+            for c in clips.iter().filter(|c| !c.muted) {
+                let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { continue };
+                let end = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate);
+                lengths.extend(sequence.notes.iter().map(|n| n.length.min(end - n.start)));
+            }
+            assert_eq!(lengths, [plays], "{there:?}, note at {start}");
+        }
+    }
 }
 
 /// A clip that grows to the front goes before a locked one it passes: a track's clips stay in order.

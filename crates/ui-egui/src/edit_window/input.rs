@@ -1,10 +1,10 @@
 use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
 use super::clips::fade_control_position;
-use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, spot_or_run};
+use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
 use super::layout::{sample_at, x_of};
 use super::{
-    Align2, AutoParam, Clip, ClipContent, ClipId, Color32, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense,
+    Align2, Arc, AutoParam, Clip, ClipContent, ClipId, Color32, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense,
     Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
 };
 
@@ -91,7 +91,8 @@ fn clip_gain_popup(ctx: &egui::Context, fader_bottom: Pos2, pos: f32) {
     p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), t.counter_text);
 }
 
-/// What a lane interaction knows before it hit-tests: the lane, the session and the press point.
+/// What a lane interaction knows before it hit-tests: the lane, the session and the press point. When a drag starts,
+/// the lane and the session's view are those of the press.
 struct LaneInput<'a> {
     track: &'a Track,
     lane: Rect,
@@ -152,12 +153,19 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
         && let Some(p) = ui.ctx().pointer_interact_pos()
     {
-        let s = app.engine.session();
-        let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
-        let spot = Spot::source(s, soundcraft_model::SourceId(src.0), track.id, at);
-        spot_or_run(app, spot);
+        let (s, source) = (app.engine.session(), soundcraft_model::SourceId(src.0));
+        if let Some(why) = ops::source_refusal(s, source, track.id) {
+            refuse_drop(app, crate::localization::error_text(&why));
+        } else {
+            let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
+            let spot = Spot::source(s, source, track.id, at);
+            spot_or_run(app, spot);
+        }
     }
-    if resp.dnd_hover_payload::<crate::DragSource>().is_some() {
+    // Outlined only where the file can land.
+    if let Some(src) = resp.dnd_hover_payload::<crate::DragSource>()
+        && ops::source_refusal(app.engine.session(), soundcraft_model::SourceId(src.0), track.id).is_none()
+    {
         ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
     }
     // Audio files dropped from outside onto an instrument track load its sampler.
@@ -280,7 +288,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (track, lane, s, origin, at_origin, auto_view) = (inp.track, inp.lane, inp.s, inp.origin, inp.at_origin, &inp.auto_view);
     let (point_hit, curve_handle, hit) = (&hits.point_hit, hits.curve_handle, &hits.hit);
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
+    // In Pencil mode a drag over a breakpoint starts a new stroke. Command
+    // retains the temporary breakpoint grab, and Alt-click deletion is unchanged.
+    let eff = if inp.tool == Tool::Pencil && auto_view.is_some() && !mods.command { Tool::Pencil } else { eff };
     if resp.drag_started()
+        && (eff != Tool::Pencil || mods.command)
         && let Some((param, at)) = &point_hit
         && let Some(point) = track.lane(param).and_then(|l| l.points.iter().find(|pt| pt.at == *at))
     {
@@ -331,8 +343,14 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
             Tool::Pencil if auto_view.is_none() && track.kind.is_midi() => {
                 hit.is_none().then_some(Gesture::MidiClip { track: track.id, from: at_origin, to: at_origin })
             }
-            Tool::Pencil => Some(Gesture::Pencil { track: track.id, points: Vec::new() }),
-            Tool::Zoom => Some(Gesture::ZoomBox { start: origin.x }),
+            Tool::Pencil => shown_automation(track).map(|param| Gesture::Pencil {
+                track: track.id,
+                points: vec![(
+                    at_origin.clamp(0, soundcraft_time::MAX_POSITION - 1),
+                    super::automation::auto_value(lane, super::automation::lane_range(track, &param), origin.y),
+                )],
+            }),
+            Tool::Zoom => Some(Gesture::ZoomBox { start: x_of(app.engine.session(), inp.tl, at_origin) }),
         };
     }
 }
@@ -509,24 +527,28 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     if app.edit_layout.middle_pan_frame {
         return;
     }
-    if track.is_folder() && !track.folder_open && super::folder_block::interaction(app, ui, &resp, track, lane, tl) {
+    // A drag is of what was under its press, so the lane is looked at as it was then.
+    let press = ui.input(|i| i.pointer.press_origin()).filter(|_| resp.drag_started());
+    let s = app.engine.session_arc();
+    let (then, up) = if press.is_some() { app.edit_layout.at_press(&app.engine) } else { (Arc::clone(&s), 0.0) };
+    let lane = lane.translate(vec2(0.0, up));
+    if track.is_folder() && !track.folder_open && super::folder_block::interaction(app, ui, &resp, track, lane, tl, &then) {
         return;
     }
-    let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let auto_view = soundcraft_model::parse_auto_param(&track.view);
     let gain_icons_visible = auto_view.is_none();
     let gain_icon_at = |q: Pos2| {
-        let c = clip_at(track, sample_at(&s, tl, q.x).max(0)).filter(|_| gain_icons_visible)?;
-        clip_gain_icon(&s, tl, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
+        let c = clip_at(track, sample_at(&then, tl, q.x).max(0)).filter(|_| gain_icons_visible)?;
+        clip_gain_icon(&then, tl, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
     };
     let reset_release = gain_reset_release(ui, resp.id, app.doc_epoch, |q| gain_icon_at(q).map(|c| c.id));
     let mods = ui.input(|i| i.modifiers);
     let Some(p) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) else { return };
     let at = sample_at(&s, tl, p.x).max(0);
-    let origin = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).unwrap_or(p) } else { p };
-    let at_origin = sample_at(&s, tl, origin.x).max(0);
-    let inp = LaneInput { track, lane, tl, s: &s, tool, origin, at_origin, auto_view };
+    let origin = press.unwrap_or(p);
+    let at_origin = sample_at(&then, tl, origin.x).max(0);
+    let inp = LaneInput { track, lane, tl, s: &then, tool, origin, at_origin, auto_view };
     // Command changes a click's target, while a drag retains the active tool's normal hits.
     let command_click = mods.command && !resp.drag_started() && !resp.dragged();
     let hits = hit_test(&inp, command_click);
@@ -555,7 +577,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     // Ctrl/Cmd-click on a clip in the Clip Gain view adds a gain breakpoint, unless a clip control is there.
-    let gain_lane = GainLane { s: &s, track, tl, lane };
+    let gain_lane = GainLane { s: &then, track, tl, lane };
     let gain_add = mods.command && !gain_blocked && curve_handle.is_none() && gain_line::adds_on_click(&gain_lane, p, gain);
     // Existing points and clip controls keep their normal hit priority over modifier insertion.
     let command_point = mods.command
@@ -605,6 +627,18 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
+    } else if matches!(app.gesture, Some(Gesture::Pencil { track: id, .. }) if id == track.id)
+        || (resp.hovered()
+            && tool == Tool::Pencil
+            && !mods.command
+            && !mods.alt
+            && (eff == Tool::Pencil || cx.inp.auto_view.is_some())
+            && fade_corner.is_none()
+            && curve_handle.is_none()
+            && gain.is_none()
+            && gain_icon_at(p).is_none())
+    {
+        crate::icons::pencil_cursor(ui.ctx(), p);
     }
 }
 

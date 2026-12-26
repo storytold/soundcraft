@@ -284,7 +284,13 @@ pub(crate) fn widget_has_keyboard(ctx: &egui::Context) -> bool {
 /// Whether a modal dialog, SoundCraft's, egui's or the framework's, or an egui menu or popup is up. A framework menu
 /// holds the focus in its own layer.
 pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || egui::Popup::is_any_open(ctx) || modal_open(ctx)
+    egui::Popup::is_any_open(ctx) || app.dialogs.open.is_some() || dialog_open(app, ctx)
+}
+
+/// Whether a dialog, Preferences, the search or another modal is up; a popup, such as a menu or a list, is not,
+/// nor is a dialog that floats beside the session.
+pub(crate) fn dialog_open(app: &SoundApp, ctx: &egui::Context) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_search || modal_open(ctx)
 }
 
 /// Whether a modal, egui's or the framework's, is up.
