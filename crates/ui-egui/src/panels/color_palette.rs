@@ -83,7 +83,8 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         buttons(app, ui);
         ui.scope(|ui| swatches(app, ui));
         ui.separator();
-        ui.add(
+        crate::widgets::add_slider(
+            ui,
             egui::Slider::new(&mut app.ui.track_tint, 0.0..=1.0).show_value(false).text(crate::localization::text("Track tint in the Edit window")),
         );
     });
@@ -106,7 +107,7 @@ fn target_menu(app: &mut SoundApp, ui: &mut Ui) {
         let mut target = app.ui.color_palette_target;
         // The label goes first, as it reads, and names the menu.
         let caption = ui.label(crate::localization::text("Apply to"));
-        egui::ComboBox::from_id_salt("color-palette-target")
+        crate::widgets::value_box(egui::ComboBox::from_id_salt("color-palette-target"))
             .selected_text(crate::localization::text(target.label()))
             .show_ui(ui, |ui| {
                 for t in PaletteTarget::ALL {
@@ -128,7 +129,7 @@ fn target_menu(app: &mut SoundApp, ui: &mut Ui) {
         // Only the picked one's name is made each frame; the rest only while the menu is open.
         let shown = item.and_then(|id| item_name(app, target, id)).unwrap_or_else(|| crate::localization::text(empty).to_string());
         let caption = ui.label(crate::localization::text(label));
-        egui::ComboBox::from_id_salt("color-palette-item")
+        crate::widgets::value_box(egui::ComboBox::from_id_salt("color-palette-item"))
             .selected_text(shown)
             .show_ui(ui, |ui| {
                 let s = app.engine.session();
