@@ -2,6 +2,7 @@ use super::{
     Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Ui, bold, gutter_scroll, json, panel_header, panel_header_before, pos2, regular, rgb,
     vec2, with_pending_offset,
 };
+use crate::widgets::show_focus;
 
 use crate::track_reorder::{self, View};
 use soundcraft_model::TrackId;
@@ -34,9 +35,7 @@ fn reference_toggle(app: &mut SoundApp, ui: &Ui, row: Rect, id: u64, name: &str,
     let note = Rect::from_center_size(area.center(), vec2(10.0, 5.0));
     let ink = if on || resp.hovered() || resp.has_focus() { t.text } else { t.text_dim };
     ui.painter().rect(note, 1.5, if on { ink } else { Color32::TRANSPARENT }, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(area, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-    }
+    show_focus(ui.painter(), area, &resp);
     if resp.on_hover_text(&label).clicked() {
         let _ = app.run("midi.reference_tracks", json!({"tracks": [id]}));
     }
@@ -119,6 +118,12 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             let dot = Rect::from_center_size(pos2(x + 10.0, r.center().y), vec2(8.0, 8.0));
             let dresp = ui.interact(dot.expand(3.0), ui.scope_id().with(("vis", id)), Sense::click());
             ui.painter().circle(dot.center(), 3.5, if shown { t.visible_dot } else { Color32::TRANSPARENT }, Stroke::new(1.0, t.text_dim));
+            dresp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), shown, crate::localized_format!("Show {name}", name = name))
+            });
+            if dresp.has_focus() {
+                crate::widgets::focus_ring(ui.painter(), dot.expand(1.0));
+            }
             if dresp.clicked() {
                 let _ = app.run("track.hide", json!({"tracks": [id], "hidden": shown}));
             }
@@ -134,9 +139,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                     aresp.ctx.accesskit_node_builder(aresp.id, |node| node.set_description(name.clone()));
                     let ink = if aresp.hovered() || aresp.has_focus() { t.text } else { t.text_dim };
                     crate::edit_window::arrow(ui.painter(), arrow.center(), open, ink);
-                    if aresp.has_focus() {
-                        ui.painter().rect_stroke(arrow, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
-                    }
+                    show_focus(ui.painter(), arrow, &aresp);
                     if aresp.on_hover_text(what).clicked() {
                         let _ = app.run("track.folder_toggle", json!({"track": id}));
                     }
@@ -159,9 +162,13 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 regular(11.5),
                 if shown { t.text } else { t.text_dim },
             );
-            if resp.clicked() {
+            show_focus(ui.painter(), r, &resp);
+            if resp.clicked() && !crate::widgets::context_menu_by_key(&resp) {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
+            crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
+                crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id);
+            });
             track_reorder::begin(app, &resp, TrackId(id), view);
         }
         rows
@@ -226,6 +233,7 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, crate::localization::text("<ALL>"), regular(11.5).clone(), t.text);
         let all = ui.interact(r, ui.scope_id().with("group_all"), Sense::click());
         all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("<ALL>")));
+        show_focus(ui.painter(), r, &all);
         if all.double_clicked() {
             let _ = app.run("edit.select_all", json!({}));
         }

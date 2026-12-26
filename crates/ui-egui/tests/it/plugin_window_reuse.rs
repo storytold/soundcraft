@@ -96,13 +96,8 @@ fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     let mut h = harness();
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
     // Gtr's A gets the built-in effect with the most parameters in its list, so its window is the
-    // tallest. CleanQ shows its own fixed-size editor instead of a list.
-    let big = soundcraft_dsp::plugins()
-        .iter()
-        .filter(|p| !p.is_instrument && !matches!(p.view(), Some(soundcraft_dsp::PluginView::CleanQ)))
-        .max_by_key(|p| p.params.len())
-        .unwrap()
-        .id;
+    // tallest. An equalizer shows its own wide view instead of a list.
+    let big = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument && p.view().is_none()).max_by_key(|p| p.params.len()).unwrap().id;
     h.state_mut().engine.execute("mix.insert", &json!({"track": "Gtr", "slot": 0, "plugin": big})).unwrap();
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert_eq!(open(&h), vec![(vox, 0)]);
@@ -308,6 +303,34 @@ fn showing_a_plugin_window_opens_its_own_editor() {
     // A kept window opens its editor too.
     click(&mut h, "Insert A for Vox", Modifiers::SHIFT);
     assert!(is_open(0), "a kept window opened A's editor");
+}
+
+/// A plugin that can't read its stored settings runs with its defaults. Looking at it is no reason to save those over
+/// the settings, which another version of the plugin may read (#3034).
+#[test]
+fn showing_a_plugin_that_refused_its_settings_keeps_them_in_the_next_save() {
+    crate::track_preset_state::install_clap_fixture();
+    let mut h = harness();
+    let vox = track(&h, "Vox");
+    let unreadable = vec![0xff; 16];
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Vox", "slot": 0, "state": soundcraft_model::b64::encode(&unreadable)})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    player.set_editor(vox, 0, Box::new(Editor(opened.clone())));
+    h.state_mut().set_player(Some(player));
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    assert!(!opened.load(std::sync::atomic::Ordering::Relaxed), "its editor waits for the user");
+    click(&mut h, "Open Plugin Editor", Modifiers::NONE);
+    assert!(opened.load(std::sync::atomic::Ordering::Relaxed));
+    let dir = std::env::temp_dir().join(format!("soundcraft-refused-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+    let kept = h.state().engine.session().track(vox).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes();
+    assert_eq!(kept, Some(unreadable));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A built-in instrument's slot opens its window on a click and closes it on the next, as an

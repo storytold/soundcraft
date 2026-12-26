@@ -19,6 +19,11 @@ serde.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal.workspace = true
 
+# Core Audio device properties (macOS): the device latency the stream clock needs (latency.rs).
+# Already in the tree through cpal; its property calls are safe.
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = { version = "0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cpal = { workspace = true, features = ["wasm-bindgen"] }
 
@@ -36,6 +41,8 @@ cpal = { workspace = true, features = ["realtime"] }
 asio = ["cpal/asio"]
 
 [dev-dependencies]
+# Tracks set up as a user does, for the test of takes from many inputs.
+soundcraft-engine.workspace = true
 serde_json.workspace = true
 # The test CLAP plugin (crates/clap-host/tests/fixture), for live-instance tests.
 soundcraft-clap-host.workspace = true

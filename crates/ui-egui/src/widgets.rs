@@ -70,8 +70,14 @@ pub fn key_fill(resp: &Response) -> Color32 {
 /// The [`shade`] of a pressed key's face, top and bottom of its gradient.
 pub const PRESSED_SHADE: [f32; 2] = [-0.14, 0.02];
 
-/// A key in `fill`, softly lit from above; it sinks while pressed.
+/// A key in `fill`, softly lit from above; it sinks while pressed and shows the keyboard focus.
 pub fn key(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
+    key_unfocused(p, r, resp, fill);
+    show_focus(p, r, resp);
+}
+
+/// [`key`] for a caller that shows the focus itself.
+pub(crate) fn key_unfocused(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
     let face = r.shrink(1.0);
     if resp.is_pointer_button_down_on() {
         let [top, bottom] = PRESSED_SHADE;
@@ -106,8 +112,6 @@ struct IconButtonStyle {
     pressed: Option<ButtonVisuals>,
     selected: ButtonVisuals,
     corner_radius: CornerRadius,
-    /// An inset outline while the button has keyboard focus.
-    focus_stroke: Stroke,
 }
 
 impl IconButtonStyle {
@@ -173,12 +177,9 @@ impl<'a> IconButton<'a> {
             }
         }
         paint_icon(ui, rect, visuals.icon);
-        if response.has_focus() && rect.width() > 4.0 && rect.height() > 4.0 {
-            let focus_rect = rect.shrink(2.0);
-            let stroke = bounded_stroke(self.style.focus_stroke, focus_rect);
-            if !stroke.is_empty() {
-                ui.painter().rect_stroke(focus_rect, self.style.corner_radius, stroke, StrokeKind::Inside);
-            }
+        // Not in the accent: a lit button is filled with it.
+        if rect.width() > 4.0 && rect.height() > 4.0 {
+            show_focus(ui.painter(), rect, &response);
         }
         response
     }
@@ -203,7 +204,6 @@ fn button_style(selected_fill: Color32, normal_icon: Color32, radius: u8) -> Ico
         pressed: Some(visuals(shade(t.button, -0.1), normal_icon)),
         selected: visuals(selected_fill, Color32::WHITE),
         corner_radius: CornerRadius::same(radius),
-        focus_stroke: Stroke::new(1.0, t.accent),
     }
 }
 
@@ -226,6 +226,17 @@ pub(crate) fn named_text_field(resp: egui::Response, name: &str) -> egui::Respon
     resp
 }
 
+/// Give the slider `resp` the value the window shows for it ("On", "-6 dB"): without it a screen reader reads the bare
+/// number.
+pub(crate) fn say_value(resp: &Response, shown: impl FnOnce() -> String) {
+    let _ = resp.ctx.accesskit_node_builder(resp.id, |node| {
+        // While its number box has the focus, `resp` is that box, which says what is typed in it.
+        if node.role() == egui::accesskit::Role::Slider {
+            node.set_value(shown());
+        }
+    });
+}
+
 /// A toolbar button with an icon; `on` draws the blue selected state.
 pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &str) -> Response {
     let t = Tokens::current();
@@ -239,6 +250,19 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
     resp.on_hover_text(tip)
 }
 
+/// Whether a transport key acts this frame: once, when a press that started on it is let go over
+/// it, however long it was held, or when the keyboard or a screen reader presses it.
+///
+/// egui counts a press held longer than its click window as no click at all, so `clicked()` alone
+/// would let a held key do nothing. Sensing drags too turns such a press into a drag, which ends
+/// on the release; letting go off the key cancels it, as with a click. Only the primary button
+/// acts, as with a click.
+pub fn acts_on_release(resp: &Response) -> bool {
+    let resp = resp.interact(Sense::click_and_drag());
+    resp.clicked()
+        || (resp.drag_stopped_by(egui::PointerButton::Primary) && resp.interact_pointer_pos().is_some_and(|p| resp.interact_rect.contains(p)))
+}
+
 /// A compact close/delete button: craft-ui's icon button with the shared close icon.
 ///
 /// The cross is a drawn icon, not a typeset U+2715, which egui's bundled face lacks. `label` is the accessible name;
@@ -249,13 +273,20 @@ pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
     craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
+/// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.
+pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
+    let t = Tokens::current();
+    egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+}
+
 /// Square text toggle used for S / M / I / record etc.
 pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color: Color32, tip: &str) -> Response {
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tip));
     key(ui.painter(), r, &resp, if on { on_color } else { key_fill(&resp) });
-    let col = if on { t.text_dark } else { t.text };
+    // A see-through accent shows the panel behind the key.
+    let col = if on { t.text_on(crate::theme::composite(on_color, t.panel_bg)) } else { t.text };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold((size.y * 0.62).clamp(8.0, 13.0)), col);
     resp.on_hover_text(tip)
 }
@@ -280,6 +311,18 @@ pub fn rec_toggle(ui: &mut Ui, size: egui::Vec2, on: bool, tip: &str) -> Respons
         }
         ui.painter().circle_stroke(r.center(), rad, Stroke::new(1.0, Color32::from_black_alpha(90)));
     });
+    resp.on_hover_text(tip)
+}
+
+/// [`rec_toggle`] of a track in Record Safe: greyed out, and said to assistive technology.
+pub(crate) fn record_safe_button(ui: &mut Ui, size: egui::Vec2, tip: &str) -> Response {
+    let t = Tokens::current();
+    let style = button_style(t.rec, t.text_dim, 2);
+    let resp = IconButton::new(tip, size, &style).selected(false).single_shape_frame().show(ui, |ui, r, _| {
+        key_light(ui.painter(), r.shrink(1.0));
+        crate::solo_mute::paint_record_safe(ui.painter(), r.center(), size.y * 0.27);
+    });
+    crate::solo_mute::describe_record_safe(&resp);
     resp.on_hover_text(tip)
 }
 
@@ -368,6 +411,7 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     p.circle_stroke(c, rad - 0.75, Stroke::new(1.5, t.knob_ring));
     let d = vec2(at.cos(), at.sin());
     p.line_segment([c + d * rad * 0.15, c + d * (rad - 2.5)], Stroke::new(2.0, t.knob_pointer));
+    show_focus(p, r, &resp);
     resp.on_hover_text(tip)
 }
 
@@ -465,6 +509,17 @@ pub(crate) fn focus_ring(p: &Painter, r: Rect) {
     p.rect_stroke(r.expand(2.0), 0.0, Stroke::new(1.0, outer), StrokeKind::Outside);
 }
 
+/// The tones of [`focus_ring`] along the inside of `r` while `resp` has the keyboard focus. Every control that paints
+/// itself calls this: inside its own edge no neighbour paints over it, and no clip rectangle cuts it off.
+pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
+    if !resp.has_focus() {
+        return;
+    }
+    let [outer, inner] = focus_ring_colors(&Tokens::current());
+    p.rect_stroke(r, 0.0, Stroke::new(1.0, outer), StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
+}
+
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
     let t = Tokens::current();
@@ -551,6 +606,9 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
         p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
+    }
+    if resp.has_focus() {
+        focus_ring(p, cap);
     }
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);
@@ -1740,5 +1798,92 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
         && in_menu(ctx, menu, f)
     {
         ctx.data_mut(|d| d.insert_temp(focus_inside, f));
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// A Rewind key as the toolbar and the Transport window draw it, counting how often it acts.
+    fn key() -> Harness<'static, usize> {
+        let mut h = Harness::new_ui_state(
+            |ui, acted: &mut usize| {
+                let resp = super::icon_button(ui, vec2(38.0, 22.0), "rewind", false, "Rewind");
+                if super::acts_on_release(&resp) {
+                    *acted += 1;
+                }
+            },
+            0,
+        );
+        h.input_mut().time = Some(0.0);
+        h.run();
+        h
+    }
+
+    /// One frame `secs` after the last, with `event` in it.
+    fn after(h: &mut Harness<'static, usize>, secs: f64, event: Event) {
+        let t = h.input().time.unwrap_or(0.0) + secs;
+        h.input_mut().time = Some(t);
+        h.event(event);
+        h.step();
+    }
+
+    /// Press on `from`, wait `secs` in steps of a tenth, let go on `to`; returns how often it acted.
+    fn press(from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        press_with(PointerButton::Primary, from, to, secs)
+    }
+
+    /// [`press`] with `button`.
+    fn press_with(button: PointerButton, from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        let mut h = key();
+        let at = h.get_by_label("Rewind").rect().center();
+        let from = if from == Pos2::ZERO { at } else { from };
+        after(&mut h, 0.1, Event::PointerMoved(from));
+        after(&mut h, 0.1, Event::PointerButton { pos: from, button, pressed: true, modifiers: Modifiers::NONE });
+        for _ in 0..(secs / 0.1).round() as usize {
+            after(&mut h, 0.1, Event::PointerMoved(from));
+        }
+        let to = to(at);
+        after(&mut h, 0.1, Event::PointerMoved(to));
+        after(&mut h, 0.1, Event::PointerButton { pos: to, button, pressed: false, modifiers: Modifiers::NONE });
+        for _ in 0..3 {
+            after(&mut h, 0.1, Event::PointerMoved(to));
+        }
+        *h.state()
+    }
+
+    /// A transport key acts once when let go over it, however long it was held; a press let go off
+    /// the key does nothing, and one that started elsewhere does nothing either.
+    #[test]
+    fn a_transport_key_acts_once_on_release_however_long_it_was_held() {
+        for secs in [0.0, 0.5, 0.9, 2.0, 5.0] {
+            assert_eq!(press(Pos2::ZERO, |at| at, secs), 1, "held {secs} s");
+            assert_eq!(press(Pos2::ZERO, |at| at + vec2(0.0, 200.0), secs), 0, "held {secs} s, let go off the key");
+        }
+        assert_eq!(press(Pos2::new(300.0, 300.0), |at| at, 2.0), 0, "a press that started off the key");
+    }
+
+    /// Only the primary button acts: a secondary or middle press let go over the key does nothing,
+    /// however long it was held, as with a click.
+    #[test]
+    fn a_transport_key_ignores_other_buttons() {
+        for button in [PointerButton::Secondary, PointerButton::Middle] {
+            for secs in [0.0, 2.0] {
+                assert_eq!(press_with(button, Pos2::ZERO, |at| at, secs), 0, "{button:?}, held {secs} s");
+            }
+        }
+    }
+
+    /// Enter on the focused key acts once, as a click does.
+    #[test]
+    fn a_focused_transport_key_acts_on_enter() {
+        let mut h = key();
+        h.get_by_label("Rewind").focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(*h.state(), 1);
     }
 }
