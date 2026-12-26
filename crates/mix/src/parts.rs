@@ -440,7 +440,7 @@ impl PartsMaker {
                     && built_in(idx, ins)
                     && let Some(made) = create_instance_for(&ins.plugin, None, sample_rate, max_block, ch, false)
                 {
-                    slots.push((t.id, idx, PluginSlot::new(ins.plugin.clone(), ch, made.plugin)));
+                    slots.push((t.id, idx, PluginSlot::new(ins, ch, made.plugin)));
                 }
                 now.slots.insert((t.id, idx), (ins.plugin.clone(), ch));
             }
@@ -465,7 +465,7 @@ impl PartsMaker {
             strips,
             busses,
             slots,
-            rooms: hosted.iter().map(|p| (p.track, p.slot, SlotRoom::new(p.id.clone(), p.plugin.as_ref()))).collect(),
+            rooms: hosted.iter().filter_map(|p| Some((p.track, p.slot, SlotRoom::new(insert_for(s, p)?, p.plugin.as_ref())))).collect(),
             widths,
             clip_fx: new_clip_fx,
             clip_fx_placed: false,
@@ -480,6 +480,13 @@ impl PartsMaker {
         };
         Some((parts, now))
     }
+}
+
+/// The insert or instrument of `s` that `p` was made for, when it is still there.
+fn insert_for<'a>(s: &'a Session, p: &PreparedInstance) -> Option<&'a Insert> {
+    let t = s.track(p.track)?;
+    let ins = if p.slot == INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(p.slot)?.as_ref() };
+    ins.filter(|ins| ins.plugin == p.id)
 }
 
 /// Whether `sync` makes this insert's plugin itself in realtime use.

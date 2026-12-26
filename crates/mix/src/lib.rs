@@ -480,9 +480,7 @@ impl MixEngine {
             (t.mixer.inserts.get(slot).and_then(Option::as_ref), strip.plugins.get_mut(slot).and_then(Option::as_mut))
         };
         let (Some(ins), Some(live)) = (ins, live) else { return };
-        if ins.params.contains_key(id) {
-            live.send_again(id);
-        }
+        live.send_again(ins, id);
     }
 
     /// Instances taken out of service since the last call (drop them off the audio thread).
@@ -901,6 +899,14 @@ impl MixEngine {
     /// The auditions in force.
     pub fn auditions(&self) -> Auditions {
         self.auditions
+    }
+
+    /// While nothing is rendered: instruments take in what was edited in their own windows
+    /// ([`Plugin::flush_edits`]).
+    pub fn flush_edits(&mut self) {
+        for i in self.strips.values_mut().filter_map(|s| s.instrument.as_mut()).filter(|i| !i.failed) {
+            i.plugin.flush_edits();
+        }
     }
 
     /// Hold `a` over the instances it names until the next call. No allocation.

@@ -167,7 +167,7 @@ fn automation_drives_a_parameter_the_session_holds_no_value_for() {
 /// plugin until a lane takes them.
 fn unstored_synth() -> Option<(super::strip::PluginSlot, Insert, Session, TrackId)> {
     let plugin = super::instances::create_plugin("subtractive_synth")?;
-    let slot = super::strip::PluginSlot::new("subtractive_synth".into(), 2, plugin);
+    let slot = super::strip::PluginSlot::test_instance("subtractive_synth".into(), 2, plugin);
     let ins = Insert::new("subtractive_synth");
     let mut session = Session::default();
     let track = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
@@ -205,7 +205,7 @@ fn a_lane_on_another_parameter_is_not_the_old_hold() {
     // Holds are keyed by parameter, not by where the lane's string lives: a `cutoff` lane that
     // replaces a `level` lane gives `level` back and starts its own hold.
     let Some(plugin) = super::instances::create_plugin("subtractive_synth") else { return };
-    let mut slot = super::strip::PluginSlot::new("subtractive_synth".into(), 2, plugin);
+    let mut slot = super::strip::PluginSlot::test_instance("subtractive_synth".into(), 2, plugin);
     let ins = Insert::new("subtractive_synth");
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
@@ -290,7 +290,7 @@ fn a_rounding_plugin_is_written_once_while_the_lane_holds_and_an_editor_edit_ret
     let rounding = Rounding::new(inner, Arc::clone(&sets));
     let others: Vec<_> = rounding.values.iter().filter(|(id, _)| **id != "mid_gain").map(|(id, v)| (*id, *v)).collect();
     assert!(!others.is_empty(), "the EQ has parameters the lane must leave alone");
-    let mut slot = super::strip::PluginSlot::new("eq_7band".into(), 1, Box::new(rounding));
+    let mut slot = super::strip::PluginSlot::test_instance("eq_7band".into(), 1, Box::new(rounding));
     let ins = Insert::new("eq_7band");
     let mut session = Session::default();
     let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
@@ -6867,14 +6867,14 @@ impl Plugin for Unsorted {
 fn a_slot_finds_each_parameter_by_id_as_a_scan_would() {
     for id in ["gain", "subtractive_synth", "eq_7band"] {
         let Some(plugin) = super::instances::create_plugin(id) else { continue };
-        let slot = super::strip::PluginSlot::new(id.into(), 2, plugin);
+        let slot = super::strip::PluginSlot::test_instance(id.into(), 2, plugin);
         for (i, p) in slot.plugin.info().params.iter().enumerate() {
             assert_eq!(super::strip::plugin_param_index(&slot, p.id), Some(i), "{id}: {}", p.id);
         }
         assert_eq!(super::strip::plugin_param_index(&slot, "no such parameter"), None);
     }
     let Some(inner) = super::instances::create_plugin("gain") else { return };
-    let slot = super::strip::PluginSlot::new("unsorted".into(), 1, Box::new(Unsorted(inner)));
+    let slot = super::strip::PluginSlot::test_instance("unsorted".into(), 1, Box::new(Unsorted(inner)));
     let found: Vec<_> = ["zeta", "alpha", "mid", "Beta", "beta", "", "zz"].iter().map(|id| super::strip::plugin_param_index(&slot, id)).collect();
     assert_eq!(found, [Some(0), Some(1), Some(2), Some(4), None, None, None], "the first of two equal ids wins");
 }

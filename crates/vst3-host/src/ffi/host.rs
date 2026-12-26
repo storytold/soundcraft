@@ -8,8 +8,8 @@ use std::collections::VecDeque;
 // ---- host-side COM objects -----------------------------------------------------------------
 
 /// The host context handed to `initialize` (`IHostApplication`) and to the controller
-/// (`IComponentHandler`: parameter edits made in the plugin's editor are queued for the UI, which
-/// writes them into the session, from where they reach the processor).
+/// (`IComponentHandler`: parameter edits made in the plugin's editor are queued for the UI, whose
+/// editor handle passes them on to the processor and reports them for the session).
 pub(crate) struct HostContext {
     pub latency_changed: AtomicBool,
     pub restart_requested: AtomicBool,

@@ -293,6 +293,9 @@ pub trait Plugin: Send {
     fn resume(&mut self) {
         self.reset();
     }
+    /// Takes in the edits passed on by [`PluginEditor::pass_on`] when no block is asked for (stopped),
+    /// so a state read then has them. Realtime-safe.
+    fn flush_edits(&mut self) {}
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
@@ -438,6 +441,9 @@ pub trait PluginEditor: Send {
     /// Tells the editor that a parameter changed elsewhere (generic editor, automation), so the
     /// GUI shows it. Values are in SoundCraft units.
     fn set_param(&mut self, _id: &str, _value: f32) {}
+    /// Passes an edit [`PluginEditor::idle`] reported on to the processing instance, for one the
+    /// session doesn't store. Only for a plugin whose window tells nobody but the host (VST3).
+    fn pass_on(&mut self, _id: &str, _value: f32) {}
     /// Whether [`Self::set_param`] reaches what the editor shows. An editor that only shows the
     /// processing instance's values (CLAP) can't be told a value from here.
     fn shows_host_values(&self) -> bool {

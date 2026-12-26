@@ -26,6 +26,16 @@ pub fn set_fixture_echo_memory(enabled: bool) {
     unsafe { set(enabled) };
 }
 
+/// Makes the fixture's gain controller report no usable gain value on this thread, or report it
+/// again.
+#[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
+pub fn set_fixture_gain_hidden(hidden: bool) {
+    type SetHidden = unsafe extern "C" fn(bool);
+    let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    let set: libloading::Symbol<SetHidden> = unsafe { lib.get(b"fixture_set_gain_hidden\0") }.expect("fixture_set_gain_hidden symbol");
+    unsafe { set(hidden) };
+}
+
 /// Turns on the messages Fixture Gain sends itself on this thread (see `fixture_set_messages` in the
 /// fixture): 0 off, 1 on, 2 and 3 on with a component or a controller that fails to start.
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
