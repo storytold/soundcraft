@@ -777,10 +777,13 @@ pub struct SoundApp {
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
     pub ui: UiState,
-    /// The status text of the last invalid-parameter error from a document edit command, which
-    /// a session replacement should clear. A later command error, an explicit status or a
-    /// replacement resets it.
+    /// The status text of the last invalid-parameter error from a document edit command, or about
+    /// the session's plugins, or both, which a session replacement should clear. A later command
+    /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
+    /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
+    /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
+    status_seen: (String, u64),
     /// The status text of the last Copy to Send that skipped tracks: a later copy that skips none clears the line only
     /// while it still shows this, so an unrelated message stays.
     copy_to_send_status: Option<String>,

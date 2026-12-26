@@ -120,6 +120,10 @@ impl Plugin for AuPlugin {
         self.tail = if self.inst.is_ready() { self.inst.tail() } else { 0 };
     }
 
+    fn is_ready(&self) -> bool {
+        self.inst.is_ready()
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // Units without the setting render the same way either way.
         self.inst.set_offline(offline);

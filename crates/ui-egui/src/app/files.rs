@@ -44,9 +44,12 @@ impl SoundApp {
             self.media.search_after_load();
             self.imports.cancel_links();
         }
-        // A newer status, including a device warning, may have replaced the old command error.
-        if self.document_command_status.take().is_some_and(|status| status == self.ui.status) {
-            self.ui.status.clear();
+        // A newer status, including a device warning, may have replaced what was said about the old session, or stand in front of it.
+        if let Some(old) = self.document_command_status.take()
+            && let Some(newer) = self.ui.status.strip_suffix(old.as_str())
+        {
+            self.ui.status = newer.trim_end().to_owned();
+            self.status_seen.0.clone_from(&self.ui.status);
         }
         // So is what the last save said about the old session's plugins.
         if self.save_note.take().is_some_and(|note| note == self.ui.status) {

@@ -920,7 +920,28 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
 
 #[cfg(test)]
 mod tests {
-    use super::{MeterDisplay, feed_meter};
+    use super::{MeterDisplay, OutputTrouble, Trouble, feed_meter};
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+
+    /// The frame in which a device fails as it did before may be the one that names the plugins of a session.
+    #[test]
+    fn a_device_that_fails_again_is_named_before_the_plugins_that_do_not_play() {
+        let fails: [fn(&mut crate::SoundApp); 2] =
+            [|app| app.input_failed(Trouble::Device("“Mic” is unavailable".into())), |app| app.output_failed(OutputTrouble::Gone, "Speakers")];
+        for fail in fails {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            fail(&mut app);
+            app.tell_plugin_trouble();
+            let warning = app.ui.status.clone();
+            let track = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+            app.engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:no.such.plugin"));
+            app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+            fail(&mut app);
+            app.tell_plugin_trouble();
+            let both = format!("{warning} clap:no.such.plugin on Vox isn't installed or didn't load, so the session plays without it.");
+            assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str()), (both.as_str(), both.as_str()));
+        }
+    }
 
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]

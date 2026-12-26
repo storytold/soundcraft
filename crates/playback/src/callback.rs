@@ -1928,6 +1928,8 @@ pub(crate) struct Side {
     /// How many plugins the engine can retire at its next synchronization: what it held at the last one, and every
     /// instance sent since.
     may_retire: usize,
+    /// Plugins that couldn't start as the session sent has them (see [`Side::take_trouble`]).
+    trouble: Vec<((TrackId, usize), super::PluginTrouble)>,
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     #[cfg(test)]
@@ -1997,6 +1999,14 @@ impl Heard {
     }
 }
 
+/// Whether the plugin in `slot` (an insert index or [`soundcraft_mix::INSTRUMENT_SLOT`]) is active, on an active track.
+fn is_active(s: &Session, track: TrackId, slot: usize) -> bool {
+    s.track(track).filter(|t| !t.inactive).is_some_and(|t| {
+        let plugin = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot).and_then(Option::as_ref) };
+        plugin.is_some_and(|p| p.active)
+    })
+}
+
 impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
@@ -2018,6 +2028,7 @@ impl Side {
             tracks: HashSet::new(),
             maker: PartsMaker::default(),
             may_retire: 0,
+            trouble: Vec::new(),
             #[cfg(test)]
             failed: Vec::new(),
             playing: false,
@@ -2064,6 +2075,7 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.trouble.retain(|(slot, _)| *slot != key);
         self.heard.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
@@ -2333,6 +2345,14 @@ impl Side {
         Ok(())
     }
 
+    /// The plugins that didn't start as the session has them, each told once. One that is inactive in `s`, or on an
+    /// inactive track, wouldn't play anyway: it waits here until it would.
+    pub(crate) fn take_trouble(&mut self, s: &Session) -> Vec<((TrackId, usize), super::PluginTrouble)> {
+        let (told, waiting) = std::mem::take(&mut self.trouble).into_iter().partition(|((track, slot), _)| is_active(s, *track, *slot));
+        self.trouble = waiting;
+        told
+    }
+
     /// Forgets the slots (and closes the editors) whose plugin `s` removed or replaced by another,
     /// without creating anything: for a player whose output is gone, so its editor handles stay
     /// current. A width change keeps the slot: the instance is still that plugin, and its state
@@ -2580,6 +2600,10 @@ impl Side {
                 state: None,
                 refused: None,
                 active: made.is_some(),
+                trouble: match &made {
+                    Some(new) if new.plugin.is_ready() => new.refused_state.then_some(super::PluginTrouble::SettingsRefused),
+                    _ => Some(super::PluginTrouble::NotLoaded),
+                },
             };
             if made.is_none() && was_live {
                 plan.failed.push(key);
@@ -2620,6 +2644,7 @@ impl Side {
             if let Some(refused) = slot.refused {
                 self.refused.insert(slot.key, refused);
             }
+            self.trouble.extend(slot.trouble.map(|trouble| (slot.key, trouble)));
         }
     }
 }
@@ -2642,6 +2667,7 @@ struct PreparedSlot {
     state: Option<Box<dyn PluginStateReader>>,
     refused: Option<Refused>,
     active: bool,
+    trouble: Option<super::PluginTrouble>,
 }
 
 /// ITU stereo fold-down gains for each main channel of a session.

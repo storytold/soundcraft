@@ -343,6 +343,10 @@ impl Plugin for ClapPlugin {
         self.latency = self.inst.latency() as usize;
     }
 
+    fn is_ready(&self) -> bool {
+        self.inst.is_active() && self.max_block > 0
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // A short offline render cannot defer part of its initial parameter map to another
         // block: there may be no next block. Before prepare, reserve enough for every listed

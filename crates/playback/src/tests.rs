@@ -2460,6 +2460,52 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
 }
 
 #[test]
+fn a_plugin_that_is_not_installed_is_reported_once() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+    for reported in [vec![((t, 0), PluginTrouble::NotLoaded)], vec![]] {
+        side.prepare(&s, &StateGenerations::new());
+        assert_eq!(side.take_trouble(&s), reported);
+    }
+}
+
+#[test]
+fn a_plugin_that_would_not_play_anyway_is_reported_once_it_would() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().inactive = true;
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert { active: false, ..Insert::new("clap:does.not.exist") });
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(side.take_trouble(&s), []);
+    s.track_mut(t).unwrap().inactive = false;
+    assert_eq!(side.take_trouble(&s), [], "the insert is still inactive");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().active = true;
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(side.take_trouble(&s), [((t, 0), PluginTrouble::NotLoaded)]);
+    assert_eq!(side.take_trouble(&s), [], "once");
+}
+
+#[test]
+fn a_plugin_that_left_its_slot_before_it_was_reported_is_not_reported() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    for next in [Some(Insert::new("compressor")), None] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        for insert in [Some(Insert::new("clap:does.not.exist")), next] {
+            s.track_mut(t).unwrap().mixer.inserts[0] = insert;
+            side.prepare(&s, &StateGenerations::new());
+        }
+        assert_eq!(side.take_trouble(&s), []);
+    }
+}
+
+#[test]
 fn with_the_output_gone_only_removed_or_replaced_plugins_are_forgotten() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     let mut side = Side::new(48_000.0, channel().1);

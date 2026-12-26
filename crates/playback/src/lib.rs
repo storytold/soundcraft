@@ -176,6 +176,15 @@ pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
 /// A parameter edit made in a plugin's own editor: `(track, slot, param id, value)`.
 pub type EditorEdit = (TrackId, usize, String, f32);
 
+/// Why a third-party plugin doesn't play as the session has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginTrouble {
+    /// It isn't installed, or didn't load or start.
+    NotLoaded,
+    /// It refused its stored settings and plays with its defaults.
+    SettingsRefused,
+}
+
 enum Cmd {
     /// The control thread retains the exact slot until it is no longer owned by the callback.
     Publish(Arc<PublicationSlot>),
@@ -858,6 +867,12 @@ impl Player {
         }
         let mut side = self.side();
         side.publish_session(&self.tx, s, gens, auditions)
+    }
+
+    /// The third-party plugins that didn't start as the session has them, of those the player was to start since the
+    /// last call. One that is inactive in `s`, or on an inactive track, is among them once it is active.
+    pub fn take_plugin_trouble(&self, s: &Session) -> Vec<((TrackId, usize), PluginTrouble)> {
+        self.side().take_trouble(s)
     }
 
     /// True once cpal has released the stream's callback (the device went away) and the audio

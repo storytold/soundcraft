@@ -1,5 +1,6 @@
 use super::{SoundApp, TrackId, Value, json, mix_window};
 use crate::QueuedInstrumentParam;
+use soundcraft_playback::PluginTrouble;
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
@@ -339,6 +340,25 @@ impl SoundApp {
         }
     }
 
+    /// Says which third-party plugins the player couldn't start as the session has them, behind what the status line was
+    /// given since the last frame: how the session opened, or that an audio device is gone, is said only once too.
+    pub(crate) fn tell_plugin_trouble(&mut self) {
+        let trouble = self.player.as_ref().map(|p| p.take_plugin_trouble(self.engine.session())).unwrap_or_default();
+        if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
+            let (line, announcements) = &self.status_seen;
+            let new = !self.ui.status.is_empty() && (self.ui.status != *line || self.ui.announcements != *announcements);
+            let said = if new { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message.clone() };
+            // The reason of an edit that was just refused is about this session, too.
+            let all_of_it = self.document_command_status.as_ref() == Some(&self.ui.status);
+            self.document_command_status = Some(if all_of_it { said.clone() } else { message });
+            self.ui.say(said);
+        }
+        if self.status_seen.0 != self.ui.status {
+            self.status_seen.0.clone_from(&self.ui.status);
+        }
+        self.status_seen.1 = self.ui.announcements;
+    }
+
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).
     /// Hosted instruments keep their parameters in their own state, which the session takes
     /// instead (a parameter the session also holds, set by command, is kept in step), as it does for plugins that said their state changed: either way the session is
@@ -622,17 +642,55 @@ impl LinkEchoes {
     }
 }
 
-/// The status line naming the plugin in `slot` (an insert index or
-/// [`soundcraft_mix::INSTRUMENT_SLOT`]), which the engine took out of the signal path.
-pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<String> {
+/// The names of the plugin in `slot` (an insert index or [`soundcraft_mix::INSTRUMENT_SLOT`]) and of its track.
+fn plugin_and_track(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<(&str, &str)> {
     let t = s.track(track)?;
     let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
-    let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
+    Some((crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name), t.name.as_str()))
+}
+
+/// The status line naming the plugin in `slot`, which the engine took out of the signal path.
+pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<String> {
+    let (name, track) = plugin_and_track(s, track, slot)?;
     Some(crate::localized_format!(
         "{name} on {track} put out invalid audio, so it is bypassed until playback stops or starts again.",
         name = name,
-        track = t.name
+        track = track
     ))
+}
+
+/// The status line naming the plugins that didn't start as the session has them.
+fn plugin_trouble_status(s: &soundcraft_model::Session, trouble: &[((TrackId, usize), PluginTrouble)]) -> Option<String> {
+    let named = |of: PluginTrouble| -> Vec<String> {
+        let slots = trouble.iter().filter(|(_, t)| *t == of).filter_map(|((track, slot), _)| plugin_and_track(s, *track, *slot));
+        slots.map(|(name, track)| crate::localized_format!("{plugin} on {track}", plugin = name, track = track)).collect()
+    };
+    let not_loaded = match named(PluginTrouble::NotLoaded).as_slice() {
+        [] => None,
+        [one] => Some(crate::localized_format!("{plugin} isn't installed or didn't load, so the session plays without it.", plugin = one)),
+        all => Some(crate::localized_format!(
+            "The session plays without {count} plugins that aren't installed or didn't load ({plugins}).",
+            count = all.len(),
+            plugins = first_few(all)
+        )),
+    };
+    let refused = match named(PluginTrouble::SettingsRefused).as_slice() {
+        [] => None,
+        [one] => Some(crate::localized_format!("{plugin} didn't accept its saved settings and plays with its defaults.", plugin = one)),
+        all => Some(crate::localized_format!(
+            "{count} plugins didn't accept their saved settings and play with their defaults ({plugins}).",
+            count = all.len(),
+            plugins = first_few(all)
+        )),
+    };
+    let said: Vec<String> = not_loaded.into_iter().chain(refused).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// The first three of `names`, and an ellipsis when there are more.
+fn first_few(names: &[String]) -> String {
+    let shown = names.iter().take(3).map(String::as_str);
+    shown.chain((names.len() > 3).then_some("…")).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
