@@ -1,4 +1,4 @@
-use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
+use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
@@ -230,7 +230,7 @@ pub(crate) struct Strip {
     /// across the next block instead of stepping. `None` before the first block.
     pub(crate) fader_db: Option<FaderEnd>,
     /// The same for the fader of each send ([`super::automation::send_fader`]).
-    pub(crate) send_faders: [Option<(BusId, f32)>; SEND_SLOTS],
+    pub(crate) send_faders: [Option<SendEnd>; SEND_SLOTS],
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     /// How many clip effects this strip had to make or drop itself.
@@ -425,7 +425,7 @@ impl DelayLine {
 
     /// Goes on in the rings of `other`, empty ones for another number of channels, with what this line holds. Rings
     /// that grew stay: `reserve` gives them the channels then. Allocates and frees nothing.
-    fn move_to(&mut self, other: &mut DelayLine) {
+    pub(crate) fn move_to(&mut self, other: &mut DelayLine) {
         let ring = |line: &DelayLine| line.bufs.first().map_or(0, Vec::len);
         if ring(self) != ring(other) {
             return;
@@ -1066,11 +1066,26 @@ fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize)
     apply_gain(&levels, strip.clock, frames, crate::FADER_MAX_DB, &mut strip.buf);
 }
 
+/// The mute lane of `t`, when it is read and has points.
+fn mute_lane(t: &Track) -> Option<&AutomationLane> {
+    t.lane(&AutoParam::Mute).filter(|lane| t.mixer.automation_mode.reads() && !lane.points.is_empty())
+}
+
+/// Whether mute automation keeps the track muted all through `range`: its own, or that of its active VCA Master.
+/// (The two taking turns isn't looked for.)
+pub(crate) fn automation_keeps_muted(t: &Track, vca: Option<&Track>, range: Range) -> bool {
+    let last = range.end.saturating_sub(1).max(range.start);
+    [mute_lane(t), vca.and_then(mute_lane)].into_iter().flatten().any(|lane| {
+        let inside = lane.points.iter().filter(|p| range.start <= p.at && p.at <= last).map(|p| p.value);
+        // A lane goes straight from one point to the next, so it is lowest at one of them or an end of the range.
+        inside.chain([range.start, last].map(|at| lane.value_at(at, 0.0))).all(|value| value >= 0.5)
+    })
+}
+
 /// Whether mute automation mutes the track at `at`: its own, or that of its active VCA Master. `None` when neither lane
 /// is read and has points.
 pub(crate) fn mute_automation_at<'a>(t: &'a Track, vca: Option<&'a Track>) -> Option<impl Fn(Samples) -> bool + 'a> {
-    let lane = |t: &'a Track| t.lane(&AutoParam::Mute).filter(|lane| t.mixer.automation_mode.reads() && !lane.points.is_empty());
-    let lanes = [lane(t), vca.and_then(lane)];
+    let lanes = [mute_lane(t), vca.and_then(mute_lane)];
     lanes.iter().any(Option::is_some).then_some(move |at| lanes.iter().flatten().any(|lane| lane.value_at(at, 0.0) >= 0.5))
 }
 
