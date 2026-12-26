@@ -159,6 +159,12 @@ impl Biquad {
         }
     }
 
+    /// Whether the filter has rung out, to 400 dB below full scale. Not a test for zero: rounding keeps a
+    /// narrow filter going around 1e-24 for good.
+    pub(crate) fn at_rest(&self) -> bool {
+        self.z1.abs() < 1.0e-20 && self.z2.abs() < 1.0e-20
+    }
+
     pub fn process_block(&mut self, buf: &mut [f32]) {
         for s in buf {
             *s = self.process_sample(*s);

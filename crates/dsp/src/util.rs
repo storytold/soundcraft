@@ -38,6 +38,12 @@ pub(crate) fn flush(x: f32) -> f32 {
     if (a > 1.0e-25) & (a < f32::INFINITY) { x } else { 0.0 }
 }
 
+/// Whether the first `channels` buffers hold nothing but zeros in their first `frames` samples. Stops at the
+/// first sound, so it costs next to nothing while a track plays.
+pub(crate) fn is_silent(io: &[Vec<f32>], frames: usize, channels: usize) -> bool {
+    io.iter().take(channels).all(|c| c.iter().take(frames).all(|x| *x == 0.0))
+}
+
 /// Number of frames a plugin may safely touch.
 pub(crate) fn frames_in(io: &[Vec<f32>], frames: usize, channels: usize) -> usize {
     io.iter().take(channels).map(Vec::len).fold(frames, usize::min)
@@ -88,6 +94,19 @@ impl Smoother {
             }
         }
         self.cur
+    }
+
+    /// Whether [`Self::next`] no longer moves the value: it has arrived, or it is so close that the next step
+    /// rounds to nothing. The second can last for good, so `settling` alone would never let a plugin rest.
+    pub(crate) fn is_still(mut self) -> bool {
+        let before = self.cur;
+        self.next() == before
+    }
+
+    /// As [`Self::is_still`], for steps of `n` samples with [`Self::advance`].
+    pub(crate) fn is_still_for(mut self, n: usize) -> bool {
+        let before = self.cur;
+        self.advance(n) == before
     }
 
     /// Advances `n` samples at once (used for block-rate coefficient updates).
@@ -217,6 +236,11 @@ impl DelayLine {
             self.buf.copy_from_slice(&other.buf);
             self.pos = other.pos;
         }
+    }
+
+    /// How many samples the line holds: after this many zeros it holds only zeros.
+    pub(crate) fn room(&self) -> usize {
+        self.buf.len()
     }
 
     /// Largest delay (in samples) that `read` supports.

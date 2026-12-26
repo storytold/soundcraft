@@ -105,3 +105,6 @@ pub(crate) fn view(id: &str) -> Option<PluginView> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod rest_tests;

@@ -5,7 +5,7 @@
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, Switch, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, Smoother, Switch, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
@@ -68,6 +68,8 @@ pub struct Compressor {
     mix: Smoother,
     lookahead: usize,
     gr_meter: f32,
+    /// Frames of silence in a row the delay lines took last.
+    quiet: usize,
 }
 
 impl Default for Compressor {
@@ -90,6 +92,7 @@ impl Compressor {
             mix: Smoother::new(1.0),
             lookahead: 0,
             gr_meter: 0.0,
+            quiet: 0,
         };
         c.update();
         c
@@ -113,16 +116,77 @@ impl Compressor {
         self.lookahead = (ms_to_samples(self.p.v(9), sr).round() as usize).min(max);
     }
 
-    /// Processes one frame of gain computation from a sidechain level (linear).
+    /// The gain reduction a sidechain level (linear) asks for.
     #[inline]
-    fn gain_for(&mut self, level: f32) -> f32 {
+    fn target_for(&self, level: f32) -> f32 {
         let ratio = if self.limiting() { 1000.0 } else { self.p.v(1) };
-        let target = compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4));
+        compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4))
+    }
+
+    /// Moves the gain reduction one frame towards `target`.
+    #[inline]
+    fn follow(&mut self, target: f32) -> f32 {
         self.gr = ballistic(self.gr, target, self.att, self.rel);
         if !self.gr.is_finite() {
             self.gr = 0.0;
         }
         self.gr
+    }
+
+    /// Whether no sound is left in the filters and delay lines and no setting is on its way: silence
+    /// then only moves the gain reduction.
+    fn at_rest(&self) -> bool {
+        self.quiet >= self.delay.iter().map(DelayLine::room).max().unwrap_or(0)
+            && self.makeup.is_still()
+            && self.mix.is_still()
+            && (!self.p.on(6) || self.sc.iter().all(Biquad::at_rest))
+    }
+
+    /// The gain reduction over `frames` of silence, as [`Self::render`] moves it.
+    fn recover(&mut self, frames: usize) {
+        let target = self.target_for(0.0);
+        let mut max_gr = 0.0f32;
+        for _ in 0..frames {
+            let before = self.gr;
+            max_gr = max_gr.max(self.follow(target));
+            if self.gr == before {
+                break;
+            }
+        }
+        self.gr_meter = max_gr;
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.sc.len().min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let hpf = self.p.on(6);
+        let la = self.lookahead;
+        let mut max_gr = 0.0f32;
+        for n in 0..frames {
+            let mut level = 0.0f32;
+            for c in 0..ch {
+                let x = io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
+                let s = match self.sc.get_mut(c) {
+                    Some(f) if hpf => f.process_sample(x),
+                    _ => x,
+                };
+                if s.is_finite() {
+                    level = level.max(s.abs());
+                }
+            }
+            let gr = self.follow(self.target_for(level));
+            max_gr = max_gr.max(gr);
+            let g = db_to_gain(-gr) * self.makeup.next();
+            let m = self.mix.next();
+            for c in 0..ch {
+                let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get_mut(c)) else { continue };
+                let Some(x) = buf.get_mut(n) else { continue };
+                d.push(*x);
+                let dry = if la == 0 { *x } else { d.tap(la + 1) };
+                *x = dry * (1.0 - m) + dry * g * m;
+            }
+        }
+        self.gr_meter = max_gr;
     }
 }
 
@@ -163,35 +227,14 @@ impl Plugin for Compressor {
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.sc.len().min(io.len());
-        let frames = frames_in(io, frames, ch);
-        let hpf = self.p.on(6);
-        let la = self.lookahead;
-        let mut max_gr = 0.0f32;
-        for n in 0..frames {
-            let mut level = 0.0f32;
-            for c in 0..ch {
-                let x = io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
-                let s = match self.sc.get_mut(c) {
-                    Some(f) if hpf => f.process_sample(x),
-                    _ => x,
-                };
-                if s.is_finite() {
-                    level = level.max(s.abs());
-                }
-            }
-            let gr = self.gain_for(level);
-            max_gr = max_gr.max(gr);
-            let g = db_to_gain(-gr) * self.makeup.next();
-            let m = self.mix.next();
-            for c in 0..ch {
-                let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get_mut(c)) else { continue };
-                let Some(x) = buf.get_mut(n) else { continue };
-                d.push(*x);
-                let dry = if la == 0 { *x } else { d.tap(la + 1) };
-                *x = dry * (1.0 - m) + dry * g * m;
-            }
+        let silent = is_silent(io, frames, ch);
+        if silent && self.at_rest() {
+            // Silence stays silent, but the gain still recovers for the sound after it.
+            self.recover(frames_in(io, frames, ch));
+            return;
         }
-        self.gr_meter = max_gr;
+        self.render(io, frames);
+        self.quiet = if silent { self.quiet.saturating_add(frames_in(io, frames, ch)) } else { 0 };
     }
 
     fn latency(&self) -> usize {
@@ -704,6 +747,12 @@ impl Plugin for Maximizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::rest_tests::rests_like_the_full_render;
+
+    #[test]
+    fn a_compressor_resting_on_silence_does_not_change_the_sound() {
+        rests_like_the_full_render(Compressor::new, Compressor::render, Compressor::at_rest);
+    }
 
     /// The window minimum as first written: the last `la` requests in a ring, scanned whole.
     #[test]
