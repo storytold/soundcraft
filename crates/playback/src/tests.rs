@@ -7065,3 +7065,33 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     let last = last.lock().unwrap();
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
 }
+
+#[test]
+fn a_backlog_of_ordered_edits_bounds_send_indexes_and_resumes_after_drain() {
+    use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, TrackKind};
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut lane = AutomationLane::new(AutoParam::SendMute(0));
+    lane.points.push(soundcraft_model::AutomationPoint { at: 0, value: 1.0 });
+    s.track_mut(t).unwrap().automation.push(lane);
+    let s = Arc::new(s);
+    let gens = StateGenerations::new();
+    // A transport boundary seals the previous edit even if the callback is stalled.
+    for _ in 0..soundcraft_mix::MAX_OFFERS {
+        side.seal_publication();
+        assert!(side.publish_session(&tx, Arc::clone(&s), &gens, None));
+    }
+    side.seal_publication();
+    let latest = Arc::new((*s).clone());
+    assert!(side.publish_session(&tx, Arc::clone(&latest), &gens, None));
+    st.fill(&mut [0.0; 2048], 2);
+    assert!(Arc::ptr_eq(&st.session, &latest));
+    assert!(!st.session.is_prepared(), "the overflow snapshot must use the ordinary reader");
+    assert!(side.publish_session(&tx, Arc::clone(&s), &gens, None));
+    st.fill(&mut [0.0; 2048], 2);
+    assert!(st.session.is_prepared());
+}

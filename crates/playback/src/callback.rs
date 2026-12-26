@@ -2445,7 +2445,14 @@ impl Side {
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
         // Scan before locking a coalescible slot. The index and its document move together,
         // including when the callback returns the previous snapshot for control-side disposal.
-        let session = PreparedSendSession::owned(session);
+        // A stalled callback can leave arbitrarily many sealed edits queued. Bound
+        // the extra indexes to the same window as prepared offers. Overflow edits
+        // still publish their exact snapshot and use the ordinary send reader.
+        let session = if self.publications.len() < soundcraft_mix::MAX_OFFERS {
+            PreparedSendSession::owned(session)
+        } else {
+            PreparedSendSession::owned_with_budget(session, 0)
+        };
         // Keep only the last edit in the most recent pending slot. A rate change, new hosted
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
