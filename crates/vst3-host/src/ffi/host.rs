@@ -180,12 +180,13 @@ impl sv::IAttributeListTrait for HostAttributes {
     }
 
     unsafe fn getInt(&self, id: sv::IAttributeList_::AttrID, value: *mut sb::int64) -> sb::tresult {
-        // SAFETY: `value` is the caller's out-pointer (or null, handled).
         match (
             attr_key(id).and_then(|k| match self.values().get(&k).map(|entry| &entry.value) {
                 Some(Attr::Int(v)) => Some(*v),
                 _ => None,
             }),
+            // SAFETY: the caller must pass null or valid, aligned, exclusively writable `int64`
+            // storage; `as_mut` maps null to `None` before the output is written.
             unsafe { value.as_mut() },
         ) {
             (Some(v), Some(out)) => {
@@ -201,12 +202,13 @@ impl sv::IAttributeListTrait for HostAttributes {
     }
 
     unsafe fn getFloat(&self, id: sv::IAttributeList_::AttrID, value: *mut f64) -> sb::tresult {
-        // SAFETY: `value` is the caller's out-pointer (or null, handled).
         match (
             attr_key(id).and_then(|k| match self.values().get(&k).map(|entry| &entry.value) {
                 Some(Attr::Float(v)) => Some(*v),
                 _ => None,
             }),
+            // SAFETY: the caller must pass null or valid, aligned, exclusively writable `f64`
+            // storage; `as_mut` maps null to `None` before the output is written.
             unsafe { value.as_mut() },
         ) {
             (Some(v), Some(out)) => {
@@ -222,9 +224,9 @@ impl sv::IAttributeListTrait for HostAttributes {
             return sb::kInvalidArgument;
         }
         let mut s = Vec::new();
-        // SAFETY: a non-null string is NUL-terminated UTF-16 owned by the caller; reading stops at
-        // the NUL or at ATTR_STRING_MAX units.
         while s.len() < ATTR_STRING_MAX {
+            // SAFETY: the caller must provide readable storage through the NUL or for at least
+            // ATTR_STRING_MAX units; the loop does not read beyond that limit.
             let c = unsafe { *string.add(s.len()) };
             if c == 0 {
                 break;
