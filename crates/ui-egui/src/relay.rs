@@ -39,6 +39,8 @@ pub(crate) enum State {
 pub struct RelayApp {
     running: Option<Running>,
     pub(crate) said: Option<(At, Stage)>,
+    /// The device opened its input before its output, or tried to: only ASIO minds.
+    pub(crate) input_first: bool,
     /// Opening the device wider did not help: not tried again for the same need.
     tried: usize,
     pub(crate) bounce: Option<LiveBounce>,
@@ -52,6 +54,10 @@ struct Running {
     /// When it last got on, by the app's clock.
     seen: (usize, f64),
     answer: Option<std::sync::mpsc::Receiver<Option<RoundTrip>>>,
+    /// [`SoundApp::relay_setup`] once the burst was under way.
+    setup: Option<f32>,
+    /// How many more times it may begin again.
+    again: u32,
 }
 
 impl SoundApp {
@@ -67,7 +73,7 @@ impl SoundApp {
         let (Some(p), Some(r)) = (self.player.as_ref().filter(|p| !p.silent), &self.recorder) else { return 0.0 };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (&p.device_id, p.device_rate, p.device_buffer, p.device_buffer_running).hash(&mut h);
-        (&r.device_id, r.sample_rate, r.monitor.timing(), self.engine.session().sample_rate.hz()).hash(&mut h);
+        (&r.device_id, r.sample_rate, r.monitor.timing(), self.relay.input_first, self.engine.session().sample_rate.hz()).hash(&mut h);
         // Kept as `f32`, which holds whole numbers up to here.
         ((h.finish() & 0x00ff_ffff) as u32).max(1) as f32
     }
@@ -92,18 +98,23 @@ impl SoundApp {
 
     /// Plays the burst through the unit of this insert and listens for it.
     pub(crate) fn measure_relay(&mut self, tid: TrackId, slot: usize) {
+        self.begin_measurement((tid, slot), 3);
+    }
+
+    fn begin_measurement(&mut self, (tid, slot): At, again: u32) {
         self.relay.said = None;
         let Some(p) = self.player.as_ref().filter(|p| !p.lost()) else {
             self.relay.said = Some(((tid, slot), Stage::NotRun));
             return;
         };
-        self.relay.running = Some(Running { at: (tid, slot), ping: p.ping(tid, slot), seen: (0, self.uptime), answer: None });
+        self.relay.running = Some(Running { at: (tid, slot), ping: p.ping(tid, slot), seen: (0, self.uptime), answer: None, setup: None, again });
     }
 
     /// Follows what runs, once a frame.
     pub(crate) fn follow_relay(&mut self, ctx: &egui::Context) {
         self.widen_output();
         self.follow_live_bounce(ctx);
+        let setup = self.relay_setup();
         let Some(run) = &mut self.relay.running else { return };
         ctx.request_repaint();
         if run.ping.finished() && run.answer.is_none() {
@@ -120,12 +131,14 @@ impl SoundApp {
         let done = run.ping.progress().0;
         if done != run.seen.0 {
             run.seen = (done, self.uptime);
+            run.setup.get_or_insert(setup);
         }
         let found = match run.answer.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
             Some(Ok(found)) => found,
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => None,
-            None if self.uptime - run.seen.1 > 2.0 => {
+            // It begins once input and output are in step, which takes a few seconds.
+            None if self.uptime - run.seen.1 > 10.0 => {
                 let at = run.at;
                 self.relay.running = None;
                 self.relay.said = Some((at, Stage::NotRun));
@@ -133,8 +146,14 @@ impl SoundApp {
             }
             None => return,
         };
-        let at = run.at;
+        let (at, again) = (run.at, run.again);
+        let moved = run.setup.is_some_and(|with| with != setup);
         self.relay.running = None;
+        // Input and output were put in step anew while the burst was out: what was found holds for neither.
+        if moved && again > 0 {
+            self.begin_measurement(at, again - 1);
+            return;
+        }
         let stage = match found {
             Some(RoundTrip { samples, inverted, gain_db }) => {
                 let params = json!({"track": at.0.0, "slot": at.1, "latency": samples, "inverted": inverted, "setup": self.relay_setup()});
@@ -158,7 +177,12 @@ impl SoundApp {
             self.recorder = None;
         }
         let needed = soundcraft_mix::device_outputs_needed(self.engine.session());
-        if needed <= wide || needed > max || needed == self.relay.tried || !still {
+        let wider = needed > wide && needed <= max && needed != self.relay.tried;
+        let turn = !self.relay.input_first
+            && self.recorder.is_some()
+            && crate::app::one_driver_per_process(&self.ui.audio)
+            && soundcraft_mix::uses_hardware(self.engine.session());
+        if !still || !(wider || turn) {
             return;
         }
         self.relay.tried = needed;

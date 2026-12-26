@@ -17,7 +17,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{SignalWatch, Stall};
+pub(crate) use audio::{SignalWatch, Stall, one_driver_per_process};
 pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]

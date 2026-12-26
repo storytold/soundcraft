@@ -20,6 +20,13 @@ avancent ensemble, donc la mesure reste valable d'une ouverture à l'autre. Avec
 ou au prochain décrochage. Sous Linux, un serveur de son comme PulseAudio peut décaler le retour sans le signaler : préférez-y
 l'accès direct à la carte.
 
+## Réduire le retard
+
+RELAY n'ajoute aucun retard en ASIO : il ne reste que les convertisseurs, l'appareil et le buffer de la carte, compté une fois à
+l'aller et une fois au retour. Choisissez donc le plus petit buffer qui passe sans craquement (64 ou 128 pour enregistrer, plus grand
+pour mixer). Avec les autres pilotes, RELAY observe la carte une demi-seconde, puis garde un demi-buffer de marge.
+Refaites la mesure après un changement de buffer.
+
 ## Bounce
 
 Un appareil externe joue en temps réel. Le bounce du mix se fait donc en temps réel dès qu'un RELAY est actif. L'export des stems,

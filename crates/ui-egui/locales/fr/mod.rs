@@ -384,6 +384,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Remove Automation Breakpoint" => "Supprimer un point d'automation",
         "Stop Preview" => "Arrêter la pré-écoute",
         "Trim Folder Block" => "Rogner le bloc de dossier",
+        "The audio device's buffer is {buffer} samples: a smaller one shortens the round trip (Setup › Playback Engine)." => {
+            "Le buffer de la carte son est de {buffer} échantillons : un plus petit raccourcit l'aller-retour (Configuration › Moteur de lecture)."
+        }
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",

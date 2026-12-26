@@ -6906,11 +6906,13 @@ fn a_track_through_outboard_hardware_lines_up_with_the_others() {
         hw.run(20_000);
         let ping = soundcraft_dsp::plugins::relay::Ping::new(48_000.0);
         hw.tx.send(Cmd::Ping(relay, 2, Arc::clone(&ping))).unwrap();
-        hw.run(80_000);
+        hw.run(150_000);
         assert!(ping.finished(), "{what}");
         let found = ping.result().unwrap_or_else(|| panic!("{what}: not found"));
         let least = (unit as f64 * 48_000.0 / f64::from(rate)) as usize;
-        assert!((least..least + 4 * block + 600).contains(&found.samples), "{what}: {found:?}");
+        // RELAY adds nothing where input and output come in step, and half a buffer elsewhere.
+        let most = if in_step { 0 } else { (block / 2).max(64) + 64 };
+        assert!((least..=least + most).contains(&found.samples), "{what}: {found:?}, not {least}");
         let mut s = (*hw.st.session).clone();
         s.track_mut(relay).unwrap().mixer.inserts[2].as_mut().unwrap().params.insert("latency".into(), found.samples as f32);
         hw.tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();

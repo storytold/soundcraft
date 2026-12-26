@@ -2072,12 +2072,91 @@ pub(crate) struct HardwareReader {
     short: u32,
     calm: u32,
     slips: u32,
+    watch: Option<Watch>,
+    /// The first seconds in step.
+    after: After,
+    /// Nothing plays: input and output may be put closer together.
+    pub(crate) resting: bool,
+}
+
+/// How many frames lay unused since input and output were put in step.
+#[derive(Default)]
+struct After {
+    /// Input frames of this quarter second, and the quarters gone by.
+    passed: f64,
+    quarters: u32,
+    /// The fewest that lay unused in this quarter, and in how many quarters on end there were too many.
+    spare: Option<f64>,
+    idle: u32,
+}
+
+/// How early the input arrives, over the first moments: input and output are then put as close as that allows.
+struct Watch {
+    /// Input frames that went by since it began.
+    passed: f64,
+    /// The fewest frames that were there on top of those needed, counted from where it began: in this quarter second,
+    /// and in the one before.
+    spare: f64,
+    before: f64,
+    quarters: u32,
 }
 
 impl HardwareReader {
+    /// Input and output are in step, and have been for long enough to stay as they are.
+    pub(crate) fn steady(&self, ring: &InputRing) -> bool {
+        self.at.is_some() && (ring.in_step.load(Ordering::Relaxed) || self.after.quarters >= 4 && self.after.idle == 0)
+    }
+
+    /// Where to read from now on, with callbacks that come at their own times. `None` while it is still watched how they
+    /// come. The callback needs `needed` frames, and `now` of them for this block.
+    fn settle(&mut self, ring: &InputRing, written: u64, needed: f64, now: f64, block: usize) -> Option<f64> {
+        let start = Watch { passed: 0.0, spare: f64::INFINITY, before: f64::INFINITY, quarters: 0 };
+        let watch = self.watch.get_or_insert(start);
+        watch.spare = watch.spare.min(written as f64 - watch.passed - needed);
+        if watch.passed * 4.0 < f64::from(ring.rate.max(8_000)) * f64::from(watch.quarters + 1) {
+            watch.passed += now;
+            return None;
+        }
+        // While a device starts, what it recorded comes late and then all at once. Settled then, the return would stay
+        // late for good: two quarters in a row have to agree, or it has been watched for long enough.
+        watch.quarters += 1;
+        if (watch.spare - watch.before).abs() > (block / 4).max(16) as f64 && watch.quarters < 12 {
+            (watch.before, watch.spare) = (watch.spare, f64::INFINITY);
+            watch.passed += now;
+            return None;
+        }
+        // A little to spare, for a callback that comes later than any did so far.
+        let closest = (watch.passed + watch.spare).floor();
+        let at = closest - self.margin(block) as f64;
+        self.watch = None;
+        (at >= 0.0).then_some(at)
+    }
+
+    fn margin(&self, block: usize) -> usize {
+        (block / 2).clamp(64, 1024) + self.reserve
+    }
+
+    /// Whether the input lies ready much earlier than it is needed: a device that had held some back at its start.
+    /// Only looked for in the first seconds and while nothing plays, since the round trip changes with it.
+    fn too_early(&mut self, ring: &InputRing, spare: f64, now: f64, block: usize) -> bool {
+        if self.after.quarters >= 20 {
+            return false;
+        }
+        let margin = self.margin(block);
+        let a = &mut self.after;
+        a.spare = Some(a.spare.map_or(spare, |s| s.min(spare)));
+        a.passed += now;
+        if a.passed * 4.0 < f64::from(ring.rate.max(8_000)) {
+            return false;
+        }
+        let early = a.spare.take().is_some_and(|s| s > (margin + block) as f64);
+        (a.passed, a.quarters, a.idle) = (0.0, a.quarters + 1, if early { a.idle + 1 } else { 0 });
+        self.resting && a.idle >= 2
+    }
+
     /// Puts input and output in step anew at the next read.
     pub(crate) fn unlock(&mut self) {
-        self.at = None;
+        (self.at, self.watch) = (None, None);
     }
 
     /// The device dropped out: where its input and output come in step, they still do.
@@ -2102,12 +2181,22 @@ impl HardwareReader {
         if self.at.is_some_and(|at| written as f64 - at > kept) {
             self.unlock();
         }
+        let in_step = ring.in_step.load(Ordering::Relaxed);
+        if let Some(at) = self.at.filter(|_| !in_step)
+            && self.too_early(ring, written as f64 - at - left.max(frames) as f64 * step, frames as f64 * step, block)
+        {
+            self.unlock();
+        }
         if self.at.is_none() {
-            let in_step = ring.in_step.load(Ordering::Relaxed);
-            // One frame on either side of where it reads. With callbacks that come at their own times, one input block more.
-            let need = (left.max(frames) as f64 * step).ceil() as u64 + 2 + self.reserve as u64 + if in_step { 0 } else { block as u64 };
-            if let Some(at) = written.checked_sub(need) {
-                (self.at, self.short, self.calm) = (Some(at as f64), 0, 0);
+            // Between two rates it reads the frames on either side.
+            let needed = (left.max(frames) as f64 * step).ceil() + if step == 1.0 { 0.0 } else { 2.0 };
+            let at = if in_step {
+                Some(written as f64 - needed - self.reserve as f64).filter(|at| *at >= 0.0)
+            } else {
+                self.settle(ring, written, needed, frames as f64 * step, block)
+            };
+            if at.is_some() {
+                (self.at, self.short, self.calm, self.after) = (at, 0, 0, After::default());
                 if !in_step || self.reserve > 0 {
                     ring.anchors.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2121,9 +2210,14 @@ impl HardwareReader {
             for (f, x) in o.iter_mut().take(frames).enumerate() {
                 let at = from + f as f64 * step;
                 let whole = at as u64;
-                *x = if c < ch && whole + 1 < written {
+                let between = (at - whole as f64) as f32;
+                *x = if c >= ch || whole >= written {
+                    0.0
+                } else if between == 0.0 {
+                    ring.recent(whole, c)
+                } else if whole + 1 < written {
                     let (a, b) = (ring.recent(whole, c), ring.recent(whole + 1, c));
-                    a + (b - a) * (at - whole as f64) as f32
+                    a + (b - a) * between
                 } else {
                     0.0
                 };
@@ -2131,11 +2225,11 @@ impl HardwareReader {
         }
         let next = from + frames as f64 * step;
         self.at = Some(next);
-        if next as u64 + 1 > written {
+        if (next - step).ceil() as u64 >= written {
             (self.short, self.calm) = (self.short + 1, 0);
             // Not a single late block, then: with more in reserve they arrive in time.
             if self.short >= 4 {
-                self.reserve = (self.reserve + block.max(64)).min(kept as usize / 4);
+                self.reserve = (self.reserve + (block / 2).max(64)).min(kept as usize / 4);
                 self.unlock();
             }
         } else {
@@ -2241,8 +2335,24 @@ mod ring_tests {
                     }
                 }
             }
-            assert!(held > 30_000, "{held} frames of 38400 were heard");
+            assert!(held > 12_000, "{held} frames of 38400 were heard");
             assert!(out[0].iter().all(|x| *x > 0.0), "all of them in the end");
+        }
+    }
+
+    /// What a device held back while it started does not stay on as a delay, unless something plays.
+    #[test]
+    fn hardware_returns_do_not_stay_late_after_a_slow_start() {
+        for resting in [true, false] {
+            let ring = InputRing::new(1, 48_000);
+            let mut out = vec![vec![0.0f32; 128]];
+            let mut reader = HardwareReader { resting, ..Default::default() };
+            for callback in 0..1200 {
+                ring.push(&vec![0.5; if callback == 300 { 8128 } else { 128 }]);
+                reader.read(&ring, &mut out, 128, 128, 48_000);
+            }
+            let late = ring.written.load(std::sync::atomic::Ordering::Relaxed) as f64 - reader.at.unwrap_or(0.0);
+            assert_eq!(late < 200.0, resting, "{late} frames late");
         }
     }
 

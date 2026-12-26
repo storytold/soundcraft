@@ -312,9 +312,25 @@ impl SoundApp {
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
         self.retire_player();
+        // ASIO calls the streams back in the order they were opened. With the input first, what comes back from outboard
+        // hardware is heard in the same buffer, not in the next.
+        let input_first = one_driver_per_process(&self.ui.audio) && soundcraft_mix::uses_hardware(self.engine.session());
+        self.relay.input_first = input_first;
+        let mut recorder = None;
         let player = reopen(&mut self.player, &self.ui.audio, || {
+            if input_first {
+                // At the output's rate: both run on one clock.
+                let rate = self.ui.audio.sample_rate.or(Some(self.engine.session().sample_rate.hz()));
+                let audio = soundcraft_playback::AudioConfig { sample_rate: rate, ..self.ui.audio.clone() };
+                let needed = soundcraft_mix::device_inputs_needed(self.engine.session());
+                recorder = soundcraft_playback::record::Recorder::open_for(&audio, needed).inspect_err(|e| log::warn!("audio input: {e}")).ok();
+            }
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
+        if let Some(r) = recorder {
+            player.set_input(std::sync::Arc::clone(&r.monitor));
+            self.recorder = Some(r);
+        }
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
         player
@@ -918,7 +934,7 @@ fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open:
 
 /// Whether `cfg`'s audio system opens one driver per process (ASIO in cpal 0.18.2), so the device in
 /// use must close before another (or the same one again) can be found.
-fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
+pub(crate) fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
     cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 

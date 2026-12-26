@@ -206,6 +206,14 @@ fn round_trip(app: &mut SoundApp, ui: &mut Ui, (tid, slot): (TrackId, usize), in
         }
         State::Never | State::Measured => {}
     }
+    // The buffer counts twice, on the way out and back: it is most of what the unit doesn't take itself.
+    if let Some(buffer) = app.player().and_then(|p| p.device_buffer_running.or(p.device_buffer)).filter(|n| *n > 128) {
+        let hint = crate::localized_format!(
+            "The audio device's buffer is {buffer} samples: a smaller one shortens the round trip (Setup › Playback Engine).",
+            buffer = buffer
+        );
+        ui.label(RichText::new(hint).small().color(t.text_dim));
+    }
     let said = match &app.relay.said {
         Some((at, stage)) if *at == (tid, slot) => match stage {
             Stage::Found { samples, inverted, gain_db } => {

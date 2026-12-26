@@ -302,6 +302,8 @@ pub(crate) struct AudioState {
     /// The session plays through outboard hardware: input and output go in step ([`record::HardwareReader`]).
     hardware: bool,
     returns: record::HardwareReader,
+    /// A measurement that begins once what comes back is heard.
+    ping: Option<(TrackId, usize, Arc<soundcraft_dsp::plugins::relay::Ping>)>,
     /// [`Shared::dropouts`] when input and output were last put in step.
     dropouts: u32,
     /// Where a bounce in real time gets the main mix.
@@ -477,6 +479,7 @@ impl AudioState {
             input_unread: false,
             hardware: false,
             returns: record::HardwareReader::default(),
+            ping: None,
             dropouts: 0,
             capture: None,
             recording: false,
@@ -598,10 +601,8 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Ping(track, slot, ping) => {
-                    self.mix.ping(&self.session, track, slot, &ping);
-                    // Whoever sent it holds it until it is finished, or was not begun for a while.
-                }
+                // Whoever sent it holds it until it is finished, or was not begun for a while.
+                Cmd::Ping(track, slot, ping) => self.ping = Some((track, slot, ping)),
                 Cmd::Capture(capture) => {
                     self.mix.metronome = capture.is_none();
                     self.capture = capture;
@@ -1271,6 +1272,7 @@ impl AudioState {
                 self.mix.input = vec![vec![0.0; BLOCK]; ch];
             }
             if self.hardware {
+                self.returns.resting = !self.playing;
                 self.returns.read(ring, &mut self.mix.input, n, quantum, self.session.sample_rate.hz());
             } else if self.input_unread {
                 // Stale input could not be trimmed yet (the device held the lock): silence
@@ -1279,6 +1281,12 @@ impl AudioState {
             } else {
                 ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
             }
+        }
+        if self.hardware
+            && self.input.as_ref().is_some_and(|ring| self.returns.steady(ring))
+            && let Some((track, slot, ping)) = self.ping.take()
+        {
+            self.mix.ping(&self.session, track, slot, &ping);
         }
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
