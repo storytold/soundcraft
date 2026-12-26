@@ -403,32 +403,59 @@ fn a_stem_does_not_pick_up_the_pre_fader_send_of_a_solo_muted_aux() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Names that give the same file name, or two names for one file on a disk that ignores case or how a letter is
-/// composed, still give every track a stem of its own. A second bounce replaces the files of the first.
-#[test]
-fn every_track_gets_a_stem_of_its_own_whatever_the_names_are() {
+/// A session with a track for each of `names`, every one louder than the one before.
+fn louder_and_louder(names: &[&str]) -> soundcraft_engine::Engine {
     let mut e = soundcraft_engine::Engine::default();
     let sr = e.session().sample_rate.hz();
-    // The last one has the name the second one's file gets.
-    let names = ["Vox?", "Vox*", "Vox:", "Kick", "kick", "\u{ac00}", "\u{1100}\u{1161}", "Vox_-2"];
     let s = e.session_mut();
-    for (i, name) in names.into_iter().enumerate() {
+    for (i, &name) in names.iter().enumerate() {
         let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![vec![0.1 * (i + 1) as f32; 480]; 2] };
         let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
         let source = soundcraft_engine::io::add_source(s, name, audio, None, FileFormat::Wav);
         let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 480);
         soundcraft_engine::edit::place_clip(s, track, clip);
     }
+    e
+}
+
+/// Names that give the same file name, or two names for one file on a disk that ignores case or how a letter is
+/// composed, still give every track a stem of its own. A second bounce replaces the files of the first.
+#[test]
+fn every_track_gets_a_stem_of_its_own_whatever_the_names_are() {
+    // The last one has the name the second one's file gets.
+    let names = ["Vox?", "Vox*", "Vox:", "Kick", "kick", "\u{ac00}", "\u{1100}\u{1161}", "Vox_-2"];
+    let e = louder_and_louder(&names);
     let dir = scratch("bounce-stems-names");
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
     let bounce = || bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, 480), &opts).unwrap();
     let files = bounce();
-    let peaks: Vec<f32> = files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1.peak()).collect();
+    let peaks: Vec<f32> = files.iter().map(|f| peak(f)).collect();
     assert_eq!(peaks.len(), names.len());
     assert!(peaks.is_sorted_by(|a, b| a < b), "each file holds its own track, louder than the one before: {files:?} {peaks:?}");
     assert_eq!(bounce(), files, "the same tracks go to the same files again");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn peak(file: &str) -> f32 {
+    craft_audio::decode(&std::fs::read(file).unwrap(), None).unwrap().1.peak()
+}
+
+/// The song's name and the track's make one file name, which holds 255 bytes on Linux: with two long ones every
+/// track still has a file of its own there, with the start of both names, and a short track name is whole.
+#[test]
+fn stems_of_a_song_and_tracks_with_long_names_are_written() {
+    let (song, long) = ("歌".repeat(100), "声".repeat(90));
+    let mut e = louder_and_louder(&[&long, &format!("{long}1"), &format!("{long}2"), "Kick"]);
+    e.session_mut().name = song;
+    let dir = scratch("bounce-stems-long-names");
+    let files = bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, 480), &EncodeOptions::default()).unwrap();
+    let peaks: Vec<f32> = files.iter().map(|f| peak(f)).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(peaks.len() == 4 && peaks.is_sorted_by(|a, b| a < b), "each file holds its own track: {files:?} {peaks:?}");
+    let names: Vec<&str> = files.iter().map(|f| std::path::Path::new(f).file_name().unwrap().to_str().unwrap()).collect();
+    assert!(names.iter().all(|n| n.len() <= 255 && n.starts_with("歌歌歌")), "{names:?}");
+    assert!(names[..3].iter().all(|n| n.contains(" - 声声声")) && names[3].ends_with(" - Kick.wav"), "{names:?}");
 }
 
 #[test]
