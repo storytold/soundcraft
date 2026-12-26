@@ -487,6 +487,7 @@ fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.content = ClipContent::Audio { source: src, offset: 0 };
         nc.stretch = 1.0;
         replace_clip(s, t, cid, nc);
+        super::more_util::audio_rendered(s, &c, c.length);
         n += 1;
     }
     Ok(json!({"clips": n}))
@@ -939,6 +940,71 @@ mod tests {
         assert_ne!(piece.id, last.id);
         e.execute("clip.conform_to_tempo", &json!({"clip": piece.id.0})).unwrap();
         assert_eq!(e.session().find_clip(piece.id).unwrap().1, &piece);
+    }
+
+    /// Each of these gives the clip a new file that already has the clip's speed.
+    #[test]
+    fn conforming_a_clip_again_after_a_render_does_not_stretch_it_twice() {
+        for (command, params, speed) in [
+            ("clip.gain_render", json!({}), 1.0),
+            ("clip.effects_render", json!({}), 1.0),
+            ("clip.remove_pitch_shift", json!({}), 1.0),
+            ("audiosuite.process", json!({"process": "reverse"}), 1.0),
+            ("audiosuite.process", json!({"process": "time_stretch", "params": {"ratio": 1.5}}), 1.5),
+            ("edit.tce_to_timeline", json!({"start": 0, "end": 120_000}), 1.5),
+        ] {
+            let (mut e, t, id) = steady(96_000);
+            e.session_mut().track_mut(t).unwrap().elastic = Some("polyphonic".into());
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 100.0})).unwrap();
+            let conformed = e.session().find_clip(id).unwrap().1.length;
+            let mut params = params;
+            params["clips"] = json!([id.0]);
+            e.execute(command, &params).unwrap();
+            let rendered = e.session().find_clip(id).unwrap().1.clone();
+            assert_eq!(rendered.stretch, 1.0, "{command} makes a new file");
+
+            // At the tempo it plays at now, there is nothing to do.
+            e.execute("event.tempo", &json!({"bpm": 120.0 / speed})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+            let again = e.session().find_clip(id).unwrap().1.clone();
+            assert!((again.length - rendered.length).abs() <= 1, "{command}: {} became {}", rendered.length, again.length);
+            assert!((again.stretch - 1.0).abs() < 1e-3, "{command}: {}", again.stretch);
+
+            e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+            let slow = e.session().find_clip(id).unwrap().1.length;
+            assert!((slow - conformed * 2).abs() <= 2, "{command}: at half the tempo {conformed} became {slow}");
+            let audio = soundcraft_mix::render_clips(e.session(), t, Range::new(slow - 4_800, slow - 2_400));
+            let tail = audio.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(tail > 0.1, "{command}: the end of the clip went silent ({tail})");
+        }
+    }
+
+    /// Remove Warp brings back the audio from before the warp, and the tempo recorded for it is still right.
+    #[test]
+    fn a_render_of_a_warped_clip_leaves_its_original_the_tempo() {
+        let (mut e, t, id) = steady(96_000);
+        e.session_mut().track_mut(t).unwrap().elastic = Some("polyphonic".into());
+        let clip = json!({"clip": id.0});
+        e.execute("clip.conform_to_tempo", &clip).unwrap();
+        e.execute("clip.elastic_properties", &json!({"clip": id.0, "ratio": 1.5})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+        for command in ["clip.conform_to_tempo", "clip.gain_render", "clip.remove_warp", "clip.conform_to_tempo"] {
+            e.execute(command, &clip).unwrap();
+        }
+        assert_eq!(e.session().find_clip(id).unwrap().1.length, 192_000, "the file is at 120, and the song now at 60");
+    }
+
+    #[test]
+    fn a_render_of_a_clip_with_a_damaged_stretch_records_no_impossible_tempo() {
+        for stretch in [f64::NAN, 0.0, -1.0, 1e-307, 1e307] {
+            let (mut e, _, id) = steady(4_800);
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+            e.session_mut().find_clip_mut(id).unwrap().stretch = stretch;
+            e.execute("clip.gain_render", &json!({"clip": id.0})).unwrap();
+            let bpm = e.session().edit.values.get(&format!("clip.bpm.{}", id.0)).copied();
+            assert!(bpm.is_none_or(|bpm| bpm.is_finite() && bpm > 0.0), "{stretch}: {bpm:?}");
+        }
     }
 
     /// Two takes of one file, each in the tempo it was recorded at.
