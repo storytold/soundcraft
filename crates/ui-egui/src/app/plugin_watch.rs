@@ -90,13 +90,18 @@ impl SoundApp {
                 self.compare_state(key, &mut w, now, closed, &mut changed)
             };
             if !more && closed && w.picked.is_some() {
-                w.rested = Some(self.engine.revision);
+                (w.rested, w.differs) = (Some(self.engine.revision), None);
             }
             if more || w.rested.is_some() {
                 self.watched_plugins.insert(key, w);
             }
         }
-        for key in self.store_plugin_states(changed) {
+        // Another width makes a plugin again, which can refuse these there: it goes back to the ones they replaced.
+        let slots: Vec<_> = changed.iter().map(|(t, slot, _)| (*t, *slot)).collect();
+        let before = self.plugin_states_in(&slots);
+        let failed = self.store_plugin_states(changed);
+        self.keep_replaced_states(before);
+        for key in failed {
             // (too large, say: not worth trying again at every look)
             if let Some(w) = self.watched_plugins.get_mut(&key) {
                 w.picked = None;
@@ -118,9 +123,8 @@ impl SoundApp {
         }
         w.next = now + EVERY.max(w.cost * SHARE);
         let held = held(self.engine.session(), key);
-        // A plugin set to other values by the session has another state for that reason.
-        if held == w.picked || given(self.engine.session(), key) != w.given || driven(self.engine.session(), key) {
-            w.rested = Some(self.engine.revision);
+        if held == w.picked || driven(self.engine.session(), key) {
+            (w.rested, w.differs) = (Some(self.engine.revision), None);
             return true;
         }
         let started = Instant::now();
@@ -129,17 +133,21 @@ impl SoundApp {
         w.next = now + EVERY.max(w.cost * SHARE);
         // (a plugin can refuse for a moment: the same revision is looked at again)
         let Some((_, _, state)) = read else { return true };
-        w.rested = Some(self.engine.revision);
         let read = Some(hashed(&state));
-        if read == w.picked {
-            changed.push((key.0, key.1, state));
-        } else if read == held {
-            // (a save stored a newer one)
-            (w.picked, w.known) = (read, read);
-        } else {
+        // One that changed further (its knob turned in the session, say) still has what was picked. It counts once it
+        // reads the same twice, as with the window open.
+        if read != w.picked && read != held && w.differs != read {
+            if w.differs.replace(hashed(&state)).is_none() {
+                w.next = now + AGAIN.max(w.cost * SHARE);
+                return true;
+            }
             (w.picked, w.rested) = (None, None);
             return false;
         }
+        if read != held {
+            changed.push((key.0, key.1, state));
+        }
+        (w.picked, w.known, w.differs, w.rested) = (read, read, None, Some(self.engine.revision));
         true
     }
 
@@ -187,7 +195,8 @@ impl SoundApp {
         }
         // A saved session doesn't become modified by what it does to the plugin itself.
         let own = given == w.given && !driven;
-        w.picked = own.then_some(read);
+        // What was picked is still there when the session or its automation moved the plugin further.
+        w.picked = (own || w.picked.is_some()).then_some(read);
         if own || self.engine.is_dirty() {
             changed.push((key.0, key.1, state));
         }
