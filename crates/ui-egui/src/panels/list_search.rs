@@ -1,0 +1,82 @@
+//! The search boxes over the Tracks and Groups lists (#3016). Each filters only its own list: the Edit and Mix
+//! windows keep every track. What matches is decided by `soundcraft_engine::cmd::name_holds`, as for `session.find`.
+use super::{Ui, regular, vec2};
+use egui::Key;
+
+/// A list with a search box.
+#[derive(Clone, Copy)]
+pub(super) enum List {
+    Tracks,
+    Groups,
+}
+
+/// What the box asks of its list in this pass.
+pub(super) struct Search {
+    list: List,
+    /// What a name must hold, in lower case. Empty shows every row.
+    pub(super) needle: String,
+    /// Enter: select the first row.
+    pub(super) pick: bool,
+    /// Down: the first row takes the keyboard.
+    pub(super) enter: bool,
+    changed: bool,
+}
+
+impl Search {
+    pub(super) fn on(&self) -> bool {
+        !self.needle.is_empty()
+    }
+
+    pub(super) fn holds(&self, name: &str) -> bool {
+        soundcraft_engine::cmd::name_holds(name, &self.needle)
+    }
+
+    /// Tells a screen reader how many rows are left when the text changes, and says in the list when there are none.
+    pub(super) fn report(&self, ui: &mut Ui, rows: usize) {
+        if !self.on() {
+            return;
+        }
+        let none = match self.list {
+            List::Tracks => crate::localization::text("No tracks match"),
+            List::Groups => crate::localization::text("No groups match"),
+        };
+        if rows == 0 {
+            ui.label(egui::RichText::new(none).font(regular(11.5)).color(super::Tokens::current().text_dim));
+        }
+        if self.changed {
+            let line = match (rows, self.list) {
+                (0, _) => none.to_owned(),
+                (_, List::Tracks) => crate::localized_format!("Matching tracks: {n}", n = rows),
+                (_, List::Groups) => crate::localized_format!("Matching groups: {n}", n = rows),
+            };
+            craft_ui::runtime::access::announce(ui.ctx(), &line, craft_ui::runtime::access::Politeness::Polite);
+        }
+    }
+}
+
+/// Draws the box over `list` and reads its keys: Down goes into the results, Enter selects the first and Escape
+/// clears the box.
+pub(super) fn field(ui: &mut Ui, list: List) -> Search {
+    let (key, hint) = match list {
+        List::Tracks => ("tracks_filter", crate::localization::text("Find tracks")),
+        List::Groups => ("groups_filter", crate::localization::text("Find groups")),
+    };
+    let key = egui::Id::unique(key);
+    let mut filter: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+    // The Edit and Mix windows can both show the list, each with its own box on the one text.
+    let id = ui.scope_id().with(key);
+    let edit = egui::TextEdit::singleline(&mut filter).id(id).hint_text(format!("🔍 {hint}")).font(regular(11.5));
+    let field = ui.add_sized(vec2(ui.available_width(), 18.0), edit);
+    let field = crate::widgets::named_text_field(field, hint);
+    let pressed = |k| ui.input(|i| i.key_pressed(k));
+    let (left, held) = (field.lost_focus(), field.has_focus());
+    let mut changed = field.changed();
+    if (left || held) && pressed(Key::Escape) && !filter.is_empty() {
+        filter.clear();
+        changed = true;
+    }
+    ui.data_mut(|d| d.insert_temp(key, filter.clone()));
+    let needle = filter.trim().to_lowercase();
+    let on = !needle.is_empty();
+    Search { list, needle, pick: on && left && pressed(Key::Enter), enter: held && pressed(Key::ArrowDown), changed }
+}

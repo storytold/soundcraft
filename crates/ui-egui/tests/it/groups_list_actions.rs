@@ -205,10 +205,13 @@ fn tab_reaches_the_new_group_button_and_the_keyboard_works_a_groups_menu() {
     let mut h = harness(session(5));
     h.get_by_label("<ALL>").focus();
     h.run_steps(1);
-    // Back past the button to the control before it, then forward again with Tab.
+    // Back over the search box and past the button to the control before it, then forward again with Tab.
     h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
     h.run_steps(1);
-    assert!(h.get_by_label_contains("New Group").is_focused(), "Shift+Tab from <ALL> reaches the button");
+    assert!(h.get_by_role_and_label(Role::TextInput, "Find groups").is_focused(), "the box is between the two");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_steps(1);
+    assert!(h.get_by_label_contains("New Group").is_focused(), "Shift+Tab from the box reaches the button");
     h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
     h.run_steps(1);
     assert!(!h.get_by_label_contains("New Group").is_focused());
@@ -216,7 +219,9 @@ fn tab_reaches_the_new_group_button_and_the_keyboard_works_a_groups_menu() {
     h.run_steps(1);
     assert!(h.get_by_label_contains("New Group").is_focused(), "Tab reaches the button from the control before it");
 
-    // On to the group's row, open its menu with Shift+F10, Tab to an action and choose it with Enter.
+    // On over the box and <ALL> to the group's row, open its menu with Shift+F10, Tab to an action and choose it with Enter.
+    h.key_press(Key::Tab);
+    h.run_steps(1);
     h.key_press(Key::Tab);
     h.run_steps(1);
     h.key_press(Key::Tab);

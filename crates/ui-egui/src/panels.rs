@@ -16,6 +16,7 @@ pub(crate) mod escape;
 mod history;
 pub(crate) mod keyboard_shortcuts;
 pub(crate) mod list_focus;
+mod list_search;
 mod memory;
 mod plugin_view;
 mod plugins;
