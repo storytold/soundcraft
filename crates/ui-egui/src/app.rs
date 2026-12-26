@@ -53,6 +53,10 @@ impl SoundApp {
             punch: None,
             selection_cued: false,
             record_selection: None,
+            midi_punch: None,
+            pass_moved: false,
+            pass_ended: false,
+            play_end: None,
             punch_reached: false,
             recorder_failed: false,
             stop_note: Vec::new(),
@@ -70,6 +74,7 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            take_tail: None,
             take_unread: false,
             take_notice: None,
             take_just_ended: false,
@@ -112,12 +117,14 @@ impl SoundApp {
             extra: extra_windows::ExtraState::default(),
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
-            focus_mix: false,
+            forward: None,
             text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),
+            song_start_warning_doc: None,
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
+            mix_find: mix_window::MixFind::default(),
             synthetic: Vec::new(),
             synthetic_batch: None,
             synthetic_pointer_active: false,
@@ -180,6 +187,7 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            take_at_quit: false,
             quit_keeps_work: false,
             bounce_close_pending: false,
             bounce_close_decided: false,
@@ -223,6 +231,8 @@ impl SoundApp {
             captured_generation_for_test: None,
             #[cfg(test)]
             synthetic_applied_batches: 0,
+            #[cfg(test)]
+            take_finished_at_speed: None,
         };
         // Loading a hosted plugin to read parameter text would stall the window: the app reads
         // text only through the running instance.
@@ -319,6 +329,10 @@ impl SoundApp {
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // Saved preferences are read as they are: a record offset out of range would place every
+        // take that far off, and a punch would wait that long for it.
+        self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
+        self.follow_record_offset();
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
@@ -403,11 +417,20 @@ impl SoundApp {
                 self.end_idle_merge();
             }
         }
+        // A punch's tail ends on a frame of its own: the input took in all the punch needs.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         self.watch_output();
         self.watch_input();
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
+        // idle or hidden window would finish the take only at the next idle tick, up to a second on.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.update_player_session();

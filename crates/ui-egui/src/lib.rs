@@ -96,6 +96,8 @@ pub use services::Services;
 pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
+pub(crate) use soundcraft_engine::RECORD_OFFSET_LIMIT;
+
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
 static BUILD_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -230,6 +232,10 @@ pub struct UiState {
     pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
+    /// is placed, for a driver whose reported latency is off. Positive places takes later.
+    /// Within ±[`RECORD_OFFSET_LIMIT`].
+    pub record_offset: i64,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -378,6 +384,7 @@ impl Default for UiState {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -642,6 +649,34 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// A punch whose transport stopped while its input still takes in what the output played up to the
+/// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
+struct TakeTail {
+    until: web_time::Instant,
+    /// The input frames the take must hold to cover the punch as it is placed, and how long past
+    /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
+    frames: Option<u64>,
+    bound: web_time::Instant,
+    end: TakeEnd,
+}
+
+/// How a record pass ended, as it was at that moment: a punch in its tail is finished on a later
+/// frame, when the transport may be elsewhere.
+struct TakeEnd {
+    /// The MIDI pass the stop ended, and the loop the transport was playing round.
+    midi_pass: Option<u64>,
+    play_loop: Option<Range>,
+    /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
+    /// record offset changed during the tail cannot place the take earlier than its input covers.
+    record_offset: Samples,
+    /// A jump ended the pass: the takes of a pass in a line are trimmed at `stopped_at` too.
+    cut: bool,
+    /// The pass got to the start of its punch or loop range (see `SoundApp::punch_reached`).
+    reached: bool,
+    /// Where the transport was.
+    stopped_at: Samples,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -675,6 +710,15 @@ pub struct SoundApp {
     /// The edit selection when the record pass started. One changed by the end of the pass (a
     /// drag in the track area) counts as moved: Stop leaves it there too.
     record_selection: Option<Range>,
+    /// The punch range as it was before a Stop inside it ended `punch` there, for the MIDI take.
+    midi_punch: Option<Range>,
+    /// The transport jumped (PlayFrom, Locate) or started again (Play Edit, Half-Speed Playback)
+    /// while the pass recorded: its position no longer tells where in the take a punch-out falls.
+    pass_moved: bool,
+    /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
+    pass_ended: bool,
+    /// Where the playing pass stops by itself: the end of its play range, `None` without one.
+    play_end: Option<Samples>,
     /// The record pass got to the start of `punch` at some time, also when the playhead was moved
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
@@ -715,6 +759,8 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
+    take_tail: Option<TakeTail>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
     take_unread: bool,
     /// The status Stop (or the failure that ended the recording) left about that take: a later fault
@@ -791,8 +837,8 @@ pub struct SoundApp {
     pub extra: extra_windows::ExtraState,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
-    /// Bring the separate Mix window to the front on the next frame.
-    pub(crate) focus_mix: bool,
+    /// The window to bring to the front next, while Mix has a window of its own.
+    pub(crate) forward: Option<mix_window::Forward>,
     /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
     /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
@@ -800,11 +846,16 @@ pub struct SoundApp {
     pub(crate) video_window: video_window::SeparateState,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
+    /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells
+    /// the user Undo brings them back, which holds only while that move is still the next Undo.
+    song_start_warning_doc: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown. A window has a request only for a track
     /// it has a row or strip for, and a replaced session drops both.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
+    /// The strips the Mix window is narrowed to.
+    pub(crate) mix_find: mix_window::MixFind,
     pub synthetic: Vec<egui::Event>,
     /// The one synthetic batch handed to egui and not yet applied by a settled UI pass. Hidden
     /// logic-only ticks neither apply nor drop it.
@@ -943,6 +994,9 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
+    /// autosave also when its tail ends, and the take is placed, before the window closes.
+    take_at_quit: bool,
     /// The quit came over the control channel, where nobody is asked to save: unsaved work stays in its autosave.
     pub(crate) quit_keeps_work: bool,
     pub(crate) bounce_close_pending: bool,
@@ -1023,6 +1077,9 @@ pub struct SoundApp {
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,
+    /// The playback speed when the last take was finished (tests only, with a player).
+    #[cfg(test)]
+    take_finished_at_speed: Option<f32>,
 }
 
 #[cfg(test)]

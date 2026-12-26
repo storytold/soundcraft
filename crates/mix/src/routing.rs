@@ -272,6 +272,31 @@ fn feeds(from: &Track, to: &Track) -> bool {
     from.mixer.output == Route::Bus(*b) || from.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))
 }
 
+/// The auxes and folders that the sound of `track` goes through over `range`, however many come one behind the other:
+/// those its output or a send feeds, those that these feed, and so on. A send or fader that is silent all through the
+/// range leads nowhere; one that automation opens for a part of it does.
+pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<TrackId> {
+    let mut reached = HashSet::new();
+    let mut next: Vec<TrackId> = vec![track];
+    while let Some(from) = next.pop().and_then(|id| s.track(id)) {
+        let muted = from.mixer.mute || active_vca(s, from).is_some_and(|vca| vca.mixer.mute) || !fader_opens(s, from, range);
+        let sends = from.mixer.sends.iter().enumerate().filter_map(|(slot, send)| Some((slot, send.as_ref()?)));
+        let mut routes: Vec<&Route> = sends
+            .filter(|(slot, send)| (!muted || send.pre_fader) && send_opens(s, from, *slot, send, range))
+            .map(|(_, send)| &send.target)
+            .collect();
+        if !muted {
+            routes.push(&from.mixer.output);
+        }
+        for t in s.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder) && !t.inactive) {
+            if matches!(t.mixer.input, Route::Bus(_)) && routes.contains(&&t.mixer.input) && reached.insert(t.id) {
+                next.push(t.id);
+            }
+        }
+    }
+    reached
+}
+
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
 fn soloed(s: &Session, t: &Track) -> bool {
     t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo)

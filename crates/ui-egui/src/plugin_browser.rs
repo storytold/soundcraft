@@ -159,7 +159,7 @@ pub struct PluginBrowser {
     focus: SearchFocus,
     /// A list line or a scan or manager button had egui's focus last frame: egui lets go of it on Escape before the
     /// list sees the key.
-    line_focused: bool,
+    pub(crate) line_focused: bool,
     /// The list line that had egui's focus last frame, and its place in the list: a list read again may put it somewhere
     /// else.
     line_at: Option<(egui::Id, usize)>,
@@ -1536,7 +1536,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::RenamePreset(i, from, to) => {
             let Some(p) = plugins.get(i) else { return };
-            let to = soundcraft_engine::io::sanitize_name(&to);
+            let to = crate::panels::preset_name(&to);
             let done =
                 crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("no presets folder").to_string()).and_then(|dir| {
                     let source = crate::panels::preset_file(&dir, &from, true).map_err(|e| e.to_string())?;

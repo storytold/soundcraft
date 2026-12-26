@@ -197,6 +197,14 @@ shown first (`track.reveal`), as the Groups list's Tracks submenu does. `track.s
 selects the track and then does the same with `"reveal":true`, so showing a hidden track adds an undo step.
 A track nested in 64 or more folders can't be shown: `track.scroll_to` refuses it and leaves the selection as it was.
 
+`view.mix_find {"text":"pad, keys"}` keeps only the Mix window strips whose names contain one of the
+words between the commas; `null` or an empty text ends it, and without `text` the Find strips field in
+the Mix window's TRACKS heading takes the keyboard. `view.mix_spill {"track":"Drums"}` keeps a folder, VCA or aux strip with the tracks that go
+into it and the master (without `track`, the first selected track); `{"track":null}` ends it. Both
+reach into closed folders but not hidden tracks, work together, and change only what the Mix window shows: they
+are not saved, and opening another session ends them. Both bring up the Tracks panel, whose heading says what is
+kept; closing it shows every strip again.
+
 `meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
 master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
 `max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
@@ -211,6 +219,13 @@ renders. The two can differ a little: a bounce of a range also renders the tail 
 leaves after the range's end, which playback of the range stops before; and for a main of 7.1 or wider
 the bounce does not yet weight the speakers as this meter does (#2257), so there the readings agree
 exactly only for stereo and 5.1.
+
+Mix in a window of its own (#635): `window.mix_separate {"value"?: bool}` opens or closes it. While it
+is open, `window.edit` brings the main window, which shows Edit, to the front, `window.mix` the Mix
+window, and `window.toggle_mix_edit` whichever of the two isn't in front or on its way there; with one
+window they change what it shows. `window.toggle_mix_edit` answers which one it chose, `{"window": "Edit"}`
+or `{"window": "Mix"}`. The answer doesn't say that the window has come forward: the system may leave it
+where it is, as Wayland does.
 
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
