@@ -169,6 +169,17 @@ struct Shared {
     /// Per device channel: `frames` at the end of the last block in which the channel, watched,
     /// delivered a sample that is not exactly zero (set to `frames` when the watch starts).
     last_heard: Box<[AtomicU64]>,
+    /// When the first sample of the armed take was captured (see [`Recorder::first_capture`]).
+    first_capture: crate::latency::InstantCell,
+    /// The same on the stream clock.
+    first_capture_clock: crate::latency::ClockCell,
+    /// The input latency the take's first sample was latched with, in nanoseconds + 1; 0 when
+    /// the input had reported none (see [`Recorder::first_capture_latency`]).
+    first_capture_latency: AtomicU64,
+    /// Frames the input has delivered into the armed take (see [`Recorder::taken`]).
+    taken: AtomicU64,
+    /// Frames in the input's latest callback (see [`Recorder::input_period`]).
+    period: AtomicU64,
 }
 
 impl Shared {
@@ -182,11 +193,57 @@ impl Shared {
             fault,
             failed,
             input_latency: Default::default(),
+            first_capture: crate::latency::InstantCell::new(),
+            first_capture_clock: Default::default(),
+            first_capture_latency: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            period: AtomicU64::new(0),
             heard: AtomicBool::new(false),
             silent_frames: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             watched: (0..channels.max(1)).map(|_| AtomicBool::new(false)).collect(),
             last_heard: (0..channels.max(1)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// The input latency the input callback times captured audio by: the last report, even after
+    /// the input was marked lost (see [`crate::latency::ReportedLatency::last_report`]).
+    fn capture_latency(&self) -> Option<std::time::Duration> {
+        self.input_latency.last_report()
+    }
+
+    /// Latch the take's first sample, captured `at` and at `clock` on the stream clock (`None` where
+    /// the input does not share the output's clock), the first time only, with the input latency
+    /// `at` is moved back by (`None`: the input had reported none). Only the input callback latches.
+    fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, latency: Option<std::time::Duration>) {
+        if self.first_capture.get().is_none() {
+            let nanos = latency.map_or(0, |l| u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1).saturating_add(1));
+            self.first_capture_latency.store(nanos, Ordering::Relaxed);
+            if let Some(clock) = clock {
+                self.first_capture_clock.set_if_empty(clock);
+            }
+            self.first_capture.set_if_empty(at);
+        }
+    }
+
+    fn clear_first_capture(&self) {
+        self.first_capture.clear();
+        self.first_capture_clock.clear();
+        self.first_capture_latency.store(0, Ordering::Relaxed);
+    }
+
+    /// The latched first sample, when it was latched with the input latency known.
+    fn first_capture(&self) -> Option<crate::latency::Moment> {
+        let at = self.first_capture.get()?;
+        self.first_capture_latency().map(|_| crate::latency::Moment { at, clock: self.first_capture_clock.get() })
+    }
+
+    /// The input latency the latched first sample was moved back by.
+    fn first_capture_latency(&self) -> Option<std::time::Duration> {
+        self.first_capture.get()?;
+        match self.first_capture_latency.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(std::time::Duration::from_nanos(n - 1)),
         }
     }
 
@@ -264,6 +321,13 @@ impl Shared {
         }
     }
 
+    /// The input callback's work while armed for one block of `frame`-sample frames: capture it
+    /// and count its frames into the take.
+    fn take_in(&self, data: &[f32], frame: usize, owed: &mut usize) {
+        self.capture(data, owed);
+        self.taken.fetch_add((data.len() / frame.max(1)) as u64, Ordering::Release);
+    }
+
     /// The input callback's work while armed. Samples that don't fit are owed (`owed`) and queued
     /// as silence before the next block, so the take keeps its timing.
     fn capture(&self, data: &[f32], owed: &mut usize) {
@@ -322,8 +386,15 @@ where
     let mon = Arc::clone(monitor);
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
     let chunk = scratch.len();
+    let frame = usize::from(config.channels).max(1);
+    let rate = f64::from(config.sample_rate).max(1.0);
     let mut owed = 0;
-    let (frame, hz) = (usize::from(config.channels).max(1), config.sample_rate);
+    let device_latency = crate::latency::coreaudio_device_latency(device, true, config.sample_rate);
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
+    // Set by the error callback when cpal moves the stream to another default device.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_by = Arc::clone(&moved);
+    let hz = config.sample_rate;
     #[cfg(not(target_arch = "wasm32"))]
     let (mut priority, give_back) = crate::priority::AskOnce::new();
     device.build_input_stream(
@@ -333,8 +404,12 @@ where
             #[cfg(not(target_arch = "wasm32"))]
             priority.ask(data.len() / frame, hz);
             sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
+            sh.period.store((data.len() / frame) as u64, Ordering::Relaxed);
+            let called = std::time::Instant::now();
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(Ordering::Relaxed));
+            let captured = crate::latency::capture_clock(info, device_latency, clock);
             sh.guarded(|| {
-                for part in data.chunks(chunk) {
+                for (index, part) in data.chunks(chunk).enumerate() {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
@@ -342,7 +417,15 @@ where
                     sh.listen(s, frame);
                     mon.push(s);
                     if sh.armed.load(Ordering::Acquire) {
-                        sh.capture(s, &mut owed);
+                        // The take's first sample: this part's first frame, captured the reported
+                        // input latency before the callback, and so on the stream clock.
+                        let latency = sh.capture_latency();
+                        let into = (index * chunk / frame) as f64 / rate;
+                        let back = latency.unwrap_or_default().as_secs_f64();
+                        if let Some(at) = crate::latency::shift(called, into - back) {
+                            sh.latch_first_capture(at, captured.map(|c| c + into), latency);
+                        }
+                        sh.take_in(s, frame, &mut owed);
                     } else {
                         owed = 0;
                     }
@@ -360,6 +443,9 @@ where
             if crate::devices::stream_lost(&e) {
                 let _ = errors.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
                 errors.input_latency.lose();
+            }
+            if crate::latency::rerouted(&e) {
+                moved_by.store(true, Ordering::Relaxed);
             }
             log::warn!("input stream error: {e}");
         },
@@ -514,10 +600,28 @@ impl Recorder {
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
-    /// captured to the callback. `None` before the stream reported one, or after it was lost.
-    /// The last callback's report, for timing; the window shows [`Recorder::recent_input_latency`].
+    /// captured to the callback. `None` before the stream reported one. The last callback's
+    /// report, for timing: kept after the input was marked lost, as its capture moments keep it
+    /// (see [`crate::latency::ReportedLatency::last_report`]); the window shows
+    /// [`Recorder::recent_input_latency`].
     pub fn input_latency(&self) -> Option<std::time::Duration> {
-        self.shared.input_latency.get()
+        self.shared.capture_latency()
+    }
+
+    /// When the first sample of the armed take was captured: its input callback's time less the
+    /// reported input latency, and its capture time on the stream clock (none where the input does
+    /// not share the output's clock, see [`crate::latency::shares_stream_clock`]). `None` until
+    /// the first armed input callback, and for a take whose first callback came before the input
+    /// reported its latency (a later report does not tell when that sample was captured).
+    pub fn first_capture(&self) -> Option<crate::latency::Moment> {
+        self.shared.first_capture()
+    }
+
+    /// The input latency [`Recorder::first_capture`] was moved back by: what the input reported
+    /// when the take's first sample was latched, which a later report, or an input lost since,
+    /// does not change. `None` with no capture moment.
+    pub fn first_capture_latency(&self) -> Option<std::time::Duration> {
+        self.shared.first_capture_latency()
     }
 
     /// The typical full-period input latency reported over the last half to one second of audio,
@@ -544,6 +648,8 @@ impl Recorder {
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.shared.clear_first_capture();
+        self.shared.taken.store(0, Ordering::Release);
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
         match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
@@ -664,6 +770,58 @@ impl Recorder {
         if self.shared.armed.load(Ordering::Acquire) {
             self.shared.capture(block, &mut 0);
         }
+    }
+
+    /// Frames the input has delivered into the take since [`Recorder::arm`]: what the take holds
+    /// once [`Recorder::finish`] has written it out. Input still on its way from the device (a
+    /// callback not yet run) is not counted.
+    pub fn taken(&self) -> u64 {
+        self.shared.taken.load(Ordering::Acquire)
+    }
+
+    /// How long the input's callbacks are, from its latest one; `None` before the first.
+    pub fn input_period(&self) -> Option<std::time::Duration> {
+        let frames = self.shared.period.load(Ordering::Relaxed);
+        (frames > 0).then(|| std::time::Duration::from_secs_f64(frames as f64 / f64::from(self.sample_rate.max(1))))
+    }
+
+    /// A recorder with no input device, at `sample_rate` with `channels`: [`Recorder::feed`] plays
+    /// the part of its input callback. For tests of what records through it.
+    #[doc(hidden)]
+    pub fn without_device(sample_rate: u32, channels: usize) -> Recorder {
+        let channels = channels.max(1);
+        let ring = CaptureRing::new((sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
+        Recorder {
+            shared: Arc::new(Shared::new(ring, channels)),
+            monitor: InputRing::new(channels, sample_rate),
+            _stream: None,
+            device_name: "No input device".into(),
+            device_id: String::new(),
+            fell_back: false,
+            buffer: None,
+            buffer_range: None,
+            buffer_running: None,
+            sample_rate,
+            channels,
+            writer: None,
+            silent_in_take: Vec::new(),
+            take_inputs: Vec::new(),
+            seen: (0, Instant::now()),
+        }
+    }
+
+    /// One input callback's interleaved `block`, as the input stream delivers it (see
+    /// [`Recorder::without_device`]). Not for a recorder with a device.
+    #[doc(hidden)]
+    pub fn feed(&self, block: &[f32]) {
+        let frame = self.channels.max(1);
+        self.shared.period.store((block.len() / frame) as u64, Ordering::Relaxed);
+        self.shared.guarded(|| {
+            self.shared.listen(block, frame);
+            if self.shared.armed.load(Ordering::Acquire) {
+                self.shared.take_in(block, frame, &mut 0);
+            }
+        });
     }
 
     /// Input the current take has lost to a slow disk so far, in milliseconds.
@@ -973,6 +1131,57 @@ mod tests {
         assert_eq!((owed, shared.dropped.load(Ordering::Relaxed)), (0, 2));
     }
 
+    /// A take whose first sample was latched before the input reported its latency gets no
+    /// capture moment, even once a later callback reports one: the latched moment lacks it.
+    #[test]
+    fn a_first_capture_latched_without_the_input_latency_is_not_a_capture_moment() {
+        let shared = Shared::new(CaptureRing::new(8), 1);
+        let t = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        shared.latch_first_capture(t, Some(10.0), None);
+        shared.latch_first_capture(t + ms(5), Some(10.005), Some(ms(6)));
+        assert_eq!(shared.first_capture(), None);
+        assert_eq!(shared.first_capture_latency(), None);
+        // The next take, latched with the latency known.
+        shared.clear_first_capture();
+        shared.latch_first_capture(t, Some(10.0), Some(ms(6)));
+        shared.latch_first_capture(t + ms(5), Some(10.005), None);
+        let moment = shared.first_capture().unwrap();
+        assert_eq!(moment.clock, Some(10.0));
+        let d = moment.at.max(t) - moment.at.min(t);
+        assert!(d < std::time::Duration::from_micros(1), "{d:?}");
+        assert_eq!(shared.first_capture_latency(), Some(ms(6)));
+    }
+
+    /// The input latency a take's first sample was latched with stays with it: an input lost
+    /// since (its report cleared) or a later report does not change what timed that sample.
+    #[test]
+    fn a_first_capture_keeps_the_input_latency_it_was_latched_with() {
+        let shared = Shared::new(CaptureRing::new(8), 1);
+        let ms = std::time::Duration::from_millis;
+        shared.input_latency.observe(Some(ms(6)), 480, 48_000);
+        shared.latch_first_capture(std::time::Instant::now(), None, shared.input_latency.get());
+        shared.input_latency.lose();
+        assert_eq!(shared.input_latency.get(), None);
+        assert_eq!(shared.first_capture_latency(), Some(ms(6)));
+        assert!(shared.first_capture().is_some());
+        shared.clear_first_capture();
+        assert_eq!(shared.first_capture_latency(), None);
+    }
+
+    /// An input marked lost keeps timing its capture by its last report (an ASIO driver can report
+    /// an error and record on): the take's first sample is still latched with that latency, so
+    /// the take keeps its device timing; only the shown figure goes.
+    #[test]
+    fn an_input_marked_lost_still_times_its_first_capture() {
+        let shared = Shared::new(CaptureRing::new(8), 1);
+        let ms = std::time::Duration::from_millis;
+        shared.input_latency.observe(Some(ms(6)), 480, 48_000);
+        shared.input_latency.lose();
+        assert_eq!(shared.input_latency.get(), None, "not shown");
+        assert_eq!(shared.capture_latency(), Some(ms(6)));
+    }
+
     #[test]
     fn take_files_keep_float_headroom_signed_zero_subnormals_and_silence() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-float-{}", std::process::id()));
@@ -1056,6 +1265,23 @@ mod tests {
             silent_in_take: Vec::new(),
             take_inputs: Vec::new(),
         }
+    }
+
+    /// The take counts the frames the input delivered while armed, and the callback length is
+    /// the latest one's.
+    #[test]
+    fn the_take_counts_the_frames_the_input_delivered() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let r = recorder(&shared);
+        assert_eq!(r.input_period(), None);
+        r.feed(&[0.0; 480]);
+        assert_eq!(r.taken(), 0, "not armed");
+        assert_eq!(r.input_period(), Some(std::time::Duration::from_millis(10)));
+        shared.armed.store(true, Ordering::Release);
+        r.feed(&[0.0; 480]);
+        r.feed(&[0.0; 240]);
+        assert_eq!(r.taken(), 720);
+        assert_eq!(r.input_period(), Some(std::time::Duration::from_millis(5)));
     }
 
     /// Stopping the capture disarms the input at once; the take is still finished afterwards.
@@ -1328,7 +1554,7 @@ mod tests {
             }
             let (done, problem) = recorder.finish();
             assert_eq!(problem, None);
-            let recording = io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes };
+            let recording = io::Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes };
             io::place_recording(&mut e, &recording, done);
 
             let s = e.session();

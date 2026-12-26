@@ -23,7 +23,7 @@ use crate::plugin_manager::{category_label, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
-use soundcraft_engine::plugin_scan::{PluginScanResult, PluginScanStatus, ScanBlocked};
+use soundcraft_engine::plugin_scan::{PluginScanResult, PluginScanStatus, ScanBlocked, ScanMode};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -159,7 +159,10 @@ pub struct PluginBrowser {
     focus: SearchFocus,
     /// A list line or a scan or manager button had egui's focus last frame: egui lets go of it on Escape before the
     /// list sees the key.
-    line_focused: bool,
+    pub(crate) line_focused: bool,
+    /// The list line that had egui's focus last frame, and its place in the list: a list read again may put it somewhere
+    /// else.
+    line_at: Option<(egui::Id, usize)>,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
     /// The slot the browser was opened for: what is picked goes there rather than to the selected track's first free
@@ -186,11 +189,11 @@ pub struct PluginBrowser {
     /// shows what the caller in force may see.
     read_roots: Option<Vec<std::path::PathBuf>>,
     /// The background plugin scan, as this frame found it.
-    scan: PluginScanStatus,
+    pub(crate) scan: PluginScanStatus,
     /// Why a scan can't start here, as the last read found it.
     scan_blocked: Option<ScanBlocked>,
     /// What the engine warned when the scan started, said again with its result.
-    scan_warnings: Vec<String>,
+    pub(crate) scan_warnings: Vec<String>,
     /// The live region says a scan's result: once the list is read, how many lines match the search goes beside it.
     scan_said: bool,
     /// Drawn since the last frame began. Closed, or behind another tab, its live region says nothing.
@@ -295,13 +298,15 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, Stri
     (r, warnings)
 }
 
-/// The warnings a command's reply carries (an insert whose Recent list couldn't be saved, say).
+/// What a command's reply says besides its result: the insert section that opened for the plugin, and its warnings (a
+/// Recent list that couldn't be saved, say).
 fn reply_warnings(v: &Value) -> Vec<String> {
-    v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect()
+    let shown = crate::app::shown_section_text(v).map(|s| format!("({s})"));
+    shown.into_iter().chain(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string))).collect()
 }
 
 /// A result followed by the warnings that came with it, each once: a clean result is announced alone.
-fn with_warnings(mut note: String, warnings: &[String]) -> String {
+pub(crate) fn with_warnings(mut note: String, warnings: &[String]) -> String {
     for w in warnings {
         if !note.contains(w.as_str()) {
             note.push(' ');
@@ -793,7 +798,7 @@ pub(crate) fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
 /// it runs, and says what it found when it ends.
 pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
     let now = app.engine.plugin_scan_status();
-    let before = std::mem::replace(&mut app.plugin_browser.scan, now);
+    let before = std::mem::replace(&mut app.plugin_browser.scan, now.clone());
     if now.running {
         ctx.request_repaint_after(crate::mix_window::SCAN_REFRESH);
     }
@@ -801,11 +806,18 @@ pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
     let b = &mut app.plugin_browser;
     // It may have closed since it was drawn.
     let drawn = std::mem::take(&mut b.drawn) && app.ui.show_plugin_browser;
-    if let Some(result) = now.last.filter(|_| now.finished != before.finished) {
+    // Said in one place: by the Plugin Manager when the scan was started there, else here, else by the Manager.
+    let manager = app.plugin_manager.takes_scan(app.ui.show_plugins, drawn);
+    if let Some(result) = now.last.as_ref().filter(|_| now.finished != before.finished) {
         let said = with_warnings(scan_result(result), &std::mem::take(&mut b.scan_warnings));
         // Read before the live region counts the matches, also when nothing new was found.
-        (b.stale, b.scan_said) = (true, drawn);
-        if drawn {
+        (b.stale, b.scan_said) = (true, drawn && !manager);
+        app.plugin_manager.scan_ended();
+        if manager {
+            b.note.clear();
+            app.plugin_manager.say_scan_result(said.clone());
+            app.ui.status = said;
+        } else if drawn {
             b.note.clone_from(&said);
             app.ui.status = said;
         } else {
@@ -816,13 +828,32 @@ pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.request_repaint();
     } else if now.running && !before.running {
         // Said once: the count that moves is drawn in its place, outside the live region.
-        b.note = crate::mix_window::scanning_text(0, 0);
-        b.scan_progress_said.clone_from(&b.note);
+        let started = crate::mix_window::scanning_text(0, 0);
+        if manager {
+            app.plugin_manager.say_scan_progress(started);
+        } else {
+            b.note = started;
+            b.scan_progress_said.clone_from(&b.note);
+        }
     }
 }
 
 /// A finished scan in words.
-fn scan_result(r: PluginScanResult) -> String {
+fn scan_result(r: &PluginScanResult) -> String {
+    if let Some(why) = &r.reason {
+        return crate::localized_format!("Couldn't load the file: {reason}", reason = why);
+    }
+    if r.mode != ScanMode::New {
+        return if r.incomplete {
+            crate::localized_format!(
+                "The scan stopped early: {count} plugins, {failed} files couldn't be loaded",
+                count = r.scanned,
+                failed = r.failures
+            )
+        } else {
+            crate::localized_format!("Scan finished: {count} plugins, {failed} files couldn't be loaded", count = r.scanned, failed = r.failures)
+        };
+    }
     if r.incomplete {
         crate::localized_format!(
             "The scan stopped early: {count} new or changed plugins found, {failed} files couldn't be loaded",
@@ -1163,6 +1194,8 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         app.plugin_browser.focus.here(ui.ctx());
         ui.ctx().request_repaint();
     }
+    let line = focused_line.map(|i| (line_id(&plugins[lines[i].plugin].id, lines[i].preset.as_deref()), i));
+    let before = std::mem::replace(&mut app.plugin_browser.line_at, line);
     if let Some(i) = want {
         let l = &lines[i];
         asks.push(Ask::Select(l.plugin, l.preset.clone()));
@@ -1172,12 +1205,16 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-list").auto_shrink([false, false]);
     let last = app.plugin_browser.shown.clone();
-    if let Some(i) = want
+    // The line the keyboard goes to, or the one that has it when the list was read again with more or fewer lines above.
+    let moved = focused_line.filter(|_| line.map(|l| l.0) == before.map(|b| b.0) && line != before);
+    let in_view = want.or(moved);
+    if let Some(i) = in_view
         && !last.contains(&i)
     {
-        // The line the keyboard goes to is scrolled away, where `show_rows` wouldn't draw it to take the focus: it
-        // comes in at the edge it was past.
-        let top = if i < last.start { i } else { (i + 1).saturating_sub(last.len().max(1)) };
+        // It is scrolled away, where `show_rows` wouldn't draw it to take or keep the focus: it comes in at the edge it
+        // was past. The room counts, not the lines drawn last: those include the ones cut off at an edge.
+        let room = (ui.available_height() / ROW) as usize;
+        let top = if i < last.start { i } else { (i + 1).saturating_sub(room.max(1)) };
         area = area.vertical_scroll_offset(top as f32 * ROW);
     }
     let mut shown = 0..0;
@@ -1196,6 +1233,8 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             }
             if want == Some(i) {
                 resp.request_focus();
+            }
+            if in_view == Some(i) {
                 resp.scroll_to_me(None);
             }
             let on = Some(i) == selected_at;
@@ -1453,10 +1492,13 @@ fn act(app: &mut SoundApp, ask: Ask) {
             app.plugin_browser.note.clear();
             // Its result is said when it ends ([`follow_scan`]).
             let (result, warnings) = run_noted(app, "plugins.scan", json!({"background": true}));
-            app.plugin_browser.scan_warnings = warnings;
-            if let Err(e) = result {
-                app.plugin_browser.note = crate::localization::error_text(&e);
-                app.ui.status.clone_from(&app.plugin_browser.note);
+            match result {
+                Ok(_) => app.plugin_browser.scan_warnings = warnings,
+                // A refused scan's warnings are said with it, never with the result of another one.
+                Err(e) => {
+                    app.plugin_browser.note = with_warnings(crate::localization::error_text(&e), &warnings);
+                    app.ui.status.clone_from(&app.plugin_browser.note);
+                }
             }
         }
         Ask::Manager => {
@@ -1494,7 +1536,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::RenamePreset(i, from, to) => {
             let Some(p) = plugins.get(i) else { return };
-            let to = soundcraft_engine::io::sanitize_name(&to);
+            let to = crate::panels::preset_name(&to);
             let done =
                 crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("no presets folder").to_string()).and_then(|dir| {
                     let source = crate::panels::preset_file(&dir, &from, true).map_err(|e| e.to_string())?;
