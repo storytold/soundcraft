@@ -113,7 +113,7 @@ pub struct EditLayout {
     pub(super) fingers: super::scroll::Fingers,
     /// What was selected before the press on the timeline that goes on, and whether a pinch takes that press back.
     #[serde(skip)]
-    pub(super) selected_before: Option<(Vec<serde_json::Value>, bool)>,
+    pub(crate) selected_before: Option<(Vec<serde_json::Value>, bool)>,
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,

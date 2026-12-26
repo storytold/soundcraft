@@ -67,7 +67,7 @@ use rulers::{column_titles, draw_rulers, views_button};
 #[cfg(test)]
 use scroll::{FollowFrame, follow_update};
 use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
-pub(crate) use scroll::{leave_room_for_gutters, show_stopped};
+pub(crate) use scroll::{leave_room_for_gutters, show_stopped, undo_pinched_press};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
 #[cfg(test)]
 pub(crate) use tracks::track_menu_item_enabled;
