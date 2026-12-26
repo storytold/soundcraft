@@ -229,6 +229,48 @@ impl SoundApp {
         self.ui.say(status);
     }
 
+    /// What became of the own editor of the plugin in `at`, for a command's reply: a word, and the
+    /// reason when it isn't open for a cause the user didn't choose. In English, as command
+    /// replies are.
+    pub(crate) fn editor_report(&self, at: Slot) -> (&'static str, Option<String>) {
+        let Some(p) = &self.player else { return ("unavailable", Some("there is no audio engine to run the plugin".into())) };
+        let hosted = slot_plugin(self, at).is_some_and(|plugin| soundcraft_mix::is_third_party(&plugin));
+        if self.pending_editors.contains(&at) {
+            // Until then the player may still hold the replaced plugin's editor.
+            return if hosted {
+                ("pending", Some("the audio engine is still taking the last change; ask again in a moment".into()))
+            } else {
+                ("none", Some("the plugin has no editor of its own".into()))
+            };
+        }
+        if p.editor_open(at.0, at.1) {
+            return ("open", None);
+        }
+        let (error, refused) = (p.editor_error(at.0, at.1), p.state_refused(at.0, at.1));
+        // A plugin that turned out to have no view when the user asked for it still holds its settings back.
+        if !p.has_editor(at.0, at.1) && !(refused && error.is_some()) {
+            // The player keeps no record of most built-in plugins, which always load.
+            return if hosted && p.state_generation(at.0, at.1).is_none() {
+                ("unavailable", Some("the plugin is not loaded".into()))
+            } else {
+                ("none", Some("the plugin has no editor of its own".into()))
+            };
+        }
+        // Before a failure: the editor stays shut until the user asks for it, whatever became of the last try.
+        if refused {
+            let mut reason = "the plugin refused its saved settings, and opening its editor could replace them".to_string();
+            if let Some(error) = error {
+                reason.push_str("; it didn't open when asked to: ");
+                reason.push_str(&error);
+            }
+            return ("held", Some(reason));
+        }
+        if let Some(reason) = error {
+            return ("failed", Some(reason));
+        }
+        ("closed", None)
+    }
+
     /// Closes `at`'s plugin window, if open, and sends focus back to the slot it was opened from.
     pub fn close_plugin_window(&mut self, at: Slot) -> bool {
         let open = self.ui.plugin_windows.contains(&at);
@@ -380,7 +422,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
         "window.plugin" => concat!(
             "{track: id|name, slot: 0..|\"a\"..|\"instrument\", keep?: bool} — show the slot's plugin window: in the reusable ",
             "window (replacing what it showed, given as `replaced`), or with keep:true in a kept one; an open window comes to ",
-            "the front. Needs the open window. Reply: {track, slot, window: \"reusable\"|\"kept\", replaced, windows: [{track, slot, window}]}"
+            "the front. Needs the open window. Reply: {track, slot, window: \"reusable\"|\"kept\", replaced, windows: [{track, slot, window}], ",
+            "editor: \"open\"|\"none\" (the plugin has none)|\"failed\"|\"closed\" (the window was already open and its editor isn't: ",
+            "the user closed it, or the plugin was loaded again; close the window and open it again to get it back)|\"pending\" (opens in a moment)|\"held\" ",
+            "(it refused its saved settings)|\"unavailable\" (not loaded), editor_reason: string|null}"
         ),
         "window.plugin_close" => {
             "{track: id|name, slot} — close the slot's plugin window. Needs the open window. Reply: {track, slot, closed: bool, windows}"
@@ -416,6 +461,9 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             }
             let (role, replaced) = app.show_plugin_window(at, keep);
             let mut v = reply(app, at, Some(role));
+            let (editor, reason) = app.editor_report(at);
+            v["editor"] = json!(editor);
+            v["editor_reason"] = json!(reason);
             v["replaced"] = replaced.map_or(Value::Null, |(t, s)| json!({"track": t.0, "slot": slot_value(s)}));
             Ok(v)
         }

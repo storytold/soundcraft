@@ -887,6 +887,11 @@ impl PluginEditor for Vst3Editor {
         self.link.set_aside(aside);
     }
 
+    /// A controller says that it has no view only when asked for one, so this turns false then.
+    fn has_window(&self) -> bool {
+        !self.link.viewless()
+    }
+
     fn service_window(&mut self) {
         self.link.service_window();
     }

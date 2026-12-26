@@ -18,6 +18,7 @@ fn main() {
     let dir = common::fixture_dir();
     let gain = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Gain").expect("fixture").id;
     choice_labels_off_the_main_thread_are_replaced(&gain);
+    a_controller_without_a_view_has_no_window(dir);
     let mut p = soundcraft_vst3_host::instantiate_plugin(&gain).expect("instantiate");
     the_view_is_probed_and_resizes_within_its_constraints(&mut p);
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
@@ -66,6 +67,23 @@ fn main() {
     // Stays last: it shuts the host down, and no plugin starts after that.
     a_plugin_dropped_on_another_thread_goes_on_this_one(&gain);
     println!("editor_main_thread: ok");
+}
+
+/// A plugin says that it has no view only when asked for one. No window opens for it; closing
+/// forgets that so reopening asks again.
+fn a_controller_without_a_view_has_no_window(dir: &std::path::Path) {
+    let synth = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]).into_iter().find(|d| d.name == "Fixture Synth").expect("fixture").id;
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&synth).expect("instantiate");
+    let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
+    assert!(ed.has_window(), "not known yet");
+    assert!(ed.open().is_err());
+    if cfg!(any(target_os = "macos", windows, unix)) {
+        assert!(!ed.has_window(), "the plugin has no view");
+        ed.close();
+        assert!(ed.has_window(), "closing forgets that it had no view");
+        assert!(ed.open().is_err());
+        assert!(!ed.has_window(), "asked again, it still has no view");
+    }
 }
 
 /// The fixture posts to a window its objects share, when it starts and when it stops. None of it may
