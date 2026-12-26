@@ -135,9 +135,11 @@ pub struct Clipboard {
     pub clip_effects: Vec<(String, f64)>,
     /// Markers inside the copied range (starts relative to it), for Paste Special › Merge Markers.
     pub markers: Vec<soundcraft_model::MemoryLocation>,
-    /// Copied track markers that left [`markers`](Self::markers) because their track went away or
-    /// the session changed: Merge Markers reports them as skipped.
+    /// Copied track markers that left [`markers`](Self::markers) for good, because the session
+    /// changed or their track's ID went to another track: Merge Markers reports them as skipped.
     pub dropped_markers: usize,
+    /// Tracks of the copied track markers that are not in the document now. Undo can bring one back.
+    pub gone_tracks: Vec<soundcraft_model::TrackId>,
     /// How far the copied range started after a grid line; Relative Grid pastes keep it.
     pub grid_offset: Samples,
     /// Original insertion point when the clipboard was populated by Cut.
@@ -173,15 +175,33 @@ impl Clipboard {
         let before = self.markers.len();
         self.markers.retain(|m| m.track.is_none());
         self.dropped_markers += before - self.markers.len();
+        self.gone_tracks.clear();
     }
 
-    /// After the document changed from `then` to `now`: drop the copied track markers whose track
-    /// is not in both, since a track made later may reuse the ID of one that left (Undo rewinds the
-    /// ID counter).
-    pub(crate) fn forget_gone_tracks(&mut self, then: &Session, now: &Session) {
-        let before = self.markers.len();
-        self.markers.retain(|m| m.track.is_none_or(|t| then.track(t).is_some() && now.track(t).is_some()));
-        self.dropped_markers += before - self.markers.len();
+    /// After the document changed to `now`, by Undo or Redo (`by_history`) or by a command: keep
+    /// track of which copied markers' tracks are gone. A track that comes back through Undo or Redo
+    /// is the one that left, so its markers can be pasted again. A track that comes back through a
+    /// command was made after the original left and may reuse its ID (Undo rewinds the ID counter),
+    /// so its copied markers are dropped for good.
+    pub(crate) fn forget_gone_tracks(&mut self, now: &Session, by_history: bool) {
+        if self.markers.iter().all(|m| m.track.is_none()) {
+            return;
+        }
+        let tracks: std::collections::BTreeSet<_> = self.markers.iter().filter_map(|m| m.track).collect();
+        for t in tracks {
+            if now.track(t).is_none() {
+                if !self.gone_tracks.contains(&t) {
+                    self.gone_tracks.push(t);
+                }
+            } else if let Some(i) = self.gone_tracks.iter().position(|g| *g == t) {
+                self.gone_tracks.remove(i);
+                if !by_history {
+                    let before = self.markers.len();
+                    self.markers.retain(|m| m.track != Some(t));
+                    self.dropped_markers += before - self.markers.len();
+                }
+            }
+        }
     }
 
     /// Keep a copy of the Auto Rename schemes that the copied clips use, as `s` holds them.
@@ -560,7 +580,7 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
-        self.clipboard.forget_gone_tracks(&cur, &self.doc);
+        self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -575,7 +595,7 @@ impl Engine {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
-        self.clipboard.forget_gone_tracks(&cur, &self.doc);
+        self.clipboard.forget_gone_tracks(&self.doc, true);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -700,7 +720,7 @@ impl Engine {
                 cmd::remember_selection(self, &before);
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.zoom_fit.forget_gone(&before, &self.doc);
-                    self.clipboard.forget_gone_tracks(&before, &self.doc);
+                    self.clipboard.forget_gone_tracks(&self.doc, false);
                 }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     self.push_undo(spec.label, before);
