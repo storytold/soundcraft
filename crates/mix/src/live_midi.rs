@@ -1408,6 +1408,22 @@ mod tests {
     }
 
     #[test]
+    fn a_control_port_plays_only_on_a_track_that_chose_it() {
+        let ports = MidiPorts::default();
+        let control = ports.assign("Oxygen Pro Mini Mackie/HUI");
+        let mut s = soundcraft_model::Session::default();
+        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        // What the keyboard sent there while its controls were used: a high note, and controller 1.
+        let sent = [ev(control, 0x90, 96, 127), ev(control, 0x90, 96, 0), ev(control, 0xB0, 1, 71)];
+        let mut log = Log::default();
+        LiveNotes::default().play(s.track(id).unwrap(), &mut log, &sent, Some(&ports), 512);
+        assert!(log.0.is_empty() && log.1.is_empty(), "{:?} {:?}", log.0, log.1);
+        s.track_mut(id).unwrap().mixer.input = MidiInput { device: Some("Oxygen Pro Mini Mackie/HUI"), channel: None }.route();
+        LiveNotes::default().play(s.track(id).unwrap(), &mut log, &sent, Some(&ports), 512);
+        assert_eq!((log.0, log.1), (vec![(true, 96), (false, 96)], vec![[0xB0, 1, 71]]));
+    }
+
+    #[test]
     fn ports_keep_their_index_and_run_out_gracefully() {
         let p = MidiPorts::default();
         assert_eq!((p.assign("Keys"), p.assign("Pad"), p.assign("Keys")), (0, 1, 0));
