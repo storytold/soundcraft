@@ -5,7 +5,10 @@
 mod details;
 mod list;
 mod overview;
+#[cfg(not(target_arch = "wasm32"))]
+mod places;
 mod reader;
+mod thumbs;
 
 use super::windows::WorkspaceListing;
 use crate::SoundApp;
@@ -19,6 +22,7 @@ use reader::Reader;
 use serde_json::json;
 use soundcraft_engine::{TransportRequest, file_access};
 use std::path::{Path, PathBuf};
+use thumbs::Thumb;
 
 /// The folders that may be read from: an agent's, or `None` for the person, who may read all.
 type Roots = Option<std::sync::Arc<file_access::AutomationRoots>>;
@@ -53,7 +57,10 @@ pub struct WorkspacePanel {
     listed: Option<f64>,
     order: list::Order,
     details: Reader<Details>,
+    thumbs: Reader<Thumb>,
     overview: Overview,
+    #[cfg(not(target_arch = "wasm32"))]
+    places: places::Places,
 }
 
 /// The row that has the keyboard in the current or last frame, for the shortcuts, which run before the list is drawn.
@@ -102,6 +109,7 @@ fn adopt(w: &mut WorkspacePanel) {
     let dir = if w.dir.is_empty() { crate::dialogs::default_dir() } else { w.dir.clone() };
     if wider && could_read(Path::new(&dir)) {
         w.details.hand_over(&w.roots);
+        w.thumbs.hand_over(&w.roots);
         // The rows stay as they are; what was dropped is asked for again.
         w.order = list::Order::default();
         // (a link may lead out of the folder)
@@ -147,6 +155,7 @@ pub(super) fn follow(app: &mut SoundApp) {
         // What is still being read of the folder and the file is given up.
         let w = &mut app.workspace;
         w.details.leave();
+        w.thumbs.leave();
         w.overview.leave();
         (w.order, w.listed) = Default::default();
         (w.focus_list, w.focus_up) = (false, false);
@@ -276,6 +285,8 @@ pub(super) fn line(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// The folder's path and the search field, on the line of the parent-folder button.
 pub(super) fn path_and_search(app: &mut SoundApp, ui: &mut Ui, dir: &str) {
     const SEARCH: f32 = 170.0;
+    #[cfg(not(target_arch = "wasm32"))]
+    places::favorite_button(app, ui, dir);
     let room = (ui.available_width() - SEARCH - ui.spacing().item_spacing.x).max(40.0);
     ui.allocate_ui_with_layout(vec2(room, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_width(room);
@@ -298,21 +309,49 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
         // What is known of its files begins anew, so all of them have to be asked for again.
         app.workspace.order = list::Order::default();
     }
+    app.workspace.thumbs.show(dir, &roots);
     let below = if room_to_play(ui).is_some() { BELOW } else { BELOW + ui.spacing().interact_size.y + ui.spacing().item_spacing.y };
-    if let Some(listing) = &listing {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ui.available_width() >= places::ROOM {
+        // Both columns keep to this height: a separator would take all there is.
+        let height = (ui.available_height() - below).max(60.0);
+        let mut to = None;
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            ui.allocate_ui_with_layout(vec2(places::WIDTH, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_max_width(places::WIDTH);
+                to = places::show(app, ui, dir);
+            });
+            ui.separator();
+            ui.vertical(|ui| files(app, ui, listing.as_ref(), 0.0));
+        });
+        // Only now: the list drawn here is still that of the folder before.
+        if let Some(path) = to {
+            open(app, &path, true);
+        }
+    } else {
+        files(app, ui, listing.as_ref(), below);
+    }
+    #[cfg(target_arch = "wasm32")]
+    files(app, ui, listing.as_ref(), below);
+    let audio = app.workspace.selected.clone().filter(|p| !app.workspace.folder && is_audio(p));
+    waveform(app, ui, audio.as_deref());
+    bar(app, ui, audio.as_deref());
+    ui.label(egui::RichText::new(text("Double-click to import audio/MIDI at the insertion point or open a session.")).small());
+}
+
+/// The list of files, once the folder was read, with room for `below` under it.
+fn files(app: &mut SoundApp, ui: &mut Ui, listing: Option<&WorkspaceListing>, below: f32) {
+    if let Some(listing) = listing {
         // Also when it holds the same files as before: they may have changed.
         if app.workspace.listed.replace(listing.at) != Some(listing.at) {
             app.workspace.details.listed_again();
+            app.workspace.thumbs.listed_again();
         }
         list::show(app, ui, listing, below);
     } else {
         ui.label(egui::RichText::new(text("Reading the folder…")).small());
         ui.add_space((ui.available_height() - below).max(0.0));
     }
-    let audio = app.workspace.selected.clone().filter(|p| !app.workspace.folder && is_audio(p));
-    waveform(app, ui, audio.as_deref());
-    bar(app, ui, audio.as_deref());
-    ui.label(egui::RichText::new(text("Double-click to import audio/MIDI at the insertion point or open a session.")).small());
 }
 
 /// Why the chosen file can't be played now.

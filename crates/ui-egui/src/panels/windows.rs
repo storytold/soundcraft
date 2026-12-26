@@ -392,7 +392,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
     let shown = egui::Window::new(crate::localization::text("Workspace"))
         .id(super::workspace::window_id())
         .open(&mut open)
-        .default_size(vec2(760.0, 480.0))
+        .default_size(vec2(900.0, 500.0))
         .min_width(380.0)
         .show(ctx, |ui| {
             let dir = if app.ui.workspace_dir.is_empty() { crate::dialogs::default_dir() } else { app.ui.workspace_dir.clone() };
@@ -590,6 +590,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
     st.workspace_volume = app.ui.workspace_volume;
+    st.workspace_favorites = app.ui.workspace_favorites.clone();
     st.workspace_loop = app.ui.workspace_loop;
     st.workspace_auto_play = app.ui.workspace_auto_play;
     // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
