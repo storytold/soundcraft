@@ -73,6 +73,8 @@ pub struct MovieInfo {
     pub decodable: bool,
     /// The file also has an audio track.
     pub has_audio: bool,
+    /// How long after the start of the movie its first audio track starts, in seconds.
+    pub audio_start: f64,
     /// QuickTime (`.mov`) rather than ISO MP4 brand.
     pub quicktime: bool,
     /// First picture time when a Matroska track begins after time zero.
@@ -196,6 +198,15 @@ pub(crate) fn check_matroska_sps(nal: &[u8]) -> Result<()> {
         return Err(VideoError::Unsupported("Matroska pictures require 8-bit 4:2:0 H.264 without lossless transform bypass".into()));
     }
     Ok(())
+}
+
+/// When `track` of an MP4 or MOV is first heard or seen, in seconds from the start of the movie: after the empty edits
+/// its edit list begins with, and not before its first sample. `movie_scale` is the movie's ticks per second. What an
+/// edit skips at the head of the media (an encoder's priming) doesn't count.
+fn start_secs(track: &isobmff::Track, movie_scale: u32) -> f64 {
+    let empty: f64 = track.edits.iter().take_while(|e| e.media_time == -1).map(|e| e.segment_duration as f64).sum();
+    let first = track.presentation_pts(0).unwrap_or(0) as f64 / f64::from(track.timescale.max(1));
+    (empty / f64::from(movie_scale.max(1))).max(first)
 }
 
 enum MovieIndex {
@@ -338,6 +349,7 @@ impl Movie {
             codec_detail: detail,
             decodable: !matches!(codec, Codec::Unsupported(_)),
             has_audio,
+            audio_start: mp4.tracks.iter().find(|t| t.kind == TrackKind::Audio).map_or(0.0, |t| start_secs(t, mp4.timescale)),
             quicktime: mp4.is_quicktime,
             first_picture: None,
         };
@@ -428,6 +440,8 @@ impl Movie {
             codec_detail: detail,
             decodable: true,
             has_audio,
+            // Refused above unless it starts with the picture.
+            audio_start: 0.0,
             quicktime: false,
             first_picture: times.first().copied().filter(|&first| first > 0.0),
         };

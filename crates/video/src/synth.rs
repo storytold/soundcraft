@@ -4,7 +4,7 @@
 //! The bundled MP4/MOV and Matroska writers wrap the pictures.
 
 use crate::bitstream::{BitWriter, escape_rbsp};
-use crate::isobmff::{AvcConfig, Brand, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use crate::isobmff::{AvcConfig, Brand, Edit, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use crate::{Result, VideoError};
 use std::io::Cursor;
 
@@ -118,12 +118,18 @@ pub fn frame_color(i: usize) -> [u8; 3] {
 /// H.264 MP4 of `mb_w` × `mb_h` macroblocks, `n` frames at `fps` (integer), an IDR picture every
 /// `gop` frames; `color(frame, mb_x, mb_y)` gives each macroblock's Y'CbCr.
 pub fn h264_mp4_with(n: usize, gop: usize, mb_w: usize, mb_h: usize, fps: u32, color: &dyn Fn(usize, usize, usize) -> [u8; 3]) -> Result<Vec<u8>> {
-    h264_mp4_tracks(n, gop, [mb_w, mb_h], fps, color, &[])
+    h264_mp4_tracks(n, gop, [mb_w, mb_h], fps, color, &[], None)
 }
 
 /// [`h264_mp4`] with a soundtrack: `sound` is its stereo frames, 16-bit at 48 kHz.
 pub fn h264_mp4_with_sound(n: usize, gop: usize, sound: &[[i16; 2]]) -> Result<Vec<u8>> {
-    h264_mp4_tracks(n, gop, [MB_W, MB_H], 24, &|i, _, _| frame_color(i), sound)
+    h264_mp4_tracks(n, gop, [MB_W, MB_H], 24, &|i, _, _| frame_color(i), sound, None)
+}
+
+/// [`h264_mp4_with_sound`] whose sound starts `late_ms` after the picture, and leaves out its first `skipped` frames as
+/// an encoder's priming is.
+pub fn h264_mp4_with_late_sound(n: usize, gop: usize, sound: &[[i16; 2]], late_ms: u32, skipped: u32) -> Result<Vec<u8>> {
+    h264_mp4_tracks(n, gop, [MB_W, MB_H], 24, &|i, _, _| frame_color(i), sound, Some((late_ms, skipped)))
 }
 
 fn h264_mp4_tracks(
@@ -133,6 +139,7 @@ fn h264_mp4_tracks(
     fps: u32,
     color: &dyn Fn(usize, usize, usize) -> [u8; 3],
     sound: &[[i16; 2]],
+    late: Option<(u32, u32)>,
 ) -> Result<Vec<u8>> {
     let (mb_w, mb_h) = (mb_w.clamp(1, 120), mb_h.clamp(1, 68));
     let fps = fps.clamp(1, 240);
@@ -152,7 +159,14 @@ fn h264_mp4_tracks(
     }
     if !sound.is_empty() {
         let pcm = PcmConfig { bits: 16, float: false, big_endian: false, signed: true, channels: 2, sample_rate: 48_000.0 };
-        let a = mw.add_track(TrackConfig::new(SampleEntry::pcm(pcm), 48_000)).map_err(err)?;
+        let mut track = TrackConfig::new(SampleEntry::pcm(pcm), 48_000);
+        if let Some((late_ms, skipped)) = late {
+            // Lengths in the movie's own scale, a thousandth of a second.
+            let heard = (sound.len() as u64).saturating_sub(u64::from(skipped)) / 48;
+            let edit = |segment_duration, media_time| Edit { segment_duration, media_time, media_rate: 0x1_0000 };
+            track.edits = vec![edit(u64::from(late_ms), -1), edit(heard, i64::from(skipped))];
+        }
+        let a = mw.add_track(track).map_err(err)?;
         let bytes: Vec<u8> = sound.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
         mw.write_sample(a, WriteSample { data: &bytes, duration: 0, composition_offset: 0, is_sync: true }).map_err(err)?;
     }
