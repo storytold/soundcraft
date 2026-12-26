@@ -28,6 +28,7 @@ pub(crate) mod impulse;
 mod impulse_library;
 mod insert_sections;
 mod instrument;
+mod merge_strip;
 mod midi;
 pub(crate) mod midi_clipboard;
 mod midi_overlaps;
@@ -98,7 +99,7 @@ mod panic_probe {
 pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip::elastic_ratio;
 pub use clip_more::is_looped;
-pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
+pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick};
 pub use file::bounce_job;
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
@@ -111,7 +112,7 @@ pub use midi::{
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
 
 pub(crate) use edit::remember_selection;
-pub(crate) use mix::current_value;
+pub(crate) use mix::{LinkedMoves, current_value};
 pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;

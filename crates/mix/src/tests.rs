@@ -5131,6 +5131,51 @@ fn a_fader_move_between_blocks_ramps_across_the_next_block() {
     assert!(out[0].iter().all(|x| (x - quiet).abs() < 1e-5));
 }
 
+/// While a fader's ride is written, the level that its lane ends on moves with the fader.
+#[test]
+fn a_ride_that_is_being_written_ramps_like_the_fader() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let mut mixer = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    set_level(&mut s, t, true, 0.0);
+    mixer.render(&s, 0, 512, &mut out);
+    let unity = out[0][511];
+    s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(512, -12.0);
+    mixer.render(&s, 512, 512, &mut out);
+    assert!((out[0][0] - unity).abs() < 1e-5, "{} from {unity}", out[0][0]);
+    assert!((out[0][511] - unity * db_to_gain(-12.0)).abs() < 1e-5, "{}", out[0][511]);
+}
+
+/// A ride starts over a curve that still moves: the level goes on from the curve to the ride, on a track and under a VCA
+/// Master. A curve that comes to its end by itself plays as it is drawn.
+#[test]
+fn the_first_block_of_a_ride_goes_on_from_the_curve_it_replaces() {
+    let curve = |points: &[(i64, f32)]| points.iter().map(|&(at, value)| soundcraft_model::AutomationPoint { at, value }).collect::<Vec<_>>();
+    for vca in [false, true] {
+        let (mut s, member, fader) = session_under(TrackKind::Vca);
+        let on = if vca { fader } else { member };
+        let mut out = vec![vec![0.0; 512]; 2];
+        MixEngine::new(48_000.0, 512).render(&s, 0, 512, &mut out);
+        let unity = out[0][511];
+        let is = |heard: f32, db: f32| assert!((heard - unity * db_to_gain(db)).abs() < 1e-5, "VCA {vca}: {heard}, not at {db} dB");
+        // 0.01 dB a sample.
+        s.track_mut(on).unwrap().lane_mut(&AutoParam::Volume).points = curve(&[(0, 0.0), (1100, -11.0)]);
+        let mut mixer = MixEngine::new(48_000.0, 512);
+        for start in [0, 512, 1024] {
+            mixer.render(&s, start, 512, &mut out);
+            is(out[0][0], -0.01 * start as f32);
+            is(out[0][511], (-0.01 * (start + 511) as f32).max(-11.0));
+        }
+        let mut mixer = MixEngine::new(48_000.0, 512);
+        mixer.render(&s, 0, 512, &mut out);
+        s.track_mut(on).unwrap().lane_mut(&AutoParam::Volume).points = curve(&[(0, 0.0), (500, -30.0)]);
+        mixer.adopt(Vec::new()); // The player hands every edit over like this, and the mixer syncs to it.
+        mixer.render(&s, 512, 512, &mut out);
+        is(out[0][0], -5.12);
+        is(out[0][511], -30.0);
+    }
+}
+
 /// A steady track under another fader at 0 dB: the Master, or the track's VCA Master.
 fn session_under(kind: TrackKind) -> (Session, TrackId, TrackId) {
     let (mut s, member) = session_with_dc(0.5, 4800);
@@ -7248,6 +7293,46 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((rear - front).abs() < 0.01, "rear {rear} front {front}");
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
+}
+
+/// A plugin that left the session's value by itself (its own window) gets it again when asked, and
+/// only that value: resending others can disturb what sounds.
+#[test]
+fn a_value_is_sent_again_on_request_only() {
+    #[derive(Clone, Default)]
+    struct Sets(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Plugin for Sets {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            soundcraft_dsp::plugin_info("gain").unwrap()
+        }
+        fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, id: &str, _: f32) -> bool {
+            self.0.lock().unwrap().push(id.to_string());
+            true
+        }
+        fn param(&self, _: &str) -> Option<f32> {
+            None
+        }
+        fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+    }
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut ins = Insert::new("clap:test.sets");
+    ins.params.extend([("a".to_string(), 1.0), ("b".to_string(), 2.0)]);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    let sets = Sets::default();
+    let mut eng = MixEngine::new(48_000.0, 256);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.sets".into(), ch: 1, plugin: Box::new(sets.clone()) }]);
+    let mut out = vec![vec![0.0; 256]; 2];
+    eng.render(&s, 0, 256, &mut out);
+    sets.0.lock().unwrap().clear();
+    eng.render(&s, 256, 256, &mut out);
+    assert!(sets.0.lock().unwrap().is_empty());
+    eng.resend_param(&s, t, 0, "b");
+    eng.render(&s, 512, 256, &mut out);
+    assert_eq!(*sets.0.lock().unwrap(), ["b"]);
 }
 
 /// The bytes of another plugin's state can look like the two parts of a VST3 state.

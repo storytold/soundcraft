@@ -18,7 +18,10 @@ fn two_sessions(dir: &std::path::Path) -> (SoundApp, [String; 2]) {
     two_sessions_with(dir, |e, gain| {
         e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
         e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
-        e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(gain))})).unwrap();
+        // Its Gain parameter with it, as in a saved session: once it plays, the plugin gets the parameters stored beside
+        // its state, and the default there would replace the gain of the state.
+        let state = json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(gain)), "params": {"7": gain}});
+        e.execute("mix.insert_state", &state).unwrap();
     })
 }
 

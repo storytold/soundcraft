@@ -8561,6 +8561,75 @@ fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
     assert!(announced(&h, &status), "and the live region speaks it");
 }
 
+/// A stereo track with a clip of a stereo file, above an empty mono track.
+fn width_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId) {
+    use soundcraft_model::ChannelFormat;
+    let mut s = Session::default();
+    let wide = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Wide"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Narrow"));
+    let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 480_000]; 2] };
+    let src = soundcraft_engine::io::add_source(&mut s, "Door", buf, None, soundcraft_model::FileFormat::Wav);
+    let clip = s.new_clip_id();
+    ops::place_clip(&mut s, wide, Clip::audio(clip, "Door", src, 0, 0, 480_000));
+    let mut e = soundcraft_engine::Engine::new(s);
+    e.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+    (harness_with(e), clip)
+}
+
+/// #3302: the drag shows no landing and the drop says which widths don't match, also in Spot mode, before it asks where.
+#[test]
+fn a_stereo_clip_dragged_over_a_mono_track_does_not_land() {
+    for mode in ["slip", "spot"] {
+        let (mut h, clip) = width_harness(mode);
+        let from = pos2(timeline(&h).min.x + 60.0, row(&h, 0).center().y);
+        let to = pos2(from.x + 80.0, row(&h, 1).center().y);
+        let (before, steps) = (h.state().engine.session().tracks.clone(), h.state().engine.undo_history().len());
+        hold_drag(&mut h, from, to);
+        let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+        assert_eq!(super::drag::ghost_landings(drag).count(), 0, "{mode}: no ghost of {clip:?}");
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::NotAllowed, "{mode}");
+        h.drop_at(to);
+        h.step();
+        assert!(h.state().dialogs.open.is_none(), "{mode}: nothing is asked");
+        assert_eq!(h.state().engine.session().tracks, before, "{mode}");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "{mode}");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("2 channels on the 1-channel track Narrow"), "{mode}: {status}");
+        assert!(announced(&h, &status), "{mode}: and the live region speaks it");
+    }
+}
+
+/// #3302: the same for a file from the Clip List. The lane is outlined only where the file can land.
+#[test]
+fn a_stereo_file_dragged_from_the_clip_list_lands_only_where_it_fits() {
+    for mode in ["slip", "spot"] {
+        let (mut h, _) = width_harness(mode);
+        let is_file = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().is_some_and(|l| l == "Door (2ch)");
+        let from = h.get_all_by_role(Role::ListBoxOption).find(is_file).expect("the file's row").rect().center();
+        let outlined = |h: &Harness<SoundApp>, i: usize| {
+            let lane = Stroke::new(2.0, Tokens::current().accent);
+            h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r) if r.stroke == lane && row(h, i).contains(r.rect.center())))
+        };
+        let over = |h: &Harness<SoundApp>, i: usize| pos2(timeline(h).min.x + 60.0, row(h, i).center().y);
+        let (wide, narrow) = (over(&h, 0), over(&h, 1));
+        hold_drag(&mut h, from, wide);
+        assert!(outlined(&h, 0), "{mode}: the stereo track takes it");
+        h.hover_at(narrow);
+        h.step();
+        assert!(!outlined(&h, 1), "{mode}: the mono track doesn't");
+        let steps = h.state().engine.undo_history().len();
+        h.drop_at(narrow);
+        h.step();
+        assert!(h.state().dialogs.open.is_none(), "{mode}: nothing is asked");
+        assert!(h.state().engine.session().tracks[1].clips().is_empty(), "{mode}");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "{mode}");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("2 channels on the 1-channel track Narrow"), "{mode}: {status}");
+        assert!(announced(&h, &status), "{mode}: and the live region speaks it");
+    }
+}
+
 #[test]
 fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
     let (mut h, a, _) = move_harness("spot");

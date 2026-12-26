@@ -1,6 +1,6 @@
 use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
 use super::clips::fade_control_position;
-use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, spot_or_run};
+use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
 use super::layout::{sample_at, x_of};
 use super::{
@@ -153,12 +153,19 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
         && let Some(p) = ui.ctx().pointer_interact_pos()
     {
-        let s = app.engine.session();
-        let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
-        let spot = Spot::source(s, soundcraft_model::SourceId(src.0), track.id, at);
-        spot_or_run(app, spot);
+        let (s, source) = (app.engine.session(), soundcraft_model::SourceId(src.0));
+        if let Some(why) = ops::source_refusal(s, source, track.id) {
+            refuse_drop(app, crate::localization::error_text(&why));
+        } else {
+            let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
+            let spot = Spot::source(s, source, track.id, at);
+            spot_or_run(app, spot);
+        }
     }
-    if resp.dnd_hover_payload::<crate::DragSource>().is_some() {
+    // Outlined only where the file can land.
+    if let Some(src) = resp.dnd_hover_payload::<crate::DragSource>()
+        && ops::source_refusal(app.engine.session(), soundcraft_model::SourceId(src.0), track.id).is_none()
+    {
         ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
     }
     // Audio files dropped from outside onto an instrument track load its sampler.

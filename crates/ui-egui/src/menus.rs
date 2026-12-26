@@ -197,6 +197,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.scroll_to",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
@@ -1085,6 +1086,20 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
 }
 
+/// Asks the Edit and Mix windows to bring `track` into view. A window only takes a request it has a row or strip
+/// for: a track it can't show (a hidden one, one in a closed folder, a video track in the Mix) must not replace the
+/// request that window still has waiting.
+fn request_scroll_into_view(app: &mut SoundApp, track: TrackId) {
+    let s = app.engine.session();
+    let (edit, mix) = s.track(track).map_or((false, false), |t| (s.track_shown(t), crate::mix_window::in_mix(s, t)));
+    if edit {
+        app.edit_scroll_into_view = Some(track);
+    }
+    if mix {
+        app.mix_scroll_into_view = Some(track);
+    }
+}
+
 /// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset is in range.
 fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
     crate::docking::validate(&ns.docking)?;
@@ -1387,8 +1402,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             {
                 return Some(Err(e.to_string()));
             }
-            app.edit_scroll_into_view = Some(track);
-            app.mix_scroll_into_view = Some(track);
+            request_scroll_into_view(app, track);
             json!({"track": track.0})
         }
         "view.mix_find" | "view.mix_spill" => return Some(crate::mix_window::find_command(app, id, p)),

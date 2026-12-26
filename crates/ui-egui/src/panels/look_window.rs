@@ -357,7 +357,12 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32, alpha: egui::color
         } else {
             egui::color_picker::show_color_at(ui.painter(), *color, rect.shrink(1.0));
         }
-        ui.painter().rect_stroke(rect, visuals.corner_radius, Stroke::new(1.0, visuals.bg_fill), StrokeKind::Inside);
+        let edge = if open || swatch.has_focus() {
+            crate::theme::focus_edge(!ui.visuals().dark_mode)
+        } else {
+            Stroke::new(1.0, crate::theme::control_edge(ui.visuals()))
+        };
+        ui.painter().rect_stroke(rect, visuals.corner_radius, edge, StrokeKind::Inside);
     }
     let opened_at = popup.with("opened_at");
     let anchor = if open { ui.data(|d| d.get_temp::<Rect>(opened_at)) } else { None }.unwrap_or(rect);
@@ -393,7 +398,8 @@ fn set(app: &mut SoundApp, ctx: &egui::Context, mode: Mode, token: ColorToken, c
 fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     let language = app.ui.language;
     let mut scale = app.extra.ui_scale;
-    let slider = ui.add(
+    let slider = crate::widgets::add_slider(
+        ui,
         egui::Slider::new(&mut scale, 0.75..=1.5).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)).text(text("Interface scale")),
     );
     if slider.changed() {
@@ -646,6 +652,41 @@ mod tests {
         h.run_steps(3);
         set_text(&mut h, "#3a3a3c");
         assert!(h.get_by_label("Text, hex color").is_focused(), "the warning must not take the focus from the field");
+    }
+
+    /// A swatch in the panel's own colour, which only its outline shows, at rest and with the keyboard on it.
+    #[test]
+    fn a_swatch_stands_out_from_a_panel_of_its_own_color_and_shows_the_focus() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        for light in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, light);
+            let panel = Tokens::current().panel_bg;
+            let edge = |focus: bool| {
+                let mut edge = None;
+                for _ in 0..2 {
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let swatch = color_swatch(ui, &mut panel.clone(), egui::color_picker::Alpha::Opaque);
+                        if focus {
+                            swatch.request_focus();
+                        }
+                    });
+                    out.textures_delta.clear();
+                    edge = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.stroke.color.a() > 0 => Some(r.stroke.color),
+                        _ => None,
+                    });
+                }
+                edge.expect("the swatch's outline")
+            };
+            let (rest, focused) = (edge(false), edge(true));
+            for (state, color) in [("at rest", rest), ("focused", focused)] {
+                let ratio = crate::theme::contrast_ratio(color, panel);
+                assert!(ratio >= 3.0, "{state}, light {light}: {ratio:.2}");
+            }
+            assert_ne!(rest, focused, "light {light}: the focus must show");
+        }
     }
 
     #[test]
