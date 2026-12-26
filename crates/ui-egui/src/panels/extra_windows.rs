@@ -132,7 +132,11 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(380.0, 440.0))
         .resizable(true)
         .show(ctx, |ui| {
-            ui.label(egui::RichText::new(crate::localized_format!("Main output: {}", fmt.label())).font(regular(11.0)).color(t.text));
+            ui.label(
+                egui::RichText::new(crate::localized_format!("Main output: {}", crate::localization::text(fmt.label())))
+                    .font(regular(11.0))
+                    .color(t.text),
+            );
             let side = ui.available_width().min(360.0);
             let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
             let p = ui.painter_at(r);

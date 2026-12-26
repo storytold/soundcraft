@@ -40,7 +40,10 @@ impl Row {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         let id = v["id"].as_str()?.to_string();
         let (name, vendor, category) = (s("name"), s("vendor"), s("category"));
-        let haystack = format!("{name}\n{vendor}\n{}", category_label(&category)).to_lowercase();
+        // Our own plugins are listed in the interface's language, and found by either name.
+        let shown = if soundcraft_mix::is_third_party(&id) { name.clone() } else { crate::localization::text(&name).to_string() };
+        let haystack = format!("{name}\n{shown}\n{vendor}\n{}", category_label(&category)).to_lowercase();
+        let name = shown;
         Some(Self {
             id,
             name,
@@ -198,7 +201,7 @@ pub struct PluginManager {
     /// Plugins this window has listed as new since it opened (at the opening read, or found new by a later one): they
     /// keep the marker while it stays open, though they are marked seen.
     new_here: BTreeSet<String>,
-    stale: bool,
+    pub(crate) stale: bool,
     /// Mark the new plugins seen after the next read.
     opening: bool,
     /// Put the keyboard in the search field when the window is next drawn.

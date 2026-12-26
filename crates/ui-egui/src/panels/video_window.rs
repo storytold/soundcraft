@@ -44,7 +44,7 @@ fn video_status_text(app: &SoundApp, pic: Option<&(MovieKey, Result<String, Stri
         Some((k, ..)) => match app.video.info(*k) {
             Some(Ok(i)) => format!("{}x{}  {:.3} fps  {}", i.width, i.height, i.frame_rate, i.codec_detail),
             Some(Err(e)) => e.clone(),
-            None => "opening…".into(),
+            None => crate::localization::text("opening…").into(),
         },
         None => String::new(),
     }

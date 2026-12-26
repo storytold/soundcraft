@@ -16,6 +16,7 @@ This page describes the mechanism. For the Chinese catalog itself see
 |---|---|---|---|
 | English (source) | `en` | — (the strings live in the code) | fallback for every catalog |
 | 简体中文 — Simplified Chinese | `zh-Hans` | [`crates/ui-egui/locales/zh-Hans/mod.rs`](../crates/ui-egui/locales/zh-Hans/mod.rs) | generated from [`zh-hans.tsv`](../crates/ui-egui/src/i18n/zh-hans.tsv) |
+| Français — French | `fr` | [`crates/ui-egui/locales/fr/mod.rs`](../crates/ui-egui/locales/fr/mod.rs) | hand-written; the words of the shared craft-ui components are in [`framework.tsv`](../crates/ui-egui/locales/fr/framework.tsv). A new string needs its French text: `every_interface_string_is_in_french` fails without it |
 | Português (Brasil) — Portuguese (Brazil) | `pt-BR` | [`crates/ui-egui/locales/pt-BR/mod.rs`](../crates/ui-egui/locales/pt-BR/mod.rs) | hand-written |
 
 The registry is the `Language` enum in
@@ -124,3 +125,18 @@ The org keeps shared translations in `craft-i18n` and reads them through an opti
 build input. SoundCraft has not cut over (roadmap stage 3d): like pt-BR, this catalog lives in the
 repository, and its TSV is the pre-cutover file the sync script consumes, so a later migration only
 moves data.
+
+## French wording
+
+French keeps the words French Pro Tools users work with: piste, départ, armement, emplacements mémoire, liste des
+clips, bounce, playlist, preset, and the edit modes Shuffle, Slip, Spot and Grille. The names of features another
+company brands are replaced with what the feature does:
+
+| English source | French |
+|---|---|
+| AudioSuite | Traitement audio |
+| Elastic Audio / Elastic Properties | Audio élastique / Propriétés élastiques |
+| Beat Detective | Analyse rythmique |
+| TrackPunch / QuickPunch / DestructivePunch | Punch de piste / Punch rapide / Punch destructif |
+| HEAT | Saturation analogique |
+| D-Verb, Maxim, Vari-Fi, Lo-Fi, Sci-Fi, Recti-Fi… | the name of our own processor, in French |

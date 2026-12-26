@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use craft_host::target::ShellInfo;
 use craft_host::{AppInfo, Host};
+use craft_i18n::I18n;
 use craft_keymap::{Chord, Key, Mods, Overrides};
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
 use craft_ui::runtime::commands::{CommandInput, CommandSet, NavCommand, QuitCommand};
@@ -25,6 +26,7 @@ use craft_ui::shell::embed::{self, CloseDecision};
 use craft_window::system::WindowSystem;
 
 use crate::SoundApp;
+use crate::localization::Language;
 
 /// Each pass of the root window, first in `App::ui`: hands the runtime the native window it answers the hit test of
 /// (Windows) and fits the window to its monitor once.
@@ -69,13 +71,18 @@ pub fn install_headless(ctx: &egui::Context) {
     }
 }
 
-/// Who SoundCraft is to the framework's dialogs (the update dialogs show its name and icon).
-pub(crate) fn host() -> Arc<Host> {
-    Arc::new(
-        Host::builder(AppInfo { id: "soundcraft", name: "Orion-Studio", version: env!("CARGO_PKG_VERSION") })
-            .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png"))
-            .build(),
-    )
+/// Who SoundCraft is to the framework's dialogs (the update dialogs show its name and icon), with the words of its
+/// components in the interface's language where there is a catalog for them.
+pub(crate) fn host(language: Language) -> Arc<Host> {
+    let builder = Host::builder(AppInfo { id: "soundcraft", name: "Orion-Studio", version: env!("CARGO_PKG_VERSION") })
+        .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png"));
+    let Some(catalog) = language.framework_catalog() else { return Arc::new(builder.build()) };
+    let (words, problems) = I18n::from_owned([(language.id().to_owned(), String::new(), catalog.to_owned())], &[language.id()]);
+    for problem in problems {
+        log::warn!("{problem}");
+    }
+    let Some(lang) = words.from_code(language.id()) else { return Arc::new(builder.build()) };
+    Arc::new(builder.i18n(Arc::new(words)).lang(lang).build())
 }
 
 /// The runtime's default keys SoundCraft's own shortcuts use: F6 and Shift+F6 move between panes by default, and F6
@@ -142,6 +149,12 @@ impl SoundApp {
     /// (keys stay SoundCraft's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
     /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
     fn frame_input(&mut self, _output: FrameOutput, mac: bool, light: bool) -> FrameInput {
+        if self.framework_language != self.ui.language {
+            self.framework_language = self.ui.language;
+            self.framework_host = host(self.ui.language);
+            // Their lists hold the names of our own plugins as they are shown.
+            (self.plugin_manager.stale, self.plugin_browser.stale) = (true, true);
+        }
         let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
         // take SoundCraft's own theme, so they draw with its colours in both modes.

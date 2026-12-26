@@ -85,15 +85,20 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 
+/// `text`, a name of the plugin `info`, in the interface's language when the plugin is one of ours.
+pub(crate) fn built_in_text(info: &soundcraft_dsp::PluginInfo, text: &'static str) -> &'static str {
+    if soundcraft_mix::is_third_party(info.id) { text } else { crate::localization::text(text) }
+}
+
 /// What the slot of `plugin` shows, and in which colour: its short name, or its id, dimmed, when it isn't installed here.
 pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> (&str, Color32) {
     let t = Tokens::current();
-    plugin_info(&plugin.plugin).map_or((plugin.plugin.as_str(), t.text_dim), |info| (info.short_name, t.text))
+    plugin_info(&plugin.plugin).map_or((plugin.plugin.as_str(), t.text_dim), |info| (built_in_text(info, info.short_name), t.text))
 }
 
 /// The whole name of `plugin`, for a hover text: its id when it isn't installed here.
 pub(crate) fn full_name(plugin: &soundcraft_model::Insert) -> &str {
-    plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| info.name)
+    plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| built_in_text(info, info.name))
 }
 
 /// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for

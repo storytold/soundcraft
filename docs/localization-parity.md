@@ -5,7 +5,7 @@
 SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
 Simplified Chinese and Finnish. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR, and the
 Finnish catalog covers most of them (missing strings show in English);
-the French catalog is partial (missing strings show in English). The pt-BR and zh-Hans catalogs
+the French catalog covers every fixed UI string, which `every_interface_string_is_in_french` checks. The pt-BR and zh-Hans catalogs
 cover all fixed UI strings found in the current source: command labels, menus, Appearance,
 About/Credits, Audio Health, Playback Engine, System Usage, Workspace, plugin parameter and display
 names, dialogs and buttons, tooltips (including those localized inside buttons and toggles),
@@ -22,8 +22,7 @@ a native-speaker pass). Remaining ≈ 55–90 h: RTL layout and complex-script s
 neither: ≈ 25–40 h, or ship Arabic/Hindi menus-only), the remaining catalogs (≈ 3–5 h of agent
 translation each), the Japanese/Korean font faces, and native-speaker review (human).
 
-Open work: completing the French catalog (rows also kept in storytold/craft-i18n for
-when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue #67 (Ukrainian).
+Open work: PR #141 (bundled multilingual font fallbacks), issue #67 (Ukrainian).
 
 | Language | Code | UI strings translated | Dialogs / tooltips / help | Script support | Native review | Status | Est. to full (h) | In Pro Tools |
 |---|---|---|---|---|---|---|---:|---|
@@ -32,7 +31,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | Spanish | es | ✅ 100 % of fixed UI strings (1,960) and engine errors (254), as pt-BR; catalog and menu-coverage tests pass | 🟡 partial | Latin ✅ | yes (es-ES, sound engineer; terminology reviewed) | full | 0–2 | ✅ |
 | Hindi | hi | 0 (0 %) | ❌ | ❌ no Devanagari font or shaping | no | none | 8–15 | ❌ |
 | Arabic | ar | 0 (0 %) | ❌ | ❌ no RTL layout, no shaping | no | none | 15–25 | ❌ |
-| French | fr | 🟡 1,368 of ~2,210 catalog strings (≈ 62 %); engine errors not yet translated | 🟡 partial | Latin ✅ | no | partial | 1–3 | ✅ |
+| French | fr | ✅ 100 % of fixed UI strings and menu labels, the shared craft-ui components and the common engine errors; a test keeps it complete | ✅ | Latin ✅ | no | **full** | 0–4 (native review) | ✅ |
 | Portuguese (Brazil) | pt-BR | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages and engine errors; catalog tests pass | 🟡 partial | Latin ✅ | no (native review pending) | full | 0–4 | ❌ |
 | Indonesian | id | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ❌ |
 | Japanese | ja | 0 (0 %) | ❌ | 🟡 Han fallback draws Japanese kanji, no kana face and no IME testing | no | none | 6–10 | ✅ |
@@ -74,6 +73,7 @@ since the Han list is Simplified-first.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-26 | minor | French catalog completed: interface strings, plug-in names and values, common engine errors, and the shared craft-ui components (`locales/fr/framework.tsv`). Trade words follow common French Pro Tools usage; names another product owns get a descriptive French one |
 | 2026-12-03 | minor | The Han fallback leads with the unambiguously Simplified macOS faces: Hiragino Sans GB first, PingFang next, and STHeiti read at its Heiti SC face (index 1, not the Traditional Heiti TC at 0), so macOS draws Simplified Chinese shapes |
 | 2026-11-29 | minor | Added a Finnish (`fi`) catalog for most of the fixed UI strings and engine error templates; it joins the catalog tests (parse, unique keys, placeholders) and the missing-string reports |
 | 2026-11-27 | minor | Completed the Spanish catalog (all fixed UI strings and engine errors) with a native-speaker terminology review; Spanish menu-coverage test; the path prompt's `File path` and `Folder path` fields are translated apart from the Auto Pan `Path` parameter |

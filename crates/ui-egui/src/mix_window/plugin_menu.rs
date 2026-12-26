@@ -1,5 +1,5 @@
 use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
-use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, json, pos2, vec2};
+use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, built_in_text, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
 /// Bypass, removal, moving and copying, and the plugins by category and format. On an instrument
@@ -54,7 +54,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         ui.menu_button(crate::localization::text("Instruments"), |ui| {
             let mut picked = None;
             for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden(p.id)) {
-                if ui.button(p.name).clicked() {
+                if ui.button(built_in_text(p, p.name)).clicked() {
                     picked = Some(p.id.to_string());
                 }
             }
@@ -73,9 +73,9 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         }
     }
     for c in cats {
-        ui.menu_button(format!("{c:?}"), |ui| {
+        ui.menu_button(crate::localization::text(&format!("{c:?}")).to_owned(), |ui| {
             for p in soundcraft_dsp::plugins().iter().filter(|p| p.category == c && !p.is_instrument && !marks.hidden(p.id)) {
-                if ui.button(p.name).clicked() {
+                if ui.button(built_in_text(p, p.name)).clicked() {
                     pick_insert(app, ui, id, slot, p.id);
                 }
             }
@@ -244,8 +244,11 @@ impl MenuMarks {
 /// heading; returns the one picked.
 fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String> {
     let wanted = |id: &str, instrument: bool| instrument == instruments && marks.favorite(id) && !marks.hidden(id);
-    let mut list: Vec<(String, String)> =
-        soundcraft_dsp::plugins().iter().filter(|p| wanted(p.id, p.is_instrument)).map(|p| (p.id.to_string(), p.name.to_string())).collect();
+    let mut list: Vec<(String, String)> = soundcraft_dsp::plugins()
+        .iter()
+        .filter(|p| wanted(p.id, p.is_instrument))
+        .map(|p| (p.id.to_string(), built_in_text(p, p.name).to_string()))
+        .collect();
     list.extend(marks.hosted().filter(|d| wanted(&d.id, d.instrument)).map(|d| (d.id.clone(), d.full_name())));
     if list.is_empty() {
         return None;
@@ -330,7 +333,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
     let current = app.engine.session().track(id).and_then(|t| t.instrument.clone());
     if let Some(info) = current.as_ref().and_then(|i| plugin_info(&i.plugin)) {
-        ui.label(egui::RichText::new(info.name).strong());
+        ui.label(egui::RichText::new(built_in_text(info, info.name)).strong());
         if current.as_ref().is_some_and(|i| !soundcraft_mix::is_third_party(&i.plugin))
             && ui.button(crate::localization::text("Edit Parameters…")).clicked()
         {
@@ -362,7 +365,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let mut picked = favorites(ui, &marks, true);
     ui.menu_button(crate::localization::text("Built-in"), |ui| {
         for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden(p.id)) {
-            if ui.button(p.name).clicked() {
+            if ui.button(built_in_text(p, p.name)).clicked() {
                 picked = Some(p.id.to_string());
             }
         }
@@ -457,7 +460,7 @@ pub(crate) fn pick_held(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &s
 pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     if let Some(kept) = keep_held(app, id, slot, plugin) {
-        let name = plugin_info(plugin).map_or(plugin, |p| p.name);
+        let name = plugin_info(plugin).map_or(plugin, |p| built_in_text(p, p.name));
         let track = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
         app.ui.status = crate::plugin_browser::kept_note(&kept, name, &track, slot);
     } else if let Err(e) = app.run("mix.instrument", json!({"track": id.0, "plugin": plugin})) {
@@ -531,7 +534,7 @@ fn insert_summary(r: &serde_json::Value) -> String {
     let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
     let (inserted, skipped) = (list("inserted").len(), list("skipped"));
     let id = r["plugin"].as_str().unwrap_or_default();
-    let plugin = plugin_info(id).map_or(id, |p| p.name);
+    let plugin = plugin_info(id).map_or(id, |p| built_in_text(p, p.name));
     let head = if inserted == 1 {
         crate::localized_format!("Inserted {plugin} on 1 track", plugin = plugin)
     } else {
@@ -576,9 +579,12 @@ struct SearchSide<'a> {
 
 impl<'a> SearchSide<'a> {
     fn matches(search: &MenuSearch, instruments: bool, marks: &'a MenuMarks) -> Self {
-        let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
-            soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
-        built_in.sort_by_cached_key(|p| p.name.to_lowercase());
+        let mut built_in: Vec<&soundcraft_dsp::PluginInfo> = soundcraft_dsp::plugins()
+            .iter()
+            .copied()
+            .filter(|p| p.is_instrument == instruments && (search.matches(p.name) || search.matches(built_in_text(p, p.name))))
+            .collect();
+        built_in.sort_by_cached_key(|p| built_in_text(p, p.name).to_lowercase());
         marks.arrange(&mut built_in, |p| p.id, true);
         // Matched on the menu's own lists, borrowed: nothing is copied but the matches' references.
         let mut hosted: Vec<&Hosted> =
@@ -659,7 +665,7 @@ fn plugin_search_kinds(
         let side = side(row.instruments);
         if row.own {
             let p = side.built_in[row.index];
-            menu_row(ui, highlighted, &marks.label(p.id, &mark(p.name, row.instruments)))
+            menu_row(ui, highlighted, &marks.label(p.id, &mark(built_in_text(p, p.name), row.instruments)))
         } else {
             let p = side.hosted[row.index];
             menu_row(ui, highlighted, &marks.label(&p.id, &p.full_name_as(&mark(&p.name, row.instruments))))

@@ -1,0 +1,382 @@
+# French words of the shared craft-ui components: context, English, French, separated by tabs.
+	(cycles)	(alterne)
+	0 picks a free port; AI apps find it by themselves	0 choisit un port libre ; les applications d'IA le trouvent d'elles-mêmes
+	A command can have at most {n} shortcuts	Une commande peut avoir au plus {n} raccourcis
+	A number between {low} and {high} is required. Closest value inserted.	Un nombre entre {low} et {high} est requis. La valeur la plus proche a été insérée.
+	A value between {low} and {high} is required. Closest value inserted.	Une valeur entre {low} et {high} est requise. La valeur la plus proche a été insérée.
+	AI apps such as Claude can open, edit and save documents in this window while ArtCraft Launcher › Settings › AI agents › Let AI agents use Craft apps is on. Only programs on this computer can connect.	Les applications d'IA comme Claude peuvent ouvrir, modifier et enregistrer des documents dans cette fenêtre tant que l'option correspondante est activée dans ArtCraft Launcher. Seuls les programmes de cet ordinateur peuvent se connecter.
+	Accept	Accepter
+	Accept and Go to Conflict	Accepter et aller au conflit
+	Actions	Actions
+	Add	Ajouter
+	Add a shortcut to {label}	Ajouter un raccourci à {label}
+	Add to Swatches	Ajouter au nuancier
+	Agents can connect on 127.0.0.1:{port}.	Les agents peuvent se connecter sur 127.0.0.1:{port}.
+	Agents can't connect: Allow Agent Control is off in the preferences file.	Les agents ne peuvent pas se connecter : le contrôle par les agents est désactivé dans les préférences.
+	Agents can't connect: the control port {port} is outside 0 to 65535.	Les agents ne peuvent pas se connecter : le port {port} n'est pas entre 0 et 65535.
+	Agents can't connect: the token file could not be written: {error}	Les agents ne peuvent pas se connecter : le fichier d'accès n'a pas pu être écrit : {error}
+	Agents can't connect: {app} has no settings folder (no home folder).	Les agents ne peuvent pas se connecter : {app} n'a pas de dossier de réglages.
+	All	Tout
+	All Commands	Toutes les commandes
+	All files	Tous les fichiers
+	Allow Agent Control	Autoriser le contrôle par les agents
+	Also used by {label}	Aussi utilisé par {label}
+	An integer between {low} and {high} is required. Closest value inserted.	Un entier entre {low} et {high} est requis. La valeur la plus proche a été insérée.
+	Appearance	Apparence
+	Application	Application
+	Apply	Appliquer
+	Apply to All	Appliquer à tous
+	Ask to open {app}	Demander à ouvrir {app}
+	Assign	Attribuer
+	Assign to Selected	Attribuer à la sélection
+	Assign {chord} to {label}	Attribuer {chord} à {label}
+	Auto	Auto
+	Auto-Collapse Iconic Panels	Réduire automatiquement les panneaux en icônes
+	Backspace	Retour arrière
+	Black	Noir
+	Blue	Bleu
+	Both	Les deux
+	Brightness	Luminosité
+	Cancel	Annuler
+	Cancel Import	Annuler l'importation
+	Caps Lock	Verr. maj
+	Categories:	Catégories :
+	Center	Centre
+	Changed	Modifiés
+	Check Again	Vérifier à nouveau
+	Check Now	Vérifier maintenant
+	Check for Updates	Rechercher des mises à jour
+	Check for Updates…	Rechercher des mises à jour…
+	Checking for updates…	Recherche de mises à jour…
+	Choose	Choisir
+	Choose Color…	Choisir une couleur…
+	Choose a Folder	Choisir un dossier
+	Choose a workspace	Choisir un espace de travail
+	Choose…	Choisir…
+	Clear	Effacer
+	Clear All	Tout effacer
+	Click a key to see its shortcuts	Cliquez sur une touche pour voir ses raccourcis
+	Click to pick · Esc to cancel	Cliquez pour choisir · Échap pour annuler
+	Click to sort.	Cliquez pour trier.
+	Close	Fermer
+	Close Tab Group	Fermer le groupe d'onglets
+	Close panel window	Fermer la fenêtre de panneau
+	Close {name}	Fermer {name}
+	Close {tab}	Fermer {tab}
+	Collapse column to icons	Réduire la colonne en icônes
+	Collapse to Icons	Réduire en icônes
+	Color	Couleur
+	Color Picker	Sélecteur de couleur
+	Color Picker…	Sélecteur de couleur…
+	Color {n}	Couleur {n}
+	Colors	Couleurs
+	Column divider	Séparateur de colonnes
+	Columns	Colonnes
+	Command	Commande
+	Commands	Commandes
+	Confirm	Confirmer
+	Conflicts	Conflits
+	Context:	Contexte :
+	Continue in Background	Continuer en arrière-plan
+	Control	Contrôle
+	Control Port	Port de contrôle
+	Couldn't listen on 127.0.0.1:{port}: {error}	Écoute impossible sur 127.0.0.1:{port} : {error}
+	Couldn't publish the agent connection: {error}	Impossible de publier la connexion des agents : {error}
+	Couldn't save preferences: {error}. Retrying…	Impossible d'enregistrer les préférences : {error}. Nouvel essai…
+	Create	Créer
+	Current shortcuts	Raccourcis actuels
+	Current shortcuts:	Raccourcis actuels :
+	Currently assigned to:	Actuellement attribué à :
+	Custom	Personnalisé
+	Damaged file	Fichier endommagé
+	Decibels	Décibels
+	Default	Par défaut
+	Default: {chord}	Par défaut : {chord}
+	Degrees	Degrés
+	Delete	Supprimer
+	Delete {name}?	Supprimer {name} ?
+	Delete {things}? {names}	Supprimer {things} ? {names}
+	Detail pane size	Taille du volet de détails
+	Discard	Supprimer
+	Dismiss	Fermer
+	Do you want to save the changes you made to “{name}” before closing?	Voulez-vous enregistrer les modifications de « {name} » avant de fermer ?
+	Do you want to save the changes you made to “{name}” before quitting?	Voulez-vous enregistrer les modifications de « {name} » avant de quitter ?
+	Don't Save	Ne pas enregistrer
+	Don't show again	Ne plus afficher
+	Done	Terminé
+	Down	Bas
+	Download	Télécharger
+	Drag its edge to resize it.	Glissez son bord pour la redimensionner.
+	Drag to move the column.	Glissez pour déplacer la colonne.
+	Edit	Édition
+	Edit color	Modifier la couleur
+	Empty	Vide
+	Enable	Activer
+	End	Fin
+	Enter	Entrée
+	Error	Erreur
+	Escape	Échap
+	Expand	Développer
+	Expand Panels	Développer les panneaux
+	Expand column	Développer la colonne
+	Export	Exporter
+	Export…	Exporter…
+	Eyedropper	Pipette
+	File changed	Fichier modifié
+	File name	Nom du fichier
+	File type	Type de fichier
+	Filter:	Filtre :
+	Fixed Keys	Touches fixes
+	Float	Détacher
+	Folder	Dossier
+	Folder agents can open from	Dossier où les agents peuvent ouvrir
+	Folder agents can save to	Dossier où les agents peuvent enregistrer
+	Folder path	Chemin du dossier
+	Frames	Images
+	Frames/Second	Images/seconde
+	Give this command the shortcut you pressed	Donner à cette commande le raccourci saisi
+	Go to Conflict	Aller au conflit
+	Green	Vert
+	Grid	Grille
+	Group	Groupe
+	Height	Hauteur
+	Hex color	Couleur hexadécimale
+	Hold	Maintien
+	Hold {chord}	Maintenir {chord}
+	Home	Début
+	Hue	Teinte
+	Hue {hue} degrees, brightness {brightness} %	Teinte {hue} degrés, luminosité {brightness} %
+	Hue {hue} degrees, saturation {saturation} %	Teinte {hue} degrés, saturation {saturation} %
+	Import	Importer
+	Import…	Importer…
+	Info	Info
+	Insert	Insérer
+	Installing…	Installation…
+	Invalid color	Couleur incorrecte
+	Invalid numeric entry. A number between {low} and {high} is required. Previous value inserted.	Saisie incorrecte. Un nombre entre {low} et {high} est requis. La valeur précédente a été rétablie.
+	Invalid numeric entry. A value between {low} and {high} is required. Previous value inserted.	Saisie incorrecte. Une valeur entre {low} et {high} est requise. La valeur précédente a été rétablie.
+	Invalid numeric entry. An integer between {low} and {high} is required. Previous value inserted.	Saisie incorrecte. Un entier entre {low} et {high} est requis. La valeur précédente a été rétablie.
+	Keep Both	Garder les deux
+	Key: {key}	Touche : {key}
+	Keyboard	Clavier
+	Keyboard Shortcuts	Raccourcis clavier
+	Keyboard: US	Clavier : américain
+	Keyboard: US (macOS)	Clavier : américain (macOS)
+	Keys	Touches
+	Language	Langue
+	Later	Plus tard
+	Left	Gauche
+	Lightness	Clarté
+	Location	Emplacement
+	Managed by the launch options (--control).	Géré par les options de lancement (--control).
+	Match Case	Respecter la casse
+	Maximize	Agrandir
+	Maximum	Maximum
+	Menu	Menu
+	Menu bar	Barre de menus
+	Milliseconds	Millisecondes
+	Minimize	Réduire
+	Minimum	Minimum
+	Minutes	Minutes
+	Mixed	Mixte
+	Modifier on	Touche de modification active
+	More	Plus
+	More Colors…	Plus de couleurs…
+	More actions	Plus d'actions
+	More options	Plus d'options
+	More tabs	Plus d'onglets
+	Move Panel To	Déplacer le panneau vers
+	Move panel column	Déplacer la colonne de panneaux
+	Move panel window	Déplacer la fenêtre de panneau
+	Move tab group	Déplacer le groupe d'onglets
+	Name	Nom
+	Name:	Nom :
+	New color	Nouvelle couleur
+	New shortcut:	Nouveau raccourci :
+	New shortcut: {chord}	Nouveau raccourci : {chord}
+	New…	Nouveau…
+	Next	Suivant
+	No Color	Aucune couleur
+	No matches	Aucun résultat
+	No matching commands	Aucune commande correspondante
+	No modifier	Sans touche de modification
+	None	Aucun
+	Not Now	Pas maintenant
+	Not assigned	Non attribué
+	Not used by any command	Utilisé par aucune commande
+	Nothing uses this key	Rien n'utilise cette touche
+	Now used by {command}	Utilisé par {command}
+	Now used by {label}	Utilisé par {label}
+	OK	OK
+	Off: turn on AI agents in ArtCraft Launcher › Settings › AI agents.	Désactivé : activez les agents IA dans ArtCraft Launcher.
+	Offline	Hors ligne
+	Opacity	Opacité
+	Open	Ouvrir
+	Open Anyway	Ouvrir quand même
+	Open {app}	Ouvrir {app}
+	Open…	Ouvrir…
+	Options	Options
+	Other	Autre
+	Page Down	Page suiv.
+	Page Up	Page préc.
+	Panel Menu	Menu du panneau
+	Panel or context	Panneau ou contexte
+	Panels	Panneaux
+	Percent	Pour cent
+	Preferences can't be saved	Impossible d'enregistrer les préférences
+	Preferences saved	Préférences enregistrées
+	Preferences won't be saved: {reason}	Les préférences ne seront pas enregistrées : {reason}
+	Previous	Précédent
+	Q	Q
+	Reading the folder…	Lecture du dossier…
+	Recent	Récents
+	Recent Colors	Couleurs récentes
+	Recently Used Colors	Couleurs utilisées récemment
+	Record a key	Enregistrer une touche
+	Recording	Enregistrement
+	Recover	Récupérer
+	Recover Unsaved Work	Récupérer le travail non enregistré
+	Red	Rouge
+	Redo	Rétablir
+	Release Notes	Notes de version
+	Remove	Retirer
+	Remove {chord} from {label}	Retirer {chord} de {label}
+	Remove “{name}”	Retirer « {name} »
+	Rename	Renommer
+	Rename…	Renommer…
+	Replace	Remplacer
+	Replace file	Remplacer le fichier
+	Replace it with this document, or cancel and use Save As to keep both.	Remplacez-le par ce document, ou annulez et utilisez Enregistrer sous pour garder les deux.
+	Replace {chord} for {label}	Remplacer {chord} pour {label}
+	Replace {old} for {command} with {chord}, which is used by {label}	Remplacer {old} de {command} par {chord}, utilisé par {label}
+	Reset All	Tout réinitialiser
+	Reset All…	Tout réinitialiser…
+	Reset Columns	Réinitialiser les colonnes
+	Reset to default	Rétablir la valeur par défaut
+	Reset to default: {value}	Rétablir la valeur par défaut : {value}
+	Resize panel window	Redimensionner la fenêtre de panneau
+	Resize panels	Redimensionner les panneaux
+	Restart to Update	Redémarrer pour mettre à jour
+	Restore	Restaurer
+	Restore Defaults	Rétablir les valeurs par défaut
+	Restore current color	Rétablir la couleur actuelle
+	Restore every default shortcut in this set?	Rétablir tous les raccourcis par défaut de ce jeu ?
+	Restore the default for {label}	Rétablir la valeur par défaut de {label}
+	Revert	Revenir
+	Revert “{name}” to the last saved version? Your changes will be lost.	Revenir à la dernière version enregistrée de « {name} » ? Vos modifications seront perdues.
+	Right	Droite
+	Sample color from the screen	Prélever une couleur à l'écran
+	Saturation	Saturation
+	Saturation and brightness	Saturation et luminosité
+	Save	Enregistrer
+	Save As	Enregistrer sous
+	Save As…	Enregistrer sous…
+	Save and Update	Enregistrer et mettre à jour
+	Saving your work…	Enregistrement de votre travail…
+	Search	Recherche
+	Search by key	Rechercher par touche
+	Search menus	Rechercher dans les menus
+	Search:	Rechercher :
+	Seconds	Secondes
+	Select a command first	Sélectionnez d'abord une commande
+	Select a command to see and change its shortcuts	Sélectionnez une commande pour voir et modifier ses raccourcis
+	Select {name}	Sélectionner {name}
+	Shares a shortcut with another command	Partage un raccourci avec une autre commande
+	Shift	Maj
+	Shortcut	Raccourci
+	Show	Afficher
+	Show in one column	Afficher sur une colonne
+	Show in two columns	Afficher sur deux colonnes
+	Show the whole path	Afficher le chemin complet
+	Show:	Afficher :
+	Size	Taille
+	Slider	Curseur
+	Small	Petit
+	Some preferences were reset	Certaines préférences ont été réinitialisées
+	Sort	Trier
+	Space	Espace
+	Spot	Spot
+	Standard Colors	Couleurs standard
+	Start	Début
+	Status	État
+	Style	Style
+	Swatches	Nuancier
+	Tab	Tab
+	Take It	Le prendre
+	The file was not found.	Le fichier est introuvable.
+	The shortcuts changed. Try the replacement again.	Les raccourcis ont changé. Réessayez le remplacement.
+	The update check failed.	La recherche de mises à jour a échoué.
+	The update could not be installed: {reason}	La mise à jour n'a pas pu être installée : {reason}
+	Theme Colors	Couleurs du thème
+	This command is unknown	Cette commande est inconnue
+	Title Bar	Barre de titre
+	Today	Aujourd'hui
+	Too many shortcuts are assigned	Trop de raccourcis sont attribués
+	Toolbar	Barre d'outils
+	Tools	Outils
+	Transparency	Transparence
+	Type	Type
+	Type…	Saisir…
+	Undo	Annuler
+	Undo Changes	Annuler les modifications
+	Undo History	Historique d'annulation
+	Unsaved changes	Modifications non enregistrées
+	Up	Haut
+	Update	Mettre à jour
+	Update and Restart	Mettre à jour et redémarrer
+	Update available	Mise à jour disponible
+	Use Default	Valeur par défaut
+	Value	Valeur
+	View	Affichage
+	Warning	Avertissement
+	What's New	Nouveautés
+	When {app} is closed	Quand {app} est fermé
+	White	Blanc
+	Width	Largeur
+	Window	Fenêtre
+	With Shortcut	Avec raccourci
+	Work without a window	Travailler sans fenêtre
+	Workspace	Espace de travail
+	Yellow	Jaune
+	Zoom	Zoom
+	current	actuelle
+	key sequences are not supported	les suites de touches ne sont pas prises en charge
+	modifier {key} given twice	touche de modification {key} indiquée deux fois
+	new	nouvelle(s)
+	press keys	appuyez sur les touches
+	the shortcut has no key	le raccourci n'a pas de touche
+	unknown modifier {key}	touche de modification inconnue {key}
+	{app} {running} is the newest version.	{app} {running} est la version la plus récente.
+	{app} {version} is available with the latest features and bug fixes.	{app} {version} est disponible, avec les dernières fonctions et corrections.
+	{caption}:	{caption} :
+	{chord} (Default)	{chord} (par défaut)
+	{chord} (press again for a double press)	{chord} (appuyez encore pour un double appui)
+	{chord} is reserved by the system	{chord} est réservé au système
+	{chord} is used by {label}	{chord} est utilisé par {label}
+	{chord} is used by {label}. Accept keeps both.	{chord} est utilisé par {label}. Accepter garde les deux.
+	{chord} is used by {label}. Accept takes it from there.	{chord} est utilisé par {label}. Accepter le lui retire.
+	{chord} was removed from {label}	{chord} a été retiré de {label}
+	{chord}: {label}	{chord} : {label}
+	{from} to {to}	{from} à {to}
+	{label} (Changed)	{label} (modifié)
+	{label} (cycles)	{label} (alterne)
+	{label} ({scope}, both work)	{label} ({scope}, les deux fonctionnent)
+	{label} options	Options de {label}
+	{label}:	{label} :
+	{label}: press keys	{label} : appuyez sur les touches
+	{label}: {chord}	{label} : {chord}
+	{label}: {chord} (Now used by {holder})	{label} : {chord} (utilisé par {holder})
+	{menu} Menu	Menu {menu}
+	{min} to {max}	{min} à {max}
+	{panel} Panel	Panneau {panel}
+	{tab}, modified	{tab}, modifié
+	{title} moved to position {position} of {count}	{title} déplacé en position {position} sur {count}
+	{title} — Edited	{title} — modifié
+	“{name}” already exists. Replace it?	« {name} » existe déjà. Le remplacer ?
+	“{name}” has damaged data. Open it anyway?	« {name} » contient des données endommagées. L'ouvrir quand même ?
+	“{name}” has unsaved changes from an earlier run, autosaved {age}.	« {name} » contient des modifications non enregistrées d'une utilisation précédente, enregistrement automatique {age}.
+	“{name}” was changed by another app after it was opened or saved here.	« {name} » a été modifié par un autre logiciel depuis son ouverture ou son enregistrement ici.
+	…and {n} more	…et {n} de plus
+# Beside Cancel, which is also « Annuler ».
+@id	keyboardShortcuts.undo	Défaire
+@id	keyboardShortcuts.redo	Refaire

@@ -194,7 +194,7 @@ fn linux_open_extensions(extensions: &[&str]) -> Vec<String> {
 fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
     #[cfg(target_os = "linux")]
     let extensions = &linux_open_extensions(extensions);
-    rfd::FileDialog::new().add_filter(name, extensions)
+    rfd::FileDialog::new().add_filter(soundcraft_ui_egui::localization::text(name), extensions)
 }
 
 /// The files an open dialog offers for `purpose`, a command that reads one: what they are called, and their extensions
@@ -222,7 +222,7 @@ fn services() -> Services {
         pick_save: Some(Box::new(|purpose: &str, path: &std::path::Path| {
             let mut d = rfd::FileDialog::new();
             if let Some((name, extensions)) = save_filter(purpose) {
-                d = d.add_filter(name, extensions);
+                d = d.add_filter(soundcraft_ui_egui::localization::text(name), extensions);
             }
             if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
                 d = d.set_directory(dir);

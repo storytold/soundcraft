@@ -207,7 +207,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let role_name = crate::localization::text(if role == Role::Reusable { "reusable window" } else { "kept window" });
         let focus_into = app.ui.plugin_window_focus.into == Some(at);
         let mut open = true;
-        let mut window = egui::Window::new(format!("{place} · {} · {role_name}", info.name))
+        let mut window = egui::Window::new(format!("{place} · {} · {role_name}", crate::mix_window::built_in_text(info, info.name)))
             .id(window_id(at))
             .open(&mut open)
             .default_width(match info.view() {
@@ -268,7 +268,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 // Bypass and presets act on insert slots.
                 if !instrument {
-                    ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
+                    let shown = if ins.preset == "<factory default>" { crate::localization::text(&ins.preset) } else { ins.preset.as_str() };
+                    ui.label(egui::RichText::new(shown).color(Tokens::current().text_dim));
                     let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
                     if ui.button(label).clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
@@ -569,6 +570,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             } else {
                                 app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
                             };
+                            let shown = if localize_params { crate::localization::text(&shown) } else { &shown };
                             ui.label(egui::RichText::new(shown).font(mono(11.0)));
                         }
                         ui.end_row();

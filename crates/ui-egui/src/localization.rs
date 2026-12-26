@@ -67,6 +67,11 @@ impl Language {
         Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
     }
 
+    /// The words of the shared craft-ui components in this language, as a craft-i18n catalog.
+    pub(crate) fn framework_catalog(self) -> Option<&'static str> {
+        (self == Self::French).then_some(include_str!("../locales/fr/framework.tsv"))
+    }
+
     /// Rewrites the decimal point of a rendered number for this language.
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
@@ -637,6 +642,33 @@ mod tests {
                 assert_eq!(translate(&source), Some(translation.as_str()), "{tag}: lookup differs for {source:?}");
             }
         }
+    }
+
+    /// The French catalog is complete: whatever the interface shows has a French text, so a new string needs one too
+    /// (its own text when it reads the same in both languages). A menu label of digits alone needs none.
+    #[test]
+    fn every_interface_string_is_in_french() {
+        let (_, missing) = scan_source_strings(super::fr::translate);
+        assert!(missing.is_empty(), "no French text for: {missing:#?}");
+        let menus: Vec<&str> = include_str!("../../engine/catalog/menus.txt")
+            .lines()
+            .flat_map(|path| path.split(" > "))
+            .map(str::trim)
+            .filter(|label| label.chars().any(char::is_alphabetic) && super::fr::translate(label).is_none())
+            .collect();
+        assert!(menus.is_empty(), "no French text for the menu labels: {menus:#?}");
+    }
+
+    /// The French words of the shared craft-ui components are read without a problem, and used.
+    #[test]
+    fn the_framework_speaks_french() {
+        let host = crate::framework::host(Language::French);
+        assert_eq!(host.language_code(), "fr");
+        let words = host.words();
+        assert_eq!(words.get(craft_i18n::Word::plain("All Commands")), "Toutes les commandes");
+        let problems = host.i18n().map(craft_i18n::I18n::check_all).unwrap_or_default();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(crate::framework::host(Language::English).language_code(), "en");
     }
 
     /// The Strip Silence dialog's action button and the Channel Strip plug-in's short name are

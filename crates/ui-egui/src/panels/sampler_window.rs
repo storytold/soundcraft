@@ -172,14 +172,14 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
             let rate = a.buffer.sample_rate.max(1);
             let secs = a.frames() as f64 / f64::from(rate);
             let width = match a.buffer.num_channels() {
-                1 => "mono".to_string(),
-                2 => "stereo".to_string(),
-                n => format!("{n} ch"),
+                1 => crate::localization::text("Mono").to_lowercase(),
+                2 => crate::localization::text("Stereo").to_lowercase(),
+                n => crate::localized_format!("{n} ch", n = n),
             };
             format!("{} · {secs:.2} s · {width} · {:.1} kHz", src.name, f64::from(rate) / 1000.0)
         }
-        (Some(src), None) => format!("{}: missing", src.name),
-        _ => "No sample".to_string(),
+        (Some(src), None) => crate::localized_format!("{}: missing", src.name),
+        _ => crate::localization::text("No sample").to_string(),
     };
     ui.label(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim));
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 96.0), Sense::click_and_drag());

@@ -2,7 +2,7 @@
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
         "Expanded folder. Clips are shown on their tracks." => "Dossier développé. Les clips sont affichés sur leurs pistes.",
-        "Collapsed folder. No clips on the active playlists." => "Dossier replié. Aucun clip dans les listes de lecture actives.",
+        "Collapsed folder. No clips on the active playlists." => "Dossier replié. Aucun clip dans les playlists actives.",
         "Collapsed folder. No clips in view." => "Dossier replié. Aucun clip visible.",
         "From {start} to {end}." => "De {start} à {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Dossier replié. Les clips sont lus sur ces intervalles. {times}",
@@ -49,10 +49,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
-        "Ableton Link" => "Ableton Link",
+        "Ableton Link" => "Synchro du tempo",
         "About" => "À propos",
         "About Orion-Studio" => "À propos d'Orion-Studio",
-        "Activate HEAT" => "Activer HEAT",
+        "Activate HEAT" => "Activer la saturation analogique",
         "Active audio end time is unknown (invalid session sample rate)" => {
             "La fin de l'audio actif est inconnue (fréquence d'échantillonnage de session invalide)"
         }
@@ -114,8 +114,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Audio Units" => "Audio Units",
         "Audio..." => "Audio...",
         "Audio: {}" => "Audio : {}",
-        "AudioSuite" => "AudioSuite",
-        "AudioSuite Process" => "Traitement AudioSuite",
+        "AudioSuite" => "Traitement audio",
+        "AudioSuite Process" => "Traitement audio hors ligne",
         "Auto Rename..." => "Renommer automatiquement...",
         "Auto Rename…" => "Renommer automatiquement…",
         "auto {}" => "auto {}",
@@ -130,10 +130,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Aux Input" => "Entrée auxiliaire",
         "bar(s)" => "mesure(s)",
         "Bars per system" => "Mesures par système",
-        "Bars|Beats" => "Mesures|Temps",
+        "Bars|Beats" => "Mes.|Temps",
         "Beat Analysis" => "Analyse rythmique",
         "BED" => "BED",
-        "BF-76" => "BF-76",
+        "BF-76" => "Compresseur/Limiteur",
         "Big Counter" => "Grand compteur",
         "Binary assets added" => "Ressources binaires ajoutées",
         "Binary assets removed" => "Ressources binaires supprimées",
@@ -183,7 +183,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "change velocity" => "modifier la vélocité",
         "Change Velocity..." => "Modifier la vélocité...",
         "Channel Name" => "Nom du canal",
-        "Channel Strip" => "Channel Strip",
+        "Channel Strip" => "Tranche de console",
         "Check for Updates" => "Rechercher des mises à jour",
         "Check for Updates…" => "Rechercher des mises à jour…",
         "Check the audio device, then use Reconnect audio device in Setup › Playback Engine." => {
@@ -299,11 +299,11 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Cut Time..." => "Couper du temps...",
         "Cutoff" => "Coupure",
         "Cymbal Decay" => "Déclin cymbale",
-        "D-Verb" => "D-Verb",
+        "D-Verb" => "Réverbe de pièce",
         "Dark" => "Sombre",
         "Dashboard..." => "Tableau de bord...",
         "DC Offset Removal" => "Suppression de l'offset DC",
-        "De-Esser" => "De-Esser",
+        "De-Esser" => "Dé-esseur",
         "Decay" => "Déclin",
         "Decrease Track Height" => "Réduire la hauteur de piste",
         "Default" => "Par défaut",
@@ -324,7 +324,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Designate as Target Playlist" => "Désigner comme playlist cible",
         "DESTINATION" => "DESTINATION",
         "Destructive Record" => "Enregistrement destructif",
-        "DestructivePunch" => "DestructivePunch",
+        "DestructivePunch" => "Punch destructif",
         "Device default" => "Valeur par défaut du périphérique",
         "Diffusion" => "Diffusion",
         "Direct Gain" => "Gain direct",
@@ -360,9 +360,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Duplicate..." => "Dupliquer...",
         "Duration" => "Durée",
         "Duration %" => "Durée %",
-        "Dyn3 Compressor/Limiter" => "Dyn3 Compressor/Limiter",
-        "Dyn3 De-Esser" => "Dyn3 De-Esser",
-        "Dyn3 Expander/Gate" => "Dyn3 Expander/Gate",
+        "Dyn3 Compressor/Limiter" => "Compresseur/Limiteur",
+        "Dyn3 De-Esser" => "Dé-esseur",
+        "Dyn3 Expander/Gate" => "Expandeur/Gate",
         "Dynamic Transport" => "Transport dynamique",
         "Dynamics" => "Dynamique",
         "Edit" => "Édition",
@@ -377,10 +377,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Edit Window Views" => "Vues de la fenêtre Édition",
         "Edit/Tool Mode Keyboard Lock" => "Verrouillage clavier mode/outil",
         "Effect" => "Effet",
-        "Elastic Audio" => "Elastic Audio",
-        "Elastic Properties" => "Propriétés Elastic",
+        "Elastic Audio" => "Audio élastique",
+        "Elastic Properties" => "Propriétés élastiques",
         "Elevation (height speakers)" => "Élévation (enceintes en hauteur)",
-        "Eleven Lite" => "Eleven Lite",
+        "Eleven Lite" => "Saturateur",
         "Enable" => "Activer",
         "Enabled parameters" => "Paramètres activés",
         "End" => "Fin",
@@ -389,16 +389,16 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "End to Insertion" => "Fin au point d'insertion",
         "English" => "Anglais",
         "EQ" => "EQ",
-        "EQ 1-Band" => "EQ 1-Band",
-        "EQ 7-Band" => "EQ 7-Band",
+        "EQ 1-Band" => "EQ 1 bande",
+        "EQ 7-Band" => "EQ 7 bandes",
         "EQ Curve" => "Courbe d'EQ",
-        "EQ3 1-Band" => "EQ3 1-Band",
-        "EQ3 7-Band" => "EQ3 7-Band",
+        "EQ3 1-Band" => "EQ 1 bande",
+        "EQ3 7-Band" => "EQ 7 bandes",
         "Equal Power" => "Puissance constante",
         "Event" => "Événement",
         "Expanded" => "Développé",
         "Expanded Sends" => "Départs développés",
-        "Expander/Gate" => "Expander/Gate",
+        "Expander/Gate" => "Expandeur/Gate",
         "Exponential" => "Exponentielle",
         "Export" => "Exporter",
         "Export Clip Groups..." => "Exporter les groupes de clips...",
@@ -467,7 +467,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Go to Previous Marker" => "Aller au marqueur précédent",
         "Grab bag" => "En vrac",
         "Grabber" => "Main",
-        "GRID" => "GRID",
+        "GRID" => "GRILLE",
         "Grid" => "Grille",
         "Grid mode ({fkey}; again for Relative); Shift-click: Snap to Grid in the other modes" => {
             "Mode Grille ({fkey} ; à nouveau pour Relative) ; Maj-clic : Caler sur la grille dans les autres modes"
@@ -483,7 +483,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Heal Separation" => "Réparer la séparation",
         "Groups resumed" => "Groupes réactivés",
         "Groups suspended" => "Groupes suspendus",
-        "HEAT" => "HEAT",
+        "HEAT" => "Saturation analogique",
         "HF Damping" => "Amortissement HF",
         "HF Freq" => "Fréq HF",
         "HF Gain" => "Gain HF",
@@ -599,7 +599,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "LMF Freq" => "Fréq LMF",
         "LMF Gain" => "Gain LMF",
         "LMF Q" => "Q LMF",
-        "Lo-Fi" => "Lo-Fi",
+        "Lo-Fi" => "Réducteur de résolution",
         "Load and edit sounds in the plugin's own editor." => "Chargez et modifiez les sons dans l'éditeur du plug-in.",
         "Load Sampler Sample" => "Charger un échantillon dans le sampler",
         "Load Sample…" => "Charger un échantillon…",
@@ -653,13 +653,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Markers Follow Edit" => "Les marqueurs suivent l'édition",
         "master" => "master",
         "Master Fader" => "Master Fader",
-        "Maxim" => "Maxim",
-        "Maximizer" => "Maximizer",
+        "Maxim" => "Maximiseur",
+        "Maximizer" => "Maximiseur",
         "media offline" => "média hors ligne",
         "media offline: {e}" => "média hors ligne : {e}",
         "media offline: {why}" => "média hors ligne : {why}",
         "medium" => "moyenne",
-        "Melodyne" => "Melodyne",
+        "Melodyne" => "Aucun plug-in ARA",
         "MEMORY LOCATIONS" => "EMPLACEMENTS MÉMOIRE",
         "Memory Locations" => "Emplacements mémoire",
         "Merge Markers" => "Fusionner les marqueurs",
@@ -679,7 +679,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Mid Q" => "Q médiums",
         "MIDI" => "MIDI",
         "midi" => "midi",
-        "MIDI Beat Clock..." => "MIDI Beat Clock...",
+        "MIDI Beat Clock..." => "Horloge MIDI (Beat Clock)...",
         "MIDI Controls" => "Contrôles MIDI",
         "MIDI EDITOR" => "ÉDITEUR MIDI",
         "MIDI Editor" => "Éditeur MIDI",
@@ -712,8 +712,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Mix in Separate Window" => "Mixage dans une fenêtre séparée",
         "Mix Window View" => "Vue de la fenêtre Mixage",
         "Mix Window Views" => "Vues de la fenêtre Mixage",
-        "Mod Delay" => "Mod Delay",
-        "Mod Delay III" => "Mod Delay III",
+        "Mod Delay" => "Délai modulé",
+        "Mod Delay III" => "Délai modulé",
         "Mod Depth" => "Profondeur de modulation",
         "Mod Rate" => "Vitesse de modulation",
         "Mod Source" => "Source de modulation",
@@ -876,9 +876,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Phase Invert" => "Inversion de phase",
         "Pin Track" => "Épingler la piste",
         "Pinned Tracks" => "Pistes épinglées",
-        "Pitch II" => "Pitch II",
+        "Pitch II" => "Transposition",
         "Pitch Shift" => "Transposition",
-        "Pitch Shift Legacy" => "Pitch Shift Legacy",
+        "Pitch Shift Legacy" => "Transposition (ancienne version)",
         "Place Audio File" => "Placer un fichier audio",
         "Place on New Track" => "Placer sur une nouvelle piste",
         "Place on Selected Track" => "Placer sur la piste sélectionnée",
@@ -922,7 +922,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Presets v" => "Presets v",
         "Previous" => "Précédent",
         "Print Score..." => "Imprimer la partition...",
-        "Pro Tools Projects" => "Projets Pro Tools",
+        "Pro Tools Projects" => "Projets partagés",
         "Pro Tools Search" => "Recherche",
         "Processes selected clips offline" => "Traite les clips sélectionnés hors ligne",
         "Processes the selected clips and replaces them with rendered audio." => "Traite les clips sélectionnés et les remplace par l'audio rendu.",
@@ -939,7 +939,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Quantize to Grid" => "Quantifier sur la grille",
         "Quantize to the grid" => "Quantifier sur la grille",
         "Quantize..." => "Quantifier...",
-        "QuickPunch" => "QuickPunch",
+        "QuickPunch" => "Punch rapide",
         "Quit" => "Quitter",
         "Range" => "Plage",
         "Rate" => "Vitesse",
@@ -970,9 +970,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "« {name} » récupéré, mais {n} fichier(s) audio manquent. Enregistrez-le pour conserver les modifications."
         }
         "Recovered “{name}”. Save it to keep the changes." => "« {name} » récupéré. Enregistrez-le pour conserver les modifications.",
-        "Recti-Fi" => "Recti-Fi",
+        "Recti-Fi" => "Redresseur",
         "Rectified" => "Redressé",
-        "Rectifier" => "Rectifier",
+        "Rectifier" => "Redresseur",
         "Redo" => "Rétablir",
         "Redo {l}" => "Rétablir {l}",
         "Reduce motion" => "Réduire les animations",
@@ -982,7 +982,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Refresh Report" => "Actualiser le rapport",
         "regions" => "régions",
         "Regroup" => "Regrouper",
-        "REL GRID" => "REL GRID",
+        "REL GRID" => "GRILLE REL",
         "Release" => "Relâchement",
         "Remove" => "Retirer",
         "Remove Duplicate Notes" => "Supprimer les notes en double",
@@ -1008,7 +1008,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Render Clip Gain" => "Appliquer le gain de clip",
         "Renderer" => "Moteur de rendu",
         "Renders and AudioSuite processes run to completion before returning." => {
-            "Les rendus et traitements AudioSuite s'exécutent jusqu'au bout avant de rendre la main."
+            "Les rendus et traitements audio s'exécutent jusqu'au bout avant de rendre la main."
         }
         "Renumber Bars..." => "Renuméroter les mesures...",
         "Reopen the audio devices with these settings" => "Rouvrir les périphériques audio avec ces réglages",
@@ -1034,8 +1034,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Revert to Saved" => "Revenir à la version enregistrée",
         "Revert “{name}” to its last saved version?" => "Revenir à la dernière version enregistrée de « {name} » ?",
         "Rewind" => "Retour rapide",
-        "Ring Modulator" => "Ring Modulator",
-        "Room Reverb" => "Room Reverb",
+        "Ring Modulator" => "Modulateur en anneau",
+        "Room Reverb" => "Réverbe de pièce",
         "Root Note" => "Note fondamentale",
         "Route as an immersive object or to the bed" => "Router en tant qu'objet immersif ou vers le bed",
         "Routing Folder Track" => "Piste dossier de routage",
@@ -1050,8 +1050,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Sample Start" => "Début de l'échantillon",
         "Samples" => "Échantillons",
         "samples" => "échantillons",
-        "SansAmp PSA-1" => "SansAmp PSA-1",
-        "Saturator" => "Saturator",
+        "SansAmp PSA-1" => "Saturateur",
+        "Saturator" => "Saturateur",
         "Save" => "Enregistrer",
         "Save As Template..." => "Enregistrer comme modèle...",
         "Save changes to “{name}” before closing?" => "Enregistrer les modifications de « {name} » avant de fermer ?",
@@ -1069,7 +1069,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Scan CLAP" => "Analyser CLAP",
         "Scan VST3" => "Analyser VST3",
         "Scene And Take" => "Scène et prise",
-        "Sci-Fi" => "Sci-Fi",
+        "Sci-Fi" => "Modulateur en anneau",
         "Score Editor" => "Éditeur de partition",
         "Score Setup" => "Configuration de la partition",
         "Score Setup..." => "Configuration de la partition...",
@@ -1172,8 +1172,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Shuffle is locked ({cmd}-click to unlock)" => "Shuffle est verrouillé ({cmd}-clic pour déverrouiller)",
         "Shuffle Lock" => "Verrouillage du Shuffle",
         "Shuffle mode ({fkey}); {cmd}-click locks it out" => "Mode Shuffle ({fkey}) ; {cmd}-clic pour le verrouiller",
-        "Sibelius" => "Sibelius",
-        "Sibelius..." => "Sibelius...",
+        "Sibelius" => "MusicXML",
+        "Sibelius..." => "MusicXML...",
         "Sign In" => "Se connecter",
         "Signal Generator" => "Générateur de signal",
         "silent clock" => "horloge silencieuse",
@@ -1195,7 +1195,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Solo Mode" => "Mode solo",
         "Solo Safe" => "Solo protégé",
         "Sort" => "Trier",
-        "Soundbase" => "Soundbase",
+        "Soundbase" => "Banque de sons",
         "Orion-Studio" => "Orion-Studio",
         "Orion-Studio hit an internal error (see the log). Restart Orion-Studio to be safe." => {
             "Orion-Studio a rencontré une erreur interne (voir le journal). Redémarrez Orion-Studio par précaution."
@@ -1209,7 +1209,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Spanish" => "Espagnol",
         "Simplified Chinese" => "Chinois simplifié",
         "Finnish" => "Finnois",
-        "Speed Ramp" => "Speed Ramp",
+        "Speed Ramp" => "Rampe de vitesse",
         "Splice" => "Splice",
         "Split into Mono" => "Scinder en mono",
         "SPOT" => "SPOT",
@@ -1234,7 +1234,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Strength %" => "Force %",
         "stretch" => "étirement",
         "Stretch..." => "Étirement...",
-        "Strip" => "Supprimer",
+        "Strip" => "Tranche",
         "Strip Silence" => "Supprimer les silences",
         "Strip Silence Rectangles" => "Supprimer les silences (rectangles)",
         "Sub" => "Second.",
@@ -1291,8 +1291,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Time Operations" => "Opérations temporelles",
         "Time Operations Window" => "Fenêtre Opérations temporelles",
         "Time Scale" => "Échelle de temps",
-        "Time Shift" => "Time Shift",
-        "Time Stretch" => "Time Stretch",
+        "Time Shift" => "Décalage temporel",
+        "Time Stretch" => "Étirement temporel",
         "Timebase: samples" => "Base de temps : échantillons",
         "Timebase: ticks" => "Base de temps : ticks",
         "Timecode" => "Timecode",
@@ -1332,7 +1332,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Track tint in the Edit window" => "Teinte des pistes dans la fenêtre Édition",
         "Track Transcription Lane" => "Voie de transcription de piste",
         "Track View" => "Vue de piste",
-        "TrackPunch" => "TrackPunch",
+        "TrackPunch" => "Punch de piste",
         "TRACKS" => "PISTES",
         "Tracks" => "Pistes",
         "Tracks and Groups" => "Pistes et groupes",
@@ -1383,7 +1383,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "User Time Stamp" => "Horodatage utilisateur",
         "Username" => "Nom d'utilisateur",
         "Uses the edit selection." => "Utilise la sélection d'édition.",
-        "Vari-Fi" => "Vari-Fi",
+        "Vari-Fi" => "Rampe de vitesse",
         "vca" => "vca",
         "VCA Master" => "VCA maître",
         "Vel +10" => "Vél +10",
@@ -1462,6 +1462,1895 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "−Bin" => "−Bin",
         "−LOC" => "−LOC",
         "🔍 Find clips" => "🔍 Rechercher des clips",
+        "0 dB" => "0 dB",
+        "0 frames" => "0 image",
+        "0 samples" => "0 échantillon",
+        "1" => "1",
+        "1 track" => "1 piste",
+        "1 {what}" => "1 {what}",
+        "1 — Shortest" => "1 — Le plus court",
+        "100 dB in 1.00 s" => "100 dB en 1,00 s",
+        "2" => "2",
+        "2.00 seconds" => "2,00 secondes",
+        "25 minutes" => "25 minutes",
+        "3" => "3",
+        "3 Seconds" => "3 secondes",
+        "30 frames" => "30 images",
+        "4" => "4",
+        "5" => "5",
+        "5 minutes" => "5 minutes",
+        "<ALL>" => "<TOUTES>",
+        "A browser with WebGPU or WebGL2 is required." => "Un navigateur avec WebGPU ou WebGL2 est nécessaire.",
+        "Add a row below" => "Ajouter une ligne en dessous",
+        "Add New Playlists" => "Ajouter de nouvelles playlists",
+        "Additional Empty Bars in the Score Editor" => "Mesures vides supplémentaires dans l'éditeur de partition",
+        "Adjusting Pinned Area Resizes Tracks" => "Ajuster la zone épinglée redimensionne les pistes",
+        "Advanced Meter Type Settings" => "Réglages avancés des vumètres",
+        "Advanced Video Logging" => "Journalisation vidéo avancée",
+        "After Every Pass" => "Après chaque passe",
+        "After Write Pass, Switch To" => "Après une passe en Write, passer en",
+        "All audio clips checked" => "Tous les clips audio ont été vérifiés",
+        "All devices" => "Tous les périphériques",
+        "All Files" => "Tous les fichiers",
+        "All MIDI" => "Tout le MIDI",
+        "All — Summed" => "Toutes — sommées",
+        "Allow External Track-Arm Commands in Local Mode" => "Autoriser les commandes externes d'armement des pistes en mode local",
+        "Allow External Transport Commands in Local Mode" => "Autoriser les commandes externes de transport en mode local",
+        "Allow Latch Prime in Stop" => "Autoriser Latch Prime à l'arrêt",
+        "Allow Sends to Persist During Low-Latency Monitoring" => "Conserver les départs pendant l'écoute à faible latence",
+        "Always Fill Channel Strips when Banking" => "Toujours remplir les tranches lors du changement de banque",
+        "Always On" => "Toujours activé",
+        "Always Show Assignable Knob Highlight" => "Toujours mettre en évidence les potentiomètres assignables",
+        "Always Use 32-bit" => "Toujours utiliser 32 bits",
+        "Anonymous Usage Data" => "Données d'utilisation anonymes",
+        "ARA" => "ARA",
+        "At Bottom" => "En bas",
+        "At Insertion or Selection" => "Au point d'insertion ou à la sélection",
+        "At Timecode Lock" => "Au verrouillage du timecode",
+        "Audio During Fast Forward and Rewind" => "Audio pendant l'avance et le retour rapides",
+        "Audio Engine Errors Stop All Linked Systems" => "Les erreurs du moteur audio arrêtent tous les systèmes liés",
+        "Audio input: {what} {then}" => "Entrée audio : {what} {then}",
+        "Audio output: {cause} {then}" => "Sortie audio : {cause} {then}",
+        "Audio Track Record Lock" => "Verrouillage d'enregistrement des pistes audio",
+        "AudioSuite · {title}" => "Traitement audio · {title}",
+        "Auto Accept Adjust Bounds" => "Accepter automatiquement l'ajustement des limites",
+        "Auto Backup" => "Sauvegarde automatique",
+        "Auto Insert Default Plugins from Control Surfaces" => "Insérer automatiquement les plug-ins par défaut depuis les surfaces de contrôle",
+        "Auto Pan" => "Auto Pan",
+        "Auto-Adjust Pinned Area for Tracks" => "Ajuster automatiquement la zone épinglée aux pistes",
+        "Auto-Name Memory Locations when Playing" => "Nommer automatiquement les emplacements mémoire pendant la lecture",
+        "Auto-Name Separated Clips" => "Nommer automatiquement les clips séparés",
+        "Auto-Switch Input Language" => "Changer automatiquement la langue de saisie",
+        "Automatic Analysis on Tick-Based Tracks" => "Analyse automatique des pistes basées sur les ticks",
+        "Automatically Copy Files on Import" => "Copier automatiquement les fichiers à l'importation",
+        "Automatically Create Click Track in New Sessions" => "Créer automatiquement une piste de clic dans les nouvelles sessions",
+        "Automatically Create Fades" => "Créer automatiquement des fondus",
+        "Automatically Download New Shared Tracks" => "Télécharger automatiquement les nouvelles pistes partagées",
+        "automation filesystem access is not granted: read authority is absent: {shown_path}" => {
+            "l'accès aux fichiers n'est pas accordé à l'automate : lecture non autorisée : {shown_path}"
+        }
+        "automation filesystem access is not granted: write authority is absent: {shown_path}" => {
+            "l'accès aux fichiers n'est pas accordé à l'automate : écriture non autorisée : {shown_path}"
+        }
+        "Automation Glide Time" => "Durée de glissement de l'automation",
+        "Automation Match Time" => "Durée de raccord de l'automation",
+        "Automation mode for {}" => "Mode d'automation de {}",
+        "automation path rejected: outside the read root {root}: {shown_path}" => {
+            "chemin refusé à l'automate : hors du dossier de lecture {root} : {shown_path}"
+        }
+        "automation path rejected: outside the read roots {}: {shown_path}" => {
+            "chemin refusé à l'automate : hors des dossiers de lecture {} : {shown_path}"
+        }
+        "automation path rejected: outside the write root {root}: {shown_path}" => {
+            "chemin refusé à l'automate : hors du dossier d'écriture {root} : {shown_path}"
+        }
+        "automation path rejected: outside the write roots {}: {shown_path}" => {
+            "chemin refusé à l'automate : hors des dossiers d'écriture {} : {shown_path}"
+        }
+        "automation path rejected: parent traversal below a folder that doesn't exist: {}" => {
+            "chemin refusé à l'automate : remontée sous un dossier qui n'existe pas : {}"
+        }
+        "automation path rejected: path is empty" => "chemin refusé à l'automate : le chemin est vide",
+        "automation path rejected: reserved device names are not allowed: {}" => {
+            "chemin refusé à l'automate : noms de périphériques réservés non autorisés : {}"
+        }
+        "Back/Forward Amount" => "Durée du retour/avance",
+        "Back/Forward Time Scale" => "Échelle de temps du retour/avance",
+        "Backup Every" => "Sauvegarder toutes les",
+        "Basics" => "Bases",
+        "Beat Detective" => "Analyse rythmique",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce de {} terminé (crête {:.1} dBFS, {:.1} LUFS)",
+        "Bouncing {} ({:.0}%)" => "Bounce de {} ({:.0} %)",
+        "Bus name: {name}" => "Nom du bus : {name}",
+        "C3" => "Do3 (C3)",
+        "C4" => "Do4 (C4)",
+        "Calibration Reference Level" => "Niveau de référence de calibration",
+        "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)" => {
+            "Impossible d'enregistrer : aucun périphérique d'entrée MIDI n'est connecté (la liste est dans Configuration > Moteur de lecture)"
+        }
+        "Cannot record: the audio engine has not finished the previous record pass yet (is the audio device running?)" => {
+            "Impossible d'enregistrer : le moteur audio n'a pas encore terminé la passe précédente (le périphérique audio fonctionne-t-il ?)"
+        }
+        "Category & Manufacturer" => "Catégorie et fabricant",
+        "Change" => "Modifier",
+        "Change Documentation and Settings Location" => "Modifier l'emplacement de la documentation et des réglages",
+        "Change Project Media Cache Location" => "Modifier l'emplacement du cache média des projets",
+        "Change Sound Libraries Location" => "Modifier l'emplacement des banques de sons",
+        "Channel" => "Canal",
+        "Channel format" => "Format des canaux",
+        "Chorus" => "Chorus",
+        "Classic" => "Classique",
+        "clip" => "clip",
+        "Clip Auto Fade In/Out Length" => "Durée des fondus automatiques d'entrée/sortie des clips",
+        "Clip Gain Nudge Value" => "Incrément du gain de clip",
+        "Clip Indication" => "Indication d'écrêtage",
+        "Clip List Selection Follows Edit Selection" => "La sélection dans la liste des clips suit la sélection d'édition",
+        "Clips/Markers" => "Clips/Marqueurs",
+        "Cloud Storage Services" => "Services de stockage en ligne",
+        "Coalesce when Removing Members from a VCA Group" => "Fusionner au retrait de membres d'un groupe VCA",
+        "Color Break High" => "Seuil de couleur haut",
+        "Color Break Low" => "Seuil de couleur bas",
+        "Comments for {}" => "Commentaires de {}",
+        "Commit" => "Rendu de la piste",
+        "Compensate Hardware Inputs" => "Compenser les entrées matérielles",
+        "Compensate Side Chains" => "Compenser les sidechains",
+        "Compressor/Limiter Only" => "Compresseur/Limiteur uniquement",
+        "Console-Style Input Monitoring Indicators" => "Indicateurs d'écoute de l'entrée de type console",
+        "Controlled Device Type" => "Type d'appareil contrôlé",
+        "Controllers" => "Contrôleurs",
+        "Convert Copied Files to Session Format" => "Convertir les fichiers copiés au format de la session",
+        "Convert Imported WAV Files to Broadcast Wave" => "Convertir les fichiers WAV importés en Broadcast Wave",
+        "Create New Playlists when Loop Recording" => "Créer de nouvelles playlists lors de l'enregistrement en boucle",
+        "Create up to 128 tracks at a time." => "Créez jusqu'à 128 pistes à la fois.",
+        "Current Session 5.x to 7.x/9.x" => "Session actuelle 5.x vers 7.x/9.x",
+        "Current Session 7.x/9.x to 5.x" => "Session actuelle 7.x/9.x vers 5.x",
+        "Current Session Fold Down" => "Réduction de canaux de la session actuelle",
+        "Current Session Includes LFE in Fold Down" => "La session actuelle inclut le LFE dans la réduction",
+        "Current Session Surround to Stereo" => "Session actuelle surround vers stéréo",
+        "custom" => "personnalisé",
+        "Custom Fast Forward/Rewind Speed" => "Vitesse personnalisée d'avance/retour rapide",
+        "Custom Shuttle Lock Speed" => "Vitesse personnalisée du shuttle verrouillé",
+        "Data Collection and Personalization" => "Collecte de données et personnalisation",
+        "day" => "jour",
+        "DC Rmv" => "Suppr. DC",
+        "DeEss" => "DeEss",
+        "Default Automatic Naming to English" => "Noms automatiques en anglais par défaut",
+        "Default Clip Color Coding" => "Code couleur par défaut des clips",
+        "Default Crossfade" => "Fondu enchaîné par défaut",
+        "Default Dynamics" => "Dynamique par défaut",
+        "Default Dynamics Insert Slot" => "Emplacement d'insert par défaut de la dynamique",
+        "Default EQ" => "EQ par défaut",
+        "Default EQ Insert Slot" => "Emplacement d'insert par défaut de l'EQ",
+        "Default Fade In" => "Fondu d'entrée par défaut",
+        "Default Fade Out" => "Fondu de sortie par défaut",
+        "Default Handle Length" => "Durée des marges par défaut",
+        "Default Input Gain" => "Gain d'entrée par défaut",
+        "Default Plugin" => "Plug-in par défaut",
+        "Default Settings" => "Réglages par défaut",
+        "Default Sliced-Loop Fade" => "Fondu par défaut des boucles découpées",
+        "Default Track Color Coding" => "Code couleur par défaut des pistes",
+        "Degree of Thinning" => "Degré d'allègement",
+        "Delay after Play Command" => "Délai après la commande de lecture",
+        "Delay before Locking to Longitudinal Timecode" => "Délai avant verrouillage sur le timecode longitudinal",
+        "Delay before Locking to Serial Timecode" => "Délai avant verrouillage sur le timecode série",
+        "Delay Compensation for External Devices" => "Compensation du délai des appareils externes",
+        "Delete marker" => "Supprimer le marqueur",
+        "Delete note" => "Supprimer la note",
+        "Desktop Drag-and-Drop Conforms to Session Tempo" => "Le glisser-déposer depuis le bureau s'adapte au tempo de la session",
+        "Destructive Punch File Length" => "Durée des fichiers en punch destructif",
+        "Detailed Tool Tips" => "Infobulles détaillées",
+        "Digital VU" => "VU numérique",
+        "Direct to Rear Surrounds" => "Direct vers les surrounds arrière",
+        "Disable DSP Mode when Disabling Record and Input" => "Désactiver le mode DSP à la désactivation de l'enregistrement et de l'entrée",
+        "Disable Input Monitoring when Disarming a Stopped Track" => "Désactiver l'écoute de l'entrée au désarmement d'une piste arrêtée",
+        "Disabled While Looping" => "Désactivé pendant le bouclage",
+        "Display" => "Affichage",
+        "Display Events as Modified by Real-Time Properties" => "Afficher les événements modifiés par les propriétés en temps réel",
+        "Display Waveforms in Low Resolution While Loading" => "Afficher les formes d'onde en basse résolution pendant le chargement",
+        "Do Not Convert Sample Rate on Import" => "Ne pas convertir la fréquence d'échantillonnage à l'importation",
+        "Docked MIDI Editor" => "Éditeur MIDI ancré",
+        "Dotted" => "Pointée",
+        "Double-Click Selects Automation Breakpoints" => "Le double-clic sélectionne les points d'automation",
+        "Double-Clicking a MIDI Clip Opens" => "Un double-clic sur un clip MIDI ouvre",
+        "Double-Clicking an Audio Clip Opens" => "Un double-clic sur un clip audio ouvre",
+        "Download failed: {}" => "Échec du téléchargement : {}",
+        "Downmix to Surrounds" => "Réduction vers les surrounds",
+        "Drum Synth" => "Synthé de batterie",
+        "Drums" => "Batterie",
+        "DSP Management" => "Gestion du DSP",
+        "Dynamic Transport Follows Selection During Playback" => "Le transport dynamique suit la sélection pendant la lecture",
+        "Edit Insertion Follows Scrub and Shuttle" => "Le point d'insertion suit le scrub et le shuttle",
+        "Edit Selection Follows Clip List Selection" => "La sélection d'édition suit la sélection dans la liste des clips",
+        "Edit Window Default Length" => "Durée par défaut de la fenêtre Édition",
+        "Edit Window Follows Banking" => "La fenêtre Édition suit le changement de banque",
+        "Edit Window Follows Selection" => "La fenêtre Édition suit la sélection",
+        "Editing" => "Édition",
+        "Enable Analog Console Processing in New Sessions" => "Activer la saturation analogique dans les nouvelles sessions",
+        "Enable Automation in Record" => "Activer l'automation pendant l'enregistrement",
+        "Enable DSP Mode for Record-Armed or Input-Monitored Tracks" => "Activer le mode DSP pour les pistes armées ou en écoute d'entrée",
+        "Enable Elastic Audio on New Tracks" => "Activer l'audio élastique sur les nouvelles pistes",
+        "Enable GPU Processing" => "Activer le traitement par le processeur graphique",
+        "Enable Session File Auto Backup" => "Activer la sauvegarde automatique du fichier de session",
+        "Enable Track Notes Dialog" => "Activer la fenêtre des notes de piste",
+        "End tempo (BPM)" => "Tempo de fin (BPM)",
+        "EQ and Dynamics Cycling Starts at Insert" => "Le cycle EQ et dynamique commence à l'insert",
+        "EQ1" => "EQ1",
+        "EQ7" => "EQ7",
+        "Expander/Gate Only" => "Expandeur/Gate uniquement",
+        "Extend" => "Étendre",
+        "Factory Default" => "Réglage d'usine",
+        "Fades Dialog Preview Post-Roll" => "Post-roll de préécoute de la fenêtre Fondus",
+        "Fades Dialog Preview Pre-Roll" => "Pré-roll de préécoute de la fenêtre Fondus",
+        "file" => "fichier",
+        "First Invite Shares All Tracks" => "La première invitation partage toutes les pistes",
+        "Fit To" => "Ajuster à",
+        "Fit to Window" => "Ajuster à la fenêtre",
+        "Flanger" => "Flanger",
+        "Follow Main Time Scale" => "Suivre l'échelle de temps principale",
+        "Follow Session Settings" => "Suivre les réglages de la session",
+        "FreqShft" => "DécalFréq",
+        "Frequency Shifter" => "Décaleur de fréquence",
+        "Function Tool Tips" => "Infobulles de fonction",
+        "G major" => "Sol majeur",
+        "Gain Reduction Meter Type" => "Type d'indicateur de réduction de gain",
+        "General Color" => "Couleur générale",
+        "Global MIDI Playback Offset" => "Décalage global de lecture MIDI",
+        "Group for {}" => "Groupe de {}",
+        "Handle Length" => "Durée des marges",
+        "High" => "Haut",
+        "Highest" => "La plus haute",
+        "Horizontal Zoom" => "Zoom horizontal",
+        "hour" => "heure",
+        "Hz" => "Hz",
+        "Identify beat bars" => "Mesures pour identifier le temps",
+        "Ignore Track Arming" => "Ignorer l'armement des pistes",
+        "Import Sliced Loops as Clip Groups" => "Importer les boucles découpées en groupes de clips",
+        "Include Control Changes in Undo Queue" => "Inclure les changements de contrôle dans l'historique d'annulation",
+        "Include Sends in Trim Mode" => "Inclure les départs en mode Trim",
+        "Infinite" => "Infini",
+        "Input for {}" => "Entrée de {}",
+        "Input monitoring for {}" => "Écoute de l'entrée de {}",
+        "Insert {} for {}" => "Insert {} de {}",
+        "Instrument for {}" => "Instrument de {}",
+        "Integration Time" => "Temps d'intégration",
+        "internal error (see the log)" => "erreur interne (voir le journal)",
+        "invert" => "inverser",
+        "is unavailable" => "n'est pas disponible",
+        "Joining a Project Downloads All Shared Tracks" => "Rejoindre un projet télécharge toutes les pistes partagées",
+        "Keep Most Recent Session Backups" => "Conserver les sauvegardes de session les plus récentes",
+        "Keep Unused Folders on Session Close" => "Conserver les dossiers inutilisés à la fermeture de la session",
+        "Latch Audio Tracks" => "Verrouiller les pistes audio",
+        "Latch Fast Forward and Rewind" => "Verrouiller l'avance et le retour rapides",
+        "Latch Switch Controls in Touch Mode" => "Verrouiller les commutateurs en mode Touch",
+        "Latch Until Next Event" => "Maintenir jusqu'au prochain événement",
+        "Linear Extended" => "Linéaire étendu",
+        "Link Object and Audio Recording" => "Lier l'enregistrement des objets et de l'audio",
+        "Link Record and Play Faders" => "Lier les faders d'enregistrement et de lecture",
+        "Linked Systems" => "Systèmes liés",
+        "Live Peak" => "Crête en direct",
+        "Live RMS" => "RMS en direct",
+        "Loading Orion-Studio…" => "Chargement d'Orion-Studio…",
+        "Local Waveform Cache Versions" => "Versions du cache local des formes d'onde",
+        "Lock File Extension" => "Extension du fichier de verrouillage",
+        "Logging" => "Journalisation",
+        "Loop Length" => "Durée de boucle",
+        "Loop Until End of Session or Next Clip" => "Boucler jusqu'à la fin de la session ou au clip suivant",
+        "Machine Chases Memory Location" => "La machine se cale sur l'emplacement mémoire",
+        "Machine Control" => "Contrôle de machine",
+        "Machine Cues Intelligently" => "Calage intelligent de la machine",
+        "Machine Follows Edit Insertion and Scrub" => "La machine suit le point d'insertion et le scrub",
+        "make an edit selection first" => "faites d'abord une sélection d'édition",
+        "Manually" => "Manuellement",
+        "Marker Colors" => "Couleurs des marqueurs",
+        "Master Meters" => "Vumètres master",
+        "Max" => "Max",
+        "Meter denominator" => "Dénominateur de la mesure",
+        "Meter numerator" => "Numérateur de la mesure",
+        "Meter Type" => "Type de vumètre",
+        "Metering" => "Mesure des niveaux",
+        "Middle C" => "Do central",
+        "MIDI / Score Editor Display" => "Affichage des éditeurs MIDI / de partition",
+        "MIDI Beat Clock" => "Horloge MIDI (Beat Clock)",
+        "MIDI input" => "Entrée MIDI",
+        "MIDI Input Monitoring Follows Selected Track" => "L'écoute de l'entrée MIDI suit la piste sélectionnée",
+        "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
+            "Des données MIDI ont été perdues pendant la prise : elle est incomplète, et les notes tenues à ce moment s'y arrêtent"
+        }
+        "MIDI Merge Release Mode" => "Mode de relâchement en fusion MIDI",
+        "MIDI Note 60" => "Note MIDI 60",
+        "MIDI Note Color Shows Velocity" => "La couleur des notes MIDI indique la vélocité",
+        "MIDI Notes and Controllers" => "Notes et contrôleurs MIDI",
+        "MIDI Timecode" => "Timecode MIDI",
+        "Minimum Sync Delay" => "Délai de synchro minimal",
+        "minute" => "minute",
+        "Miscellaneous" => "Divers",
+        "Mix Window Follows Banking" => "La fenêtre Mixage suit le changement de banque",
+        "Mix Window Follows Selection" => "La fenêtre Mixage suit la sélection",
+        "Mixing" => "Mixage",
+        "Modern" => "Moderne",
+        "Mouse Wheel Scrolling Snaps to Track" => "Le défilement à la molette se cale sur les pistes",
+        "Mute for {}" => "Muet de {}",
+        "Mute Record-Armed Tracks While Stopped" => "Couper les pistes armées à l'arrêt",
+        "Name Dialog" => "Fenêtre de nommage",
+        "New Session 5.x to 7.x/9.x" => "Nouvelle session 5.x vers 7.x/9.x",
+        "New Session 7.x/9.x to 5.x" => "Nouvelle session 7.x/9.x vers 5.x",
+        "New Session Fold Down" => "Réduction de canaux des nouvelles sessions",
+        "New Session Includes LFE in Fold Down" => "Les nouvelles sessions incluent le LFE dans la réduction",
+        "New Session Surround to Stereo" => "Nouvelle session surround vers stéréo",
+        "New Tracks Are Shared" => "Les nouvelles pistes sont partagées",
+        "New Tracks Default to Tick Timebase" => "Nouvelles pistes en base de temps ticks par défaut",
+        "no automation has been copied" => "aucune automation n'a été copiée",
+        "No Change" => "Aucun changement",
+        "no clip effects have been copied" => "aucun effet de clip n'a été copié",
+        "no clip gain has been copied" => "aucun gain de clip n'a été copié",
+        "No engine" => "Aucun moteur",
+        "No Files" => "Aucun fichier",
+        "no markers on the clipboard" => "aucun marqueur dans le presse-papiers",
+        "No MIDI input device found" => "Aucun périphérique d'entrée MIDI trouvé",
+        "no previous selection to restore" => "aucune sélection précédente à restaurer",
+        "no selected clip has a sync point" => "aucun clip sélectionné n'a de point de synchro",
+        "Noise Burst Peak Protection" => "Protection contre les crêtes de bruit",
+        "Non-Linear Device" => "Appareil non linéaire",
+        "Non-Linear Transport Error Suppression" => "Ignorer les erreurs de transport non linéaire",
+        "Not available yet." => "Pas encore disponible.",
+        "Note Display" => "Affichage des notes",
+        "Note velocity" => "Vélocité de la note",
+        "nothing is selected" => "rien n'est sélectionné",
+        "nothing to redo" => "rien à rétablir",
+        "nothing to undo" => "rien à annuler",
+        "Nothing was recorded: the record-enabled tracks received no input" => "Rien n'a été enregistré : les pistes armées n'ont reçu aucun signal",
+        "Number" => "Numéro",
+        "Number Keys 1–5 Control" => "Les touches 1 à 5 contrôlent",
+        "Number of Loops" => "Nombre de boucles",
+        "Number of Places" => "Nombre de chiffres",
+        "Numeric Keypad" => "Pavé numérique",
+        "Off" => "Désactivé",
+        "Offline Processing" => "Traitement hors ligne",
+        "On" => "Activé",
+        "On Exiting Trim Mode" => "En quittant le mode Trim",
+        "Online Recording Starts" => "L'enregistrement en ligne démarre",
+        "Open Unresourced DSP Plugins as Native" => "Ouvrir en natif les plug-ins DSP sans ressources",
+        "Opened {name}" => "{name} ouvert",
+        "Opened {name} ({missing} missing media)" => "{name} ouvert ({missing} médias manquants)",
+        "Organize Plugin Menus By" => "Organiser les menus de plug-ins par",
+        "Organize Track I/O Menus By" => "Organiser les menus d'E/S des pistes par",
+        "Original Track Height While Pinned" => "Hauteur de piste d'origine une fois épinglée",
+        "Out 1-2" => "Sortie 1-2",
+        "Output for {}" => "Sortie de {}",
+        "Output window" => "Fenêtre de sortie",
+        "Parallel Task Optimization" => "Optimisation des tâches parallèles",
+        "Peak / Clip" => "Crête / écrêtage",
+        "Peak Hold" => "Maintien des crêtes",
+        "Pencil Resolution for Controller Data" => "Résolution du crayon pour les données de contrôleur",
+        "Personalize the Experience" => "Personnaliser l'expérience",
+        "Phaser" => "Phaser",
+        "Pitch" => "Hauteur",
+        "Pitch Shifter" => "Transpositeur",
+        "Plate" => "Plaque",
+        "Plate Reverb" => "Réverbe à plaque",
+        "Play Start Follows Timeline Selection" => "Le début de lecture suit la sélection de timeline",
+        "Play Start Latency" => "Latence au démarrage de la lecture",
+        "Playback stopped: {cause} {then}" => "Lecture arrêtée : {cause} {then}",
+        "Plugin Controls Default to Auto-Enabled" => "Commandes de plug-ins automatisables par défaut",
+        "Polyphonic" => "Polyphonique",
+        "Preserve Fades when Editing" => "Conserver les fondus pendant l'édition",
+        "Preset name" => "Nom du preset",
+        "Prevent Others from Overwriting an Open Session" => "Empêcher les autres d'écraser une session ouverte",
+        "Prevent Tearing" => "Éviter la déchirure de l'image",
+        "Priority Compressor/Limiter" => "Compresseur/Limiteur en priorité",
+        "Priority Expander/Gate" => "Expandeur/Gate en priorité",
+        "Processing" => "Traitement",
+        "Processor" => "Processeur",
+        "Punch In Frame Offset" => "Décalage en images du punch in",
+        "Punch Out Frame Offset" => "Décalage en images du punch out",
+        "Punch Recording Crossfade Length" => "Durée du fondu enchaîné de l'enregistrement punch",
+        "Randomize Marker Color Upon Creation" => "Couleur aléatoire à la création d'un marqueur",
+        "Read" => "Read",
+        "Recall Memory Location at Original Track" => "Rappeler l'emplacement mémoire sur sa piste d'origine",
+        "Receive Play Selections" => "Recevoir les sélections de lecture",
+        "Receive Solos" => "Recevoir les solos",
+        "Record Enable Buttons" => "Boutons d'armement",
+        "Record enable for {}" => "Armement de {}",
+        "Recording stopped: {cause} The take is kept up to there. {then}" => {
+            "Enregistrement arrêté : {cause} La prise est conservée jusque-là. {then}"
+        }
+        "Recording stopped: {what} The take is kept up to there. {then}" => "Enregistrement arrêté : {what} La prise est conservée jusque-là. {then}",
+        "Rectify" => "Redresseur",
+        "Remote Mode" => "Mode distant",
+        "Remove configuration" => "Supprimer la configuration",
+        "Remove Range Selection after Opening a MIDI or Score Editor" => {
+            "Annuler la sélection de plage après l'ouverture d'un éditeur MIDI ou de partition"
+        }
+        "Remove Range Selection after Zooming In" => "Annuler la sélection de plage après un zoom avant",
+        "Remove this row" => "Supprimer cette ligne",
+        "Rendered File Bit Depth" => "Résolution des fichiers rendus",
+        "Report a problem" => "Signaler un problème",
+        "Reserve Voices for Preview in Context" => "Réserver des voix pour la préécoute en contexte",
+        "Reset Advanced Meter Settings" => "Réinitialiser les réglages avancés des vumètres",
+        "Reset Logging" => "Réinitialiser la journalisation",
+        "Reset “Don’t Show This Again” Settings" => "Réinitialiser les réglages « Ne plus afficher »",
+        "RingMod" => "ModAnneau",
+        "RMS" => "RMS",
+        "Room" => "Pièce",
+        "Routing Coefficients" => "Coefficients de routage",
+        "Sample Peak" => "Crête d'échantillon",
+        "Sample Rate Conversion Quality" => "Qualité de conversion de la fréquence d'échantillonnage",
+        "Sampler" => "Sampler",
+        "Save Logs" => "Enregistrer les journaux",
+        "Scroll to Track Banks Controllers" => "Faire défiler jusqu'aux contrôleurs de banque de pistes",
+        "select a clip in the Clip List" => "sélectionnez un clip dans la liste des clips",
+        "select clips or files in the Clip List" => "sélectionnez des clips ou des fichiers dans la liste des clips",
+        "Send Fully Overlapped Clips to a Playlist While Editing" => "Envoyer les clips entièrement recouverts vers une playlist pendant l'édition",
+        "Send Fully Overlapped Clips to a Playlist While Recording" => {
+            "Envoyer les clips entièrement recouverts vers une playlist pendant l'enregistrement"
+        }
+        "Send level fader" => "Fader du niveau de départ",
+        "Send Pans Default to Follow Main Pan" => "Les pans de départ suivent le pan principal par défaut",
+        "Send {which} level for {track}" => "Niveau du départ {which} de {track}",
+        "Send {} for {}" => "Départ {} de {}",
+        "Sends Default to" => "Niveau par défaut des départs",
+        "Separate Clip Operates on All Related Takes" => "Séparer le clip agit sur toutes les prises associées",
+        "Separate Grid Settings when Zoomed In" => "Réglages de grille distincts en zoom avant",
+        "Session media: {} files, {:.1} MB in memory (32-bit float)" => "Médias de la session : {} fichiers, {:.1} Mo en mémoire (32 bits flottant)",
+        "Set Servo Lock at Play" => "Activer l'asservissement à la lecture",
+        "Show Dashboard After Closing a Session" => "Afficher le tableau de bord après la fermeture d'une session",
+        "Show Dashboard Window at Startup" => "Afficher le tableau de bord au démarrage",
+        "Show Insert Assignment Gain Reduction Meter" => "Afficher la réduction de gain sur les inserts",
+        "Show Marker Lane Colors in Timeline Rulers" => "Afficher les couleurs des voies de marqueurs dans les règles",
+        "Show Marker Lane Colors in Tracks" => "Afficher les couleurs des voies de marqueurs dans les pistes",
+        "Show Send Assignment Level Meter" => "Afficher le niveau sur les départs",
+        "Show Sound Libraries in Workspace Locations" => "Afficher les banques de sons dans l'espace de travail",
+        "Show Target Playlists after Sending a Clip Selection" => "Afficher les playlists cibles après l'envoi d'une sélection de clips",
+        "Show Track Gain Reduction Meter" => "Afficher la réduction de gain de la piste",
+        "Shuttle" => "Shuttle",
+        "SigGen" => "GénSig",
+        "Slewing" => "Vitesse de transition",
+        "Slow Down" => "Ralentir",
+        "Small" => "Petit",
+        "Smart Tool Fade Adjustment" => "Réglage des fondus avec l'outil intelligent",
+        "Smooth and Thin Data after Pass" => "Lisser et alléger les données après la passe",
+        "Solo for {}" => "Solo de {}",
+        "Solo Independent of Linked State" => "Solo indépendant de l'état lié",
+        "Some" => "Quelques-unes",
+        "Orion-Studio failed to start: {}" => "Orion-Studio n'a pas pu démarrer : {}",
+        "Orion-Studio Preferences" => "Préférences d'Orion-Studio",
+        "Speed Up" => "Accélérer",
+        "Standard VCA Logic for Group Attributes" => "Logique VCA standard pour les attributs de groupe",
+        "Start tempo (BPM)" => "Tempo de début (BPM)",
+        "Starting Number" => "Numéro de départ",
+        "Steep Breakpoint Smoothing Time" => "Durée de lissage des points abrupts",
+        "Stop at Shuttle Speed Zero" => "Arrêt à la vitesse zéro du shuttle",
+        "stop recording before changing the audio device" => "arrêtez l'enregistrement avant de changer de périphérique audio",
+        "stopped asking for audio" => "a cessé de demander de l'audio",
+        "SubHarm" => "SubHarm",
+        "Subharmonic" => "Subharmonique",
+        "SubSynth" => "SynthéSub",
+        "Subtractive Synth" => "Synthé soustractif",
+        "Suppress Automation Write-To Warnings" => "Masquer les avertissements « Écrire sur » de l'automation",
+        "Suppress Name Dialog when Creating New Playlists" => "Ne pas demander de nom à la création de playlists",
+        "Tab Respects Breakpoints in Automation Lanes" => "Tab respecte les points d'automation dans les voies",
+        "Tagged Loop Files Only" => "Fichiers de boucle balisés uniquement",
+        "Tempo (BPM)" => "Tempo (BPM)",
+        "The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take" => {
+            "Le moteur audio n'a pas répondu à la fin de la passe : les dernières notes MIDI jouées manquent peut-être dans la prise"
+        }
+        "the clipboard is empty" => "le presse-papiers est vide",
+        "the session has no tracks" => "la session n'a aucune piste",
+        "the session has not been saved" => "la session n'a pas été enregistrée",
+        "This preference is not available yet." => "Cette préférence n'est pas encore disponible.",
+        "Time (seconds)" => "Durée (secondes)",
+        "Time Compression / Expansion" => "Compression/expansion temporelle",
+        "Time Mode" => "Mode temporel",
+        "Timebase" => "Base de temps",
+        "Timeline Insertion and Play Start Follow Playback" => "L'insertion de timeline et le début de lecture suivent la lecture",
+        "Touch" => "Touch",
+        "Touch Timeout" => "Délai de relâchement en Touch",
+        "Track and Master Meter Types" => "Types de vumètres des pistes et du master",
+        "Track and Master Meter Types Linked" => "Types de vumètres des pistes et du master liés",
+        "Track Collaboration" => "Collaboration sur les pistes",
+        "Track kind" => "Type de piste",
+        "Track Meters" => "Vumètres de piste",
+        "Track Position Numbers Stay with Hidden Tracks" => "Les numéros de position restent attachés aux pistes masquées",
+        "Track Type" => "Type de piste",
+        "Track view for {}" => "Vue de piste de {}",
+        "Transmit Play Selections" => "Transmettre les sélections de lecture",
+        "Transmit Solos" => "Transmettre les solos",
+        "Transport Record Lock" => "Verrouillage d'enregistrement du transport",
+        "Triplet" => "Triolet",
+        "TShift" => "DécalTemps",
+        "Type to search preferences" => "Tapez pour rechercher une préférence",
+        "UI Theme" => "Thème de l'interface",
+        "unsaved changes" => "modifications non enregistrées",
+        "unsaved changes and an unfinished recording" => "modifications non enregistrées et enregistrement inachevé",
+        "Untitled" => "Sans titre",
+        "Updated by ArtCraft Launcher." => "Mis à jour par ArtCraft Launcher.",
+        "Use Absolute Pan Linking" => "Lier les pans en valeur absolue",
+        "Use F11 for Wait for Note" => "Utiliser F11 pour Attendre la note",
+        "Use MIDI to Tap Tempo" => "Utiliser le MIDI pour battre le tempo",
+        "Use Separate Play and Stop Keys" => "Touches Lecture et Arrêt séparées",
+        "User Media and Settings Location" => "Emplacement des médias et réglages utilisateur",
+        "Vertical MIDI Zoom" => "Zoom MIDI vertical",
+        "Voice for {}" => "Voix de {}",
+        "VU" => "VU",
+        "Warnings & Dialogs" => "Avertissements et boîtes de dialogue",
+        "Whole File" => "Fichier entier",
+        "Zeros" => "Zéros",
+        "Zoom Presets" => "Presets de zoom",
+        "Zoom Toggle Follows Edit Selection" => "La bascule de zoom suit la sélection d'édition",
+        "{name} (not connected)" => "{name} (non connecté)",
+        "{name} on {track} put out invalid audio, so it is bypassed until playback stops or starts again." => {
+            "{name} sur {track} a produit un signal audio invalide : il est en bypass jusqu'au prochain arrêt ou démarrage de la lecture."
+        }
+        "{name} send level" => "Niveau du départ {name}",
+        "{name} · Send {letter}" => "{name} · Départ {letter}",
+        "“{name}” has {what} from an earlier run, autosaved {age}." => {
+            "« {name} » contient {what} d'une utilisation précédente, enregistrement automatique {age}."
+        }
+        "{n} ch" => "{n} can.",
+        "{n} {unit} ago" => "il y a {n} {unit}",
+        "{n} {unit}s ago" => "il y a {n} {unit}s",
+        "{n} {what}s" => "{n} {what}s",
+        "{path}\nnot found" => "{path}\nintrouvable",
+        "{sr} Hz{note}" => "{sr} Hz{note}",
+        "{}  (missing)" => "{}  (manquant)",
+        "{} for {}" => "{} de {}",
+        "{} pan {}" => "{} pan {}",
+        "{} volume" => "Volume de {}",
+        "{} · {} Hz · {} ch" => "{} · {} Hz · {} can.",
+        "{} · {} Hz · {} ch · {}" => "{} · {} Hz · {} can. · {}",
+        "{}: missing" => "{} : manquant",
+        "AAF with embedded audio" => "AAF avec audio intégré",
+        "Type: AAF • external PCM WAV" => "Type : AAF • WAV PCM externes",
+        "Cannot import: {}" => "Impossible d'importer : {}",
+        "{tracks} new tracks • {sources} audio sources" => "{tracks} nouvelles pistes • {sources} sources audio",
+        "Multichannel" => "Multicanal",
+        "Unspecified" => "Non précisé",
+        "Copy full sources when saving" => "Copier les sources complètes à l'enregistrement",
+        "Clips retain all available audio before and after each edit." => {
+            "Les clips conservent tout l'audio disponible avant et après chaque montage."
+        }
+        "{} track name" => "Nom de la piste {}",
+        "Analyses the captured range on the selected tracks." => "Analyse la plage capturée sur les pistes sélectionnées.",
+        "Analyze at most {minutes} minutes at a time." => "Analysez au plus {minutes} minutes à la fois.",
+        "new mono bus" => "nouveau bus mono",
+        "new stereo bus" => "nouveau bus stéréo",
+        "Tap" => "Battre",
+        "Tap Tempo" => "Battre le tempo",
+        "Click on the beat to set the tempo" => "Cliquez en rythme pour définir le tempo",
+        "Device default ({} samples)" => "Valeur du périphérique ({} échantillons)",
+        "The audio settings were changed outside this window; your unapplied changes were replaced." => {
+            "Les réglages audio ont été modifiés hors de cette fenêtre ; vos changements non appliqués ont été remplacés."
+        }
+        "The device allows {}–{} samples; it runs at its default buffer." => {
+            "Le périphérique accepte {}–{} échantillons ; il fonctionne avec son tampon par défaut."
+        }
+        "The device did not take {} samples; it runs at its default buffer." => {
+            "Le périphérique n'a pas accepté {} échantillons ; il fonctionne avec son tampon par défaut."
+        }
+        "The device runs only at {} samples." => "Le périphérique fonctionne uniquement à {} échantillons.",
+        "The device runs at {} samples, not {}." => "Le périphérique fonctionne à {} échantillons, pas {}.",
+        "The device allows {}–{} samples; it runs at its default buffer, {} samples." => {
+            "Le périphérique accepte {}–{} échantillons ; il fonctionne avec son tampon par défaut, {} échantillons."
+        }
+        "The device did not take {} samples; it runs at its default buffer, {} samples." => {
+            "Le périphérique n'a pas accepté {} échantillons ; il fonctionne avec son tampon par défaut, {} échantillons."
+        }
+        "Capture Selection" => "Capturer la sélection",
+        "Captured analysis range from {start} to {end} samples." => "Plage d'analyse capturée de {start} à {end} échantillons.",
+        "Room Tone" => "Son d'ambiance",
+        "Set Room Tone" => "Définir le son d'ambiance",
+        "Fill Gaps with Room Tone" => "Combler les vides avec le son d'ambiance",
+        "Clear Room Tone" => "Effacer le son d'ambiance",
+        "AI Agents" => "Agents IA",
+        "Let AI agents use this window" => "Autoriser les agents IA à utiliser cette fenêtre",
+        "These settings are saved as you change them; Cancel doesn't undo them." => {
+            "Ces réglages sont enregistrés à mesure que vous les changez ; Annuler ne les rétablit pas."
+        }
+        "Browse… isn't available on this page yet: type the folder's path." => {
+            "Parcourir… n'est pas encore disponible sur cette page : saisissez le chemin du dossier."
+        }
+        "no playback engine running" => "aucun moteur de lecture en marche",
+        "no audio device" => "aucun périphérique audio",
+        "not measured in the browser" => "non mesuré dans le navigateur",
+        "waiting for the first device callback" => "en attente du premier appel du périphérique",
+        "Audio load: {} of {:.1} ms" => "Charge audio : {} sur {:.1} ms",
+        "Audio load: not measured ({why})" => "Charge audio : non mesurée ({why})",
+        "Late callbacks (dropouts): {} · worst {}" => "Appels en retard (coupures) : {} · pire {}",
+        "peak {}" => "pic {}",
+        "{} folder: {}" => "Dossier {} : {}",
+        "Marker" => "Marqueur",
+        "Color" => "Couleur",
+        "No color" => "Aucune couleur",
+        "Original color" => "Couleur d'origine",
+        "Ruler" => "Règle",
+        "Red" => "Rouge",
+        "Orange" => "Orange",
+        "Yellow" => "Jaune",
+        "Green" => "Vert",
+        "Teal" => "Bleu-vert",
+        "Blue" => "Bleu",
+        "Purple" => "Violet",
+        "Pink" => "Rose",
+        "Another memory location already has this number." => "Un autre emplacement mémoire porte déjà ce numéro.",
+        "Enter a start and an end in samples, with the end after the start." => {
+            "Indiquez un début et une fin en échantillons, la fin après le début."
+        }
+        "The start cannot be negative." => "Le début ne peut pas être négatif.",
+        "The end cannot be beyond {max} samples." => "La fin ne peut pas dépasser {max} échantillons.",
+        "The start is not a position." => "Le début n'est pas une position.",
+        "The end is not a position." => "La fin n'est pas une position.",
+        "The end is before the start." => "La fin est avant le début.",
+        "{name} ({n})" => "{name} ({n})",
+        "Show unavailable settings" => "Afficher les réglages indisponibles",
+        "Choose the app's light or dark appearance, or follow the system setting." => {
+            "Choisissez l'apparence claire ou sombre, ou suivez le réglage du système."
+        }
+        "Reduce optional animation and decoration during playback or all the time." => {
+            "Réduire les animations et décorations facultatives pendant la lecture ou en permanence."
+        }
+        "Set how many recent edits can be undone." => "Définir le nombre d'opérations récentes annulables.",
+        "Choose the starting level for new sends in the Mix window." => "Choisir le niveau initial des nouveaux départs dans la fenêtre Mixage.",
+        "Unloop" => "Défaire la boucle",
+        "Flatten" => "Aplatir",
+        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
+            "Retirer supprime les répétitions et garde le clip source. Aplatir transforme chaque répétition en clip indépendant."
+        }
+        "Alt" => "Alt",
+        "Cmd" => "Cmd",
+        "Ctrl" => "Ctrl",
+        "I / O" => "E/S",
+        "I A-E" => "I A-E",
+        "I F-J" => "I F-J",
+        "INST" => "INST",
+        "Notes" => "Notes",
+        "S A-E" => "D A-E",
+        "S F-J" => "D F-J",
+        "Shift" => "Maj",
+        "plugin" => "plug-in",
+        "semitones" => "demi-tons",
+        "t/l" => "t/l",
+        "Not connected: {folder}" => "Non connecté : {folder}",
+        "Brought {n} recording(s) online." => "{n} enregistrement(s) remis en ligne.",
+        "Found {n} recording(s) in the Media Folders." => "{n} enregistrement(s) trouvé(s) dans les dossiers médias.",
+        "Prefer {folder}" => "Préférer {folder}",
+        "Record into {folder}" => "Enregistrer dans {folder}",
+        "Remove {folder}" => "Retirer {folder}",
+        "Linked Media ({n} offline)" => "Médias liés ({n} hors ligne)",
+        "Link {name}" => "Lier {name}",
+        "{path}: its name isn't valid Unicode" => "{path} : son nom n'est pas de l'Unicode valide",
+        "{name}: offline" => "{name} : hors ligne",
+        "{name}: playback read failed" => "{name} : échec de lecture",
+        "Presets for instruments aren't supported yet: the engine applies presets to inserts only." => {
+            "Les presets d'instruments ne sont pas encore pris en charge : le moteur applique les presets uniquement aux inserts."
+        }
+        "no factory default for this plugin" => "aucun réglage d'usine pour ce plug-in",
+        "user presets need the desktop app" => "les presets utilisateur nécessitent l'application de bureau",
+        "the preset has no settings" => "le preset ne contient aucun réglage",
+        "★ Favorites" => "★ Favoris",
+        "Recent" => "Récents",
+        "All plugins" => "Tous les plug-ins",
+        "All instruments" => "Tous les instruments",
+        "Effects" => "Effets",
+        "Makers" => "Fabricants",
+        "Hidden" => "Masqués",
+        "Search plugins and presets" => "Rechercher des plug-ins et des presets",
+        "Favorites and hidden plugins are kept for this run only." => {
+            "Les favoris et plug-ins masqués ne sont conservés que jusqu'à la fermeture du logiciel."
+        }
+        "Insert" => "Insérer",
+        "Select a plugin to see its details and presets." => "Sélectionnez un plug-in pour voir ses détails et ses presets.",
+        "Select a track first" => "Sélectionnez d'abord une piste",
+        "Favorite" => "Favori",
+        "Presets" => "Presets",
+        "Save current" => "Enregistrer l'actuel",
+        "Click to select, double-click to insert with this preset" => "Cliquez pour sélectionner, double-cliquez pour insérer avec ce preset",
+        "New name" => "Nouveau nom",
+        "Rename" => "Renommer",
+        "None yet" => "Aucun pour l'instant",
+        "Presets for instruments aren't supported yet." => "Les presets d'instruments ne sont pas encore pris en charge.",
+        "This plugin's own presets aren't read yet." => "Les presets propres à ce plug-in ne sont pas encore lus.",
+        "no presets folder" => "aucun dossier de presets",
+        "saving a hosted plugin's settings as a preset isn't supported yet" => {
+            "enregistrer les réglages d'un plug-in externe comme preset n'est pas encore possible"
+        }
+        "the plugin isn't on the track" => "le plug-in n'est pas sur la piste",
+        "{plugin} is an instrument: drop it on an instrument track's instrument slot" => {
+            "{plugin} est un instrument : déposez-le sur l'emplacement d'instrument d'une piste d'instrument"
+        }
+        "{plugin} is an effect: drop it on an insert slot" => "{plugin} est un effet : déposez-le sur un emplacement d'insert",
+        "{plugin} inserted on {track}, replacing {old}" => "{plugin} inséré sur {track}, à la place de {old}",
+        "{plugin} inserted on {track}" => "{plugin} inséré sur {track}",
+        "{plugin} not inserted: {e}" => "{plugin} non inséré : {e}",
+        "{plugin} is already the instrument on {track}: its settings are kept" => {
+            "{plugin} est déjà l'instrument de {track} : ses réglages sont conservés"
+        }
+        "{track}, slot {slot}" => "{track}, emplacement {slot}",
+        "{plugin} not inserted: insert {slot} is no longer empty" => "{plugin} non inséré : l'insert {slot} n'est plus vide",
+        "{plugin} not inserted: {why}" => "{plugin} non inséré : {why}",
+        "{plugin} is a favorite" => "{plugin} est un favori",
+        "{plugin} is no longer a favorite" => "{plugin} n'est plus un favori",
+        "{plugin} hidden" => "{plugin} masqué",
+        "{plugin} shown" => "{plugin} affiché",
+        "{done} for this session only" => "{done} pour cette session uniquement",
+        "{done} for this session only: {reason}" => "{done} pour cette session uniquement : {reason}",
+        "{label}, {count} plugins" => "{label}, {count} plug-ins",
+        "· preset: {preset}" => "· preset : {preset}",
+        "{plugin} preset {preset}, {details}" => "Preset {preset} de {plugin}, {details}",
+        "{plugin}, {details}, favorite" => "{plugin}, {details}, favori",
+        "Insert on {track}" => "Insérer sur {track}",
+        "{plugin} preset" => "Preset de {plugin}",
+        "{preset}, preset" => "{preset}, preset",
+        "Could not save the preset: {e}" => "Impossible d'enregistrer le preset : {e}",
+        "{preset} already exists" => "{preset} existe déjà",
+        "{from} renamed to {to}" => "{from} renommé en {to}",
+        "Could not rename the preset: {e}" => "Impossible de renommer le preset : {e}",
+        "{preset} deleted" => "{preset} supprimé",
+        "Could not delete the preset: {e}" => "Impossible de supprimer le preset : {e}",
+        "{place} is now a kept window" => "{place} est maintenant une fenêtre conservée",
+        "Insert {letter}" => "Insert {letter}",
+        "Click to replace the plugin" => "Cliquez pour remplacer le plug-in",
+        "Enter on a focused slot, with the same keys, acts as a click" => {
+            "Entrée sur un emplacement sélectionné, avec les mêmes touches, équivaut à un clic"
+        }
+        "{}, bypassed" => "{}, en bypass",
+        "{}, active" => "{}, actif",
+        "Click to choose a plugin. Right-click for the quick menu. {many}" => {
+            "Cliquez pour choisir un plug-in. Clic droit pour le menu rapide. {many}"
+        }
+        "Replace Insert {} for {}" => "Remplacer l'insert {} de {}",
+        "{}: click to open or close · Shift-click to keep an extra window · right-click to change" => {
+            "{} : cliquez pour ouvrir ou fermer · Maj-clic pour garder une fenêtre supplémentaire · clic droit pour changer"
+        }
+        "drag to move · {alt}drag to copy" => "glisser pour déplacer · {alt}glisser pour copier",
+        "Insert bypass: {} bypassed, {} active" => "Bypass des inserts : {} en bypass, {} actifs",
+        "{n} track(s) using this path are nested in too many folders to be shown." => {
+            "{n} piste(s) utilisant ce chemin sont dans trop de dossiers imbriqués pour être affichées."
+        }
+        "Plugin Browser…" => "Navigateur de plug-ins…",
+        "Favorites" => "Favoris",
+        "Move to" => "Déplacer vers",
+        "Copy to" => "Copier vers",
+        "Without helper processes, a scan freezes the window until every plugin has loaded" => {
+            "Sans processus auxiliaires, l'analyse fige la fenêtre jusqu'au chargement de tous les plug-ins"
+        }
+        "Scanning plugins…" => "Analyse des plug-ins…",
+        "{name}, favorite" => "{name}, favori",
+        "{name}, hidden" => "{name}, masqué",
+        "Inserted {plugin} on 1 track" => "{plugin} inséré sur 1 piste",
+        "Inserted {plugin} on {n} tracks" => "{plugin} inséré sur {n} pistes",
+        "{head}; {n} skipped: {why}" => "{head} ; {n} ignorée(s) : {why}",
+        "An insert can't go in the instrument slot: drop it on an insert slot" => {
+            "Un insert ne va pas dans l'emplacement d'instrument : déposez-le sur un emplacement d'insert"
+        }
+        "An instrument goes only in another instrument or MIDI track's instrument slot" => {
+            "Un instrument va uniquement dans l'emplacement d'instrument d'une autre piste d'instrument ou MIDI"
+        }
+        "Copied {name} to {place}" => "{name} copié vers {place}",
+        "Moved {name} to {place}" => "{name} déplacé vers {place}",
+        "Used by another track" => "Utilisé par une autre piste",
+        "{track} · Send {letter}" => "{track} · Départ {letter}",
+        "Copied the send to {place}" => "Départ copié vers {place}",
+        "Moved the send to {place}" => "Départ déplacé vers {place}",
+        "Send {letter}: {bus}" => "Départ {letter} : {bus}",
+        "Send {letter}" => "Départ {letter}",
+        "Post-fader" => "Post-fader",
+        "Bus name" => "Nom du bus",
+        "{letter}, Send {which} for {track}" => "{letter}, départ {which} de {track}",
+        "{dest}, Send {which} level for {track}" => "{dest}, niveau du départ {which} de {track}",
+        "Click to change or remove the send · drag to move it · {alt}drag to copy it" => {
+            "Cliquez pour changer ou retirer le départ · glissez pour le déplacer · {alt}glisser pour le copier"
+        }
+        "Video tracks cannot be consolidated." => "Les pistes vidéo ne peuvent pas être consolidées.",
+        "Some crossfades were not created: neither clip has audio past the boundary" => {
+            "Certains fondus enchaînés n'ont pas été créés : aucun des deux clips n'a d'audio au-delà de la jonction"
+        }
+        "Crossfade shortened to the audio both clips have past the boundary" => {
+            "Fondu enchaîné raccourci à l'audio disponible au-delà de la jonction"
+        }
+        "Copied 1 clip" => "1 clip copié",
+        "Copied {n} clips" => "{n} clips copiés",
+        "Moved 1 clip" => "1 clip déplacé",
+        "Moved {n} clips" => "{n} clips déplacés",
+        "{placed}; {left}" => "{placed} ; {left}",
+        "Inverted mute on 1 clip" => "État muet inversé sur 1 clip",
+        "Inverted mute on {count} clips" => "État muet inversé sur {count} clips",
+        "Comments can hold {} characters" => "Les commentaires sont limités à {} caractères",
+        "1 automation lane left out: its parameter can't be automated on that plugin" => {
+            "1 voie d'automation laissée de côté : son paramètre n'est pas automatisable sur ce plug-in"
+        }
+        "{n} automation lanes left out: their parameters can't be automated on those plugins" => {
+            "{n} voies d'automation laissées de côté : leurs paramètres ne sont pas automatisables sur ces plug-ins"
+        }
+        "Audio output: the device has not answered yet. There is no sound until it does." => {
+            "Sortie audio : le périphérique n'a pas encore répondu. Il n'y a pas de son d'ici là."
+        }
+        "Audio output: “{name}” has answered and is in use." => "Sortie audio : « {name} » a répondu et est utilisé.",
+        "{name} on {track}" => "{name} sur {track}",
+        "Could not preserve the unplaced recording. The session was not changed." => {
+            "Impossible de conserver l'enregistrement non placé. La session n'a pas été modifiée."
+        }
+        "Its session file may have changed since, so save this recovery as a new session." => {
+            "Son fichier de session a pu changer depuis : enregistrez cette récupération comme nouvelle session."
+        }
+        "Loop take not placed: its recorded file could not be read" => "Prise en boucle non placée : son fichier enregistré n'a pas pu être lu",
+        "Loop take discarded: recording stopped before the loop start" => "Prise en boucle abandonnée : arrêt avant le début de la boucle",
+        "Loop take discarded: recording stopped before the middle of the first pass" => {
+            "Prise en boucle abandonnée : arrêt avant le milieu de la première passe"
+        }
+        "Cannot record: the audio output device has not answered yet." => {
+            "Impossible d'enregistrer : le périphérique de sortie audio n'a pas encore répondu."
+        }
+        "Stopped before the punch-in point: nothing was recorded" => "Arrêt avant le point de punch in : rien n'a été enregistré",
+        "{command} isn't available yet: {why}" => "{command} n'est pas encore disponible : {why}",
+        "{command} needs a value that a shortcut cannot give it." => "{command} a besoin d'une valeur qu'un raccourci ne peut pas donner.",
+        "The keys of {command} are fixed: one shortcut cannot say which of its choices to run." => {
+            "Les touches de {command} sont fixes : un seul raccourci ne peut pas indiquer lequel de ses choix exécuter."
+        }
+        "No slot picked: select a track, or click an empty insert slot" => {
+            "Aucun emplacement choisi : sélectionnez une piste ou cliquez sur un emplacement d'insert vide"
+        }
+        "Close" => "Fermer",
+        "All effects" => "Tous les effets",
+        "Category" => "Catégorie",
+        "Group by" => "Grouper par",
+        "Grid view" => "Vue en grille",
+        "List view" => "Vue en liste",
+        "Full browser" => "Navigateur complet",
+        "This view is kept for this run only." => "Cette vue n'est conservée que jusqu'à la fermeture du logiciel.",
+        "· Insert {slot}" => "· Insert {slot}",
+        "No slot picked: inserts on {track}'s first free slot" => "Aucun emplacement choisi : insertion dans le premier emplacement libre de {track}",
+        "{group}, {n} plugins" => "{group}, {n} plug-ins",
+        "· {plugin} preset: {preset}" => "· preset {plugin} : {preset}",
+        "Insert {slot} is no longer empty: pick another slot" => "L'insert {slot} n'est plus vide : choisissez un autre emplacement",
+        "Insert {slot} is no longer empty: a pick goes on the selected track" => {
+            "L'insert {slot} n'est plus vide : le choix va sur la piste sélectionnée"
+        }
+        "Piano roll" => "Piano roll",
+        "Step Sequencer" => "Séquenceur pas à pas",
+        "Fretboard" => "Manche de guitare",
+        "Select" => "Sélectionner",
+        "Draw" => "Dessiner",
+        "Erase" => "Gommer",
+        "Actions" => "Actions",
+        "Transpose up a semitone" => "Transposer d'un demi-ton vers le haut",
+        "Transpose down a semitone" => "Transposer d'un demi-ton vers le bas",
+        "Transpose up an octave" => "Transposer d'une octave vers le haut",
+        "Transpose down an octave" => "Transposer d'une octave vers le bas",
+        "Show Note Names" => "Afficher les noms de notes",
+        "Quantize options" => "Options de quantification",
+        "The session's grid is not a note value; the editor snaps to 1/16 notes" => {
+            "La grille de la session n'est pas une valeur de note ; l'éditeur se cale sur les doubles croches"
+        }
+        "The notes changed during the drag; nothing was erased" => "Les notes ont changé pendant le glissement ; rien n'a été gommé",
+        "MIDI Editor: {clip}, also showing: {names}" => "Éditeur MIDI : {clip}, affiche aussi : {names}",
+        "MIDI Editor: {clip}" => "Éditeur MIDI : {clip}",
+        "Also showing: {names}" => "Affiche aussi : {names}",
+        "MIDI Editor: {clip}, no other tracks shown" => "Éditeur MIDI : {clip}, aucune autre piste affichée",
+        "Playhead at bar {bar}, beat {beat} of the clip" => "Tête de lecture à la mesure {bar}, temps {beat} du clip",
+        "Quantize at {strength}% strength" => "Quantifier avec une force de {strength} %",
+        "Quantize with {swing}% swing" => "Quantifier avec un swing de {swing} %",
+        "Done: {action}" => "Fait : {action}",
+        "{value}, triplet" => "{value}, triolet",
+        "{value}, dotted" => "{value}, pointée",
+        "Grid: {value}" => "Grille : {value}",
+        "Piano keys, {key}: press a key, or use Up, Down and Enter, to hear it" => {
+            "Clavier, {key} : appuyez sur une touche, ou utilisez Haut, Bas et Entrée, pour l'entendre"
+        }
+        "No object tracks. Object routing isn't available yet." => "Aucune piste objet. Le routage des objets n'est pas encore disponible.",
+        "not measured" => "non mesuré",
+        "Loudness" => "Loudness",
+        "Group {name} is on" => "Le groupe {name} est activé",
+        "Group {name} is off" => "Le groupe {name} est désactivé",
+        "Selected {name}" => "{name} sélectionné",
+        "Not applied: {}" => "Non appliqué : {}",
+        "{} reset" => "{} réinitialisé",
+        "{} color" => "Couleur {}",
+        "{}, hex color" => "{}, couleur hexadécimale",
+        "Low contrast with {}: {} to 1, needs {} to 1" => "Contraste faible avec {} : {} pour 1, il faut {} pour 1",
+        "Preview of {}" => "Aperçu de {}",
+        "Track {}" => "Piste {}",
+        "Frequency response" => "Réponse en fréquence",
+        "{keys} cannot be a shortcut here." => "{keys} ne peut pas servir de raccourci ici.",
+        "The Erase tool does nothing on the neck: choose Select or Draw to write a fret" => {
+            "La gomme ne fait rien sur le manche : choisissez Sélectionner ou Dessiner pour écrire une case"
+        }
+        "{fret}, written" => "{fret}, écrite",
+        "{fret}, written near the insertion point" => "{fret}, écrite près du point d'insertion",
+        "Wrote {fret}" => "{fret} écrite",
+        "Keyboard: {note}" => "Clavier : {note}",
+        "Keyboard: {note}; written: {notes}" => "Clavier : {note} ; écrites : {notes}",
+        "Note Properties" => "Propriétés de la note",
+        "Release Velocity" => "Vélocité de relâchement",
+        "Length (ticks)" => "Durée (ticks)",
+        "Clip Start" => "Début du clip",
+        "Clip End" => "Fin du clip",
+        "The track has no instrument to play the note" => "La piste n'a pas d'instrument pour jouer la note",
+        "The track is inactive, so the note is not heard" => "La piste est inactive, la note n'est donc pas entendue",
+        "Too many notes at once: the note is not heard" => "Trop de notes à la fois : la note n'est pas entendue",
+        "No audio output: the note is not heard" => "Aucune sortie audio : la note n'est pas entendue",
+        "1 note is past the clip's end and won't play until the clip is extended." => {
+            "1 note dépasse la fin du clip et ne sera pas jouée tant que le clip n'est pas prolongé."
+        }
+        "Paste Here" => "Coller ici",
+        "Split Here" => "Scinder ici",
+        "Split on Grid" => "Scinder sur la grille",
+        "Join Notes" => "Joindre les notes",
+        "Fix Overlaps" => "Corriger les chevauchements",
+        "Time Range" => "Plage temporelle",
+        "Start Range Here" => "Début de la plage ici",
+        "End Range Here" => "Fin de la plage ici",
+        "Select Notes in Range" => "Sélectionner les notes de la plage",
+        "Delete Range" => "Supprimer la plage",
+        "Copy Range" => "Copier la plage",
+        "Cut Range" => "Couper la plage",
+        "Delete Range and Close Gap" => "Supprimer la plage et refermer l'espace",
+        "Insert Space" => "Insérer de l'espace",
+        "Trim Clip to Range" => "Rogner le clip à la plage",
+        "Extend Clip Start" => "Prolonger le début du clip",
+        "Extend Clip End" => "Prolonger la fin du clip",
+        "Ramp Up" => "Rampe montante",
+        "Ramp Down" => "Rampe descendante",
+        "{n} notes are past the clip's end and won't play until the clip is extended." => {
+            "{n} notes dépassent la fin du clip et ne seront pas jouées tant que le clip n'est pas prolongé."
+        }
+        "Groups Menu" => "Menu Groupes",
+        "Duplicate…" => "Dupliquer…",
+        "Hide Tracks in Group" => "Masquer les pistes du groupe",
+        "Show Only Tracks in Group" => "Afficher uniquement les pistes du groupe",
+        "Show All Tracks" => "Afficher toutes les pistes",
+        "Show Notes in MIDI Editor: {name}" => "Afficher les notes dans l'éditeur MIDI : {name}",
+        "New Group… ({})" => "Nouveau groupe… ({})",
+        "Deleted 1 active group" => "1 groupe actif supprimé",
+        "Deleted {n} active groups" => "{n} groupes actifs supprimés",
+        "Deleted 1 active group, which this list was not showing" => "1 groupe actif supprimé, que cette liste n'affichait pas",
+        "Deleted {n} active groups, {unseen} of them not shown in this list" => {
+            "{n} groupes actifs supprimés, dont {unseen} non affichés dans cette liste"
+        }
+        "The selected clips take the color in the Edit window too" => "Les clips sélectionnés prennent aussi la couleur dans la fenêtre Édition",
+        "Apply to" => "Appliquer à",
+        "Clips cannot be set to no color yet; they are unchanged" => "Les clips ne peuvent pas encore être sans couleur ; ils sont inchangés",
+        "Hold Color" => "Garder la couleur",
+        "Keep the chosen color marked while the selection changes" => "Garder la couleur choisie marquée quand la sélection change",
+        "Current color" => "Couleur actuelle",
+        "Current color: nothing selected" => "Couleur actuelle : rien n'est sélectionné",
+        "Current color {code}" => "Couleur actuelle {code}",
+        "Color {column}, row {row}" => "Couleur {column}, rangée {row}",
+        "No impulse response: the track passes unchanged" => "Aucune réponse impulsionnelle : la piste passe sans changement",
+        "Load Impulse Response…" => "Charger une réponse impulsionnelle…",
+        "No file chooser here: load a response with the mix.impulse_load command" => {
+            "Pas de sélecteur de fichier ici : chargez une réponse avec la commande mix.impulse_load"
+        }
+        "Clear Impulse Response" => "Effacer la réponse impulsionnelle",
+        "Drop an impulse response here" => "Déposez une réponse impulsionnelle ici",
+        "Keep this window" => "Garder cette fenêtre",
+        "A kept window stays open; the reusable one shows the next insert you click" => {
+            "Une fenêtre conservée reste ouverte ; la fenêtre réutilisable affiche le prochain insert cliqué"
+        }
+        "Not a value for this parameter" => "Ce n'est pas une valeur pour ce paramètre",
+        "Load Preset File…" => "Charger un fichier de preset…",
+        "No file chooser here: load a preset with the mix.load_plugin_preset command" => {
+            "Pas de sélecteur de fichier ici : chargez un preset avec la commande mix.load_plugin_preset"
+        }
+        "Loaded preset {name}" => "Preset {name} chargé",
+        "Loaded preset {name}, also on linked tracks: {n}" => "Preset {name} chargé, aussi sur les pistes liées : {n}",
+        "Previous steps" => "Pas précédents",
+        "Next steps" => "Pas suivants",
+        "Playing" => "En lecture",
+        "Arrow keys move, Enter turns a step on or off, plus and minus change its velocity." => {
+            "Les flèches déplacent, Entrée active ou désactive un pas, plus et moins changent sa vélocité."
+        }
+        "Steps {from}–{to} of {steps}" => "Pas {from}–{to} sur {steps}",
+        "{row}, step {step}" => "{row}, pas {step}",
+        "Velocity, {row}" => "Vélocité, {row}",
+        "{row}, step {step} velocity" => "{row}, vélocité du pas {step}",
+        "Show frame time in the status bar" => "Afficher le temps d'image dans la barre d'état",
+        "Device dropouts (xruns): not reported by this audio system" => "Coupures du périphérique (xruns) : non signalées par ce système audio",
+        "Reading the folder…" => "Lecture du dossier…",
+        "The folder can't be read." => "Le dossier ne peut pas être lu.",
+        "device not answering yet (silent clock)" => "le périphérique ne répond pas encore (horloge silencieuse)",
+        "Latency" => "Latence",
+        "not reported" => "non signalée",
+        "not open" => "non ouverte",
+        "LFE low-pass" => "Passe-bas LFE",
+        "Low-passes what surround panners send to the LFE" => "Applique un passe-bas à ce que les panners surround envoient au LFE",
+        "Device dropouts (xruns): {}" => "Coupures du périphérique (xruns) : {}",
+        "{:.1} ms ({} samples)" => "{:.1} ms ({} échantillons)",
+        "output {} · input {}" => "sortie {} · entrée {}",
+        "The device was opened with {} samples, not {}." => "Le périphérique a été ouvert avec {} échantillons, pas {}.",
+        "Video in Separate Window" => "Vidéo dans une fenêtre séparée",
+        "Show the picture in its own window, e.g. full screen on a second monitor" => {
+            "Afficher l'image dans sa propre fenêtre, par exemple en plein écran sur un second moniteur"
+        }
+        "Full Screen" => "Plein écran",
+        "Select an instrument or MIDI track" => "Sélectionnez une piste d'instrument ou MIDI",
+        "`{item}` isn't available yet: {why}" => "`{item}` n'est pas encore disponible : {why}",
+        "reset PREAMP trim" => "réinitialiser le trim du PRÉAMPLI",
+        "In folder {}" => "Dans le dossier {}",
+        "In folder {}, inside {}" => "Dans le dossier {}, à l'intérieur de {}",
+        "{} folder, open" => "Dossier {}, ouvert",
+        "{} folder, closed" => "Dossier {}, fermé",
+        "Edit toolbar" => "Barre d'outils d'édition",
+        "S, Solo: Clear All Solos" => "S, Solo : désactiver tous les solos",
+        "Shift-click for Half-Speed Playback when stopped" => "Maj-clic pour la lecture à mi-vitesse, à l'arrêt",
+        "Control-click to toggle Loop Playback when stopped" => "Ctrl-clic pour activer la lecture en boucle, à l'arrêt",
+        "Right-click or press Shift+F10 for playback options" => "Clic droit ou Maj+F10 pour les options de lecture",
+        "Finish recording before bouncing" => "Terminez l'enregistrement avant de faire un bounce",
+        "An import is using that file: wait for it to finish, or cancel it" => {
+            "Une importation utilise ce fichier : attendez qu'elle se termine, ou annulez-la"
+        }
+        "Finish or cancel the bounce before recording" => "Terminez ou annulez le bounce avant d'enregistrer",
+        "Wait for the bounce to finish publishing" => "Attendez que le bounce finisse d'écrire son fichier",
+        "Writing the finished file" => "Écriture du fichier final",
+        "Publishing {name}" => "Écriture de {name}",
+        "No track has an unused playlist." => "Aucune piste n'a de playlist inutilisée.",
+        "Choose the unused playlists to delete. The playlist each track plays stays." => {
+            "Choisissez les playlists inutilisées à supprimer. Celle que chaque piste joue est conservée."
+        }
+        "{track}: {playlist}" => "{track} : {playlist}",
+        "Identify Beat: selection (or up to the cursor) is" => "Identifier le temps : la sélection (ou jusqu'au curseur) fait",
+        "Nothing is selected: changes every tempo of the session." => "Rien n'est sélectionné : change tous les tempos de la session.",
+        "This session has no MIDI or instrument tracks." => "Cette session n'a aucune piste MIDI ou d'instrument.",
+        "A negative offset plays the track earlier, a positive one later." => {
+            "Un décalage négatif joue la piste plus tôt, un décalage positif plus tard."
+        }
+        "Reset All" => "Tout réinitialiser",
+        "Offset in samples: {track}" => "Décalage en échantillons : {track}",
+        "The template's tracks, routing and settings, with no clips, at the template's sample rate." => {
+            "Les pistes, le routage et les réglages du modèle, sans clips, à la fréquence d'échantillonnage du modèle."
+        }
+        "No template: a blank session at the sample rate chosen." => "Pas de modèle : une session vide à la fréquence d'échantillonnage choisie.",
+        "MIDI Input Filter changed. Reopen it to edit the current settings." => {
+            "Le filtre d'entrée MIDI a changé. Rouvrez-le pour modifier les réglages actuels."
+        }
+        "The demo session, at its own sample rate of {hz} Hz." => "La session de démonstration, à sa propre fréquence de {hz} Hz.",
+        "Busses: {names}" => "Bus : {names}",
+        "Clipped: click to clear the clip lights" => "Écrêtage : cliquez pour éteindre les témoins",
+        "{name} clip light" => "Témoin d'écrêtage de {name}",
+        "Surround pan left to right, {track}" => "Pan surround de gauche à droite, {track}",
+        "Surround pan back to front, {track}" => "Pan surround d'arrière en avant, {track}",
+        "Divergence, {track}" => "Divergence, {track}",
+        "Z (height), {track}" => "Z (hauteur), {track}",
+        "No plugins match." => "Aucun plug-in ne correspond.",
+        "Search name, maker or category" => "Rechercher un nom, un fabricant ou une catégorie",
+        "Search installed plugins" => "Rechercher dans les plug-ins installés",
+        "Plugin settings are kept for this run only." => "Les réglages des plug-ins ne sont conservés que jusqu'à la fermeture du logiciel.",
+        "Only the standard folders" => "Dossiers standard uniquement",
+        "Add folder…" => "Ajouter un dossier…",
+        "Folder to scan" => "Dossier à analyser",
+        "Scan for new" => "Rechercher les nouveaux",
+        "Read only plugin files that are new or changed" => "Lire uniquement les fichiers de plug-ins nouveaux ou modifiés",
+        "Rescan all" => "Tout réanalyser",
+        "Read every plugin file again" => "Relire tous les fichiers de plug-ins",
+        "NEW" => "NOUVEAU",
+        "Format off" => "Format désactivé",
+        "New" => "Nouveau",
+        "Scanned" => "Analysé",
+        "{count} match" => "{count} résultats",
+        "New {count}" => "Nouveaux {count}",
+        "Failed {count}" => "Échecs {count}",
+        "Hidden {count}" => "Masqués {count}",
+        "{shown} of {total} plugins" => "{shown} plug-ins sur {total}",
+        "{folder}, remove" => "{folder}, retirer",
+        "Remove {path}" => "Retirer {path}",
+        "{format} folder…" => "Dossier {format}…",
+        "Add for {format}" => "Ajouter pour {format}",
+        "Failed: {reason}" => "Échec : {reason}",
+        "Hide {plugin}" => "Masquer {plugin}",
+        "{path} added. Scan for new reads its plugins." => "{path} ajouté. « Rechercher les nouveaux » lira ses plug-ins.",
+        "{path} removed" => "{path} retiré",
+        "Couldn't load the file: {reason}" => "Impossible de charger le fichier : {reason}",
+        "Scan finished: {count} plugins, {failed} files couldn't be loaded" => "Analyse terminée : {count} plug-ins, {failed} fichiers non chargés",
+        " The tracks inside the folder stay in the session." => " Les pistes contenues dans le dossier restent dans la session.",
+        "Link to the file instead of copying it" => "Lier le fichier au lieu de le copier",
+        "The session plays the file from where it is. Moving or changing the file changes the session." => {
+            "La session lit le fichier là où il se trouve. Le déplacer ou le modifier change la session."
+        }
+        "Custom" => "Personnalisé",
+        "Bounce is available." => "Le bounce est disponible.",
+        "The question changed since Clear was chosen; read it again. Nothing was removed." => {
+            "La question a changé depuis que vous avez choisi Effacer ; relisez-la. Rien n'a été retiré."
+        }
+        "The tracks changed since Delete was chosen; nothing was deleted." => {
+            "Les pistes ont changé depuis que vous avez choisi Supprimer ; rien n'a été supprimé."
+        }
+        "The unused playlists changed since the list opened; nothing was deleted." => {
+            "Les playlists inutilisées ont changé depuis l'ouverture de la liste ; rien n'a été supprimé."
+        }
+        "Wait for the bounce to finish publishing: nothing was saved and the session stays open" => {
+            "Attendez que le bounce finisse d'écrire son fichier : rien n'a été enregistré et la session reste ouverte"
+        }
+        "Attributes" => "Attributs",
+        "Attribute preset" => "Preset d'attributs",
+        "Could not load the preset" => "Impossible de charger le preset",
+        "Group attributes" => "Attributs du groupe",
+        "Save preset" => "Enregistrer le preset",
+        "Another preset already uses this file name" => "Un autre preset utilise déjà ce nom de fichier",
+        "{names} and {n} more" => "{names} et {n} de plus",
+        "Delete the track \"{name}\"?" => "Supprimer la piste « {name} » ?",
+        "Delete {n} tracks ({names})?" => "Supprimer {n} pistes ({names}) ?",
+        "{plugin} on {track}" => "{plugin} sur {track}",
+        " This plugin loses the audio it plays: {plugin}." => " Ce plug-in perd l'audio qu'il joue : {plugin}.",
+        " These plugins lose the audio they play: {plugins}." => " Ces plug-ins perdent l'audio qu'ils jouent : {plugins}.",
+        "Saved without the sampler's sample, which has no audio in this session: {}" => {
+            "Enregistré sans l'échantillon du sampler, qui n'a pas d'audio dans cette session : {}"
+        }
+        "The sampler's sample isn't in this session: load {} again" => "L'échantillon du sampler n'est pas dans cette session : rechargez {}",
+        "Insert {} controls" => "Contrôles de l'insert {}",
+        "Insert {} bypass" => "Bypass de l'insert {}",
+        "Send {} level" => "Niveau du départ {}",
+        "Send {} mute" => "Muet du départ {}",
+        "Send {} pan" => "Pan du départ {}",
+        "New Track…" => "Nouvelle piste…",
+        "Import Audio…" => "Importer de l'audio…",
+        "Record on a New Track" => "Enregistrer sur une nouvelle piste",
+        "Add a track, bring in audio or record to begin." => "Ajoutez une piste, importez de l'audio ou enregistrez pour commencer.",
+        "This session is empty" => "Cette session est vide",
+        "Cannot record: a take is already being recorded. Stop it first." => {
+            "Impossible d'enregistrer : une prise est déjà en cours. Arrêtez-la d'abord."
+        }
+        "Open {name}" => "Ouvrir {name}",
+        "No markers in view." => "Aucun marqueur visible.",
+        "Go To" => "Aller à",
+        "Edit…" => "Modifier…",
+        "{name} starts at {start}." => "{name} commence à {start}.",
+        "Deleted {name}." => "{name} supprimé.",
+        "{name}, folder track" => "{name}, piste dossier",
+        "MIDI input for {}" => "Entrée MIDI de {}",
+        "The drop was cancelled: the clips changed while you dragged them." => {
+            "Le dépôt a été annulé : les clips ont changé pendant que vous les faisiez glisser."
+        }
+        "No markers on this track." => "Aucun marqueur sur cette piste.",
+        "{name} at {at}." => "{name} à {at}.",
+        "{name} markers" => "Marqueurs de {name}",
+        "Collapsed folder. Clips in view are on hidden preview rows." => "Dossier replié. Les clips visibles sont sur des lignes d'aperçu masquées.",
+        "Locate source files in:" => "Chercher les fichiers sources dans :",
+        "MXF recordings are not copied. They play from where they are, and are found in the Media Folders by their file package." => {
+            "Les enregistrements MXF ne sont pas copiés. Ils sont lus là où ils se trouvent et retrouvés dans les dossiers médias grâce à leur identifiant."
+        }
+        "Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations." => {
+            "Le gain de clip, ses lignes, les fondus et les marqueurs sont repris. Voir les avertissements d'importation pour les effets et approximations."
+        }
+        "AAF imported, with {n} recording(s) offline." => "AAF importé, avec {n} enregistrement(s) hors ligne.",
+        "Import markers ({n})" => "Importer les marqueurs ({n})",
+        "Markers: {n}" => "Marqueurs : {n}",
+        "The MIDI file's tempo and meter replaced the session's." => "Le tempo et la mesure du fichier MIDI ont remplacé ceux de la session.",
+        "A bounce is writing that file: import it when the bounce has finished" => {
+            "Un bounce écrit ce fichier : importez-le quand le bounce sera terminé"
+        }
+        "Import cancelled" => "Importation annulée",
+        "{name}: could not start reading it ({why})" => "{name} : la lecture n'a pas pu commencer ({why})",
+        "Linked {name}" => "{name} lié",
+        "{name}: the file changed while it was read. Reading it again." => {
+            "{name} : le fichier a changé pendant la lecture. Nouvelle lecture en cours."
+        }
+        "{name}: the file kept changing while it was read. Import it again when it is complete." => {
+            "{name} : le fichier n'a cessé de changer pendant la lecture. Importez-le à nouveau quand il sera complet."
+        }
+        "{name}: only the sound was imported. The picture could not be used: {why}" => {
+            "{name} : seul le son a été importé. L'image n'a pas pu être utilisée : {why}"
+        }
+        "{name}: imported without its soundtrack, which could not be used: {why}" => {
+            "{name} : importé sans sa bande son, qui n'a pas pu être utilisée : {why}"
+        }
+        "Set Record Tracks to Auto Input" => "Pistes armées en entrée automatique",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "Le gain de clip fixe et la durée des transitions sont repris. Voir les avertissements d'importation pour les effets et approximations."
+        }
+        "{} folder" => "Dossier {}",
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
+            "Départ {which} vers {name} : {db} dB\nCliquez pour le fader du départ · glissez verticalement pour régler · Maj-glisser pour un réglage fin · Alt-clic pour 0 dB · clic droit pour les options"
+        }
+        "The session's folder" => "Le dossier de la session",
+        "Blank session" => "Session vide",
+        "No tracks, at the sample rate chosen below" => "Aucune piste, à la fréquence d'échantillonnage choisie ci-dessous",
+        "Demo session" => "Session de démonstration",
+        "The demo song, at its own sample rate" => "Le morceau de démonstration, à sa propre fréquence d'échantillonnage",
+        "Start from" => "Partir de",
+        "Reading the templates folder…" => "Lecture du dossier des modèles…",
+        "Templates you save with File › Save As Template are listed here." => {
+            "Les modèles enregistrés avec Fichier › Enregistrer comme modèle apparaissent ici."
+        }
+        "Template" => "Modèle",
+        "None (blank session)" => "Aucun (session vide)",
+        "Value" => "Valeur",
+        "Shape" => "Forme",
+        "The search of the Media Folders stopped." => "La recherche dans les dossiers médias s'est arrêtée.",
+        "Find identified recordings in folders on this computer when they aren't where a session saved them." => {
+            "Retrouver les enregistrements identifiés dans des dossiers de cet ordinateur quand ils ne sont plus là où la session les a enregistrés."
+        }
+        "Prefer" => "Préférer",
+        "Play from this folder when several hold the same recording." => "Lire depuis ce dossier quand plusieurs contiennent le même enregistrement.",
+        "Linked Media" => "Médias liés",
+        "Scanning Media Folders…" => "Analyse des dossiers médias…",
+        "Scan Media Folders" => "Analyser les dossiers médias",
+        "Previous page" => "Page précédente",
+        "Next page" => "Page suivante",
+        "Link" => "Lier",
+        "The selected track changed: choose the instrument again" => "La piste sélectionnée a changé : choisissez à nouveau l'instrument",
+        "Band" => "Bande",
+        "All 24 bands are in use" => "Les 24 bandes sont utilisées",
+        "add a band" => "ajouter une bande",
+        "Byp, bypass" => "Byp, bypass",
+        "Ø, polarity invert" => "Ø, inversion de polarité",
+        "Auto, auto gain" => "Auto, gain automatique",
+        "switch between A and B" => "basculer entre A et B",
+        "B to A, copy to the other slot" => "B vers A, copier dans l'autre mémoire",
+        "A to B, copy to the other slot" => "A vers B, copier dans l'autre mémoire",
+        "B copied to the other slot" => "B copié dans l'autre mémoire",
+        "A copied to the other slot" => "A copié dans l'autre mémoire",
+        "Close the band card" => "Fermer la fiche de la bande",
+        "band on" => "bande active",
+        "Cut it" => "Couper",
+        "Sweep" => "Balayer",
+        "Dyn" => "Dyn",
+        "Dyn, dynamic" => "Dyn, dynamique",
+        "Remove the band" => "Retirer la bande",
+        "DYNAMICS" => "DYNAMIQUE",
+        "Slope" => "Pente",
+        "gain range" => "plage de gain",
+        "Add a" => "Ajouter",
+        "Dynamic" => "Dynamique",
+        "An agent tried to change a keyboard shortcut. Only you can change them." => {
+            "Un agent a essayé de changer un raccourci clavier. Vous seul pouvez les changer."
+        }
+        "An agent tried to close Keyboard Shortcuts over your changes. Only you can accept or cancel them." => {
+            "Un agent a essayé de fermer les raccourcis clavier malgré vos changements. Vous seul pouvez les accepter ou les annuler."
+        }
+        "Choose a command's shortcut and press the new keys. Esc leaves it as it is." => {
+            "Choisissez le raccourci d'une commande et appuyez sur les nouvelles touches. Échap le laisse tel quel."
+        }
+        "Reset all" => "Tout réinitialiser",
+        "Reset section" => "Réinitialiser la section",
+        "Go back to Orion-Studio's color" => "Revenir à la couleur d'Orion-Studio",
+        "Raised panel" => "Panneau en relief",
+        "Delete Active Groups" => "Supprimer les groupes actifs",
+        "Load Plugin Preset" => "Charger un preset de plug-in",
+        "Load Impulse Response" => "Charger une réponse impulsionnelle",
+        "Move to Track Above" => "Déplacer vers la piste au-dessus",
+        "Move to Track Below" => "Déplacer vers la piste en dessous",
+        "Invert Clip Mute" => "Inverser l'état muet des clips",
+        "Copy Clips" => "Copier les clips",
+        "Show Tracks Using Path" => "Afficher les pistes utilisant ce chemin",
+        "Show Only Tracks Using Path" => "Afficher uniquement les pistes utilisant ce chemin",
+        "Split Notes at Ticks" => "Scinder les notes aux ticks",
+        "Change Note Velocity" => "Modifier la vélocité des notes",
+        "Write Fret Note" => "Écrire une note sur le manche",
+        "Session Comments" => "Commentaires de la session",
+        "Move or Copy Instrument" => "Déplacer ou copier l'instrument",
+        "Move or Copy Insert" => "Déplacer ou copier l'insert",
+        "Move or Copy Send" => "Déplacer ou copier le départ",
+        "Cut Notes" => "Couper les notes",
+        "Paste Notes" => "Coller les notes",
+        "Duplicate Notes" => "Dupliquer les notes",
+        "Cut Note Range" => "Couper la plage de notes",
+        "Delete Note Range" => "Supprimer la plage de notes",
+        "Insert Note Range" => "Insérer une plage de notes",
+        "Copy Notes" => "Copier les notes",
+        "Copy Note Range" => "Copier la plage de notes",
+        "Duplicate Group" => "Dupliquer le groupe",
+        "Restore Previously Shown Tracks" => "Rétablir les pistes affichées précédemment",
+        "Reveal Track" => "Révéler la piste",
+        "Merge into Stereo" => "Fusionner en stéréo",
+        "Session Data (AAF)..." => "Données de session (AAF)...",
+        "Set LFE Low-Pass" => "Régler le passe-bas LFE",
+        "Move Tempo Change" => "Déplacer le changement de tempo",
+        "Set Note Properties" => "Définir les propriétés de la note",
+        "Mute Send" => "Couper le départ",
+        "Set Step" => "Définir un pas",
+        "Read Steps" => "Lire les pas",
+        "Set Clip Gain Breakpoint" => "Définir un point de gain de clip",
+        "Remove Clip Gain Breakpoint" => "Supprimer un point de gain de clip",
+        "Fix Overlapping Notes" => "Corriger les notes qui se chevauchent",
+        "Monitor Input on Record-Enabled Tracks" => "Écouter l'entrée des pistes armées",
+        "Route to Track" => "Router vers la piste",
+        "Plugin Manager" => "Gestionnaire de plug-ins",
+        "Plugin Browser" => "Navigateur de plug-ins",
+        "Cancel Import" => "Annuler l'importation",
+        "Show Plugin Window" => "Afficher la fenêtre du plug-in",
+        "Close Plugin Window" => "Fermer la fenêtre du plug-in",
+        "Keep Plugin Window" => "Garder la fenêtre du plug-in",
+        "Edit with ARA Plugin" => "Éditer avec un plug-in ARA",
+        "Video Full Screen" => "Vidéo en plein écran",
+        "Hold Palette Color" => "Garder la couleur de la palette",
+        "Read Loudness" => "Lire le loudness",
+        "Reset Loudness" => "Réinitialiser le loudness",
+        "Import Session Data (AAF)" => "Importer des données de session (AAF)",
+        "Audio Load" => "Charge audio",
+        "Set Keyboard Shortcut" => "Définir un raccourci clavier",
+        "Interface Scale" => "Échelle de l'interface",
+        "Custom Colors" => "Couleurs personnalisées",
+        "Set Custom Color" => "Définir une couleur personnalisée",
+        "Reset Custom Colors" => "Réinitialiser les couleurs personnalisées",
+        "Export Look" => "Exporter l'apparence",
+        "Import Look" => "Importer une apparence",
+        "Agent Settings" => "Réglages des agents",
+        "Adjust Clip Gain..." => "Régler le gain de clip...",
+        "object routing isn't implemented" => "le routage des objets n'existe pas encore",
+        "there is no window to choose the record folders" => "il n'y a pas de fenêtre pour choisir les dossiers d'enregistrement",
+        "nothing uses this setting yet" => "rien n'utilise encore ce réglage",
+        "Audition Note" => "Préécouter la note",
+        "MIDI Editor Tool" => "Outil de l'éditeur MIDI",
+        "MIDI Editor View" => "Vue de l'éditeur MIDI",
+        "Show Note Names in the MIDI Editor" => "Afficher les noms de notes dans l'éditeur MIDI",
+        "Show Notes in MIDI Editor" => "Afficher les notes dans l'éditeur MIDI",
+        "Audition Plugin Band" => "Préécouter une bande du plug-in",
+        "Main volume" => "Volume principal",
+        "Main mute" => "Muet principal",
+        "Main pan" => "Pan principal",
+        "Inserts A–J" => "Inserts A–J",
+        "Sends A–J" => "Départs A–J",
+        "Mix record enable" => "Armement (mixage)",
+        "Mix input monitoring" => "Écoute de l'entrée (mixage)",
+        "Mix solo" => "Solo (mixage)",
+        "Mix automation mode" => "Mode d'automation (mixage)",
+        "List Plugin Parameters" => "Lister les paramètres du plug-in",
+        "List Plugin Presets" => "Lister les presets du plug-in",
+        "List Plugin Catalog" => "Lister le catalogue de plug-ins",
+        "Set Favorite Plugin" => "Définir un plug-in favori",
+        "Set Hidden Plugin" => "Masquer un plug-in",
+        "Plugin Settings" => "Réglages des plug-ins",
+        "Switch Plugin Format" => "Activer un format de plug-in",
+        "Add Plugin Folder" => "Ajouter un dossier de plug-ins",
+        "Remove Plugin Folder" => "Retirer un dossier de plug-ins",
+        "Set Plugin List View" => "Définir la vue de la liste de plug-ins",
+        "Scan Plugins" => "Analyser les plug-ins",
+        "Mark Plugins Seen" => "Marquer les plug-ins comme vus",
+        "List Session Templates" => "Lister les modèles de session",
+        "Save Group Attribute Preset" => "Enregistrer un preset d'attributs de groupe",
+        "Load Group Attribute Preset" => "Charger un preset d'attributs de groupe",
+        "Toggle Record Tracks Between Auto Input and Input Only" => "Basculer les pistes armées entre entrée automatique et entrée seule",
+        "Tracks Using Path" => "Pistes utilisant ce chemin",
+        "Select Tracks Using Path" => "Sélectionner les pistes utilisant ce chemin",
+        "Display Groups" => "Afficher les groupes",
+        "Media Catalog Settings" => "Réglages du catalogue de médias",
+        "Source Locations" => "Emplacements des sources",
+        "Read Linear Timecode..." => "Lire le timecode linéaire...",
+        "Impulse Response" => "Réponse impulsionnelle",
+        "Alternate take" => "Prise alternative",
+        "Lost take" => "Prise perdue",
+        "Rendered (High Quality)" => "Rendu (haute qualité)",
+        "Shared Projects" => "Projets partagés",
+        "No ARA plug-ins" => "Aucun plug-in ARA",
+        "Analog Saturation" => "Saturation analogique",
+        "Activate Analog Saturation" => "Activer la saturation analogique",
+        "no editor" => "pas d'éditeur",
+        "LFO" => "LFO",
+        "Envelope" => "Enveloppe",
+        "Left to Right" => "Gauche vers droite",
+        "Right to Left" => "Droite vers gauche",
+        "Sine" => "Sinus",
+        "Triangle" => "Triangle",
+        "Square" => "Carré",
+        "Saw" => "Dent de scie",
+        "Saw Up" => "Dent de scie montante",
+        "Saw Down" => "Dent de scie descendante",
+        "Half Sine" => "Demi-sinus",
+        "4 Step Triangle" => "Triangle à 4 paliers",
+        "Free" => "Libre",
+        "Single" => "Unique",
+        "Beat Clock" => "Horloge MIDI",
+        "16th Note" => "Double croche",
+        "8th Note" => "Croche",
+        "1 Beat" => "1 temps",
+        "2 Beats" => "2 temps",
+        "1 Bar" => "1 mesure",
+        "2 Bars" => "2 mesures",
+        "4 Bars" => "4 mesures",
+        "Source" => "Source",
+        "Trigger" => "Déclencheur",
+        "Bypassed" => "En bypass",
+        "Active" => "Actif",
+        "Bell" => "Cloche",
+        "Low Shelf" => "Plateau grave",
+        "High Shelf" => "Plateau aigu",
+        "High Cut" => "Coupe-haut",
+        "Notch" => "Coupe-bande",
+        "Band Pass" => "Passe-bande",
+        "Left" => "Gauche",
+        "Right" => "Droite",
+        "Mid" => "Mid",
+        "Side" => "Side",
+        "Solo Band" => "Bande en solo",
+        "Auto Gain" => "Gain automatique",
+        "Dynamic Attack" => "Attaque dynamique",
+        "Dynamic Release" => "Relâchement dynamique",
+        "Reverb Gain" => "Gain de réverbe",
+        "IR Reverb" => "Réverbe à convolution",
+        "LMF" => "Bas-médium",
+        "HMF" => "Haut-médium",
+        "High Pass" => "Passe-haut",
+        "Low Pass" => "Passe-bas",
+        "Down" => "Bas",
+        "Up & Down" => "Haut et bas",
+        "Up" => "Haut",
+        "Bit Crusher" => "Réducteur de résolution",
+        "Crush" => "Écrasement",
+        "Half Wave" => "Demi-onde",
+        "Full Wave" => "Onde complète",
+        "Clean I" => "Clair I",
+        "Clean II" => "Clair II",
+        "Resonant I" => "Résonant I",
+        "Resonant II" => "Résonant II",
+        "Distort I" => "Distorsion I",
+        "Distort II" => "Distorsion II",
+        "Character" => "Caractère",
+        "Stages" => "Étages",
+        "Ring" => "Anneau",
+        "Frequency Mod" => "Modulation de fréquence",
+        "Resonator +" => "Résonateur +",
+        "Resonator -" => "Résonateur -",
+        "Sample & Hold" => "Échantillonneur-bloqueur",
+        "One Shot" => "Lecture unique",
+        "Forward" => "En avant",
+        "Ping-Pong" => "Aller-retour",
+        "Play Mode" => "Mode de lecture",
+        "Loop" => "Boucle",
+        "White Noise" => "Bruit blanc",
+        "Pink Noise" => "Bruit rose",
+        "Osc 1" => "Osc 1",
+        "Osc 2" => "Osc 2",
+        "Settings could not be read: {error}" => "Impossible de lire les réglages : {error}",
+        "Settings could not be restored: {error}" => "Impossible de restaurer les réglages : {error}",
+        "Settings could not be saved: {error}" => "Impossible d'enregistrer les réglages : {error}",
+        "Settings file exceeds the 4 MiB limit" => "Le fichier de réglages dépasse la limite de 4 Mio",
+        "Settings exceed the 4 MiB limit" => "Les réglages dépassent la limite de 4 Mio",
+        "Session data (AAF, OMF)" => "Données de session (AAF, OMF)",
+        "Clip Groups" => "Groupes de clips",
+        "Plugin Preset" => "Preset de plug-in",
+        "Text" => "Texte",
+        "couldn't save the agent settings: {e}" => "impossible d'enregistrer les réglages des agents : {e}",
+        "Orion-Studio has no settings folder, so the agent settings can't be saved" => {
+            "Orion-Studio n'a pas de dossier de réglages : les réglages des agents ne peuvent pas être enregistrés"
+        }
+        "Windows is drawing Orion-Studio on the CPU, which is slow and keeps the processor busy. Updating the graphics driver should fix this." => {
+            "Windows affiche Orion-Studio avec le processeur, ce qui est lent et le surcharge. Mettre à jour le pilote graphique devrait régler le problème."
+        }
+        "Hide Orion-Studio" => "Masquer Orion-Studio",
+        "Hide Others" => "Masquer les autres",
+        "Quit Orion-Studio" => "Quitter Orion-Studio",
+        "AAF import needs the desktop app: its media files are read from a local folder" => {
+            "L'importation AAF nécessite l'application de bureau : ses fichiers médias sont lus depuis un dossier local"
+        }
+        "AAF reader stopped unexpectedly" => "Le lecteur AAF s'est arrêté de façon inattendue",
+        "AAF imported as new editable tracks. Save the session to collect copied media." => {
+            "AAF importé en nouvelles pistes modifiables. Enregistrez la session pour regrouper les médias copiés."
+        }
+        "Import Session Data — AAF" => "Importer des données de session — AAF",
+        "AAF file" => "Fichier AAF",
+        "Analyze AAF" => "Analyser l'AAF",
+        "Reading source properties and locating media…" => "Lecture des propriétés et recherche des médias…",
+        "Composition" => "Composition",
+        "Choose one…" => "Choisissez…",
+        "Source Properties" => "Propriétés de la source",
+        "Name: {}" => "Nom : {}",
+        "OMF with embedded audio" => "OMF avec audio intégré",
+        "Type: AAF • external MXF recordings" => "Type : AAF • enregistrements MXF externes",
+        "Start: {}" => "Début : {}",
+        "Frame rate: {} fps" => "Fréquence d'images : {} i/s",
+        "Sample rate: {} Hz" => "Fréquence d'échantillonnage : {} Hz",
+        "Source files: {}" => "Fichiers sources : {}",
+        "Choose an AAF and analyze it to preview the montage." => "Choisissez un AAF et analysez-le pour voir un aperçu du montage.",
+        "Media Options" => "Options des médias",
+        "Locate source WAV files in:" => "Chercher les fichiers WAV sources dans :",
+        "Choose media folder…" => "Choisir le dossier des médias…",
+        "Save the session before moving or removing original files." => {
+            "Enregistrez la session avant de déplacer ou de supprimer les fichiers d'origine."
+        }
+        "Timecode Mapping" => "Correspondance du timecode",
+        "Maintain absolute timecode" => "Conserver le timecode absolu",
+        "Relative to session start" => "Par rapport au début de la session",
+        "Offset (samples)" => "Décalage (échantillons)",
+        "Destination: {} Hz • {} fps" => "Destination : {} Hz • {} i/s",
+        "An empty destination adopts the source rate and timecode. No sample-rate conversion." => {
+            "Une destination vide adopte la fréquence et le timecode de la source. Aucune conversion de fréquence d'échantillonnage."
+        }
+        "Initial import scope" => "Étendue de l'importation",
+        "New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced." => {
+            "Nouvelles pistes et clips modifiables. Le gain de clip, l'automation, les fondus paramétriques, la vidéo, les plug-ins et le routage ne sont pas repris. Les playlists existantes ne sont pas remplacées."
+        }
+        "Import / Source" => "Importation / Source",
+        "Destination" => "Destination",
+        "New Track" => "Nouvelle piste",
+        "Compatibility and media report ({} notices)" => "Rapport de compatibilité et des médias ({} remarques)",
+        "{} tracks selected" => "{} pistes sélectionnées",
+        "Stop transport before importing." => "Arrêtez le transport avant d'importer.",
+        "Preparing media and new tracks…" => "Préparation des médias et des nouvelles pistes…",
+        "AAF Import Report" => "Rapport d'importation AAF",
+        "Session data imported" => "Données de session importées",
+        "Clips remain editable. Use Save Session to collect copied media." => {
+            "Les clips restent modifiables. Utilisez Enregistrer la session pour regrouper les médias copiés."
+        }
+        "Go to first imported clip" => "Aller au premier clip importé",
+        "Copy complete report" => "Copier le rapport complet",
+        "Choose exactly one composition by MobID: " => "Choisissez une seule composition par MobID : ",
+        "Agents can't open or save files: {e}" => "Les agents ne peuvent ni ouvrir ni enregistrer de fichiers : {e}",
+        "Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine." => {
+            "Sortie audio : impossible d'ouvrir le périphérique. Vérifiez-le, puis utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
+        }
+        "The latest settings of these plugins could not be read, so they are as last saved: {plugins}." => {
+            "Les derniers réglages de ces plug-ins n'ont pas pu être lus ; ils sont tels qu'au dernier enregistrement : {plugins}."
+        }
+        "too many notes were waiting to sound: this one was dropped, and every auditioned note released" => {
+            "trop de notes étaient en attente : celle-ci a été abandonnée et toutes les notes en préécoute relâchées"
+        }
+        "couldn't read the current settings of the track's plugins, so nothing was inserted" => {
+            "impossible de lire les réglages actuels des plug-ins de la piste : rien n'a été inséré"
+        }
+        "couldn't read the plugin's current settings, so the preset wasn't loaded" => {
+            "impossible de lire les réglages actuels du plug-in : le preset n'a pas été chargé"
+        }
+        "couldn't read the plugin's current settings, so it wasn't moved" => {
+            "impossible de lire les réglages actuels du plug-in : il n'a pas été déplacé"
+        }
+        "There is no autosave folder to keep the unplaced recording in, so it won't be placed in the session. The audio stays where it was recorded." => {
+            "Il n'y a pas de dossier d'enregistrement automatique pour conserver la prise non placée : elle ne sera pas placée dans la session. L'audio reste là où il a été enregistré."
+        }
+        "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart Orion-Studio, then recover “{name}” again to place it." => {
+            "Une prise enregistrée dans un dossier médias reste sur le disque tant que le catalogue de médias est désactivé : enregistrez votre travail, réactivez le catalogue et redémarrez Orion-Studio, puis récupérez à nouveau « {name} » pour la placer."
+        }
+        "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Preferences, then recover “{name}” again to place it." => {
+            "Une prise enregistrée dans un dossier retiré de la liste des dossiers médias reste sur le disque : enregistrez votre travail, remettez ce dossier dans la liste des Préférences, puis récupérez à nouveau « {name} » pour la placer."
+        }
+        "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart Orion-Studio, then recover “{name}” again to place it." => {
+            "Une prise enregistrée dans un dossier médias non connecté reste sur le disque : enregistrez votre travail, reconnectez ce dossier et redémarrez Orion-Studio, puis récupérez à nouveau « {name} » pour la placer."
+        }
+        "Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed. Reconnect the folder, then quit Orion-Studio and open it again to recover that take before recording another." => {
+            "Impossible d'enregistrer : la dernière prise n'a pas pu être lue dans son dossier médias et attend d'être placée. Reconnectez le dossier, puis quittez et rouvrez Orion-Studio pour récupérer cette prise avant d'en enregistrer une autre."
+        }
+        "{}: an ARA plugin edits audio clips, and this is not an audio track" => {
+            "{} : un plug-in ARA édite des clips audio, et ce n'est pas une piste audio"
+        }
+        "{}: insert A is taken; an ARA plugin works there, so move that plugin down first" => {
+            "{} : l'insert A est occupé ; un plug-in ARA doit y être, déplacez d'abord l'autre plug-in plus bas"
+        }
+        "{name} on {track} put out invalid audio, so the rest was rendered without it." => {
+            "{name} sur {track} a produit un signal audio invalide : le reste a été rendu sans lui."
+        }
+        "{count} plugins put out invalid audio, so the rest was rendered without them: {names}." => {
+            "{count} plug-ins ont produit un signal audio invalide : le reste a été rendu sans eux : {names}."
+        }
+        "Pitch Bend" => "Pitch bend",
+        "Mono Aftertouch" => "Aftertouch mono",
+        "Poly Aftertouch" => "Aftertouch polyphonique",
+        "Program Change" => "Changement de programme",
+        "Control Change" => "Changement de contrôle",
+        "System Exclusive" => "Système exclusif",
+        "System Realtime" => "Système temps réel",
+        "Group {}" => "Groupe {}",
+        "New clips are named {}, {} and so on." => "Les nouveaux clips sont nommés {}, {} et ainsi de suite.",
+        "Exported {} clip(s) to {}. Cut off at full scale: {}. Choose 32f-bit to keep the level." => {
+            "{} clip(s) exporté(s) vers {}. Écrêtés à pleine échelle : {}. Choisissez 32 bits flottant pour conserver le niveau."
+        }
+        "This preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again" => {
+            "Ce preset date d'avant l'enregistrement de l'échantillon dans les presets : le sampler s'ouvre sans lui, rechargez l'échantillon"
+        }
+        "Group Attributes" => "Attributs du groupe",
+        "Marker {number}" => "Marqueur {number}",
+        "The color must be three whole numbers from 0 to 255." => "La couleur doit être composée de trois entiers de 0 à 255.",
+        "The start is later than a session can reach." => "Le début dépasse la durée possible d'une session.",
+        "The end is later than a session can reach." => "La fin dépasse la durée possible d'une session.",
+        "Milliseconds" => "Millisecondes",
+        "{n} tracks · {meter}" => "{n} pistes · {meter}",
+        "Only" => "Uniquement",
+        "All Except" => "Tout sauf",
+        "Panels" => "Panneaux",
+        "{tip}: {}" => "{tip} : {}",
+        "Output window for {}" => "Fenêtre de sortie de {}",
+        "Volume: click for a fader, Alt-click for 0 dB" => "Volume : cliquez pour un fader, Alt-clic pour 0 dB",
+        "{} pan" => "Pan de {}",
+        "Pan: click for sliders, Alt-click to reset" => "Pan : cliquez pour les curseurs, Alt-clic pour réinitialiser",
+        "{} level" => "Niveau de {}",
+        "Click to add an automation point" => "Cliquez pour ajouter un point d'automation",
+        "Click to add a clip gain breakpoint" => "Cliquez pour ajouter un point de gain de clip",
+        "insertion point moved" => "point d'insertion déplacé",
+        "Mute/Unmute" => "Activer/désactiver le son",
+        "tempo change" => "changement de tempo",
+        "Preview rows not shown ({count}): {names}." => "Lignes d'aperçu non affichées ({count}) : {names}.",
+        "too large" => "trop volumineux",
+        "{}: the import stopped" => "{} : l'importation s'est arrêtée",
+        " ({waiting} more)" => " (encore {waiting})",
+        "{command} only stands for the window of {window}: give the keys to that command." => {
+            "{command} ne concerne que la fenêtre de {window} : attribuez les touches à cette commande."
+        }
+        "General" => "Général",
+        "Window background" => "Fond des fenêtres",
+        "Raised panels" => "Panneaux en relief",
+        "Toolbars" => "Barres d'outils",
+        "Borders" => "Bordures",
+        "Dim text" => "Texte atténué",
+        "Accent" => "Accent",
+        "Edit window" => "Fenêtre Édition",
+        "Track lanes" => "Voies de piste",
+        "Selected rows" => "Lignes sélectionnées",
+        "Grid lines" => "Lignes de grille",
+        "Insertion point" => "Point d'insertion",
+        "Input fields" => "Champs de saisie",
+        "Title bars" => "Barres de titre",
+        "Buttons" => "Boutons",
+        "Buttons under the pointer" => "Boutons sous le pointeur",
+        "Pressed buttons" => "Boutons enfoncés",
+        "Focus outline" => "Contour du focus",
+        "Check marks" => "Coches",
+        "Faint text" => "Texte discret",
+        "Text on selected rows" => "Texte des lignes sélectionnées",
+        "Text on the accent" => "Texte sur l'accent",
+        "Accent-colored text" => "Texte en couleur d'accent",
+        "Success text" => "Texte de réussite",
+        "Warning text" => "Texte d'avertissement",
+        "Error text" => "Texte d'erreur",
+        "Info text" => "Texte d'information",
+        "Dark outline" => "Contour sombre",
+        "another color" => "une autre couleur",
+        "could not write {}: {e}" => "impossible d'écrire {} : {e}",
+        "could not read {}: {e}" => "impossible de lire {} : {e}",
+        "{} is not a theme file Orion-Studio can read: {e}" => "{} n'est pas un fichier de thème lisible par Orion-Studio : {e}",
+        "Media Catalog" => "Catalogue de médias",
+        "Enable Media Catalog" => "Activer le catalogue de médias",
+        "Media Folders" => "Dossiers médias",
+        "Add Media Folder…" => "Ajouter un dossier médias…",
+        "Make new recordings in this folder instead of the session's. While it isn't connected, Record says so and doesn't start." => {
+            "Enregistrer les nouvelles prises dans ce dossier au lieu de celui de la session. S'il n'est pas connecté, l'enregistrement le signale et ne démarre pas."
+        }
+        "{label}. {why}" => "{label}. {why}",
+        "solos are heard in place (sip)" => "les solos sont entendus en place (SIP)",
+        "agents work in the desktop app, not in the browser" => "les agents fonctionnent dans l'application de bureau, pas dans le navigateur",
+        "Orion-Studio has no automatic update check; new versions are on its GitHub page" => {
+            "Orion-Studio ne recherche pas automatiquement les mises à jour ; les nouvelles versions sont sur sa page GitHub"
+        }
+        "This track has no input to trim, but its saved trim of {db} dB still sets its level. Click to set it to 0 dB." => {
+            "Cette piste n'a pas d'entrée à ajuster, mais son trim enregistré de {db} dB agit encore sur son niveau. Cliquez pour le remettre à 0 dB."
+        }
+        "Pan (drag; double-click centres)" => "Pan (glisser ; double-clic pour centrer)",
+        "Folder, open" => "Dossier, ouvert",
+        "Folder, closed" => "Dossier, fermé",
+        "the mix changed during the drag, so nothing was moved" => "le mixage a changé pendant le glissement : rien n'a été déplacé",
+        "{keys}-click: bypass or activate · drag over slots: set them alike" => {
+            "{keys}-clic : bypass ou activation · glisser sur des emplacements : même état pour tous"
+        }
+        "{keys}-click: flip this slot and the ones below · drag: flip each slot" => {
+            "{keys}-clic : inverser cet emplacement et ceux en dessous · glisser : inverser chaque emplacement"
+        }
+        "{keys}-click: flip this slot on every track" => "{keys}-clic : inverser cet emplacement sur toutes les pistes",
+        "{keys}-click: flip this slot on the selected tracks" => "{keys}-clic : inverser cet emplacement sur les pistes sélectionnées",
+        "{name} · Output" => "{name} · Sortie",
+        "{name} output solo" => "Solo de la sortie de {name}",
+        "{name} output mute" => "Muet de la sortie de {name}",
+        "{name} output pan {number} (drag; double-click centres)" => "Pan {number} de la sortie de {name} (glisser ; double-clic pour centrer)",
+        "{name} output pan {number} value" => "Valeur du pan {number} de la sortie de {name}",
+        "{name} output level" => "Niveau de sortie de {name}",
+        "{name} output volume" => "Volume de sortie de {name}",
+        "Hold {selected} while choosing an effect to insert it on the selected tracks, {all} on all tracks. An instrument goes on this track only, as its instrument" => {
+            "Maintenez {selected} en choisissant un effet pour l'insérer sur les pistes sélectionnées, {all} sur toutes les pistes. Un instrument va uniquement sur cette piste, comme instrument"
+        }
+        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks" => {
+            "Maintenez {selected} en choisissant un plug-in pour l'insérer sur les pistes sélectionnées, {all} sur toutes les pistes"
+        }
+        "In the quick menu, hold {selected} while choosing an effect to insert it on the selected tracks, {all} on all tracks. An instrument goes on this track only, as its instrument" => {
+            "Dans le menu rapide, maintenez {selected} en choisissant un effet pour l'insérer sur les pistes sélectionnées, {all} sur toutes les pistes. Un instrument va uniquement sur cette piste, comme instrument"
+        }
+        "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks" => {
+            "Dans le menu rapide, maintenez {selected} en choisissant un plug-in pour l'insérer sur les pistes sélectionnées, {all} sur toutes les pistes"
+        }
+        "Select tracks using this path" => "Sélectionner les pistes utilisant ce chemin",
+        "Show tracks using this path" => "Afficher les pistes utilisant ce chemin",
+        "Show only tracks using this path" => "Afficher uniquement les pistes utilisant ce chemin",
+        "bus?" => "bus ?",
+        "{name} — Out {}" => "{name} — Sortie {}",
+        "No Aux Input or Routing Folder track on a bus or no input that can take this track without a loop" => {
+            "Aucune piste d'entrée auxiliaire ou dossier de routage, sur un bus ou sans entrée, ne peut recevoir cette piste sans créer de boucle"
+        }
+        "PRE" => "PRÉ",
+        "Send pan (drag; double-click centres)" => "Pan du départ (glisser ; double-clic pour centrer)",
+        "Click: open instrument · right-click: change · drag to another instrument or MIDI track to move it · {alt}drag to copy it" => {
+            "Clic : ouvrir l'instrument · clic droit : changer · glisser vers une autre piste d'instrument ou MIDI pour le déplacer · {alt}glisser pour le copier"
+        }
+        "OUT" => "SORTIE",
+        "Thresh" => "Seuil",
+        "Clips in Tracks" => "Clips des pistes",
+        "Clips in Clip List" => "Clips de la liste des clips",
+        "Groups" => "Groupes",
+        "No groups" => "Aucun groupe",
+        "No memory locations" => "Aucun emplacement mémoire",
+        "The selected tracks have no clips" => "Les pistes sélectionnées n'ont pas de clips",
+        "No clips are selected" => "Aucun clip n'est sélectionné",
+        "Give the selected tracks the color a new track in their place would get (Shift: the selected clips follow their track)" => {
+            "Donner aux pistes sélectionnées la couleur qu'aurait une nouvelle piste à leur place (Maj : les clips sélectionnés suivent leur piste)"
+        }
+        "Make the selected tracks black (not available for clips yet)" => {
+            "Mettre les pistes sélectionnées en noir (pas encore disponible pour les clips)"
+        }
+        "Take the clips' own color away, so they follow their track" => "Retirer la couleur propre des clips pour qu'ils suivent leur piste",
+        "Clips cannot be set to no color yet" => "Les clips ne peuvent pas encore être sans couleur",
+        "Groups have no automatic color to go back to." => "Les groupes n'ont pas de couleur automatique.",
+        "Make the group black" => "Mettre le groupe en noir",
+        "Give the memory location the default marker color" => "Donner à l'emplacement mémoire la couleur de marqueur par défaut",
+        "Short-term" => "Court terme",
+        "Integrated" => "Intégré",
+        "Max momentary" => "Momentané max.",
+        "True peak" => "Crête réelle",
+        "Clip List Keyboard Focus (type a name to select its clip)" => {
+            "Focus clavier sur la liste des clips (tapez un nom pour sélectionner son clip)"
+        }
+        "Groups Keyboard Focus (type a group's letter to turn it on or off)" => {
+            "Focus clavier sur les groupes (tapez la lettre d'un groupe pour l'activer ou le désactiver)"
+        }
+        "Clears the Light look's colors. Dark keeps its own colors." => {
+            "Efface les couleurs de l'apparence claire. L'apparence sombre garde les siennes."
+        }
+        "Clears the Dark look's colors. Light keeps its own colors." => {
+            "Efface les couleurs de l'apparence sombre. L'apparence claire garde les siennes."
+        }
+        "Import…" => "Importer…",
+        "Export…" => "Exporter…",
+        "No file chooser here: import a look with the ui.theme.import command" => {
+            "Pas de sélecteur de fichier ici : importez une apparence avec la commande ui.theme.import"
+        }
+        "No file chooser here: export the look with the ui.theme.export command" => {
+            "Pas de sélecteur de fichier ici : exportez l'apparence avec la commande ui.theme.export"
+        }
+        "Look imported" => "Apparence importée",
+        "Look exported" => "Apparence exportée",
+        "Every section reset" => "Toutes les sections réinitialisées",
+        "Editing the Light look. Dark keeps its own colors." => "Vous modifiez l'apparence claire. L'apparence sombre garde ses couleurs.",
+        "Editing the Dark look. Light keeps its own colors." => "Vous modifiez l'apparence sombre. L'apparence claire garde ses couleurs.",
+        "{name} · {notes} notes · Erase does nothing on the neck: choose Select or Draw to write a fret" => {
+            "{name} · {notes} notes · la gomme ne fait rien sur le manche : choisissez Sélectionner ou Dessiner pour écrire une case"
+        }
+        "{name} · {notes} notes · click a fret, or use the arrows and Enter, to write it at the insertion point" => {
+            "{name} · {notes} notes · cliquez sur une case, ou utilisez les flèches et Entrée, pour l'écrire au point d'insertion"
+        }
+        "{name} · {notes} notes · {selected} selected · click or drag across notes: erase · Esc: cancel" => {
+            "{name} · {notes} notes · {selected} sélectionnées · cliquer ou glisser sur les notes : gommer · Échap : annuler"
+        }
+        "{name} · {notes} notes · {selected} selected · drag: move/select · drag an end: resize · arrows: move · Delete: remove" => {
+            "{name} · {notes} notes · {selected} sélectionnées · glisser : déplacer/sélectionner · glisser une extrémité : redimensionner · flèches : déplacer · Suppr : supprimer"
+        }
+        "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove" => {
+            "{name} · {notes} notes · {selected} sélectionnées · Crayon : ajouter · glisser : déplacer/sélectionner · glisser une extrémité : redimensionner · flèches : déplacer · Suppr : supprimer"
+        }
+        "{note} · string {string} ({open}), fret {fret}" => "{note} · corde {string} ({open}), case {fret}",
+        "{fret} · writes at {bar}|{beat}|{tick} · arrows: move · Enter: write" => {
+            "{fret} · écrit à {bar}|{beat}|{tick} · flèches : déplacer · Entrée : écrire"
+        }
+        "reusable window" => "fenêtre réutilisable",
+        "kept window" => "fenêtre conservée",
+        "{} preset" => "Preset de {}",
+        "Sample" => "Échantillon",
+        "EDIT GROUPS" => "GROUPES D'ÉDITION",
+        "MIX GROUPS" => "GROUPES DE MIXAGE",
+        "All Groups" => "Tous les groupes",
+        "Edit Groups" => "Groupes d'édition",
+        "Mix Groups" => "Groupes de mixage",
+        "Transport controls" => "Commandes de transport",
+        "Transport options" => "Options de transport",
+        "opening…" => "ouverture…",
+        "MIDI inputs" => "Entrées MIDI",
+        "No audio engine, so MIDI devices are not opened." => "Aucun moteur audio : les périphériques MIDI ne sont pas ouverts.",
+        "No MIDI input device found. Plug one in: it shows up here by itself." => {
+            "Aucun périphérique d'entrée MIDI trouvé. Branchez-en un : il apparaît ici tout seul."
+        }
+        "{dropped} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released." => {
+            "{dropped} événement(s) MIDI arrivés trop vite pour être joués ont été perdus ; les notes tenues de ce périphérique ont été relâchées."
+        }
+        "Play and record from this device" => "Jouer et enregistrer depuis ce périphérique",
+        "could not be opened" => "n'a pas pu être ouvert",
+        "Test" => "Tester",
+        "Show what arrives from this device" => "Afficher ce qui arrive de ce périphérique",
+        "Enabled: {}, open: {}" => "Activés : {}, ouverts : {}",
+        "Last received: {text}" => "Dernier message reçu : {text}",
+        "Last received: nothing yet" => "Dernier message reçu : rien pour l'instant",
+        "{plugin}, the instrument on {track}, wasn't running: loading it again from its saved settings" => {
+            "{plugin}, l'instrument de {track}, ne fonctionnait plus : rechargement avec ses réglages enregistrés"
+        }
+        "{plugin}, the instrument on {track}, couldn't be loaded again: {e}" => "{plugin}, l'instrument de {track}, n'a pas pu être rechargé : {e}",
+        "{plugin} is already in insert {slot} on {track}: its settings are kept" => {
+            "{plugin} est déjà dans l'insert {slot} de {track} : ses réglages sont conservés"
+        }
+        "{plugin} in insert {slot} on {track} wasn't running: loading it again from its saved settings" => {
+            "{plugin}, dans l'insert {slot} de {track}, ne fonctionnait plus : rechargement avec ses réglages enregistrés"
+        }
+        "{plugin} in insert {slot} on {track} couldn't be loaded again: {e}" => {
+            "{plugin}, dans l'insert {slot} de {track}, n'a pas pu être rechargé : {e}"
+        }
+        "an instrument goes in an instrument slot" => "un instrument va dans un emplacement d'instrument",
+        "an effect goes in an insert slot" => "un effet va dans un emplacement d'insert",
+        "{plugin} inserted on {track} with {preset}" => "{plugin} inséré sur {track} avec {preset}",
+        "{plugin} inserted on {track}, but {preset} couldn't be loaded: {e}" => {
+            "{plugin} inséré sur {track}, mais {preset} n'a pas pu être chargé : {e}"
+        }
+        "Maker" => "Fabricant",
+        "Nothing inserted lately." => "Rien d'inséré récemment.",
+        "Remove from Favorites" => "Retirer des favoris",
+        "Add to Favorites" => "Ajouter aux favoris",
+        "Saving a hosted plugin's settings as a preset isn't supported yet: its own state wouldn't be kept." => {
+            "Enregistrer les réglages d'un plug-in externe comme preset n'est pas encore possible : son état propre serait perdu."
+        }
+        "Insert the plugin on the track first: Save current keeps its settings there." => {
+            "Insérez d'abord le plug-in sur la piste : « Enregistrer l'actuel » conservera ses réglages."
+        }
+        "Your presets" => "Vos presets",
+        "Factory" => "Usine",
+        "Status" => "État",
+        "Scanning for CLAP and VST3 plugins isn't available in this version of Orion-Studio." => {
+            "L'analyse des plug-ins CLAP et VST3 n'est pas disponible dans cette version d'Orion-Studio."
+        }
+        "Formats" => "Formats",
+        "Extra folders" => "Dossiers supplémentaires",
+        "Scan" => "Analyser",
+        "sorted ascending" => "tri croissant",
+        "sorted descending" => "tri décroissant",
+        "not sorted" => "non trié",
+        "Retry" => "Réessayer",
+        "Rescan" => "Réanalyser",
+        "{format} switched {state}" => "{format} : {state}",
+        "Space" => "Espace",
+        "Enter" => "Entrée",
+        "Home" => "Début",
+        "Plus" => "Plus",
+        "Minus" => "Moins",
+        "Alt-click and Alt-Shift-click: same as a plain click, mix groups still apply" => {
+            "Alt-clic et Alt-Maj-clic : comme un clic simple, les groupes de mixage s'appliquent toujours"
+        }
+        "Alt-click: all tracks · Alt-Shift-click: selected tracks · Video tracks are not switched on" => {
+            "Alt-clic : toutes les pistes · Alt-Maj-clic : pistes sélectionnées · les pistes vidéo ne sont pas activées"
+        }
+        "Play (Loop Playback)" => "Lecture (en boucle)",
+        "ModDly" => "DélaiMod",
+        "note {note} on, velocity {velocity}, channel {ch}" => "note {note} enfoncée, vélocité {velocity}, canal {ch}",
+        "note {note} off, channel {ch}" => "note {note} relâchée, canal {ch}",
+        "aftertouch {value} on note {note}, channel {ch}" => "aftertouch {value} sur la note {note}, canal {ch}",
+        "controller {number} = {value}, channel {ch}" => "contrôleur {number} = {value}, canal {ch}",
+        "program {number}, channel {ch}" => "programme {number}, canal {ch}",
+        "aftertouch {value}, channel {ch}" => "aftertouch {value}, canal {ch}",
+        "pitch bend {value}, channel {ch}" => "pitch bend {value}, canal {ch}",
+        "{event} (message {count} of all devices)" => "{event} (message {count}, tous périphériques confondus)",
+        "connected" => "connecté",
+        "yes" => "oui",
+        "no" => "non",
+        "Main" => "Main",
+        "Export — MIDI" => "Exporter — MIDI",
+        "Export — MusicXML" => "Exporter — MusicXML",
+        "Export — Selected Tracks as New Session" => "Exporter — Pistes sélectionnées en nouvelle session",
+        "Export — Session Info as Text" => "Exporter — Infos sur la session en texte",
+        "File — Print Score" => "Fichier — Imprimer la partition",
+        "File — Save As Template" => "Fichier — Enregistrer comme modèle",
+        "Import — Clip Groups" => "Importer — Groupes de clips",
+        "Import — Video" => "Importer — Vidéo",
+        "Import — Session Data" => "Importer — Données de session",
+        "Import — MIDI" => "Importer — MIDI",
+        "Import — Audio" => "Importer — Audio",
+        "Track — Save Track Preset" => "Piste — Enregistrer un preset de piste",
+        "MIDI Input Filter" => "Filtre d'entrée MIDI",
+        "HF" => "HF",
+        "Eq" => "EQ",
+        "PitchShift" => "Transposition",
+        "message {status}" => "message {status}",
+        "+" => "+",
+        "/" => "/",
+        "K-12" => "K-12",
+        "K-14" => "K-14",
+        "K-20" => "K-20",
+        "PPM BBC" => "PPM BBC",
+        "PPM Digital" => "PPM Digital",
+        "PPM DIN" => "PPM DIN",
+        "PPM EBU" => "PPM EBU",
+        "PPM Nordic" => "PPM Nordic",
+        "Satur" => "Satur",
+        "{seconds:.2} s" => "{seconds:.2} s",
+        "{v} {unit}" => "{v} {unit}",
+        "{} / {} / {}{}" => "{} / {} / {}{}",
+        "{} @ {} Hz" => "{} @ {} Hz",
+        "{} · {} Hz · {} · {} · {}" => "{} · {} Hz · {} · {} · {}",
+        "·" => "·",
+        "−" => "−",
+        "−∞" => "−∞",
+        "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
+        "⬆" => "⬆",
+        "{plugin}, {details}" => "{plugin}, {details}",
+        "Insert {letter}: {plugin}" => "Insert {letter}: {plugin}",
+        "· {n}" => "· {n}",
+        "{ms:.2} ms" => "{ms:.2} ms",
+        "{action} {plugin}" => "{action} {plugin}",
         _ => return error_translation(source),
     })
 }
@@ -1481,4 +3370,366 @@ macro_rules! error_templates {
     };
 }
 
-error_templates! {}
+error_templates! {
+    "{path} is not valid Unicode" => "{path} n'est pas de l'Unicode valide",
+    "unknown command `{c}`" => "commande inconnue `{c}`",
+    "`{c}` is not available: {why}" => "`{c}` n'est pas disponible : {why}",
+    "bad parameters for `{c}`: {why}" => "paramètres incorrects pour `{c}` : {why}",
+    "unsupported: {why}" => "non pris en charge : {why}",
+    "internal error in `{c}`: {why}" => "erreur interne dans `{c}` : {why}",
+    "stop recording first" => "arrêtez d'abord l'enregistrement",
+    "journal entry cap" => "limite d'entrées du journal atteinte",
+    "MIDI file: more than {n} meter changes" => "Fichier MIDI : plus de {n} changements de mesure",
+    "MIDI file: more than {n} tempo changes" => "Fichier MIDI : plus de {n} changements de tempo",
+    "MIDI file: more than {n} tracks" => "Fichier MIDI : plus de {n} pistes",
+    "MIDI track {n}: longer than 24 hours" => "Piste MIDI {n} : plus de 24 heures",
+    "none of the requested tracks hold MIDI" => "aucune des pistes demandées ne contient de MIDI",
+    "Clips/Markers is available only for Grid" => "Clips/Marqueurs n'est disponible que pour la grille",
+    "Grid mode always snaps" => "Le mode Grille cale toujours",
+    "Shuffle is locked" => "Shuffle est verrouillé",
+    "leave Shuffle mode before locking it" => "quittez le mode Shuffle avant de le verrouiller",
+    "`at` required" => "`at` requis",
+    "`bars`/`beats` must describe a positive length" => "`bars`/`beats` doivent décrire une durée positive",
+    "`buffer_size` must be a number in 16..=8192 or null" => "`buffer_size` doit être un nombre dans 16..=8192 ou null",
+    "`bus` required" => "`bus` requis",
+    "`by` is required" => "`by` est requis",
+    "`clip` id required" => "identifiant `clip` requis",
+    "`clip` required" => "`clip` requis",
+    "`clips` must be an array of ids" => "`clips` doit être une liste d'identifiants",
+    "`color` components must be integers 0..=255" => "les composantes de `color` doivent être des entiers 0..=255",
+    "`color` must be [r,g,b] or a palette index" => "`color` doit être [r,g,b] ou un numéro de la palette",
+    "`color` must be [r,g,b] or null" => "`color` doit être [r,g,b] ou null",
+    "`db` (number) required" => "`db` (nombre) requis",
+    "`db` or `delta_db` required" => "`db` ou `delta_db` requis",
+    "`db` required" => "`db` requis",
+    "`device` must be a string or null" => "`device` doit être un texte ou null",
+    "`dir` required" => "`dir` requis",
+    "`end_bpm` required" => "`end_bpm` requis",
+    "`feet_frames` required (F+FF)" => "`feet_frames` requis (P+II)",
+    "`folder` is not a folder track" => "`folder` n'est pas une piste dossier",
+    "`folder` required" => "`folder` requis",
+    "`format` required" => "`format` requis",
+    "`from` slot" => "emplacement `from`",
+    "`to` slot" => "emplacement `to`",
+    "`index` required" => "`index` requis",
+    "`name` and `suffix` together must be at most {n} characters" => "`name` et `suffix` ensemble : {n} caractères au plus",
+    "`name` must not be empty" => "`name` ne doit pas être vide",
+    "`name` required" => "`name` requis",
+    "`new_name` required" => "`new_name` requis",
+    "`new_tracks: false` needs `track` or a selected audio track" => "`new_tracks: false` demande `track` ou une piste audio sélectionnée",
+    "`number`, `zeros` and `suffix` need a `name`" => "`number`, `zeros` et `suffix` demandent un `name`",
+    "`pan` (number) required" => "`pan` (nombre) requis",
+    "`param` required" => "`param` requis",
+    "`params` must be an object" => "`params` doit être un objet",
+    "`params` must be an object of numbers" => "`params` doit être un objet de nombres",
+    "`path` or `paths` required" => "`path` ou `paths` requis",
+    "`path` required" => "`path` requis",
+    "`playlist` index required" => "numéro `playlist` requis",
+    "`plugin` required" => "`plugin` requis",
+    "`process` required" => "`process` requis",
+    "`rows` must be an array" => "`rows` doit être une liste",
+    "`rows` must contain 1–128 rows" => "`rows` doit contenir 1 à 128 lignes",
+    "`slot` must be 0..{n} or a..j" => "`slot` doit être 0..{n} ou a..j",
+    "`slot` must be 0..{n} or a..{m}" => "`slot` doit être 0..{n} ou a..{m}",
+    "`slot` must be a number or a letter" => "`slot` doit être un nombre ou une lettre",
+    "`slot` required" => "`slot` requis",
+    "`source` id required" => "identifiant `source` requis",
+    "`state` is not valid base64 (or is too large)" => "`state` n'est pas du base64 valide (ou est trop grand)",
+    "`state` must be a base64 string or null" => "`state` doit être un texte base64 ou null",
+    "`timecode` required (HH:MM:SS:FF)" => "`timecode` requis (HH:MM:SS:II)",
+    "`to` required" => "`to` requis",
+    "`track` is not a MIDI or instrument track" => "`track` n'est pas une piste MIDI ou d'instrument",
+    "`track` required" => "`track` requis",
+    "`tracks` must be an array of track ids or names" => "`tracks` doit être une liste d'identifiants ou de noms de pistes",
+    "`value` must be a number" => "`value` doit être un nombre",
+    "`value` required" => "`value` requis",
+    "`vca` must be a VCA Master track" => "`vca` doit être une piste VCA maître",
+    "`view` required" => "`view` requis",
+    "`{k}` must be an array of ids" => "`{k}` doit être une liste d'identifiants",
+    "`{k}` required" => "`{k}` requis",
+    "`{k}` must be a number" => "`{k}` doit être un nombre",
+    "`{k}` must be a whole number from 0 to {max}" => "`{k}` doit être un entier de 0 à {max}",
+    "`{k}` must be text" => "`{k}` doit être un texte",
+    "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` est un plug-in externe ; les traitements audio n'utilisent que les plug-ins intégrés (engine.plugins)",
+    "`{path}` has no track named `{n}`" => "`{path}` n'a pas de piste nommée `{n}`",
+    "`{plugin}` has no parameter `{k}`" => "`{plugin}` n'a pas de paramètre `{k}`",
+    "`{plugin}` is not an instrument" => "`{plugin}` n'est pas un instrument",
+    "`{name}` has more than a day of clips to scan" => "`{name}` a plus d'une journée de clips à analyser",
+    "`{name}` has no parameter `{param}`" => "`{name}` n'a pas de paramètre `{param}`",
+    "`{name}` has no parameter(s): {list}" => "`{name}` n'a pas ce(s) paramètre(s) : {list}",
+    "`{name}` is not a Video track" => "`{name}` n'est pas une piste vidéo",
+    "`{name}` is not a built-in instrument" => "`{name}` n'est pas un instrument intégré",
+    "`{name}` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too" => "`{name}` est utilisé par 1 clip de la timeline ; passez `with_clips: true` pour le retirer aussi",
+    "`{name}` is used by {n} clips on the timeline; pass `with_clips: true` to remove them too" => "`{name}` est utilisé par {n} clips de la timeline ; passez `with_clips: true` pour les retirer aussi",
+    "a bus named `{name}` exists" => "un bus nommé `{name}` existe",
+    "a group named `{name}` already exists" => "un groupe nommé `{name}` existe déjà",
+    "a group needs at least one track" => "un groupe demande au moins une piste",
+    "a single creation is limited to 128 tracks" => "une création est limitée à 128 pistes",
+    "a track named `{name}` already exists" => "une piste nommée `{name}` existe déjà",
+    "all insert slots are in use" => "tous les emplacements d'insert sont utilisés",
+    "all send slots are in use" => "tous les emplacements de départ sont utilisés",
+    "an output named `{name}` exists" => "une sortie nommée `{name}` existe",
+    "analyse at most 20 minutes at a time" => "analysez au plus 20 minutes à la fois",
+    "audio files go on audio tracks" => "les fichiers audio vont sur des pistes audio",
+    "audio has no channels for clip `{name}`" => "l'audio du clip `{name}` n'a aucun canal",
+    "audio unavailable for clip `{name}`" => "audio indisponible pour le clip `{name}`",
+    "audio path escapes the group folder: {path}" => "le chemin audio sort du dossier du groupe : {path}",
+    "automation filesystem access is not granted: read authority is absent: {path}" => "l'accès aux fichiers n'est pas accordé à l'automate : lecture non autorisée : {path}",
+    "automation filesystem access is not granted: write authority is absent: {path}" => "l'accès aux fichiers n'est pas accordé à l'automate : écriture non autorisée : {path}",
+    "automation path rejected: a link that leads nowhere: {path}" => "chemin refusé à l'automate : un lien qui ne mène nulle part : {path}",
+    "automation path rejected: cannot resolve {path}: {why}" => "chemin refusé à l'automate : impossible de résoudre {path} : {why}",
+    "automation path rejected: outside the read root {root}: {path}" => "chemin refusé à l'automate : hors du dossier de lecture {root} : {path}",
+    "automation path rejected: outside the read roots {root}: {path}" => "chemin refusé à l'automate : hors des dossiers de lecture {root} : {path}",
+    "automation path rejected: outside the write root {root}: {path}" => "chemin refusé à l'automate : hors du dossier d'écriture {root} : {path}",
+    "automation path rejected: outside the write roots {root}: {path}" => "chemin refusé à l'automate : hors des dossiers d'écriture {root} : {path}",
+    "automation path rejected: parent traversal below a folder that doesn't exist: {path}" => "chemin refusé à l'automate : remontée sous un dossier qui n'existe pas : {path}",
+    "automation path rejected: reserved device names are not allowed: {path}" => "chemin refusé à l'automate : noms de périphériques réservés non autorisés : {path}",
+    "bad feet" => "pieds incorrects",
+    "bad frames" => "images incorrectes",
+    "bit_depth must be 16, 24 or 32f" => "bit_depth doit être 16, 24 ou 32f",
+    "bundle: {why}" => "archive : {why}",
+    "cannot create `{id}`" => "impossible de créer `{id}`",
+    "cannot write `{name}` files (supported: {list})" => "impossible d'écrire des fichiers `{name}` (pris en charge : {list})",
+    "clip fades cannot also specify tracks or an edit range" => "les fondus de clip ne peuvent pas indiquer aussi des pistes ou une plage d'édition",
+    "clip group file has too many clips" => "le fichier de groupe contient trop de clips",
+    "clip has no length" => "le clip n'a pas de durée",
+    "clip must be an id" => "clip doit être un identifiant",
+    "clip not found" => "clip introuvable",
+    "curvature must be a finite number from -1 to 1" => "la courbure doit être un nombre de -1 à 1",
+    "curvature requires a clip and side" => "la courbure demande un clip et un côté",
+    "designate a target playlist first (Track › Designate as Target Playlist)" => "désignez d'abord une playlist cible (Piste › Désigner comme playlist cible)",
+    "each note needs `start` or `start_ticks`" => "chaque note demande `start` ou `start_ticks`",
+    "each row must be an object without nested rows" => "chaque ligne doit être un objet sans lignes imbriquées",
+    "empty send slot" => "emplacement de départ vide",
+    "empty slot" => "emplacement vide",
+    "factor must be a positive number" => "le facteur doit être un nombre positif",
+    "feet must be 0.. and frames 0..15" => "les pieds doivent être 0.. et les images 0..15",
+    "give `factor` (0.05..20) or a new `length`" => "donnez `factor` (0.05..20) ou une nouvelle `length`",
+    "give `start` and `end`" => "donnez `start` et `end`",
+    "give `start` and `length` or `end`" => "donnez `start` et `length` ou `end`",
+    "index out of range" => "numéro hors limites",
+    "length must be a positive sample count" => "la durée doit être un nombre positif d'échantillons",
+    "make a timeline selection first" => "faites d'abord une sélection de timeline",
+    "missing media: {list}" => "médias manquants : {list}",
+    "mode must be shuffle|slip|spot|grid|relative_grid" => "le mode doit être shuffle|slip|spot|grid|relative_grid",
+    "mode must be strip, extract or separate" => "le mode doit être strip, extract ou separate",
+    "no MIDI or instrument tracks to notate" => "aucune piste MIDI ou d'instrument à noter",
+    "no audio file with id {id}" => "aucun fichier audio avec l'identifiant {id}",
+    "no bus `{name}`" => "aucun bus `{name}`",
+    "no bus named \"{name}\"" => "aucun bus nommé « {name} »",
+    "no clip with id {id}" => "aucun clip avec l'identifiant {id}",
+    "no clips" => "aucun clip",
+    "no clips selected" => "aucun clip sélectionné",
+    "no clips to export" => "aucun clip à exporter",
+    "no markers on the clipboard (copy a range that contains markers)" => "aucun marqueur dans le presse-papiers (copiez une plage qui en contient)",
+    "no output `{name}`" => "aucune sortie `{name}`",
+    "no path yet: pass `path` (Save As)" => "pas encore de chemin : passez `path` (Enregistrer sous)",
+    "no such audio file" => "ce fichier audio n'existe pas",
+    "no such clip" => "ce clip n'existe pas",
+    "no such clip, or it is edit-locked" => "ce clip n'existe pas, ou son édition est verrouillée",
+    "no such playlist" => "cette playlist n'existe pas",
+    "no such track" => "cette piste n'existe pas",
+    "no track" => "aucune piste",
+    "not a MIDI clip" => "ce n'est pas un clip MIDI",
+    "not a MIDI or instrument track" => "ce n'est pas une piste MIDI ou d'instrument",
+    "not an Orion-Studio clip group file" => "ce n'est pas un fichier de groupe de clips Orion-Studio",
+    "not a clip group file: {why}" => "ce n'est pas un fichier de groupe de clips : {why}",
+    "not a regular file" => "ce n'est pas un fichier ordinaire",
+    "not a take Orion-Studio recorded" => "ce n'est pas une prise enregistrée par Orion-Studio",
+    "not in a folder Orion-Studio records into" => "ce n'est pas un dossier où Orion-Studio enregistre",
+    "nothing to clear: pass `clips` or `sources`, or select them in the Clip List" => "rien à effacer : passez `clips` ou `sources`, ou sélectionnez-les dans la liste des clips",
+    "nothing to import" => "rien à importer",
+    "nothing to move into that folder" => "rien à déplacer dans ce dossier",
+    "only instrument tracks have a sampler" => "seules les pistes d'instrument ont un sampler",
+    "only instrument tracks have an instrument" => "seules les pistes d'instrument ont un instrument",
+    "parameter(s) need a numeric value: {list}" => "valeur numérique requise pour : {list}",
+    "pass `start` and/or `end`" => "passez `start` et/ou `end`",
+    "read {a}; write {b}" => "lecture {a} ; écriture {b}",
+    "record-enable (or pass) the audio tracks to prepare" => "armez (ou passez) les pistes audio à préparer",
+    "score too large: over {n} bytes" => "partition trop grande : plus de {n} octets",
+    "select MIDI clips" => "sélectionnez des clips MIDI",
+    "select a MIDI or instrument track" => "sélectionnez une piste MIDI ou d'instrument",
+    "select an active VCA master" => "sélectionnez un VCA maître actif",
+    "select a clip" => "sélectionnez un clip",
+    "select a clip in the Clip List, or pass `clips`" => "sélectionnez un clip dans la liste des clips, ou passez `clips`",
+    "select a range on the timeline" => "sélectionnez une plage sur la timeline",
+    "select a range to analyse" => "sélectionnez une plage à analyser",
+    "select an audio clip" => "sélectionnez un clip audio",
+    "select an audio track to generate on" => "sélectionnez une piste audio où générer le signal",
+    "select audio clips first" => "sélectionnez d'abord des clips audio",
+    "select audio on an audio track" => "sélectionnez de l'audio sur une piste audio",
+    "select one or more aux input tracks" => "sélectionnez une ou plusieurs pistes d'entrée auxiliaire",
+    "select some audio first" => "sélectionnez d'abord de l'audio",
+    "select two or more clips" => "sélectionnez au moins deux clips",
+    "selection is empty" => "la sélection est vide",
+    "shape must be linear|equal power|s-curve|exponential|logarithmic" => "la forme doit être linear|equal power|s-curve|exponential|logarithmic",
+    "side must be in or out" => "le côté doit être in ou out",
+    "slot out of range" => "emplacement hors limites",
+    "source channel unavailable" => "canal source indisponible",
+    "source_bpm must be 5..1000" => "source_bpm doit être 5..1000",
+    "split would copy too much audio" => "la scission copierait trop d'audio",
+    "stretch ratio {ratio} is outside 0.1..10" => "le rapport d'étirement {ratio} est hors de 0.1..10",
+    "that playlist is already active" => "cette playlist est déjà active",
+    "the Video track has no clips" => "la piste vidéo n'a aucun clip",
+    "the clip has no clip effects" => "le clip n'a aucun effet de clip",
+    "the clip is locked" => "le clip est verrouillé",
+    "the clip is too long to stretch: one render holds at most {secs} s of {channels}-channel audio" => "le clip est trop long à étirer : un rendu contient au plus {secs} s d'audio à {channels} canaux",
+    "the clip's audio is not loaded" => "l'audio du clip n'est pas chargé",
+    "the clips can't land there: past the last track, or on a track that can't hold them" => "les clips ne peuvent pas aller là : après la dernière piste, ou sur une piste qui ne peut pas les recevoir",
+    "the range contains more than 10,000 grid boundaries" => "la plage contient plus de 10 000 lignes de grille",
+    "the sampler has no parameter `{k}`" => "le sampler n'a pas de paramètre `{k}`",
+    "the sampler is not available" => "le sampler n'est pas disponible",
+    "the scan was stopped" => "l'analyse a été arrêtée",
+    "the selection is empty" => "la sélection est vide",
+    "the selection is not a looped clip" => "la sélection n'est pas un clip en boucle",
+    "the selection is too short" => "la sélection est trop courte",
+    "the selection must cover a clip start, end or the boundary between two clips" => "la sélection doit couvrir un début ou une fin de clip, ou la jonction de deux clips",
+    "the session has no Video track" => "la session n'a pas de piste vidéo",
+    "the target length must be between 1 sample and {secs} s" => "la durée cible doit être comprise entre 1 échantillon et {secs} s",
+    "the target playlist is the main playlist" => "la playlist cible est la playlist principale",
+    "the track has no instrument" => "la piste n'a pas d'instrument",
+    "the track has no playlist" => "la piste n'a pas de playlist",
+    "the track's instrument is not the sampler" => "l'instrument de la piste n'est pas le sampler",
+    "there is no audio to prepare" => "il n'y a pas d'audio à préparer",
+    "too many tempo events: use a coarser resolution" => "trop d'événements de tempo : utilisez une résolution plus grossière",
+    "too much audio to generate in one command" => "trop d'audio à générer en une commande",
+    "unknown `group`" => "`group` inconnu",
+    "unknown action `{name}`" => "action inconnue `{name}`",
+    "unknown automation param `{name}`" => "paramètre d'automation inconnu `{name}`",
+    "unknown bus `{name}`" => "bus inconnu `{name}`",
+    "unknown field `{k}`: an instrument's parameters go in `params` ({{id: value}}), or one at a time in mix.instrument_param" => "champ inconnu `{k}` : les paramètres d'un instrument vont dans `params` ({{id: value}}), ou un par un dans mix.instrument_param",
+    "unknown focus `{name}`" => "focus inconnu `{name}`",
+    "unknown fold_down `{name}` (use \"stereo\")" => "fold_down inconnu `{name}` (utilisez \"stereo\")",
+    "unknown format" => "format inconnu",
+    "unknown format `{name}`" => "format inconnu `{name}`",
+    "unknown grid value or format" => "valeur ou format de grille inconnu",
+    "unknown height" => "hauteur inconnue",
+    "unknown kind `{name}`" => "type inconnu `{name}`",
+    "unknown memory location (give `number`, `id` or `name`)" => "emplacement mémoire inconnu (donnez `number`, `id` ou `name`)",
+    "unknown mode" => "mode inconnu",
+    "unknown mode `{name}`" => "mode inconnu `{name}`",
+    "unknown nudge value or format" => "valeur ou format de décalage inconnu",
+    "unknown plugin" => "plug-in inconnu",
+    "unknown plugin `{name}`" => "plug-in inconnu `{name}`",
+    "unknown process `{name}`" => "traitement inconnu `{name}`",
+    "unknown ruler" => "règle inconnue",
+    "unknown tool" => "outil inconnu",
+    "unknown track" => "piste inconnue",
+    "unknown view `{name}`" => "vue inconnue `{name}`",
+    "use F+FF, e.g. 12+08" => "utilisez P+II, par exemple 12+08",
+    "{name}: file is too large to import" => "{name} : fichier trop volumineux pour être importé",
+    "{name}: no audio" => "{name} : pas d'audio",
+    "{name}: too long for a sample (ten minutes of 192 kHz stereo at most)" => "{name} : trop long pour un échantillon (dix minutes en stéréo 192 kHz au plus)",
+    "{path}: not an Orion-Studio track preset" => "{path} : ce n'est pas un preset de piste Orion-Studio",
+    "{path}: not a regular file" => "{path} : ce n'est pas un fichier ordinaire",
+    "{path}: too large to import" => "{path} : trop volumineux pour être importé",
+    "{name} (video): {why}" => "{name} (vidéo) : {why}",
+    "{path} already exists: pass `replace: true` to replace it" => "{path} existe déjà : passez `replace: true` pour le remplacer",
+    "“{name}” would need {reps} loops to fill that; a clip loops at most {max} times" => "« {name} » demanderait {reps} répétitions pour remplir cela ; un clip se répète au plus {max} fois",
+    "MIDI file exceeds a limit of {events} events, {tracks} tracks, or {bytes} bytes of SysEx payload" => "Le fichier MIDI dépasse la limite de {events} événements, {tracks} pistes ou {bytes} octets de SysEx",
+    "`{name}` is used by {n} clip on the timeline; pass `with_clips: true` to remove them too" => "`{name}` est utilisé par {n} clip de la timeline ; passez `with_clips: true` pour le retirer aussi",
+    "select a VCA master" => "sélectionnez un VCA maître",
+    "MIDI is not available: {why}" => "le MIDI n'est pas disponible : {why}",
+    "MIDI support could not be initialized" => "la gestion du MIDI n'a pas pu démarrer",
+    "no ARA plugin is installed" => "aucun plug-in ARA n'est installé",
+    "no tracks are selected" => "aucune piste n'est sélectionnée",
+    "no inserts on this kind of track" => "ce type de piste n'a pas d'inserts",
+    "no sends on this kind of track" => "ce type de piste n'a pas de départs",
+    "no pan on this kind of track" => "ce type de piste n'a pas de pan",
+    "no free insert slot" => "aucun emplacement d'insert libre",
+    "slot in use" => "emplacement occupé",
+    "no plugins in those slots" => "aucun plug-in dans ces emplacements",
+    "an instrument goes in the instrument slot, not an insert" => "un instrument va dans l'emplacement d'instrument, pas dans un insert",
+    "an insert can't listen to its own track, a master fader or a VCA" => "un insert ne peut pas écouter sa propre piste, un Master Fader ou un VCA",
+    "that sound already depends on this track: the two would wait for each other" => "ce son dépend déjà de cette piste : les deux s'attendraient mutuellement",
+    "that track or bus can't be used as a sidechain" => "cette piste ou ce bus ne peut pas servir de sidechain",
+    "the insert is already in that slot" => "l'insert est déjà dans cet emplacement",
+    "the send is already in that slot" => "le départ est déjà dans cet emplacement",
+    "the send's bus no longer exists" => "le bus du départ n'existe plus",
+    "a send to the {bus} bus would feed {track} back into itself" => "un départ vers le bus {bus} renverrait {track} sur elle-même",
+    "a track cannot feed its own input" => "une piste ne peut pas alimenter sa propre entrée",
+    "only Aux Input and Routing Folder tracks play a bus on their input" => "seules les pistes d'entrée auxiliaire et les dossiers de routage lisent un bus sur leur entrée",
+    "the track's input must be a bus or no input" => "l'entrée de la piste doit être un bus ou aucune entrée",
+    "it already feeds the source track, so routing to it would make a loop" => "elle alimente déjà la piste source : la router ainsi créerait une boucle",
+    "this track has no output to route" => "cette piste n'a pas de sortie à router",
+    "the destination's bus is missing" => "le bus de destination est absent",
+    "nothing uses this setting yet: it is only saved with the session" => "rien n'utilise encore ce réglage : il est seulement enregistré avec la session",
+    "nothing to cut: no such clips there, or they are time- or edit-locked" => "rien à couper : aucun clip à cet endroit, ou ils sont verrouillés",
+    "can't paste {n} clips onto {kind} “{name}”; nothing was pasted" => "impossible de coller {n} clips sur {kind} « {name} » ; rien n'a été collé",
+    "no clips that can move" => "aucun clip déplaçable",
+    "no track that way can hold the clips" => "aucune piste de ce côté ne peut recevoir les clips",
+    "bars start at 1" => "les mesures commencent à 1",
+    "the first tempo stays at the start of the session" => "le premier tempo reste au début de la session",
+    "another tempo change is already there" => "un autre changement de tempo s'y trouve déjà",
+    "memory location {n} already exists" => "l'emplacement mémoire {n} existe déjà",
+    "the selection is before the start of the session" => "la sélection est avant le début de la session",
+    "select a range, or put the cursor after sample 0 or the last tempo change" => "sélectionnez une plage, ou placez le curseur après le début ou le dernier changement de tempo",
+    "the identified span would cross a later tempo change" => "la plage identifiée franchirait un changement de tempo ultérieur",
+    "SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported." => "Les messages SysEx sont conservés à l'enregistrement et à l'export MIDI ; leur lecture n'est pas prise en charge.",
+    "{path}: the file changed while it was being imported" => "{path} : le fichier a changé pendant l'importation",
+    "{path}: too large to read (at most {limit} bytes)" => "{path} : trop volumineux pour être lu ({limit} octets au plus)",
+    "cannot use the template: {why}" => "impossible d'utiliser le modèle : {why}",
+    "silent, or too short to measure loudness (under 400 ms)" => "silencieux ou trop court pour mesurer le loudness (moins de 400 ms)",
+    "Source metadata is missing. Reimport the audio and replace this clip." => "Les métadonnées de la source manquent. Réimportez l'audio et remplacez ce clip.",
+    "Audio is not loaded; this clip will be silent. Restore the media and reopen the session, or reimport it." => "L'audio n'est pas chargé ; ce clip sera muet. Restaurez le média et rouvrez la session, ou réimportez-le.",
+    "Loaded audio differs from the session sample rate. Reimport it to convert to the session rate." => "L'audio chargé n'est pas à la fréquence de la session. Réimportez-le pour le convertir.",
+    "Loaded audio has no playable frames. Reimport a valid audio file." => "L'audio chargé ne contient rien à lire. Réimportez un fichier audio valide.",
+    "Loaded audio channels have different lengths. Reimport a valid audio file; bounds below use the shortest channel." => "Les canaux de l'audio chargé ont des durées différentes. Réimportez un fichier valide ; les limites ci-dessous suivent le canal le plus court.",
+    "Clip length or stretch is invalid. Replace this clip." => "La durée ou l'étirement du clip est incorrect. Remplacez ce clip.",
+    "Clip extends outside the loaded audio; part will be silent. Trim the clip or replace its source." => "Le clip dépasse l'audio chargé ; une partie sera muette. Rognez le clip ou remplacez sa source.",
+    "Session sample rate is zero. Set a valid rate in Session Setup before playback." => "La fréquence de la session est nulle. Définissez une fréquence valide dans Configuration de la session avant la lecture.",
+    "All playlists; loaded audio availability and clip bounds only. Does not check files on disk, signal levels, plugins or routing." => "Toutes les playlists ; vérifie seulement l'audio chargé et les limites des clips, pas les fichiers sur disque, les niveaux, les plug-ins ni le routage.",
+    "the instrument is already on that track" => "l'instrument est déjà sur cette piste",
+    "an instrument moves only between instrument and MIDI tracks" => "un instrument se déplace uniquement entre des pistes d'instrument et MIDI",
+    "only instrument and MIDI tracks have an instrument" => "seules les pistes d'instrument et MIDI ont un instrument",
+    "only instrument and MIDI tracks have a sampler" => "seules les pistes d'instrument et MIDI ont un sampler",
+    "the track is inactive" => "la piste est inactive",
+    "the track has no instrument to play the note" => "la piste n'a pas d'instrument pour jouer la note",
+    "the insertion point is outside the clip: place it inside the clip, or pass start_ticks" => "le point d'insertion est hors du clip : placez-le dans le clip",
+    "too many pieces: use a coarser grid or fewer notes" => "trop de morceaux : utilisez une grille plus large ou moins de notes",
+    "the joined note would be too long" => "la note jointe serait trop longue",
+    "the clip cannot hold that many notes" => "le clip ne peut pas contenir autant de notes",
+    "no notes have been copied" => "aucune note n'a été copiée",
+    "the clip is shorter than one step of this grid" => "le clip est plus court qu'un pas de cette grille",
+    "the plugin refused this preset" => "le plug-in a refusé ce preset",
+    "damaged, or holds no plugin state" => "endommagé, ou sans état de plug-in",
+    "too large for a preset" => "trop volumineux pour un preset",
+    "no such folder" => "ce dossier n'existe pas",
+    "{kind} plugins aren't available in this build of Orion-Studio" => "les plug-ins {kind} ne sont pas disponibles dans cette version d'Orion-Studio",
+    "set a room tone first (Edit › Room Tone › Set Room Tone)" => "définissez d'abord un son d'ambiance (Édition › Son d'ambiance › Définir le son d'ambiance)",
+    "select one clip of room tone, not several" => "sélectionnez un seul clip de son d'ambiance",
+    "“{name}” is not an audio clip" => "« {name} » n'est pas un clip audio",
+    "“{name}” is time-stretched; render it first" => "« {name} » est étiré ; faites-en d'abord le rendu",
+    "the edit selection is outside the clip" => "la sélection d'édition est hors du clip",
+    "room tone must be at least {secs} s long" => "le son d'ambiance doit durer au moins {secs} s",
+    "set a room tone first" => "définissez d'abord un son d'ambiance",
+    "select a range to fill" => "sélectionnez une plage à remplir",
+    "no empty space to fill on the audio tracks in that range" => "aucun vide à combler sur les pistes audio dans cette plage",
+    "no group is active" => "aucun groupe n'est actif",
+    "the session has no groups" => "la session n'a aucun groupe",
+    "every group letter is in use" => "toutes les lettres de groupe sont utilisées",
+    "no group command has changed which tracks are shown" => "aucune commande de groupe n'a changé les pistes affichées",
+    "the tracks have no clips to merge" => "les pistes n'ont aucun clip à fusionner",
+    "select two mono audio tracks" => "sélectionnez deux pistes audio mono",
+    "object routing isn't implemented yet: the flag is stored but doesn't change what plays or bounces" => "le routage des objets n'existe pas encore : le réglage est mémorisé mais ne change ni la lecture ni le bounce",
+    "the range holds a time- or edit-locked clip; unlock it first" => "la plage contient un clip verrouillé ; déverrouillez-le d'abord",
+    "not enough room before a locked clip" => "pas assez de place avant un clip verrouillé",
+    "can't make room inside a crossfade" => "impossible de faire de la place dans un fondu enchaîné",
+    "can't create a crossfade here: neither clip has audio past the boundary to overlap" => "impossible de créer un fondu enchaîné ici : aucun des deux clips n'a d'audio au-delà de la jonction",
+    "Stop playback and recording before importing session data" => "Arrêtez la lecture et l'enregistrement avant d'importer des données de session",
+    "choose a destination not used by session media" => "choisissez une destination qui n'est pas utilisée par les médias de la session",
+    "choose a destination other than the open session" => "choisissez une autre destination que la session ouverte",
+    "bounces are limited to 4 hours" => "les bounces sont limités à 4 heures",
+    "bounce range must have a positive, non-overflowing length" => "la plage du bounce doit avoir une durée positive",
+    "the Media Folder isn't connected: {path}" => "le dossier médias n'est pas connecté : {path}",
+    "another program is using it, maybe its installer. Retry it when that is done." => "un autre programme l'utilise, peut-être son installateur. Réessayez quand il aura terminé.",
+    "another file it needs wasn't found. Reinstalling the plugin or installing the Microsoft Visual C++ Redistributable usually helps. Then retry it." => "un autre fichier dont il a besoin est introuvable. Réinstaller le plug-in ou installer Microsoft Visual C++ Redistributable règle généralement le problème. Réessayez ensuite.",
+    "another file it needs is the wrong version, or it needs a newer Windows. Update or reinstall the plugin, then retry it." => "un autre fichier dont il a besoin n'est pas à la bonne version, ou il demande un Windows plus récent. Mettez à jour ou réinstallez le plug-in, puis réessayez.",
+    "it, or a file it needs, isn't for 64-bit Windows or is damaged. Install its 64-bit version, then retry it." => "ce plug-in, ou un fichier dont il a besoin, n'est pas pour Windows 64 bits ou est endommagé. Installez sa version 64 bits, puis réessayez.",
+    "your security software blocked it. Check what it says about this file." => "votre logiciel de sécurité l'a bloqué. Vérifiez ce qu'il dit de ce fichier.",
+    "Windows couldn't verify its signature. Reinstall it from its maker's website." => "Windows n'a pas pu vérifier sa signature. Réinstallez-le depuis le site de son fabricant.",
+    "it, or a file it needs, failed while starting up. Updating or reinstalling the plugin may help." => "ce plug-in, ou un fichier dont il a besoin, a échoué au démarrage. Le mettre à jour ou le réinstaller peut aider.",
+    "a Windows security policy blocked it, such as Smart App Control. Look for a newer, signed version." => "une règle de sécurité de Windows l'a bloqué, comme Smart App Control. Cherchez une version plus récente et signée.",
+    "a Windows component it needs is missing, often an older Microsoft Visual C++ Redistributable (2005 or 2008). Install that, then retry it." => "il manque un composant Windows, souvent un ancien Microsoft Visual C++ Redistributable (2005 ou 2008). Installez-le, puis réessayez.",
+    "the plug-in could not be loaded: {why}" => "le plug-in n'a pas pu être chargé : {why}",
+}

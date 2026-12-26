@@ -33,7 +33,7 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
     ui.label(track);
     ui.horizontal(|ui| {
         // Every field of the location, track markers included, from the keyboard.
-        let label = crate::localization::text("Edit");
+        let label = crate::localization::text("Edit…").trim_end_matches('…');
         let edit = ui.button(label);
         let a11y = format!("{label} #{n} {name}");
         edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));

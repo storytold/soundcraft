@@ -65,7 +65,10 @@ impl Plugin {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         let id = v["id"].as_str()?.to_string();
         let (name, vendor, category) = (s("name"), s("vendor"), s("category"));
-        let haystack = format!("{name}\n{vendor}\n{}", category_label(&category)).to_lowercase();
+        // Our own plugins are listed in the interface's language, and found by either name.
+        let shown = if soundcraft_mix::is_third_party(&id) { name.clone() } else { crate::localization::text(&name).to_string() };
+        let haystack = format!("{name}\n{shown}\n{vendor}\n{}", category_label(&category)).to_lowercase();
+        let name = shown;
         Some(Self {
             id,
             name,

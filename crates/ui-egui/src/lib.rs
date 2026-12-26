@@ -809,6 +809,8 @@ pub struct SoundApp {
     pub framework_dialogs: craft_ui::dialog::DialogHost,
     /// Who SoundCraft is to the framework's components.
     pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
+    /// The language `framework_host` has its words in.
+    pub(crate) framework_language: localization::Language,
     /// Transport simulation when there is no player (tests, offscreen renders).
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
