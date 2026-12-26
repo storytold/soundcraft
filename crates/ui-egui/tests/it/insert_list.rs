@@ -159,6 +159,13 @@ fn swipe(h: &mut Harness, source: egui::MouseWheelSource, phase: egui::TouchPhas
     h.run_steps(1);
 }
 
+/// `first` and a wheel movement in one pass: the harness gives each event it queues a pass of its own.
+fn wheel_in_the_pass_of(h: &mut Harness, first: egui::Event, y: f32, modifiers: egui::Modifiers) {
+    let (unit, source, phase) = (egui::MouseWheelUnit::Point, egui::MouseWheelSource::Wheel, egui::TouchPhase::Move);
+    h.input_mut().events.extend([first, egui::Event::MouseWheel { unit, delta: vec2(0.0, y), phase, source, modifiers }]);
+    h.run_steps(20);
+}
+
 /// A swipe down the tracks goes on when a list comes under the pointer, and so does its glide after the fingers lift.
 #[test]
 fn a_swipe_that_began_on_the_tracks_passes_a_long_list() {
@@ -208,16 +215,34 @@ fn a_swipe_that_began_on_the_tracks_passes_a_long_list() {
 /// The list leaves the wheel with a key held alone, so the tracks take it there too.
 #[test]
 fn the_wheel_with_alt_held_over_a_list_scrolls_the_tracks() {
-    let mut h = edit_with_a_long_chain(30, 2);
-    let d = place(&h, 'D', "T2");
-    h.event(egui::Event::PointerMoved(d));
-    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    // Alt goes down well before the wheel turns, or in the same pass.
+    for held_before in [true, false] {
+        let mut h = edit_with_a_long_chain(30, 2);
+        let d = place(&h, 'D', "T2");
+        h.event(egui::Event::PointerMoved(d));
+        h.run_steps(3);
+        let alt = egui::Event::ModifiersChanged(egui::Modifiers::ALT);
+        if held_before {
+            h.event(alt.clone());
+            h.run_steps(3);
+        }
+        wheel_in_the_pass_of(&mut h, alt, -40.0, egui::Modifiers::ALT);
+        let tracks = h.state().edit_layout.scroll_y;
+        assert!((tracks - 40.0).abs() < 0.5, "held before: {held_before}, the whole movement is the tracks': {tracks}");
+        assert!((d.y - place(&h, 'D', "T2").y - tracks).abs() < 0.5, "held before: {held_before}, the list didn't move");
+    }
+}
+
+/// The wheel turns in the same pass that the pointer comes from one list onto another.
+#[test]
+fn a_new_scroll_is_the_list_s_the_pointer_just_reached() {
+    let mut h = harness("window.mix");
+    let (vox, a, b) = (place(&h, 'A', "Vox"), place(&h, 'A', "Bass"), place(&h, 'B', "Bass"));
+    h.event(egui::Event::PointerMoved(vox));
     h.run_steps(3);
-    swipe(&mut h, egui::MouseWheelSource::Wheel, egui::TouchPhase::Move, -40.0, egui::Modifiers::ALT);
-    h.run_steps(20);
-    let tracks = h.state().edit_layout.scroll_y;
-    assert!(tracks > 30.0, "the tracks moved {tracks}");
-    assert!((d.y - place(&h, 'D', "T2").y - tracks).abs() < 0.5, "the list didn't");
+    wheel_in_the_pass_of(&mut h, egui::Event::PointerMoved(b), -17.0, egui::Modifiers::NONE);
+    assert_eq!(place(&h, 'B', "Bass"), a, "the list under the pointer moved a slot");
+    assert_eq!(place(&h, 'A', "Vox"), vox, "the one it left stays");
 }
 
 /// In a Mix window too short for its strips, Shift+Tab onto a slot out of the list's view brings it into the Mix's too.
@@ -262,7 +287,7 @@ fn a_click_on_the_lists_bottom_edge_stays_on_the_last_row() {
     }
     let vox = h.state().engine.session().tracks[0].id;
     let menu = h.state().ui.plugin_window_focus.menu_slot.map(|(slot, _)| slot);
-    assert!(menu != Some((vox, 5)), "the hidden slot F got the click");
+    assert_eq!(menu, Some((vox, 4)), "slot E gets the click, not the hidden F");
 }
 
 /// Another session's tracks can have the same ids: its lists open at the top.

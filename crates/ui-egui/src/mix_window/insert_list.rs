@@ -122,26 +122,23 @@ struct WheelOwner {
     pass: u64,
     source: Option<egui::MouseWheelSource>,
     owner: Option<egui::Id>,
-    /// The list under the pointer in the pass before, and in this one.
-    hovered: Option<egui::Id>,
-    hovers: Option<egui::Id>,
 }
 
 impl WheelOwner {
-    /// The first list drawn in a pass works out whose the wheel is. The glide after a trackpad swipe stays with what
-    /// the swipe scrolled, though the fingers were lifted in between.
-    fn next_pass(&mut self, pass: u64, source: Option<egui::MouseWheelSource>) {
+    /// `list`, the one under the pointer in this pass, works out whose the wheel is. The glide after a trackpad swipe
+    /// stays with what the swipe scrolled, though the fingers were lifted in between.
+    fn next_pass(&mut self, pass: u64, source: Option<egui::MouseWheelSource>, list: egui::Id) {
         if self.pass == pass {
             return;
         }
-        // No list was drawn in the pass before.
-        if self.pass + 1 != pass {
+        // With no list under the pointer in the pass before, the scrolling may have begun elsewhere.
+        let over_a_list = self.pass + 1 == pass;
+        if !over_a_list {
             *self = Self::default();
         }
-        self.hovered = self.hovers.take();
         let glide = Some(egui::MouseWheelSource::Momentum);
         if source.is_some() && source != glide && (self.source.is_none() || self.source == glide) {
-            self.owner = self.hovered;
+            self.owner = over_a_list.then_some(list);
         }
         self.pass = pass;
         self.source = source;
@@ -155,8 +152,7 @@ fn takes_wheel(ui: &Ui, list: egui::Id) -> bool {
     let source = ui.input(egui::InputState::scroll_source);
     ui.data_mut(|d| {
         let wheel: &mut WheelOwner = d.get_temp_mut_or_default(id);
-        wheel.next_pass(pass, source);
-        wheel.hovers = Some(list);
+        wheel.next_pass(pass, source, list);
         source.is_none() || wheel.owner == Some(list)
     })
 }
