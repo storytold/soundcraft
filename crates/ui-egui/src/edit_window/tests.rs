@@ -1390,6 +1390,58 @@ fn two_fingers_on_the_timeline_zoom_it_and_edit_nothing() {
     }
 }
 
+/// A slow frame brings the last move, the end of the pinch and the next tap together.
+#[test]
+fn a_pinch_that_ends_in_one_input_zooms_as_far_and_leaves_the_next_tap_alone() {
+    use egui::TouchPhase::{End, Move, Start};
+    // How many of these inputs come in frames of their own, before the others come together.
+    let after = |apart: usize| {
+        let (mut h, at, _) = drag_for("a clip");
+        let first = |phase, x: f32| finger(false, 1, phase, at + vec2(x, 0.0));
+        let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
+        let pinch = [first(Start, 0.0), second(Start, 60.0), second(Move, 120.0), second(End, 120.0), first(Move, -20.0), first(End, -20.0)].concat();
+        let mut inputs = [pinch, finger(false, 3, Start, at)].concat();
+        let together = inputs.split_off(apart.min(inputs.len())).concat();
+        feed(&mut h, inputs);
+        feed(&mut h, vec![together]);
+        feed(&mut h, finger(false, 3, End, at));
+        let edit = &h.state().engine.session().edit;
+        (json!(edit.zoom), edit.selected_clips.clone())
+    };
+    let (view, tapped) = after(usize::MAX);
+    assert!(!tapped.is_empty());
+    for apart in [0, 2] {
+        assert_eq!(after(apart), (view.clone(), tapped.clone()), "{apart}");
+    }
+}
+
+/// The Mix window or another session can come up before egui lets go of the press.
+#[test]
+fn a_pinch_takes_its_press_back_in_the_mix_window_too_but_not_in_another_session() {
+    use egui::TouchPhase::{Move, Start};
+    let edits = |h: &Harness<SoundApp>| {
+        let s = h.state().engine.session();
+        json!([s.tracks, s.edit.selection])
+    };
+    for another_session in [false, true] {
+        let (mut h, at, _) = drag_for("a clip's gain");
+        let before = edits(&h);
+        feed(&mut h, [finger(false, 1, Start, at), finger(false, 1, Move, at + vec2(0.0, 12.0))].concat());
+        h.input_mut().events.append(&mut next_finger(false, 2, at, Start, at + vec2(60.0, 90.0)).concat());
+        h.step();
+        if another_session {
+            h.state_mut().run("edit.select", json!({"start": 100, "end": 200})).unwrap();
+            h.state_mut().document_replaced();
+        } else {
+            h.state_mut().ui.window = crate::MainWindow::Mix;
+        }
+        let now = edits(&h);
+        assert_ne!(now, before);
+        feed(&mut h, vec![]);
+        assert_eq!(edits(&h), if another_session { now } else { before }, "another session: {another_session}");
+    }
+}
+
 #[test]
 fn a_finger_on_a_menu_over_the_timeline_does_not_zoom_it() {
     use egui::TouchPhase::{Move, Start};

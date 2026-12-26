@@ -131,6 +131,21 @@ fn selected(s: &soundcraft_model::Session) -> Vec<serde_json::Value> {
     calls
 }
 
+/// Undoes what a press on the timeline did that a pinch took back, now that egui has let go of it.
+pub(crate) fn undo_pinched_press(app: &mut SoundApp, ctx: &egui::Context) {
+    if ctx.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    if let Some((before, true)) = app.edit_layout.selected_before.take() {
+        if let Some(edit) = app.engine.merge_key().map(str::to_owned) {
+            app.engine.cancel_merge(&edit);
+        }
+        if before != selected(app.engine.session()) {
+            before.iter().for_each(|call| _ = app.engine.execute("edit.select", call));
+        }
+    }
+}
+
 /// Fingers on a touch screen either drag or zoom. Two or more on the timeline zoom it, around the middle between them, and
 /// what the press of one of them did is taken back. One that comes while another one drags does nothing.
 fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
@@ -149,15 +164,6 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     // A browser reports a press for the next finger too, while the first one drags.
     let first = !dragged || ui.ctx().drag_started_id().is_some();
     if !down {
-        // egui has just let go of what the press took, if a pinch took it back.
-        if let Some((before, true)) = app.edit_layout.selected_before.take() {
-            if let Some(edit) = app.engine.merge_key().map(str::to_owned) {
-                app.engine.cancel_merge(&edit);
-            }
-            if before != selected(app.engine.session()) {
-                before.iter().for_each(|call| _ = app.engine.execute("edit.select", call));
-            }
-        }
         app.edit_layout.fingers.values_mut().for_each(|finger| finger.drags = false);
     } else if first && press.is_some_and(here) {
         app.edit_layout.selected_before.get_or_insert_with(|| (selected(app.engine.session()), false));
@@ -167,36 +173,42 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let by_finger = app.held_press.is_none_or(|(_, finger)| finger.is_some());
     let fingers = &mut app.edit_layout.fingers;
     let (near, soon) = ui.ctx().options(|o| (o.input_options.max_click_dist, o.input_options.max_double_click_delay));
-    let (mut joined, mut factor) = (false, 1.0);
+    let (mut joined, mut factor, mut middle) = (false, 1.0, 0.0);
     for (id, phase, pos) in touches {
         let before = spread(fingers).1;
         match phase {
             Start if by_finger => {
-                joined = true;
                 if here(pos) && !fingers.values().any(|finger| finger.drags && now - finger.since > soon) {
                     fingers.insert(id, Finger { from: pos, since: now, at: pos, drags: false });
                 }
+                joined |= fingers.len() > 1;
             }
             Start => {}
             Move => {
                 let Some(finger) = fingers.get_mut(&id) else { continue };
                 finger.at = pos;
                 finger.drags |= dragged && finger.from.distance(pos) > near;
-                factor *= spread(fingers).1 / before;
+                if fingers.len() > 1 {
+                    let (at, wide) = spread(fingers);
+                    (factor, middle) = (factor * wide / before, at.x);
+                }
             }
-            End | Cancel => _ = fingers.remove(&id),
+            End | Cancel => {
+                fingers.remove(&id);
+                joined &= !fingers.is_empty();
+            }
         }
     }
-    if fingers.len() < 2 {
+    if fingers.len() < 2 && factor == 1.0 {
         return;
     }
-    let x = spread(fingers).0.x.clamp(tl.min.x, tl.max.x) - tl.min.x;
     if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| joined) {
         *taken = true;
         app.taken_back.get_or_insert_default();
         app.keep_merge = true;
     }
     if factor != 1.0 && by_finger {
+        let x = middle.clamp(tl.min.x, tl.max.x) - tl.min.x;
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "x": x}));
     }
 }

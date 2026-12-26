@@ -606,6 +606,7 @@ impl SoundApp {
         }
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
+        edit_window::undo_pinched_press(self, &ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             ctx.input(|i| self.edit_layout.release_presses(i));
