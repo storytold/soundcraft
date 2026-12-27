@@ -548,9 +548,15 @@ fn with_delay_compensation_off_a_bypassed_master_insert_holds_nothing_back() {
     s.edit.delay_compensation = false;
     let t = impulse_track(&mut s, 3000);
     let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
-    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert { bypass: true, ..lookahead() });
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
     s.track_mut(t).unwrap().mixer.solo = true;
-    let (main, physical) = render(&mut device(4), &s, 0, 16);
+    // It plays first, so it reports its latency, and is bypassed before the impulse.
+    let mut eng = device(4);
+    let (mut main, mut physical) = render(&mut eng, &s, 0, 2);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert { bypass: true, ..lookahead() });
+    let (more_main, more_physical) = render(&mut eng, &s, 2 * BLOCK, 14);
+    main[0].extend_from_slice(&more_main[0]);
+    physical[2].extend_from_slice(&more_physical[2]);
     assert_eq!(peak_at(&main[0]), 3000, "the bypassed insert delays the main mix by nothing");
     assert_eq!(peak_at(&physical[2]), 3000);
 }
