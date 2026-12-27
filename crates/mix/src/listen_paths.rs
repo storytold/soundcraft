@@ -269,6 +269,9 @@ mod tests {
             assert!(names_no_output(word), "{word:?}");
         }
         assert!(!names_no_output("Nonesuch") && !names_no_output("no outputs"));
+        s.edit.flags.clear();
+        name(&mut s, " No Output ");
+        assert!(audition_off(&s) && preview_target(&s, 8).channels().count() == 0, "stored in other words");
         for channels in [0, 1, 2, 4, 1024] {
             assert_eq!(placed(preview_target(&s, channels)), [], "{channels}");
         }

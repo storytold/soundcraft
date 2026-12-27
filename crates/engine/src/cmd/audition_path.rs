@@ -36,7 +36,8 @@ fn run(e: &mut Engine, p: &Value) -> Result<Value> {
         };
         // Set to what it is, nothing changes: no step to undo, and Redo stays.
         let same = match (path_setting(e.session(), AUDITION_PATH_KEY), path.as_deref()) {
-            (Some(now), Some(asked)) => now.eq_ignore_ascii_case(asked) && (asked == AUDITION_NONE || now == asked),
+            (Some(now), Some(asked)) if asked == AUDITION_NONE => soundcraft_mix::names_no_output(now),
+            (Some(now), Some(asked)) => now == asked,
             (now, asked) => now == asked,
         };
         if !same {

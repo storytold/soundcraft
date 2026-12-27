@@ -299,8 +299,8 @@ pub(crate) struct PreviewOut {
     target: PreviewTarget,
     /// The preview count ([`PreviewRing::begun`]) `target` was taken for.
     seen: u64,
-    /// One heard nowhere took a path and fades in from silence: until its next frame is heard,
-    /// its level is not set straight to where it goes.
+    /// One heard nowhere took a path and fades in from silence: until its level has glided there,
+    /// it is not set straight to where it goes, also across a gap in its audio.
     rising: bool,
 }
 
@@ -374,8 +374,11 @@ impl PreviewOut {
                     sample = [f32::from_bits(l.load(Ordering::Relaxed)), f32::from_bits(r.load(Ordering::Relaxed))];
                 }
                 read = read.wrapping_add(1);
-                self.rising = false;
                 self.gain += (gain - self.gain) * GLIDE;
+                // Risen once the glide is there: a gap before then comes back still rising.
+                if (gain - self.gain).abs() < 1e-3 {
+                    self.rising = false;
+                }
                 sample = sample.map(|x| audible(x * self.gain));
                 self.last = sample;
             }
@@ -781,7 +784,7 @@ mod tests {
         out.mix(&ring, &mut vec![0.0; 4 * 32], 4, silent);
         let mut buf = vec![0.0f32; 4 * 64];
         out.mix(&ring, &mut buf, 4, phones);
-        assert!(buf.iter().all(|x| x.abs() < 0.05), "{:?}: a burst of what was never heard", &buf[..8]);
+        assert!(buf.iter().all(|x| *x == 0.0), "{:?}: a burst of what was never heard", &buf[..8]);
         // It runs dry, a path is chosen while it waits, then its audio comes.
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         let turn = ring.begin(48_000, 0.0);
@@ -795,6 +798,21 @@ mod tests {
         let side: Vec<f32> = buf.chunks(4).map(|f| f[2]).collect();
         assert!(side[0] < 0.05 && side.windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "{:?}: it fades in", &side[..4]);
         assert!((side[2047] - 0.8).abs() < 1e-3);
+        assert!(buf.chunks(4).all(|f| f[0] == 0.0 && f[1] == 0.0 && f[3] == f[2]), "on its path only");
+        // It runs dry in the middle of fading in, long enough for what died away to go, then comes.
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &level(64, 0.8), 0);
+        out.mix(&ring, &mut vec![0.0; 4 * 32], 4, silent);
+        let mut heard = vec![0.0f32; 4 * 64];
+        out.mix(&ring, &mut heard, 4, phones);
+        for _ in 0..30 {
+            out.mix(&ring, &mut vec![0.0; 4 * 64], 4, phones);
+        }
+        ring.push(turn, &level(4096, 0.8), 0);
+        let mut buf = vec![0.0f32; 4 * 64];
+        out.mix(&ring, &mut buf, 4, phones);
+        assert!(buf[2] < 0.2, "{:?}: back at full level after the gap", &buf[..4]);
     }
 
     #[test]
