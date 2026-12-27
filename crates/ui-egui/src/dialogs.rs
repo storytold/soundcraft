@@ -1626,16 +1626,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                Dialog::AflPflPathPrompt => {
-                    ui.set_max_width(340.0);
-                    ui.label(crate::localization::text("AFL and PFL need an AFL/PFL path. Open I/O Setup to choose one?"));
-                    // OK opens I/O Setup on the AFL/PFL Path row; Cancel leaves the solo mode as it is.
-                    if buttons(ui, "OK", enter) {
-                        app.ui.show_io_setup = true;
-                        app.focus_afl_pfl_path = true;
-                        keep = false;
-                    }
-                }
+                Dialog::AflPflPathPrompt => keep = afl_pfl_path_prompt(app, ui, enter),
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
                         action = Some(c);
@@ -2217,6 +2208,19 @@ fn group_params(
         params["attributes"] = json!(names);
     }
     params
+}
+
+/// The AFL/PFL path prompt's body. OK opens I/O Setup on the AFL/PFL Path row; Cancel leaves the
+/// solo mode as it is. Whether the prompt stays open.
+fn afl_pfl_path_prompt(app: &mut SoundApp, ui: &mut egui::Ui, enter: bool) -> bool {
+    ui.set_max_width(340.0);
+    ui.label(crate::localization::text("AFL and PFL need an AFL/PFL path. Open I/O Setup to choose one?"));
+    let ok = buttons(ui, "OK", enter);
+    if ok {
+        app.ui.show_io_setup = true;
+        app.focus_afl_pfl_path = true;
+    }
+    !ok
 }
 
 fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
