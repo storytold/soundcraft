@@ -423,6 +423,7 @@ mod tests {
         for seed in 1..=60u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let mut e = engine();
+            let (first, steps) = (doc(&e), e.undo_history().len());
             for _ in 0..120 {
                 let ids: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).chain([9_999]).collect();
                 let track = ids[rng.below(ids.len())];
@@ -453,7 +454,7 @@ mod tests {
                 };
                 let _ = e.execute(id, &p);
                 // An Undo may bring back PFL as it was, with the solos made in it: that is no switch.
-                let undone = rng.below(10) == 0 && e.undo();
+                let undone = rng.below(10) == 0 && e.undo_history().len() > steps && e.undo();
                 let s = e.session();
                 for mode in [ListenMode::Afl, ListenMode::Pfl] {
                     let db = soundcraft_mix::listen_level_db(s, mode);
@@ -466,8 +467,13 @@ mod tests {
             }
             let end = doc(&e);
             let mut undone = 0;
-            while e.undo() {
+            while e.undo_history().len() > steps && e.undo() {
                 undone += 1;
+            }
+            // Back where it began: the tracks, paths and busses, and the AFL/PFL path (Undo keeps
+            // the mode and the levels, as it keeps every Option).
+            for key in ["tracks", "outputs", "busses", "path"] {
+                assert_eq!(doc(&e)[key], first[key], "seed {seed}: undo all: {key}");
             }
             for _ in 0..undone {
                 assert!(e.redo());

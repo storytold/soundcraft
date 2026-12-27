@@ -50,9 +50,9 @@ fn session(on_main: bool) -> Session {
     for (i, level) in LEVELS.iter().enumerate() {
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let src = SourceId(500 + i as u64);
-        s.pool.insert(src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![*level; 4_800_000]] })));
+        s.pool.insert(src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![*level; 400_000]] })));
         let id = s.new_clip_id();
-        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", src, 0, 0, 4_800_000));
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", src, 0, 0, 400_000));
     }
     s
 }
@@ -166,6 +166,7 @@ fn unsoloed(s: &Session) -> Session {
 /// carries exactly the listened tracks, and on the main path it has taken the main mix's place.
 #[test]
 fn random_operations_keep_the_listen_invariants() {
+    let mut heard_checks = 0usize;
     for on_main in [false, true] {
         for seed in 1..=100u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -188,13 +189,14 @@ fn random_operations_keep_the_listen_invariants() {
             let mut listening_for = 0usize;
             for op in 0..200 {
                 operate(&mut rng, &mut s);
+                let plain_s = unsoloed(&s);
                 let was_listening = listen_mode(&s).is_some();
                 listening_for = if was_listening { listening_for + 1 } else { 0 };
                 let quiet = op % 20 == 19;
                 let blocks: Vec<usize> = if quiet { vec![MAX_BLOCK; 3] } else { vec![1 + rng.below(MAX_BLOCK)] };
                 for frames in blocks {
                     let (got, moved) = render(&mut a, &s, &mut pos_a, frames, &mut out_a);
-                    let (plain, _) = render(&mut b, &unsoloed(&s), &mut pos_b, frames, &mut out_b);
+                    let (plain, _) = render(&mut b, &plain_s, &mut pos_b, frames, &mut out_b);
                     let what = format!("main {on_main} seed {seed} op {op} frames {frames} mode {} path {:?}", s.edit.solo_mode, afl_pfl_path(&s));
                     assert!(!moved, "{what}: the render made or grew a buffer");
                     assert!(got.main.iter().chain(&got.physical).flatten().all(|x| x.is_finite()), "{what}: not finite");
@@ -204,25 +206,32 @@ fn random_operations_keep_the_listen_invariants() {
                 }
                 if quiet {
                     let (got, _) = render(&mut a, &s, &mut pos_a, MAX_BLOCK, &mut out_a);
-                    let (plain, _) = render(&mut b, &unsoloed(&s), &mut pos_b, MAX_BLOCK, &mut out_b);
+                    let (plain, _) = render(&mut b, &plain_s, &mut pos_b, MAX_BLOCK, &mut out_b);
                     let want = expected_bus(&s);
                     let what = format!("main {on_main} seed {seed} op {op} mode {} path {:?}", s.edit.solo_mode, afl_pfl_path(&s));
                     let listened = listen_mode(&s).is_some() && s.tracks.iter().any(|t| t.mixer.solo);
+                    heard_checks += usize::from(listened);
+                    // Every frame of the block, on both sides.
+                    let all_near = |c: &[Vec<f32>], want: f32| c.iter().flatten().all(|x| (x - want).abs() < 1e-4);
                     if on_main && listened {
-                        let side = *got.main[0].last().unwrap();
-                        assert!((side - want).abs() < 1e-4, "{what}: the main path carries {side}, the listened tracks {want}");
+                        assert!(all_near(&got.main, want), "{what}: the main path carries {:?}, the listened tracks {want}", got.main[0].last());
                     } else if on_main && listen_mode(&s).is_some() {
                         assert_eq!(got.main, plain.main, "{what}: nothing listened, the main mix as it is");
                     } else if !on_main {
-                        let lane = if s.outputs.len() > 1 { *got.physical[2].last().unwrap() } else { 0.0 };
                         let want = if s.outputs.len() > 1 { want } else { 0.0 };
-                        assert!((lane - want).abs() < 1e-4, "{what}: the path carries {lane}, the listened tracks {want}");
+                        assert!(
+                            all_near(&got.physical[2..4], want),
+                            "{what}: the path carries {:?}, the listened tracks {want}",
+                            got.physical[2].last()
+                        );
                         assert!(got.physical[..2].iter().flatten().all(|x| *x == 0.0), "{what}: the main path's own channels");
                     }
                 }
             }
         }
     }
+    // Not vacuous: many quiet checks had listened solos to hear.
+    assert!(heard_checks > 200, "only {heard_checks} quiet checks heard a solo");
 }
 
 /// A plugin that delays its input by `latency` samples, and says so.
@@ -537,4 +546,62 @@ fn recording_punching_and_offline_renders_while_soloed() {
     let pre = render_track_pre_fader(&s, s.tracks[2].id, range);
     let plain = render_track_pre_fader(&unsoloed(&s), s.tracks[2].id, range);
     assert_eq!(pre.audio, plain.audio, "a track's own render doesn't hear the solos");
+}
+
+/// Switching between AFL and PFL with solos held (also back again within the fade, and with a
+/// track whose alignment is longer than a fade), at blocks of every length from 1 to 512 frames,
+/// on a moving signal: the path neither steps nor drops out.
+#[test]
+fn switches_between_afl_and_pfl_with_solos_held_never_click_or_drop_out() {
+    let mut s = Session::default();
+    s.outputs.push(OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Phones"));
+    s.edit.solo_mode = "pfl".into();
+    let tone: Vec<f32> = (0..400_000).map(|i| 0.4 * (i as f32 * 2.0 * std::f32::consts::PI * 50.0 / 48_000.0).sin()).collect();
+    s.pool.insert(SourceId(61), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let bus = s.add_bus("Fx", ChannelFormat::Stereo);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let id = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(61), 0, 0, 400_000));
+    (tr.mixer.volume_db, tr.mixer.solo) = (-20.0, true);
+    tr.mixer.sends[0] = Some(SendSlot { level_db: 0.0, pre_fader: true, ..SendSlot::new(Route::Bus(bus)) });
+    // A track 20 ms late: the tone's strip waits as long, longer than a fade.
+    let late = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 20.0);
+    comp.params.insert("ratio".into(), 1.0);
+    s.track_mut(late).unwrap().mixer.inserts[0] = Some(comp);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let a = s.track_mut(aux).unwrap();
+    (a.mixer.input, a.mixer.volume_db, a.mixer.solo) = (Route::Bus(bus), -20.0, true);
+    let mut eng = MixEngine::new(48_000.0, MAX_BLOCK);
+    eng.set_hardware_channels(DEVICE);
+    let mut out = vec![vec![0.0; MAX_BLOCK]; 2];
+    let (mut path, mut pos) = (Vec::new(), 0i64);
+    let lengths = [1usize, 7, 32, 100, 512, 3, 64, 333];
+    let mut k = 0;
+    // (frames to play first, the mode to switch to then); a switch back inside the fade, too.
+    let plan = [(8000, "afl"), (100, "pfl"), (6000, "afl"), (6000, "pfl"), (40, "afl"), (6000, "pfl"), (6000, "")];
+    for (play, then) in plan {
+        let mut left = play;
+        while left > 0 {
+            let frames = lengths[k % lengths.len()].min(left);
+            k += 1;
+            eng.render(&s, pos, frames, &mut out);
+            pos += frames as i64;
+            path.extend_from_slice(&eng.hardware_output()[2][..frames]);
+            left -= frames;
+        }
+        if !then.is_empty() {
+            s.edit.solo_mode = then.into();
+        }
+    }
+    let from = 4000;
+    let step = path[from..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(step < 0.02, "a step of {step}");
+    // Never a dropout: every half cycle of the tone carries it, at the AFL level at least.
+    let quietest =
+        path[from..].chunks(480).filter(|c| c.len() == 480).map(|c| (c.iter().map(|x| x * x).sum::<f32>() / 480.0).sqrt()).fold(f32::MAX, f32::min);
+    assert!(quietest > 0.01, "a dropout: rms {quietest}");
 }

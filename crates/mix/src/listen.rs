@@ -252,8 +252,6 @@ pub(crate) struct Listen {
     /// Where the bus played in the last block, and whether that shared the main mix's channels.
     lanes: Option<Range<usize>>,
     overlap: bool,
-    /// Frames left in which a PFL tap may still be fading out, after the mode left PFL.
-    pfl_tail: usize,
     /// The mode left AFL/PFL, or the path went, this many frames ago: the mode and path go on
     /// for the taps to fade out and the main mix to come back through the delay lines.
     leaving: Option<usize>,
@@ -359,7 +357,6 @@ impl Listen {
     /// path, and empty the taps. Offline (no device channels) nothing is listened.
     pub(crate) fn begin(&mut self, s: &Session, frames: usize, device_channels: usize, lfe_hz: f32) {
         self.lfe_hz = lfe_hz;
-        self.pfl_tail = if self.mode() == Some(ListenMode::Pfl) { FADE } else { self.pfl_tail.saturating_sub(frames) };
         for lfe in [&mut self.lfe_wait, &mut self.lfe_now] {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
@@ -426,9 +423,10 @@ impl Listen {
         heard.sort_unstable();
     }
 
-    /// Whether strips keep their pre-fader signal in this block: in PFL, and for a fade after it.
+    /// Whether strips keep their pre-fader signal, lined up, in this block: in AFL as in PFL, so a
+    /// switch between them (and the fade out after one) finds it ready, whatever the blocks' lengths.
     pub(crate) fn wants_pre(&self) -> bool {
-        self.mode() == Some(ListenMode::Pfl) || self.pfl_tail > 0
+        self.mode().is_some()
     }
 
     /// The mode of the block being rendered, if a track can be listened in it.
@@ -450,10 +448,10 @@ impl Listen {
         // From AFL to PFL or back with the solo held: the tap it was heard by fades out while the
         // new one fades in, so the fader's level comes or goes without a step.
         if strip.listen_mode != Some(mode) {
-            if let Some(was) = strip.listen_mode.filter(|_| strip.listen_gain > 0.0) {
-                strip.listen_old = Some((was, strip.listen_gain));
-            }
-            (strip.listen_mode, strip.listen_gain) = (Some(mode), 0.0);
+            // Back to the tap still fading out: it goes on from where its fade is.
+            let back = strip.listen_old.take().filter(|(was, _)| *was == mode).map_or(0.0, |(_, gain)| gain);
+            strip.listen_old = strip.listen_mode.filter(|_| strip.listen_gain > 0.0).map(|was| (was, strip.listen_gain));
+            (strip.listen_mode, strip.listen_gain) = (Some(mode), back);
         }
         let start = strip.listen_gain;
         strip.listen_gain = ramp_end(start, target, frames);
@@ -467,6 +465,14 @@ impl Listen {
             }
         }
         let old = strip.listen_old.take();
+        let tapping = start > 0.0 || target > 0.0 || old.is_some();
+        // An aux's pre-fader signal waits in its own line, fed in every block it is tapped in, in
+        // either mode, so a switch to PFL finds it lined up.
+        if aux && tapping && strip.pre.len() == strip.buf.len() && strip.pre.first().is_some_and(|c| c.len() >= frames) {
+            super::fill_from(&mut strip.outbuf, &strip.pre, frames);
+            strip.listen_align.set(strip.align.len, strip.outbuf.len());
+            strip.listen_align.process(&mut strip.outbuf, frames);
+        }
         if let Some((was, gain)) = old {
             self.add_tap(t, strip, blk, law, was, (gain, 0.0));
             let left = ramp_end(gain, 0.0, frames);
@@ -492,13 +498,8 @@ impl Listen {
             // Filled in every block of PFL mode; a block where it is not has nothing to fade.
             ListenMode::Pfl if strip.pre.len() != strip.buf.len() || strip.pre.first().is_none_or(|c| c.len() < frames) => return,
             // A track's pre-fader signal is lined up already. An aux's is not (its pre-fader sends
-            // leave it as it is): it waits here as long as the aux's output does.
-            ListenMode::Pfl if aux => {
-                super::fill_from(&mut strip.outbuf, &strip.pre, frames);
-                strip.listen_align.set(strip.align.len, strip.outbuf.len());
-                strip.listen_align.process(&mut strip.outbuf, frames);
-                &strip.outbuf
-            }
+            // leave it as it is): it waited in its own line ([`Listen::tap`]) as long as the aux's output does.
+            ListenMode::Pfl if aux => &strip.outbuf,
             ListenMode::Pfl => &strip.pre,
         };
         let ns = src.len().min(MAX_CHANNELS);
