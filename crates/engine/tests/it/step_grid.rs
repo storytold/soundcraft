@@ -1121,10 +1121,7 @@ fn whole_copies_keep_a_row_and_pieces_from_mid_clip_do_not() {
         for (id, _) in clip_ids(&e) {
             kept.push(!read_row(&mut e, id, 36)["length"].is_null());
         }
-        kept.sort_unstable();
-        let mut rows = rows.to_vec();
-        rows.sort_unstable();
-        assert_eq!(kept, rows, "{how} {range}");
+        assert_eq!(kept, rows, "{how} {range}, by start");
     }
 }
 
@@ -1232,5 +1229,134 @@ fn a_range_copied_to_another_playlist_keeps_a_row_only_from_the_clips_start() {
         let copy = e.session().all_clips().map(|c| c.id.0).find(|id| *id != clip).unwrap();
         let prefix = format!("midi.step_row.{copy}.");
         assert_eq!(e.session().edit.values.keys().any(|k| k.starts_with(&prefix)), kept, "copied from {from}");
+    }
+}
+
+fn trim(e: &mut Engine, clip: u64, edge: &str, at: i64) {
+    let mut p = json!({"clip": clip});
+    p[edge] = json!(at);
+    e.execute("edit.trim_clip", &p).unwrap();
+}
+
+#[test]
+fn a_new_length_or_width_keeps_the_step_numbers_in_a_clip_off_the_beat() {
+    for change in [json!({"step_size": "1/8"}), json!({"length": 4}), json!({"length": 2})] {
+        let (mut e, clip) = fixture_at(48_000, CLIP_LEN);
+        row(&mut e, clip, json!({"length": 3}));
+        set(&mut e, clip, 36, 0, true);
+        row(&mut e, clip, change.clone());
+        assert_eq!(cells(&read_row(&mut e, clip, 36)), [0], "{change}");
+    }
+}
+
+#[test]
+fn a_row_of_a_moved_clip_leaves_nothing_of_its_old_pattern() {
+    let (mut e, clip) = three_step_row();
+    // 100 ticks later.
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().start = 2_500;
+    row(&mut e, clip, json!({"length": 4}));
+    let expected: Vec<i64> = (0..16).filter(|s| s % 4 == 0 || s % 4 == 3).map(|s| s * S).collect();
+    assert_eq!(starts(&mut e, clip, 36), expected);
+}
+
+#[test]
+fn changes_to_a_row_reach_the_notes_a_trimmed_end_hides() {
+    for change in ["step_set", "step_fill", "step_randomize", "step_row"] {
+        let (mut e, clip) = three_step_row();
+        trim(&mut e, clip, "end", CLIP_LEN / 2);
+        match change {
+            "step_set" => {
+                set(&mut e, clip, 36, 0, false);
+            }
+            "step_row" => {
+                set(&mut e, clip, 36, 1, true);
+                row(&mut e, clip, json!({"length": 2}));
+                set(&mut e, clip, 36, 0, false);
+                set(&mut e, clip, 36, 1, false);
+            }
+            _ => {
+                let p = json!({"clip": clip, "pitch": 36, "pitches": [36], "pulses": 0, "density": 0});
+                e.execute(&format!("midi.{change}"), &p).unwrap();
+            }
+        }
+        trim(&mut e, clip, "end", CLIP_LEN);
+        assert_eq!(starts(&mut e, clip, 36), Vec::<i64>::new(), "{change}");
+    }
+}
+
+#[test]
+fn a_step_set_in_a_trimmed_row_is_in_the_hidden_repeats_too() {
+    let (mut e, clip) = three_step_row();
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    set(&mut e, clip, 36, 1, true);
+    trim(&mut e, clip, "end", CLIP_LEN);
+    // Up to where the hidden repeats went: the last one at step 15.
+    assert_eq!(starts(&mut e, clip, 36), (0..16).filter(|s| s % 3 != 2).map(|s| s * S).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_new_width_that_drops_steps_of_the_row_is_refused() {
+    let (mut e, clip) = fixture();
+    row(&mut e, clip, json!({"length": 12}));
+    set(&mut e, clip, 36, 11, true);
+    let before = e.session().clone();
+    let err = e.execute("midi.step_row", &json!({"clip": clip, "pitch": 36, "step_size": "1/8"})).unwrap_err().to_string();
+    assert!(err.contains("length"), "{err}");
+    assert_eq!(*e.session(), before);
+    row(&mut e, clip, json!({"step_size": "1/8", "length": 8}));
+}
+
+#[test]
+fn a_clip_too_short_for_a_sixteenth_still_reads_its_rows() {
+    let (mut e, clip) = fixture_at(0, 2_500);
+    row(&mut e, clip, json!({"step_size": "1/32", "length": 1}));
+    set(&mut e, clip, 36, 0, true);
+    assert_eq!(cells(&read_row(&mut e, clip, 36)), [0]);
+}
+
+#[test]
+fn a_damaged_length_draws_no_more_than_the_clip_has_steps() {
+    let drawn = |length: f64| {
+        let (mut e, clip) = three_step_row();
+        row(&mut e, clip, json!({"length": 16}));
+        e.session_mut().edit.values.insert(format!("midi.step_row.{clip}.36.length"), length);
+        e.execute("midi.step_randomize", &json!({"clip": clip, "pitches": [36, 38], "seed": 1})).unwrap();
+        starts(&mut e, clip, 38)
+    };
+    assert_eq!(drawn(100_000.0), drawn(16.0));
+}
+
+#[test]
+fn a_block_trim_and_a_paste_that_extends_a_clip_make_its_rows_ordinary() {
+    let (mut e, clip) = three_step_row();
+    let folder = e.execute("track.new", &json!({"kind": "folder", "name": "F"})).unwrap()["tracks"][0].as_u64().unwrap();
+    e.execute("track.move", &json!({"track": "Steps", "to": 0, "folder": "F"})).unwrap();
+    e.execute("edit.trim_block", &json!({"track": folder, "at": 10_000, "start": CLIP_LEN / 4})).unwrap();
+    assert!(read_row(&mut e, clip, 36)["length"].is_null(), "block trim");
+
+    let (mut e, clip) = fixture_at(48_000, 48_000);
+    set(&mut e, clip, 36, 0, true);
+    row(&mut e, clip, json!({"length": 3}));
+    e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+    e.execute("edit.select", &json!({"start": 48_000, "end": 96_000})).unwrap();
+    e.execute("edit.copy", &json!({})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"at": 24_000})).unwrap();
+    assert_eq!(clip_ids(&e), [(clip, 24_000)], "the paste pulled the start out");
+    assert!(read_row(&mut e, clip, 36)["length"].is_null(), "paste merge");
+}
+
+#[test]
+fn a_range_promoted_from_a_playlist_keeps_a_row_only_from_the_clips_start() {
+    for (from, kept) in [(0, true), (CLIP_LEN / 2, false)] {
+        let (mut e, clip) = three_step_row();
+        let track = e.session().tracks.iter().find(|t| !t.clips().is_empty()).unwrap().id.0;
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        e.execute("edit.copy_to_new_playlist", &json!({"tracks": [track], "start": 0, "end": CLIP_LEN})).unwrap();
+        let t = e.session().tracks.iter().find(|t| t.id.0 == track).unwrap();
+        // The copy's playlist is the active one now: take the range from the other.
+        let playlist = (0..t.playlists.len()).find(|i| *i != t.active_playlist).unwrap();
+        e.execute("track.playlist_promote", &json!({"track": track, "playlist": playlist, "start": from, "end": CLIP_LEN})).unwrap();
+        let (promoted, _) = *clip_ids(&e).iter().find(|(_, start)| *start == from).unwrap();
+        assert_eq!(!read_row(&mut e, promoted, 36)["length"].is_null(), kept, "promoted from {from}");
     }
 }

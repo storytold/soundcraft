@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Up Step Row",
             [],
             None,
-            "{clip, pitch: 0..127, length?: steps, step_size?: as `grid` in midi.step_set, also with T for triplets, reset?: bool} → {pitch, length, step_size, added, removed, notes, note_map}; gives the row of one pitch its own number of steps and step width: its first `length` steps, counted from step 0 of the clip, repeat forward to the end of the clip as plain notes; the steps lie on the grid of the song's bars as in midi.step_set, and the row's step numbers count from the start of the bar step 0 is in, so a repeat starts every `length` steps from that bar line; a new step width keeps the pattern step by step; only notes that start on a step (also a swung one) are repeated, moved or removed, others stay; `reset`: true makes it an ordinary row again and keeps its notes; a copy of the clip keeps the setting, a piece from its middle and a clip trimmed at the front do not",
+            "{clip, pitch: 0..127, length?: steps, step_size?: as `grid` in midi.step_set, also with T for triplets, reset?: bool} → {pitch, length, step_size, added, removed, notes, note_map}; gives the row of one pitch its own number of steps and step width: its first `length` steps, counted from step 0 of the clip, repeat forward to the end of the clip as plain notes; the steps lie on the grid of the song's bars as in midi.step_set, and the row's step numbers count from the start of the bar step 0 is in, so a repeat starts every `length` steps from that bar line; a new step width keeps the pattern step by step; of an ordinary row only the notes that start on a step (also a swung one) are repeated, moved or removed, others stay; in a row that already has a setting every note belongs to its nearest step, so nothing of the old pattern is left, the step numbers keep their content and a new one takes what is in the clip step where it first plays; changes to such a row are also made to its notes that a shorter clip end hides, but nothing is filled in past them when the end is pulled further out: call midi.step_row again for that; a `step_size` alone that the row's steps don't fit at is refused; `reset`: true makes it an ordinary row again and keeps its notes; a copy of the clip keeps the setting, a piece from its middle and a clip trimmed at the front do not",
             always,
             step_row
         ),
@@ -75,6 +75,8 @@ struct Layout {
     bar_step: i64,
     /// The clip's length.
     span: i64,
+    /// Where the notes of the steps end: the clip's end, or past it for a row whose notes a shorter end hides.
+    reach: i64,
     /// The clip's swing in percent.
     percent: i64,
     /// Ticks a step on an off-beat sixteenth starts late: `percent` of the most, or 0 in a grid too fine for it.
@@ -106,6 +108,15 @@ impl Layout {
         self.row.map_or(step, |n| self.bar_step.saturating_add(step).rem_euclid(n))
     }
 
+    /// Takes in the notes of `pitch` that a shorter end of the clip hides, so that a change to the row is made to them
+    /// too and they don't come back as they were when the end is pulled out again.
+    fn reach_hidden<'a>(&mut self, notes: impl Iterator<Item = &'a Note>, pitch: u8) {
+        if let Some(last) = notes.filter(|n| n.pitch == pitch).map(|n| n.start).max().filter(|last| *last >= self.reach) {
+            self.reach = last.saturating_add(1);
+            self.steps = self.nearest(last).saturating_add(1).min(MAX_STEPS).max(self.steps);
+        }
+    }
+
     /// The clip step `n` starts on, straight or swung, if it starts on one.
     fn on_step(&self, n: &Note) -> Option<i64> {
         self.step_at(n.start).filter(|step| n.start == self.start_at(*step, 0) || n.start == self.start_at(*step, self.swing))
@@ -123,7 +134,7 @@ impl Layout {
     /// a step whose swung note would no longer be in the clip stays straight.
     fn start_at(&self, step: i64, swing: i64) -> i64 {
         let line = self.origin + step * self.len;
-        let late = if off_beat((self.bar_step + step) * self.len) && line + swing < self.span { swing } else { 0 };
+        let late = if off_beat((self.bar_step + step) * self.len) && (line + swing < self.span || line >= self.span) { swing } else { 0 };
         if step == 0 { (line + late).max(0) } else { line + late }
     }
 
@@ -132,7 +143,7 @@ impl Layout {
     /// step also take what lies before and after them in the clip, so every note that sounds is in the grid. None for a
     /// note outside the clip, which does not sound.
     fn step_at(&self, tick: i64) -> Option<i64> {
-        if !(0..self.span).contains(&tick) {
+        if !(0..self.reach).contains(&tick) {
             return None;
         }
         Some(self.nearest(tick).clamp(0, self.steps - 1))
@@ -298,7 +309,7 @@ fn layout_of(e: &Engine, cmd: &str, id: ClipId, len: i64) -> Result<Layout> {
     let percent = s.edit.values.get(&step_swing_key(id)).map_or(0, |v| (*v as i64).clamp(0, 100));
     // Only steps that the swung sixteenths fit: not triplets, nor steps finer than a thirty-second.
     let swing = if len % SHORTEST_SWUNG == 0 { swing_ticks(percent) } else { 0 };
-    Ok(Layout { label: step_label(len).unwrap_or_default(), len, steps, origin, bar_step, span, percent, swing, row: None })
+    Ok(Layout { label: step_label(len).unwrap_or_default(), len, steps, origin, bar_step, span, reach: span, percent, swing, row: None })
 }
 
 /// Ticks of a step width such as `1/16` or, a triplet, `1/8T`.
@@ -334,7 +345,10 @@ fn row_layout(e: &Engine, cmd: &str, p: &Value, id: ClipId, pitch: u8) -> Result
     match own {
         // Every repeat is written at once.
         Some(l) if l.steps > MAX_STEPS => Err(bad(cmd, TOO_MANY)),
-        Some(l) => Ok(l),
+        Some(mut l) => {
+            l.reach_hidden(seq_ref(e, id, cmd)?.notes.iter(), pitch);
+            Ok(l)
+        }
         None => layout(e, cmd, p, id),
     }
 }
@@ -431,13 +445,16 @@ fn step_randomize(e: &mut Engine, p: &Value) -> Result<Value> {
         let mut sum = Counts::default();
         for (pitch, l) in rows {
             // Both values are drawn for every step, so `velocity` does not change which steps come on.
-            let drawn: Vec<Change> = (0..l.row.unwrap_or(l.steps))
-                .map(|_| {
+            let mut cells: Vec<i64> = (0..l.row.map_or(l.steps, |n| n.min(l.steps))).map(|s| l.cell(s)).collect();
+            cells.sort_unstable();
+            let drawn: HashMap<i64, Change> = cells
+                .into_iter()
+                .map(|cell| {
                     let (chance, v) = (unit(), SOFTEST + unit() * (128.0 - SOFTEST));
-                    Change { on: steps.then_some(chance < density), velocity: velocity.then_some(v as u8) }
+                    (cell, Change { on: steps.then_some(chance < density), velocity: velocity.then_some(v as u8) })
                 })
                 .collect();
-            let c = change_row(notes, &l, pitch, 0..l.steps, |s| drawn.get(s as usize).copied().unwrap_or_default());
+            let c = change_row(notes, &l, pitch, 0..l.steps, |cell| drawn.get(&cell).copied().unwrap_or_default());
             sum.added += c.added;
             sum.removed += c.removed;
             sum.updated += c.updated;
@@ -534,57 +551,103 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
             )
         })?,
     };
-    let new = layout_of(e, CMD, id, width)?;
+    let mut new = layout_of(e, CMD, id, width)?;
     if new.steps > MAX_STEPS {
         return Err(bad(CMD, TOO_MANY));
     }
-    let length = int_param(CMD, p, "length", 1..=new.steps)?.unwrap_or_else(|| setting.map_or(new.steps, |(n, _)| n.min(new.steps)));
-    // The steps as they are now.
-    let old = match own_layout(e, CMD, id, pitch) {
+    let length = match int_param(CMD, p, "length", 1..=new.steps)? {
+        Some(n) => n,
+        None => match setting {
+            Some((n, _)) if n > new.steps => {
+                return Err(bad(CMD, format!("the row's {n} steps don't fit in the clip at this width: give `length` too")));
+            }
+            Some((n, _)) => n,
+            None => new.steps,
+        },
+    };
+    // The steps as they are now: the row's own, or the sixteenths of an ordinary row.
+    let own = own_layout(e, CMD, id, pitch);
+    let existing = own.is_some();
+    let mut old = match own {
         Some(l) => l,
         None => layout_of(e, CMD, id, SIXTEENTH).or_else(|_| layout_of(e, CMD, id, width))?,
     };
+    // How many of the old steps the clip shows.
+    let visible = old.steps;
+    let seq = &seq_ref(e, id, CMD)?.notes;
+    old.reach_hidden(seq.iter(), pitch);
+    new.reach_hidden(seq.iter(), pitch);
+    new.row = Some(length);
+    // In a row every note that sounds belongs to a step. In an ordinary row only one that starts on a step is taken up.
+    let step_of = |n: &Note| if existing { old.step_at(n.start) } else { old.on_step(n) };
+    let mut held: BTreeMap<i64, Vec<Note>> = BTreeMap::new();
+    for n in seq.iter().filter(|n| n.pitch == pitch) {
+        if let Some(step) = step_of(n) {
+            held.entry(step).or_default().push(*n);
+        }
+    }
+    // For each step number of a row, the first clip step that holds a note, one the clip shows before a hidden one.
+    let mut firsts: HashMap<i64, i64> = HashMap::new();
+    // A first step that the clip start cuts holds its note at the start, wherever its step is: a full one comes first.
+    let cut = i64::from(old.origin < 0);
+    for step in held.range(cut..).chain(held.range(..cut)).map(|(step, _)| step) {
+        let cell = old.cell(*step);
+        if *step < visible || old.row.is_some_and(|n| cell.saturating_sub(old.bar_step).rem_euclid(n) >= visible) {
+            firsts.entry(cell).or_insert(*step);
+        }
+    }
+    // The clip step each step of the new pattern is taken from. A step number the row had keeps its content; any other
+    // takes what is in the clip step where it first plays.
+    let source = |cell: i64| match old.row {
+        Some(n) if cell < n => firsts.get(&cell).copied(),
+        _ => Some(cell.saturating_sub(new.bar_step).rem_euclid(length)),
+    };
+    let pattern = |step: i64| source(new.cell(step)).and_then(|from| Some((from, held.get(&from)?)));
+    let total_after = (0..new.steps).fold(seq.len() - held.values().map(Vec::len).sum::<usize>(), |sum, step| {
+        sum.saturating_add(pattern(step).map_or(0, |(_, notes)| notes.len()))
+    });
+    if total_after > seq.len().max(MAX_EVENTS) {
+        return Err(bad(CMD, "the clip cannot hold that many notes"));
+    }
     let (mut added, mut removed) = (0, 0);
     let (_, total, note_map) = edit_notes(e, CMD, id, |notes| {
         let (row, mut rest): (Vec<Tracked>, Vec<Tracked>) =
-            std::mem::take(notes).into_iter().partition(|(_, n)| n.pitch == pitch && old.on_step(n).is_some());
-        let mut pattern: BTreeMap<i64, Vec<Note>> = BTreeMap::new();
-        for (_, n) in &row {
-            if let Some(step) = old.on_step(n).filter(|step| *step < length) {
-                pattern.entry(step).or_default().push(*n);
-            }
-        }
-        let mut were: Vec<Tracked> = row;
+            std::mem::take(notes).into_iter().partition(|(_, n)| n.pitch == pitch && step_of(n).is_some());
         // The notes that stay, so that no repeat lands on one of them.
-        let held: HashSet<(u8, i64)> = rest.iter().filter(|(_, n)| n.pitch == pitch).map(|(_, n)| (n.channel, n.start)).collect();
-        let mut laid = Vec::new();
-        // One step past what a clip can hold is enough for `edit_notes` to refuse.
-        'steps: for step in 0..new.steps {
-            let from = step % length;
-            for n in pattern.get(&from).into_iter().flatten() {
-                let start = new.start_at(step, new.swing);
+        let stay: HashSet<(u8, i64)> = rest.iter().filter(|(_, n)| n.pitch == pitch).map(|(_, n)| (n.channel, n.start)).collect();
+        let place = |n: &Note| (n.channel, n.start, n.length, n.velocity, n.release_velocity);
+        let mut were: HashMap<_, Vec<Tracked>> = HashMap::new();
+        for was in row {
+            were.entry(place(&was.1)).or_default().push(was);
+        }
+        for step in 0..new.steps {
+            let Some((from, pattern)) = pattern(step) else { continue };
+            let (old_line, line) = (old.origin + from * old.len, new.origin + step * new.len);
+            for n in pattern {
+                let start = if old.on_step(n).is_some() {
+                    new.start_at(step, new.swing)
+                } else {
+                    // A note beside its step keeps its distance, as far as it stays that step's.
+                    (line + (n.start - old_line).clamp(-((new.len - 1) / 2), new.len / 2)).max(0)
+                };
                 // A note one step long stays one step long.
-                let whole = n.start.saturating_add(n.length) == old.origin + (from + 1) * old.len;
-                let length = if whole { new.origin + (step + 1) * new.len - start } else { n.length };
-                if !held.contains(&(n.channel, start)) {
-                    laid.push(Note { start, length, ..*n });
+                let whole = n.start.saturating_add(n.length) == old_line + old.len;
+                let length = if whole { line + new.len - start } else { n.length };
+                if stay.contains(&(n.channel, start)) {
+                    continue;
                 }
-                if laid.len() > MAX_EVENTS {
-                    break 'steps;
-                }
-            }
-        }
-        // A note that is as it was keeps its place in the MIDI Editor's selection.
-        for n in laid {
-            match were.iter().position(|(_, was)| *was == n) {
-                Some(i) => rest.push(were.swap_remove(i)),
-                None => {
-                    added += 1;
-                    rest.push((None, n));
+                let note = Note { start, length, ..*n };
+                // A note that is as it was keeps its place in the MIDI Editor's selection.
+                match were.get_mut(&place(&note)).and_then(Vec::pop) {
+                    Some(was) => rest.push(was),
+                    None => {
+                        added += 1;
+                        rest.push((None, note));
+                    }
                 }
             }
         }
-        removed = were.len();
+        removed = were.values().map(Vec::len).sum();
         *notes = rest;
         Counts { added, removed, updated: 0 }
     })?;
@@ -599,17 +662,21 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
 fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.step_grid";
     let id = clip_id(p, CMD)?;
-    let l = layout(e, CMD, p, id)?;
+    let mut own: BTreeMap<u8, Layout> = BTreeMap::new();
+    if p.get("grid").is_none_or(Value::is_null) {
+        own.extend((0..=127).filter_map(|pitch| Some((pitch, own_layout(e, CMD, id, pitch)?))));
+    }
+    // A clip too short for a sixteenth can still hold rows of a finer width: the grid is then the first of theirs.
+    let l = layout(e, CMD, p, id).or_else(|err| {
+        let first = own.keys().next().and_then(|pitch| own_layout(e, CMD, id, *pitch));
+        first.map(|l| Layout { row: None, ..l }).ok_or(err)
+    })?;
     let seq = seq_ref(e, id, CMD)?;
     // One entry per (pitch, step): a step holds at most one note in the grid, the earliest.
     // The notes may be unsorted (a loader or a hand edit), so the earliest start decides, and the last of notes that
     // start together, as in `step_set`.
     let mut rows: BTreeMap<u8, BTreeMap<i64, (i64, u8)>> = BTreeMap::new();
-    let mut own: BTreeMap<u8, Layout> = BTreeMap::new();
-    if p.get("grid").is_none_or(Value::is_null) {
-        own.extend((0..=127).filter_map(|pitch| Some((pitch, own_layout(e, CMD, id, pitch)?))));
-        rows.extend(own.keys().map(|pitch| (*pitch, BTreeMap::new())));
-    }
+    rows.extend(own.keys().map(|pitch| (*pitch, BTreeMap::new())));
     for n in &seq.notes {
         let row = own.get(&n.pitch).unwrap_or(&l);
         if let Some(step) = row.step_at(n.start).map(|step| row.cell(step)) {
