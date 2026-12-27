@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,14 +64,39 @@ const LIMITS: Limits = Limits { auth_deadline: AUTH_DEADLINE, idle: IDLE_TIMEOUT
 /// The token file this run made, removed when the app quits ([`remove_token`]).
 static TOKEN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Set by [`remove_token`] as the app quits: a token the control thread makes after that is removed
+/// at once instead of being kept, so quitting while the token is still being made leaves no file.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
 /// Remove this run's token file, if it made one: a client started after the app quit finds no
 /// token rather than one nothing accepts. Called on every controlled exit; a crash leaves the file,
 /// which the next run on that port replaces and clients pass over for a newer one.
 pub fn remove_token() {
+    QUITTING.store(true, Ordering::SeqCst);
     let taken = TOKEN_FILE.lock().map(|mut file| file.take()).unwrap_or_else(|poisoned| poisoned.into_inner().take());
     if let Some(path) = taken {
         soundcraft_automation::control_token::remove(&path);
     }
+}
+
+/// Keep `token_file` as this run's token for [`remove_token`] to remove, unless the app is quitting
+/// before it got here: one made then is removed at once. `false` when it was not kept.
+fn register_token(token_file: &Path) -> bool {
+    let kept = TOKEN_FILE
+        .lock()
+        .map(|mut file| {
+            if QUITTING.load(Ordering::SeqCst) {
+                false
+            } else {
+                *file = Some(token_file.to_path_buf());
+                true
+            }
+        })
+        .unwrap_or(false);
+    if !kept {
+        soundcraft_automation::control_token::remove(token_file);
+    }
+    kept
 }
 
 /// How often the control thread tries to make its token: the owner-only helper (PowerShell on
@@ -137,8 +162,9 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
                 return;
             }
         };
-        if let Ok(mut file) = TOKEN_FILE.lock() {
-            *file = Some(token_file.clone());
+        if !register_token(&token_file) {
+            log::info!("control server not started: the app quit while its token was made");
+            return;
         }
         log::info!("control server listening on 127.0.0.1:{actual}; token in {}", token_file.display());
         println!("SOUNDCRAFT_CONTROL_PORT={actual}");
@@ -417,6 +443,30 @@ mod tests {
         assert_eq!(failed, Err(format!("attempt {TOKEN_ATTEMPTS}")));
         assert_eq!(attempts.get(), TOKEN_ATTEMPTS);
         assert_eq!(waits, vec![Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20)]);
+    }
+
+    /// A token made while the app is quitting is removed at once rather than left behind, and one
+    /// this run kept is removed by `remove_token` (#4137 review).
+    #[test]
+    fn a_token_made_as_the_app_quits_is_removed() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("control.token");
+        std::fs::write(&token_file, "abc").unwrap();
+
+        QUITTING.store(true, Ordering::SeqCst);
+        assert!(!register_token(&token_file), "a token made as the app quits is not kept");
+        assert!(!token_file.exists(), "and its file is removed at once");
+
+        QUITTING.store(false, Ordering::SeqCst);
+        std::fs::write(&token_file, "abc").unwrap();
+        assert!(register_token(&token_file), "a token made while running is kept");
+        assert!(token_file.exists());
+        remove_token();
+        assert!(!token_file.exists(), "and removed when the app quits");
+
+        QUITTING.store(false, Ordering::SeqCst);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
