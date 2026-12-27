@@ -168,8 +168,12 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
     // An undo, a command or another document may put something else in the place of the lane that was pressed. Other
     // tracks change all the time while they write automation.
+    // The line may also be gone from the window, with another view on the track or the track itself hidden.
     if let Some(Gesture::TrimAutomation { track, param, was, .. }) = &app.gesture
-        && (was.is_none() || trim_source(app, *track, param) != *was)
+        && (was.is_none()
+            || trim_source(app, *track, param) != *was
+            || s.track(*track).and_then(super::automation::shown_automation).as_ref() != Some(param)
+            || !app.edit_layout.rows.iter().any(|(id, _)| *id == track.0))
     {
         app.gesture = None;
         ctx.stop_dragging();

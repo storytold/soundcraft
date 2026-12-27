@@ -9859,12 +9859,50 @@ fn a_fade_handle_over_an_automation_lane_goes_before_the_trim() {
     assert!(fades > 0 && trims > 0, "{fades} fades, {trims} trims");
 }
 
+/// A clip's edge is trimmed and Shift extends the selection there too, as in the rest of the lane.
+#[test]
+fn a_clip_edge_and_shift_go_before_the_automation_trim() {
+    for shift in [false, true] {
+        let (mut h, kick, _) = pencil_over_breakpoints();
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+        let tl = timeline(&h);
+        let first = h.state().engine.session().track(kick).unwrap().clips()[0].clone();
+        let middle = (first.start + first.end()) / 2;
+        // The clip begins where the lane has room to its left.
+        h.state_mut().engine.execute("edit.select", &json!({"tracks": [kick.0], "start": first.start, "end": middle})).unwrap();
+        h.state_mut().engine.execute("edit.clear", &json!({})).unwrap();
+        h.run_steps(2);
+        let s = h.state().engine.session_arc();
+        let start = |h: &Harness<'static, SoundApp>| h.state().engine.session().track(kick).unwrap().clips()[0].start;
+        let was = start(&h);
+        assert_eq!(was, middle);
+        let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+        let top = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl).min.y + 6.0;
+        let from = pos2(x_of(&s, tl, was) + if shift { 60.0 } else { 0.0 }, top);
+        let before = volume_points(&h, kick);
+        let selection = h.state().engine.session().edit.selection;
+        let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+        drag_with(&mut h, from, from + vec2(30.0, 12.0), modifiers);
+        assert_eq!(volume_points(&h, kick), before, "Shift {shift}: the line stays");
+        assert_eq!(start(&h) != was, !shift, "Shift {shift}: the clip's edge");
+        assert_eq!(h.state().engine.session().edit.selection != selection, shift, "Shift {shift}: the selection");
+    }
+}
+
 /// What is under a held trim may be gone after an undo or in another document: the trim is dropped, not written on what
 /// is there now. A change elsewhere, as when another track writes automation, leaves it alone.
 #[test]
 fn an_automation_trim_ends_when_its_lane_changes_and_only_then() {
     type Change = fn(&mut SoundApp);
-    let changes: [(&str, bool, Change); 3] = [
+    let changes: [(&str, bool, Change); 5] = [
+        ("another view", true, |app| {
+            let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+            app.engine.execute("track.view", &json!({"track": kick.0, "view": "pan"})).unwrap();
+        }),
+        ("the track hidden", true, |app| {
+            let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+            app.engine.execute("track.hide", &json!({"tracks": [kick.0]})).unwrap();
+        }),
         ("undo", true, |app| assert!(app.engine.undo())),
         ("another document", true, |app| app.document_replaced()),
         ("automation written on another track", false, |app| {
