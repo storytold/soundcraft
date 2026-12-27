@@ -125,6 +125,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
+    ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
@@ -1451,6 +1452,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
         }
+        "ui.midi_output_compensation" => return Some(app.midi_output_compensation_command(p)),
         "ui.insert_slots" => {
             let layout = match p.get("layout") {
                 None => return Some(Ok(json!({"layout": app.ui.insert_slots.id()}))),
