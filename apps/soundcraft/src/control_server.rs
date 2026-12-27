@@ -24,7 +24,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Longest accepted request line (bytes, without the newline). The largest payload a request
@@ -61,42 +61,58 @@ struct Limits {
 
 const LIMITS: Limits = Limits { auth_deadline: AUTH_DEADLINE, idle: IDLE_TIMEOUT, reply: REPLY_TIMEOUT };
 
-/// The token file this run made, removed when the app quits ([`remove_token`]).
+/// The token file this run makes or made, kept from the start: [`remove_token`] removes it even
+/// when the app quits before the control thread has made it.
 static TOKEN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Set by [`remove_token`] as the app quits: a token the control thread makes after that is removed
-/// at once instead of being kept, so quitting while the token is still being made leaves no file.
+/// Set by [`remove_token`] as the app quits: the control thread stops making its token, and a
+/// server it hasn't announced yet is never served.
 static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the control thread's token step is over, and the signal [`remove_token`] waits on so
+/// the file is removed only once the step that writes it has ended.
+static TOKEN_STEP_DONE: (Mutex<bool>, Condvar) = (Mutex::new(true), Condvar::new());
+
+/// How long [`remove_token`] waits for a token step still running: one helper run (10 s) and its
+/// checks.
+const TOKEN_SETTLE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Marks the token step settled when the control thread drops it, also when the thread panics.
+struct Settle;
+
+impl Settle {
+    /// Start waiting: no cleanup may run until the returned value is dropped.
+    fn start() -> Self {
+        if let Ok(mut done) = TOKEN_STEP_DONE.0.lock() {
+            *done = false;
+        }
+        Settle
+    }
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        if let Ok(mut done) = TOKEN_STEP_DONE.0.lock() {
+            *done = true;
+            TOKEN_STEP_DONE.1.notify_all();
+        }
+    }
+}
 
 /// Remove this run's token file, if it made one: a client started after the app quit finds no
 /// token rather than one nothing accepts. Called on every controlled exit; a crash leaves the file,
-/// which the next run on that port replaces and clients pass over for a newer one.
+/// which the next run on that port replaces and clients pass over for a newer one. A token step
+/// still running is waited for, so the file it writes is removed too.
 pub fn remove_token() {
     QUITTING.store(true, Ordering::SeqCst);
+    let pending = TOKEN_FILE.lock().map(|file| file.is_some()).unwrap_or(false);
+    if pending && let Ok(done) = TOKEN_STEP_DONE.0.lock() {
+        let _ = TOKEN_STEP_DONE.1.wait_timeout_while(done, TOKEN_SETTLE_LIMIT, |done| !*done);
+    }
     let taken = TOKEN_FILE.lock().map(|mut file| file.take()).unwrap_or_else(|poisoned| poisoned.into_inner().take());
     if let Some(path) = taken {
         soundcraft_automation::control_token::remove(&path);
     }
-}
-
-/// Keep `token_file` as this run's token for [`remove_token`] to remove, unless the app is quitting
-/// before it got here: one made then is removed at once. `false` when it was not kept.
-fn register_token(token_file: &Path) -> bool {
-    let kept = TOKEN_FILE
-        .lock()
-        .map(|mut file| {
-            if QUITTING.load(Ordering::SeqCst) {
-                false
-            } else {
-                *file = Some(token_file.to_path_buf());
-                true
-            }
-        })
-        .unwrap_or(false);
-    if !kept {
-        soundcraft_automation::control_token::remove(token_file);
-    }
-    kept
 }
 
 /// How often the control thread tries to make its token: the owner-only helper (PowerShell on
@@ -106,17 +122,21 @@ const TOKEN_ATTEMPTS: usize = 4;
 const TOKEN_RETRY_START: Duration = Duration::from_secs(1);
 
 /// Make this run's token with `issue`, trying again after a failure while attempts are left (`attempts`
-/// in all). The error of the last attempt is returned when every one failed. `wait` is called before
-/// every later attempt.
+/// in all). The error of the last attempt is returned when every one failed, and no attempt starts
+/// once `stop` is true. `wait` is called before every later attempt.
 fn make_token(
     attempts: usize,
     delay: Duration,
+    stop: impl Fn() -> bool,
     mut issue: impl FnMut() -> Result<(PathBuf, String), String>,
     mut wait: impl FnMut(Duration),
 ) -> Result<(PathBuf, String), String> {
     let mut pause = delay;
     let mut attempt = 1;
     loop {
+        if stop() {
+            return Err("the app is quitting".to_string());
+        }
         match issue() {
             Ok(issued) => return Ok(issued),
             Err(e) if attempt >= attempts => return Err(e),
@@ -127,6 +147,17 @@ fn make_token(
                 attempt += 1;
             }
         }
+    }
+}
+
+/// Sleep for `delay`, returning early once the app is quitting, so a quit doesn't wait out the
+/// pause before the next token attempt.
+fn sleep_unless_quitting(delay: Duration) {
+    const SLICE: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    while !QUITTING.load(Ordering::SeqCst) {
+        let Some(left) = delay.checked_sub(start.elapsed()) else { return };
+        std::thread::sleep(SLICE.min(left));
     }
 }
 
@@ -145,24 +176,35 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
         }
     };
     let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    // The token is made in the thread, which announces the server only once it has one.
+    // The token is made in the thread, which announces the server only once it has one. Its file is
+    // kept here from the start, so a quit that lands before or while it is made removes it.
+    if let Ok(mut file) = TOKEN_FILE.lock() {
+        *file = Some(soundcraft_automation::control_token::token_file(settings, actual));
+    }
     let settings = settings.map(Path::to_path_buf);
     let spawned = std::thread::Builder::new().name("soundcraft-control".into()).spawn(move || {
+        let settle = Settle::start();
         let issued = make_token(
             TOKEN_ATTEMPTS,
             TOKEN_RETRY_START,
+            || QUITTING.load(Ordering::SeqCst),
             || soundcraft_automation::control_token::issue(settings.as_deref(), actual),
-            std::thread::sleep,
+            sleep_unless_quitting,
         );
+        drop(settle);
         let (token_file, token) = match issued {
             Ok(issued) => issued,
+            Err(_) if QUITTING.load(Ordering::SeqCst) => {
+                log::info!("control server not started: the app quit while its token was made");
+                return;
+            }
             Err(e) => {
                 log::error!("control server not started: cannot make its token: {e}");
-                println!("SOUNDCRAFT_CONTROL_ERROR={e}");
+                println!("SOUNDCRAFT_CONTROL_ERROR={}", e.replace(['\r', '\n'], " "));
                 return;
             }
         };
-        if !register_token(&token_file) {
+        if QUITTING.load(Ordering::SeqCst) {
             log::info!("control server not started: the app quit while its token was made");
             return;
         }
@@ -425,7 +467,7 @@ mod tests {
     fn a_failed_token_attempt_is_tried_again_and_a_lasting_failure_gives_its_last_error() {
         let mut outcomes = [Err("timed out".to_string()), Ok((PathBuf::from("token"), "abc".to_string()))].into_iter();
         let mut waits = Vec::new();
-        let made = make_token(TOKEN_ATTEMPTS, Duration::from_millis(5), || outcomes.next().unwrap(), |d| waits.push(d));
+        let made = make_token(TOKEN_ATTEMPTS, Duration::from_millis(5), || false, || outcomes.next().unwrap(), |d| waits.push(d));
         assert_eq!(made, Ok((PathBuf::from("token"), "abc".to_string())));
         assert_eq!(waits, vec![Duration::from_millis(5)], "later attempts wait, the successful one does not");
 
@@ -434,6 +476,7 @@ mod tests {
         let failed = make_token(
             TOKEN_ATTEMPTS,
             Duration::from_millis(5),
+            || false,
             || {
                 attempts.set(attempts.get() + 1);
                 Err(format!("attempt {}", attempts.get()))
@@ -445,25 +488,51 @@ mod tests {
         assert_eq!(waits, vec![Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20)]);
     }
 
-    /// A token made while the app is quitting is removed at once rather than left behind, and one
-    /// this run kept is removed by `remove_token` (#4137 review).
+    /// A quit waits for a token step still running before it removes the token file, so a file the
+    /// step writes as the app quits is removed too; and once quitting, no later attempt starts
+    /// (#4137 review).
     #[test]
-    fn a_token_made_as_the_app_quits_is_removed() {
+    fn a_quit_waits_for_a_token_step_in_flight_and_stops_later_attempts() {
         let dir = std::env::temp_dir().join(format!("soundcraft-token-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let token_file = dir.join("control.token");
-        std::fs::write(&token_file, "abc").unwrap();
+        if let Ok(mut file) = TOKEN_FILE.lock() {
+            *file = Some(token_file.clone());
+        }
 
-        QUITTING.store(true, Ordering::SeqCst);
-        assert!(!register_token(&token_file), "a token made as the app quits is not kept");
-        assert!(!token_file.exists(), "and its file is removed at once");
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let written = token_file.clone();
+        let step_started = started.clone();
+        let step = std::thread::spawn(move || {
+            let _settle = Settle::start();
+            step_started.wait();
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::write(&written, "abc").unwrap();
+        });
+        started.wait();
+        remove_token();
+        step.join().unwrap();
+        assert!(!token_file.exists(), "a file the step in flight wrote is removed before cleanup ends");
 
         QUITTING.store(false, Ordering::SeqCst);
-        std::fs::write(&token_file, "abc").unwrap();
-        assert!(register_token(&token_file), "a token made while running is kept");
-        assert!(token_file.exists());
-        remove_token();
-        assert!(!token_file.exists(), "and removed when the app quits");
+        let tries = std::cell::Cell::new(0);
+        let made = make_token(
+            TOKEN_ATTEMPTS,
+            Duration::from_millis(1),
+            || QUITTING.load(Ordering::SeqCst),
+            || {
+                tries.set(tries.get() + 1);
+                QUITTING.store(true, Ordering::SeqCst);
+                Err("timed out".to_string())
+            },
+            |_| {},
+        );
+        assert_eq!(made, Err("the app is quitting".to_string()));
+        assert_eq!(tries.get(), 1, "no attempt starts once the app is quitting");
+
+        let waited = Instant::now();
+        sleep_unless_quitting(Duration::from_secs(5));
+        assert!(waited.elapsed() < Duration::from_secs(1), "the pause before the next attempt ends at once on a quit");
 
         QUITTING.store(false, Ordering::SeqCst);
         std::fs::remove_dir_all(&dir).unwrap();
