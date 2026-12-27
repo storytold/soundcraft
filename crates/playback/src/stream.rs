@@ -1,6 +1,6 @@
 use super::callback::{AudioState, Fault, guarded_block};
 use super::load::{LoadMeter, LoadWindow};
-use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread, mpsc};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -37,11 +37,11 @@ pub(crate) struct Opened {
 /// sent back to the player, which drops it after closing the editors.
 pub(crate) struct ReturnedOnDrop {
     state: Option<AudioState>,
-    back: Sender<AudioState>,
+    back: mpsc::Sender<AudioState>,
 }
 
 impl ReturnedOnDrop {
-    pub(crate) fn new(state: AudioState, back: Sender<AudioState>) -> ReturnedOnDrop {
+    pub(crate) fn new(state: AudioState, back: mpsc::Sender<AudioState>) -> ReturnedOnDrop {
         ReturnedOnDrop { state: Some(state), back }
     }
 
@@ -102,6 +102,9 @@ where
     use cpal::traits::DeviceTrait;
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
+    if let Some(state) = state.state() {
+        state.set_hardware_channels(frame);
+    }
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
@@ -109,16 +112,35 @@ where
     let xruns = Arc::clone(out.load);
     let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
+    let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
+    // Set by the error callback when cpal moves the stream to another default device.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_by = Arc::clone(&moved);
     let hz = config.sample_rate;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut priority, give_back) = super::priority::AskOnce::new();
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            priority.ask(data.len() / frame, hz);
             guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            for out in data.chunks_mut(chunk) {
+            // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
+            // callback is not timed, so no heard moment is stamped and takes are placed by the
+            // record offset alone.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.callback_at = Some(std::time::Instant::now());
+            }
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
+            state.playback_clock = crate::latency::playback_clock(info, device_latency, clock);
+            for (index, out) in data.chunks_mut(chunk).enumerate() {
+                state.chunk_offset = index * (chunk / frame);
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
@@ -138,20 +160,35 @@ where
         // broken): marked, so the logger hands the record off instead of writing it.
         move |e: cpal::Error| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            give_back.on_error(&e);
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
-            // route, and an xrun is transient, so neither counts as losing the stream.
+            // route (with no stream-clock time where that used the former device's latency, see
+            // `latency::clock_still_usable`), and an xrun is transient, so neither counts as
+            // losing the stream.
             if gone.note_stream_error(&e) {
                 xruns.note_xrun();
             }
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
             }
+            note_reroute(&lost, &e);
+            if crate::latency::rerouted(&e) {
+                moved_by.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             log::warn!("audio stream error: {e}");
         },
         None,
     )
+}
+
+/// The output went on with another device: it is no longer known to be the one the input is on.
+pub(crate) fn note_reroute(shared: &Shared, e: &cpal::Error) {
+    if e.kind() == cpal::ErrorKind::DeviceChanged {
+        shared.one_device.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Why no candidate worked: whether any could be configured (then only its streams failed to
@@ -219,10 +256,22 @@ pub(crate) fn first_open<D, C, S>(
     }
 }
 
+/// Channels to ask of the output device. Where one device is a whole multichannel interface
+/// (Core Audio, where an interface's outputs are one device), every channel it offers stays
+/// open, so I/O Setup paths reach their hardware outputs and edits reroute live. Elsewhere a
+/// device is often one pair of an interface (WASAPI lists "Analog (3+4)" apart) or a desktop
+/// output that may upmix, and only the main mix's width opens.
+pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
+    if host == "CoreAudio" { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
+}
+
 /// Configure `device` for output at the chosen rate (else the session rate) if possible, in the
 /// best sample format it offers (f32, else 32- or 16-bit integers), with as many channels as it
-/// offers up to `want_ch` (at least stereo when available), and the chosen buffer size when the
-/// device allows it.
+/// offers up to [`output_width`] (`want_ch`, the main mix's width, except every channel up to the
+/// hardware path limit on Core Audio; at least stereo when available), and the chosen buffer size
+/// when the device allows it. On Core Audio the wider output keeps the rate the main mix's width
+/// would have opened at, so an interface that offers only its full width opens at the rate it runs
+/// at (see [`pick_device_output_config`]).
 pub(crate) fn output_config(
     device: &cpal::Device,
     want_rate: u32,
@@ -231,11 +280,15 @@ pub(crate) fn output_config(
 ) -> Result<(cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
     use cpal::traits::DeviceTrait;
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
-    // Prefer a config at the chosen (else session) rate; else the device default (we resample).
-    let want_ch = want_ch.max(2);
+    // Prefer a config at the chosen (else session) rate, all channels on Core Audio at the rate
+    // the main mix's width would use; else the device default (we resample).
+    let host = devices::host(cfg).id().name();
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want_rate)).collect();
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let (config, format, range) = match pick_output_config(&configs, &rates, want_ch) {
+    let current = || device.default_output_config().ok().map(|c| c.sample_rate());
+    let picked = pick_device_output_config(host, &configs, &rates, want_ch.max(2), current);
+    let want_ch = output_width(host, want_ch.max(2));
+    let (config, format, range) = match picked {
         Some((mut c, buffers, format)) => {
             c.buffer_size = devices::buffer_size(devices::runnable_buffer(device, cfg.buffer_size, c.sample_rate), &buffers);
             (c, format, devices::buffer_range(&buffers))
@@ -263,6 +316,35 @@ pub(crate) fn output_config(
         }
     };
     Ok((config, format, name, range))
+}
+
+/// The output configuration to open on audio system `host` (a `cpal::HostId::name()`), or `None`
+/// for the device's default configuration. Where only the main mix's width opens (WASAPI, ALSA,
+/// JACK, ASIO and the others), this is [`pick_output_config`] at the requested `rates`. Where
+/// [`output_width`] opens every channel (Core Audio), the rate stays the one a configuration
+/// within `main_width` would have used: such a configuration's rate if the device offers one at
+/// a requested rate, else the rate the device runs at (`current`, read only then), which the mix
+/// resamples to the session rate. So widening the output never switches the hardware rate where
+/// the main mix alone would not have: an interface that lists only its full width (an RME
+/// Fireface UFX on Core Audio) stays at its rate, because cpal switches the rate while it builds
+/// a Core Audio stream and the device's late report of that switch then ends the new stream.
+pub(crate) fn pick_device_output_config(
+    host: &str,
+    configs: &[cpal::SupportedStreamConfigRange],
+    rates: &[u32],
+    main_width: u16,
+    current: impl FnOnce() -> Option<u32>,
+) -> Option<(cpal::StreamConfig, cpal::SupportedBufferSize, cpal::SampleFormat)> {
+    let main = pick_output_config(configs, rates, main_width);
+    let width = output_width(host, main_width);
+    if width == main_width {
+        return main;
+    }
+    let rate = match main {
+        Some((config, _, _)) => config.sample_rate,
+        None => current()?,
+    };
+    pick_output_config(configs, &[rate], width)
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured

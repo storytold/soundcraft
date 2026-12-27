@@ -38,7 +38,7 @@ fn send_slots(h: &Harness<'_, SoundApp>, track: &str) -> usize {
 #[test]
 fn mix_strips_of_masters_and_vcas_have_no_pan_and_no_sends() {
     let h = harness(MainWindow::Mix);
-    assert_eq!(h.query_all_by_label_contains("Pan (drag").count(), 2, "only Vox's left and right");
+    assert_eq!(h.query_all_by_label_contains("(drag; double-click centres)").count(), 2, "only Vox's left and right");
     for (track, sends) in [("Vox", 10), ("Main", 0), ("Lead", 0)] {
         assert_eq!(send_slots(&h, track), sends, "{track}");
     }

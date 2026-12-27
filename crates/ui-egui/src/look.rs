@@ -229,8 +229,13 @@ fn to_color32(c: craft_theme::Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// Editable colours SoundCraft's built-in theme had in earlier versions, each with the mode it was used in. An export
+/// writes every colour, so a file from then holds them although nobody chose them. When an editable colour of the
+/// built-in theme changes, its old value goes in here.
+const RETIRED: &[(Mode, ColorToken, Color32)] = &[(Mode::Dark, ColorToken::TextMuted, Color32::from_rgb(150, 150, 152))];
+
 /// The look a theme file shows: each editable colour of each mode the theme has, where it differs from SoundCraft's
-/// built-in theme. A mode the theme lacks keeps SoundCraft's colours.
+/// built-in theme, now and in earlier versions ([`RETIRED`]). A mode the theme lacks keeps SoundCraft's colours.
 fn look_of(theme: &ThemeDef) -> CustomLook {
     let builtin = crate::theme::builtin_theme();
     let mut look = CustomLook::default();
@@ -241,8 +246,9 @@ fn look_of(theme: &ThemeDef) -> CustomLook {
         let (theirs, ours) = (resolved(theme, mode), resolved(&builtin, mode));
         for token in editable() {
             let c = theirs.get(token);
-            if c != ours.get(token) {
-                look.set(mode, token, Some(to_color32(c)));
+            let color = to_color32(c);
+            if c != ours.get(token) && !RETIRED.contains(&(mode, token, color)) {
+                look.set(mode, token, Some(color));
             }
         }
     }
@@ -453,21 +459,36 @@ fn path_param(p: &Value, id: &str) -> Result<std::path::PathBuf, String> {
 /// the theme in force, which catches up only at the start of the next frame.
 fn export(app: &SoundApp, p: &Value) -> Result<Value, String> {
     let path = path_param(p, "ui.theme.export")?;
-    soundcraft_engine::file_access::check_write(&path)?;
     let theme = theme_with(crate::theme::builtin_theme(), &app.ui.custom_look);
     let text = format::to_file(&theme).and_then(|f| format::write(&f)).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    soundcraft_engine::io::write_file(&path.to_string_lossy(), text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(json!({"path": path.display().to_string()}))
+}
+
+/// The theme in the file at `path`.
+fn read_theme(path: &std::path::Path) -> Result<ThemeDef, String> {
+    soundcraft_engine::file_access::check_read(path)?;
+    let file = std::fs::File::open(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    // One byte past the limit, so the parser reports a file that is too large instead of reading all of it.
+    file.take(format::MAX_THEME_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    Ok(format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme)
 }
 
 fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let path = path_param(p, "ui.theme.import")?;
-    soundcraft_engine::file_access::check_read(&path)?;
-    let file = std::fs::File::open(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    // One byte past the limit, so the parser reports a file that is too large instead of reading all of it.
-    file.take(format::MAX_THEME_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let theme = format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme;
+    // An export that stopped partway over an old theme left it cut short, which never parses, and what it held beside
+    // it. A whole theme is read as it is. If putting the old one back is refused (a file that may only be read), the
+    // error is still the one the file itself gave.
+    let theme = match read_theme(&path) {
+        Ok(theme) => theme,
+        Err(unread) => {
+            if soundcraft_engine::io::recover_interrupted_save(&path).is_err() {
+                return Err(unread);
+            }
+            read_theme(&path)?
+        }
+    };
     let look = look_of(&theme);
     let taken = look.dark.len() + look.light.len();
     app.ui.custom_look = look;
@@ -504,6 +525,18 @@ mod tests {
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
+    }
+
+    /// An export writes every colour, so a file from before Dim text changed in Dark holds the old one.
+    #[test]
+    fn a_look_exported_before_dim_text_changed_brings_only_the_users_colours() {
+        let mut file = CustomLook::default();
+        file.set(Mode::Dark, ColorToken::AccentSolid, parse_color("#c04000"));
+        file.set(Mode::Dark, ColorToken::TextMuted, parse_color("#969698"));
+        file.set(Mode::Light, ColorToken::TextMuted, parse_color("#969698"));
+        let look = look_of(&theme_with(crate::theme::builtin_theme(), &file));
+        assert_eq!(look.dark.keys().collect::<Vec<_>>(), ["accent.solid"], "{:?}", look.dark);
+        assert_eq!(look.light.keys().collect::<Vec<_>>(), ["text.muted"], "the same grey in Light was picked");
     }
 
     #[test]
@@ -599,6 +632,12 @@ mod tests {
         app.run("ui.theme.color", json!({"token": "overlay.grid", "color": "#10203080", "mode": "light"})).unwrap();
         let ours = app.ui.custom_look.clone();
         app.run("ui.theme.export", json!({"path": path})).unwrap();
+        // Written as other exports are, never into the old file: one with a second name is refused.
+        let (twice, other_name) = (dir.join("twice.json"), dir.join("kept.json"));
+        std::fs::write(&twice, "the old look").unwrap();
+        std::fs::hard_link(&twice, &other_name).unwrap();
+        assert!(app.run("ui.theme.export", json!({"path": twice})).is_err());
+        assert_eq!(std::fs::read_to_string(&other_name).unwrap(), "the old look");
         app.run("ui.theme.reset", json!({})).unwrap();
         let imported = app.run("ui.theme.import", json!({"path": path})).unwrap();
         assert_eq!(app.ui.custom_look, ours, "the file brings back exactly the custom colours");

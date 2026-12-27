@@ -104,7 +104,7 @@ pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
             let here = exists.get(i).copied().unwrap_or(true);
             let text = if here { label(path) } else { crate::localized_format!("{}  (missing)", label(path)) };
             let why_not = if here {
-                format!("{path}\n{}", crate::localization::text("stop recording first"))
+                format!("{path}\n{}", crate::localization::text("Stop recording first"))
             } else {
                 crate::localized_format!("{path}\nnot found", path = path)
             };
