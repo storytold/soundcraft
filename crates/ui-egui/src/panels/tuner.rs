@@ -5,7 +5,7 @@
 
 use crate::SoundApp;
 use crate::localization::text;
-use crate::theme::{Tokens, bold};
+use crate::theme::{Tokens, bold, contrast_ratio};
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use soundcraft_dsp::pitch_detect::{nearest_note, note_pitch, note_window};
 use std::collections::VecDeque;
@@ -91,9 +91,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     super::windows::win(ctx, &mut open, "Tuner", vec2(320.0, 250.0), |ui| body(app, ui));
     app.ui.show_tuner = open;
     if !open {
-        if let Some(r) = &app.recorder {
-            r.tune(None);
-        }
+        app.release_tuner_input();
         app.tuner = Tuner::default();
     }
 }
@@ -102,10 +100,15 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     let now = ui.input(|i| i.time);
     if let Some(r) = &app.recorder {
         let channel = app.ui.tuner_input.min(r.channels.saturating_sub(1));
-        r.tune(Some(channel));
+        // Another channel, or an input opened anew: nothing heard before belongs to it.
+        if r.tune(Some(channel)) {
+            app.tuner = Tuner::default();
+        }
         if now - app.tuner.looked >= EVERY {
             app.tuner.hear(&r.take_tuned(), r.sample_rate, now);
         }
+    } else {
+        app.tuner = Tuner::default();
     }
     ui.ctx().request_repaint_after_secs(EVERY as f32);
 
@@ -122,7 +125,12 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         None if app.recorder.is_none() && (app.recorder_failed || app.player.is_none()) => text("No audio input").to_owned(),
         None => text("Play one note").to_owned(),
     };
-    dial(ui, r, reading, &line);
+    let figures = dial(ui, r, reading, &line);
+    if reading.is_some() {
+        // The cents and the frequency, to be read when wanted: they change too often to be announced.
+        let figures = ui.interact(figures, ui.scope_id().with("figures"), Sense::hover());
+        figures.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &line));
+    }
     // Screen readers hear the note and which way to turn, not every cent on the way.
     let name = reading.map_or(line, |n| format!("{} · {}", n.name(), n.verdict()));
     said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
@@ -142,7 +150,6 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
                 for c in 0..channels {
                     if ui.selectable_label(c == shown, format!("In {}", c + 1)).clicked() {
                         app.ui.tuner_input = c;
-                        app.tuner = Tuner::default();
                     }
                 }
             })
@@ -157,8 +164,20 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     });
 }
 
-/// From 50 cents flat to 50 sharp around an arc, with the note under its middle.
-fn dial(ui: &Ui, r: Rect, reading: Option<Reading>, line: &str) {
+/// How strongly the circles behind a note that is in tune are drawn, the wider one first.
+const GLOW: [f32; 2] = [0.08, 0.12];
+
+/// The colour of a note that is in tune: green, as far as it reads on the dial and its glow.
+fn in_tune_ink(t: &Tokens) -> egui::Color32 {
+    let glow = GLOW.iter().fold(t.big_counter_bg, |bg, k| bg.lerp_to_gamma(t.meter_green, *k));
+    (0..=20u8)
+        .map(|i| t.meter_green.lerp_to_gamma(t.text, f32::from(i) / 20.0))
+        .find(|c| [t.big_counter_bg, glow].iter().all(|bg| contrast_ratio(*c, *bg) >= 4.5))
+        .unwrap_or(t.text)
+}
+
+/// From 50 cents flat to 50 sharp around an arc, with the note under its middle. Where `line` was drawn.
+fn dial(ui: &Ui, r: Rect, reading: Option<Reading>, line: &str) -> Rect {
     /// How far the arc goes to each side of straight up.
     const SWEEP: f32 = 1.05;
     /// Segments to each side of the middle one.
@@ -202,13 +221,13 @@ fn dial(ui: &Ui, r: Rect, reading: Option<Reading>, line: &str) {
     if let Some(n) = reading {
         let shown = color(n.cents);
         if n.cents.abs() <= IN_TUNE {
-            for (size, strength) in [(46.0, 0.08), (38.0, 0.12)] {
+            for (size, strength) in [46.0, 38.0].into_iter().zip(GLOW) {
                 p.circle_filled(note, size, shown.gamma_multiply(strength));
             }
         }
-        p.text(note, Align2::CENTER_CENTER, n.name(), bold(52.0), if n.cents.abs() <= IN_TUNE { shown } else { t.text });
+        p.text(note, Align2::CENTER_CENTER, n.name(), bold(52.0), if n.cents.abs() <= IN_TUNE { in_tune_ink(&t) } else { t.text });
     }
-    p.text(pos2(r.center().x, r.max.y - 16.0), Align2::CENTER_CENTER, line, bold(12.0), t.text);
+    p.text(pos2(r.center().x, r.max.y - 16.0), Align2::CENTER_CENTER, line, bold(12.0), t.text)
 }
 
 #[cfg(test)]
@@ -281,6 +300,34 @@ mod tests {
     }
 
     #[test]
+    fn a_new_input_starts_afresh_and_a_lost_one_leaves_no_note() {
+        let mut h = window();
+        hear(&mut h, 110.0);
+        assert!(h.query_by_label("A · In tune").is_some());
+        // The cents and the frequency can be read too.
+        assert!(h.query_by_label_contains("110.0 Hz").is_some());
+        h.state_mut().recorder = Some(Recorder::detached("Other", 2 * RATE, 2));
+        h.step();
+        assert!(h.query_by_label("Play one note").is_some(), "nothing of the old input is left");
+        h.state_mut().recorder = Some(Recorder::detached("Guitar", RATE, 2));
+        hear(&mut h, 110.0);
+        assert!(h.query_by_label("A · In tune").is_some());
+        (h.state_mut().recorder, h.state_mut().recorder_failed) = (None, true);
+        h.step();
+        assert!(h.query_by_label("No audio input").is_some());
+    }
+
+    #[test]
+    fn a_note_in_tune_reads_in_both_themes() {
+        for light in [false, true] {
+            let h = window();
+            crate::theme::apply(&h.ctx, light);
+            let t = Tokens::current();
+            assert!(contrast_ratio(in_tune_ink(&t), t.big_counter_bg) >= 4.5, "light {light}: {:?}", in_tune_ink(&t));
+        }
+    }
+
+    #[test]
     fn says_so_when_there_is_no_audio_to_listen_to() {
         let mut h = window();
         h.state_mut().recorder = None;
@@ -294,14 +341,29 @@ mod tests {
         let mut h = window();
         hear(&mut h, 110.0);
         assert!(h.query_by_label("A · In tune").is_some());
-        let app = h.state_mut();
-        app.run("window.tuner", serde_json::json!({})).unwrap();
-        assert!(!app.ui.show_tuner);
-        h.step();
+        // Another setting leaves it open.
+        h.state_mut().run("ui.set", serde_json::json!({"show_transport": true})).unwrap();
+        assert!(h.state().ui.show_tuner);
+        let toggle = |h: &mut Harness<'_, SoundApp>| {
+            h.state_mut().run("window.tuner", serde_json::json!({})).unwrap();
+            h.step();
+        };
+        // A track that listens to the input keeps it, but nothing is kept for the tuner.
+        h.state_mut().run("track.new", serde_json::json!({"kind": "audio"})).unwrap();
+        let track = h.state().engine.session().tracks[0].id.0;
+        h.state_mut().run("mix.record_arm", serde_json::json!({"track": track, "value": true})).unwrap();
+        toggle(&mut h);
         let app = h.state();
+        assert!(!app.ui.show_tuner);
         app.recorder.as_ref().unwrap().feed(&play(110.0, 0.1));
         assert!(app.recorder.as_ref().unwrap().take_tuned().is_empty());
         assert!(app.tuner.reading(440.0).is_none());
+        // Nothing else listens: the input closes with the tuner.
+        toggle(&mut h);
+        h.state_mut().run("mix.record_arm", serde_json::json!({"track": track, "value": false})).unwrap();
+        toggle(&mut h);
+        let app = h.state();
+        assert!(app.recorder.is_none());
         assert!(!serde_json::to_string(&app.ui).unwrap().contains("show_tuner"), "a restart would open the input unasked");
     }
 

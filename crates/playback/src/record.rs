@@ -268,9 +268,12 @@ impl Shared {
         let frame = frame.max(1);
         let n = (block.len() / frame) as u64;
         let end = self.frames.fetch_add(n, Ordering::Relaxed).wrapping_add(n);
-        let tuning = self.tuning.load(Ordering::Relaxed);
-        if tuning < frame
+        // Read again under the lock, which `Recorder::tune` changes it under: what is queued is from
+        // the channel tuned now.
+        if self.tuning.load(Ordering::Relaxed) < frame
             && let Ok(mut tuned) = self.tuned.try_lock()
+            && let tuning = self.tuning.load(Ordering::Relaxed)
+            && tuning < frame
         {
             for x in block.iter().skip(tuning).step_by(frame) {
                 // Full: the oldest goes, so the queue never grows here.
@@ -801,11 +804,16 @@ impl Recorder {
     }
 
     /// Keep the sound of a device `channel` for [`Recorder::take_tuned`] from now on; `None` keeps nothing.
-    pub fn tune(&self, channel: Option<usize>) {
+    /// True when that is a change, and nothing of what it kept before is left.
+    pub fn tune(&self, channel: Option<usize>) -> bool {
         let channel = channel.unwrap_or(NOT_TUNING);
-        if self.shared.tuning.swap(channel, Ordering::Relaxed) != channel {
-            self.take_tuned();
+        if self.shared.tuning.load(Ordering::Relaxed) == channel {
+            return false;
         }
+        let mut tuned = self.shared.tuned.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.shared.tuning.store(channel, Ordering::Relaxed);
+        tuned.clear();
+        true
     }
 
     /// The tuned channel's sound since the last call, at most its latest half second.

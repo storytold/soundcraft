@@ -72,6 +72,15 @@ impl SoundApp {
         }
     }
 
+    /// The tuner has closed: closes the input too, unless a track or a take uses it.
+    pub(crate) fn release_tuner_input(&mut self) {
+        let Some(r) = &self.recorder else { return };
+        // Only once, as it closes: an input that is open for another reason isn't the tuner's to close.
+        if r.tune(None) && !self.engine.transport.recording && self.take_tail.is_none() && !wants_audio_input(self.engine.session()) {
+            self.recorder = None;
+        }
+    }
+
     /// Whether Low Latency Monitoring leaves the monitored inputs to the interface now. `None` while
     /// the option is off or no input is open.
     pub(super) fn low_latency_monitoring(&self) -> Option<bool> {
