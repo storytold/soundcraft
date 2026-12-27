@@ -1150,6 +1150,16 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink(dir.join("elsewhere"), &path).unwrap();
             assert!(!still_the_created_file(&take.file, &path));
+            // A take's file moved away and a file of the same length put at its path: only the
+            // identity tells them apart. Not armed, the writer stops at once with an empty take.
+            let path = dir.join("moved-take.wav");
+            let moved = TakeWriter::create(TrackId(2), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+            let replacement = vec![0x55; std::fs::read(&path).unwrap().len()];
+            std::fs::rename(&path, dir.join("aside.wav")).unwrap();
+            std::fs::write(&path, &replacement).unwrap();
+            let ((done, problem), _) = write_takes(&Shared::new(CaptureRing::new(64), 1), vec![moved], 1);
+            assert_eq!((done, problem), (Vec::new(), None));
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
         }
         drop(take);
         std::fs::remove_dir_all(dir).unwrap();
