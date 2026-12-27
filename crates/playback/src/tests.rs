@@ -3180,6 +3180,34 @@ fn a_plugin_out_of_the_signal_path_does_not_start_while_stopped() {
     assert!(!started(|t| t.mixer.inserts[0].as_mut().unwrap().bypass = true), "bypassed");
     assert!(!started(|t| t.mixer.inserts[0].as_mut().unwrap().active = false), "inactive");
     assert!(!started(|t| t.inactive = true), "on an inactive track");
+    assert!(!started(|t| t.kind = TrackKind::Vca), "on a VCA track, which runs no plugin");
+}
+
+/// Only an Instrument or MIDI track renders its instrument, so an instrument that a session file
+/// gives another kind of track is not started ahead either.
+#[test]
+fn an_instrument_on_a_track_that_renders_none_does_not_start_while_stopped() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let started = |kind: TrackKind| {
+        let (_, mut st, tx) = tone_session();
+        let ahead = Arc::new(AtomicU32::new(0));
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(kind, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.fake"));
+        let plugin = soundcraft_dsp::create("gain").unwrap();
+        let plugin = Box::new(Starts { plugin, ready: false, processed: false, in_block: Arc::default(), ahead: Arc::clone(&ahead) });
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Session(Arc::new(s), vec![PreparedInstance { track: t, slot, id: "clap:test.fake".into(), ch: 2, plugin }], None)).unwrap();
+        for _ in 0..3 {
+            st.fill(&mut [0.0; 256], 2);
+        }
+        ahead.load(Ordering::Relaxed) > 0
+    };
+    assert!(started(TrackKind::Instrument));
+    assert!(started(TrackKind::Midi));
+    assert!(!started(TrackKind::Audio), "on an audio track");
+    assert!(!started(TrackKind::Aux), "on an aux track");
 }
 
 #[test]

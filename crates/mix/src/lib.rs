@@ -600,16 +600,21 @@ impl MixEngine {
     /// a reset stopped it or it hasn't played yet,
     /// so that the first block of the next pass does not have to start them all. One per call,
     /// as each may take a good part of a block. Only those the next block runs: not a bypassed or
-    /// inactive insert, nor anything on an inactive track. No allocation.
-    pub fn start_one_ahead(&mut self, s: &Session) {
-        for t in s.tracks.iter().filter(|t| !t.inactive) {
+    /// inactive insert, nor anything on an inactive track, nor anything on a VCA track (none of its
+    /// plugins runs), nor an instrument on a track that renders none (only Instrument and MIDI
+    /// tracks do). True when one started: the caller then leaves out other work that may start a
+    /// plugin ([`MixEngine::flush_edits`]), so a callback starts at most one. No allocation.
+    pub fn start_one_ahead(&mut self, s: &Session) -> bool {
+        for t in s.tracks.iter().filter(|t| !t.inactive && t.kind != TrackKind::Vca) {
             let Some(strip) = self.strips.get_mut(&t.id) else { continue };
             let inserts = t.mixer.inserts.iter().zip(&mut strip.plugins);
             let playing = inserts.filter(|(ins, _)| ins.as_ref().is_some_and(|i| i.active && !i.bypass)).filter_map(|(_, p)| p.as_mut());
-            if playing.chain(strip.instrument.as_mut()).any(|p| !p.failed && p.plugin.start_ahead()) {
-                return;
+            let instrument = if matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) { strip.instrument.as_mut() } else { None };
+            if playing.chain(instrument).any(|p| !p.failed && p.plugin.start_ahead()) {
+                return true;
             }
         }
+        false
     }
 
     /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
