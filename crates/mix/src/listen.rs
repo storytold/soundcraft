@@ -433,6 +433,33 @@ impl Listen {
         }
     }
 
+    /// The bus times its level `to`, gliding there from the level it had, and its peaks measured.
+    fn apply_level(&mut self, to: f32, frames: usize) {
+        if to != self.glide_to {
+            (self.glide_from, self.glide_to) = (self.level, to);
+            self.glide_left = ((self.sample_rate * GLIDE_SECS) as usize).max(1);
+        }
+        let glide = ((self.sample_rate * GLIDE_SECS) as usize).max(1) as f32;
+        let (mut level, mut left) = (self.level, self.glide_left);
+        let wait = self.wait.get_mut(..self.channels).unwrap_or(&mut []);
+        for i in 0..frames {
+            if left > 0 {
+                left -= 1;
+                level = if left == 0 { self.glide_to } else { level + (self.glide_to - self.glide_from) / glide };
+            }
+            for c in wait.iter_mut() {
+                if let Some(x) = c.get_mut(i) {
+                    *x *= level;
+                }
+            }
+        }
+        (self.level, self.glide_left) = (level, left);
+        self.peaks = [0.0; MAX_CHANNELS];
+        for (p, c) in self.peaks.iter_mut().zip(wait.iter()) {
+            *p = c.iter().take(frames).fold(0.0f32, |m, x| m.max(x.abs()));
+        }
+    }
+
     /// Ends the block of `frames`: delays and levels the bus and plays it on its path. `out` is the
     /// main mix as it goes to playback, `physical` the device's channels, `aux` and
     /// `master` the waits of [`super::MixEngine`]'s delay compensation, `main` the device channels
@@ -473,31 +500,8 @@ impl Listen {
         }
         self.bus_line.set(master, MAX_CHANNELS);
         self.bus_line.process(wait, frames);
-        // The level, gliding to a new one.
-        let to = db_to_gain(listen_level_db(s, mode));
-        if to != self.glide_to {
-            (self.glide_from, self.glide_to) = (self.level, to);
-            self.glide_left = ((self.sample_rate * GLIDE_SECS) as usize).max(1);
-        }
-        let glide = ((self.sample_rate * GLIDE_SECS) as usize).max(1) as f32;
-        let mut level = self.level;
-        let mut left = self.glide_left;
-        for i in 0..frames {
-            if left > 0 {
-                left -= 1;
-                level = if left == 0 { self.glide_to } else { level + (self.glide_to - self.glide_from) / glide };
-            }
-            for c in wait.iter_mut() {
-                if let Some(x) = c.get_mut(i) {
-                    *x *= level;
-                }
-            }
-        }
-        (self.level, self.glide_left) = (level, left);
-        self.peaks = [0.0; MAX_CHANNELS];
-        for (p, c) in self.peaks.iter_mut().zip(wait.iter()) {
-            *p = c.iter().take(frames).fold(0.0f32, |m, x| m.max(x.abs()));
-        }
+        self.apply_level(db_to_gain(listen_level_db(s, mode)), frames);
+        let Some(wait) = self.wait.get_mut(..nd) else { return };
         // Where the bus plays, and whether that takes the main mix's place. While leaving, where it
         // played: the path may be gone.
         let (lanes, overlap) = if self.leaving.is_some() {
