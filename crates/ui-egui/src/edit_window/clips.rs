@@ -671,12 +671,16 @@ fn draw_bypassed_gain_line(painter: &egui::Painter, pts: &[Pos2], breakpoints: u
 }
 
 /// The dashes of the line through `pts` that show within `shown`. A long clip zoomed in is millions of points wide, so
-/// those off screen are never made. Each segment's dashes count from its own start, so they stay put on the clip while
+/// those off screen are never made, and an empty or inverted `shown` makes none. Each segment's dashes count from its own start, so they stay put on the clip while
 /// the view scrolls.
 fn dashes(pts: &[Pos2], shown: egui::Rangef, stroke: Stroke) -> Vec<Shape> {
     const DASH: f32 = 5.0;
     const GAP: f32 = 4.0;
     let mut shapes = Vec::new();
+    // A span entirely off screen clips to an inverted range, which would pass for the whole stretch up to it.
+    if shown.min > shown.max {
+        return shapes;
+    }
     for w in pts.windows(2) {
         let [a, b] = *w else { continue };
         if a.x.max(b.x) < shown.min || a.x.min(b.x) > shown.max {

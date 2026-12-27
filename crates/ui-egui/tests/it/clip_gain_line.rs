@@ -2,6 +2,7 @@
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::ClipId;
+use soundcraft_time::Range;
 use soundcraft_ui_egui::{Services, SoundApp, edit_window};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, modifiers: Modifiers, mut events: Vec<Event>) {
@@ -281,6 +282,30 @@ fn a_bypassed_gain_line_of_a_long_clip_draws_only_what_is_on_screen() {
     // An hour long and seen from the middle, once so close that a whole line of dashes would never end.
     k.app.engine.session_mut().find_clip_mut(id).unwrap().length = 48_000 * 3_600;
     k.app.run("clip.gain", json!({"clips": [id.0], "db": -6.0})).unwrap();
+    for zoom in [10.0, 1.0] {
+        k.app.run("view.zoom_set", json!({"samples_per_px": zoom})).unwrap();
+        k.app.engine.session_mut().edit.zoom.scroll = k.clip.start + 48_000 * 1_800;
+        k.app.run("clip.gain_bypass", json!({"clips": [id.0], "value": false})).unwrap();
+        let on = shapes(&mut k);
+        k.app.run("clip.gain_bypass", json!({"clips": [id.0], "value": true})).unwrap();
+        let off = shapes(&mut k);
+        assert!(off.0 < on.0 + 2_000, "{} shapes with the gain on, {} with it bypassed", on.0, off.0);
+        assert!(off.1 > on.1 + 20, "the dashes show in the lane: {} lines with the gain on, {} with it bypassed", on.1, off.1);
+    }
+}
+
+#[test]
+fn a_time_selection_over_the_start_of_a_long_bypassed_clip_makes_no_dashes_off_screen() {
+    let mut k = kick();
+    let id = k.clip.id;
+    let track = k.app.engine.session().track_by_name("Kick").unwrap().id;
+    k.app.engine.session_mut().find_clip_mut(id).unwrap().length = 48_000 * 3_600;
+    k.app.run("clip.gain", json!({"clips": [id.0], "db": -6.0})).unwrap();
+    // The selection covers the clip's first two minutes, and the view is in the middle: the parts left of the screen
+    // are off screen to the left, so their clipped ranges are inverted.
+    let edit = &mut k.app.engine.session_mut().edit;
+    edit.selected_tracks = vec![track];
+    edit.selection = Range::new(k.clip.start, k.clip.start + 48_000 * 120);
     for zoom in [10.0, 1.0] {
         k.app.run("view.zoom_set", json!({"samples_per_px": zoom})).unwrap();
         k.app.engine.session_mut().edit.zoom.scroll = k.clip.start + 48_000 * 1_800;

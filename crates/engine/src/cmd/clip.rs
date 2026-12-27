@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Bypass",
             ["Clip", "Clip Gain"],
             None,
-            "{clips?, value?} — bypass the clips' gain but keep it, or make it count again",
+            "{clips?, value?} — bypass the clips' gain but keep it, or make it count again; value is true or false, left out to toggle",
             has_selection,
             gain_bypass
         ),
@@ -428,12 +428,17 @@ pub fn selected_gain_is_bypassed(e: &Engine) -> bool {
 }
 
 fn gain_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
+    // Toggles only when `value` is left out: any other non-boolean is an error that changes nothing.
+    let value = match p.get("value") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad("clip.gain_bypass", "value must be true or false, or left out to toggle"))?),
+    };
     let s = e.session();
     let ids = with_gain(s, clip_ids_param(e, p));
     if ids.is_empty() {
         return Err(bad("clip.gain_bypass", "the clip has no clip gain"));
     }
-    let on = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !ids.iter().all(|id| soundcraft_mix::clip_gain_bypassed(s, *id)));
+    let on = value.unwrap_or_else(|| !ids.iter().all(|id| soundcraft_mix::clip_gain_bypassed(s, *id)));
     let s = e.session_mut();
     for id in &ids {
         crate::clip_effects::bypass_gain(s, *id, on);

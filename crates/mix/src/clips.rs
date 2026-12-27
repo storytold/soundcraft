@@ -32,7 +32,7 @@ pub fn without_bypassed_gain(s: &Session, clip: &Clip) -> Option<Clip> {
         return None;
     }
     let mut plain = Clip::audio(clip.id, "", source, offset, clip.start, clip.length);
-    (plain.fade_in, plain.fade_out, plain.stretch) = (clip.fade_in, clip.fade_out, clip.stretch);
+    (plain.fade_in, plain.fade_out, plain.stretch, plain.muted) = (clip.fade_in, clip.fade_out, clip.stretch, clip.muted);
     Some(plain)
 }
 

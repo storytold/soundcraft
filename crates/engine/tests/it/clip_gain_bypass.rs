@@ -73,6 +73,18 @@ fn bypass_plays_the_clip_without_its_gain_and_brings_it_back() {
 }
 
 #[test]
+fn a_value_that_is_not_true_or_false_is_refused_and_changes_nothing() {
+    let (mut e, _, clip) = quiet();
+    for value in [json!("false"), json!(0), json!(null)] {
+        assert!(e.execute("clip.gain_bypass", &json!({"clips": [clip], "value": value})).is_err(), "{value}");
+        assert!(!clip_gain_bypassed(e.session(), clip), "{value}: the gain was bypassed");
+    }
+    bypass(&mut e, clip);
+    assert!(e.execute("clip.gain_bypass", &json!({"clips": [clip], "value": "true"})).is_err());
+    assert!(clip_gain_bypassed(e.session(), clip), "a refused value leaves the bypass as it was");
+}
+
+#[test]
 fn pieces_copies_and_files_keep_the_bypass() {
     let (_, track, clip) = quiet();
     let dir = tempfile::tempdir().unwrap();
