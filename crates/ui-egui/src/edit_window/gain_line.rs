@@ -185,7 +185,7 @@ pub(super) fn start_drag(app: &mut SoundApp, gl: &GainLane<'_>, hit: GainHit, or
 }
 
 /// How far the pointer moves sideways before a dragged breakpoint follows it in time.
-const SLIDE: f32 = 3.0;
+pub(super) const SLIDE: f32 = 3.0;
 
 /// Follow the pointer at `p` (session position `at`) with a gain-line drag. Returns whether the gesture is one.
 pub(super) fn drive(app: &mut SoundApp, s: &Session, tl: Rect, p: Pos2, at: Samples) -> bool {

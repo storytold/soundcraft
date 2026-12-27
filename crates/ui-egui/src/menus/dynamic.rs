@@ -461,7 +461,7 @@ mod tests {
         run(&mut app, &action);
         assert!(app.engine.transport.recording, "the take goes on");
         assert!(app.dialogs.open.is_none(), "no save question");
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         app.engine.transport.recording = false;
         assert!(entry(&mut app).1);
         run(&mut app, &action);
@@ -522,7 +522,7 @@ mod tests {
         app.run("edit.select", json!({"tracks": [first]})).unwrap();
         let [_, Contents { entries, .. }] = submenus(&mut app);
         let sampler = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).unwrap();
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         let second = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         assert_eq!(second, first, "the new session reuses the id, so only the session tells them apart");
         app.run("edit.select", json!({"tracks": [second]})).unwrap();
