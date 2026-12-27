@@ -290,3 +290,43 @@ fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
     assert!(h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The song is saved, then its audio goes missing and can't be written again: only memory has it. Saving fails,
+/// and from then on Close and Quit ask first and keep the song until a save has worked.
+#[test]
+fn close_and_quit_keep_a_song_whose_save_failed() {
+    for leave in ["session.close", "app.quit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.scraft").to_string_lossy().into_owned();
+        let audio = dir.path().join("Audio Files");
+        let mut h = harness();
+        h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+        let tracks = h.state().engine.session().tracks.len();
+        std::fs::remove_dir_all(&audio).unwrap();
+        std::fs::write(&audio, b"in the way").unwrap();
+
+        h.state_mut().run("session.save", json!({})).unwrap_err();
+        for _ in 0..2 {
+            menus::invoke_menu(h.state_mut(), leave, "");
+            steps(&mut h);
+            assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "{leave}");
+            click(&mut h, "Save");
+            assert!(!h.state().quit_requested, "{leave}");
+            assert_eq!(h.state().engine.session().tracks.len(), tracks, "{leave}");
+            assert!(h.state().engine.is_dirty(), "{leave}");
+            h.state_mut().dialogs.open = None;
+        }
+
+        std::fs::remove_file(&audio).unwrap();
+        menus::invoke_menu(h.state_mut(), leave, "");
+        steps(&mut h);
+        click(&mut h, "Save");
+        let quit = leave == "app.quit";
+        assert_eq!(h.state().quit_requested, quit, "{leave}: a save that worked lets it go");
+        assert!(quit || h.state().engine.session().tracks.is_empty(), "{leave}: the song is closed");
+        let mut e = soundcraft_engine::Engine::default();
+        soundcraft_engine::io::open_session(&mut e, &path).unwrap();
+        let s = e.session();
+        assert!(s.sources.iter().all(|src| s.pool.get(src.id).is_some()), "{leave}: all audio is in the saved song");
+    }
+}

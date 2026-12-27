@@ -458,7 +458,7 @@ fn set_grouped(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcra
 }
 
 /// Apply a change to `t`'s active mix-group siblings only, for a change `t` already took.
-fn set_siblings(s: &mut Session, t: TrackId, attr: &str, f: impl Fn(&mut soundcraft_model::Track)) {
+fn set_siblings(s: &mut Session, t: TrackId, attr: &str, mut f: impl FnMut(&mut soundcraft_model::Track)) {
     for id in grouped_ids(s, t, attr) {
         if id != t
             && let Some(tr) = s.track_mut(id)
@@ -607,6 +607,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.volume", "`group_levels` requires one target"));
     }
     let from = group_origin(p, tracks.len(), abs.is_some())?;
+    let mut linked = e.linked_moves();
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
     // to play at +12 with nothing to show it.
@@ -654,14 +655,17 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
             if done.contains(&id) {
                 continue;
             }
-            if let Some(tr) = s.track_mut(id) {
-                tr.mixer.volume_db = fader(tr.mixer.volume_db + d);
+            if let Some(tr) = s.track_mut(id)
+                && linked.shift(id, Control::Volume, &mut tr.mixer.volume_db, d, (-144.0, 12.0))
+            {
+                clamped.set(true);
             }
             done.push(id);
         }
     }
     // Every requested track at its final volume, also one that moved as a group sibling of an
     // earlier target and was skipped above.
+    let s = e.keep_linked_moves(linked);
     let volumes: Vec<Value> = tracks.iter().filter_map(|t| s.track(*t)).map(|tr| json!({"track": tr.id.0, "db": tr.mixer.volume_db})).collect();
     Ok(json!({"tracks": tracks.len(), "volumes": volumes, "clamped": clamped.get()}))
 }
@@ -685,8 +689,7 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(usize::try_from(i64_or(p, "index", -1)).ok().filter(|n| whole && *n <= 1).ok_or_else(|| bad("mix.pan", "`index` must be 0 or 1"))?)
         }
     };
-    let s = e.session_mut();
-    for tr in tracks.iter().filter_map(|t| s.track(*t)) {
+    for tr in tracks.iter().filter_map(|t| e.session().track(*t)) {
         match (idx, tr.mixer.pan.len()) {
             (None, 2) => return Err(bad("mix.pan", format!("`{}` is stereo: give `index` 0 (left channel) or 1 (right channel)", tr.name))),
             (Some(1), 1) => return Err(bad("mix.pan", format!("`{}` is mono: its only panner is `index` 0", tr.name))),
@@ -694,6 +697,9 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let idx = idx.unwrap_or(0);
+    // Only once nothing can be refused any more: a refused tick leaves the drag as it was.
+    let mut linked = e.linked_moves();
+    let s = e.session_mut();
     // A linked pan moves each sibling by the same amount, as linked faders do, and only siblings
     // with as many panners as the moved track: a mono pan says nothing about a stereo pair.
     // As for volume, a track moves once, and a target already moved as an earlier target's
@@ -721,11 +727,12 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
                 && tr.mixer.pan.len() == width
                 && let Some(slot) = tr.mixer.pan.get_mut(idx)
             {
-                *slot = (*slot + d).clamp(-1.0, 1.0);
+                linked.shift(id, Control::Pan(idx), slot, d, (-1.0, 1.0));
                 done.push(id);
             }
         }
     }
+    let s = e.keep_linked_moves(linked);
     // Each requested track where it ended: one in the same group as an earlier target keeps its
     // offset, so it can end away from `pan`.
     let pans: Vec<Value> =
@@ -1467,13 +1474,17 @@ fn shared_free_slot<'a>(tracks: impl Iterator<Item = &'a soundcraft_model::Track
     free.iter().position(|n| *n == best)
 }
 
-/// The plugin with its default parameters and any `params` given, checked before anything changes.
+/// The plugin with any `params` given, checked before anything changes, on top of its default
+/// parameters for a built-in one. A hosted plugin keeps its own initial state for the rest: the
+/// defaults it reports need not be what it loads with (#2681).
 /// `at` is the one track and slot it goes to; parameter text is then parsed by the live instance
 /// there when the app has the same plugin loaded. Many tracks have no single instance to ask.
 fn new_insert(e: &mut Engine, p: &Value, info: &soundcraft_dsp::PluginInfo, rate: f32, at: Option<(TrackId, usize)>) -> Result<Insert> {
     let mut ins = Insert::new(info.id);
-    for pi in info.params {
-        ins.params.insert(pi.id.to_string(), pi.default);
+    if !soundcraft_mix::is_third_party(info.id) {
+        for pi in info.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
     }
     if let Some(params) = p.get("params") {
         let obj = params.as_object().ok_or_else(|| bad("mix.insert", "`params` must be an object"))?;
@@ -2224,12 +2235,13 @@ pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = send_level_target(e, p)?;
     let levels = group_levels(e, p, "mix.send_level")?;
+    let empty = || bad("mix.send_level", "empty send slot");
+    if e.session().track(t).and_then(|tr| tr.mixer.sends.get(slot)).is_none_or(Option::is_none) {
+        return Err(empty());
+    }
+    let mut linked = e.linked_moves();
     let s = e.session_mut();
-    let sl = s
-        .track_mut(t)
-        .and_then(|tr| tr.mixer.sends.get_mut(slot))
-        .and_then(Option::as_mut)
-        .ok_or_else(|| bad("mix.send_level", "empty send slot"))?;
+    let sl = s.track_mut(t).and_then(|tr| tr.mixer.sends.get_mut(slot)).and_then(Option::as_mut).ok_or_else(empty)?;
     let (old_level, old_pan) = (sl.level_db, sl.pan);
     if let Some(db) = p.get("db").and_then(Value::as_f64) {
         sl.level_db = (db as f32).clamp(-144.0, 12.0);
@@ -2259,14 +2271,14 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     if dl != 0.0 {
         set_siblings(s, t, &slot_attribute("send", slot, "level"), |tr| {
             if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
-                x.level_db = (x.level_db + dl).clamp(-144.0, 12.0)
+                linked.shift(tr.id, Control::SendLevel(slot), &mut x.level_db, dl, (-144.0, 12.0));
             }
         });
     }
     if dp != 0.0 {
         set_siblings(s, t, &slot_attribute("send", slot, "pan"), |tr| {
             if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
-                x.pan = (x.pan + dp).clamp(-1.0, 1.0)
+                linked.shift(tr.id, Control::SendPan(slot), &mut x.pan, dp, (-1.0, 1.0));
             }
         });
     }
@@ -2277,6 +2289,7 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         });
     }
+    e.keep_linked_moves(linked);
     Ok(json!({"send": out}))
 }
 
@@ -2405,7 +2418,8 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// The static (non-automated) value of a parameter on a track.
+/// The static (non-automated) value of a parameter on a track. A plugin parameter the insert
+/// does not store uses the default the plugin reports. That default is not written onto the plugin.
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
@@ -2424,6 +2438,24 @@ pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> 
                 .unwrap_or(0.0)
         }),
     }
+}
+
+/// The value Write, Trim and Glide to Current take for `param` on `tr`. `None` for a lane on an
+/// empty slot, and for a hosted plugin's parameter the session doesn't store: its current value is
+/// the plugin's own setting, and the default the plugin reports needn't be it, so those commands
+/// leave such a lane alone rather than fill it with a value the user never had (#2917). A built-in
+/// plugin does start from its default. The track trim lane has a slot address of its own (past
+/// the insert slots) and no plugin behind it: it goes to its neutral 0 dB, as it always did.
+pub(crate) fn stored_current(tr: &soundcraft_model::Track, param: &AutoParam) -> Option<f32> {
+    if let AutoParam::Plugin { slot, param: key } = param
+        && *slot != u8::MAX
+    {
+        let ins = tr.plugin_at(*slot)?;
+        if soundcraft_mix::is_third_party(&ins.plugin) && !ins.params.contains_key(key) {
+            return None;
+        }
+    }
+    Some(current_value(tr, param))
 }
 
 fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -2514,8 +2546,10 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let cmd = "automation.write_to_current";
     let tracks = tracks_required(e, cmd, p)?;
     let r = range_param(e, cmd, p)?;
+    // What to write is settled first: only a real change may touch the session, so a call that
+    // skips every lane leaves no undo step and keeps Redo.
+    let (mut writes, mut skipped) = (Vec::new(), 0);
     // The shown lane may name a plugin parameter. Existing lanes are already stored keys.
-    let mut plan = Vec::with_capacity(tracks.len());
     for t in &tracks {
         let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
         let params = if all {
@@ -2536,18 +2570,23 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             validate_automation_target(e, cmd, &[*t], &lane)?;
             vec![lane]
         };
-        plan.push((*t, params));
-    }
-    let s = e.session_mut();
-    for (t, params) in &plan {
-        if let Some(tr) = s.track_mut(*t) {
-            for param in params {
-                let v = current_value(tr, param);
-                tr.lane_mut(param).write_range(r.start, r.end, v, v);
+        for param in params {
+            match stored_current(tr, &param) {
+                Some(v) => writes.push((*t, v, param)),
+                None => skipped += 1,
             }
         }
     }
-    Ok(json!({}))
+    let lanes = writes.len();
+    if lanes > 0 {
+        let s = e.session_mut();
+        for (t, v, param) in writes {
+            if let Some(tr) = s.track_mut(t) {
+                tr.lane_mut(&param).write_range(r.start, r.end, v, v);
+            }
+        }
+    }
+    Ok(json!({"lanes": lanes, "skipped": skipped}))
 }
 
 /// Clip-gain envelope value in dB. An empty envelope contributes nothing, and the last point holds.
@@ -2771,6 +2810,9 @@ fn bends(ats: &[i64], past: impl Fn(i64) -> bool) -> Vec<i64> {
 /// Playback stops a clip's gain here, in dB.
 const CLIP_GAIN_MAX_DB: f32 = 48.0;
 
+/// The most `clip.gain` sets, in dB.
+pub(super) const CLIP_GAIN_SET_MAX_DB: f32 = 36.0;
+
 /// Refuses to move the clip gain in `range` to the volume line of a track that doesn't play that line: the gain would
 /// be gone until the track reads its automation.
 pub(super) fn require_volume_line_plays(s: &Session, cmd: &str, tracks: &[TrackId], range: soundcraft_time::Range) -> Result<()> {
@@ -2844,17 +2886,17 @@ fn share_gain_among(
             let mut ats: Vec<i64> = [from, to].into_iter().chain(inside()).chain(fader.points(from, to)).collect();
             ats.sort_unstable();
             ats.dedup();
-            let mut turns = bends(&ats, |at| fader.room(at) < 0.0);
-            for line in &playing {
-                turns.extend(bends(&ats, |at| set(line, at) > CLIP_GAIN_MAX_DB));
-            }
-            ats.extend(turns);
+            // What a clip keeps bends where its gain stops, also where the shared level goes on straight.
+            let stops: Vec<i64> = playing.iter().flat_map(|line| bends(&ats, |at| set(line, at) > CLIP_GAIN_MAX_DB)).collect();
+            ats.extend(bends(&ats, |at| fader.room(at) < 0.0));
+            ats.extend(&stops);
             ats.sort_unstable();
             ats.dedup();
             if playing.len() < 2 || !([from, to].into_iter().chain(inside()).any(differs)) {
                 let Some(one) = playing.first().filter(|_| !stays) else { continue };
                 let points: Vec<(i64, f32)> = ats.into_iter().map(|at| (at, fader.hold(db(one, at), at))).collect();
-                if points.iter().any(|&(at, held)| (held - set(one, at)).abs() > 1e-3) {
+                // Clips that play the same can be set apart: one at 48 dB, and one past it that stops there.
+                if points.iter().any(|&(at, held)| playing.iter().any(|line| (held - set(line, at)).abs() > 1e-3)) {
                     overlaps.push((from, to, points));
                 }
                 continue;
@@ -2873,7 +2915,7 @@ fn share_gain_among(
             let points: Vec<(i64, f32)> = ats
                 .into_iter()
                 .map(|at| (at, fader.hold(lifted(at), at)))
-                .filter(|&(at, db)| at == from || at == to || held || db > line(at))
+                .filter(|&(at, db)| at == from || at == to || held || db > line(at) || stops.contains(&at))
                 .collect();
             overlaps.push((from, to, points));
         }
@@ -2929,8 +2971,8 @@ pub(super) fn keep_gain_in_overlaps(tr: &mut soundcraft_model::Track, kept: Vec<
     for c in tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten() {
         let Some(line) = kept.remove(&c.id) else { continue };
         match line.first() {
-            // The same all through: that is the clip's gain, no line.
-            Some(&(_, db)) if line.iter().all(|p| (p.1 - db).abs() < 1e-3) => c.gain_db = db,
+            // The same all through: that is the clip's gain, no line. More than a clip's gain can be set to stays on the line.
+            Some(&(_, db)) if (-144.0..=CLIP_GAIN_SET_MAX_DB).contains(&db) && line.iter().all(|p| (p.1 - db).abs() < 1e-3) => c.gain_db = db,
             _ => c.gain_env = line,
         }
     }
@@ -2967,10 +3009,10 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
             for c in pl.clips.iter_mut().filter(|c| c.range().overlaps(&r)) {
                 // Pin the unchanged level just outside the clip so the neighbouring segments keep their shape, but not
                 // inside another one that plays there, whose gain goes on the line too.
-                if c.start > 0 && (c.muted || !plays(c.start - 1)) {
+                if c.start > 0 && !plays(c.start - 1) {
                     pins.push((c.start - 1, level(c.start - 1)));
                 }
-                if c.muted || !plays(c.end()) {
+                if !plays(c.end()) {
                     pins.push((c.end(), level(c.end())));
                 }
                 // The clip edges always get a point, so the envelope's first and last values hold out to them.
@@ -2981,7 +3023,8 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
                     ats.extend(l.points.iter().map(|pt| pt.at).filter(|&at| at > c.start && at < c.end() - 1));
                 }
                 let env = EnvLookup::new(&c.gain_env);
-                for at in ats {
+                // Where another clip plays, the line is that one's, not a muted clip's.
+                for at in ats.into_iter().filter(|&at| !c.muted || !plays(at)) {
                     pts.push((at, level(at) + c.gain_db + env.db(at - c.start)));
                 }
                 c.gain_db = 0.0;
@@ -3031,6 +3074,9 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 mod headphone_mix;
+mod linked_moves;
+use linked_moves::Control;
+pub(crate) use linked_moves::LinkedMoves;
 mod send_transfer;
 
 mod route_to_track;

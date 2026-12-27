@@ -18,7 +18,10 @@ fn two_sessions(dir: &std::path::Path) -> (SoundApp, [String; 2]) {
     two_sessions_with(dir, |e, gain| {
         e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
         e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
-        e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(gain))})).unwrap();
+        // Its Gain parameter with it, as in a saved session: once it plays, the plugin gets the parameters stored beside
+        // its state, and the default there would replace the gain of the state.
+        let state = json!({"track": "Vox", "slot": "a", "state": b64::encode(&gain_state(gain)), "params": {"7": gain}});
+        e.execute("mix.insert_state", &state).unwrap();
     })
 }
 
@@ -700,4 +703,26 @@ fn the_note_stays_after_the_save_dialog_closes() {
         drop(h);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Play hands the player a changed session before the frame does. When the output fails right after, the settings the
+/// plugin refused there are still taken back.
+#[test]
+fn settings_refused_at_play_are_taken_back_when_the_output_fails_right_after() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-play-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(2);
+    let app = h.state_mut();
+    let vox = app.engine.session().tracks[0].id;
+    let before = stored(app);
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(vec![0xff; 16])));
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    app.play_from_selection();
+    app.player().unwrap().fail_output();
+    h.run_steps(2);
+    h.state_mut().run("session.save", json!({})).unwrap();
+    assert_eq!(stored(h.state()), before);
+    let _ = std::fs::remove_dir_all(&dir);
 }
