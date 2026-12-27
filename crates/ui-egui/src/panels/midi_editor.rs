@@ -977,7 +977,7 @@ fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
 
 /// Say `words` through the editor's live region: the result or refusal of something the editor
 /// ran, which the focused control does not show itself.
-fn announce(app: &mut SoundApp, words: String) {
+pub(super) fn announce(app: &mut SoundApp, words: String) {
     let count = app.midi.announcement.as_ref().map_or(0, |(n, _)| n + 1);
     app.midi.announcement = Some((count, words));
 }
