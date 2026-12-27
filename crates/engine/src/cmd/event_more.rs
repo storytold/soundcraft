@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::Note;
 use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
-use soundcraft_time::{MAX_POSITION, MeterEvent, Range, Samples, TICKS_PER_QUARTER};
+use soundcraft_time::{GridValue, MAX_POSITION, MeterEvent, Range, Samples, TICKS_PER_QUARTER};
 
 /// Most tempo events one curve may write.
 const MAX_TEMPO_EVENTS: i64 = 10_000;
@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Beat Analysis",
             ["Event"],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false}",
+            "{tracks?, start?, end?, sensitivity?: 0.5, subdivision?: \"1/4\" (\"1/8.\" dotted, \"1/8t\" triplet) keeps the hit nearest each such line of the session's tempo, separate?: false, set_tempo?: false}",
             has_range,
             beat_detective
         ),
@@ -753,6 +753,13 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
+    let subdivision = match p.get("subdivision").filter(|v| !v.is_null()) {
+        Some(_) => match super::view::grid_param(p, "subdivision") {
+            Some(g @ GridValue::Note { .. }) => Some(g),
+            _ => return Err(bad(id, "subdivision must be a note value: 1/4, 1/8, 1/16, with . for dotted or t for triplet")),
+        },
+        None => None,
+    };
     let s = e.session();
     let sr = s.sample_rate;
     let mut hits: Vec<Samples> = Vec::new();
@@ -769,6 +776,7 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
             beats.push(h);
         }
     }
+    let on_lines = subdivision.map(|g| nearest_to_lines(s, g, &beats));
     let mut iois: Vec<f64> = beats.windows(2).filter_map(|w| Some((w.get(1)? - w.first()?) as f64)).filter(|d| *d > 0.0).collect();
     iois.sort_by(f64::total_cmp);
     let bpm = iois.get(iois.len() / 2).map(|d| {
@@ -784,6 +792,13 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         (b * 100.0).round() / 100.0
     });
+    let bpm = match on_lines {
+        Some((kept, bpm)) => {
+            beats = kept;
+            bpm
+        }
+        None => bpm,
+    };
     let separate = bool_or(p, "separate", false);
     let set_tempo = bool_or(p, "set_tempo", false);
     let s = e.session_mut();
@@ -801,6 +816,40 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let shown: Vec<Samples> = beats.iter().take(2000).copied().collect();
     Ok(json!({"beats": shown, "count": beats.len(), "bpm": bpm, "separated": separated}))
+}
+
+/// Of the sorted `hits`, the one nearest each line of the note value `grid` along the session's tempo, and the tempo
+/// they are played at. A hit further from its line than a fifth of the way to the next belongs to a finer
+/// subdivision (a sixteenth is a quarter of the way between beats) and is left out. The lines tell how many beats lie between two hits, so the tempo is not guessed.
+fn nearest_to_lines(s: &Session, grid: GridValue, hits: &[Samples]) -> (Vec<Samples>, Option<f64>) {
+    let (sr, map, rate) = (s.sample_rate, &s.tempo, s.frame_rate);
+    let mut kept: Vec<(Samples, Samples)> = Vec::new();
+    for &hit in hits {
+        let line = grid.snap(hit, sr, map, rate);
+        let off = hit.abs_diff(line);
+        if off.saturating_mul(5) > grid.next_line(line, sr, map, rate).abs_diff(line) {
+            continue;
+        }
+        match kept.last_mut() {
+            Some((at, best)) if *at == line => {
+                if off < best.abs_diff(line) {
+                    *best = hit;
+                }
+            }
+            _ => kept.push((line, hit)),
+        }
+    }
+    let tick = |line| map.samples_to_ticks(line, sr) as f64 / TICKS_PER_QUARTER as f64;
+    let mut tempos: Vec<f64> = kept
+        .windows(2)
+        .filter_map(|w| match w {
+            [(line, hit), (next_line, next)] if next > hit => Some((tick(*next_line) - tick(*line)) * 60.0 * sr.as_f64() / (next - hit) as f64),
+            _ => None,
+        })
+        .collect();
+    tempos.sort_by(f64::total_cmp);
+    let bpm = tempos.get(tempos.len() / 2).map(|b| (b * 100.0).round() / 100.0);
+    (kept.into_iter().map(|(_, hit)| hit).collect(), bpm)
 }
 
 /// The span Identify Beat measures and its first tick: the selection, or with only a cursor, from the
@@ -1395,6 +1444,62 @@ mod tests {
         let r = e.execute("event.beat_detective", &json!({"tracks": [kick.id.0], "start": c.start, "end": c.start + 48_000 * 8})).unwrap();
         assert!(r["count"].as_u64().unwrap() > 4, "{r}");
         assert!(r["bpm"].as_f64().is_some());
+    }
+
+    /// Clicks every 1/16 at the session's 120 bpm, each a little late, with one eighth-note triplet off every beat.
+    fn clicks() -> (Engine, TrackId) {
+        let mut e = crate::demo::demo_engine();
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        e.session_mut().tempo = Session::default().tempo;
+        e.session_mut().tempo.set_tempo(0, 120.0).unwrap();
+        let mut data = vec![0.0f32; 48_000 * 4];
+        let sixteenths = (0..32).map(|i| i * 6_000 + 240);
+        let triplets = (0..8).map(|i| i * 24_000 + 8_000 + 240);
+        for at in sixteenths.chain(triplets) {
+            for (i, x) in data.iter_mut().skip(at).take(600).enumerate() {
+                *x += 0.8 * (-(i as f32) / 80.0).exp() * if i % 8 < 4 { 1.0 } else { -1.0 };
+            }
+        }
+        let id = soundcraft_model::SourceId(9_999);
+        let s = e.session_mut();
+        let clip = s.track(kick).unwrap().clips()[0].clone();
+        let mut source = s.sources.iter().find(|x| Some(x.id) == clip.source()).unwrap().clone();
+        (source.id, source.frames) = (id, data.len() as _);
+        s.sources.push(source);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![data] };
+        s.pool.insert(id, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+        s.track_mut(kick).unwrap().playlist_mut().unwrap().clips = vec![Clip::audio(clip.id, "Clicks", id, 0, 0, 48_000 * 4)];
+        (e, kick)
+    }
+
+    #[test]
+    fn beat_analysis_keeps_the_hits_on_the_subdivision_asked_for() {
+        let (mut e, kick) = clicks();
+        // The first click has nothing before it to stand out from, so the detector never reports it.
+        let near = |r: &Value, lines: &[i64]| {
+            let beats: Vec<i64> = r["beats"].as_array().unwrap().iter().map(|b| b.as_i64().unwrap()).collect();
+            assert_eq!(beats.len(), lines.len(), "{beats:?}");
+            assert!(beats.iter().zip(lines).all(|(b, l)| (b - l).abs() < 700), "{beats:?} not at {lines:?}");
+        };
+        let all = e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000})).unwrap();
+        assert!(all["count"].as_u64().unwrap() > 32, "{all}");
+        for (subdivision, step) in [("1/4", 24_000), ("1/8", 12_000), ("1/16", 6_000), ("1/8.", 18_000)] {
+            let r = e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": subdivision})).unwrap();
+            // As the grid's, dotted lines begin again in every bar.
+            let lines = (0..192_000).filter(|x| x % 96_000 % step == 0).skip(1);
+            near(&r, &lines.collect::<Vec<_>>());
+            assert!((r["bpm"].as_f64().unwrap() - 120.0).abs() < 2.0, "{subdivision}: {r}");
+        }
+        // The beat and the triplet after it; the sixteenth nearest the last third is too far off.
+        let r = e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": "1/8t"})).unwrap();
+        near(&r, &(0..192_000).step_by(24_000).flat_map(|x| [x as i64, x as i64 + 8_000]).skip(1).collect::<Vec<_>>());
+        // Separating cuts at those only.
+        let p = json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": "1/4", "separate": true});
+        e.execute("event.beat_detective", &p).unwrap();
+        assert_eq!(e.session().track(kick).unwrap().clips().len(), 8);
+        for wrong in [json!("1/7"), json!({"seconds": 1.0}), json!(4)] {
+            assert!(e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": wrong})).is_err());
+        }
     }
 
     #[test]
