@@ -1719,7 +1719,8 @@ type Aligned = (ClipId, bool, bool);
 /// with it, found by running the trims on a copy of the session (Shuffle ripples included):
 /// where a clip's limits (neighbours, file, or a ripple from another member's trim) stop an edge
 /// short, the edge is brought back to that place for all and the run repeated. None when no
-/// place works for all of them. Partners that can't be trimmed (edit-locked) don't count.
+/// place works for all of them, or a Shuffle ripple carries a clip whose start is trimmed away
+/// from the named clip's start. Partners that can't be trimmed (edit-locked) don't count.
 fn grouped_trim_plan(
     s: &Session,
     id: ClipId,
@@ -1732,43 +1733,41 @@ fn grouped_trim_plan(
     let old = before(id)?;
     let (mut start, mut end) = (start, end);
     for _ in 0..8 {
-        // Where each start edge goes, on the timeline: the head a start trim takes off (its length
-        // change, which is in timeline samples whatever the stretch) from the old start. Shuffle
-        // keeps the start and slides the material, so the start alone tells nothing there.
-        let mut starts = Vec::new();
-        if let Some(at) = start {
-            let mut scratch = s.clone();
-            let head = |sc: &Session, x: ClipId| before(x).zip(sc.find_clip(x)).map(|(was, (_, now))| old.start + was.length - now.length);
-            ops::trim_clip(&mut scratch, id, Some(at), None, sh)?;
-            let moved: Vec<ClipId> = partners
-                .iter()
-                .filter(|&&(x, st, _)| st && ops::trim_clip(&mut scratch, x, Some(at), None, sh).is_some())
-                .map(|&(x, ..)| x)
-                .collect();
-            for x in std::iter::once(id).chain(moved) {
-                starts.push(head(&scratch, x)?);
+        // The trims the real edit makes, in its order. A start edge goes where the head its trim
+        // takes off (its length change, which is in timeline samples whatever the stretch) puts
+        // it from the old start: Shuffle keeps the start and slides the material, so the start
+        // alone tells nothing there.
+        let head = |sc: &Session, x: ClipId, at: Samples| {
+            ops::trimmed_clip(sc, x, Some(at), None, sh).zip(before(x)).map(|(now, was)| old.start + was.length - now.length)
+        };
+        let mut scratch = s.clone();
+        let (mut moved, mut starts) = (Vec::new(), Vec::new());
+        for (x, st, en) in std::iter::once((id, true, true)).chain(partners.iter().copied()) {
+            let (from, to) = (start.filter(|_| st), end.filter(|_| en));
+            let goes = from.and_then(|at| head(&scratch, x, at));
+            if ops::trim_clip(&mut scratch, x, from, to, sh).is_some() {
+                moved.push((x, from.is_some(), to.is_some()));
+                starts.extend(goes);
+            } else if x == id {
+                return None;
             }
         }
-        // Where each end edge goes, after every trim the real edit makes, in its order.
         let mut ends = Vec::new();
-        if end.is_some() {
-            let mut scratch = s.clone();
-            ops::trim_clip(&mut scratch, id, start, end, sh)?;
-            let moved: Vec<ClipId> = partners
-                .iter()
-                .filter(|&&(x, st, en)| ops::trim_clip(&mut scratch, x, start.filter(|_| st), end.filter(|_| en), sh).is_some() && en)
-                .map(|&(x, ..)| x)
-                .collect();
-            for x in std::iter::once(id).chain(moved) {
-                ends.push(scratch.find_clip(x)?.1.end());
-            }
+        for &(x, ..) in moved.iter().filter(|&&(_, _, en)| en) {
+            ends.push(scratch.find_clip(x)?.1.end());
         }
         let settle = |at: Option<Samples>, got: &[Samples]| match at {
             Some(at) if got.iter().any(|g| *g != got[0]) => Err(Some(got.iter().copied().max_by_key(|g| g.abs_diff(at)).unwrap_or(at))),
             _ => Ok(at),
         };
         match (settle(start, &starts), settle(end, &ends)) {
-            (Ok(_), Ok(_)) => return Some((start, end)),
+            (Ok(_), Ok(_)) => {
+                // In Shuffle another member's end trim can ripple a clip along, its start with it.
+                // No other start place undoes that, so such a trim is refused.
+                let home = scratch.find_clip(id)?.1.start;
+                let stayed = |x: ClipId| scratch.find_clip(x).is_some_and(|(_, c)| c.start == home);
+                return moved.iter().all(|&(x, st, _)| !st || stayed(x)).then_some((start, end));
+            }
             (a, b) => {
                 start = a.unwrap_or_else(|x| x);
                 end = b.unwrap_or_else(|x| x);
@@ -2918,6 +2917,22 @@ mod tests {
         e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
         let before = e.session().tracks.clone();
         let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 20_000, "end": 22_000}));
+        assert!(r.is_err_and(|m| m.to_string().contains("exact")));
+        assert_eq!(e.session().tracks, before);
+    }
+
+    /// In Shuffle the end trim of a member's earlier, crossfading clip ripples its later clip before
+    /// that one's start is trimmed: it can't stay at the shared start, so the trim is refused.
+    #[test]
+    fn a_grouped_shuffle_trim_that_ripples_a_members_start_away_is_refused() {
+        let (mut e, t, ids) = group_of(&[&[(10_000, 10_000, 5_000, 60_000)], &[(0, 5_000, 5_000, 60_000), (10_000, 15_000, 5_000, 60_000)]]);
+        // The member's first clip now runs to the shared end, over the start of its second.
+        let pl = e.session_mut().track_mut(t[1]).unwrap().playlist_mut().unwrap();
+        let c = pl.clip_mut(ids[1][0]).unwrap();
+        (c.start, c.length) = (5_000, 15_000);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        let before = e.session().tracks.clone();
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 12_000, "end": 18_000}));
         assert!(r.is_err_and(|m| m.to_string().contains("exact")));
         assert_eq!(e.session().tracks, before);
     }
