@@ -8,7 +8,7 @@ use super::more_util::{clip_db, env_db, new_playlist_name, render_stretched, rep
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationKind, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session, TrackId};
+use soundcraft_model::{AutoParam, AutomationKind, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
 use soundcraft_time::{Range, Samples};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -244,7 +244,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce Clip Gain to Volume Automation",
             ["Edit", "Automation"],
             None,
-            "{tracks?} — folds all clip gain into volume automation",
+            "{tracks?} — folds clip gain into volume automation; what the volume can't play, over 12 dB, stays as clip gain; refused for a track in Off or Write, which doesn't play its volume automation",
             has_selection,
             coalesce_clip_gain_to_volume
         ),
@@ -920,7 +920,7 @@ fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
         // leave the gap between the selected clips in place.
         let others = s.track(t).map(|tr| tr.clips().iter().filter(|x| x.id != id).collect::<Vec<_>>()).unwrap_or_default();
         if next {
-            others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| st - c.end())
+            others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| ops::delta_to_end_at(s, t, c, st))
         } else {
             others.iter().filter(|x| x.end() <= c.start).map(|x| x.end()).max().map(|en| en - c.start)
         }
@@ -1006,8 +1006,9 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     if c.time_locked || c.edit_locked {
         return Err(bad(id, "the clip is locked"));
     }
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
-    let Some(src) = render_stretched(s, id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
+    let Some(src) = render_stretched(s, folder.as_ref(), id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
     let ratio = target.len() as f64 / c.length.max(1) as f64;
     let scale = |x: Samples| soundcraft_time::to_samples(x as f64 * ratio);
     let mut nc = c.clone();
@@ -1070,13 +1071,15 @@ const CROSSFADE_STEPS: Samples = 16;
 
 fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_clip_gain_to_volume", p)?;
+    let all_time = Range::new(Samples::MIN, Samples::MAX);
+    super::mix::require_volume_line_plays(e.session(), "edit.automation_coalesce_clip_gain_to_volume", &tracks, all_time)?;
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
         let Some(stage) = s.track(*t).map(|tr| super::mix::FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
         let mut all: Vec<&mut Clip> = tr.playlist_mut().map(|pl| pl.clips.iter_mut().collect()).unwrap_or_default();
-        let kept = super::mix::share_gain_in_overlaps(&mut all, Range::new(Samples::MIN, Samples::MAX), &stage);
+        let kept = super::mix::share_gain_in_overlaps(&mut all, all_time, &stage);
         // Every audio clip anchors the lane at its own level, so unity clips outside the
         // boosted ones don't inherit the value the lane holds before/after its end points.
         let audio: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio()).cloned().collect();
@@ -1151,9 +1154,9 @@ fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
     params
 }
 
-/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane.
-fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) {
-    let cur = super::mix::current_value(tr, param);
+/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane
+/// to `cur`, the parameter's current value.
+fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, cur: f32, r: Range, glide: bool) {
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
     let before = l.value_at(r.start - 1, cur);
@@ -1184,61 +1187,54 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
     }
 }
 
-fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+/// Trims or glides the lanes `params` picks on each track.
+fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: impl Fn(&soundcraft_model::Track) -> Vec<AutoParam>) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
-    let enabled = super::mix::enabled_kinds(e.session());
-    let mut plan = Vec::with_capacity(tracks.len());
-    let mut skipped = false;
+    // A plugin parameter the insert doesn't store has no current value to go to (see
+    // `stored_current`). With no lane left the session isn't touched: no undo step, Redo stays.
+    let (mut lanes, mut skipped) = (Vec::new(), 0);
     for t in &tracks {
         let Some(tr) = e.session().track(*t) else { continue };
-        let mut params = trim_params(tr, pan_only);
-        // Glide Pan Only names its parameter, so the switches are not for it.
-        if !pan_only {
-            let count = params.len();
-            params.retain(|param| enabled.contains(&AutomationKind::of(param)));
-            skipped |= params.len() < count;
-        }
-        if !params.is_empty() {
-            plan.push((*t, params));
+        for param in params(tr) {
+            match super::mix::stored_current(tr, &param) {
+                Some(cur) => lanes.push((*t, cur, param)),
+                None => skipped += 1,
+            }
         }
     }
-    if plan.is_empty() && (skipped || (!pan_only && enabled.is_empty())) {
+    if !lanes.is_empty() {
+        let s = e.session_mut();
+        for (t, cur, param) in &lanes {
+            if let Some(tr) = s.track_mut(*t) {
+                trim_lane(tr, param, *cur, r, glide);
+            }
+        }
+    }
+    Ok(json!({"lanes": lanes.len(), "skipped": skipped}))
+}
+
+fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+    // Glide Pan Only names its parameter, so the switches are not for it.
+    if pan_only {
+        return trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, true));
+    }
+    let enabled = super::mix::enabled_kinds(e.session());
+    let on = |param: &AutoParam| enabled.contains(&AutomationKind::of(param));
+    let tracks = tracks_required(e, id, p)?;
+    let lanes: Vec<AutoParam> = tracks.iter().filter_map(|t| e.session().track(*t)).flat_map(|tr| trim_params(tr, false)).collect();
+    if enabled.is_empty() || (!lanes.is_empty() && !lanes.iter().any(on)) {
         return Err(bad(id, super::mix::ALL_SWITCHED_OFF));
     }
-    Ok(trim_lanes(e, plan, r, glide))
+    trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, false).into_iter().filter(on).collect())
 }
 
 /// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
 fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<Value> {
-    let tracks = tracks_required(e, id, p)?;
-    let r = nonempty_range(e, p, id)?;
-    let mut plan = Vec::with_capacity(tracks.len());
-    for t in tracks {
-        let Some(tr) = e.session().track(t) else { continue };
-        let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
-        if trim_params(tr, false).contains(&shown) {
-            plan.push((t, vec![shown]));
-        }
-    }
-    Ok(trim_lanes(e, plan, r, glide))
-}
-
-/// [`trim_lane`] for the lanes found on each track. With none, `session_mut` isn't called: it makes an undo step and ends the
-/// one of a running automation pass, also when nothing is changed.
-fn trim_lanes(e: &mut Engine, plan: Vec<(TrackId, Vec<AutoParam>)>, r: Range, glide: bool) -> Value {
-    let mut lanes = 0;
-    if !plan.is_empty() {
-        let s = e.session_mut();
-        for (t, params) in plan {
-            let Some(tr) = s.track_mut(t) else { continue };
-            for param in params {
-                trim_lane(tr, &param, r, glide);
-                lanes += 1;
-            }
-        }
-    }
-    json!({"lanes": lanes})
+    trim_glide_lanes(e, p, glide, id, |tr| {
+        let shown = soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume);
+        trim_params(tr, false).into_iter().filter(|param| *param == shown).collect()
+    })
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {

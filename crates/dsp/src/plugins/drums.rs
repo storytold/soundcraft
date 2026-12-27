@@ -5,7 +5,7 @@
 
 use std::f32::consts::TAU;
 
-use super::synth::{EventKind, EventQueue, MAX_EVENTS};
+use super::synth::{Event, EventKind, EventQueue, MAX_EVENTS};
 use crate::biquad::{Biquad, FilterType};
 use crate::params::{Params, lin, log, param_plumbing};
 use crate::util::{Rng, Smoother, frames_in, ms_to_samples, sane_channels, sane_sr};
@@ -361,22 +361,15 @@ impl Plugin for DrumSynth {
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
-        let mut evs = [(0usize, EventKind::AllOff); MAX_EVENTS];
-        let count = {
-            let sorted = self.events.sorted();
-            for (d, s) in evs.iter_mut().zip(sorted) {
-                *d = (s.offset, s.kind);
-            }
-            sorted.len().min(MAX_EVENTS)
-        };
-        self.events.clear();
+        let mut evs = [Event { offset: 0, kind: EventKind::AllOff }; MAX_EVENTS];
+        let count = self.events.take(frames, &mut evs);
         let mut next = 0;
         for n in 0..frames {
-            while next < count {
-                let Some(&(off, kind)) = evs.get(next) else { break };
-                if off > n && n + 1 < frames {
+            while let Some(e) = evs.get(next).filter(|_| next < count) {
+                if e.offset > n {
                     break;
                 }
+                let kind = e.kind;
                 self.apply(kind);
                 next += 1;
             }
@@ -387,8 +380,8 @@ impl Plugin for DrumSynth {
                 }
             }
         }
-        for &(_, kind) in evs.iter().take(count).skip(next) {
-            self.apply(kind);
+        for e in evs.iter().take(count).skip(next) {
+            self.apply(e.kind);
         }
     }
 

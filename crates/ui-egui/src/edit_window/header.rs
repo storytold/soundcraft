@@ -367,23 +367,11 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
     }
     if is_master && h >= 58.0 {
         let mode = track.mixer.automation_mode;
-        let col = match mode {
-            soundcraft_model::AutomationMode::Read => t.auto_read,
-            soundcraft_model::AutomationMode::Write => t.auto_write,
-            soundcraft_model::AutomationMode::Touch | soundcraft_model::AutomationMode::TouchLatch => t.auto_touch,
-            soundcraft_model::AutomationMode::Latch => t.auto_latch,
-            _ => t.text_dim,
-        };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
-        let aresp = header_selector(
-            ui,
-            at(17.0 + inset, 39.0, 105.0 - inset, 17.0),
-            ui.scope_id().with(("auto_mode", id.0)),
-            crate::localization::text(mode.label()),
-            col,
-            true,
-            &mode_name,
-        );
+        let shown = crate::localization::text(mode.label());
+        let key = at(17.0 + inset, 39.0, 105.0 - inset, 17.0);
+        let aresp = header_selector_frame(ui, key, ui.scope_id().with(("auto_mode", id.0)), shown, true, &mode_name);
+        header_selector_text(ui, key, shown, automation_ink(&t, mode, aresp.hovered()), true);
         egui::Popup::menu(&aresp).show(|ui| {
             for m in soundcraft_model::AutomationMode::ALL {
                 if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
@@ -439,17 +427,11 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
             });
         }
         let mode = m.automation_mode;
-        let col = match mode {
-            soundcraft_model::AutomationMode::Read => t.auto_read,
-            soundcraft_model::AutomationMode::Write => t.auto_write,
-            soundcraft_model::AutomationMode::Touch | soundcraft_model::AutomationMode::TouchLatch => t.auto_touch,
-            soundcraft_model::AutomationMode::Latch => t.auto_latch,
-            _ => t.text_dim,
-        };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
         let shown = crate::localization::text(mode.label());
         let key = at(63.0, 57.0, 59.0, 17.0);
         let aresp = header_selector_frame(ui, key, ui.scope_id().with(("auto_mode", id.0)), shown, true, &mode_name);
+        let col = automation_ink(&t, mode, aresp.hovered());
         if mode == soundcraft_model::AutomationMode::TouchLatch {
             // Too long for the key: the Mix window's short form, with the whole name on hover and
             // for screen readers.
@@ -655,6 +637,21 @@ pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color:
     let resp = header_selector_frame(ui, r, id, text, menu, name);
     header_selector_text(ui, r, text, color, menu);
     resp
+}
+
+/// The colour of an automation mode's name, `hovered` while the pointer is on its selector.
+fn automation_ink(t: &Tokens, mode: soundcraft_model::AutomationMode, hovered: bool) -> Color32 {
+    use soundcraft_model::AutomationMode as Mode;
+    match (mode, hovered) {
+        (Mode::Read, _) => t.auto_read,
+        (Mode::Write, false) => t.auto_write,
+        (Mode::Write, true) => t.auto_write_hover,
+        (Mode::Touch | Mode::TouchLatch, false) => t.auto_touch,
+        (Mode::Touch | Mode::TouchLatch, true) => t.auto_touch_hover,
+        (Mode::Latch, false) => t.auto_latch,
+        (Mode::Latch, true) => t.auto_latch_hover,
+        _ => t.text_dim,
+    }
 }
 
 /// The value of a header selector, centred beside its arrow.
@@ -1084,7 +1081,7 @@ fn pan_sliders(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
             .text(if stereo { side } else { "Pan" })
             .custom_formatter(|v, _| crate::widgets::pan_text(v as f32))
             .custom_parser(|s| crate::mix_window::parse_pan(s).map(f64::from));
-        ui.add(slider);
+        crate::widgets::add_slider(ui, slider);
         if (pan - before).abs() > f32::EPSILON {
             let _ = app.engine.execute_merged("mix.pan", &json!({"track": track.id.0, "pan": pan, "index": i}), &format!("pan:{}:{i}", track.id.0));
         }

@@ -34,7 +34,15 @@ fn stop_in(name: &str, files: &[(Vec<u8>, usize)], pass: Option<i64>, punch: Opt
     for (path, (header, frames)) in paths.iter().zip(files) {
         std::fs::write(path, [header.clone(), 0.25f32.to_le_bytes().repeat(*frames)].concat()).unwrap();
     }
-    let plan = Recording { start: 0, pass, punch, rate: 48_000, takes: vec![Take { track, path: first, channels: 1 }] };
+    let plan = Recording {
+        start: 0,
+        pass,
+        punch,
+        placement_offset: 0,
+        record_offset: 0,
+        rate: 48_000,
+        takes: vec![Take { track, path: first, channels: 1 }],
+    };
     let roots = if read_only { AutomationRoots::new(&[&dir], &[]).unwrap() } else { None };
     let (placed, _) = confine(roots.as_ref(), || finish_recording_keeping(&mut e, &plan, paths.iter().map(|path| (track, path.clone())).collect()));
     let lengths = e.session().track(track).unwrap().clips().iter().map(|c| c.length).collect();

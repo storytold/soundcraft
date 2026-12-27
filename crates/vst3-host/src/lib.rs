@@ -42,8 +42,8 @@
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! registered UI thread while the instance processes on the audio thread (VST3's own threading
 //! model: the controller and its views live on the UI thread). Parameter edits made in the editor
-//! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
-//! them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
+//! (`IComponentHandler::performEdit`) are passed on to the processor with the next block, and
+//! reported by the handle's `idle` so the host can write them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
 //! and proxies the component and controller connection points: their `notify` calls queue on the
 //! sender's side and are delivered on the registered UI thread, so a processor posting every
 //! block never runs controller work on the audio thread.
@@ -224,6 +224,9 @@ mod api {
         ffi::release_dropped();
         ffi::exit_modules();
     }
+    pub fn component_state(state: &[u8]) -> &[u8] {
+        ffi::split_state(state).map_or(state, |(component, _)| component)
+    }
     pub fn register_ui_thread() {
         ffi::register_ui_thread();
     }
@@ -305,6 +308,9 @@ mod api {
     }
     pub fn release_dropped() {}
     pub fn shutdown() {}
+    pub fn component_state(state: &[u8]) -> &[u8] {
+        state
+    }
     pub fn register_ui_thread() {}
 }
 
@@ -515,6 +521,12 @@ pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, Vst3Error> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
     registry::instantiate_plugin(id)
+}
+
+/// The component's part of a state from [`Plugin::save_state`]: all that the plugin sounds by. The edit controller's
+/// part holds what its editor shows. Bytes that are not such a state come back whole.
+pub fn component_state(state: &[u8]) -> &[u8] {
+    api::component_state(state)
 }
 
 /// Creates a plugin by `vst3:<class id>`; `None` if unknown or it fails to load.
