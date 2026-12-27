@@ -48,11 +48,14 @@ impl Request {
         params
     }
 
-    pub fn form(&mut self, ui: &mut egui::Ui, engine: &mut Engine, enter: bool) -> Option<Value> {
+    pub fn form(&mut self, ui: &mut egui::Ui, engine: &mut Engine, enter: bool, first_frame: bool) -> Option<Value> {
         ui.label(crate::localized_format!("Selected tracks: {}", self.tracks.len()));
         ui.label(text(if self.tracks.len() == 1 { "New audio file" } else { "New folder for this delivery (must not exist)" }));
         let label = ui.label(text("Destination"));
-        ui.text_edit_singleline(&mut self.destination).labelled_by(label.id);
+        let destination = ui.text_edit_singleline(&mut self.destination).labelled_by(label.id);
+        if first_frame {
+            destination.request_focus();
+        }
         let old_format = self.format;
         egui::ComboBox::from_label(text("Format")).selected_text(self.format).show_ui(ui, |ui| {
             for (format, label) in [("wav", "WAV"), ("aiff", "AIFF"), ("flac", "FLAC")] {

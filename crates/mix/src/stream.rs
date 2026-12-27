@@ -1656,13 +1656,15 @@ mod tests {
             if calls.get() == 2 {
                 clear_cache(&st);
                 *lock(&st.reader) = None;
-                let away = path.with_extension("offline");
-                std::fs::rename(&path, &away).unwrap();
+                // The stream owns an open handle, so moving the path does not
+                // simulate a short read. Truncate and restore this fixture in place.
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(4096).unwrap();
                 let before = st.read_failures();
                 std::thread::scope(|scope| {
                     scope.spawn(|| st.reader(false).at(0, start)).join().unwrap();
                 });
-                std::fs::rename(away, &path).unwrap();
+                std::fs::write(&path, bytes).unwrap();
                 assert!(st.read_failures() > before);
             }
             false

@@ -1495,7 +1495,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("track.new".into(), params));
                     }
                 }
-                Dialog::TrackBounce(request) => {action = request.form(ui, &mut app.engine, enter).map(|params| ("track.bounce".into(), params));}
+                Dialog::TrackBounce(request) => {
+                    action = request.form(ui, &mut app.engine, enter, first_frame).map(|params| ("track.bounce".into(), params));
+                }
                 Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
@@ -1850,15 +1852,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        if let Dialog::TrackBounce(request) = &mut d {
-            if let Err(error) = crate::track_bounce::start(app, ctx, &params) {
-                request.reject(params, error.clone());
-                app.ui.say(error);
-                keep = true;
-            }
-        } else {
-            keep = run_dialog_action(app, &mut d, &cmd, params);
-        }
+        keep = submit_dialog(app, ctx, &mut d, &cmd, params);
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
@@ -1946,6 +1940,18 @@ fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services,
 
     dialog_buttons(ui, "Relink Audio", enter, ready, false, true)
         .then(|| ("media.relink".into(), json!({"source": source.0, "path": path, "allow_unverified": true})))
+}
+
+fn submit_dialog(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, cmd: &str, params: Value) -> bool {
+    let Dialog::TrackBounce(request) = d else {
+        return run_dialog_action(app, d, cmd, params);
+    };
+    if let Err(error) = crate::track_bounce::start(app, ctx, &params) {
+        request.reject(params, error.clone());
+        app.ui.say(error);
+        return true;
+    }
+    false
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.

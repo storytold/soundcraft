@@ -147,6 +147,14 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
     }
     let path = text(p, "path")?;
     let dir = text(p, "dir")?;
+    if path.is_none() && dir.is_none() {
+        // Preserve the actionable missing-clip error for callers of the old alias.
+        for track in tracks.iter().filter_map(|id| e.session().track(*id)) {
+            for clip in track.clips().iter().filter(|c| !c.muted) {
+                crate::io::refuse_missing_clip(e.session(), ID, clip)?;
+            }
+        }
+    }
     if (path.is_some() == dir.is_some()) || (path.is_some() && tracks.len() != 1) {
         return Err(bad(ID, "give `path` for one source or `dir` for a batch, exclusively"));
     }
@@ -215,6 +223,9 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
                 Some(r) => r,
                 None => Range { start: 0, end: source_end(e, id)? },
             };
+            for clip in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)) {
+                crate::io::refuse_missing_clip(e.session(), ID, clip)?;
+            }
             let end = range.end.checked_add(tail).filter(|v| *v <= MAX_POSITION).ok_or_else(|| bad(ID, "tail exceeds the position limit"))?;
             let render = render::plan(e.session(), id, Range { start: range.start, end }, range.end, options).map_err(|r| bad(ID, r))?;
             if format == EncodeFormat::Flac && (render.format.channels() > 8 || e.session().sample_rate.hz() > 655_350) {

@@ -402,7 +402,13 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
         strip.plugins.push(match ins.as_ref().filter(|i| i.active && !i.bypass) {
             Some(ins) => {
                 let mut slot = slots.make(t.id, i, ins, ch).ok_or_else(|| "built-in effect unavailable".to_string())?;
+                // Start this fresh offline instance at its saved settings. A
+                // smooth transition from factory defaults would leak dry signal.
+                for (key, value) in &ins.params {
+                    slot.plugin.set_param(key, *value);
+                }
                 sync_impulse(&mut slot, ins, s, false);
+                slot.plugin.reset();
                 Some(slot)
             }
             None => None,
