@@ -56,6 +56,29 @@ fn a_clip_group_brings_the_clip_effects_along() {
 }
 
 #[test]
+fn a_clip_group_brings_the_step_swing_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.scgrp");
+    let mut e = demo_engine();
+    let keys = clips(&e, "Keys")[0].id;
+    e.execute("midi.step_swing", &json!({"clip": keys.0, "amount": 60})).unwrap();
+    export(&mut e, &path, &[keys]);
+    let written = std::fs::read_to_string(&path).unwrap();
+    let mut file: Value = serde_json::from_str(&written).unwrap();
+    // The second file has a swing that no clip can have.
+    for (swing, kept) in [(60.0, 60), (900.0, 0)] {
+        file["beside"][keys.0.to_string()]["step_swing"] = json!(swing);
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut n = Engine::default();
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        let id = placed(&n, &r)[0].id.0;
+        assert_eq!(n.execute("midi.step_grid", &json!({"clip": id})).unwrap()["swing"], kept);
+    }
+    let first: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(first["beside"][keys.0.to_string()]["step_swing"], 60.0, "the export writes it");
+}
+
+#[test]
 fn a_clip_group_brings_the_original_midi_performance_along() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.scgrp");

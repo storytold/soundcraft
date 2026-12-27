@@ -396,7 +396,8 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
                 n.length = end - start;
             }
             n.start = start;
-            ends.insert((n.channel, n.pitch, start), start.saturating_add(n.length));
+            let end = start.saturating_add(n.length);
+            ends.entry((n.channel, n.pitch, start)).and_modify(|e: &mut i64| *e = end.max(*e)).or_insert(end);
             counts.updated += 1;
         }
         // With the lengths they had: a start that moves while the end stays is no trim here.

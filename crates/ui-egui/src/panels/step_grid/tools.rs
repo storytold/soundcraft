@@ -70,14 +70,15 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     ui.ctx().data_mut(|d| d.insert_temp(key, set));
 
     // Applied when a drag ends, so it takes no note along that was placed where the drag passes.
-    let dragged = Id::unique(("step_swing", clip));
+    let scope = (app.doc_epoch, clip);
+    let dragged = Id::unique(("step_swing", scope));
     let held = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let drag = ui.data(|d| d.get_temp::<i64>(dragged)).filter(|_| held);
     let mut percent = drag.unwrap_or(swing);
     let label = ui.label(localization::text("Swing"));
-    // Its own field for each clip, so a value typed for one is not set in the clip a click chooses next.
+    // Its own field for each clip of each session, so a value typed for one is not set in the clip shown next.
     let field = egui::DragValue::new(&mut percent).range(0..=100).suffix("%").update_while_editing(false);
-    let field = ui.push_id(clip, |ui| ui.add(field)).inner.labelled_by(label.id);
+    let field = ui.push_id(scope, |ui| ui.add(field)).inner.labelled_by(label.id);
     let field = field.on_hover_text(localization::text("Delays every second sixteenth"));
     // While the field has the keyboard, a drag selects text in it.
     let dragging = field.dragged() && !field.has_focus();

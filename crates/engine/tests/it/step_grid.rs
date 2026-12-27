@@ -931,6 +931,8 @@ fn copies_and_pieces_of_a_clip_have_its_swing() {
         ("edit.repeat", json!({"count": 1}), &half),
         ("edit.separate", json!({"at": CLIP_LEN / 2}), &whole),
         ("track.duplicate", json!({}), &whole),
+        ("track.extract_midi", json!({}), &whole),
+        ("event.select_split_notes", json!({"action": "split"}), &whole),
     ] {
         let (mut e, clip) = fixture();
         set(&mut e, clip, 36, 1, true);
@@ -969,4 +971,20 @@ fn swing_takes_the_pressure_of_a_note_along() {
     swing(&mut e, clip, 0);
     let back = 2 * SIXTEENTH - 1 - SIXTEENTH / 3;
     assert_eq!(ticks(&e), [(early, CtrlKind::PolyPressure(36)), (early + 20, CtrlKind::Cc(1)), (back, CtrlKind::PolyPressure(36))]);
+}
+
+/// Two notes of a key that start together: what was played on the longer one after the other ended goes along.
+#[test]
+fn swing_moves_the_pressure_of_the_longer_of_two_notes_that_start_together() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
+    let (mut e, clip) = fixture();
+    let id = soundcraft_model::ClipId(clip);
+    let note = |length| Note { pitch: 36, velocity: 100, release_velocity: 64, channel: 0, start: SIXTEENTH, length };
+    if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+        sequence.notes = vec![note(SIXTEENTH), note(SIXTEENTH / 2)];
+        sequence.ctrls = vec![CtrlEvent { tick: SIXTEENTH + 130, channel: 0, kind: CtrlKind::PolyPressure(36), value: 90 }];
+    }
+    swing(&mut e, clip, 100);
+    let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session().find_clip(id).map(|(_, c)| &c.content) else { panic!("a MIDI clip") };
+    assert_eq!(sequence.ctrls[0].tick, SIXTEENTH + 130 + SIXTEENTH / 3);
 }

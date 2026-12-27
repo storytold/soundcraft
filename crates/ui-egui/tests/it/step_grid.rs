@@ -1306,6 +1306,28 @@ fn a_swing_typed_for_one_clip_is_not_set_in_the_next() {
     assert_eq!(grid["swing"], 0);
 }
 
+/// The session opened next can have a clip of the same id.
+#[test]
+fn a_swing_typed_before_another_session_opens_is_not_set_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beat.scraft");
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    h.get_by_role_and_label(Role::SpinButton, "Swing").click();
+    h.run_steps(3);
+    for digit in ["6", "0"] {
+        h.event(egui::Event::Text(digit.into()));
+        h.run_steps(2);
+    }
+    h.state_mut().run("session.open", json!({"path": path})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    press(&mut h, Key::Enter);
+    assert!(h.query_by_role_and_label(Role::SpinButton, "Swing").is_some(), "the clip is shown");
+    let grid = h.state_mut().run("midi.step_grid", json!({"clip": clip.0})).unwrap();
+    assert_eq!(grid["swing"], 0);
+}
+
 #[test]
 fn a_click_elsewhere_sets_a_swing_typed_in_the_field() {
     let mut h = harness();
