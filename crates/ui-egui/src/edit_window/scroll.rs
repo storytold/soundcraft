@@ -1,7 +1,7 @@
 use super::layout::{GUTTER, gutters, rect, track_height, x_of};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
-use super::{Pos2, Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
+use super::{Gesture, Pos2, Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
 
 /// The tracks the Edit window shows, each with its top in the content and the gutter below it,
 /// and the content's height: the layout the next frame will draw, worked out from the session
@@ -364,7 +364,103 @@ pub(crate) fn show_stopped(app: &mut SoundApp, ui: &Ui) {
     }
 }
 
+/// Edit-window auto-scroll mode for [`follow_mode_update`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScrollFollowMode {
+    None,
+    Page,
+    Continuous,
+}
+
+impl ScrollFollowMode {
+    pub(super) fn parse(mode: &str) -> Self {
+        match mode {
+            "page" => Self::Page,
+            "continuous" => Self::Continuous,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Scroll target that places `pos` at the horizontal centre of a timeline of `width_px`
+/// at `samples_per_px`, clamped to the non-negative timeline range.
+pub(super) fn centered_scroll(pos: Samples, width_px: f32, samples_per_px: f64) -> Samples {
+    let half = soundcraft_time::to_samples(f64::from(width_px.max(0.0)) * 0.5 * samples_per_px.max(0.01));
+    pos.saturating_sub(half).clamp(0, soundcraft_engine::cmd::MAX_POSITION)
+}
+
+/// Next follow state for any Edit Window Scrolling mode: `(hold, follow_to)`.
+///
+/// - `None` (`none` / `after_playback`): never scrolls while playing (stopping in `after_playback`
+///   banks to the stopped position in `stop_play`).
+/// - `Page`: delegates to [`follow_update`], banking when the playhead leaves the window.
+/// - `Continuous`: while playing, scrolls continuously so the timeline glides right-to-left past
+///   the centred playhead; manual horizontal pans pause follow until playback restarts or the mode
+///   is re-selected, while playhead-centred zooms keep following.
+pub(super) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, width_px: f32, samples_per_px: f64) -> (bool, Option<Samples>) {
+    match mode {
+        ScrollFollowMode::None => (false, None),
+        ScrollFollowMode::Page => follow_update(FollowFrame { mode_follow: true, ..frame }),
+        ScrollFollowMode::Continuous => {
+            if !frame.playing {
+                return (false, None);
+            }
+            let target = centered_scroll(frame.pos, width_px, samples_per_px);
+            let tol = soundcraft_time::to_samples(samples_per_px.max(0.01) * 2.0).max(2);
+            let moved_outside = frame.cur != frame.last_scroll && Some(frame.cur) != frame.last_follow_to && (frame.cur - target).abs() > tol;
+            if moved_outside {
+                return (true, None);
+            }
+            if frame.hold {
+                return (true, None);
+            }
+            (false, (target != frame.cur).then_some(target))
+        }
+    }
+}
+
+/// Apply Edit Window Scrolling before rulers and tracks are drawn so the waveforms, rulers,
+/// and playhead render against the exact same scroll position on every frame.
+pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
+    if !tl.is_positive() || matches!(app.gesture, Some(Gesture::Scrub { .. })) {
+        return;
+    }
+    let playing = app.is_playing();
+    if !playing {
+        return;
+    }
+    let pos = app.position().max(0);
+    let (mode, cur, spp, visible) = {
+        let s = app.engine.session();
+        let x = x_of(s, tl, pos);
+        (ScrollFollowMode::parse(&s.edit.scrolling), s.edit.zoom.scroll, s.edit.zoom.samples_per_px, x >= tl.min.x && x <= tl.max.x)
+    };
+    let layout = &mut app.edit_layout;
+    let (hold, follow_to) = follow_mode_update(
+        mode,
+        FollowFrame {
+            playing,
+            mode_follow: mode != ScrollFollowMode::None,
+            playhead_visible: visible,
+            cur,
+            last_scroll: layout.last_scroll,
+            last_follow_to: layout.last_follow_to,
+            hold: layout.follow_hold,
+            pos,
+        },
+        tl.width(),
+        spp,
+    );
+    layout.follow_hold = hold;
+    layout.last_scroll = follow_to.unwrap_or(cur);
+    layout.last_follow_to = follow_to;
+    if let Some(at) = follow_to {
+        let _ = app.engine.execute("view.scroll", &json!({"to": at}));
+    }
+}
+
 /// One frame's inputs to [`follow_update`].
+#[derive(Clone, Copy)]
 pub(super) struct FollowFrame {
     pub(super) playing: bool,
     pub(super) mode_follow: bool,

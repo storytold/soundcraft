@@ -386,6 +386,59 @@ fn hold_clears_when_playhead_returns_or_transport_stops() {
     );
 }
 
+#[test]
+fn continuous_scroll_tracks_centered_playhead_and_pauses_on_manual_pan() {
+    // 1000 px wide at 100 samples/px -> half-window is 50_000 samples.
+    assert_eq!(centered_scroll(10_000, 1000.0, 100.0), 0);
+    assert_eq!(centered_scroll(200_000, 1000.0, 100.0), 150_000);
+
+    // Stopped: Continuous does not auto-scroll.
+    let base = FollowFrame {
+        playing: false,
+        mode_follow: true,
+        playhead_visible: true,
+        cur: 0,
+        last_scroll: 0,
+        last_follow_to: None,
+        hold: false,
+        pos: 200_000,
+    };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, base, 1000.0, 100.0), (false, None));
+
+    // Playing: continuously centres the playhead.
+    let playing = FollowFrame { playing: true, ..base };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, playing, 1000.0, 100.0), (false, Some(150_000)));
+
+    // Manual pan away during playback pauses Continuous follow.
+    let panned = FollowFrame { cur: 300_000, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 201_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, panned, 1000.0, 100.0), (true, None));
+
+    // A playhead-centred zoom changes `cur` to the new centred target -> keeps following.
+    let zoomed = FollowFrame { cur: 175_000, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, zoomed, 1000.0, 50.0), (false, None));
+}
+
+#[test]
+fn continuous_scrolling_moves_timeline_continuously_during_playback() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let scroll_1 = h.state().engine.session().edit.zoom.scroll;
+    let pos_1 = h.state().position();
+    let tl = timeline(&h);
+    let x_1 = x_of(h.state().engine.session(), tl, pos_1);
+    assert!((x_1 - tl.center().x).abs() < 2.0, "continuous mode should hold playhead centred: x={x_1}, center={}", tl.center().x);
+
+    h.run_steps(6);
+    let scroll_2 = h.state().engine.session().edit.zoom.scroll;
+    let pos_2 = h.state().position();
+    let x_2 = x_of(h.state().engine.session(), tl, pos_2);
+    assert!(pos_2 > pos_1 && scroll_2 > scroll_1, "timeline should scroll continuously right-to-left: scroll {scroll_1} -> {scroll_2}");
+    assert!((x_2 - tl.center().x).abs() < 2.0, "playhead stays centred as timeline scrolls: x={x_2}, center={}", tl.center().x);
+}
+
 /// Cancel Zoom Toggle with Zoom Toggle already off keeps the scroll position a pending toggle-off restores.
 #[test]
 fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
