@@ -799,21 +799,7 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
             beats.push(h);
         }
     }
-    let mut iois: Vec<f64> = beats.windows(2).filter_map(|w| Some((w.get(1)? - w.first()?) as f64)).filter(|d| *d > 0.0).collect();
-    iois.sort_by(f64::total_cmp);
-    let bpm = iois.get(iois.len() / 2).map(|d| {
-        let mut b = 60.0 * sr.as_f64() / d;
-        let mut guard = 0;
-        while b < 70.0 && guard < 16 {
-            b *= 2.0;
-            guard += 1;
-        }
-        while b >= 180.0 && guard < 32 {
-            b /= 2.0;
-            guard += 1;
-        }
-        (b * 100.0).round() / 100.0
-    });
+    let bpm = super::beats::tempo_of(&beats, sr.as_f64());
     let separate = bool_or(p, "separate", false);
     let set_tempo = bool_or(p, "set_tempo", false);
     let s = e.session_mut();

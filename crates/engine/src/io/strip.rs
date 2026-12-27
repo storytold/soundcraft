@@ -17,8 +17,19 @@ pub fn transients_in(s: &Session, t: TrackId, r: Range, sens: f32) -> Result<Vec
     let r = if r.is_empty() { Range::new(0, s.content_end()) } else { r };
     let r = bounded_to_track(s, t, r);
     let label = s.track(t).map_or("", |x| x.name.as_str());
-    let audio = super::render_track_checked(s, t, r, label, soundcraft_mix::render_clips)?;
-    Ok(soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens).into_iter().map(|i| r.start + i as i64).collect())
+    // With what comes before it, silence at the very start, so that one right at its start is found as well.
+    let lead = s.sample_rate.samples(0.05);
+    let early = lead.min(r.start);
+    let mut audio = super::render_track_checked(s, t, Range::new(r.start - early, r.end), label, soundcraft_mix::render_clips)?;
+    for c in &mut audio {
+        c.splice(0..0, std::iter::repeat_n(0.0, usize::try_from(lead - early).unwrap_or(0)));
+    }
+    let found = soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens).into_iter();
+    // A few milliseconds before the start is still the one at the start.
+    let near = s.sample_rate.samples(0.005);
+    let mut hits: Vec<Samples> = found.map(|i| i as Samples - lead).filter(|at| *at >= -near).map(|at| r.start + at.max(0)).collect();
+    hits.dedup();
+    Ok(hits)
 }
 
 /// What Strip Silence does with the clips inside the selection once it has found the silence.

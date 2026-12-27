@@ -13,6 +13,7 @@ mod aaf;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
+mod beats;
 pub(crate) mod clap;
 mod clip;
 mod clip_list;
@@ -246,6 +247,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(strip_silence::specs());
         v.extend(room_tone::specs());
         v.extend(unmix::specs());
+        v.extend(beats::specs());
         v.extend(spectral::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());
