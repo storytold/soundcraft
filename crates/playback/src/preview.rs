@@ -267,13 +267,30 @@ impl Aim {
     pub(crate) const FRONT: Aim = Aim { target: PreviewTarget::FRONT, main_gain: 1.0 };
 }
 
+/// What dies away of a preview that was cut off, and where.
+#[derive(Clone, Copy)]
+struct Tail {
+    level: [f32; 2],
+    target: PreviewTarget,
+    /// `target` is where the preview under way plays: it is heard together with it.
+    here: bool,
+}
+
+impl Tail {
+    const SILENT: Tail = Tail { level: [0.0; 2], target: PreviewTarget::FRONT, here: false };
+
+    fn silent(&self) -> bool {
+        self.level == [0.0; 2]
+    }
+}
+
 /// The callback's side of the ring.
 pub(crate) struct PreviewOut {
     /// The last frame played.
     last: [f32; 2],
     /// What dies away of previews that were cut off, each where it played. Fixed in number, so
     /// nothing is allocated on the audio thread.
-    tails: [([f32; 2], PreviewTarget); TAILS],
+    tails: [Tail; TAILS],
     /// The level reached: it glides to the one asked for.
     gain: f32,
     /// Where the preview under way plays, taken when it began.
@@ -284,7 +301,7 @@ pub(crate) struct PreviewOut {
 
 impl Default for PreviewOut {
     fn default() -> Self {
-        PreviewOut { last: [0.0; 2], tails: [([0.0; 2], PreviewTarget::FRONT); TAILS], gain: 1.0, target: PreviewTarget::FRONT, seen: 0 }
+        PreviewOut { last: [0.0; 2], tails: [Tail::SILENT; TAILS], gain: 1.0, target: PreviewTarget::FRONT, seen: 0 }
     }
 }
 
@@ -309,6 +326,9 @@ impl PreviewOut {
                 fresh = true;
                 self.seen = begun;
                 self.target = aim.target;
+                for tail in &mut self.tails {
+                    tail.here = tail.target == self.target;
+                }
             }
         }
         let gain = f32::from_bits(ring.gain.load(Ordering::Relaxed)) * if self.target.main { aim.main_gain } else { 1.0 };
@@ -316,7 +336,7 @@ impl PreviewOut {
             // A new preview starts at its own level, wherever the last one was.
             self.gain = gain;
         }
-        if read == end && self.last == [0.0; 2] && self.tails.iter().all(|(tail, _)| *tail == [0.0; 2]) {
+        if read == end && self.last == [0.0; 2] && self.tails.iter().all(Tail::silent) {
             self.gain = gain;
             ring.read.store(read, Ordering::Release);
             return;
@@ -336,15 +356,15 @@ impl PreviewOut {
                 self.last = sample;
             }
             // What dies away where the preview plays goes with it; the rest each on its own.
-            for (tail, target) in &mut self.tails {
-                if *tail == [0.0; 2] {
+            for tail in &mut self.tails {
+                if tail.silent() {
                     continue;
                 }
-                *tail = tail.map(|x| if x.abs() < 1e-5 { 0.0 } else { x * FADE });
-                if *target == self.target {
-                    sample = [sample[0] + tail[0], sample[1] + tail[1]];
+                tail.level = tail.level.map(|x| if x.abs() < 1e-5 { 0.0 } else { x * FADE });
+                if tail.here {
+                    sample = [sample[0] + tail.level[0], sample[1] + tail.level[1]];
                 } else {
-                    put(frame, target, *tail);
+                    put(frame, &tail.target, tail.level);
                 }
             }
             put(frame, &self.target, sample);
@@ -359,20 +379,16 @@ impl PreviewOut {
             return;
         }
         let last = std::mem::take(&mut self.last);
-        let silent = |tail: &[f32; 2]| *tail == [0.0; 2];
-        // With the one dying away where this one played, else in a silent slot, else over the quietest.
-        let slot = self
-            .tails
-            .iter()
-            .position(|(tail, target)| !silent(tail) && *target == self.target)
-            .or_else(|| self.tails.iter().position(|(tail, _)| silent(tail)))
-            .or_else(|| {
-                let loudness = |(tail, _): &([f32; 2], PreviewTarget)| tail[0].abs().max(tail[1].abs());
-                (0..TAILS).min_by(|a, b| loudness(&self.tails[*a]).total_cmp(&loudness(&self.tails[*b])))
-            });
-        if let Some((tail, target)) = slot.and_then(|slot| self.tails.get_mut(slot)) {
-            *tail = [tail[0] + last[0], tail[1] + last[1]];
-            *target = self.target;
+        // With the one dying away where this one played, else in a silent slot. With all four
+        // dying away elsewhere, the quietest is cut short for it rather than moved here.
+        let merge = self.tails.iter().position(|tail| !tail.silent() && tail.here).or_else(|| self.tails.iter().position(Tail::silent));
+        let slot = merge.or_else(|| {
+            let loudness = |tail: &Tail| tail.level[0].abs().max(tail.level[1].abs());
+            (0..TAILS).min_by(|a, b| loudness(&self.tails[*a]).total_cmp(&loudness(&self.tails[*b])))
+        });
+        if let Some(tail) = slot.and_then(|slot| self.tails.get_mut(slot)) {
+            let kept = if merge.is_some() { tail.level } else { [0.0; 2] };
+            *tail = Tail { level: [kept[0] + last[0], kept[1] + last[1]], target: self.target, here: true };
         }
     }
 }

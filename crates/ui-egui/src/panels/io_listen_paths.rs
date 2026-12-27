@@ -43,7 +43,7 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
 
 /// Whether previews can play on output path `name` on a device of `channels` outputs (0: not known).
 fn path_fits(app: &SoundApp, name: &str, channels: usize) -> bool {
-    channels == 0 || crate::mix_window::output_available(app, name)
+    channels == 0 || soundcraft_mix::output_path_named(app.engine.session(), name).is_some_and(|(_, path)| soundcraft_mix::path_fits(path, channels))
 }
 
 /// `name`, with "(Unavailable)" after it when the path is beyond the device, as a track's output

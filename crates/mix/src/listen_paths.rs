@@ -30,6 +30,12 @@ pub fn output_path_named<'a>(s: &'a Session, name: &str) -> Option<(usize, &'a O
     s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(name))
 }
 
+/// Whether previews can play on `path` on a device of `channels` outputs: the rule playback places
+/// output paths by.
+pub fn path_fits(path: &OutputPath, channels: usize) -> bool {
+    fitted_channels(path, channels).is_some()
+}
+
 /// The Audition Path the session names, when that path exists.
 pub fn audition_path(s: &Session) -> Option<(usize, &OutputPath)> {
     path_setting(s, AUDITION_PATH_KEY).and_then(|name| output_path_named(s, name))
@@ -56,6 +62,8 @@ impl PreviewTarget {
     /// Left on device channel `first + left` and right on `first + right`; one channel takes
     /// their average when the two are the same.
     pub const fn pair(first: usize, left: usize, right: usize, main: bool) -> PreviewTarget {
+        // Speakers past the widest path can't be: kept in range rather than trusted.
+        let (left, right) = (if left < MAX_CHANNELS { left } else { MAX_CHANNELS - 1 }, if right < MAX_CHANNELS { right } else { MAX_CHANNELS - 1 });
         let mut gains = [[0.0; 2]; MAX_CHANNELS];
         if left == right {
             gains[left] = [0.5, 0.5];
@@ -207,13 +215,17 @@ mod tests {
         let mut s = session(&[("Out 1-2", 0, ChannelFormat::Stereo), ("FOA", 2, ChannelFormat::Ambisonics(1))]);
         name(&mut s, "FOA");
         let t = preview_target(&s, 8);
-        let spec = PanSpec { stereo: [-1.0, 1.0], surround: None };
-        let m = build_matrix(ChannelFormat::Stereo, 2, ChannelFormat::Ambisonics(1), 4, &spec, PanLaw::Zero);
-        let expected: Vec<(usize, [f32; 2])> = (0..4).map(|c| (2 + c, [m[0][c], m[1][c]])).filter(|(_, g)| *g != [0.0; 2]).collect();
-        assert_eq!(placed(t), expected);
-        let [w, y] = [t.gains[0], t.gains[1]];
-        assert!(w[0] > 0.0 && w[0] == w[1], "{w:?}: both sides in W");
-        assert!(y[0] != 0.0 && y[0] == -y[1], "{y:?}: left and right apart");
+        // ACN/SN3D (W Y Z X) of sources at 30 degrees either side.
+        let half = 0.5f32;
+        let x = 3f32.sqrt() / 2.0;
+        assert_eq!(placed(t), [(2, [1.0, 1.0]), (3, [half, -half]), (5, [x, x])]);
+        let wide = {
+            let mut s = s.clone();
+            s.outputs[1].format = ChannelFormat::Ambisonics(3);
+            preview_target(&s, 32)
+        };
+        assert_eq!(wide.width, 16);
+        assert_eq!(wide.gains[..4], t.gains[..4], "the first order is the same at higher orders");
     }
 
     #[test]
@@ -239,11 +251,12 @@ mod tests {
         let master = s.track_mut(t).unwrap();
         master.mixer.volume_db = 0.0;
         let lane = master.lane_mut(&soundcraft_model::AutoParam::Volume);
-        lane.set_point(0, -20.0);
-        lane.set_point(48_000, -20.0);
-        let at = main_fader_gain(&s, 24_000);
-        assert!((at - db_to_gain(-20.0)).abs() < 1e-4, "{at}: the lane");
+        lane.set_point(0, 0.0);
+        lane.set_point(96_000, -40.0);
+        let at = main_fader_gain(&s, 48_000);
+        assert!((at - db_to_gain(-20.0)).abs() < 1e-4, "{at}: the lane where the transport stands");
+        assert_eq!(main_fader_gain(&s, 0), 1.0, "and nowhere else");
         s.track_mut(t).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
-        assert_eq!(main_fader_gain(&s, 24_000), 1.0, "not read: the fader");
+        assert_eq!(main_fader_gain(&s, 48_000), 1.0, "not read: the fader");
     }
 }

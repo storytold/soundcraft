@@ -56,7 +56,8 @@ fn state(s: &Session, device: Option<usize>) -> Value {
     let (index, path) = named.or_else(|| s.outputs.first().map(|main| (0, main))).map_or((0, None), |(i, path)| (i, Some(path)));
     let channels = if index == 0 { s.main_format().channels() } else { path.map_or(0, |path| path.format.channels()) };
     let mut state = json!({
-        "path": named.map(|(_, path)| path.name.clone()),
+        // The main path is the default, also when a session names it.
+        "path": named.filter(|(index, _)| *index > 0).map(|(_, path)| path.name.clone()),
         "resolved": path.map(|path| path.name.clone()),
         "first_channel": path.map_or(0, |path| path.first_channel),
         "channels": channels,
@@ -110,6 +111,9 @@ mod tests {
         let main = set(&mut e, json!("out 1-2"));
         assert_eq!((main["path"].clone(), main["resolved"].as_str()), (Value::Null, Some("Out 1-2")), "naming the main path is the default");
         assert_eq!(named(&e), None);
+        // A session that names the main path reads as the default.
+        crate::cmd::path_settings::store(&mut e.session_mut().edit, soundcraft_mix::AUDITION_PATH_KEY, Some("Out 1-2"));
+        assert_eq!(e.execute("setup.audition_path", &json!({})).unwrap()["path"], Value::Null);
     }
 
     #[test]

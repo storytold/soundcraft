@@ -7113,12 +7113,14 @@ fn a_preview_on_the_main_path_follows_the_master_faders_automation_where_the_tra
     let mut side = Side::new(48_000.0, channel().1);
     let master = s.add_track(TrackKind::Master, Stereo, None);
     let lane = s.track_mut(master).unwrap().lane_mut(&AutoParam::Volume);
-    lane.set_point(0, -20.0);
-    lane.set_point(96_000, -20.0);
+    lane.set_point(0, 0.0);
+    lane.set_point(96_000, -40.0);
     publish(&mut side, &tx, s);
+    // Stopped halfway along the lane: -20 dB there, 0 dB at the start.
+    tx.send(Cmd::Locate(48_000)).unwrap();
     let [l, ..] = heard_on_four(&mut audio, 4096);
     let expected = soundcraft_dsp::db_to_gain(-20.0) * 0.5;
-    assert!((l - expected).abs() < 1e-3, "{l}: the lane's level, not the fader's 0 dB");
+    assert!((l - expected).abs() < 1e-3, "{l}: the lane where the transport stands, not the fader's 0 dB or the lane's start");
 }
 
 #[test]
