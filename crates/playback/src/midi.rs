@@ -787,13 +787,19 @@ impl MidiInputs {
         let before = self.ports.clone();
         self.reconnecting |= afresh;
         self.shut_off();
+        if let Some(names) = &self.stand_in {
+            // Give each port its index, as connecting to a device does. One switched off can be shut off only then, and
+            // no missing connection keeps it silent as it does a device.
+            for name in names {
+                self.feed.ports().assign(name);
+            }
+            self.shut_off();
+        }
         let found = match &self.stand_in {
             Some(names) => Ok(names
                 .iter()
                 .map(|name| {
                     let enabled = !self.disabled.contains(name);
-                    // Give the port its index, as connecting to a device does.
-                    self.feed.ports().assign(name);
                     MidiPort { name: name.clone(), enabled, open: enabled }
                 })
                 .collect()),
@@ -1435,6 +1441,16 @@ mod tests {
         assert!(heard(), "{:?}", m.error());
     }
 
+    /// A port without a device behind it is silent from the start when it starts switched off.
+    #[test]
+    fn a_stand_in_port_that_starts_switched_off_is_not_heard() {
+        let m = MidiInputs::with_port_names(vec!["Keys".to_string()], vec!["Keys".to_string(), "Pad".to_string()]);
+        for (name, heard) in [("Keys", 0), ("Pad", 1)] {
+            m.feed().receive(m.feed().ports().index(name).unwrap(), &[0x90, 60, 100]);
+            assert_eq!(m.feed().activity().0, heard, "{name}");
+        }
+    }
+
     /// Devices switched off long ago and not here now take no index from the ones that are.
     #[test]
     fn devices_that_are_not_here_take_no_port_index() {
@@ -1461,8 +1477,10 @@ mod tests {
     fn a_scan_that_was_not_waited_for_is_not_reported_as_unanswered() {
         let limit = Duration::from_millis(200);
         let (answer, held) = channel::<()>();
+        let (begin, began) = channel();
         let worker = Worker::start(limit, move || {
             move |_: Scan| {
+                let _ = begin.send(());
                 let _ = held.recv();
                 Ok(vec![MidiPort { name: "Keys".to_string(), enabled: true, open: true }])
             }
@@ -1472,8 +1490,9 @@ mod tests {
         m.service = backend::Service(Some(worker.unwrap()));
         m.rescan();
         assert_eq!(m.error(), Some(NO_ANSWER));
-        // Well past the limit, whenever the thread took the scan up.
-        std::thread::sleep(limit / 2);
+        // The thread measures from when it took the scan up, which may be later than this one asked.
+        began.recv().unwrap();
+        std::thread::sleep(limit);
         answer.send(()).unwrap();
         let start = Instant::now();
         while m.ports().is_empty() && start.elapsed() < Duration::from_secs(10) {
