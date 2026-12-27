@@ -34,7 +34,8 @@ impl ClipDrag {
     pub(super) fn new(ctx: &egui::Context, s: &Session, revision: u64, clip: ClipId, from: TrackId, grab_at: Samples) -> Self {
         let selected = s.edit.selected_clips.contains(&clip);
         let clips = if selected { s.edit.selected_clips.clone() } else { vec![clip] };
-        let group_companions = !selected;
+        // Also of a clip selected alone, as a click before the drag leaves it.
+        let group_companions = clips.len() == 1;
         let plan = drag_plan(ctx, s, revision, &clips, group_companions, (from, from), grab_at);
         Self {
             clips,
@@ -539,7 +540,7 @@ fn movable_clips<'a>(s: &'a Session, ids: &'a HashSet<ClipId>) -> impl Iterator<
     })
 }
 
-/// An unselected horizontal Slip or Grid drag carries whole clips in the grabbed time span
+/// A horizontal Slip or Grid drag of one clip carries whole clips in the grabbed time span
 /// on other visible tracks in its active edit groups.
 fn horizontal_move_clips<'a>(s: &Session, clips: &'a [ClipId], group_companions: bool, from: TrackId, to: TrackId) -> Cow<'a, [ClipId]> {
     let [anchor] = clips else { return Cow::Borrowed(clips) };

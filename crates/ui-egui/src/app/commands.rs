@@ -399,6 +399,25 @@ impl SoundApp {
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let revision = self.engine.revision;
         let result = self.run_following(id, params, true);
+        let result = match result {
+            Ok(result) => {
+                // A control request is told what Cancel Take did, not only that it was queued: with
+                // nothing else waiting for the transport, it is carried out here (a keypress waits for the
+                // frame's transport pass as before). Behind other requests it waits for that pass too, and
+                // the reply says so.
+                if id == "transport.cancel_take" && self.remote_request {
+                    if self.engine.transport_requests == [soundcraft_engine::TransportRequest::CancelTake] {
+                        self.engine.transport_requests.clear();
+                        Ok(self.cancel_take_requested())
+                    } else {
+                        Ok(serde_json::json!({"result": "queued", "reason": "other transport requests were waiting; the cancel runs with them"}))
+                    }
+                } else {
+                    Ok(result)
+                }
+            }
+            err => err,
+        };
         if revision != self.engine.revision {
             self.audio_health_report = None;
         }
