@@ -1,10 +1,7 @@
 use egui::{Color32, FullOutput, Shape, epaint::TextShape, vec2};
 use egui_kittest::Harness;
 use serde_json::json;
-use soundcraft_ui_egui::{
-    Services, SoundApp,
-    theme::{ThemeMode, Tokens},
-};
+use soundcraft_ui_egui::{Services, SoundApp, theme::ThemeMode};
 
 const SCALE: [&str; 10] = ["12", "6", "0", "5", "10", "15", "20", "30", "40", "60"];
 
@@ -53,10 +50,19 @@ fn contrast(a: Color32, b: Color32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// The faders' plate where it is lightest, but for one pixel in twenty: the numbers are on it in every theme.
+fn light_metal() -> Color32 {
+    let plate = image::load_from_memory(include_bytes!("../../../assets/console/fader-plate.png")).unwrap().to_luma8();
+    let mut greys = plate.into_raw();
+    greys.sort_unstable();
+    Color32::from_gray(greys[greys.len() * 19 / 20])
+}
+
 #[test]
 fn fader_scale_numbers_are_readable_and_clear_of_their_ticks() {
     let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
-    for (mode, palette) in [(ThemeMode::Dark, Tokens::DARK), (ThemeMode::Light, Tokens::LIGHT)] {
+    let plate = light_metal();
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
         let harness = mix(mode);
         let output = harness.output();
         let numbers: Vec<_> =
@@ -64,7 +70,7 @@ fn fader_scale_numbers_are_readable_and_clear_of_their_ticks() {
         assert!(numbers.len() >= SCALE.len() * 2, "{mode:?}: found {} scale numbers", numbers.len());
         for number in numbers {
             let color = number.override_text_color.unwrap_or(number.galley.job.sections[0].format.color);
-            let ratio = contrast(color, palette.strip_bg);
+            let ratio = contrast(color, plate);
             assert!(ratio >= 4.5, "{mode:?}: scale number {:?} contrast {ratio:.2}:1", number.galley.job.text);
             let glyphs = number.visual_bounding_rect();
             for shape in &output.shapes {

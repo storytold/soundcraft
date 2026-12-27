@@ -1,5 +1,6 @@
 //! Small custom widgets in the studio style.
 
+use crate::console_skin::{self, ON_PLATE};
 use crate::icons;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CornerRadius, Mesh, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
@@ -419,11 +420,7 @@ fn draw_knob(p: &egui::Painter, r: Rect, at: f32, from: f32, lit: Color32) {
     let (a0, a1) = if at < mid { (at, mid) } else { (mid, at) };
     p.add(egui::Shape::line(arc(start, start + sweep), Stroke::new(2.0, t.meter_bg)));
     p.add(egui::Shape::line(arc(a0, a1), Stroke::new(2.0, lit)));
-    p.circle_filled(c + vec2(0.0, 1.0), rad, Color32::from_black_alpha(90));
-    rounded_vgradient(p, Rect::from_center_size(c, Vec2::splat(2.0 * rad)), 2.0 * rad, shade(t.knob_bg, 0.14), shade(t.knob_bg, -0.2));
-    p.circle_stroke(c, rad - 0.75, Stroke::new(1.5, t.knob_ring));
-    let d = vec2(at.cos(), at.sin());
-    p.line_segment([c + d * rad * 0.15, c + d * (rad - 2.5)], Stroke::new(2.0, t.knob_pointer));
+    console_skin::knob(p, c, rad, at);
 }
 
 /// A knob from nothing to all, 0 to 1. Dragging turns it, Ctrl finely; the arrow keys turn it while it has the focus; a
@@ -561,10 +558,11 @@ pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
 
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
-    let t = Tokens::current();
+    // Beside a fader, on its plate.
+    let color = ON_PLATE;
     for (db, y) in meter_marks(meter_bar(r)) {
-        p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), t.text_dim);
-        p.hline(x - 2.0..=x, y, Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)));
+        p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), color);
+        p.hline(x - 2.0..=x, y, Stroke::new(1.0, color.gamma_multiply(0.7)));
     }
 }
 
@@ -613,39 +611,24 @@ pub fn fader_slot(r: Rect) -> Rect {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
-    let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
     let p = ui.painter();
     let slot = fader_slot(r);
-    let cap_w = (r.width() * 0.4).clamp(16.0, 18.0);
-    p.rect_filled(slot, 2.0, t.fader_track);
-    p.vline(slot.min.x + 0.5, slot.min.y + 1.0..=slot.max.y - 1.0, Stroke::new(1.0, Color32::from_black_alpha(120)));
-    p.vline(slot.max.x + 0.5, slot.min.y + 2.0..=slot.max.y - 2.0, Stroke::new(1.0, Color32::from_white_alpha(18)));
-    let numbers_x = slot.center().x - cap_w * 0.5 - 1.0;
+    console_skin::fader_plate(p, r, slot);
+    let numbers_x = slot.center().x - FADER_CAP_H * console_skin::CAP_ASPECT * 0.5 - 2.0;
     let mut last = f32::NEG_INFINITY;
     for mark in [12.0f32, 6.0, 0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0] {
         let y = slot.max.y - slot.height() * soundcraft_model::fader_db_to_pos(mark);
-        p.hline(slot.min.x - 6.0..=slot.min.x - 2.0, y, Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)));
+        p.hline(slot.min.x - 7.0..=slot.min.x - 4.0, y, Stroke::new(1.0, ON_PLATE.gamma_multiply(0.7)));
         if numbers_x - r.min.x >= 10.0 && y - last >= 9.0 {
-            p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, format!("{}", mark.abs()), regular(8.0), t.text_dim);
+            p.text(pos2(numbers_x, y), Align2::RIGHT_CENTER, format!("{}", mark.abs()), regular(8.0), ON_PLATE);
             last = y;
         }
     }
     let pos = soundcraft_model::fader_db_to_pos(db);
     let y = slot.max.y - slot.height() * pos;
-    let cap = Rect::from_center_size(pos2(slot.center().x, y), vec2(cap_w, FADER_CAP_H));
-    p.rect_filled(cap.translate(vec2(0.0, 2.0)).expand(1.0), 4.0, Color32::from_black_alpha(80));
-    let g = Color32::from_gray;
-    p.rect_filled(cap, 3.0, g(34));
-    let face = cap.shrink(1.0);
-    rounded_vgradient(p, face, 2.0, g(236), g(104));
-    vgradient(p, Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0), g(214), g(150));
-    p.hline(face.min.x + 2.0..=face.max.x - 2.0, face.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(110)));
-    p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
-    for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
-        p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
-    }
+    let cap = console_skin::fader_cap(p, pos2(slot.center().x, y), FADER_CAP_H);
     if resp.has_focus() {
         focus_ring(p, cap);
     }

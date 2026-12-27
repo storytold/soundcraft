@@ -209,6 +209,24 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x, y), p(r, x + 0.54, y + 0.16)), 1.0, c);
             }
         }
+        "detach" | "attach" => {
+            let thin = Stroke::new(r.width() * 0.09, c);
+            // The window it leaves or goes back to, and an arrow out of or into it.
+            let sides = [(0.52, 0.2), (0.14, 0.2), (0.14, 0.88), (0.82, 0.88), (0.82, 0.5)];
+            painter.add(Shape::line(sides.iter().map(|(x, y)| p(r, *x, *y)).collect(), thin));
+            painter.line_segment([p(r, 0.46, 0.56), p(r, 0.9, 0.12)], thin);
+            let tip = if name == "detach" { [(0.64, 0.1), (0.92, 0.1), (0.92, 0.38)] } else { [(0.44, 0.3), (0.44, 0.58), (0.72, 0.58)] };
+            painter.add(Shape::line(tip.iter().map(|(x, y)| p(r, *x, *y)).collect(), thin));
+        }
+        "full_screen" | "full_screen_exit" => {
+            let thin = Stroke::new(r.width() * 0.11, c);
+            // Four corners, opened out or drawn in.
+            let (corner, end) = if name == "full_screen" { (0.1, 0.36) } else { (0.38, 0.1) };
+            for (fx, fy) in [(false, false), (true, false), (true, true), (false, true)] {
+                let q = |x: f32, y: f32| p(r, if fx { 1.0 - x } else { x }, if fy { 1.0 - y } else { y });
+                painter.add(Shape::line(vec![q(end, corner), q(corner, corner), q(corner, end)], thin));
+            }
+        }
         "power" => {
             let thin = Stroke::new(r.width() * 0.12, c);
             let ring = (0..=16).map(|k| {

@@ -26,6 +26,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.edit", "Edit", "Window > Edit", Some("Cmd+=")),
     ("window.toggle_mix_edit", "Toggle Mix/Edit", "", Some("Cmd+=")),
     ("window.mix_separate", "Mix in Separate Window", "", None),
+    ("window.mix_fullscreen", "Mix Full Screen", "", None),
     ("window.transport", "Transport", "Window > Transport", Some("Cmd+1")),
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
     ("window.memory_locations", "Memory Locations", "Window > Memory Locations", Some("Cmd+5")),
@@ -1262,10 +1263,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             crate::mix_window::bring_forward(app, MainWindow::Mix);
             json!({"window": "mix"})
         }
+        "window.mix_fullscreen" => crate::mix_window::place::fullscreen(app, p),
         "window.mix_separate" => {
-            let v = toggle(&mut app.ui.mix_separate);
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.mix_separate);
+            crate::mix_window::place::detach(app, on);
             crate::mix_window::bring_forward(app, MainWindow::Mix);
-            v
+            json!({"value": on})
         }
         "window.edit" => {
             app.ui.window = MainWindow::Edit;

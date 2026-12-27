@@ -914,6 +914,18 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Remove Console Color" => "Retirer la couleur console",
         "Dry/Wet" => "Dry/Wet",
         "2nd / 3rd Harmonic" => "Harmonique 2 / 3",
+        "Leave full screen (Esc)" => "Quitter le plein écran (Échap)",
+        "Fill this monitor with the Mix window (F11)" => "Mettre la console en plein écran sur ce moniteur (F11)",
+        "Detach the Mix window and fill the monitor with it: the second one, if there is one" => {
+            "Détacher la console en plein écran, sur le deuxième moniteur s'il y en a un"
+        }
+        "Reattach" => "Raccrocher",
+        "Detach" => "Détacher",
+        "Puts the Mix window back into the main window" => "Remet la console dans la fenêtre principale",
+        "Opens the Mix window in a window of its own, to drag to another monitor; it goes there by itself the first time" => {
+            "Ouvre la console dans sa propre fenêtre, à glisser sur un autre moniteur ; la première fois elle y va toute seule"
+        }
+        "Mix Full Screen" => "Console en plein écran",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",

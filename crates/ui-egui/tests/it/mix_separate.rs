@@ -372,3 +372,32 @@ fn a_key_runs_once_when_the_mix_window_is_embedded() {
     h.run_steps(2);
     assert!(h.state().is_playing(), "Space plays, and doesn't stop at once");
 }
+
+/// The bar over the strips detaches the Mix window and puts it back.
+#[test]
+fn the_buttons_over_the_strips_detach_the_mix_window_and_put_it_back() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Detach").click();
+    h.run_steps(4);
+    assert!(h.state().ui.mix_separate);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Reattach").click();
+    h.run_steps(4);
+    assert!(!h.state().ui.mix_separate);
+    assert_eq!(h.state().ui.window, MainWindow::Mix);
+    // Full screen detaches it first, and putting it back leaves full screen.
+    h.state_mut().run("window.mix_fullscreen", json!({})).unwrap();
+    assert!(h.state().ui.mix_separate && h.state().ui.mix_fullscreen);
+    h.state_mut().run("window.mix_separate", json!({"value": false})).unwrap();
+    assert!(!h.state().ui.mix_separate && !h.state().ui.mix_fullscreen);
+}

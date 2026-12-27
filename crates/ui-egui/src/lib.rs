@@ -22,6 +22,7 @@ pub mod audio_editor;
 mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
+mod console_skin;
 pub mod control;
 pub mod credits;
 pub mod dialogs;
@@ -259,6 +260,10 @@ pub struct UiState {
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
+    /// The detached Mix window fills its monitor.
+    pub mix_fullscreen: bool,
+    /// Where the detached Mix window was left: `[x, y, width, height]` in points.
+    pub mix_window_rect: Option<[f32; 4]>,
     pub show_io_setup: bool,
     pub show_shortcuts: bool,
     pub show_clip_effects: bool,
@@ -425,6 +430,8 @@ impl Default for UiState {
             record_offset: 0,
             asio_hint_off: false,
             mix_separate: false,
+            mix_fullscreen: false,
+            mix_window_rect: None,
             show_io_setup: false,
             show_shortcuts: false,
             show_clip_effects: false,
@@ -896,6 +903,7 @@ pub struct SoundApp {
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
     pub text_focused_in_other_window: bool,
     pub(crate) video_window: video_window::SeparateState,
+    pub(crate) mix_place: mix_window::place::Place,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells

@@ -18,6 +18,7 @@ mod insert_drag;
 mod instrument_drag;
 mod modifiers;
 mod output;
+pub(crate) mod place;
 mod plugin_menu;
 mod route_context;
 mod routing;
@@ -57,6 +58,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             crate::edit_window::status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), galley);
         });
     }
+    place::bar(app, ui);
     crate::docking::show(app, ui, crate::MainWindow::Mix);
 }
 
@@ -66,7 +68,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 /// windows show it as a floating egui window instead, whose keys are the main window's.
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
-    let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
+    let builder = place::builder(app, title);
     let id = separate_viewport();
     // A modal dialog in the main window holds back the shortcuts here too (`shortcuts::handle` knows only
     // SoundCraft's own dialogs).
@@ -89,6 +91,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             app.end_step_at_new_gesture(ui.ctx());
             // After the pointer, as in the main window: a key pressed with a fader held finds it held, and one
             // pressed with a new press makes a step of its own.
+            place::follow(app, ui.ctx());
             if !held {
                 crate::shortcuts::handle(app, ui.ctx());
             }
@@ -191,6 +194,7 @@ fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
 /// The separate Mix window was closed: Mix goes back into the main window.
 pub fn separate_closed(app: &mut SoundApp) {
     app.ui.mix_separate = false;
+    app.mix_place = place::Place::default();
     app.text_focused_in_other_window = false;
     app.ui.window = crate::MainWindow::Mix;
 }

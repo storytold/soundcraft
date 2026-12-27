@@ -350,14 +350,23 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Whether the desktop app should hand over the connected monitors ([`set_monitors`]): the separate window has just
 /// opened or left full screen, and is still to be found on one of them. The Video window can't ask for them itself,
-/// egui knows no more than the size of the monitor a window is on.
+/// egui knows no more than the size of the monitor a window is on. The detached Mix window asks here too.
 pub fn wants_monitors(app: &SoundApp) -> bool {
+    wants_for_video(app) || crate::mix_window::place::Place::wants_monitors(app)
+}
+
+fn wants_for_video(app: &SoundApp) -> bool {
     app.ui.show_video && app.ui.video_separate && !app.ui.video_fullscreen && !app.video_window.on_screen
 }
 
 /// The connected monitors, each as [`monitor`] gives it.
 pub fn set_monitors(app: &mut SoundApp, monitors: Vec<Rect>) {
-    app.video_window.monitors = Some(monitors);
+    if crate::mix_window::place::Place::wants_monitors(app) {
+        app.mix_place.set_monitors(&monitors);
+    }
+    if wants_for_video(app) {
+        app.video_window.monitors = Some(monitors);
+    }
 }
 
 /// The place of a monitor that winit reports at `position` with `size` and `scale`, in the units the OS places
@@ -368,7 +377,7 @@ pub fn monitor(position: [f32; 2], size: [f32; 2], scale: f32) -> Rect {
 }
 
 /// How many of those units a point of the window `v` is, so that its place can be compared with a monitor's.
-fn placing_scale(v: &egui::ViewportInfo, zoom: f32) -> f32 {
+pub(crate) fn placing_scale(v: &egui::ViewportInfo, zoom: f32) -> f32 {
     if cfg!(target_os = "macos") { zoom } else { zoom * v.native_pixels_per_point.unwrap_or(1.0) }
 }
 
@@ -406,7 +415,7 @@ const BESIDE: f32 = 40.0;
 
 /// Where to move a window at `outer` whose points are `scale` units, or `None` when it can stay: enough of its title
 /// bar to drag it by is on one of the `monitors`. It goes to `beside` if a monitor shows it there, else to the first one.
-fn reachable_place(outer: Rect, scale: f32, monitors: &[Rect], beside: Option<egui::Pos2>) -> Option<egui::Pos2> {
+pub(crate) fn reachable_place(outer: Rect, scale: f32, monitors: &[Rect], beside: Option<egui::Pos2>) -> Option<egui::Pos2> {
     let reachable = |at: egui::Pos2| {
         let bar = Rect::from_min_size(at, vec2(outer.width(), 28.0 * scale));
         let enough = vec2(bar.width().min(48.0 * scale), 10.0 * scale);
@@ -421,7 +430,7 @@ fn reachable_place(outer: Rect, scale: f32, monitors: &[Rect], beside: Option<eg
 
 /// What to remember of a window at `outer` whose content is `inner`: `[x, y, width, height]`, or nothing while
 /// the OS reports a window with no size (minimised, or not yet on screen).
-fn remembered_rect(outer: Rect, inner: Rect) -> Option<[f32; 4]> {
+pub(crate) fn remembered_rect(outer: Rect, inner: Rect) -> Option<[f32; 4]> {
     let all = [outer.min.x, outer.min.y, inner.width(), inner.height()];
     (all.iter().all(|v| v.is_finite()) && inner.width() >= 1.0 && inner.height() >= 1.0).then_some(all)
 }
