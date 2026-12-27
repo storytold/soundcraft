@@ -1526,7 +1526,8 @@ impl AudioState {
         if !self.playing && !monitoring {
             self.drop_midi();
             // Edits from a plugin's window reach it in every callback, so a state read finds them.
-            // Flushing one may start its instrument: that is this callback's start.
+            // Flushing one may start its instrument (as a block would): then no plugin is started
+            // ahead in this callback as well.
             if !self.mix.flush_edits() {
                 self.mix.start_one_ahead(&self.session);
             }

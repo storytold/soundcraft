@@ -3246,8 +3246,9 @@ impl Plugin for Flushing {
 }
 
 /// While the plugins start one by one, the edits made in an instrument's window still reach it in
-/// every stopped callback (a state read then finds them), and a callback starts at most one plugin,
-/// whether the flush or the start ahead does it.
+/// every stopped callback (a state read then finds them), and the start ahead adds none to a
+/// callback in which the flush started a plugin. Here one instrument is flushed, so a callback
+/// starts at most one plugin.
 #[test]
 fn edits_from_a_window_are_flushed_in_every_stopped_callback_while_plugins_start_ahead() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

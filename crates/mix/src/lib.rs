@@ -603,7 +603,8 @@ impl MixEngine {
     /// inactive insert, nor anything on an inactive track, nor anything on a VCA track (none of its
     /// plugins runs), nor an instrument on a track that renders none (only Instrument and MIDI
     /// tracks do). The caller leaves it out when [`MixEngine::flush_edits`] started one in the
-    /// same callback, so a callback starts at most one. No allocation.
+    /// same callback: this adds at most one start to a callback, on top of the instruments whose
+    /// pending edits the flush starts (each as in a block). No allocation.
     pub fn start_one_ahead(&mut self, s: &Session) {
         for t in s.tracks.iter().filter(|t| !t.inactive && t.kind != TrackKind::Vca) {
             let Some(strip) = self.strips.get_mut(&t.id) else { continue };
