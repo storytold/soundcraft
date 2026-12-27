@@ -134,9 +134,9 @@ fn selected(s: &soundcraft_model::Session) -> Vec<serde_json::Value> {
 /// Undoes what a press on the timeline did that a pinch took back, now that egui has let go of it.
 pub(crate) fn undo_pinched_press(app: &mut SoundApp, ctx: &egui::Context) {
     let taken = app.edit_layout.selected_before.as_ref().is_some_and(|(_, taken)| *taken);
-    let (down, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
-    // The pass of a release can bring the whole pinch.
-    if down || released && !taken {
+    let (down, pressed, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_pressed(), i.pointer.any_released()));
+    // The next press, in this pass, has done nothing yet. The pass of a release can bring the whole pinch.
+    if if taken { down && !pressed } else { down || released } {
         return;
     }
     if let Some((before, true)) = app.edit_layout.selected_before.take() {
@@ -166,9 +166,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let dragged = ui.ctx().dragged_id().is_some();
     // A browser reports a press for the next finger too, while the first one drags.
     let first = !dragged || ui.ctx().drag_started_id().is_some();
-    if !down {
-        app.edit_layout.fingers.values_mut().for_each(|finger| finger.drags = false);
-    } else if first && press.is_some_and(here) {
+    if down && first && press.is_some_and(here) {
         app.edit_layout.selected_before.get_or_insert_with(|| (selected(app.engine.session()), false));
     }
     let dragged = dragged && app.edit_layout.selected_before.is_some();
@@ -202,6 +200,9 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
                 fingers.remove(&id);
             }
         }
+    }
+    if !down {
+        fingers.values_mut().for_each(|finger| finger.drags = false);
     }
     let pinched = joined && (fingers.len() > 1 || factor != 1.0);
     if !pinched && !down {

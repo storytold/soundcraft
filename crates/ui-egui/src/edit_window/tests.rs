@@ -1395,9 +1395,9 @@ fn two_fingers_on_the_timeline_zoom_it_and_edit_nothing() {
 fn a_pinch_that_ends_in_one_input_zooms_as_far_and_leaves_the_next_tap_alone() {
     use egui::TouchPhase::{End, Move, Start};
     // How many of these inputs come in frames of their own, before the others come together. The tap can come a frame later.
-    let after = |apart: usize, tap: Option<usize>| {
-        let (mut h, at, _) = drag_for("a clip");
-        let made = |h: &Harness<SoundApp>| (samples_per_px(h), json!(h.state().engine.session().edit.selected_clips));
+    let after = |what: &str, apart: usize, tap: Option<usize>| {
+        let (mut h, at, _) = drag_for(what);
+        let made = |h: &Harness<SoundApp>| (samples_per_px(h), selection(h));
         let before = made(&h);
         let first = |phase, x: f32| finger(false, 1, phase, at + vec2(x, 0.0));
         let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
@@ -1414,16 +1414,37 @@ fn a_pinch_that_ends_in_one_input_zooms_as_far_and_leaves_the_next_tap_alone() {
             feed(&mut h, [finger(false, 3, End, at), pinch].concat());
         }
         let now = made(&h);
-        assert!(now.0 < before.0, "{apart}: it zooms in");
-        assert_eq!(now.1 != before.1, tap.is_some(), "{apart}: only a tap selects the clip: {now:?}");
-        (now, json!(h.state().engine.session().edit.zoom))
+        assert!(now.0 < before.0, "{what}, {apart}: it zooms in");
+        assert_eq!(now.1 != before.1, tap.is_some(), "{what}, {apart}: only a tap selects: {now:?}");
+        let edit = &h.state().engine.session().edit;
+        json!([edit.zoom, edit.selected_clips])
     };
-    for tap in [Some(0), Some(1), None] {
-        let slowly = after(usize::MAX, tap);
-        for apart in [0, 2] {
-            assert_eq!(after(apart, tap), slowly, "{apart}, then a tap: {tap:?}");
+    for (what, tap) in [("a clip", Some(0)), ("a clip", Some(1)), ("a clip", None), ("a selection", Some(1)), ("a selection", None)] {
+        let slowly = after(what, usize::MAX, tap);
+        for apart in 0..3 {
+            assert_eq!(after(what, apart, tap), slowly, "{what}, {apart}, then a tap: {tap:?}");
         }
     }
+}
+
+fn selection(h: &Harness<SoundApp>) -> serde_json::Value {
+    let edit = &h.state().engine.session().edit;
+    json!([edit.selected_clips, edit.selection.start, edit.selection.end])
+}
+
+#[test]
+fn a_finger_that_lands_as_a_long_drag_ends_does_not_zoom() {
+    use egui::TouchPhase::{End, Move, Start};
+    let after = |together: bool| {
+        let (mut h, from, to) = drag_for("a selection");
+        feed(&mut h, [finger(false, 1, Start, from), finger(false, 1, Move, to)].concat());
+        h.run_steps(60);
+        let further = to + vec2(30.0, 0.0);
+        let last = [next_finger(false, 2, from, Start, from + vec2(60.0, 90.0)), finger(false, 1, Move, further), finger(false, 1, End, further)];
+        feed(&mut h, if together { vec![last.concat().concat()] } else { last.concat() });
+        (selection(&h), samples_per_px(&h))
+    };
+    assert_eq!(after(true), after(false));
 }
 
 /// The Mix window, with a selection of an agent, or another session can come up before egui lets go of the press.
