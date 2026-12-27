@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Audition Path",
         [],
         None,
-        "{path?: output path name, or null for the default (the main path); omitted: read, device_channels?: the device's outputs} — where previews of files play. Returns path (null: default), resolved (the path named, or the main path by default), its first_channel (0-based) and channels and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path",
+        "{path?: output path name, or null for the default (the main path; naming it is the same); omitted: read, device_channels?: the device's outputs} — where previews of files play. Returns path (null: default), resolved (the path named, or the main path by default), its first_channel (0-based) and channels and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path",
         always,
         run
     )]
@@ -25,8 +25,10 @@ fn run(e: &mut Engine, p: &Value) -> Result<Value> {
         let path = match asked {
             Value::Null => None,
             Value::String(name) => {
-                let (_, path) = output_path_named(e.session(), name.trim()).ok_or_else(|| bad(id, format!("no output path `{}`", name.trim())))?;
-                Some(path.name.clone())
+                let (index, path) =
+                    output_path_named(e.session(), name.trim()).ok_or_else(|| bad(id, format!("no output path `{}`", name.trim())))?;
+                // The main path is the default: one setting for it, which follows it as the main path does.
+                (index > 0).then(|| path.name.clone())
             }
             _ => return Err(bad(id, "`path` must be an output path's name, or null for the default")),
         };
@@ -104,6 +106,10 @@ mod tests {
         assert_eq!(named(&e), Some("Phones"), "a refusal changes nothing");
         assert_eq!(set(&mut e, Value::Null)["path"], Value::Null);
         assert_eq!(named(&e), None);
+        set(&mut e, json!("Phones"));
+        let main = set(&mut e, json!("out 1-2"));
+        assert_eq!((main["path"].clone(), main["resolved"].as_str()), (Value::Null, Some("Out 1-2")), "naming the main path is the default");
+        assert_eq!(named(&e), None);
     }
 
     #[test]
@@ -129,11 +135,10 @@ mod tests {
         assert_eq!(named(&e), Some("Cans"));
         io(&mut e, json!({"action": "delete_output", "name": "Cans"}));
         assert_eq!(named(&e), None, "the main path again");
-        // The main path, renamed by a change of the main format.
-        set(&mut e, json!("Out 1-2"));
+        // The main path, renamed by a change of the main format: the default follows it.
         e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
-        assert_eq!(named(&e), Some("Out 1-6"));
-        assert_eq!(e.execute("setup.audition_path", &json!({})).unwrap()["channels"], 6);
+        let read = e.execute("setup.audition_path", &json!({})).unwrap();
+        assert_eq!((read["resolved"].as_str(), read["channels"].as_u64()), (Some("Out 1-6"), Some(6)));
     }
 
     #[test]

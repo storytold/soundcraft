@@ -9,34 +9,45 @@ use serde_json::{Value, json};
 pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
     let s = app.engine.session();
     let main = s.outputs.first().map(|path| path.name.clone()).unwrap_or_default();
-    let named = soundcraft_mix::audition_path(s).map(|(index, path)| (index, path.name.clone()));
-    // A setting that names no path plays on the main path; Default takes it off.
+    // The main path is the default, listed once as Default.
+    let named = soundcraft_mix::audition_path(s).filter(|(index, _)| *index > 0).map(|(_, path)| path.name.clone());
+    // A setting that names no other path plays on the main path; Default takes it off.
     let stored = soundcraft_mix::path_setting(s, soundcraft_mix::AUDITION_PATH_KEY).is_some();
-    let paths: Vec<String> = s.outputs.iter().map(|path| path.name.clone()).collect();
-    let fits = channels == 0 || named.as_ref().is_none_or(|(index, _)| *index == 0) || !soundcraft_mix::preview_target(s, channels).main;
+    // Each other path, named as the track output selectors name it: "(Unavailable)" beyond the device.
+    let paths: Vec<(String, String)> = s.outputs.iter().skip(1).map(|path| (path.name.clone(), path_label(app, &path.name, channels))).collect();
     let default = crate::localized_format!("Default ({name})", name = main);
     let mut chosen = None;
     ui.horizontal(|ui| {
         let label = ui.label(crate::localization::text("Audition Path"));
-        let selected = named.as_ref().map_or_else(|| default.clone(), |(_, name)| name.clone());
+        let selected = named.as_ref().map_or_else(|| default.clone(), |name| path_label(app, name, channels));
         let combo = egui::ComboBox::from_id_salt("audition_path").selected_text(selected).show_ui(ui, |ui| {
             if ui.selectable_label(named.is_none(), &default).clicked() && stored {
                 chosen = Some(Value::Null);
             }
-            for name in &paths {
-                let on = named.as_ref().is_some_and(|(_, named)| named == name);
-                if ui.selectable_label(on, name).clicked() && !on {
+            for (name, shown) in &paths {
+                let on = named.as_ref() == Some(name);
+                if ui.selectable_label(on, shown).clicked() && !on {
                     chosen = Some(json!(name));
                 }
             }
         });
-        combo.response.labelled_by(label.id).on_hover_text(crate::localization::text("Where previews of files play"));
-        if !fits {
-            ui.label(crate::localization::text("Unavailable"))
-                .on_hover_text(crate::localization::text("The path is beyond this device's outputs: previews play on the main path"));
-        }
+        let available = named.as_ref().is_none_or(|name| path_fits(app, name, channels));
+        let hover =
+            if available { "Where previews of files play" } else { "The path is beyond this device's outputs: previews play on the main path" };
+        combo.response.labelled_by(label.id).on_hover_text(crate::localization::text(hover));
     });
     if let Some(path) = chosen {
         let _ = super::windows::io_run(app, ui.ctx(), "setup.audition_path", json!({"path": path}));
     }
+}
+
+/// Whether previews can play on output path `name` on a device of `channels` outputs (0: not known).
+fn path_fits(app: &SoundApp, name: &str, channels: usize) -> bool {
+    channels == 0 || crate::mix_window::output_available(app, name)
+}
+
+/// `name`, with "(Unavailable)" after it when the path is beyond the device, as a track's output
+/// selector says it.
+fn path_label(app: &SoundApp, name: &str, channels: usize) -> String {
+    if path_fits(app, name, channels) { name.to_string() } else { format!("{name} ({})", crate::localization::text("Unavailable")) }
 }
