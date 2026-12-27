@@ -139,6 +139,14 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
     }
+    // An undo or a command during the drag may put another lane, or another track, in its place.
+    if let Some(Gesture::TrimAutomation { track, param, was, .. }) = &app.gesture
+        && s.track(*track).is_none_or(|t| t.lane(param) != was.as_ref())
+    {
+        app.gesture = None;
+        ctx.stop_dragging();
+        return;
+    }
     let p = ctx.pointer_latest_pos();
     // A button may be down again since the release, pressed in the same input.
     let released = released_at(ctx);

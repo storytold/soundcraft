@@ -9859,6 +9859,30 @@ fn a_fade_handle_over_an_automation_lane_goes_before_the_trim() {
     assert!(fades > 0 && trims > 0, "{fades} fades, {trims} trims");
 }
 
+/// An undo while a trim is held may change the lane under it: the trim is dropped, not written on what is there now.
+#[test]
+fn an_undo_during_an_automation_trim_drops_it() {
+    let (mut h, kick, _) = pencil_over_breakpoints();
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    let tl = timeline(&h);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let at = pos2(tl.min.x + 302.0, lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl).min.y + 6.0);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.hover_at(at + vec2(0.0, 12.0));
+    h.run_steps(2);
+    assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })));
+    assert!(h.state_mut().engine.undo());
+    let undone = volume_points(&h, kick);
+    h.hover_at(at + vec2(0.0, 14.0));
+    h.run_steps(2);
+    assert!(h.state().gesture.is_none(), "{:?}", h.state().gesture);
+    h.drop_at(at + vec2(0.0, 14.0));
+    h.run_steps(2);
+    assert_eq!(volume_points(&h, kick), undone);
+}
+
 /// A click there still places the insertion point, and Escape drops a trim.
 #[test]
 fn a_click_at_the_top_of_an_automation_lane_places_the_insertion_and_escape_drops_a_trim() {
