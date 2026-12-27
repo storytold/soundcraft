@@ -4653,20 +4653,25 @@ fn an_insert_or_instrument_latency_reported_late_renders_the_first_block_again()
     }
 }
 
-/// An instrument that stays silent until it has processed `need` frames since it was prepared, then
-/// plays 1.0 while a note is held. Like [`LateLatency`], it can report a latency late, so that the
-/// render prepares it again.
+/// An instrument that loads in the background from its first block on, stays silent until it has
+/// processed `need` frames after that, then plays 1.0 while a note is held. Like [`LateLatency`], it
+/// can report a latency late, so that the render prepares it again.
 struct SlowStart {
     inner: LateLatency,
     need: usize,
     ran: usize,
-    /// When it first processed: a note that starts less than [`SlowStart::SETTLES`] later is cut off.
+    /// When it first processed. It is loaded [`SlowStart::SETTLES`] later: frames processed before that
+    /// don't count, and a note that starts before that is cut off.
     first: Option<std::time::Instant>,
     note: bool,
 }
 
 impl SlowStart {
     const SETTLES: std::time::Duration = std::time::Duration::from_millis(100);
+
+    fn loaded(&self) -> bool {
+        self.first.is_some_and(|t| t.elapsed() >= Self::SETTLES)
+    }
 }
 
 impl Plugin for SlowStart {
@@ -4689,12 +4694,14 @@ impl Plugin for SlowStart {
         self.inner.param(id)
     }
     fn note_on(&mut self, _: usize, _: u8, _: u8) {
-        self.note = self.first.is_some_and(|t| t.elapsed() >= Self::SETTLES);
+        self.note = self.loaded();
     }
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         self.first.get_or_insert_with(std::time::Instant::now);
         let level = if self.note && self.ran >= self.need { 1.0 } else { 0.0 };
-        self.ran += frames;
+        if self.loaded() {
+            self.ran += frames;
+        }
         io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = level));
         self.inner.process(io, frames);
     }
@@ -4706,9 +4713,9 @@ impl Plugin for SlowStart {
     }
 }
 
-/// #2958: some instruments play at full level only after they processed a little audio, and some
-/// cut off notes for a moment of real time after they started to. A note at
-/// the start of a render still sounds from its start, also when the first block is rendered again.
+/// #2958: some instruments play at full level only after they processed a little audio, which only
+/// counts once they have loaded, a moment of real time after they started to. A note at the start of a
+/// render still sounds from its start, also when the first block is rendered again.
 #[test]
 fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
     for latency in [0, 64] {
@@ -4738,6 +4745,8 @@ fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
 struct Restarts {
     inner: SlowStart,
     asks: usize,
+    /// It only asks once it has loaded.
+    once_loaded: bool,
     asked: bool,
     done: usize,
 }
@@ -4762,7 +4771,7 @@ impl Plugin for Restarts {
         self.inner.note_on(at, note, velocity);
     }
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        self.asked = self.done < self.asks;
+        self.asked |= self.done < self.asks && (!self.once_loaded || self.inner.loaded());
         self.inner.process(io, frames);
     }
     fn latency(&self) -> usize {
@@ -4785,7 +4794,7 @@ impl Plugin for Restarts {
 /// restarted and warm again before the first block, so a note there sounds from its start.
 #[test]
 fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
-    for asks in [1, 2] {
+    for (asks, once_loaded) in [(1, false), (2, false), (1, true)] {
         let mut s = Session::default();
         let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
         s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.restarts"));
@@ -4794,7 +4803,7 @@ fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
         notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
         s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 0, 96_000, notes));
         let inner = SlowStart { inner: LateLatency::new(0), need: 6144, ran: 0, first: None, note: false };
-        let plugin = Restarts { inner, asks, asked: false, done: 0 };
+        let plugin = Restarts { inner, asks, once_loaded, asked: false, done: 0 };
         let mut r = RangeRender::new(&s, None, Range::new(0, 9600), 512);
         r.engine().set_external_instances(true);
         r.engine().adopt(vec![PreparedInstance {
@@ -4809,7 +4818,7 @@ fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
             out.extend_from_slice(&chunk[0][..k]);
         }
         assert_eq!(out.len(), 9600);
-        assert_eq!(out.iter().position(|x| x.abs() < 0.1), None, "where the note stops, asked {asks} times");
+        assert_eq!(out.iter().position(|x| x.abs() < 0.1), None, "where the note stops, asked {asks} times, once loaded: {once_loaded}");
     }
 }
 

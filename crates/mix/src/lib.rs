@@ -363,6 +363,15 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
 }
 
+/// Gives the strip's instrument main-thread time. True when it was restarted in it.
+fn idle_restarts(strip: &mut Strip) -> bool {
+    strip.instrument.as_mut().is_some_and(|inst| {
+        let restarts = inst.plugin.restarts();
+        inst.plugin.idle();
+        inst.plugin.restarts() != restarts
+    })
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
@@ -657,7 +666,9 @@ impl MixEngine {
     /// (see [`strip::warm_up_instrument`]), waits until `settle` has passed, once for all of them,
     /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
     /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
-    /// so silence alone doesn't cover it. Offline only: it allocates and sleeps.
+    /// so silence alone doesn't cover it. What they processed before that doesn't warm them up either
+    /// (Ample Guitar VC), so they run on silence once more after the wait. Offline only: it allocates
+    /// and sleeps.
     ///
     /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
     /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
@@ -685,10 +696,14 @@ impl MixEngine {
             std::thread::sleep(settle);
             waiting.retain(|id| {
                 let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
-                let Some(inst) = &mut strip.instrument else { return false };
-                let restarts = inst.plugin.restarts();
-                inst.plugin.idle();
-                inst.plugin.restarts() != restarts && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
+                let mut restarted = idle_restarts(strip);
+                let warm = strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+                // It may only ask for a restart now that it has loaded.
+                if warm && idle_restarts(strip) {
+                    restarted = true;
+                    strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+                }
+                warm && restarted
             });
         }
         let mut changed = false;
