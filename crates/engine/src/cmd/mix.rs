@@ -1871,11 +1871,19 @@ fn link_plugin_controls(
                 }
             }
             if let Some(p) = preset {
-                i.preset = p.to_string();
+                name_settings(i, p);
             }
         }
     }
     (linked, skipped)
+}
+
+/// Names the values an insert's knobs have. One that plays a file goes by the file's name: the knobs don't change what
+/// it plays.
+fn name_settings(ins: &mut Insert, preset: &str) {
+    if ins.state.is_none() || !soundcraft_dsp::keeps_file(&ins.plugin) {
+        ins.preset = preset.to_string();
+    }
 }
 
 /// The tracks whose insert follows the controls of `plugin` in `slot` of `t`, and how many linked ones hold another.
@@ -1894,9 +1902,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_plugin_slot(e, p, "mix.insert_params")?;
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
     let ins = plugin_ref(e.session(), t, slot, "mix.insert_params")?.clone();
-    // A plugin that plays a file goes by the file's name: other values for its knobs don't change what it plays.
-    let named_by_file = ins.state.is_some() && soundcraft_dsp::keeps_file(&ins.plugin);
-    let preset = str_param(p, "preset").filter(|_| !named_by_file).map(str::to_string);
+    let preset = str_param(p, "preset").map(str::to_string);
     let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", format!("unknown plugin `{}`", ins.plugin)))?;
     // Keys first, including duplicates, so a later failure cannot store an earlier value.
     let bound = bind_param_values("mix.insert_params", info, &obj)?;
@@ -1919,7 +1925,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let Some(name) = &preset {
-        ins.preset = name.clone();
+        name_settings(ins, name);
     }
     let plugin = ins.plugin.clone();
     // Naming a preset without setting values (a save) stays on this insert: a linked member may hold

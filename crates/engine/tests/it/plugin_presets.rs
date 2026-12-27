@@ -267,3 +267,26 @@ fn a_captured_amp_plays_its_file_until_undone_and_after_a_save() {
     e.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(peak(&e), played);
 }
+
+/// Of two linked amps where one plays a file, a preset of knob values names only the other, whichever of them it is
+/// loaded on.
+#[test]
+fn a_preset_of_knob_values_names_only_the_linked_amp_without_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Loud.nam");
+    std::fs::write(&file, amp_file(2.0)).unwrap();
+    for on in 0..2 {
+        let mut e = engine_with("captured_amp", 200.0);
+        let s = e.session_mut();
+        let ids = [s.tracks[0].id.0, s.add_track(TrackKind::Audio, ChannelFormat::Mono, None).0];
+        e.execute("mix.insert", &json!({"track": ids[1], "slot": 0, "plugin": "captured_amp"})).unwrap();
+        run(&mut e, "mix.load_plugin_preset", json!({"track": ids[0], "slot": 0, "path": file})).unwrap();
+        e.execute("track.group", &json!({"tracks": ids, "attributes": ["insert_a_controls"]})).unwrap();
+        run(&mut e, "mix.insert_params", json!({"track": ids[on], "slot": 0, "params": {"bass": 7.0}, "preset": "Warm"})).unwrap();
+        let named = ids.map(|id| {
+            let insert = e.session().tracks.iter().find(|t| t.id.0 == id).unwrap().mixer.inserts[0].clone().unwrap();
+            (insert.preset, insert.params["bass"])
+        });
+        assert_eq!(named, [("Loud".to_string(), 7.0), ("Warm".to_string(), 7.0)], "loaded on track {on}");
+    }
+}
