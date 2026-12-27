@@ -406,7 +406,10 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.finish();
+        // Nobody places the takes of a recorder dropped while armed: their kept overviews go too.
+        let (takes, _) = self.finish();
+        let paths: Vec<PathBuf> = takes.into_iter().map(|(_, path)| path).collect();
+        soundcraft_mix::forget_recorded(&paths);
     }
 }
 
@@ -440,13 +443,14 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         if t.frames == 0 {
             let _ = std::fs::remove_file(&t.path);
         } else {
-            t.overviews.extend(t.overview.map(|o| (t.path.clone(), o)));
-            done.push((t.id, t.path));
+            done.push((t.id, t.path.clone()));
         }
         // Closed first: on Windows only that settles when the file was last changed.
         drop(t.file);
-        for (path, overview) in t.overviews {
-            overview.keep(&path, t.rate);
+        if t.frames > 0
+            && let Some(overview) = t.overview
+        {
+            overview.keep(&t.path, t.rate);
         }
         problem = problem.or(t.error);
     }
@@ -473,10 +477,9 @@ struct TakeWriter {
     files: TakeFiles,
     error: Option<String>,
     live: Arc<Mutex<LiveTake>>,
-    /// The waveform overview of `path`, while it can be built.
+    /// The waveform overview of `path`, while it can be built. Those of the files in `full` are
+    /// kept as each is closed.
     overview: Option<RecordedOverview>,
-    /// Those of the files in `full`.
-    overviews: Vec<(PathBuf, RecordedOverview)>,
 }
 
 /// A new take file at `path`; never one that's there already. Its folder is made if missing only
@@ -492,22 +495,7 @@ impl TakeWriter {
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
         let overview = RecordedOverview::new(inputs.len());
-        let mut take = TakeWriter {
-            id,
-            inputs,
-            path,
-            file,
-            full: Vec::new(),
-            rate,
-            frames: 0,
-            before: 0,
-            limit,
-            files,
-            error: None,
-            live,
-            overview,
-            overviews: Vec::new(),
-        };
+        let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live, overview };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
     }
@@ -548,10 +536,14 @@ impl TakeWriter {
         let next = (self.files.part)(first, self.full.len() + 2);
         match create_take_file(&next, &self.files) {
             Ok(file) => {
+                // The full file is closed here, after its final header: the overview is bound to the
+                // file as it is now, so a change before Stop makes it be read again.
                 self.file = file;
                 let full = std::mem::replace(&mut self.path, next);
                 let overview = std::mem::replace(&mut self.overview, RecordedOverview::new(self.inputs.len()));
-                self.overviews.extend(overview.map(|o| (full.clone(), o)));
+                if let Some(overview) = overview {
+                    overview.keep(&full, self.rate);
+                }
                 self.full.push(full);
                 self.before += std::mem::take(&mut self.frames);
                 self.write_header();
@@ -842,6 +834,54 @@ mod tests {
             assert_eq!((recorded, true), waveform(copy), "{}", path.display());
         }
         assert!(waveform(&done[2].1).1, "a changed file is read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full file's waveform belongs to the file as it was closed: one changed while the take
+    /// goes on, to the same length, is read at Stop, though its header and size still match.
+    #[test]
+    fn a_file_changed_before_stop_is_read_though_it_was_full() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-changed-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        take.write(&input, 1);
+        assert_eq!(take.full.len(), 1);
+        let mut changed = File::options().write(true).open(&take.full[0]).unwrap();
+        changed.seek(SeekFrom::End(-4)).unwrap();
+        changed.write_all(&9.0f32.to_le_bytes()).unwrap();
+        drop(changed);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let (done, problem) = write_takes(&shared, vec![take], 1);
+        assert_eq!((done.len(), problem), (2, None));
+        assert!(waveform(&done[0].1).1, "the file changed before Stop is read");
+        assert!(!waveform(&done[1].1).1, "the one after it is not");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recorder dropped while armed finishes its takes, and nobody places them: the waveforms
+    /// kept for them go too.
+    #[test]
+    fn a_recorder_dropped_while_armed_keeps_no_waveforms() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-dropped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20)));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let mut owed = 0;
+        for block in (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect::<Vec<f32>>().chunks(4_801) {
+            shared.capture(block, &mut owed);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let mut r = recorder(&shared);
+        r.writer = Some((writer, Vec::new()));
+        drop(r);
+        assert!(waveform(&dir.join("Vox_01.wav")).1, "no waveform is kept for a take nobody places");
+        assert!(waveform(&dir.join("Vox_01-2.wav")).1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
