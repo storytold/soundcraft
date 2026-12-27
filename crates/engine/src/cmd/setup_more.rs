@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_output|set_output|rename_output|delete_output|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: device outputs (default_outputs)} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master, and it cannot be deleted",
+            "{action?: list|create_bus|rename_bus|delete_bus|create_output|set_output|rename_output|delete_output|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: device outputs (default_outputs)} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master, and it cannot be deleted. A reply may carry a note saying what the edit did beyond what was asked (delete_output of the Audition Path's output sets No Output)",
             always,
             io_setup
         ),
@@ -488,7 +488,8 @@ fn output_in_use(s: &Session, name: &str) -> bool {
 }
 
 /// Point every track output and send on the output path `old` at `new`, or at no output, and a
-/// setting such as the Audition Path at `new`, or back at its default.
+/// setting such as the Audition Path at `new`, or at what it becomes when its path is deleted (No
+/// Output for the Audition Path).
 fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
     super::path_settings::rename(s, old, new);
     for t in &mut s.tracks {

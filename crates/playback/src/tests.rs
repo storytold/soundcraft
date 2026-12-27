@@ -7185,8 +7185,24 @@ fn a_preview_with_no_output_is_heard_nowhere() {
     let mut out = vec![0.0; 4 * 2048];
     audio.fill(&mut out, 4);
     let frames = out.as_chunks::<4>().0;
-    assert!(frames.windows(2).all(|w| w[0][0] - w[1][0] < 0.05), "what dies away of it, with no click");
+    assert!(frames.windows(2).all(|w| w[0][0] - w[1][0] < 0.05 && w[0][1] - w[1][1] < 0.05), "what dies away of it, with no click");
     assert_eq!(frames[2047], [0.0; 4], "then nothing, anywhere");
+}
+
+/// A preview heard nowhere has nowhere to jump from: choosing a path while it plays makes it
+/// heard there at once, rather than at the next preview.
+#[test]
+fn a_preview_heard_nowhere_is_heard_as_soon_as_a_path_is_chosen() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (_, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    s.edit.flags.insert(format!("{}={}", soundcraft_mix::AUDITION_PATH_KEY, soundcraft_mix::AUDITION_NONE));
+    publish(&mut side, &tx, s.clone());
+    assert_eq!(heard_on_four(&mut audio, 64), [0.0; 4]);
+    s.edit.flags.retain(|f| !f.starts_with(soundcraft_mix::AUDITION_PATH_KEY));
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    publish(&mut side, &tx, s);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.0, 0.0, 0.5, 0.25]);
 }
 
 #[test]

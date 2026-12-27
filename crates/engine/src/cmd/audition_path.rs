@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Audition Path",
         [],
         None,
-        "{path?: output path name, \"none\" (or \"no output\") for No Output, or null for the default (the main path; naming it is the same); omitted: read, device_channels?: the device's outputs} — where previews of files play; with No Output they are not heard. Deleting the chosen path sets No Output. Returns path (null: default, \"none\": No Output), resolved (the path named, or the main path by default; null with No Output), its first_channel (0-based) and channels (0 with No Output) and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path",
+        "{path?: output path name, \"none\" (or \"no output\") for No Output, or null for the default (the main path; naming it is the same); omitted: read, device_channels?: the device's outputs} — where previews of files play; with No Output they are not heard. Deleting the chosen path sets No Output. Returns path (null: default, \"none\": No Output), resolved (the path named, or the main path by default; null with No Output), its first_channel (0-based; null with No Output) and channels (0 with No Output) and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path (true with No Output: nothing to place, and nothing is heard)",
         always,
         run
     )]
@@ -35,7 +35,11 @@ fn run(e: &mut Engine, p: &Value) -> Result<Value> {
             _ => return Err(bad(id, "`path` must be an output path's name, or null for the default")),
         };
         // Set to what it is, nothing changes: no step to undo, and Redo stays.
-        if path_setting(e.session(), AUDITION_PATH_KEY) != path.as_deref() {
+        let same = match (path_setting(e.session(), AUDITION_PATH_KEY), path.as_deref()) {
+            (Some(now), Some(asked)) => now.eq_ignore_ascii_case(asked) && (asked == AUDITION_NONE || now == asked),
+            (now, asked) => now == asked,
+        };
+        if !same {
             path_settings::store(&mut e.session_mut().edit, AUDITION_PATH_KEY, path.as_deref());
         }
     }
@@ -269,5 +273,29 @@ mod tests {
         let r = e.execute("file.preview_audio", &json!({"path": wav})).unwrap();
         assert_eq!((&r["audible"], r.get("reason")), (&json!(true), None), "heard on the main path");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session file may hold an output path called "None". No Output never names it: renaming
+    /// it, or Default deleting it as unused, leaves No Output alone, and asking for No Output in
+    /// another case is no new step.
+    #[test]
+    fn no_output_never_names_a_path_called_none_from_a_session_file() {
+        let loaded = || {
+            let mut e = with_phones();
+            let none = soundcraft_model::OutputPath { name: "None".into(), first_channel: 4, format: soundcraft_model::ChannelFormat::Stereo };
+            e.session_mut().outputs.push(none);
+            crate::cmd::path_settings::store(&mut e.session_mut().edit, soundcraft_mix::AUDITION_PATH_KEY, Some("NONE"));
+            e
+        };
+        let mut e = loaded();
+        let steps = e.undo_history().len();
+        set(&mut e, json!("none"));
+        assert_eq!(e.undo_history().len(), steps, "No Output already, in another case");
+        io(&mut e, json!({"action": "rename_output", "name": "None", "new_name": "Cans"}));
+        assert!(soundcraft_mix::audition_off(e.session()), "{:?}", named(&e));
+        let mut e = loaded();
+        io(&mut e, json!({"action": "default_outputs", "channels": 8}));
+        assert!(soundcraft_mix::audition_off(e.session()), "{:?}", named(&e));
+        assert!(!e.session().outputs.iter().any(|path| path.name == "None"), "not kept in use by No Output");
     }
 }

@@ -23,7 +23,7 @@ pub(super) fn store(edit: &mut EditState, key: &str, path: Option<&str>) {
 /// what the setting becomes then.
 pub(super) fn rename(s: &mut Session, old: &str, new: Option<&str>) {
     for (key, deleted) in PATH_SETTINGS {
-        if soundcraft_mix::path_setting(s, key).is_some_and(|path| path.eq_ignore_ascii_case(old)) {
+        if names_path(s, key, deleted).is_some_and(|path| path.eq_ignore_ascii_case(old)) {
             store(&mut s.edit, key, new.or(deleted));
         }
     }
@@ -31,5 +31,11 @@ pub(super) fn rename(s: &mut Session, old: &str, new: Option<&str>) {
 
 /// Whether a setting names the output path `name` (any case).
 pub(super) fn name(s: &Session, name: &str) -> bool {
-    PATH_SETTINGS.iter().any(|(key, _)| soundcraft_mix::path_setting(s, key).is_some_and(|path| path.eq_ignore_ascii_case(name)))
+    PATH_SETTINGS.iter().any(|(key, deleted)| names_path(s, key, *deleted).is_some_and(|path| path.eq_ignore_ascii_case(name)))
+}
+
+/// The path setting `key` names: not its value for a deleted path (No Output), also where a
+/// session file has a path of that name.
+fn names_path<'a>(s: &'a Session, key: &str, deleted: Option<&str>) -> Option<&'a str> {
+    soundcraft_mix::path_setting(s, key).filter(|path| deleted.is_none_or(|word| !path.eq_ignore_ascii_case(word)))
 }

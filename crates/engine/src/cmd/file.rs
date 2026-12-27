@@ -100,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preview Audio File",
             [],
             None,
-            "{path, at?, download?: true (false leaves a file kept online, as in OneDrive or iCloud, alone)} — plays an audio file that is not in the session, from second `at` of it on, without importing it; playback, `file.preview_stop` or another preview ends it",
+            "{path, at?, download?: true (false leaves a file kept online, as in OneDrive or iCloud, alone)} — plays an audio file that is not in the session, from second `at` of it on, without importing it, on the Audition Path (`setup.audition_path`); playback, `file.preview_stop` or another preview ends it. Replies {path, sent, audible}: with the Audition Path set to No Output a sent preview is not heard (audible false, reason audition_path_none, message)",
             always,
             preview_audio
         ),

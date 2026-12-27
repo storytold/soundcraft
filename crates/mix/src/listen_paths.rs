@@ -16,8 +16,9 @@ use std::ops::Bound;
 /// path.
 pub const AUDITION_PATH_KEY: &str = "io.audition_path";
 
-/// The Audition Path setting that sends previews nowhere: No Output. No output path can be called
-/// that (`setup.io` refuses the built-in route words as names), so it names none.
+/// The Audition Path setting that sends previews nowhere: No Output. `setup.io` refuses the
+/// built-in route words as path names; a path of that name in a session file is never what the
+/// setting names.
 pub const AUDITION_NONE: &str = "none";
 
 /// Whether the Audition Path is No Output: previews are not heard.

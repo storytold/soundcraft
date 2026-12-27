@@ -331,6 +331,15 @@ impl PreviewOut {
                 }
             }
         }
+        // A preview heard nowhere (No Output) has nowhere to jump from: it takes a path as soon as
+        // one is chosen.
+        if !fresh && self.target.width == 0 && aim.target.width > 0 {
+            fresh = true;
+            self.target = aim.target;
+            for tail in &mut self.tails {
+                tail.here = tail.target == self.target;
+            }
+        }
         let gain = f32::from_bits(ring.gain.load(Ordering::Relaxed)) * if self.target.main { aim.main_gain } else { 1.0 };
         if fresh {
             // A new preview starts at its own level, wherever the last one was.
@@ -375,7 +384,9 @@ impl PreviewOut {
     /// The preview breaks off here: its last frame dies away where it played. Nothing new breaks
     /// off when nothing played since: what dies away stays where it is.
     fn release(&mut self) {
-        if self.last == [0.0; 2] {
+        // Nothing died away of one heard nowhere: it takes no slot from one heard somewhere.
+        if self.last == [0.0; 2] || self.target.width == 0 {
+            self.last = [0.0; 2];
             return;
         }
         let last = std::mem::take(&mut self.last);
