@@ -18,7 +18,7 @@ pub enum Target {
     /// Clips moving together, or copied with `copy`; the fields follow the earliest. A drag places the clip `anchor`,
     /// the one it took, and the others keep their distance from it. A MIDI clip fits the tempo where it lands, so an End
     /// typed in sets the Start that makes the clip end there at its length by then. `first` is the earliest movable clip
-    /// when the dialog opened: the preview looks only it up, instead of searching every clip each redraw.
+    /// as [`Spot::refresh`] last read it: the preview looks only it up, instead of searching every clip each redraw.
     Clips { clips: Vec<ClipId>, first: ClipId, track: Option<TrackId>, copy: bool, anchor: Option<ClipId> },
     /// The edge of a clip the Trim tool took.
     Trim { clip: ClipId, start: bool },
@@ -42,13 +42,15 @@ pub struct Spot {
     format: TimeFormat,
     text: [String; 3],
     fresh: bool,
+    /// The session revision [`Spot::refresh`] last read.
+    seen: Option<u64>,
 }
 
 const FIELDS: [&str; 3] = ["Start", "Sync Point", "End"];
 
 impl Spot {
     fn new(s: &Session, target: Target, start: Samples, len: Samples, sync: Samples, stamp: Option<Samples>) -> Spot {
-        Spot { target, start, len, sync, stamp, format: s.edit.main_counter, text: Default::default(), fresh: true }
+        Spot { target, start, len, sync, stamp, format: s.edit.main_counter, text: Default::default(), fresh: true, seen: None }
     }
 
     /// Clicked or dragged clips, moved `delta` so far.
@@ -63,6 +65,20 @@ impl Spot {
             c.sync_point,
             stamp,
         ))
+    }
+
+    /// Once the session is at another `revision`, takes the earliest movable clip again, with its length, Sync Point and
+    /// time stamp: a script can move, trim, lock or delete clips while the dialog is open. Start stays as asked for.
+    pub(crate) fn refresh(&mut self, s: &Session, revision: u64) {
+        if self.seen.replace(revision) == Some(revision) {
+            return;
+        }
+        if let Target::Clips { clips, first, .. } = &mut self.target
+            && let Some(c) = first_movable(s, clips)
+        {
+            *first = c.id;
+            (self.len, self.sync, self.stamp) = (c.length, c.sync_point, stamp_of(s, c));
+        }
     }
 
     /// Whether OK copies the clips instead of moving them.
@@ -368,6 +384,46 @@ mod tests {
             assert_eq!(spot.value(s, 2), actual.end, "{how}: displayed End agrees with the drop");
             assert_eq!(spot.duration_at(s), (actual.start, actual.len()), "{how}: displayed Duration agrees with the drop");
             assert!(actual.len() > 2 * sec);
+        }
+    }
+
+    #[test]
+    fn an_open_spot_follows_the_clip_that_becomes_earliest() {
+        let demo = soundcraft_engine::demo::demo_engine();
+        let sec = demo.session().sample_rate.as_f64() as Samples;
+        for (audio, change) in [(false, "clip.edit_lock"), (true, "clip.edit_lock"), (false, "edit.move_clips"), (true, "edit.move_clips")] {
+            let mut e = Engine::new(Session::new("Spot", demo.session().sample_rate));
+            e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+            e.execute("event.tempo", &json!({"bpm": 60, "at": 8 * sec})).unwrap();
+            let mut midi = |at: Samples, len: Samples| {
+                ClipId(e.execute("midi.new_clip", &json!({"track": "Keys", "start": at, "length": len})).unwrap()["clip"].as_u64().unwrap())
+            };
+            let a = midi(0, 2 * sec);
+            let b = if audio {
+                let s = e.session_mut();
+                s.sources = demo.session().sources.clone();
+                let mut take = demo.session().track_by_name("Kick").unwrap().clips()[0].clone();
+                (take.id, take.start, take.length) = (s.new_clip_id(), 4 * sec, 3 * sec);
+                let id = take.id;
+                let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Take"));
+                s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(take);
+                id
+            } else {
+                midi(4 * sec, 3 * sec)
+            };
+            let mut spot = Spot::clips(e.session(), vec![a, b], None, 0).unwrap();
+            spot.refresh(e.session(), e.revision);
+            let params = if change == "edit.move_clips" { json!({"clips": [a.0], "by": 10 * sec}) } else { json!({"clips": [a.0]}) };
+            e.execute(change, &params).unwrap();
+            let s = e.session();
+            spot.refresh(s, e.revision);
+            spot.set(s, 0, 8 * sec);
+            let (command, params) = spot.command(s).unwrap();
+            let mut dropped = Engine::new(s.clone());
+            dropped.execute(&command, &params).unwrap();
+            let actual = dropped.session().find_clip(b).unwrap().1.range();
+            assert_eq!(spot.value(s, 2), actual.end, "{change}, audio={audio}: displayed End agrees with the drop");
+            assert_eq!(spot.duration_at(s), (actual.start, actual.len()), "{change}, audio={audio}: displayed Duration agrees with the drop");
         }
     }
 
