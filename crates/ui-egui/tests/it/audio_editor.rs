@@ -200,7 +200,7 @@ fn the_wheel_zooms_both_ways_and_tab_goes_to_the_attacks() {
 #[test]
 fn aligning_keeps_the_window_on_what_the_clip_became() {
     let (mut h, _) = harness();
-    assert!(h.query_by_role_and_label(Role::Button, "Align to the Grid").is_some());
+    assert!(h.query_by_role_and_label(Role::Button, "Quantize by Dividing").is_some());
     h.state_mut().run("ui.audio_editor", json!({"do": "align"})).unwrap();
     h.run_steps(4);
     let s = h.state().engine.session();
@@ -210,4 +210,63 @@ fn aligning_keeps_the_window_on_what_the_clip_became() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     h.run_steps(4);
     assert_eq!(h.state().engine.session().tracks[0].clips().len(), 1);
+}
+
+#[test]
+fn an_attack_is_dragged_elsewhere_and_the_others_stay() {
+    let (mut h, id) = harness();
+    let attacks = |h: &mut Harness<'_, SoundApp>| {
+        for _ in 0..200 {
+            if state(h)["attacks"] == 8 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.run_steps(1);
+        }
+        panic!("no attacks");
+    };
+    attacks(&mut h);
+    let sound = |h: &Harness<'_, SoundApp>| {
+        let s = h.state().engine.session();
+        soundcraft_mix::render_clips(s, s.tracks[0].id, soundcraft_time::Range::new(0, 4 * RATE as i64)).swap_remove(0)
+    };
+    // The first loud sample from a time on.
+    let next =
+        |sound: &[f32], from: f64| (from * RATE as f64) as usize + sound[(from * RATE as f64) as usize..].iter().position(|x| x.abs() > 0.1).unwrap();
+    let before = sound(&h);
+    h.key_press(Key::Num3);
+    h.run_steps(2);
+    // The second hit is 1,400 samples late: dragged onto its beat with the grid on.
+    h.state_mut().run("ui.audio_editor", json!({"grid": true})).unwrap();
+    let (a, b) = (place(&mut h, 0.5 + 1400.0 / 48_000.0, 0.5), place(&mut h, 0.505, 0.5));
+    drag(&mut h, a, b);
+    h.run_steps(3);
+    let after = sound(&h);
+    assert_eq!(clip(&h, id).length, 4 * RATE as i64);
+    assert!(next(&after, 0.4).abs_diff(24_000) < 200, "{}", next(&after, 0.4));
+    assert!(after[48_000..] == before[48_000..], "what is past the next attack is untouched");
+    assert_eq!(state(&mut h)["points"], 2, "the one moved and the next; the first is at the start");
+    // The rest at once, then back to how it was played.
+    h.state_mut().run("ui.audio_editor", json!({"do": "stretch"})).unwrap();
+    h.run_steps(3);
+    let all = sound(&h);
+    for n in 1..8 {
+        let at = next(&all, f64::from(n) * 0.5 - 0.1);
+        assert!(at.abs_diff(n as usize * 24_000) < 200, "hit {n} at {at}");
+    }
+    assert_eq!(h.state().engine.session().tracks[0].clips().len(), 1);
+    // Alt+click lets one go.
+    let points = state(&mut h)["points"].as_u64().unwrap();
+    let third = place(&mut h, 1.5, 0.5);
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.hover_at(third);
+    h.run_steps(2);
+    button(&mut h, third, true, Modifiers::ALT);
+    button(&mut h, third, false, Modifiers::ALT);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!(state(&mut h)["points"].as_u64().unwrap(), points - 1);
+    h.get_by_role_and_label(Role::Button, "Remove Warp").click();
+    h.run_steps(3);
+    assert!(sound(&h) == before, "the clip plays as it was recorded");
 }

@@ -827,6 +827,19 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Polarity" => "Polarité",
         "Alignment" => "Calage",
+        "Warp" => "Warp",
+        "Quantize by Stretching" => "Quantifier par étirement",
+        "Quantize by Dividing" => "Quantifier par découpe",
+        "Swing (%)" => "Swing (%)",
+        "Attacks put on the grid by stretching: {n}" => "Attaques calées sur la grille par étirement : {n}",
+        "Remove the Warp Point" => "Supprimer le point de warp",
+        "Warp: drag an attack or any place elsewhere in time; Alt+click lets it go (3)" => {
+            "Warp : glissez une attaque, ou tout autre endroit, pour la déplacer dans le temps ; Alt+clic la libère (3)"
+        }
+        "Puts the attacks on the grid and stretches the sound between them; the clip stays whole" => {
+            "Cale les attaques sur la grille et étire le son entre elles ; le clip reste entier"
+        }
+        "Gives the clip its recorded timing back" => "Rend au clip son placement d'origine",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",

@@ -102,7 +102,7 @@ fn open(e: &Engine, p: &Value, id: &str) -> Result<Edited> {
     Ok(Edited { track: sound.track, clip: c, sound: sound.channels, from: from.min(to), to: from.max(to), join })
 }
 
-fn bare(why: &str) -> String {
+pub(super) fn bare(why: &str) -> String {
     why.strip_prefix("bad parameters for `ui.spectral`: ").unwrap_or(why).to_owned()
 }
 

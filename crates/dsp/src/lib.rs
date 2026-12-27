@@ -27,6 +27,7 @@ pub mod spectral;
 pub mod spectrum;
 mod util;
 pub mod view;
+pub mod warp;
 
 pub use offline::FadeShape;
 pub use osc::Waveform;

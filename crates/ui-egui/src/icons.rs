@@ -209,6 +209,15 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x, y), p(r, x + 0.54, y + 0.16)), 1.0, c);
             }
         }
+        "warp" => {
+            for (x, top) in [(0.2, 0.2), (0.8, 0.2)] {
+                painter.line_segment([p(r, x, top), p(r, x, 0.8)], s);
+            }
+            painter.line_segment([p(r, 0.3, 0.5), p(r, 0.7, 0.5)], s);
+            for (a, d) in [(0.28, 1.0), (0.72, -1.0)] {
+                painter.add(Shape::convex_polygon(vec![p(r, a, 0.5), p(r, a + 0.14 * d, 0.38), p(r, a + 0.14 * d, 0.62)], c, Stroke::NONE));
+            }
+        }
         "volume_line" => {
             painter.add(Shape::line(vec![p(r, 0.1, 0.7), p(r, 0.36, 0.3), p(r, 0.64, 0.62), p(r, 0.9, 0.24)], s));
             for (x, y) in [(0.36, 0.3), (0.64, 0.62)] {

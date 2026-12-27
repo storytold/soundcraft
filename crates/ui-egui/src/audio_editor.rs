@@ -8,6 +8,7 @@ pub(crate) mod window;
 use crate::SoundApp;
 use crate::localization::text;
 use serde_json::{Value, json};
+use soundcraft_engine::cmd::warp::{Warp, warp_of};
 use soundcraft_model::{Clip, ClipContent, ClipId, FadeShape, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::mpsc;
@@ -18,6 +19,8 @@ pub(crate) enum Tool {
     Select,
     /// Points on the clip's gain line.
     Volume,
+    /// Attacks and other places are dragged elsewhere in time.
+    Warp,
 }
 
 /// What the attacks shown were found in: the sound the clip plays, and how sensitively.
@@ -26,7 +29,7 @@ type Heard = (Option<SourceId>, Samples, Samples, u32);
 #[derive(Default)]
 struct Attacks {
     of: Option<Heard>,
-    /// From the start of the clip.
+    /// In the clip's sound before any warp, from its start.
     at: Vec<Samples>,
     finding: Option<(Heard, mpsc::Receiver<Vec<Samples>>)>,
 }
@@ -49,9 +52,13 @@ pub struct AudioEditor {
     to_zero: bool,
     drag: Option<pointer::Drag>,
     attacks: Attacks,
+    /// The clip shown with its warp points, and the engine's revision they are of.
+    warp: Option<Warp>,
+    seen: Option<(u64, ClipId)>,
     show_attacks: bool,
     sensitivity: f64,
     strength: f64,
+    swing: f64,
     gain: f64,
     silence: f64,
     shape: FadeShape,
@@ -74,13 +81,27 @@ impl Default for AudioEditor {
             to_zero: true,
             drag: None,
             attacks: Attacks::default(),
+            warp: None,
+            seen: None,
             show_attacks: true,
             sensitivity: 50.0,
             strength: 100.0,
+            swing: 0.0,
             gain: -6.0,
             silence: 0.5,
             shape: FadeShape::Linear,
             said: None,
+        }
+    }
+}
+
+impl AudioEditor {
+    /// Where the attacks are in the clip as it plays, from its start.
+    fn attacks_now(&self) -> Vec<Samples> {
+        let at = self.attacks.at.iter();
+        match &self.warp {
+            Some(w) if !w.is_plain() => at.map(|at| w.plays_at(*at)).collect(),
+            _ => at.copied().collect(),
         }
     }
 }
@@ -259,10 +280,68 @@ impl SoundApp {
         }
     }
 
+    /// Keeps the warp points of the clip shown.
+    fn follow_warp(&mut self, clip: ClipId) {
+        let now = Some((self.engine.revision, clip));
+        if self.audio_editor.seen != now {
+            self.audio_editor.warp = warp_of(self.engine.session(), clip);
+            self.audio_editor.seen = now;
+        }
+    }
+
+    /// Puts what plays at `from` in the clip at `to`. The attacks beside it stay where they are.
+    fn move_sound(&mut self, clip: ClipId, from: Samples, to: Samples) {
+        let ed = &self.audio_editor;
+        let Some(w) = &ed.warp else { return };
+        let source = ed.attacks.at.iter().copied().find(|at| w.plays_at(*at) == from).unwrap_or_else(|| w.comes_from(from));
+        let source = w.points.iter().find(|p| p.1 == from).map_or(source, |p| p.0);
+        let mut points: Vec<_> = w.points.iter().copied().filter(|p| p.0 != source).collect();
+        let held = |at: Samples| w.points.iter().any(|p| p.0 == at);
+        let before = ed.attacks.at.iter().copied().rfind(|at| *at < source);
+        let after = ed.attacks.at.iter().copied().find(|at| *at > source);
+        // Unless a point nearer than the attack holds the sound there already.
+        let nearer = |a: Samples, b: Samples| w.points.iter().any(|p| p.0 > a && p.0 < b);
+        for at in [before.filter(|a| !nearer(*a, source)), after.filter(|a| !nearer(source, *a))].into_iter().flatten().filter(|at| !held(*at)) {
+            points.push((at, w.plays_at(at)));
+        }
+        points.push((source, to));
+        self.set_warp(clip, points);
+    }
+
+    fn set_warp(&mut self, clip: ClipId, points: Vec<(Samples, Samples)>) {
+        let done = self.run("clip.warp", json!({"clip": clip.0, "points": points}));
+        self.tell_audio(done);
+    }
+
+    /// Lets go of the warp point at `at` in the clip.
+    fn free_sound(&mut self, clip: ClipId, at: Samples) {
+        let Some(w) = &self.audio_editor.warp else { return };
+        let points = w.points.iter().copied().filter(|p| p.1 != at).collect();
+        self.set_warp(clip, points);
+    }
+
+    /// Puts the attacks on the grid by stretching what is between them.
+    fn stretch_to_grid(&mut self) {
+        let Some((_, clip)) = self.edited_clip() else { return };
+        let ed = &self.audio_editor;
+        let p = json!({"clips": [clip.id.0], "sensitivity": ed.sensitivity / 100.0, "strength": ed.strength, "swing": ed.swing});
+        let done = self.run("clip.warp_to_grid", p);
+        if let Some(done) = self.tell_audio(done) {
+            self.audio_editor.said = Some(crate::localized_format!("Attacks put on the grid by stretching: {n}", n = done["moved"]));
+        }
+    }
+
+    fn remove_warp(&mut self) {
+        let Some((_, clip)) = self.edited_clip() else { return };
+        let done = self.run("clip.remove_warp", json!({"clips": [clip.id.0]}));
+        self.tell_audio(done);
+    }
+
     /// Keeps the attacks of the clip shown, looking for them off the UI thread. True while it does.
-    fn follow_attacks(&mut self, ctx: &egui::Context, track: TrackId, clip: &Clip) -> bool {
+    fn follow_attacks(&mut self, ctx: &egui::Context, clip: &Clip) -> bool {
         let sensitivity = self.audio_editor.sensitivity;
-        let key = (clip.source(), clip.source_offset(), clip.length, sensitivity.round() as u32);
+        let original = self.audio_editor.warp.as_ref().map_or(clip, |w| &w.original);
+        let key = (original.source(), original.source_offset(), original.length, sensitivity.round() as u32);
         let a = &mut self.audio_editor.attacks;
         if let Some((of, answer)) = &a.finding {
             match answer.try_recv() {
@@ -275,10 +354,10 @@ impl SoundApp {
             return a.finding.is_some();
         }
         let (tx, rx) = mpsc::channel();
-        let (session, again, clip) = (self.engine.session_arc(), ctx.clone(), clip.clone());
+        let (session, again, clip) = (self.engine.session_arc(), ctx.clone(), clip.id);
         let find = move || {
-            let found = soundcraft_engine::cmd::beats::attacks_in(&session, track, &clip, sensitivity / 100.0).unwrap_or_default();
-            let _ = tx.send(found.into_iter().map(|at| at - clip.start).collect());
+            let found = soundcraft_engine::cmd::warp::attacks_of(&session, clip, sensitivity / 100.0).unwrap_or_default();
+            let _ = tx.send(found);
             again.request_repaint();
         };
         if std::thread::Builder::new().name("attacks".into()).spawn(find).is_ok() {
@@ -291,7 +370,7 @@ impl SoundApp {
     fn step_attack(&mut self, back: bool) {
         let Some((track, clip)) = self.edited_clip() else { return };
         let now = self.selected_sound(track, &clip).map_or(clip.start, |s| s.0) - clip.start;
-        let at = &self.audio_editor.attacks.at;
+        let at = self.audio_editor.attacks_now();
         let next = if back {
             at.iter().rev().find(|a| **a < now).copied().or(Some(0))
         } else {
@@ -315,7 +394,7 @@ impl SoundApp {
 }
 
 /// `ui.audio_editor`: `{clip?, close?: true, view?: [from, to] (session positions), height?: the waveform's zoom, tool?: select |
-/// volume, grid?: bool, zero?: bool, do?: cut | copy | paste | mix | delete | silence | align}` opens the editor on a clip
+/// volume | warp, grid?: bool, zero?: bool, do?: cut | copy | paste | mix | delete | silence | align | stretch | unwarp}` opens the editor on a clip
 /// (default: the selected one, unless one is open) and works in it. Returns `{clip, view, height, selection, attacks, said}`.
 pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if p.get("close").and_then(Value::as_bool) == Some(true) {
@@ -337,7 +416,8 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         None => app.audio_editor.tool,
         Some("select") => Tool::Select,
         Some("volume") => Tool::Volume,
-        Some(_) => return Err("`tool` must be select or volume".into()),
+        Some("warp") => Tool::Warp,
+        Some(_) => return Err("`tool` must be select, volume or warp".into()),
     };
     for (key, on) in [("grid", &mut app.audio_editor.to_grid), ("zero", &mut app.audio_editor.to_zero)] {
         *on = p.get(key).and_then(Value::as_bool).unwrap_or(*on);
@@ -351,15 +431,18 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         Some("delete") => app.cut_sound(false),
         Some("silence") => drop(app.edit_sound("clip.audio_process", false, json!({"process": "silence"}))),
         Some("align") => app.align_sound(),
-        Some(_) => return Err("`do` must be cut, copy, paste, mix, delete, silence or align".into()),
+        Some("stretch") => app.stretch_to_grid(),
+        Some("unwarp") => app.remove_warp(),
+        Some(_) => return Err("`do` must be cut, copy, paste, mix, delete, silence, align, stretch or unwarp".into()),
     }
     let Some((track, clip)) = app.edited_clip() else { return Ok(json!({"clip": null})) };
     let selection = app.selected_sound(track, &clip).map(|(a, b)| [a, b]);
+    app.follow_warp(clip.id);
     let ed = &app.audio_editor;
     let (from, to) = ed.view.shown(&clip);
     Ok(json!({
         "clip": clip.id.0, "view": [from, to], "height": ed.view.height(), "selection": selection,
-        "attacks": ed.attacks.at.len(), "said": ed.said,
+        "attacks": ed.attacks.at.len(), "points": ed.warp.as_ref().map_or(0, |w| w.points.len().saturating_sub(2)), "said": ed.said,
     }))
 }
 

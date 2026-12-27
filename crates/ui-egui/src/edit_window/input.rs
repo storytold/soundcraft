@@ -704,6 +704,11 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ui.close();
         return;
     }
+    if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Quantize by Stretching")).clicked() {
+        let _ = app.run("clip.warp_to_grid", json!({"clips": [c.0]}));
+        ui.close();
+        return;
+    }
     if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Align Beats to Grid")).clicked() {
         let _ = app.run("clip.align_beats", json!({"clips": [c.0]}));
         ui.close();

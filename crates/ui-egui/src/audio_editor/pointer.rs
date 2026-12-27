@@ -5,6 +5,7 @@ use crate::SoundApp;
 use crate::edit_window::{gain_db_at, gain_y};
 use egui::{CursorIcon, PointerButton, Pos2, Rect, Response, Ui, pos2};
 use serde_json::json;
+use soundcraft_engine::cmd::warp::Warp;
 use soundcraft_model::{Clip, Fade, FadeShape, TrackId};
 use soundcraft_time::Samples;
 
@@ -15,12 +16,16 @@ pub(super) enum Drag {
     Select(Samples),
     /// The end of the fade at the clip's start, or at its end, and where it would be now.
     Fade { fade_in: bool, length: Samples },
+    /// What played at `from` in the clip, and where it would be now.
+    Warp { from: Samples, to: Samples },
     /// The gain point that was at `from`, or a new one.
     Point { from: Option<Samples>, at: Samples, db: f32 },
 }
 
 /// How near a handle has to be, in points.
 const NEAR: f32 = 8.0;
+/// How near an attack or a warp point has to be to be taken hold of.
+const REACH: f32 = 12.0;
 
 /// Where the handles of the fades are: at the top, where each ends.
 pub(super) fn fade_handles(app: &SoundApp, clip: &Clip, r: Rect) -> [Pos2; 2] {
@@ -57,6 +62,36 @@ fn point_at(app: &SoundApp, clip: &Clip, r: Rect, p: Pos2) -> Option<Samples> {
     inside.map(|p| (near(p), p.0)).filter(|n| n.0 <= NEAR).min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| clip.start + n.1)
 }
 
+/// The warp point or the attack under `p`, else what is right there, from the clip's start; and whether it is a warp point.
+fn place_at(app: &SoundApp, clip: &Clip, r: Rect, p: Pos2) -> (Samples, bool) {
+    let ed = &app.audio_editor;
+    let near = |at: Samples| (ed.view.x(clip, r, clip.start + at) - p.x).abs();
+    let nearest = |places: Vec<Samples>| places.into_iter().filter(|at| near(*at) <= REACH).min_by(|a, b| near(*a).total_cmp(&near(*b)));
+    let points = ed.warp.as_ref().map_or(Vec::new(), inner_points);
+    if let Some(at) = nearest(points) {
+        return (at, true);
+    }
+    let there = ed.view.at(clip, r, p.x) - clip.start;
+    (nearest(ed.attacks_now()).unwrap_or(there.clamp(1, (clip.length - 1).max(1))), false)
+}
+
+/// Where the warp points are in the clip, without its ends.
+pub(super) fn inner_points(w: &Warp) -> Vec<Samples> {
+    w.points.get(1..w.points.len().saturating_sub(1)).unwrap_or_default().iter().map(|p| p.1).collect()
+}
+
+/// How far what is at `from` can go: to what holds the sound on both sides of it, attacks included.
+fn room(app: &SoundApp, clip: &Clip, from: Samples) -> (Samples, Samples) {
+    let ed = &app.audio_editor;
+    let mut held = ed.warp.as_ref().map_or(Vec::new(), inner_points);
+    held.extend(ed.attacks_now());
+    held.extend([0, clip.length]);
+    let before = held.iter().copied().filter(|at| *at < from).max().unwrap_or(0);
+    let after = held.iter().copied().filter(|at| *at > from).min().unwrap_or(clip.length);
+    // Neither side squeezed to less than a third.
+    (before + (from - before) / 3 + 1, after - (after - from) / 3 - 1)
+}
+
 fn begin(app: &SoundApp, track: TrackId, clip: &Clip, r: Rect, p: Pos2, extend: bool) -> Drag {
     let [a, b] = fade_handles(app, clip, r);
     if a.distance(p) <= NEAR || b.distance(p) <= NEAR {
@@ -64,6 +99,10 @@ fn begin(app: &SoundApp, track: TrackId, clip: &Clip, r: Rect, p: Pos2, extend: 
         return Drag::Fade { fade_in, length: if fade_in { clip.fade_in.len } else { clip.fade_out.len } };
     }
     let at = app.audio_editor.view.at(clip, r, p.x).clamp(clip.start, clip.end());
+    if app.audio_editor.tool == Tool::Warp {
+        let (from, _) = place_at(app, clip, r, p);
+        return Drag::Warp { from, to: from };
+    }
     if app.audio_editor.tool == Tool::Volume {
         return Drag::Point { from: point_at(app, clip, r, p), at, db: gain_db_at(r, p.y) };
     }
@@ -83,14 +122,13 @@ pub(super) fn handle(app: &mut SoundApp, ui: &Ui, r: Rect, resp: &Response, trac
     }
     if let Some(p) = resp.hover_pos() {
         let on_handle = fade_handles(app, clip, r).iter().any(|h| h.distance(p) <= NEAR);
-        let volume = app.audio_editor.tool == Tool::Volume;
-        ui.set_cursor_icon(if on_handle {
-            CursorIcon::ResizeHorizontal
-        } else if volume {
-            CursorIcon::Crosshair
-        } else {
-            CursorIcon::Text
-        });
+        let icon = match app.audio_editor.tool {
+            _ if on_handle => CursorIcon::ResizeHorizontal,
+            Tool::Warp => CursorIcon::ResizeHorizontal,
+            Tool::Volume => CursorIcon::Crosshair,
+            Tool::Select => CursorIcon::Text,
+        };
+        ui.set_cursor_icon(icon);
     }
     let Some(p) = resp.interact_pointer_pos() else {
         app.audio_editor.drag = None;
@@ -121,6 +159,10 @@ pub(super) fn handle(app: &mut SoundApp, ui: &Ui, r: Rect, resp: &Response, trac
             let at = app.snapped(clip, at, false);
             Drag::Fade { fade_in, length: if fade_in { at - clip.start } else { clip.end() - at } }
         }
+        Drag::Warp { from, .. } => {
+            let (first, last) = room(app, clip, from);
+            Drag::Warp { from, to: (app.snapped(clip, at, false) - clip.start).clamp(first.min(last), last.max(first)) }
+        }
         Drag::Point { from, .. } => Drag::Point { from, at: app.snapped(clip, at, false), db: gain_db_at(r, p.y) },
     };
     app.audio_editor.drag = Some(drag);
@@ -141,6 +183,10 @@ fn land(app: &mut SoundApp, clip: &Clip, drag: Drag, clicked: bool, alt: bool) {
             let shape = if was.len > 0 { was.shape } else { app.audio_editor.shape };
             app.set_fade(clip.id, fade_in, length, shape);
         }
+        // Without a drag, what was clicked is held where it is: what is moved beside it leaves it there.
+        Drag::Warp { from, .. } if clicked && alt => app.free_sound(clip.id, from),
+        Drag::Warp { from, .. } if clicked => app.move_sound(clip.id, from, from),
+        Drag::Warp { from, to } => app.move_sound(clip.id, from, to),
         Drag::Point { from: Some(at), .. } if clicked && alt => remove_point(app, clip, at),
         Drag::Point { from: Some(_), .. } if clicked => {}
         Drag::Point { from, at, db } => {
@@ -208,6 +254,14 @@ pub(super) fn menu(app: &mut SoundApp, resp: &Response, r: Rect, clip: &Clip) {
         if let Some(point) = point_at(app, clip, r, p) {
             if ui.button(text("Remove the Volume Point")).clicked() {
                 remove_point(app, clip, point);
+                ui.close();
+            }
+            ui.separator();
+        }
+        let (place, held) = place_at(app, clip, r, p);
+        if held {
+            if ui.button(text("Remove the Warp Point")).clicked() {
+                app.free_sound(clip.id, place);
                 ui.close();
             }
             ui.separator();

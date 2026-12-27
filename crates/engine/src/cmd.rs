@@ -67,6 +67,7 @@ mod video;
 pub(crate) mod view;
 mod view_more;
 mod vst3;
+pub mod warp;
 mod width_pan;
 mod zoom_toggle;
 
@@ -249,6 +250,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(room_tone::specs());
         v.extend(unmix::specs());
         v.extend(beats::specs());
+        v.extend(warp::specs());
         v.extend(audio_edit::specs());
         v.extend(spectral::specs());
         #[cfg(test)]

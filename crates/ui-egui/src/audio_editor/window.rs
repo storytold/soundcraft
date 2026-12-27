@@ -35,7 +35,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     };
     let title = format!("{}  —  {}", clip.name, text("Audio Editor"));
-    let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1280.0, 760.0]).with_min_inner_size([760.0, 420.0]);
+    let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1280.0, 820.0]).with_min_inner_size([760.0, 420.0]);
     ctx.show_viewport_immediate(viewport(), builder, |ui, class| {
         ui.set_style(ui.ctx().global_style());
         let native = class != egui::ViewportClass::EmbeddedWindow;
@@ -100,7 +100,7 @@ fn keys(app: &mut SoundApp, ui: &Ui, native: bool) {
     if back || take(none, Key::Tab) {
         app.step_attack(back);
     }
-    for (tool, key) in [(Tool::Select, Key::Num1), (Tool::Volume, Key::Num2)] {
+    for (tool, key) in [(Tool::Select, Key::Num1), (Tool::Volume, Key::Num2), (Tool::Warp, Key::Num3)] {
         if take(none, key) {
             app.audio_editor.tool = tool;
         }
@@ -166,6 +166,7 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
     for (tool, icon, tip) in [
         (Tool::Select, "selector", "Select: drag over the sound; Shift changes the selection (1)"),
         (Tool::Volume, "volume_line", "Volume: click to add a point, drag to move it, Alt+click removes it (2)"),
+        (Tool::Warp, "warp", "Warp: drag an attack or any place elsewhere in time; Alt+click lets it go (3)"),
     ] {
         if icon_button(ui, size, icon, app.audio_editor.tool == tool, tip).clicked() {
             app.audio_editor.tool = tool;
@@ -240,6 +241,11 @@ fn process(app: &mut SoundApp, what: &str) {
 }
 
 fn column(app: &mut SoundApp, ui: &mut Ui) {
+    // What the Warp tool is used with comes first then.
+    let warping = app.audio_editor.tool == Tool::Warp;
+    if warping {
+        section(ui, "Alignment", |ui| timing(app, ui));
+    }
     section(ui, "Edit the Sound", |ui| {
         match pair(ui, [("Cut", "Takes the selection out; what follows moves up (Ctrl+X)"), ("Copy", "Copies the selection (Ctrl+C)")]) {
             Some(0) => app.cut_sound(true),
@@ -263,7 +269,9 @@ fn column(app: &mut SoundApp, ui: &mut Ui) {
     });
     section(ui, "Level", |ui| levels(app, ui));
     section(ui, "Fades", |ui| fades(app, ui));
-    section(ui, "Alignment", |ui| timing(app, ui));
+    if !warping {
+        section(ui, "Alignment", |ui| timing(app, ui));
+    }
 }
 
 fn levels(app: &mut SoundApp, ui: &mut Ui) {
@@ -304,7 +312,15 @@ fn timing(app: &mut SoundApp, ui: &mut Ui) {
     crate::widgets::checkbox(ui, &mut app.audio_editor.show_attacks, text("Show the attacks"));
     slider(ui, "Sensitivity (%)", &mut app.audio_editor.sensitivity, 0.0..=100.0, true);
     slider(ui, "Strength (%)", &mut app.audio_editor.strength, 0.0..=100.0, true);
-    if wide(ui, "Align to the Grid", "Divides the clip at its attacks, puts each on the grid and crossfades the parts") {
+    slider(ui, "Swing (%)", &mut app.audio_editor.swing, 0.0..=100.0, true);
+    if wide(ui, "Quantize by Stretching", "Puts the attacks on the grid and stretches the sound between them; the clip stays whole") {
+        app.stretch_to_grid();
+    }
+    let warped = app.audio_editor.warp.as_ref().is_some_and(|w| w.points.len() > 2 || !w.is_plain());
+    if ui.add_enabled_ui(warped, |ui| wide(ui, "Remove Warp", "Gives the clip its recorded timing back")).inner {
+        app.remove_warp();
+    }
+    if wide(ui, "Quantize by Dividing", "Divides the clip at its attacks, puts each on the grid and crossfades the parts") {
         app.align_sound();
     }
     ui.label(egui::RichText::new(text("Tab goes to the next attack")).small());
@@ -385,11 +401,12 @@ fn wave(app: &mut SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
     app.audio_editor.view.place(r.width(), clip);
     let resp = ui.interact(r, ui.scope_id().with("audio-wave"), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, text("Waveform")));
+    app.follow_warp(clip.id);
     pointer::handle(app, ui, r, &resp, track, clip);
     pointer::menu(app, &resp, r, clip);
     let head = app.is_playing().then(|| app.position());
     app.audio_editor.view.follow(head.map(|at| at as f64));
-    let looking = app.audio_editor.show_attacks && app.follow_attacks(ui.ctx(), track, clip);
+    let looking = app.follow_attacks(ui.ctx(), clip);
     bar(app, ui, Rect::from_min_max(pos2(r.min.x, r.max.y + 4.0), pos2(r.max.x, r.max.y + 4.0 + BAR_H - 4.0)), clip);
     let session = app.engine.session_arc();
     let canvas = canvas_session(&session, app, clip);
@@ -423,7 +440,17 @@ fn wave(app: &mut SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
                 painter.hline(r.x_range(), middle - high / 2.0, Stroke::new(1.0, Color32::from_black_alpha(160)));
             }
         }
-        crate::waveform::draw(crate::waveform::Canvas { painter: &painter, s: &canvas, tl: r }, &shown, audio, channels, body, WAVE);
+        let onto = |painter: &egui::Painter, clip: &Clip, body: Rect| {
+            crate::waveform::draw(crate::waveform::Canvas { painter, s: &canvas, tl: r }, clip, audio, channels, body, WAVE);
+        };
+        match app.audio_editor.drag {
+            Some(pointer::Drag::Warp { from, to }) => {
+                for (part, body) in stretched(app, &shown, r, (from, to)) {
+                    onto(&painter.with_clip_rect(body.intersect(r)), &part, body);
+                }
+            }
+            _ => onto(&painter, &shown, body),
+        }
     }
     if !super::is_online(app, clip) {
         painter.text(r.center(), Align2::CENTER_CENTER, text("media offline"), FontId::proportional(14.0), t.text);
@@ -440,17 +467,52 @@ fn wave(app: &mut SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
     }
 }
 
+/// The clip in parts as it will play once what is at `from` is let go at `to`: each with where it goes.
+fn stretched(app: &SoundApp, clip: &Clip, r: Rect, (from, to): (Samples, Samples)) -> Vec<(Clip, Rect)> {
+    let mut held = app.audio_editor.warp.as_ref().map_or(Vec::new(), pointer::inner_points);
+    held.extend(app.audio_editor.attacks_now());
+    let before = held.iter().copied().filter(|at| *at < from).max().unwrap_or(0);
+    let after = held.iter().copied().filter(|at| *at > from).min().unwrap_or(clip.length);
+    let x = |at: Samples| app.audio_editor.view.x(clip, r, clip.start + at);
+    let parts =
+        [((0, before), (0, before)), ((before, from), (before, to)), ((from, after), (to, after)), ((after, clip.length), (after, clip.length))];
+    let kept = parts.into_iter().filter(|(was, now)| was.1 > was.0 && now.1 > now.0);
+    kept.map(|(was, now)| {
+        let mut part = clip.clone();
+        part.trim_end_to(clip.start + was.1);
+        part.trim_start_to(clip.start + was.0);
+        part.start = clip.start + now.0;
+        part.length = now.1 - now.0;
+        part.stretch = clip.stretch * (now.1 - now.0) as f64 / (was.1 - was.0) as f64;
+        (part, Rect::from_min_max(pos2(x(now.0), r.min.y), pos2(x(now.1), r.max.y)))
+    })
+    .collect()
+}
+
 /// Attacks, fades and the gain line, over the waveform.
 fn overlay(app: &SoundApp, painter: &egui::Painter, r: Rect, clip: &Clip) {
     let view = &app.audio_editor.view;
     let x = |at: Samples| view.x(clip, r, at);
     let t = Tokens::current();
     if app.audio_editor.show_attacks {
-        for at in app.audio_editor.attacks.at.iter().map(|at| x(clip.start + at)).filter(|x| r.x_range().contains(*x)) {
+        for at in app.audio_editor.attacks_now().into_iter().map(|at| x(clip.start + at)).filter(|x| r.x_range().contains(*x)) {
             painter.vline(at, r.y_range(), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 190, 70, 90)));
             let tip = vec![pos2(at - 4.0, r.max.y), pos2(at + 4.0, r.max.y), pos2(at, r.max.y - 7.0)];
             painter.add(Shape::convex_polygon(tip, Color32::from_rgb(255, 190, 70), Stroke::NONE));
         }
+    }
+    let warping = app.audio_editor.tool == Tool::Warp;
+    let held = match app.audio_editor.drag {
+        Some(pointer::Drag::Warp { from, to }) => Some((from, to)),
+        _ => None,
+    };
+    let points = app.audio_editor.warp.as_ref().map_or(Vec::new(), pointer::inner_points);
+    let color = Color32::from_rgb(214, 130, 255).gamma_multiply(if warping { 1.0 } else { 0.45 });
+    let shown = points.into_iter().filter(|at| held.is_none_or(|h| h.0 != *at)).chain(held.map(|h| h.1));
+    for at in shown.map(|at| x(clip.start + at)).filter(|x| r.x_range().contains(*x)) {
+        painter.vline(at, r.y_range(), Stroke::new(1.5, color));
+        let grip = vec![pos2(at - 6.0, r.max.y - 9.0), pos2(at, r.max.y - 15.0), pos2(at + 6.0, r.max.y - 9.0), pos2(at, r.max.y - 3.0)];
+        painter.add(Shape::convex_polygon(grip, color, Stroke::NONE));
     }
     let line = Stroke::new(1.5, Color32::from_rgb(240, 240, 245));
     for (fade, fade_in, a, b) in

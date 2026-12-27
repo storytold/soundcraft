@@ -65,7 +65,7 @@ fn audio_clips(e: &Engine, p: &Value) -> Vec<(TrackId, Clip)> {
 }
 
 /// How far each of the attacks at `hits` goes to the grid.
-fn to_grid(hits: &[Samples], strength: f64, line: impl Fn(Samples) -> Samples) -> Vec<Samples> {
+pub(super) fn to_grid(hits: &[Samples], strength: f64, line: impl Fn(Samples) -> Samples) -> Vec<Samples> {
     let mut by: Vec<Samples> = Vec::with_capacity(hits.len());
     let lines: Vec<Samples> = hits.iter().map(|h| line(*h)).collect();
     let mut i = 0;

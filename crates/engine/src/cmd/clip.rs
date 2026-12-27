@@ -297,9 +297,13 @@ fn refuse_covered_clips(s: &soundcraft_model::Session, ids: &[ClipId], ratio: f6
 
 fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
-    let s = e.session_mut();
     let mut n = 0;
     for id in &ids {
+        if super::warp::take_back(e, *id)? {
+            n += 1;
+            continue;
+        }
+        let s = e.session_mut();
         let key = |k: &str| format!("elastic.{}.{k}", id.0);
         let orig = warp_original(s, *id);
         // Without a rendered warp there is only the speed that Elastic Properties sets on a track without Elastic Audio.
@@ -315,9 +319,8 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
                 c.stretch = 1.0;
             }
         }
-        for k in ["src", "off", "len", "stretch", "ratio"] {
-            s.edit.values.remove(&key(k));
-        }
+        let own = key("");
+        s.edit.values.retain(|k, _| !k.starts_with(&own));
     }
     Ok(json!({"restored": n}))
 }
@@ -338,7 +341,7 @@ pub(super) struct WarpOriginal {
 }
 
 impl WarpOriginal {
-    fn put_back(self, c: &mut soundcraft_model::Clip) {
+    pub(super) fn put_back(self, c: &mut soundcraft_model::Clip) {
         c.content = soundcraft_model::ClipContent::Audio { source: self.source, offset: self.offset };
         c.length = self.length;
         c.stretch = self.stretch;
