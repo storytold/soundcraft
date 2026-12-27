@@ -793,13 +793,10 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         (b * 100.0).round() / 100.0
     });
-    let bpm = match on_lines {
-        Some((kept, bpm)) => {
-            beats = kept;
-            bpm
-        }
-        None => bpm,
-    };
+    // The tempo stays that of every hit: the lines are the session's, which the recording may not follow yet.
+    if let Some(kept) = on_lines {
+        beats = kept;
+    }
     let separate = bool_or(p, "separate", false);
     let set_tempo = bool_or(p, "set_tempo", false);
     let s = e.session_mut();
@@ -819,10 +816,10 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"beats": shown, "count": beats.len(), "bpm": bpm, "separated": separated}))
 }
 
-/// Of the sorted `hits`, the one nearest each line of the note value `grid` along the session's tempo, and the tempo
-/// they are played at. A hit further from its line than a fifth of the way to the next belongs to a finer
-/// subdivision (a sixteenth is a quarter of the way between beats) and is left out. The lines tell how many beats lie between two hits, so the tempo is not guessed.
-fn nearest_to_lines(s: &Session, grid: GridValue, hits: &[Samples]) -> (Vec<Samples>, Option<f64>) {
+/// Of the sorted `hits`, the one nearest each line of the note value `grid` along the session's tempo. A hit further from
+/// its line than a fifth of the way to the next belongs to a finer subdivision (a sixteenth is a quarter of the way
+/// between beats) and is left out.
+fn nearest_to_lines(s: &Session, grid: GridValue, hits: &[Samples]) -> Vec<Samples> {
     let (sr, map, rate) = (s.sample_rate, &s.tempo, s.frame_rate);
     let mut kept: Vec<(Samples, Samples)> = Vec::new();
     for &hit in hits {
@@ -840,17 +837,7 @@ fn nearest_to_lines(s: &Session, grid: GridValue, hits: &[Samples]) -> (Vec<Samp
             _ => kept.push((line, hit)),
         }
     }
-    let tick = |line| map.samples_to_ticks(line, sr) as f64 / TICKS_PER_QUARTER as f64;
-    let mut tempos: Vec<f64> = kept
-        .windows(2)
-        .filter_map(|w| match w {
-            [(line, hit), (next_line, next)] if next > hit => Some((tick(*next_line) - tick(*line)) * 60.0 * sr.as_f64() / (next - hit) as f64),
-            _ => None,
-        })
-        .collect();
-    tempos.sort_by(f64::total_cmp);
-    let bpm = tempos.get(tempos.len() / 2).map(|b| (b * 100.0).round() / 100.0);
-    (kept.into_iter().map(|(_, hit)| hit).collect(), bpm)
+    kept.into_iter().map(|(_, hit)| hit).collect()
 }
 
 /// The span Identify Beat measures and its first tick: the selection, or with only a cursor, from the
@@ -1500,6 +1487,33 @@ mod tests {
         assert_eq!(e.session().track(kick).unwrap().clips().len(), 8);
         for wrong in [json!("1/7"), json!({"seconds": 1.0}), json!(4)] {
             assert!(e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": wrong})).is_err());
+        }
+    }
+
+    /// The subdivision's lines are the session's, so on a recording at another tempo they can't tell its tempo.
+    #[test]
+    fn a_subdivision_leaves_the_tempo_of_a_recording_at_another_one_right() {
+        let mut s = Session::default();
+        s.tempo.set_tempo(0, 120.0).unwrap();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut x = vec![0.0f32; 48_000 * 15];
+        let sixteenth = 48_000.0 * 60.0 / 140.0 / 4.0;
+        for i in 1..138 {
+            let at = (f64::from(i) * sixteenth) as usize;
+            let level = if i % 4 == 0 { 0.9 } else { 0.6 };
+            for k in 0..600 {
+                x[at + k] = level * (1.0 - k as f32 / 600.0) * (k as f32 * 0.9).sin();
+            }
+        }
+        let end = x.len() as i64;
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] };
+        let src = crate::io::add_source(&mut s, "clicks", buf, None, soundcraft_model::FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "clicks", src, 0, 0, end));
+        let mut e = Engine::new(s);
+        for subdivision in ["1/4", "1/8", "1/16"] {
+            let r = e.execute("event.beat_detective", &json!({"tracks": [t.0], "start": 0, "end": end, "subdivision": subdivision})).unwrap();
+            assert!((r["bpm"].as_f64().unwrap() - 140.0).abs() < 2.0, "{subdivision}: {r}");
         }
     }
 
