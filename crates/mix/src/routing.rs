@@ -168,11 +168,6 @@ fn soloed(s: &Session, i: usize, t: &Track, folders: &FolderSolo) -> bool {
     own_or_vca_solo(s, t) || folders.holds(i)
 }
 
-/// A folder whose solo reaches the tracks in it.
-fn solos_folder(t: &Track) -> bool {
-    t.kind == TrackKind::Folder && !t.inactive && t.mixer.solo
-}
-
 /// Whether a soloed folder holds a track, as far as [`FolderSolo::update`] has worked it out.
 #[derive(Clone, Copy)]
 enum Reach {
@@ -183,11 +178,12 @@ enum Reach {
 }
 
 /// The tracks a soloed folder holds, directly or through nested folders, by their index in the
-/// session's tracks: a soloed folder keeps each descendant in the solo path. Worked out once per
-/// block, so no strip searches the session for its folders. The buffers are kept between blocks.
+/// session's tracks: a folder soloed itself or through its VCA keeps each descendant in the solo
+/// path. Worked out once per block, so no strip searches the session for its folders. The buffers
+/// are kept between blocks.
 #[derive(Default)]
 pub(crate) struct FolderSolo {
-    /// Every track's id and index, ordered by id, to find a parent folder.
+    /// Every track's id and index, ordered by id, to find a parent folder or a folder's VCA.
     places: Vec<(TrackId, usize)>,
     reach: Vec<Reach>,
 }
@@ -205,8 +201,8 @@ impl FolderSolo {
     pub(crate) fn update(&mut self, s: &Session) {
         self.places.clear();
         self.reach.clear();
-        // With no folder soloed, none holds a track.
-        if !s.tracks.iter().any(solos_folder) {
+        // With no folder or VCA soloed, no folder is, so none holds a track.
+        if !s.tracks.iter().any(|t| matches!(t.kind, TrackKind::Folder | TrackKind::Vca) && !t.inactive && t.mixer.solo) {
             return;
         }
         self.places.extend(s.tracks.iter().enumerate().map(|(i, t)| (t.id, i)));
@@ -222,11 +218,26 @@ impl FolderSolo {
         matches!(self.reach.get(i), Some(Reach::Known(true)))
     }
 
-    /// Index of the folder that the track at `i` is in.
-    fn parent(&self, s: &Session, i: usize) -> Option<usize> {
-        let id = s.tracks.get(i)?.folder?;
+    /// Index of the track with `id`.
+    fn place(&self, id: TrackId) -> Option<usize> {
         let at = self.places.partition_point(|&(other, _)| other < id);
         self.places.get(at).filter(|&&(found, _)| found == id).map(|&(_, place)| place)
+    }
+
+    /// Index of the folder that the track at `i` is in.
+    fn parent(&self, s: &Session, i: usize) -> Option<usize> {
+        self.place(s.tracks.get(i)?.folder?)
+    }
+
+    /// The track at `i` is a folder whose solo, its own or its VCA's ([`own_or_vca_solo`]), reaches the tracks in it.
+    /// The VCA is found by its id, without searching the session.
+    fn solos_folder(&self, s: &Session, i: usize) -> bool {
+        let Some(t) = s.tracks.get(i).filter(|t| t.kind == TrackKind::Folder && !t.inactive) else { return false };
+        t.mixer.solo
+            || t.mixer
+                .vca
+                .and_then(|vid| s.tracks.get(self.place(TrackId(vid))?))
+                .is_some_and(|v| v.kind == TrackKind::Vca && !v.inactive && v.mixer.solo)
     }
 
     /// Follows the folders above `start` until the answer is known, then gives it to every track
@@ -241,7 +252,7 @@ impl FolderSolo {
                 Some(Reach::Walking) | None => break false,
             }
             let Some(parent) = self.parent(s, i) else { break false };
-            if s.tracks.get(parent).is_some_and(solos_folder) {
+            if self.solos_folder(s, parent) {
                 break true;
             }
             i = parent;
@@ -423,7 +434,7 @@ mod processing_order_tests {
         let mut parent = s.tracks[i].folder;
         for _ in 0..s.tracks.len() {
             let Some(folder) = parent.and_then(|id| s.track(id)) else { return false };
-            if solos_folder(folder) {
+            if folder.kind == TrackKind::Folder && !folder.inactive && own_or_vca_solo(s, folder) {
                 return true;
             }
             parent = folder.folder;
@@ -433,7 +444,8 @@ mod processing_order_tests {
 
     #[test]
     fn folder_solo_matches_following_each_tracks_folders() {
-        // Pseudo-random folder graphs: nesting, cycles, parents that are missing, not folders or inactive.
+        // Pseudo-random folder graphs: nesting, cycles, parents that are missing, not folders or inactive,
+        // and VCAs that are missing, not VCAs or inactive.
         let mut x = 12345u32;
         let mut next = |m: usize| {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -444,10 +456,11 @@ mod processing_order_tests {
         for round in 0..200 {
             let mut s = Session::default();
             let ids: Vec<_> = (0..12)
-                .map(|_| s.add_track([TrackKind::Folder, TrackKind::Folder, TrackKind::Audio][next(3)], ChannelFormat::Stereo, None))
+                .map(|_| s.add_track([TrackKind::Folder, TrackKind::Folder, TrackKind::Audio, TrackKind::Vca][next(4)], ChannelFormat::Stereo, None))
                 .collect();
             for t in &mut s.tracks {
                 t.folder = [None, Some(TrackId(u64::MAX)), Some(ids[next(12)]), Some(ids[next(12)])][next(4)];
+                t.mixer.vca = [None, Some(u64::MAX), Some(ids[next(12)].0), Some(ids[next(12)].0)][next(4)];
                 t.mixer.solo = next(5) == 0;
                 t.inactive = next(6) == 0;
             }

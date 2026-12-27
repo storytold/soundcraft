@@ -2795,3 +2795,18 @@ fn soloing_a_deep_folder_keeps_its_descendant_audible() {
 
     assert!(!solo_mutes(&s, s.track(child).unwrap()));
 }
+
+#[test]
+fn soloing_the_vca_of_a_folder_keeps_the_tracks_in_it_audible() {
+    let (mut s, child) = session_with_dc(0.5, 4800);
+    add_dc_track(&mut s, 0.5, 4800);
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Folder"));
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
+    s.track_mut(child).unwrap().folder = Some(folder);
+    s.track_mut(folder).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().mixer.solo = true;
+
+    assert_eq!(shaded(&s), [false, true, false, false], "child, other, folder, VCA");
+    let out = render_range(&s, Range::new(0, 4800), 512);
+    assert!(out[0][2000].abs() > 0.1, "the folder's track should sound");
+}
