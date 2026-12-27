@@ -799,6 +799,8 @@ pub struct Engine {
     unmixed: Option<cmd::unmix::UnmixedClip>,
     /// What was copied in the Audio Editor.
     pub copied_sound: Option<cmd::audio_edit::CopiedSound>,
+    /// A warped sound, waiting for its `clip.warp`.
+    warped: Option<cmd::warp::Prepared>,
     /// An edited clip, waiting for its `clip.spectral_place`.
     spectral: Option<cmd::spectral::SpectralClip>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
@@ -1025,6 +1027,7 @@ impl Engine {
             unmixed: None,
             spectral: None,
             copied_sound: None,
+            warped: None,
             movie: None,
             live_plugins: None,
             temporary_plugins: true,
@@ -1125,6 +1128,11 @@ impl Engine {
     /// Hands over the parts of a clip, separated off the UI thread: the next `clip.unmix_place` makes tracks of them.
     pub fn offer_unmixed(&mut self, parts: cmd::unmix::UnmixedClip) {
         self.unmixed = Some(parts);
+    }
+
+    /// Hands over a warp made off the UI thread ([`cmd::warp::prepare`]): the next `clip.warp` that asks for the same uses it.
+    pub fn offer_warp(&mut self, warped: cmd::warp::Prepared) {
+        self.warped = Some(warped);
     }
 
     /// Hands over a clip edited in the Spectral Editor: the next `clip.spectral_place` puts it in the session.

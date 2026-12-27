@@ -8,7 +8,7 @@ use super::{CommandSpec, always, bad, clip::warp_original, clip_ids_param, has_s
 use crate::{Engine, Result, cmd, edit};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
-use soundcraft_dsp::warp::{moved, origin, warp};
+use soundcraft_dsp::warp::{Method, moved, origin, warp};
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId};
 use soundcraft_time::{GridValue, Samples};
 
@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Warp",
             [],
             None,
-            "{clip, points: [[source, at], …]} — puts what is `source` samples into the clip's sound, as it was before any warp, `at` samples into the clip, and stretches what is between the points without changing its pitch. The points replace those there were; the clip's ends stay. Points that would stretch the sound more than 4 times are left out → {clip, points}",
+            "{clip, points?: [[source, at], …], method?: rhythmic|monophonic|polyphonic} — puts what is `source` samples into the clip's sound, as it was before any warp, `at` samples into the clip, and stretches what is between the points without changing its pitch. The points replace those there were; the clip's ends stay. Points that would stretch the sound more than 4 times are left out. `method` says how it is stretched: rhythmic for drums, monophonic for one voice or instrument, polyphonic for chords and songs; without it, as the clip is already, or as its track's Elastic Audio says → {clip, points, method}",
             always,
             set
         ),
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize by Stretching",
             [],
             None,
-            "{clips?, sensitivity?: 0.5, strength?: 100 (per cent of the way), swing?: 0 (per cent)} — finds the attacks of audio clips and puts them on the nearest grid lines, stretching the sound between them; the clips stay whole → {clips, moved}",
+            "{clips?, sensitivity?: 0.5, strength?: 100 (per cent of the way), swing?: 0 (per cent), method?} — finds the attacks of audio clips and puts them on the nearest grid lines, stretching the sound between them; the clips stay whole → {clips, moved}",
             has_selection,
             quantize
         ),
@@ -53,6 +53,19 @@ pub struct Warp {
     pub original: Clip,
     /// The points in order, the clip's ends first and last.
     pub points: Vec<Point>,
+    /// How what is between them is stretched.
+    pub method: Method,
+}
+
+/// A warped sound made ahead, off the UI thread, for the next `clip.warp` that asks for just it.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub clip: ClipId,
+    pub points: Vec<Point>,
+    pub method: Method,
+    original: ClipContent,
+    rate: u32,
+    channels: Vec<Vec<f32>>,
 }
 
 impl Warp {
@@ -101,10 +114,33 @@ fn stored(s: &Session, id: ClipId, key: &str) -> Option<Samples> {
     s.edit.values.get(&format!("elastic.{}.{key}", id.0)).map(|v| *v as Samples)
 }
 
+/// How clip `id` is stretched: as was chosen for it, else as its track says.
+fn method_of(s: &Session, track: TrackId, id: ClipId) -> Method {
+    if let Some(chosen) = stored(s, id, "method").and_then(|i| Method::ALL.get(usize::try_from(i).ok()?).copied()) {
+        return chosen;
+    }
+    s.track(track).and_then(|t| track_method(t.elastic.as_deref())).unwrap_or_default()
+}
+
+/// The method an Elastic Audio algorithm of a track stands for.
+pub(super) fn track_method(algorithm: Option<&str>) -> Option<Method> {
+    match algorithm? {
+        "x-form" => Some(Method::Polyphonic),
+        id => Method::from_id(id),
+    }
+}
+
+fn method_param(p: &Value, command: &str) -> Result<Option<Method>> {
+    let Some(id) = p.get("method") else { return Ok(None) };
+    let method = id.as_str().and_then(Method::from_id);
+    method.map(Some).ok_or_else(|| bad(command, "`method` must be rhythmic, monophonic or polyphonic"))
+}
+
 /// Clip `id` with its original sound and its points: just its ends when it isn't warped. `None` when it is no audio clip.
 pub fn warp_of(s: &Session, id: ClipId) -> Option<Warp> {
     let (track, c) = s.find_clip(id).filter(|(_, c)| c.is_audio())?;
-    let plain = || Warp { track, original: c.clone(), points: vec![(0, 0), (c.length, c.length)] };
+    let method = method_of(s, track, id);
+    let plain = || Warp { track, original: c.clone(), points: vec![(0, 0), (c.length, c.length)], method };
     let Some(before) = warp_original(s, id) else { return Some(plain()) };
     let mut original = c.clone();
     before.put_back(&mut original);
@@ -135,7 +171,7 @@ pub fn warp_of(s: &Session, id: ClipId) -> Option<Warp> {
         // Changed since in ways the points don't tell: it is warped from how it sounds now.
         return Some(plain());
     }
-    let whole = Warp { track, original, points };
+    let whole = Warp { track, original, points, method };
     Some(if offset == 0 && c.length == long { whole } else { trimmed(whole, offset, c.length) })
 }
 
@@ -149,7 +185,7 @@ fn trimmed(w: Warp, offset: Samples, length: Samples) -> Warp {
     let mut points = vec![(0, 0)];
     points.extend(inside.map(|p| (p.0 - from, p.1 - offset)));
     points.push((original.length, length));
-    Warp { track: w.track, original, points }
+    Warp { track: w.track, original, points, method: w.method }
 }
 
 /// The session with clip `id` playing its original sound.
@@ -171,15 +207,49 @@ pub fn attacks_of(s: &Session, id: ClipId, sensitivity: f64) -> Result<Vec<Sampl
     Ok(attacks_in(&alone, track, clip, sensitivity)?.into_iter().map(|at| at - clip.start).collect())
 }
 
-/// Has clip `id` play its original sound as `points` place it.
-fn apply(e: &mut Engine, id: ClipId, w: &Warp, points: Vec<Point>, command: &str) -> Result<()> {
+/// The original sound of clip `id` as `points` place it.
+fn make(s: &Session, id: ClipId, w: &Warp, (points, method): (Vec<Point>, Method), command: &str) -> Result<Prepared> {
     let sound = |s: &Session| source_sound(s, id, LONGEST).map_err(|why| bad(command, super::audio_edit::bare(&why.to_string())));
+    let before = sound(&with_original(s, id, w))?;
+    // Between points that didn't move, the clip sounds as it did.
+    let earlier = if w.is_plain() || w.method != method { None } else { Some(sound(s)?.channels) };
+    let was = counts(&w.points);
+    let channels = warp(&before.channels, before.rate, &counts(&points), method, earlier.as_deref().map(|sound| (sound, was.as_slice())));
+    Ok(Prepared { clip: id, points, method, original: w.original.content.clone(), rate: before.rate, channels })
+}
+
+/// What a warp is made ahead for.
+#[derive(Debug, Clone)]
+pub enum Wanted {
+    Points(Vec<Point>),
+    /// The attacks on the grid: sensitivity, strength and swing, 0 to 1.
+    Grid([f64; 3]),
+}
+
+/// Makes the sound for a `clip.warp` that puts clip `id` as `wanted`, which can take seconds; [`Engine::offer_warp`] then hands
+/// it over.
+pub fn prepare(s: &Session, id: ClipId, wanted: Wanted, method: Method) -> Result<Prepared> {
+    const ID: &str = "clip.warp";
+    let w = warp_of(s, id).ok_or_else(|| bad(ID, "select an audio clip"))?;
+    let points = match wanted {
+        Wanted::Points(points) => w.fitting(&points, s.sample_rate.as_f64()),
+        Wanted::Grid(how) => on_grid(s, id, &w, how)?.ok_or_else(|| bad(ID, "no attacks were found; raise the sensitivity"))?,
+    };
+    if points.iter().all(|p| p.0 == p.1) {
+        return Ok(Prepared { clip: id, points, method, original: w.original.content, rate: s.sample_rate.hz(), channels: Vec::new() });
+    }
+    make(s, id, &w, (points, method), ID)
+}
+
+/// Has clip `id` play its original sound as `points` place it.
+fn apply(e: &mut Engine, id: ClipId, w: &Warp, (points, method): (Vec<Point>, Method), command: &str) -> Result<()> {
+    let ready = e.warped.take().filter(|r| r.clip == id && r.points == points && r.method == method && r.original == w.original.content);
     let s = e.session();
     let now = s.find_clip(id).map(|(_, c)| c.clone()).ok_or_else(|| bad(command, "clip not found"))?;
     if now.edit_locked {
         return Err(bad(command, "the clip is locked"));
     }
-    if points == w.points {
+    if points == w.points && method == w.method {
         return Ok(());
     }
     let was = counts(&w.points);
@@ -192,18 +262,14 @@ fn apply(e: &mut Engine, id: ClipId, w: &Warp, points: Vec<Point>, command: &str
     if plain {
         (new.content, new.stretch) = (w.original.content.clone(), w.original.stretch);
     } else {
-        let before = sound(&with_original(s, id, w))?;
-        // Between points that didn't move, the clip sounds as it did.
-        let earlier = if w.is_plain() { None } else { Some(sound(s)?.channels) };
-        let done = warp(&before.channels, before.rate, &counts(&points), earlier.as_deref().map(|sound| (sound, was.as_slice())));
+        let Prepared { rate, channels, .. } = match ready.filter(|r| r.rate == s.sample_rate.hz()) {
+            Some(ready) => ready,
+            None => make(s, id, w, (points.clone(), method), command)?,
+        };
         let folder = crate::io::RenderFolder::for_session(e);
         let ClipContent::Audio { source, offset } = w.original.content else { return Err(bad(command, "select an audio clip")) };
-        let out = crate::io::add_rendered(
-            e.session_mut(),
-            folder.as_ref(),
-            &format!("{}-Warp", now.name),
-            AudioBuffer { sample_rate: before.rate, channels: done },
-        );
+        let out =
+            crate::io::add_rendered(e.session_mut(), folder.as_ref(), &format!("{}-Warp", now.name), AudioBuffer { sample_rate: rate, channels });
         (new.content, new.stretch) = (ClipContent::Audio { source: out, offset: 0 }, 1.0);
         let mut keep = |key: String, value: f64| kept.push((format!("elastic.{}.{key}", id.0), value));
         for (key, value) in [("src", source.0 as f64), ("off", offset as f64), ("len", w.original.length as f64), ("stretch", w.original.stretch)] {
@@ -211,6 +277,7 @@ fn apply(e: &mut Engine, id: ClipId, w: &Warp, points: Vec<Point>, command: &str
         }
         keep("ratio".into(), long as f64 / w.original.length.max(1) as f64);
         keep("out".into(), out.0 as f64);
+        keep("method".into(), Method::ALL.iter().position(|m| *m == method).unwrap_or(0) as f64);
         keep("long".into(), long as f64);
         let inner = points.get(1..points.len() - 1).unwrap_or_default();
         keep("points".into(), inner.len() as f64);
@@ -235,21 +302,24 @@ fn apply(e: &mut Engine, id: ClipId, w: &Warp, points: Vec<Point>, command: &str
 pub(super) fn take_back(e: &mut Engine, id: ClipId) -> Result<bool> {
     let Some(w) = warp_of(e.session(), id).filter(|w| !w.is_plain() && stored(e.session(), id, "out").is_some()) else { return Ok(false) };
     let long = w.original.length;
-    apply(e, id, &w, vec![(0, 0), (long, long)], "clip.remove_warp")?;
+    apply(e, id, &w, (vec![(0, 0), (long, long)], w.method), "clip.remove_warp")?;
     Ok(true)
 }
 
 fn set(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "clip.warp";
     let id = p.get("clip").and_then(Value::as_u64).map(ClipId).ok_or_else(|| bad(ID, "`clip` required"))?;
-    let list = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(ID, "`points` must be a list of [source, at]"))?;
-    let point = |v: &Value| Some((v.get(0)?.as_i64()?, v.get(1)?.as_i64()?));
-    let points: Option<Vec<Point>> = list.iter().map(point).collect();
-    let points = points.ok_or_else(|| bad(ID, "`points` must be a list of [source, at]"))?;
     let w = warp_of(e.session(), id).ok_or_else(|| bad(ID, "select an audio clip"))?;
+    let method = method_param(p, ID)?.unwrap_or(w.method);
+    let point = |v: &Value| Some((v.get(0)?.as_i64()?, v.get(1)?.as_i64()?));
+    let points: Option<Vec<Point>> = match p.get("points") {
+        None => Some(w.points.clone()),
+        Some(list) => list.as_array().and_then(|list| list.iter().map(point).collect()),
+    };
+    let points = points.ok_or_else(|| bad(ID, "`points` must be a list of [source, at]"))?;
     let points = w.fitting(&points, e.session().sample_rate.as_f64());
-    apply(e, id, &w, points.clone(), ID)?;
-    Ok(json!({"clip": id.0, "points": points}))
+    apply(e, id, &w, (points.clone(), method), ID)?;
+    Ok(json!({"clip": id.0, "points": points, "method": method.id()}))
 }
 
 /// The grid line nearest to `at`, every second one later by `swing` thirds of a step.
@@ -271,11 +341,22 @@ fn line(s: &Session, at: Samples, swing: f64) -> Samples {
     around.into_iter().min_by_key(|x| (x - at).abs()).unwrap_or(near)
 }
 
+/// The points that put the attacks of clip `id` on the grid; `None` when it has none.
+fn on_grid(s: &Session, id: ClipId, w: &Warp, [sensitivity, strength, swing]: [f64; 3]) -> Result<Option<Vec<Point>>> {
+    let start = s.find_clip(id).map_or(0, |(_, c)| c.start);
+    let attacks = attacks_of(s, id, sensitivity)?;
+    let now: Vec<Samples> = attacks.iter().map(|at| start + w.plays_at(*at)).collect();
+    let by = to_grid(&now, strength, |at| line(s, at, swing));
+    let points: Vec<Point> = attacks.iter().zip(now.iter().zip(by)).map(|(from, (at, by))| (*from, at + by - start)).collect();
+    Ok((!attacks.is_empty()).then(|| w.fitting(&points, s.sample_rate.as_f64())))
+}
+
 fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "clip.warp_to_grid";
     let number = |key: &str, default: f64| p.get(key).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(default);
     let (sensitivity, strength) = (number("sensitivity", 0.5).clamp(0.0, 1.0), number("strength", 100.0).clamp(0.0, 100.0) / 100.0);
     let swing = number("swing", 0.0).clamp(0.0, 100.0) / 100.0;
+    let method = method_param(p, ID)?;
     let mut seen = std::collections::HashSet::new();
     let s = e.session();
     let free = |id: &ClipId| s.find_clip(*id).is_some_and(|(_, c)| c.is_audio() && !edit::locked(c));
@@ -287,21 +368,18 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut plans = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(w) = warp_of(s, id) else { continue };
-        let start = s.find_clip(id).map_or(0, |(_, c)| c.start);
-        let attacks = attacks_of(s, id, sensitivity)?;
-        let now: Vec<Samples> = attacks.iter().map(|at| start + w.plays_at(*at)).collect();
-        let by = to_grid(&now, strength, |at| line(s, at, swing));
-        let points: Vec<Point> = attacks.iter().zip(now.iter().zip(by)).map(|(from, (at, by))| (*from, at + by - start)).collect();
-        let points = w.fitting(&points, s.sample_rate.as_f64());
-        plans.push((id, w, points, !attacks.is_empty()));
+        if let Some(points) = on_grid(s, id, &w, [sensitivity, strength, swing])? {
+            plans.push((id, w, points));
+        }
     }
-    if !plans.iter().any(|p| p.3) {
+    if plans.is_empty() {
         return Err(bad(ID, "no attacks were found; raise the sensitivity"));
     }
     let (mut moved, mut clips) = (0, Vec::new());
-    for (id, w, points, _) in plans {
+    for (id, w, points) in plans {
         moved += points.len().saturating_sub(2);
-        apply(e, id, &w, points, ID)?;
+        let method = method.unwrap_or(w.method);
+        apply(e, id, &w, (points, method), ID)?;
         clips.push(id.0);
     }
     Ok(json!({"clips": clips, "moved": moved}))
@@ -400,6 +478,30 @@ mod tests {
         e.execute("clip.warp", &json!({"clip": id, "points": []})).unwrap();
         assert_eq!(heard(&e, t), before);
         assert_eq!(clip(&e, id).source(), warp_of(e.session(), ClipId(id)).unwrap().original.source());
+    }
+
+    #[test]
+    fn a_method_is_chosen_for_the_clip_or_by_its_track_and_a_sound_made_ahead_is_used() {
+        let (mut e, t, id) = drums();
+        assert_eq!(warp_of(e.session(), ClipId(id)).unwrap().method, Method::Rhythmic);
+        e.execute("track.elastic", &json!({"tracks": [t.0], "algorithm": "x-form"})).unwrap();
+        assert_eq!(warp_of(e.session(), ClipId(id)).unwrap().method, Method::Polyphonic);
+        let ready = prepare(e.session(), ClipId(id), Wanted::Grid([0.5, 1.0, 0.0]), Method::Monophonic).unwrap();
+        let points = ready.points.clone();
+        // By itself, then with the sound made ahead: the same.
+        e.execute("clip.warp", &json!({"clip": id, "points": points, "method": "monophonic"})).unwrap();
+        let alone = heard(&e, t);
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.offer_warp(ready);
+        let done = e.execute("clip.warp", &json!({"clip": id, "points": points, "method": "monophonic"})).unwrap();
+        assert!(heard(&e, t) == alone && done["method"] == "monophonic");
+        assert_eq!(warp_of(e.session(), ClipId(id)).unwrap().method, Method::Monophonic, "kept with the clip");
+        assert!(hits(&alone).iter().enumerate().all(|(i, at)| (at - i as i64 * 24_000).abs() < 150));
+        // Another method makes the same points sound anew.
+        e.execute("clip.warp", &json!({"clip": id, "method": "polyphonic"})).unwrap();
+        let w = warp_of(e.session(), ClipId(id)).unwrap();
+        assert!(w.method == Method::Polyphonic && w.points == points && heard(&e, t) != alone);
+        assert!(e.execute("clip.warp", &json!({"clip": id, "method": "loud"})).is_err());
     }
 
     #[test]

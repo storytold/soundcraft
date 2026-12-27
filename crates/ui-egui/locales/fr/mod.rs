@@ -840,6 +840,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Cale les attaques sur la grille et étire le son entre elles ; le clip reste entier"
         }
         "Gives the clip its recorded timing back" => "Rend au clip son placement d'origine",
+        "Wait until the stretching under way is done" => "Attendez la fin de l'étirement en cours",
+        "Stretching the sound..." => "Étirement du son en cours...",
+        "Stretching Method" => "Méthode d'étirement",
+        "Rhythmic: drums" => "Rythmique : batterie",
+        "Monophonic: one voice" => "Monophonique : voix",
+        "Polyphonic: chords, songs" => "Polyphonique : morceaux",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",
@@ -4195,6 +4201,7 @@ error_templates! {
     "all of the clip is selected; delete the clip instead" => "tout le clip est sélectionné ; supprimez plutôt le clip",
     "the clip would be too long to edit" => "le clip serait trop long pour être retouché",
     "there is only silence there" => "il n'y a que du silence à cet endroit",
+    "the stretching failed" => "l'étirement a échoué",
     "that insert is empty" => "cet insert est vide",
     "outboard hardware is recorded, not rendered" => "un appareil externe s'enregistre, il ne peut pas être calculé",
     "too much audio to process in one command" => "trop d'audio à traiter en une seule fois",

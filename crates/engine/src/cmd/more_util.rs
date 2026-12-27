@@ -229,8 +229,13 @@ pub(crate) fn render_stretched(
     let mut ch = soundcraft_mix::source_span(&audio, a, n).map_err(|err| bad(cmd, err))?;
     ch.iter_mut().for_each(|v| v.resize(n, 0.0));
     let sr = s.sample_rate;
-    let mut out = soundcraft_dsp::offline::time_stretch(&ch, ratio, sr.as_f64() as f32);
     let want = usize::try_from(out_len).unwrap_or(0);
+    // As the Elastic Audio of the clip's track says.
+    let method = s.find_clip(c.id).and_then(|(t, _)| super::warp::track_method(s.track(t)?.elastic.as_deref()));
+    let mut out = match method {
+        Some(method) => soundcraft_dsp::warp::warp(&ch, sr.hz(), &[(0, 0), (n, want)], method, None),
+        None => soundcraft_dsp::offline::time_stretch(&ch, ratio, sr.as_f64() as f32),
+    };
     for o in &mut out {
         o.resize(want, 0.0);
     }

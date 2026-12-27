@@ -9,6 +9,7 @@ use crate::theme::{Tokens, mono};
 use crate::widgets::{FineSlider, icon_button};
 use egui::{Align2, Color32, FontId, Key, Modifiers, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use serde_json::json;
+use soundcraft_dsp::warp::Method;
 use soundcraft_model::{Clip, ClipContent, FadeShape, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 
@@ -27,6 +28,8 @@ pub(crate) fn has_keys(app: &SoundApp) -> bool {
 }
 
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    // Also when the window was closed meanwhile.
+    app.follow_making(ctx);
     if !app.audio_editor.open {
         return;
     }
@@ -313,10 +316,11 @@ fn timing(app: &mut SoundApp, ui: &mut Ui) {
     slider(ui, "Sensitivity (%)", &mut app.audio_editor.sensitivity, 0.0..=100.0, true);
     slider(ui, "Strength (%)", &mut app.audio_editor.strength, 0.0..=100.0, true);
     slider(ui, "Swing (%)", &mut app.audio_editor.swing, 0.0..=100.0, true);
+    methods(app, ui);
     if wide(ui, "Quantize by Stretching", "Puts the attacks on the grid and stretches the sound between them; the clip stays whole") {
         app.stretch_to_grid();
     }
-    let warped = app.audio_editor.warp.as_ref().is_some_and(|w| w.points.len() > 2 || !w.is_plain());
+    let warped = app.audio_editor.is_warped();
     if ui.add_enabled_ui(warped, |ui| wide(ui, "Remove Warp", "Gives the clip its recorded timing back")).inner {
         app.remove_warp();
     }
@@ -324,6 +328,28 @@ fn timing(app: &mut SoundApp, ui: &mut Ui) {
         app.align_sound();
     }
     ui.label(egui::RichText::new(text("Tab goes to the next attack")).small());
+}
+
+/// How the sound is stretched, by what it is.
+fn methods(app: &mut SoundApp, ui: &mut Ui) {
+    let name = |m: Method| match m {
+        Method::Rhythmic => text("Rhythmic: drums"),
+        Method::Monophonic => text("Monophonic: one voice"),
+        Method::Polyphonic => text("Polyphonic: chords, songs"),
+    };
+    let id = ui.label(text("Stretching Method")).id;
+    let mut method = app.audio_editor.method();
+    let list = egui::ComboBox::from_id_salt("audio-editor-method").width(ui.available_width() - 8.0).selected_text(name(method));
+    let mut chosen = false;
+    let list = list.show_ui(ui, |ui| {
+        for m in Method::ALL {
+            chosen |= ui.selectable_value(&mut method, m, name(m)).clicked();
+        }
+    });
+    list.response.labelled_by(id);
+    if chosen && let Some(clip) = app.audio_editor.clip {
+        app.set_method(clip, method);
+    }
 }
 
 /// What the right-click menu has for the selection.
@@ -360,7 +386,10 @@ fn clock(s: &Session, at: Samples, decimals: usize) -> String {
 
 fn state_line(app: &SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
     let s = app.engine.session();
-    if let Some(said) = &app.audio_editor.said {
+    if app.audio_editor.making.is_some() {
+        ui.spinner();
+        ui.label(text("Stretching the sound..."));
+    } else if let Some(said) = &app.audio_editor.said {
         ui.label(said);
     } else {
         ui.label(text("Wheel: move · Ctrl+wheel: zoom in time · Alt+wheel: waveform height · double-click: select all"));
@@ -443,13 +472,13 @@ fn wave(app: &mut SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
         let onto = |painter: &egui::Painter, clip: &Clip, body: Rect| {
             crate::waveform::draw(crate::waveform::Canvas { painter, s: &canvas, tl: r }, clip, audio, channels, body, WAVE);
         };
-        match app.audio_editor.drag {
-            Some(pointer::Drag::Warp { from, to }) => {
-                for (part, body) in stretched(app, &shown, r, (from, to)) {
+        match app.audio_editor.moving() {
+            Some(places) => {
+                for (part, body) in stretched(app, &shown, r, places) {
                     onto(&painter.with_clip_rect(body.intersect(r)), &part, body);
                 }
             }
-            _ => onto(&painter, &shown, body),
+            None => onto(&painter, &shown, body),
         }
     }
     if !super::is_online(app, clip) {
@@ -462,7 +491,7 @@ fn wave(app: &mut SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
     } else if let Some((a, b)) = app.selected_sound(track, clip).filter(|(a, b)| a == b) {
         painter.vline(x(a.max(b)), r.y_range(), Stroke::new(1.0, Color32::WHITE));
     }
-    if looking {
+    if looking || app.audio_editor.making.is_some() {
         ui.ctx().request_repaint_after_secs(0.1);
     }
 }
@@ -502,10 +531,7 @@ fn overlay(app: &SoundApp, painter: &egui::Painter, r: Rect, clip: &Clip) {
         }
     }
     let warping = app.audio_editor.tool == Tool::Warp;
-    let held = match app.audio_editor.drag {
-        Some(pointer::Drag::Warp { from, to }) => Some((from, to)),
-        _ => None,
-    };
+    let held = app.audio_editor.moving();
     let points = app.audio_editor.warp.as_ref().map_or(Vec::new(), pointer::inner_points);
     let color = Color32::from_rgb(214, 130, 255).gamma_multiply(if warping { 1.0 } else { 0.45 });
     let shown = points.into_iter().filter(|at| held.is_none_or(|h| h.0 != *at)).chain(held.map(|h| h.1));

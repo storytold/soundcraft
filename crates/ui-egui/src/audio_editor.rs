@@ -8,7 +8,8 @@ pub(crate) mod window;
 use crate::SoundApp;
 use crate::localization::text;
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::warp::{Warp, warp_of};
+use soundcraft_dsp::warp::Method;
+use soundcraft_engine::cmd::warp::{Prepared, Wanted, Warp, prepare, warp_of};
 use soundcraft_model::{Clip, ClipContent, ClipId, FadeShape, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::mpsc;
@@ -34,6 +35,15 @@ struct Attacks {
     finding: Option<(Heard, mpsc::Receiver<Vec<Samples>>)>,
 }
 
+/// A warp being made off the UI thread.
+struct Making {
+    answer: mpsc::Receiver<Result<Prepared, String>>,
+    /// What was dragged, and where: shown there until it is done.
+    landing: Option<(Samples, Samples)>,
+    /// Whether it puts the attacks on the grid.
+    grid: bool,
+}
+
 /// How the window is set, and the clip it shows.
 pub struct AudioEditor {
     pub(crate) open: bool,
@@ -55,6 +65,9 @@ pub struct AudioEditor {
     /// The clip shown with its warp points, and the engine's revision they are of.
     warp: Option<Warp>,
     seen: Option<(u64, ClipId)>,
+    making: Option<Making>,
+    /// How a clip not warped yet will be stretched; `None` as its track says.
+    method: Option<Method>,
     show_attacks: bool,
     sensitivity: f64,
     strength: f64,
@@ -83,6 +96,8 @@ impl Default for AudioEditor {
             attacks: Attacks::default(),
             warp: None,
             seen: None,
+            making: None,
+            method: None,
             show_attacks: true,
             sensitivity: 50.0,
             strength: 100.0,
@@ -96,6 +111,24 @@ impl Default for AudioEditor {
 }
 
 impl AudioEditor {
+    /// How the clip shown is stretched, or will be.
+    fn method(&self) -> Method {
+        let own = self.warp.as_ref().map_or(Method::Rhythmic, |w| w.method);
+        if self.is_warped() { own } else { self.method.unwrap_or(own) }
+    }
+
+    fn is_warped(&self) -> bool {
+        self.warp.as_ref().is_some_and(|w| w.points.len() > 2 || !w.is_plain())
+    }
+
+    /// What is held, or was just let go of, and where it goes.
+    fn moving(&self) -> Option<(Samples, Samples)> {
+        match self.drag {
+            Some(pointer::Drag::Warp { from, to }) => Some((from, to)),
+            _ => self.making.as_ref()?.landing,
+        }
+    }
+
     /// Where the attacks are in the clip as it plays, from its start.
     fn attacks_now(&self) -> Vec<Samples> {
         let at = self.attacks.at.iter();
@@ -305,30 +338,85 @@ impl SoundApp {
             points.push((at, w.plays_at(at)));
         }
         points.push((source, to));
-        self.set_warp(clip, points);
+        self.make_warp(clip, Wanted::Points(points), Some((from, to)));
     }
 
-    fn set_warp(&mut self, clip: ClipId, points: Vec<(Samples, Samples)>) {
-        let done = self.run("clip.warp", json!({"clip": clip.0, "points": points}));
-        self.tell_audio(done);
+    /// Begins to make a warp on a thread; [`Self::follow_making`] puts it in the clip.
+    fn make_warp(&mut self, clip: ClipId, wanted: Wanted, landing: Option<(Samples, Samples)>) {
+        if self.audio_editor.making.is_some() {
+            self.audio_editor.said = Some(text("Wait until the stretching under way is done").into());
+            return;
+        }
+        let (tx, answer) = mpsc::channel();
+        let (session, method, grid) = (self.engine.session_arc(), self.audio_editor.method(), matches!(wanted, Wanted::Grid(_)));
+        let make = move || {
+            let _ = tx.send(prepare(&session, clip, wanted, method).map_err(|e| e.to_string()));
+        };
+        match std::thread::Builder::new().name("warp".into()).spawn(make) {
+            Ok(_) => self.audio_editor.making = Some(Making { answer, landing, grid }),
+            Err(why) => self.audio_editor.said = Some(why.to_string()),
+        }
+    }
+
+    /// Puts a warp that is made in its clip: one undo step.
+    fn follow_making(&mut self, ctx: &egui::Context) {
+        if self.audio_editor.session != self.engine.session_serial() {
+            self.audio_editor.making = None;
+        }
+        let Some(making) = &self.audio_editor.making else { return };
+        let ready = match making.answer.try_recv() {
+            Ok(ready) => ready,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after_secs(0.03);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("the stretching failed".to_owned()),
+        };
+        let grid = making.grid;
+        self.audio_editor.making = None;
+        let done = ready.and_then(|ready| {
+            let (clip, points, method) = (ready.clip.0, ready.points.clone(), ready.method.id());
+            self.engine.offer_warp(ready);
+            self.run("clip.warp", json!({"clip": clip, "points": points, "method": method}))
+        });
+        if let Some(done) = self.tell_audio(done).filter(|_| grid) {
+            let n = done["points"].as_array().map_or(0, |p| p.len().saturating_sub(2));
+            self.audio_editor.said = Some(crate::localized_format!("Attacks put on the grid by stretching: {n}", n = n));
+        }
+    }
+
+    /// Chooses how the clip is stretched; a warped one is stretched anew.
+    fn set_method(&mut self, clip: ClipId, method: Method) {
+        let ed = &mut self.audio_editor;
+        ed.method = Some(method);
+        if !ed.is_warped() || ed.method() == method {
+            return;
+        }
+        if ed.making.is_some() {
+            ed.said = Some(text("Wait until the stretching under way is done").into());
+            return;
+        }
+        if let Some(w) = &mut ed.warp {
+            // As it will be: the thread reads the method here, the session's clip keeps its own until then.
+            w.method = method;
+            let points = w.points.clone();
+            self.make_warp(clip, Wanted::Points(points), None);
+        }
     }
 
     /// Lets go of the warp point at `at` in the clip.
     fn free_sound(&mut self, clip: ClipId, at: Samples) {
         let Some(w) = &self.audio_editor.warp else { return };
         let points = w.points.iter().copied().filter(|p| p.1 != at).collect();
-        self.set_warp(clip, points);
+        self.make_warp(clip, Wanted::Points(points), None);
     }
 
     /// Puts the attacks on the grid by stretching what is between them.
     fn stretch_to_grid(&mut self) {
         let Some((_, clip)) = self.edited_clip() else { return };
         let ed = &self.audio_editor;
-        let p = json!({"clips": [clip.id.0], "sensitivity": ed.sensitivity / 100.0, "strength": ed.strength, "swing": ed.swing});
-        let done = self.run("clip.warp_to_grid", p);
-        if let Some(done) = self.tell_audio(done) {
-            self.audio_editor.said = Some(crate::localized_format!("Attacks put on the grid by stretching: {n}", n = done["moved"]));
-        }
+        let how = [ed.sensitivity, ed.strength, ed.swing].map(|x| x / 100.0);
+        self.make_warp(clip.id, Wanted::Grid(how), None);
     }
 
     fn remove_warp(&mut self) {
@@ -394,8 +482,8 @@ impl SoundApp {
 }
 
 /// `ui.audio_editor`: `{clip?, close?: true, view?: [from, to] (session positions), height?: the waveform's zoom, tool?: select |
-/// volume | warp, grid?: bool, zero?: bool, do?: cut | copy | paste | mix | delete | silence | align | stretch | unwarp}` opens the editor on a clip
-/// (default: the selected one, unless one is open) and works in it. Returns `{clip, view, height, selection, attacks, said}`.
+/// volume | warp, grid?: bool, zero?: bool, method?: rhythmic | monophonic | polyphonic, do?: cut | copy | paste | mix | delete | silence | align | stretch | unwarp}` opens the editor on a clip
+/// (default: the selected one, unless one is open) and works in it. Returns `{clip, busy, method, view, height, selection, attacks, said}`.
 pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if p.get("close").and_then(Value::as_bool) == Some(true) {
         app.audio_editor.open = false;
@@ -422,6 +510,13 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     for (key, on) in [("grid", &mut app.audio_editor.to_grid), ("zero", &mut app.audio_editor.to_zero)] {
         *on = p.get(key).and_then(Value::as_bool).unwrap_or(*on);
     }
+    if let Some(method) = p.get("method").and_then(Value::as_str) {
+        let method = Method::from_id(method).ok_or("`method` must be rhythmic, monophonic or polyphonic")?;
+        if let Some((_, clip)) = app.edited_clip() {
+            app.follow_warp(clip.id);
+            app.set_method(clip.id, method);
+        }
+    }
     match p.get("do").and_then(Value::as_str) {
         None => {}
         Some("cut") => app.cut_sound(true),
@@ -441,7 +536,7 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let ed = &app.audio_editor;
     let (from, to) = ed.view.shown(&clip);
     Ok(json!({
-        "clip": clip.id.0, "view": [from, to], "height": ed.view.height(), "selection": selection,
+        "clip": clip.id.0, "busy": ed.making.is_some(), "method": ed.method().id(), "view": [from, to], "height": ed.view.height(), "selection": selection,
         "attacks": ed.attacks.at.len(), "points": ed.warp.as_ref().map_or(0, |w| w.points.len().saturating_sub(2)), "said": ed.said,
     }))
 }

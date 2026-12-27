@@ -87,6 +87,19 @@ fn click(h: &mut Harness<'_, SoundApp>, at: Pos2) {
     h.run_steps(40);
 }
 
+/// Until a warp being made is in the clip.
+fn settle(h: &mut Harness<'_, SoundApp>) {
+    for _ in 0..2000 {
+        h.run_steps(1);
+        if state(h)["busy"] == false {
+            h.run_steps(2);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the warp was never done");
+}
+
 fn near(value: &Value, seconds: f64) -> bool {
     (value.as_f64().unwrap() / RATE as f64 - seconds).abs() < 0.01
 }
@@ -240,7 +253,7 @@ fn an_attack_is_dragged_elsewhere_and_the_others_stay() {
     h.state_mut().run("ui.audio_editor", json!({"grid": true})).unwrap();
     let (a, b) = (place(&mut h, 0.5 + 1400.0 / 48_000.0, 0.5), place(&mut h, 0.505, 0.5));
     drag(&mut h, a, b);
-    h.run_steps(3);
+    settle(&mut h);
     let after = sound(&h);
     assert_eq!(clip(&h, id).length, 4 * RATE as i64);
     assert!(next(&after, 0.4).abs_diff(24_000) < 200, "{}", next(&after, 0.4));
@@ -248,7 +261,7 @@ fn an_attack_is_dragged_elsewhere_and_the_others_stay() {
     assert_eq!(state(&mut h)["points"], 2, "the one moved and the next; the first is at the start");
     // The rest at once, then back to how it was played.
     h.state_mut().run("ui.audio_editor", json!({"do": "stretch"})).unwrap();
-    h.run_steps(3);
+    settle(&mut h);
     let all = sound(&h);
     for n in 1..8 {
         let at = next(&all, f64::from(n) * 0.5 - 0.1);
@@ -264,8 +277,15 @@ fn an_attack_is_dragged_elsewhere_and_the_others_stay() {
     button(&mut h, third, true, Modifiers::ALT);
     button(&mut h, third, false, Modifiers::ALT);
     h.event(Event::ModifiersChanged(Modifiers::NONE));
-    h.run_steps(2);
+    settle(&mut h);
     assert_eq!(state(&mut h)["points"].as_u64().unwrap(), points - 1);
+    // Another method, with the points where they are.
+    let was = sound(&h);
+    h.state_mut().run("ui.audio_editor", json!({"method": "polyphonic"})).unwrap();
+    settle(&mut h);
+    let now = state(&mut h);
+    assert_eq!((now["method"].as_str(), now["points"].as_u64()), (Some("polyphonic"), Some(points - 1)));
+    assert!(sound(&h) != was);
     h.get_by_role_and_label(Role::Button, "Remove Warp").click();
     h.run_steps(3);
     assert!(sound(&h) == before, "the clip plays as it was recorded");
