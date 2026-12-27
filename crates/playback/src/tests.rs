@@ -7104,6 +7104,23 @@ fn a_preview_on_the_main_path_follows_the_master_fader_and_one_elsewhere_does_no
     assert!((heard[2] - 0.5).abs() < 1e-3 && heard[0] == 0.0, "{heard:?}: no master fader on another path");
 }
 
+/// While stopped, the main mix reads a master fader's volume automation where the transport
+/// stands, and a preview on the main path does too.
+#[test]
+fn a_preview_on_the_main_path_follows_the_master_faders_automation_where_the_transport_stands() {
+    use soundcraft_model::{AutoParam, ChannelFormat::Stereo, TrackKind};
+    let (_, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    let master = s.add_track(TrackKind::Master, Stereo, None);
+    let lane = s.track_mut(master).unwrap().lane_mut(&AutoParam::Volume);
+    lane.set_point(0, -20.0);
+    lane.set_point(96_000, -20.0);
+    publish(&mut side, &tx, s);
+    let [l, ..] = heard_on_four(&mut audio, 4096);
+    let expected = soundcraft_dsp::db_to_gain(-20.0) * 0.5;
+    assert!((l - expected).abs() < 1e-3, "{l}: the lane's level, not the fader's 0 dB");
+}
+
 #[test]
 fn a_preview_stays_where_it_began_and_the_next_one_takes_the_new_path() {
     use soundcraft_model::ChannelFormat::Stereo;

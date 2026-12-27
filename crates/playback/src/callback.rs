@@ -1410,10 +1410,11 @@ impl AudioState {
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
         self.fill_session(out, channels);
         // Where a preview that begins now plays, and at what level on the main path: from the
-        // session this fill played, so the two always agree.
+        // session this fill played, so the two always agree. The master faders are read where the
+        // main mix reads them, at the block it renders next (where the transport stands).
         let aim = crate::preview::Aim {
             target: soundcraft_mix::preview_target(&self.session, channels),
-            main_gain: soundcraft_mix::main_fader_gain(&self.session),
+            main_gain: soundcraft_mix::main_fader_gain(&self.session, self.next),
         };
         self.preview.mix(&self.shared.preview, out, channels, aim);
     }

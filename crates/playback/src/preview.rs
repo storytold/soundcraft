@@ -30,6 +30,11 @@ const FADE: f32 = 0.985;
 /// How much of the way to a new level each frame goes: there within some ten milliseconds.
 const GLIDE: f32 = 0.005;
 
+/// How many cut-off previews can die away at once, each where it played. A tail is silent within
+/// some sixteen milliseconds, so more would take that many path changes and new previews in that
+/// time; past it, the quietest one is taken over.
+const TAILS: usize = 4;
+
 /// The most workers at a time, all but one of them waiting for a drive that doesn't answer.
 const WORKERS: usize = 8;
 
@@ -266,21 +271,20 @@ impl Aim {
 pub(crate) struct PreviewOut {
     /// The last frame played.
     last: [f32; 2],
-    /// What dies away of a preview that was cut off.
-    tail: [f32; 2],
+    /// What dies away of previews that were cut off, each where it played. Fixed in number, so
+    /// nothing is allocated on the audio thread.
+    tails: [([f32; 2], PreviewTarget); TAILS],
     /// The level reached: it glides to the one asked for.
     gain: f32,
     /// Where the preview under way plays, taken when it began.
     target: PreviewTarget,
-    /// Where what dies away of the last one plays.
-    tail_target: PreviewTarget,
     /// The preview count ([`PreviewRing::begun`]) `target` was taken for.
     seen: u64,
 }
 
 impl Default for PreviewOut {
     fn default() -> Self {
-        PreviewOut { last: [0.0; 2], tail: [0.0; 2], gain: 1.0, target: PreviewTarget::FRONT, tail_target: PreviewTarget::FRONT, seen: 0 }
+        PreviewOut { last: [0.0; 2], tails: [([0.0; 2], PreviewTarget::FRONT); TAILS], gain: 1.0, target: PreviewTarget::FRONT, seen: 0 }
     }
 }
 
@@ -312,7 +316,7 @@ impl PreviewOut {
             // A new preview starts at its own level, wherever the last one was.
             self.gain = gain;
         }
-        if read == end && self.last == [0.0; 2] && self.tail == [0.0; 2] {
+        if read == end && self.last == [0.0; 2] && self.tails.iter().all(|(tail, _)| *tail == [0.0; 2]) {
             self.gain = gain;
             ring.read.store(read, Ordering::Release);
             return;
@@ -331,15 +335,19 @@ impl PreviewOut {
                 sample = sample.map(|x| audible(x * self.gain));
                 self.last = sample;
             }
-            for tail in &mut self.tail {
-                *tail = if tail.abs() < 1e-5 { 0.0 } else { *tail * FADE };
+            // What dies away where the preview plays goes with it; the rest each on its own.
+            for (tail, target) in &mut self.tails {
+                if *tail == [0.0; 2] {
+                    continue;
+                }
+                *tail = tail.map(|x| if x.abs() < 1e-5 { 0.0 } else { x * FADE });
+                if *target == self.target {
+                    sample = [sample[0] + tail[0], sample[1] + tail[1]];
+                } else {
+                    put(frame, target, *tail);
+                }
             }
-            if self.tail_target == self.target {
-                put(frame, self.target, [sample[0] + self.tail[0], sample[1] + self.tail[1]]);
-            } else {
-                put(frame, self.tail_target, self.tail);
-                put(frame, self.target, sample);
-            }
+            put(frame, &self.target, sample);
         }
         ring.read.store(read, Ordering::Release);
     }
@@ -350,26 +358,32 @@ impl PreviewOut {
         if self.last == [0.0; 2] {
             return;
         }
-        for (tail, last) in self.tail.iter_mut().zip(&mut self.last) {
-            *tail += std::mem::take(last);
+        let last = std::mem::take(&mut self.last);
+        let silent = |tail: &[f32; 2]| *tail == [0.0; 2];
+        // With the one dying away where this one played, else in a silent slot, else over the quietest.
+        let slot = self
+            .tails
+            .iter()
+            .position(|(tail, target)| !silent(tail) && *target == self.target)
+            .or_else(|| self.tails.iter().position(|(tail, _)| silent(tail)))
+            .or_else(|| {
+                let loudness = |(tail, _): &([f32; 2], PreviewTarget)| tail[0].abs().max(tail[1].abs());
+                (0..TAILS).min_by(|a, b| loudness(&self.tails[*a]).total_cmp(&loudness(&self.tails[*b])))
+            });
+        if let Some((tail, target)) = slot.and_then(|slot| self.tails.get_mut(slot)) {
+            *tail = [tail[0] + last[0], tail[1] + last[1]];
+            *target = self.target;
         }
-        self.tail_target = self.target;
     }
 }
 
-/// Adds `sides` to device frame `frame` at `target`: the average of the two on a one-channel
-/// target. A channel the frame lacks gets nothing.
-fn put(frame: &mut [f32], target: PreviewTarget, [l, r]: [f32; 2]) {
-    let mut add = |channel: usize, x: f32| {
+/// Adds `sides` to device frame `frame` on `target`'s channels, each with its gains from the left
+/// and the right. A channel the frame lacks gets nothing.
+fn put(frame: &mut [f32], target: &PreviewTarget, [l, r]: [f32; 2]) {
+    for (channel, [gl, gr]) in target.channels() {
         if let Some(o) = frame.get_mut(channel) {
-            *o = (*o + x).clamp(-1.0, 1.0);
+            *o = (*o + gl * l + gr * r).clamp(-1.0, 1.0);
         }
-    };
-    if target.left == target.right {
-        add(target.left, 0.5 * (l + r));
-    } else {
-        add(target.left, l);
-        add(target.right, r);
     }
 }
 
@@ -551,7 +565,7 @@ mod tests {
     /// its cut before any of it is written.
     #[test]
     fn a_replaced_preview_dies_away_where_it_played_while_the_next_one_is_still_opening() {
-        let phones = Aim { target: PreviewTarget { left: 2, right: 3, main: false }, main_gain: 1.0 };
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
         let (ring, mut out) = (PreviewRing::with_frames(4096), PreviewOut::default());
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &level(4096, 0.8), 0);
@@ -567,6 +581,33 @@ mod tests {
         out.mix(&ring, &mut buf, 4, Aim::FRONT);
         let last = buf.as_chunks::<4>().0[511];
         assert_eq!(last, [0.0, 0.0, 0.5, 0.5], "the next one plays where it began, on 3-4");
+    }
+
+    /// Three previews in a row, each on another path and each cut within a few milliseconds: every
+    /// one dies away where it played, none moves onto the next one's channels.
+    #[test]
+    fn previews_cut_one_after_another_each_die_away_where_they_played() {
+        let aims = [0, 2, 4].map(|first| Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0 });
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let mut frames = Vec::new();
+        for aim in aims {
+            let turn = ring.begin(48_000, 0.0);
+            ring.push(turn, &level(64, 0.8), 0);
+            let mut buf = vec![0.0f32; 8 * 32];
+            out.mix(&ring, &mut buf, 8, aim);
+            frames.extend(buf.as_chunks::<8>().0.iter().copied());
+        }
+        ring.stop();
+        let mut buf = vec![0.0f32; 8 * 64];
+        out.mix(&ring, &mut buf, 8, Aim::FRONT);
+        frames.extend(buf.as_chunks::<8>().0.iter().copied());
+        for pair in [0, 2, 4] {
+            let side: Vec<f32> = frames.iter().map(|f| f[pair]).collect();
+            // A preview starts at once; it may only end by dying away.
+            assert!(side.windows(2).all(|w| w[0] - w[1] < 0.05), "a click on channel {pair}: {side:?}");
+        }
+        assert!(frames[95][0] > 0.2 && frames[95][2] > 0.2 && frames[95][4] > 0.7, "{:?}: all three still sound", frames[95]);
+        assert!(frames.iter().all(|f| f[6] == 0.0 && f[7] == 0.0), "nothing anywhere else");
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //! so it is found without allocating, and the path it names is matched as routes match paths:
 //! without regard to case.
 
-use super::{Session, Speaker, TrackKind, fitted_channels, main_channels, main_first_channel};
+use super::automation::{Level, volume_level};
+use super::pan::{PanSpec, build_matrix};
+use super::{MAX_CHANNELS, PanLaw, Samples, Session, Speaker, TrackKind, fitted_channels, main_channels, main_first_channel};
 use soundcraft_dsp::db_to_gain;
 use soundcraft_model::{ChannelFormat, OutputPath};
 use std::ops::Bound;
@@ -33,32 +35,63 @@ pub fn audition_path(s: &Session) -> Option<(usize, &OutputPath)> {
     path_setting(s, AUDITION_PATH_KEY).and_then(|name| output_path_named(s, name))
 }
 
-/// The device channels a stereo preview plays on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where a stereo preview plays: from device channel `first` on, each of `width` channels takes
+/// the gains in `gains` from the preview's left and right.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewTarget {
-    /// The device channel the left side goes to.
-    pub left: usize,
-    /// The device channel the right side goes to. The same as `left` on a one-speaker target, which
-    /// takes the average of the two sides.
-    pub right: usize,
+    /// The device channel the path starts on.
+    pub first: usize,
+    /// How many of `gains` are in use.
+    pub width: usize,
+    /// For each channel of the path, the gain from the left and from the right.
+    pub gains: [[f32; 2]; MAX_CHANNELS],
     /// It plays where the main mix does: the master faders set its base level.
     pub main: bool,
 }
 
 impl PreviewTarget {
     /// Left and right on device channels 1 and 2, as the main path on them plays them.
-    pub const FRONT: PreviewTarget = PreviewTarget { left: 0, right: 1, main: true };
+    pub const FRONT: PreviewTarget = PreviewTarget::pair(0, 0, 1, true);
+
+    /// Left on device channel `first + left` and right on `first + right`; one channel takes
+    /// their average when the two are the same.
+    pub const fn pair(first: usize, left: usize, right: usize, main: bool) -> PreviewTarget {
+        let mut gains = [[0.0; 2]; MAX_CHANNELS];
+        if left == right {
+            gains[left] = [0.5, 0.5];
+        } else {
+            gains[left] = [1.0, 0.0];
+            gains[right] = [0.0, 1.0];
+        }
+        let width = if left > right { left + 1 } else { right + 1 };
+        PreviewTarget { first, width, gains, main }
+    }
 
     /// A preview on a path of `format` that starts on device channel `first`: left and right on
-    /// the path's left and right speakers, or their average on its first channel when it has no
-    /// such pair (a mono path, Ambisonics).
+    /// the path's left and right speakers; on an Ambisonics path, encoded as a stereo track with
+    /// its pan at the sides is; else their average on its first channel (a mono path).
     fn on(first: usize, format: ChannelFormat, main: bool) -> PreviewTarget {
+        let width = format.channels().min(MAX_CHANNELS);
+        if format.is_ambisonic() {
+            let spec = PanSpec { stereo: [-1.0, 1.0], surround: None };
+            let m = build_matrix(ChannelFormat::Stereo, 2, format, width, &spec, PanLaw::Zero);
+            let mut gains = [[0.0; 2]; MAX_CHANNELS];
+            for (c, g) in gains.iter_mut().enumerate().take(width) {
+                *g = [m[0][c], m[1][c]];
+            }
+            return PreviewTarget { first, width, gains, main };
+        }
         let speakers = format.speakers();
         let at = |speaker| speakers.iter().position(|s| *s == speaker);
         match (at(Speaker::L), at(Speaker::R)) {
-            (Some(l), Some(r)) => PreviewTarget { left: first + l, right: first + r, main },
-            _ => PreviewTarget { left: first, right: first, main },
+            (Some(l), Some(r)) => PreviewTarget::pair(first, l, r, main),
+            _ => PreviewTarget::pair(first, 0, 0, main),
         }
+    }
+
+    /// The device channels it plays on, with their gains from the left and the right.
+    pub fn channels(&self) -> impl Iterator<Item = (usize, [f32; 2])> + '_ {
+        self.gains.iter().take(self.width).enumerate().filter(|(_, g)| **g != [0.0; 2]).map(|(c, g)| (self.first + c, *g))
     }
 }
 
@@ -76,16 +109,27 @@ pub fn preview_target(s: &Session, channels: usize) -> PreviewTarget {
     if first + main_channels(s) <= channels {
         PreviewTarget::on(first, s.main_format(), true)
     } else if channels <= 1 {
-        PreviewTarget { left: 0, right: 0, main: true }
+        PreviewTarget::pair(0, 0, 0, true)
     } else {
         PreviewTarget::FRONT
     }
 }
 
-/// The level the master faders give what plays on the main path, as a factor: their static
-/// levels one after the other. Inactive ones play no part.
-pub fn main_fader_gain(s: &Session) -> f32 {
-    s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive).map(|t| db_to_gain(t.mixer.volume_db)).product()
+/// The level the master faders give what plays on the main path at session sample `at`, as a
+/// factor: their levels one after the other, with volume automation read where the main mix
+/// reads it. Inactive ones play no part.
+pub fn main_fader_gain(s: &Session, at: Samples) -> f32 {
+    s.tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Master && !t.inactive)
+        .map(|t| {
+            let db = match volume_level(t) {
+                Level::Lane(lane, set) => lane.value_at(at, set),
+                Level::Fixed(db) | Level::Ramp { end: db, .. } => db,
+            };
+            db_to_gain(db)
+        })
+        .product()
 }
 
 #[cfg(test)]
@@ -116,17 +160,28 @@ mod tests {
         assert_eq!(audition_path(&s).map(|(i, _)| i), Some(1));
     }
 
+    /// Where `t` plays: each device channel with its gains from the left and the right.
+    fn placed(t: PreviewTarget) -> Vec<(usize, [f32; 2])> {
+        t.channels().collect()
+    }
+
+    const L: [f32; 2] = [1.0, 0.0];
+    const R: [f32; 2] = [0.0, 1.0];
+    const BOTH: [f32; 2] = [0.5, 0.5];
+
     #[test]
     fn a_preview_plays_where_the_main_mix_does_unless_a_path_is_named() {
         let mut s = session(&[("Main", 2, ChannelFormat::Stereo), ("Phones", 4, ChannelFormat::Stereo)]);
-        assert_eq!(preview_target(&s, 8), PreviewTarget { left: 2, right: 3, main: true }, "the main path moved to 3-4");
+        assert_eq!(placed(preview_target(&s, 8)), [(2, L), (3, R)], "the main path moved to 3-4");
+        assert!(preview_target(&s, 8).main);
         assert_eq!(preview_target(&s, 2), PreviewTarget::FRONT, "folded as the main mix is");
         name(&mut s, "phones");
-        assert_eq!(preview_target(&s, 8), PreviewTarget { left: 4, right: 5, main: false });
-        assert_eq!(preview_target(&s, 4), PreviewTarget { left: 2, right: 3, main: true }, "a path the device lacks: the main");
+        assert_eq!(placed(preview_target(&s, 8)), [(4, L), (5, R)]);
+        assert!(!preview_target(&s, 8).main);
+        assert_eq!(placed(preview_target(&s, 4)), [(2, L), (3, R)], "a path the device lacks: the main");
         s.edit.flags.clear();
         name(&mut s, "Gone");
-        assert_eq!(preview_target(&s, 8).left, 2, "a path no longer there: the main");
+        assert_eq!(placed(preview_target(&s, 8)), [(2, L), (3, R)], "a path no longer there: the main");
         s.edit.flags.clear();
         name(&mut s, "main");
         assert!(preview_target(&s, 8).main);
@@ -136,26 +191,59 @@ mod tests {
     fn a_path_takes_the_sides_on_its_left_and_right_speakers() {
         let mut s = session(&[("Out 1-2", 0, ChannelFormat::Stereo), ("Mono", 6, ChannelFormat::Mono), ("LCR", 2, ChannelFormat::Lcr)]);
         name(&mut s, "Mono");
-        assert_eq!(preview_target(&s, 8), PreviewTarget { left: 6, right: 6, main: false });
+        assert_eq!(placed(preview_target(&s, 8)), [(6, BOTH)]);
         s.edit.flags.clear();
         name(&mut s, "LCR");
-        assert_eq!(preview_target(&s, 8), PreviewTarget { left: 2, right: 3, main: false });
+        assert_eq!(placed(preview_target(&s, 8)), [(2, L), (3, R)]);
         let surround = session(&[("Out 1-6", 0, ChannelFormat::Surround51)]);
-        assert_eq!(preview_target(&surround, 8), PreviewTarget { left: 0, right: 1, main: true });
-        assert_eq!(preview_target(&surround, 1), PreviewTarget { left: 0, right: 0, main: true }, "a mono device");
+        assert_eq!(placed(preview_target(&surround, 8)), [(0, L), (1, R)]);
+        assert_eq!(placed(preview_target(&surround, 1)), [(0, BOTH)], "a mono device");
+    }
+
+    /// As a stereo track panned to the sides is encoded: both sides in W, and mirrored left and
+    /// right in Y, not all of it on the first channel.
+    #[test]
+    fn an_ambisonics_path_takes_the_preview_encoded_as_a_stereo_track_is() {
+        let mut s = session(&[("Out 1-2", 0, ChannelFormat::Stereo), ("FOA", 2, ChannelFormat::Ambisonics(1))]);
+        name(&mut s, "FOA");
+        let t = preview_target(&s, 8);
+        let spec = PanSpec { stereo: [-1.0, 1.0], surround: None };
+        let m = build_matrix(ChannelFormat::Stereo, 2, ChannelFormat::Ambisonics(1), 4, &spec, PanLaw::Zero);
+        let expected: Vec<(usize, [f32; 2])> = (0..4).map(|c| (2 + c, [m[0][c], m[1][c]])).filter(|(_, g)| *g != [0.0; 2]).collect();
+        assert_eq!(placed(t), expected);
+        let [w, y] = [t.gains[0], t.gains[1]];
+        assert!(w[0] > 0.0 && w[0] == w[1], "{w:?}: both sides in W");
+        assert!(y[0] != 0.0 && y[0] == -y[1], "{y:?}: left and right apart");
     }
 
     #[test]
     fn the_master_faders_set_the_main_paths_level_one_after_the_other() {
         let mut s = Session::default();
-        assert_eq!(main_fader_gain(&s), 1.0, "none: as it is");
+        assert_eq!(main_fader_gain(&s, 0), 1.0, "none: as it is");
         for db in [-6.0, -6.0, -40.0] {
             let t = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
             s.track_mut(t).unwrap().mixer.volume_db = db;
         }
         let off = s.tracks.last().unwrap().id;
         s.track_mut(off).unwrap().inactive = true;
-        let gain = main_fader_gain(&s);
+        let gain = main_fader_gain(&s, 0);
         assert!((gain - db_to_gain(-12.0)).abs() < 1e-4, "{gain}");
+    }
+
+    /// While the transport stands, the main mix reads a master fader's volume lane where it
+    /// stands: a preview on the main path does too, and not where the fader was set.
+    #[test]
+    fn a_master_faders_volume_automation_is_read_where_the_transport_stands() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        let master = s.track_mut(t).unwrap();
+        master.mixer.volume_db = 0.0;
+        let lane = master.lane_mut(&soundcraft_model::AutoParam::Volume);
+        lane.set_point(0, -20.0);
+        lane.set_point(48_000, -20.0);
+        let at = main_fader_gain(&s, 24_000);
+        assert!((at - db_to_gain(-20.0)).abs() < 1e-4, "{at}: the lane");
+        s.track_mut(t).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+        assert_eq!(main_fader_gain(&s, 24_000), 1.0, "not read: the fader");
     }
 }
