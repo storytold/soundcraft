@@ -168,3 +168,6 @@ mod window_shortcuts;
 mod workspace_preview;
 mod zoom_centre;
 mod zoom_toggle;
+
+#[cfg(any(unix, windows))]
+mod media_relink_dialog;
