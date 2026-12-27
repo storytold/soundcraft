@@ -121,8 +121,28 @@ fn listen(app: &mut SoundApp, now: f64) {
     }
 }
 
+/// What A4 is, in Hz.
+fn reference(app: &SoundApp) -> f64 {
+    if app.ui.tuner_a4.is_finite() { app.ui.tuner_a4.clamp(400.0, 480.0) } else { 440.0 }
+}
+
+/// `ui.tuner`: `{open, reference, note, name, cents, hz}`, what the open window shows. `note` is a MIDI number; it, the
+/// name, the cents and the frequency are null while no note is heard, as always when the window is closed.
+pub(crate) fn reading_command(app: &SoundApp) -> serde_json::Value {
+    let a4 = reference(app);
+    let r = app.ui.show_tuner.then(|| app.tuner.reading(a4)).flatten();
+    serde_json::json!({
+        "open": app.ui.show_tuner,
+        "reference": a4,
+        "note": r.map(|r| r.note),
+        "name": r.map(Reading::name),
+        "cents": r.map(|r| r.cents),
+        "hz": r.map(|r| r.hz),
+    })
+}
+
 fn body(app: &mut SoundApp, ui: &mut Ui) {
-    let a4 = if app.ui.tuner_a4.is_finite() { app.ui.tuner_a4.clamp(400.0, 480.0) } else { 440.0 };
+    let a4 = reference(app);
     let reading = app.tuner.reading(a4);
     let (r, said) = ui.allocate_exact_size(vec2(ui.available_width().max(280.0), 190.0), Sense::hover());
     let line = match reading {
@@ -296,6 +316,9 @@ mod tests {
         }
         let heard = h.state().tuner.reading(440.0).unwrap();
         assert!((heard.cents - 1.0).abs() < 1.0, "{heard:?}");
+        let told = h.state_mut().run("ui.tuner", serde_json::json!({})).unwrap();
+        assert_eq!((&told["name"], &told["note"]), (&"E".into(), &40.into()), "{told}");
+        assert!((told["cents"].as_f64().unwrap() - 1.0).abs() < 1.0, "{told}");
         // Against another reference the same string is off.
         h.state_mut().ui.tuner_a4 = 446.0;
         h.step();
@@ -304,6 +327,7 @@ mod tests {
         h.state_mut().ui.tuner_a4 = 440.0;
         h.run_steps(15);
         assert!(h.query_by_label("Play one note").is_some());
+        assert!(h.state_mut().run("ui.tuner", serde_json::json!({})).unwrap()["note"].is_null());
         assert!(h.state().tuner.sound.is_empty(), "what comes next isn't heard together with that");
         h.state_mut().ui.tuner_input = 0;
         hear(&mut h, 110.0);
@@ -343,6 +367,31 @@ mod tests {
         h.state_mut().run("window.tuner", serde_json::json!({})).unwrap();
         h.step();
         assert!(h.state().recorder.is_none());
+    }
+
+    /// The plan of a recording with no audio track armed.
+    fn midi_take() -> soundcraft_engine::io::Recording {
+        serde_json::from_value(serde_json::json!({"start": 0, "pass": null, "punch": null, "rate": RATE, "takes": []})).unwrap()
+    }
+
+    /// Closed before it has listened to the input it opened, or during a take of MIDI only, it leaves no input open.
+    #[test]
+    fn closes_the_input_it_never_heard_and_one_a_midi_take_does_not_use() {
+        let mut h = window();
+        h.state_mut().recorder = Some(Recorder::detached("Guitar", RATE, 2));
+        h.state_mut().tuner_opened_input = true;
+        h.state_mut().run("window.hide_floating", serde_json::json!({})).unwrap();
+        h.step();
+        assert!(h.state().recorder.is_none(), "never listened to");
+
+        for (midi_only, kept) in [(true, false), (false, true)] {
+            let mut h = window();
+            h.state_mut().engine.transport.recording = true;
+            h.state_mut().take_plan = midi_only.then(midi_take);
+            h.state_mut().run("window.tuner", serde_json::json!({})).unwrap();
+            h.step();
+            assert_eq!(h.state().recorder.is_some(), kept, "MIDI only: {midi_only}");
+        }
     }
 
     #[test]

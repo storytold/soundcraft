@@ -50,6 +50,7 @@ impl SoundApp {
             player: None,
             recorder: None,
             tuner: Default::default(),
+            tuner_opened_input: false,
             record_start: 0,
             record_heard_lag: 0,
             punch: None,
@@ -477,6 +478,8 @@ impl SoundApp {
             && (self.ui.show_tuner || audio::wants_audio_input(self.engine.session()))
         {
             self.ensure_input();
+            // The tuner may be closed again before it has listened to it.
+            self.tuner_opened_input = self.ui.show_tuner && self.recorder.is_some();
         }
         self.say_low_latency_monitoring();
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
