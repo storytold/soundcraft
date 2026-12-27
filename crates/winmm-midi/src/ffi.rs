@@ -1,5 +1,6 @@
 //! The WinMM calls: listing the input ports, opening one with a callback, and closing it
-//! (`close` decides; this module only makes the calls).
+//! (`close` decides; this module only makes the calls). And the device notification that reports
+//! a port's device removed (`watch` decides which connections that concerns).
 //!
 //! Every `unsafe` block of the crate is here. The memory WinMM is given (the callback's
 //! [`Context`], the SysEx buffer headers and their data) lives on the heap at a fixed address
@@ -15,9 +16,13 @@ use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull, addr_of, addr_of_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES,
+    CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CM_Register_Notification, CR_SUCCESS, HCMNOTIFICATION,
+};
 use windows_sys::Win32::Media::Audio::{
     CALLBACK_FUNCTION, HMIDIIN, MHDR_INQUEUE, MIDIHDR, MIDIINCAPSW, midiInAddBuffer, midiInClose, midiInGetDevCapsW, midiInGetNumDevs, midiInMessage,
     midiInOpen, midiInPrepareHeader, midiInReset, midiInStart, midiInStop, midiInUnprepareHeader,
@@ -43,6 +48,13 @@ static STUCK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The generations of the names of ports without an interface path ([`crate::list::stand_in_ids`]),
 /// kept from one listing to the next.
 static GENERATIONS: Mutex<crate::list::Generations> = Mutex::new(crate::list::Generations::new());
+
+/// The interface paths of the open connections, which a device removal marks.
+static WATCH: Mutex<crate::watch::Watch> = Mutex::new(crate::watch::Watch::new());
+
+/// Whether the device notification is registered (once per process, at the first open; it is
+/// never unregistered).
+static NOTIFIED: OnceLock<bool> = OnceLock::new();
 
 /// A MIDI input port the system lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,8 +161,12 @@ fn interface_path(number: u32) -> Option<Vec<u16>> {
 struct Context {
     /// Set first when the connection closes: the callback then does nothing more.
     closed: AtomicBool,
-    /// The callback got `MIM_CLOSE`.
+    /// The callback got `MIM_CLOSE` after the connection started closing.
     close_seen: AtomicBool,
+    /// The callback got `MIM_CLOSE` before that: the driver closed the handle on its own (its
+    /// device went away, or the driver dropped it for another reason; either way it hears
+    /// nothing more).
+    lost: AtomicBool,
     state: Mutex<State>,
     /// The SysEx buffer headers and their data, written by the driver.
     headers: Box<[Header]>,
@@ -203,6 +219,7 @@ impl Context {
         Context {
             closed: AtomicBool::new(false),
             close_seen: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             state: Mutex::new(State { on_message: Some(on_message) }),
             headers,
             data,
@@ -262,7 +279,10 @@ unsafe extern "system" fn on_input(_handle: HDRVR, message: u32, instance: usize
     // when that cannot be made sure of, it is never freed.
     let ctx = unsafe { &*(instance as *const Context) };
     match message {
-        MM_MIM_CLOSE => ctx.close_seen.store(true, Ordering::Release),
+        // Closing sets `closed` before it closes the handle: a `MIM_CLOSE` before that is the
+        // driver's own, and does not stand for the close that frees the context.
+        MM_MIM_CLOSE if ctx.closed.load(Ordering::Acquire) => ctx.close_seen.store(true, Ordering::Release),
+        MM_MIM_CLOSE => ctx.lost.store(true, Ordering::Release),
         _ if ctx.closed.load(Ordering::Acquire) => {
             // Buffers coming back while closing: note it, do not queue them again.
             if matches!(message, MM_MIM_LONGDATA | MM_MIM_LONGERROR) {
@@ -330,10 +350,77 @@ fn requeue_buffers(shared: Shared) {
     });
 }
 
+/// How an open connection's device was found gone ([`Input::lost`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// The driver closed the handle on its own (`MIM_CLOSE`), and no removal was reported.
+    DriverClosed,
+    /// The system reported the device interface of the port removed.
+    Removed,
+}
+
+/// The device notification's callback: a device interface was added or removed. Runs on a
+/// thread of the system's; it marks the connections to a removed interface ([`WATCH`]).
+unsafe extern "system" fn on_device_change(
+    _notify: HCMNOTIFICATION,
+    _context: *const core::ffi::c_void,
+    action: CM_NOTIFY_ACTION,
+    data: *const CM_NOTIFY_EVENT_DATA,
+    size: u32,
+) -> u32 {
+    if action != CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL || data.is_null() {
+        return 0;
+    }
+    // SAFETY: the system passes event data of `size` bytes for an interface event: the class
+    // and a zero-terminated path that runs to at most the end of the data. Only the address of
+    // the path is taken here.
+    let path = unsafe { addr_of!((*data).u.DeviceInterface.SymbolicLink) }.cast::<u16>();
+    let offset = (path as usize).wrapping_sub(data as usize);
+    let room = (size as usize).saturating_sub(offset) / 2;
+    // SAFETY: `room` u16s from `path` lie within the event data (see above).
+    let all = unsafe { std::slice::from_raw_parts(path, room) };
+    let path = &all[..all.iter().position(|&c| c == 0).unwrap_or(all.len())];
+    // A panic must not unwind into the system.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let marked = WATCH.lock().unwrap_or_else(PoisonError::into_inner).removed(path);
+        if marked > 0 {
+            log::info!("MIDI input: the system reported the device of {marked} open input(s) removed");
+        } else {
+            log::debug!("MIDI input: device interface removed, no open input on it: {}", String::from_utf16_lossy(path));
+        }
+    }));
+    0
+}
+
+/// Register the device notification once per process; whether it is registered.
+fn follow_removals() -> bool {
+    *NOTIFIED.get_or_init(|| {
+        // SAFETY: CM_NOTIFY_FILTER is plain data; all zeros is a valid value of its union.
+        let mut filter: CM_NOTIFY_FILTER = unsafe { std::mem::zeroed() };
+        filter.cbSize = size_of::<CM_NOTIFY_FILTER>() as u32;
+        filter.Flags = CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES;
+        filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+        let mut notify: HCMNOTIFICATION = ptr::null_mut();
+        // SAFETY: the filter is filled in as the call asks; the callback has its signature and
+        // uses no context. The registration is kept for the rest of the process.
+        let r = unsafe { CM_Register_Notification(&filter, ptr::null(), Some(on_device_change), &mut notify) };
+        if r == CR_SUCCESS {
+            true
+        } else {
+            log::warn!(
+                "MIDI input: device removals are not followed (error {r}); a device replugged quickly is found only when its driver closes the connection"
+            );
+            false
+        }
+    })
+}
+
 /// An open MIDI input port. Dropping it closes the port.
 pub struct Input {
     ctx: NonNull<Context>,
     handle: HMIDIIN,
+    /// This connection in [`WATCH`], and the mark a removal of its device sets.
+    watched: (u64, Arc<AtomicBool>),
     /// Buffers prepared on the handle, from the first.
     prepared: usize,
     port: Port,
@@ -358,6 +445,11 @@ impl Input {
         }
         let number = port.number().ok_or_else(|| "the port is gone".to_string())?;
         let buffers = if sysex { SYSEX_BUFFERS } else { 0 };
+        follow_removals();
+        // Followed before it is opened: a removal while it opens marks it too. A removal reported
+        // late (the port's earlier interface, gone before this opens) can mark it while it works:
+        // it is then closed and opened again once.
+        let watched = WATCH.lock().unwrap_or_else(PoisonError::into_inner).add(&port.wide_id);
         let ctx = NonNull::from(Box::leak(Box::new(Context::new(on_message, buffers))));
         let mut handle: HMIDIIN = ptr::null_mut();
         // SAFETY: `handle` is writable; the callback has MidiInProc's signature and `ctx` stays
@@ -366,10 +458,11 @@ impl Input {
         if r != NO_ERROR {
             // SAFETY: no handle was opened, so nothing else holds the pointer.
             drop(unsafe { Box::from_raw(ctx.as_ptr()) });
+            WATCH.lock().unwrap_or_else(PoisonError::into_inner).forget(watched.0);
             return Err(format!("it could not be opened (WinMM error {r})"));
         }
         // From here on, a failure closes the handle through `Drop`.
-        let mut input = Input { ctx, handle, prepared: 0, port: port.clone(), requeue: None };
+        let mut input = Input { ctx, handle, watched, prepared: 0, port: port.clone(), requeue: None };
         input.start()?;
         Ok(input)
     }
@@ -404,6 +497,20 @@ impl Input {
         Ok(())
     }
 
+    /// Whether the port's device went away while this connection was open, and how that was
+    /// found: the connection hears nothing more, even when the port is listed again (it was
+    /// removed and created again). Close it and open the port again. A port without an interface
+    /// path is found gone only when its driver closes the handle.
+    pub fn lost(&self) -> Option<Lost> {
+        if self.watched.1.load(Ordering::Acquire) {
+            Some(Lost::Removed)
+        } else if self.context().lost.load(Ordering::Acquire) {
+            Some(Lost::DriverClosed)
+        } else {
+            None
+        }
+    }
+
     fn context(&self) -> &Context {
         // SAFETY: the context is freed only in `drop`, after which `self` is gone.
         unsafe { self.ctx.as_ref() }
@@ -412,6 +519,7 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
+        WATCH.lock().unwrap_or_else(PoisonError::into_inner).forget(self.watched.0);
         let requeue = self.requeue.take();
         let ctx = self.context();
         {
@@ -437,7 +545,13 @@ impl Drop for Input {
                 drop(unsafe { Box::from_raw(self.ctx.as_ptr()) });
             }
             Closed::Keep(why) => {
+                // The driver closed the handle on its own before: `midiInClose` may fail on it, and
+                // no second `MIM_CLOSE` may come. That is no handle left open on the port, so the
+                // port is not marked stuck (it is to be opened again); the memory is kept all the
+                // same, as the driver's handling of the handle cannot be told.
+                let driver_closed = ctx.lost.load(Ordering::Acquire);
                 let what = match why {
+                    Stuck::Open(r) if driver_closed => format!("the driver had closed it, and closing it again failed (WinMM error {r})"),
                     Stuck::Open(r) => {
                         STUCK.lock().unwrap_or_else(PoisonError::into_inner).push(self.port.key());
                         format!("it could not be closed (WinMM error {r}); it may stay silent until SoundCraft restarts")
@@ -447,7 +561,11 @@ impl Drop for Input {
                 };
                 // The context stays allocated for the rest of the process (a few hundred bytes,
                 // and the SysEx buffers if any): WinMM may still use it.
-                log::warn!("MIDI input {}: keeping its connection's memory: {what}", self.port.name);
+                if driver_closed {
+                    log::info!("MIDI input {}: keeping its connection's memory: {what}", self.port.name);
+                } else {
+                    log::warn!("MIDI input {}: keeping its connection's memory: {what}", self.port.name);
+                }
             }
         }
     }

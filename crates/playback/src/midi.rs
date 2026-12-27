@@ -858,6 +858,100 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
     }
 }
 
+/// How a connection was found to hear nothing more ([`retire_lost`]).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// The system reported its port's device removed.
+    Removed,
+    /// Its driver dropped it, without a removal being reported.
+    Dropped,
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl Gone {
+    fn says(self) -> &'static str {
+        match self {
+            Gone::Removed => "the system reported its device removed",
+            Gone::Dropped => "its driver closed the connection",
+        }
+    }
+}
+
+/// Close the connections in `open` whose device went away since they were opened, as `lost` says
+/// (how, or `None` for one still alive), whether or not their port is listed now, telling `feed`
+/// that each of those ports lost its input as [`retire`] does. A port that was removed and created
+/// again between two scans is listed the same way by both: without this its old connection stays,
+/// hears nothing, and no later scan sees a change (#1890). The caller then takes their identities
+/// out of `seen` ([`LostStreaks`]), so that [`close_all_for_new`] takes a port that is listed again
+/// for a new one. Returns `(identity, name, why)` of each connection closed.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn retire_lost<C>(open: &mut Vec<(String, String, Gate, C)>, lost: impl Fn(&C) -> Option<Gone>, feed: &MidiFeed) -> Vec<(String, String, Gone)> {
+    let mut out = Vec::new();
+    let mut keep = Vec::with_capacity(open.len());
+    for (identity, name, gate, connection) in std::mem::take(open) {
+        match lost(&connection) {
+            None => keep.push((identity, name, gate, connection)),
+            Some(why) => {
+                feed.close_port(&gate, feed.ports().assign(&name));
+                drop(connection);
+                out.push((identity, name, why));
+            }
+        }
+    }
+    *open = keep;
+    out
+}
+
+/// How many scans in a row found a port's connection dropped by its driver ([`Gone::Dropped`]), at
+/// most this many of which close every input so that it is opened again as a new port; after that
+/// only its own connection is opened again, until a scan finds it working or its device reported
+/// removed. A removal reported by the system always reopens every input: the port was created
+/// again, and on Windows is heard only so.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+const LOST_REOPENS_ALL: u32 = 3;
+
+/// The ports whose connection the last scans found dropped by its driver ([`retire_lost`]), with
+/// how many scans in a row did. A driver that drops a connection again as soon as it is opened
+/// would otherwise close every input at every scan, and with them the notes held on the others
+/// when reopening them is slow.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Default)]
+struct LostStreaks(Vec<(String, u32)>);
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl LostStreaks {
+    /// Take in the identities a scan found `lost` and how, and take out of `seen` those whose port
+    /// is to be opened again as a new one (closing every input first). Returns the identities whose
+    /// streak just went past [`LOST_REOPENS_ALL`], to say so once.
+    fn note(&mut self, lost: &[(String, Gone)], seen: &mut Vec<String>) -> Vec<String> {
+        self.0.retain(|(id, _)| lost.iter().any(|(l, how)| l == id && *how == Gone::Dropped));
+        let mut past = Vec::new();
+        for (id, how) in lost {
+            if *how == Gone::Removed {
+                seen.retain(|s| s != id);
+                continue;
+            }
+            let n = match self.0.iter_mut().find(|(s, _)| s == id) {
+                Some((_, n)) => {
+                    *n = n.saturating_add(1);
+                    *n
+                }
+                None => {
+                    self.0.push((id.clone(), 1));
+                    1
+                }
+            };
+            if n <= LOST_REOPENS_ALL {
+                seen.retain(|s| s != id);
+            } else if n == LOST_REOPENS_ALL + 1 {
+                past.push(id.clone());
+            }
+        }
+        past
+    }
+}
+
 /// Before a scan opens a port that the scan before did not list (plugged in, or back after it
 /// went away), on a system where such a port is heard only once the process has no input
 /// connection left open (`sys::REOPEN_ALL_FOR_NEW`): close every connection, so that the ones
@@ -1031,7 +1125,7 @@ fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
-    use super::{FailedPorts, Gate, MidiFeed, MidiPort, assign_names};
+    use super::{FailedPorts, Gate, Gone, MidiFeed, MidiPort, assign_names};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -1048,6 +1142,8 @@ mod backend {
         told: Vec<String>,
         /// The identities the last scan listed that the next one does not treat as new (`settled`).
         seen: Vec<String>,
+        /// The ports whose connection the last scans found lost.
+        lost: super::LostStreaks,
         /// The enabled ports that are there and not open.
         failed: FailedPorts,
     }
@@ -1080,6 +1176,24 @@ mod backend {
             let listed: Vec<(String, String)> = found.iter().map(|p| (p.identity.clone(), p.raw.clone())).collect();
             let names = assign_names(&mut self.names, &listed);
             self.scanner = Some(scanner);
+            // A connection whose device went away is closed, even when its port is listed again
+            // (removed and created again since the last scan, faster than scans come): it hears
+            // nothing more. Its port, when it is to be opened, is opened again below as a new one.
+            let lost = super::retire_lost(&mut self.open, sys::lost, feed);
+            let ids: Vec<(String, Gone)> = lost.iter().map(|(identity, _, how)| (identity.clone(), *how)).collect();
+            let past = self.lost.note(&ids, &mut self.seen);
+            for (identity, name, how) in &lost {
+                let why = how.says();
+                if past.contains(identity) {
+                    log::warn!(
+                        "MIDI input {name}: its connection was lost at every scan ({why}); only it is opened again from now on, not every input"
+                    );
+                } else if !self.seen.contains(identity) && listed.iter().any(|(id, _)| id == identity) {
+                    log::info!("MIDI input {name}: its device went away and is back ({why}); every input is opened again");
+                } else if !listed.iter().any(|(id, _)| id == identity) {
+                    log::info!("MIDI input {name}: its device went away ({why})");
+                }
+            }
             // A connection belongs to its port, not to a name: it stays while that port is there
             // and switched on, and no other port takes it over.
             // One that goes says so, before anything is opened: a device replugged between two
@@ -1190,6 +1304,11 @@ mod backend {
             false
         }
 
+        /// A connection whose port goes away is closed when the port leaves the list.
+        pub(super) fn lost(_connection: &Connection) -> Option<super::Gone> {
+            None
+        }
+
         pub(super) fn connect(port: &Port, mut on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
             let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
             // Clock, SysEx and active sensing are not used; do not wake up for them.
@@ -1233,6 +1352,14 @@ mod backend {
 
         pub(super) fn is_stuck(port: &Port) -> bool {
             port.port.is_stuck()
+        }
+
+        /// Whether the connection's device went away, and how that was found.
+        pub(super) fn lost(connection: &Connection) -> Option<super::Gone> {
+            connection.lost().map(|how| match how {
+                soundcraft_winmm_midi::Lost::DriverClosed => super::Gone::Dropped,
+                soundcraft_winmm_midi::Lost::Removed => super::Gone::Removed,
+            })
         }
 
         pub(super) fn connect(port: &Port, on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
@@ -1594,6 +1721,194 @@ mod tests {
         // An open port is seen.
         let open = vec![("kb-path".to_string(), "KB".to_string(), gate(), ())];
         assert_eq!(settled(&[], &listed, &open), ["kb-path"]);
+    }
+
+    /// A stand-in for WinMM's input ports as #1890 found them: a port can be removed and created
+    /// again between two scans, listed the same way after as before; the system marks every
+    /// connection to a port that is removed (its device notification); a connection opened
+    /// before its port was last created hears nothing, and so does one opened while a connection
+    /// opened before that creation is open.
+    #[derive(Default)]
+    struct Ports {
+        tick: u64,
+        /// `(identity, when it was created)`, in the system's order.
+        listed: Vec<(String, u64)>,
+        /// The marks of the connections opened, by identity.
+        marks: Vec<(String, Arc<AtomicBool>)>,
+        /// A port whose driver drops every connection to it as soon as it is opened, without a
+        /// removal.
+        flaky: Option<String>,
+    }
+
+    struct Connection {
+        opened: u64,
+        deaf: bool,
+        /// Marked by a removal of its port.
+        lost: Arc<AtomicBool>,
+        /// Dropped by its driver.
+        dropped: bool,
+    }
+
+    /// What a scan keeps: the open connections and the identities it does not treat as new.
+    #[derive(Default)]
+    struct Scans {
+        open: Vec<(String, String, Gate, Connection)>,
+        seen: Vec<String>,
+        streaks: LostStreaks,
+    }
+
+    impl Ports {
+        fn with(ids: &[&str]) -> Ports {
+            Ports { listed: ids.iter().map(|id| (id.to_string(), 0)).collect(), ..Ports::default() }
+        }
+        fn remove(&mut self, id: &str) {
+            self.tick += 1;
+            self.listed.retain(|(l, _)| l != id);
+            for (_, mark) in self.marks.iter().filter(|(m, _)| m == id) {
+                mark.store(true, Ordering::Release);
+            }
+        }
+        fn add(&mut self, id: &str) {
+            self.tick += 1;
+            self.listed.push((id.to_string(), self.tick));
+        }
+        /// Removed and created again before the next scan.
+        fn replug(&mut self, id: &str) {
+            self.remove(id);
+            self.add(id);
+        }
+        fn created(&self, id: &str) -> u64 {
+            self.listed.iter().find(|(l, _)| l == id).map_or(u64::MAX, |(_, at)| *at)
+        }
+        /// One scan as the Windows backend makes it: lost connections go, ports that left the
+        /// list go, every connection is closed when a port is new, then what is listed is opened.
+        /// Returns the identities of the lost connections it closed.
+        fn scan(&mut self, s: &mut Scans, feed: &MidiFeed) -> Vec<String> {
+            self.tick += 1;
+            let listed: Vec<(String, String)> = self.listed.iter().map(|(id, _)| (id.clone(), id.clone())).collect();
+            let gone = |c: &Connection| {
+                if c.lost.load(Ordering::Acquire) { Some(Gone::Removed) } else { c.dropped.then_some(Gone::Dropped) }
+            };
+            let lost = retire_lost(&mut s.open, gone, feed);
+            let ids: Vec<(String, Gone)> = lost.iter().map(|(id, _, how)| (id.clone(), *how)).collect();
+            s.streaks.note(&ids, &mut s.seen);
+            retire(&mut s.open, &listed, &[], feed);
+            close_all_for_new(&mut s.open, &s.seen, &listed, |_| true);
+            s.seen = settled(&s.seen, &listed, &s.open);
+            for (id, name) in &listed {
+                if !s.open.iter().any(|(o, ..)| o == id) {
+                    let created = self.created(id);
+                    let deaf = s.open.iter().any(|(.., c)| c.opened < created);
+                    let lost = Arc::new(AtomicBool::new(false));
+                    let dropped = self.flaky.as_ref() == Some(id);
+                    self.marks.push((id.clone(), Arc::clone(&lost)));
+                    s.open.push((id.clone(), name.clone(), Arc::new(AtomicBool::new(true)), Connection { opened: self.tick, deaf, lost, dropped }));
+                }
+            }
+            ids.into_iter().map(|(id, _)| id).collect()
+        }
+        /// Whether what is played on port `id` is heard.
+        fn heard(&self, s: &Scans, id: &str) -> bool {
+            s.open.iter().any(|(o, .., c)| o == id && !c.deaf && !c.dropped && c.opened > self.created(id) && !c.lost.load(Ordering::Acquire))
+        }
+    }
+
+    #[test]
+    fn a_port_removed_and_created_again_between_two_scans_is_opened_again() {
+        let feed = MidiFeed::default();
+        let mut ports = Ports::with(&["kb", "syn"]);
+        let mut s = Scans::default();
+        ports.scan(&mut s, &feed);
+        assert!(ports.heard(&s, "kb") && ports.heard(&s, "syn"));
+        // KB goes and comes back in 0.3 s, between two scans: the list is the same at both.
+        ports.replug("kb");
+        assert_eq!(ports.scan(&mut s, &feed), ["kb"], "its old connection is closed though KB is listed");
+        assert!(ports.heard(&s, "kb"), "KB is heard again");
+        assert!(ports.heard(&s, "syn"), "SYN is opened again with it and still heard");
+        // The scan after changes nothing.
+        assert!(ports.scan(&mut s, &feed).is_empty());
+        assert!(ports.heard(&s, "kb") && ports.heard(&s, "syn"));
+    }
+
+    #[test]
+    fn every_replug_is_noticed_after_one_between_two_scans() {
+        let feed = MidiFeed::default();
+        let mut ports = Ports::with(&["kb", "syn"]);
+        let mut s = Scans::default();
+        ports.scan(&mut s, &feed);
+        // A fast replug, then more of them, each between two scans: none is missed.
+        for round in 0..4 {
+            ports.replug("kb");
+            ports.scan(&mut s, &feed);
+            assert!(ports.heard(&s, "kb") && ports.heard(&s, "syn"), "round {round}");
+        }
+        // Twice between two scans.
+        ports.replug("kb");
+        ports.replug("kb");
+        ports.scan(&mut s, &feed);
+        assert!(ports.heard(&s, "kb") && ports.heard(&s, "syn"));
+        // A slow replug that a scan sees in between, then a fast one again.
+        ports.remove("kb");
+        assert_eq!(ports.scan(&mut s, &feed), ["kb"], "its connection is closed while KB is not listed");
+        assert!(!s.open.iter().any(|(o, ..)| o == "kb"));
+        ports.add("kb");
+        ports.scan(&mut s, &feed);
+        assert!(ports.heard(&s, "kb") && ports.heard(&s, "syn"));
+        ports.replug("kb");
+        ports.scan(&mut s, &feed);
+        assert!(ports.heard(&s, "kb") && ports.heard(&s, "syn"));
+        // SYN replugged fast too.
+        ports.replug("syn");
+        ports.scan(&mut s, &feed);
+        assert!(ports.heard(&s, "kb") && ports.heard(&s, "syn"));
+    }
+
+    #[test]
+    fn a_connection_lost_at_every_scan_stops_reopening_the_others() {
+        let feed = MidiFeed::default();
+        let mut ports = Ports::with(&["kb", "syn"]);
+        let mut s = Scans::default();
+        ports.scan(&mut s, &feed);
+        let syn_opened = |s: &Scans| s.open.iter().find(|(o, ..)| o == "syn").map(|(.., c)| c.opened);
+        // KB's driver now drops each connection as soon as it is opened.
+        ports.flaky = Some("kb".to_string());
+        // KB is replugged: its device's removal reopens every input, and KB's new connection is
+        // dropped at once.
+        ports.replug("kb");
+        ports.scan(&mut s, &feed);
+        let mut reopened_all = 0;
+        for _ in 0..8 {
+            let before = syn_opened(&s);
+            assert_eq!(ports.scan(&mut s, &feed), ["kb"]);
+            reopened_all += usize::from(syn_opened(&s) != before);
+            assert!(ports.heard(&s, "syn"));
+        }
+        assert_eq!(reopened_all, LOST_REOPENS_ALL as usize, "SYN is reopened only for the first few");
+        // The driver behaves again: KB's next connection works and is kept.
+        ports.flaky = None;
+        ports.scan(&mut s, &feed);
+        assert!(ports.scan(&mut s, &feed).is_empty());
+        // The streak is over: a fast replug reopens every input again, so that KB is heard.
+        ports.replug("kb");
+        let before = syn_opened(&s);
+        ports.scan(&mut s, &feed);
+        assert_ne!(syn_opened(&s), before);
+        assert!(ports.heard(&s, "kb") && ports.heard(&s, "syn"));
+    }
+
+    #[test]
+    fn a_lost_connection_releases_what_its_port_holds_and_the_others_keep_theirs() {
+        let feed = MidiFeed::default();
+        let (kb, syn) = (feed.ports().assign("kb"), feed.ports().assign("syn"));
+        let mut ports = Ports::with(&["kb", "syn"]);
+        let mut s = Scans::default();
+        ports.scan(&mut s, &feed);
+        let _ = feed.take_lost();
+        ports.replug("kb");
+        ports.scan(&mut s, &feed);
+        // KB's releases went with its device; SYN is opened again under its name, quickly, so
+        // its held keys stay held (the backend's `Reopening` releases them when it is slow).
+        assert_eq!(feed.take_lost(), midi_port_bit(kb), "SYN ({syn}) is not released");
     }
 
     #[test]
