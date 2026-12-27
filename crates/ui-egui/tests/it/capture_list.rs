@@ -99,6 +99,112 @@ fn a_type_of_ones_own_is_set_in_the_window_and_listed() {
     assert_eq!(list["captures"][0]["name"], "Mild");
 }
 
+#[test]
+fn the_pedalboard_adds_switches_moves_and_removes_the_tracks_inserts() {
+    let (d, mut h, kick) = harness();
+    h.state_mut().ui.plugin_windows.clear();
+    h.state_mut().run("mix.insert_remove", json!({"track": kick.0, "slot": 0})).unwrap();
+    h.state_mut().run("edit.select", json!({"tracks": [kick.0]})).unwrap();
+    h.state_mut().run("window.pedalboard", json!({})).unwrap();
+    h.run_steps(3);
+    let chain = |h: &Harness<'_, SoundApp>| -> Vec<(String, bool)> {
+        let track = h.state().engine.session().track(kick).unwrap();
+        track.mixer.inserts.iter().flatten().map(|i| (i.preset.clone(), i.bypass)).collect()
+    };
+    let had = chain(&h).len();
+    press(&mut h, "+ Add Capture");
+    until(&mut h, |h| h.query_by_label("Mild").is_some());
+    press(&mut h, "Mild");
+    press(&mut h, "Loud");
+    let on = |name: &str| (name.to_string(), false);
+    assert_eq!(chain(&h)[had..], [on("Mild"), on("Loud")]);
+    press(&mut h, "On: Mild");
+    assert_eq!(chain(&h)[had], ("Mild".to_string(), true));
+    press(&mut h, "Off: Mild");
+    press(&mut h, "> Move Right: Mild");
+    assert_eq!(chain(&h)[had..], [on("Loud"), on("Mild")]);
+    // The list goes on with the one that is changed, in its place.
+    press(&mut h, "Change: Loud");
+    press(&mut h, "Clean");
+    assert_eq!(chain(&h)[had..], [on("Clean"), on("Mild")]);
+    press(&mut h, "× Remove: Mild");
+    assert_eq!(chain(&h)[had..], [on("Clean")]);
+    drop(d);
+}
+
+/// A box dragged past the others takes its place among them, in one step. Escape, or a drop away from the board, moves
+/// nothing.
+#[test]
+fn a_box_dragged_along_the_pedalboard_moves_there() {
+    let (d, mut h, kick) = harness();
+    h.state_mut().ui.plugin_windows.clear();
+    for slot in 0..5 {
+        h.state_mut().run("mix.insert_remove", json!({"track": kick.0, "slot": slot})).unwrap();
+    }
+    for (slot, plugin) in [(0, "gain"), (2, "compressor"), (3, "expander_gate")] {
+        h.state_mut().run("mix.insert", json!({"track": kick.0, "slot": slot, "plugin": plugin})).unwrap();
+    }
+    h.state_mut().run("edit.select", json!({"tracks": [kick.0]})).unwrap();
+    h.state_mut().run("window.pedalboard", json!({})).unwrap();
+    h.run_steps(3);
+    let chain = |h: &Harness<'_, SoundApp>| -> Vec<String> {
+        h.state().engine.session().track(kick).unwrap().mixer.inserts.iter().flatten().map(|i| i.plugin.clone()).collect()
+    };
+    // The switches stand in the middle at the foot of each box; beside one there is only the box.
+    let switch = |h: &Harness<'_, SoundApp>, n: usize| {
+        let mut all: Vec<egui::Rect> = h.query_all_by_label_contains("On: ").map(|s| s.rect()).collect();
+        all.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+        all[n].center()
+    };
+    let drag = |h: &mut Harness<'_, SoundApp>, from: egui::Pos2, to: egui::Pos2, escape: bool| {
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for event in [
+            egui::Event::PointerMoved(from),
+            button(from, true),
+            egui::Event::PointerMoved(from + egui::vec2(20.0, 0.0)),
+            egui::Event::PointerMoved(to),
+        ] {
+            h.event(event);
+            h.run_steps(2);
+        }
+        if escape {
+            for pressed in [true, false] {
+                h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                h.run_steps(1);
+            }
+        }
+        h.event(button(to, false));
+        h.run_steps(3);
+    };
+    let beside = egui::vec2(-50.0, 0.0);
+    let (first, last) = (switch(&h, 0) + beside, switch(&h, 2) + egui::vec2(50.0, 0.0));
+    let before = chain(&h);
+    drag(&mut h, first, last, true);
+    assert_eq!(chain(&h), before, "Escape");
+    assert!(h.state().ui.show_pedalboard, "which leaves the window open");
+    drag(&mut h, first, egui::pos2(last.x, 998.0), false);
+    assert_eq!(chain(&h), before, "away from the board");
+    drag(&mut h, first, last, false);
+    assert_eq!(chain(&h), ["compressor", "expander_gate", "gain"]);
+    let back = switch(&h, 0) + beside;
+    drag(&mut h, last - egui::vec2(100.0, 0.0), back, false);
+    assert_eq!(chain(&h), ["gain", "compressor", "expander_gate"]);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(chain(&h), ["compressor", "expander_gate", "gain"], "one step each");
+    // With every slot in use the board goes on in a second row, and a box goes from one row to the other.
+    for slot in 0..10 {
+        let plugin = if slot == 0 { "gain" } else { "compressor" };
+        h.state_mut().run("mix.insert", json!({"track": kick.0, "slot": slot, "plugin": plugin})).unwrap();
+    }
+    h.run_steps(5);
+    let (first, last) = (switch(&h, 0), switch(&h, 9));
+    assert!(last.y > first.y + 200.0 && h.ctx.content_rect().contains(last), "{last:?}");
+    drag(&mut h, first + beside, last + egui::vec2(50.0, 0.0), false);
+    assert_eq!(chain(&h).iter().position(|p| p == "gain"), Some(9));
+    drop(d);
+}
+
 #[derive(Debug)]
 struct Dropped(PathBuf);
 

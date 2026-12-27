@@ -171,7 +171,7 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     }))
 }
 
-fn load(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_plugin_slot(e, p, LOAD)?;
     let plugin = plugin_ref(e.session(), t, slot, LOAD)?.plugin.clone();
     let format = Format::of(&plugin).map_err(|why| bad(LOAD, why))?;

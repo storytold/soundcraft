@@ -9,7 +9,7 @@ use crate::localization::{error_text, text};
 use crate::theme::{Tokens, bold};
 use egui::Ui;
 use serde_json::json;
-use soundcraft_engine::cmd::captures::{Capture, Details, MAX_TYPE_CHARS, TYPES, captures, details};
+use soundcraft_engine::cmd::captures::{COLORS, Capture, Details, MAX_TYPE_CHARS, SPEAKERS, TYPES, captures, details};
 use soundcraft_model::TrackId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,11 @@ impl Captures {
             library.start(ctx, folder);
         }
         library.read.clone()
+    }
+
+    /// Remembers which file the slot plays: its name alone may be that of several.
+    pub(super) fn note_loaded(&mut self, at: (TrackId, usize), path: &Path) {
+        self.loaded.insert(at, path.to_path_buf());
     }
 
     /// What is fixed in the capture at `path`, or none while it is read: a long response takes a moment.
@@ -132,6 +137,37 @@ pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
             type_row(app, ui, &folder, playing);
         }
     });
+}
+
+/// The whole folder of captures, for the Pedalboard: what is clicked. With `slot`, what that plays is marked, and its
+/// type can be set.
+pub(super) fn choose(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: Option<usize>) -> Option<Capture> {
+    let plugin = soundcraft_dsp::plugins::captured_amp::INFO.id;
+    let folder = folder(app, plugin);
+    if app.services.pick_folder.is_none() && folder.is_empty() {
+        ui.label(text("No folder chooser here: add a capture with the mix.capture_insert command"));
+        return None;
+    }
+    folder_row(app, ui, plugin, &folder);
+    let all = read(app, ui, &folder)?;
+    // (no slot has this number)
+    let at = (tid, usize::MAX);
+    let words = search_words(app, at);
+    let shown: Vec<&Capture> = all.iter().filter(|c| c.matches(&words)).collect();
+    let playing = slot.and_then(|slot| playing(app, tid, slot, &all));
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        if slot.is_some() {
+            chosen = browse_buttons(ui, &shown, playing);
+        }
+        search_field(app, ui, at);
+    });
+    let chosen = list(ui, &shown, playing).or(chosen).cloned();
+    if let Some(playing) = playing {
+        facts_row(app, ui, playing);
+        type_row(app, ui, &folder, playing);
+    }
+    chosen
 }
 
 /// What is in `folder`. Without a folder, while it is read for the first time and when it can't be, there is none, and
@@ -272,7 +308,7 @@ fn list<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>) -> Op
 }
 
 /// What is fixed in `capture`, in words, what matters most first.
-fn facts(app: &mut SoundApp, ui: &Ui, capture: &Capture) -> Vec<String> {
+pub(super) fn facts(app: &mut SoundApp, ui: &Ui, capture: &Capture) -> Vec<String> {
     let Some(d) = app.captures.details(ui.ctx(), &capture.path) else { return Vec::new() };
     let number = |x: f64, digits: usize| {
         let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
@@ -305,7 +341,7 @@ fn facts_row(app: &mut SoundApp, ui: &mut Ui, playing: &Capture) {
 
 /// Sets what the capture that plays is of, or its whole pack.
 fn type_row(app: &mut SoundApp, ui: &mut Ui, folder: &str, playing: &Capture) {
-    let mut chosen = None;
+    let (mut chosen, mut color, mut speakers) = (None, None, None);
     ui.horizontal_wrapped(|ui| {
         let label = ui.label(text("Type"));
         let combo = egui::ComboBox::from_id_salt("capture_type").selected_text(text(&playing.kind)).show_ui(ui, |ui| {
@@ -330,6 +366,10 @@ fn type_row(app: &mut SoundApp, ui: &mut Ui, folder: &str, playing: &Capture) {
         if !playing.pack.is_empty() {
             ui.checkbox(&mut app.captures.whole_pack, text("Whole pack"));
         }
+        color = color_menu(ui);
+        if has_speakers(&playing.kind) {
+            speakers = speakers_box(ui, playing.speakers);
+        }
     });
     let whole = app.captures.whole_pack && !playing.pack.is_empty();
     let path = if whole { playing.path.parent().unwrap_or(&playing.path) } else { &playing.path }.to_string_lossy();
@@ -340,6 +380,68 @@ fn type_row(app: &mut SoundApp, ui: &mut Ui, folder: &str, playing: &Capture) {
         let kind = kind.as_deref().map_or_else(|| text("Go by the File"), text);
         app.ui.say(crate::localized_format!("Type: {kind}", kind = kind));
     }
+    if let Some(color) = color
+        && app.run("mix.capture_color", json!({"folder": folder, "path": path, "color": color})).is_ok()
+    {
+        app.captures.read_again(ui.ctx());
+        app.ui.say(crate::localized_format!("Color: {color}", color = text(color.unwrap_or("Color of Its Type"))));
+    }
+    if let Some(speakers) = speakers
+        && app.run("mix.capture_speakers", json!({"folder": folder, "path": path, "speakers": speakers})).is_ok()
+    {
+        app.captures.read_again(ui.ctx());
+        app.ui.say(crate::localized_format!("Speakers: {speakers}", speakers = speakers.unwrap_or_else(|| text("Go by the Name"))));
+    }
+}
+
+/// Whether a capture of type `kind` is of speakers, alone or in an amp.
+pub(super) fn has_speakers(kind: &str) -> bool {
+    matches!(kind, "Speaker Cabinet" | "Amp with Speaker")
+}
+
+/// Which speakers a cabinet has, for its picture on the Pedalboard. `Some(None)` goes by its names.
+fn speakers_box(ui: &mut Ui, now: Option<&'static str>) -> Option<Option<&'static str>> {
+    let mut chosen = None;
+    let label = ui.label(text("Speakers"));
+    let combo = egui::ComboBox::from_id_salt("capture_speakers").width(80.0).selected_text(now.unwrap_or("–")).show_ui(ui, |ui| {
+        if ui.selectable_label(false, text("Go by the Name")).clicked() {
+            chosen = Some(None);
+        }
+        for speakers in SPEAKERS {
+            if ui.selectable_label(now == Some(speakers), speakers).clicked() {
+                chosen = Some(Some(speakers));
+            }
+        }
+    });
+    combo.response.labelled_by(label.id);
+    chosen
+}
+
+/// The colours a capture can be drawn in on the Pedalboard, by name. `Some(None)` is the one of its type.
+fn color_menu(ui: &mut Ui) -> Option<Option<&'static str>> {
+    let mut chosen = None;
+    ui.menu_button(text("Color"), |ui| {
+        if ui.button(text("Color of Its Type")).clicked() {
+            chosen = Some(None);
+        }
+        for (name, [r, g, b]) in COLORS {
+            let swatch = egui::RichText::new("⏺ ").color(egui::Color32::from_rgb(r, g, b));
+            if ui.button((swatch, text(name))).clicked() {
+                chosen = Some(Some(name));
+            }
+        }
+    });
+    chosen
+}
+
+/// The capture that `slot` plays, from the folder of its plugin, when that was read.
+pub(super) fn known(app: &mut SoundApp, ctx: &egui::Context, tid: TrackId, slot: usize, plugin: &str) -> Option<Capture> {
+    // The Pedalboard adds from the one folder of captures; the IR Reverb may have one of its own.
+    let folders = [app.ui.capture_folder.clone(), folder(app, plugin)];
+    folders.iter().filter(|f| !f.is_empty()).find_map(|f| {
+        let all = app.captures.library(ctx, f)?.ok()?;
+        playing(app, tid, slot, &all).cloned()
+    })
 }
 
 fn load(app: &mut SoundApp, at: (TrackId, usize), c: &Capture) {
@@ -350,8 +452,13 @@ fn load(app: &mut SoundApp, at: (TrackId, usize), c: &Capture) {
         super::plugins::load_preset_file(app, at.0, at.1, &path)
     };
     if done {
-        app.captures.loaded.insert(at, c.path.clone());
+        app.captures.note_loaded(at, &c.path);
     }
+}
+
+/// Whether `plugin` plays what a folder of captures holds.
+pub(super) fn plays_captures(plugin: &str) -> bool {
+    plugin == REVERB || soundcraft_dsp::keeps_file(plugin)
 }
 
 fn is_zip(path: &Path) -> bool {

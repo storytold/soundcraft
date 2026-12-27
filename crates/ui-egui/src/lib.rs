@@ -186,6 +186,8 @@ pub struct UiState {
     pub kept_announcements: Vec<KeptAnnouncement>,
     pub show_automation: bool,
     pub show_color_palette: bool,
+    /// The Pedalboard: a track's inserts as boxes in a row.
+    pub show_pedalboard: bool,
     /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
     #[serde(skip)]
     pub color_palette_hold: bool,
@@ -369,6 +371,7 @@ impl Default for UiState {
             kept_announcements: Vec::new(),
             show_automation: false,
             show_color_palette: false,
+            show_pedalboard: false,
             color_palette_hold: false,
             color_palette_held: None,
             color_palette_target: crate::panels::PaletteTarget::Tracks,
@@ -954,6 +957,7 @@ pub struct SoundApp {
     wants_keyboard: bool,
     /// The folders of captures that were read for the effect windows.
     pub(crate) captures: panels::captures::Captures,
+    pub(crate) pedalboard: panels::pedalboard::Pedalboard,
     /// Where a dropped audio file becomes an IR Reverb's response, and a dropped `.nam` file a Captured Amp's amp: the
     /// window, track and slot (last frame's rects).
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,

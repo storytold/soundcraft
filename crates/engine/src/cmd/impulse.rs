@@ -58,7 +58,7 @@ fn reverb_mut<'a>(e: &'a mut Engine, cmd: &str, t: TrackId, slot: usize) -> Resu
     e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad(cmd, "empty slot"))
 }
 
-fn load(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` required"))?.to_string();
     let at = reverb_slot(e, LOAD, p)?;
     load_file(e, at, &path, None)

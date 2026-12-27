@@ -1,5 +1,6 @@
 //! A folder of captures: `.nam` files for the Captured Amp and impulse responses for the IR Reverb, as they were
 //! downloaded. `mix.capture_list` says what is in it and of what type each is, `mix.capture_type` sets a type by hand,
+//! `mix.capture_color` the colour it is drawn in, `mix.capture_speakers` which speakers it has,
 //! and `mix.capture_add` puts a pack (a `.zip`) or a single file into the folder.
 //!
 //! A `.nam` file may say that it is a pedal, but not which kind, and an audio file says nothing. So a type is read from
@@ -7,12 +8,14 @@
 //! in the folder itself, so it moves with it.
 
 use super::impulse_library::{hidden, is_audio};
-use super::{CommandSpec, always, bad, str_param};
+use super::mix::optional_slot;
+use super::{CommandSpec, always, bad, has_selection, str_param, tracks_required};
 use crate::{Engine, EngineError, Result, cmd, file_access, io};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soundcraft_dsp::plugins::captured_amp::MAX_FILE_BYTES;
+use soundcraft_model::INSERT_SLOTS;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -20,7 +23,10 @@ use std::path::{Path, PathBuf};
 const LIST: &str = "mix.capture_list";
 const TYPE: &str = "mix.capture_type";
 const INFO: &str = "mix.capture_info";
+const COLOR: &str = "mix.capture_color";
+const SPEAKER_SET: &str = "mix.capture_speakers";
 const ADD: &str = "mix.capture_add";
+const INSERT: &str = "mix.capture_insert";
 
 /// The plugins that play captures.
 const AMP: &str = soundcraft_dsp::plugins::captured_amp::INFO.id;
@@ -62,6 +68,25 @@ pub const TYPES: [&str; 16] = [
     "Other",
 ];
 
+/// The colours that go by a name. They are drawn as any other is.
+pub const COLORS: [(&str, [u8; 3]); 12] = [
+    ("Green", [62, 142, 78]),
+    ("Yellow", [222, 184, 54]),
+    ("Orange", [214, 122, 40]),
+    ("Red", [178, 48, 46]),
+    ("Pink", [212, 112, 150]),
+    ("Purple", [118, 80, 158]),
+    ("Blue", [44, 92, 168]),
+    ("Light Blue", [104, 168, 206]),
+    ("Cream", [226, 214, 184]),
+    ("White", [236, 236, 232]),
+    ("Gray", [128, 132, 138]),
+    ("Black", [38, 38, 42]),
+];
+
+/// The speakers a cabinet can have: how many, and their size in inches.
+pub const SPEAKERS: [&str; 9] = ["1x8", "1x10", "1x12", "1x15", "2x10", "2x12", "4x10", "4x12", "8x10"];
+
 /// The words in a pack's name that tell which kind of pedal it holds.
 const PEDAL_WORDS: [(&str, &str); 11] = [
     ("overdrive", "Overdrive"),
@@ -89,7 +114,7 @@ const RESPONSE_WORDS: [(&str, &str); 6] = [
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "mix.capture_list", "List Captures", [], None, "{folder, filter?: part of the name, pack, gear or type} → {captures: [{name, path, pack (the folders it is in, \"\" at the top), plugin: \"captured_amp\" | \"ir_reverb\" (what plays it), type, type_from: \"file\" | \"name\" | \"set\", gear?, error?: why it can't be played}]}: the .nam files and impulse responses in the folder and the folders in it, by type, pack and name. Load one with mix.load_plugin_preset or mix.impulse_load", always, list),
+        cmd!(query "mix.capture_list", "List Captures", [], None, "{folder, filter?: part of the name, pack, gear or type} → {captures: [{name, path, pack (the folders it is in, \"\" at the top), plugin: \"captured_amp\" | \"ir_reverb\" (what plays it), type, type_from: \"file\" | \"name\" | \"set\", gear?, color?: \"#rrggbb\" when one was set, speakers?: such as \"4x12\", when one was set or its names say so, error?: why it can't be played}]}: the .nam files and impulse responses in the folder and the folders in it, by type, pack and name. Load one with mix.load_plugin_preset or mix.impulse_load", always, list),
         cmd!(query "mix.capture_info", "Show Capture Details", [], None, "{path: a .nam file or an impulse response} → {gear?, made_by?, tone?, sample_rate, rings_seconds?, echo_ms?, repeats?}: what is fixed in a capture, as far as the file tells. `rings_seconds` is how long a response is heard, `echo_ms` the time between its echoes and `repeats` how many are heard, both measured in its sound and only there when the echoes come evenly", always, info),
         cmd!(
             noundo
@@ -103,6 +128,26 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(
             noundo
+            "mix.capture_color",
+            "Set Capture Color",
+            [],
+            None,
+            "{folder, path: a capture in it, or a folder in it for all captures there, color: Green, Yellow, Orange, Red, Pink, Purple, Blue, Light Blue, Cream, White, Gray, Black or \"#rrggbb\"; null: the one of its type} → {path, color: \"#rrggbb\" or null}. The colour the Pedalboard draws it in, kept beside its type. Can't be undone: set it again",
+            always,
+            set_color
+        ),
+        cmd!(
+            noundo
+            "mix.capture_speakers",
+            "Set Capture Speakers",
+            [],
+            None,
+            "{folder, path: a capture in it, or a folder in it for all captures there, speakers: 1x8, 1x10, 1x12, 1x15, 2x10, 2x12, 4x10, 4x12 or 8x10; null: go by its names again} → {path, speakers}. How many speakers a cabinet or a combo has and their size in inches, as the Pedalboard draws them. It changes no sound. Kept beside its type. Can't be undone: set it again",
+            always,
+            set_speakers
+        ),
+        cmd!(
+            noundo
             "mix.capture_add",
             "Add Captures",
             [],
@@ -110,6 +155,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{folder, path: a .zip pack, a .nam file or an audio file} → {pack: the new folder, null for a single file, added: [paths], skipped: [{name, reason}]}. A pack is unpacked into a new folder with its name. Only captures are taken out of it. A pack or file that is there already is an error, and nothing is replaced. Can't be undone",
             always,
             add
+        ),
+        cmd!(
+            "mix.capture_insert",
+            "Insert Capture",
+            [],
+            None,
+            "{track?, path: a .nam file or an impulse response, slot?: the slot to use, whatever it holds (absent: the one after the last insert), type?: as mix.capture_list gives it} → {track, slot, plugin}. Puts in the plugin that plays the file, the Captured Amp or the IR Reverb, and loads the file. A slot that holds that plugin already keeps it and its settings. A Speaker Cabinet starts at Mix 100 %",
+            has_selection,
+            insert
         ),
     ]
 }
@@ -139,6 +193,10 @@ pub struct Capture {
     pub kind_from: TypeFrom,
     /// The make and model the file names.
     pub gear: Option<String>,
+    /// The colour a person gave it.
+    pub color: Option<[u8; 3]>,
+    /// One of [`SPEAKERS`], when a person or its names say so.
+    pub speakers: Option<&'static str>,
     /// Why it can't be played, when that is known without loading it.
     pub error: Option<String>,
 }
@@ -165,6 +223,12 @@ impl Capture {
         });
         if let Some(gear) = &self.gear {
             v["gear"] = json!(gear);
+        }
+        if let Some(color) = self.color {
+            v["color"] = json!(hex(color));
+        }
+        if let Some(speakers) = self.speakers {
+            v["speakers"] = json!(speakers);
         }
         if let Some(error) = &self.error {
             v["error"] = json!(error);
@@ -238,16 +302,20 @@ fn capture(library: &Path, path: PathBuf, set: &Notes) -> Option<Capture> {
     let pack = key.as_deref().and_then(|k| k.rsplit_once('/')).map_or(String::new(), |(pack, _)| pack.to_string());
     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let (mut kind, mut kind_from, gear, mut error) = if nam { amp_type(&path, &pack) } else { response_type(&path, &pack, &name) };
+    let mut color = None;
+    let mut speakers = [Some(name.as_str()), Some(pack.as_str()), gear.as_deref()].into_iter().flatten().find_map(speakers_in);
     if let Some(key) = &key {
         if let Some(chosen) = nearest(&set.types, key) {
             (kind, kind_from) = (chosen.clone(), TypeFrom::Set);
         }
+        color = nearest(&set.colors, key).and_then(|text| named_color(text));
+        speakers = nearest(&set.speakers, key).and_then(|text| named_speakers(text)).or(speakers);
     } else {
         // Commands and sessions keep a path as text.
         error = Some(format!("{name}: its path isn't valid Unicode"));
     }
     let plugin = if nam { AMP } else { RESPONSE };
-    Some(Capture { path, name, pack, plugin, kind, kind_from, gear, error })
+    Some(Capture { path, name, pack, plugin, kind, kind_from, gear, color, speakers, error })
 }
 
 /// What is set for `key` itself, else for the nearest folder it is in.
@@ -465,6 +533,10 @@ fn word_in(words: &[(&str, &'static str)], names: [&str; 2]) -> Option<&'static 
 struct Notes {
     #[serde(default)]
     types: BTreeMap<String, String>,
+    #[serde(default)]
+    colors: BTreeMap<String, String>,
+    #[serde(default)]
+    speakers: BTreeMap<String, String>,
 }
 
 fn notes(library: &Path) -> Result<Notes> {
@@ -478,6 +550,81 @@ fn notes(library: &Path) -> Result<Notes> {
         return Err(refuse("too large for a list of capture types"));
     }
     serde_json::from_slice(&data).map_err(|e| refuse(&format!("the list of capture types can't be read: {e}")))
+}
+
+/// Sets or takes away a note on what `p` names: `of` picks which of the kinds.
+fn note(cmd: &str, p: &Value, of: fn(&mut Notes) -> &mut BTreeMap<String, String>, value: Option<&str>) -> Result<String> {
+    let library = folder_param(cmd, p)?;
+    let path = str_param(p, "path").ok_or_else(|| bad(cmd, "`path` required"))?;
+    check_folder(library)?;
+    let key = key(library, Path::new(path)).ok_or_else(|| bad(cmd, format!("`{path}` is not in `{}`", library.display())))?;
+    if !io::is_there(Path::new(path))? {
+        return Err(EngineError::Io(format!("{path}: no such file or folder")));
+    }
+    let mut notes = notes(library)?;
+    match value {
+        Some(value) => of(&mut notes).insert(key, value.to_string()),
+        None => of(&mut notes).remove(&key),
+    };
+    let text = serde_json::to_vec_pretty(&notes).map_err(|e| EngineError::Io(e.to_string()))?;
+    if text.len() > MAX_TYPES_BYTES {
+        return Err(EngineError::Io("too many capture types".into()));
+    }
+    io::write_file(&library.join(TYPES_FILE).to_string_lossy(), &text)?;
+    Ok(path.to_string())
+}
+
+fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// The colour `text` names, or writes as `#rrggbb`.
+fn named_color(text: &str) -> Option<[u8; 3]> {
+    let text = text.trim();
+    if let Some((_, color)) = COLORS.iter().find(|(name, _)| name.eq_ignore_ascii_case(text)) {
+        return Some(*color);
+    }
+    let digits = text.strip_prefix('#').filter(|d| d.len() == 6 && d.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
+fn set_color(_: &mut Engine, p: &Value) -> Result<Value> {
+    let refuse = || bad(COLOR, "`color` must be the name of a colour, \"#rrggbb\", or null for the one of its type");
+    let color = match p.get("color") {
+        Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(hex(named_color(text).ok_or_else(refuse)?)),
+        _ => return Err(refuse()),
+    };
+    let path = note(COLOR, p, |notes| &mut notes.colors, color.as_deref())?;
+    Ok(json!({"path": path, "color": color}))
+}
+
+/// The one of [`SPEAKERS`] that `text` is.
+fn named_speakers(text: &str) -> Option<&'static str> {
+    SPEAKERS.iter().find(|s| s.eq_ignore_ascii_case(text.trim())).copied()
+}
+
+/// The first of [`SPEAKERS`] in `text`: "Mesa 4x12 V30", "2X12", "1x12C".
+fn speakers_in(text: &str) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    text.match_indices('x').find_map(|(at, _)| {
+        let (before, after) = (text.get(..at)?, text.get(at + 1..)?);
+        let count = before.len() - before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        let inches = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        named_speakers(text.get(at - count..=at + inches)?)
+    })
+}
+
+fn set_speakers(_: &mut Engine, p: &Value) -> Result<Value> {
+    let refuse = || bad(SPEAKER_SET, format!("`speakers` must be one of {}, or null to go by the names", SPEAKERS.join(", ")));
+    let speakers = match p.get("speakers") {
+        Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(named_speakers(text).ok_or_else(refuse)?),
+        _ => return Err(refuse()),
+    };
+    let path = note(SPEAKER_SET, p, |notes| &mut notes.speakers, speakers)?;
+    Ok(json!({"path": path, "speakers": speakers}))
 }
 
 /// `text` as a type: a known one in its own spelling, else as it is written.
@@ -495,23 +642,7 @@ fn set_type(_: &mut Engine, p: &Value) -> Result<Value> {
         Some(Value::String(text)) => Some(named_type(text)?),
         _ => return Err(bad(TYPE, "`type` must be text, or null to go by the file")),
     };
-    let library = folder_param(TYPE, p)?;
-    let path = str_param(p, "path").ok_or_else(|| bad(TYPE, "`path` required"))?;
-    check_folder(library)?;
-    let key = key(library, Path::new(path)).ok_or_else(|| bad(TYPE, format!("`{path}` is not in `{}`", library.display())))?;
-    if !io::is_there(Path::new(path))? {
-        return Err(EngineError::Io(format!("{path}: no such file or folder")));
-    }
-    let mut notes = notes(library)?;
-    match &kind {
-        Some(kind) => notes.types.insert(key, kind.clone()),
-        None => notes.types.remove(&key),
-    };
-    let text = serde_json::to_vec_pretty(&notes).map_err(|e| EngineError::Io(e.to_string()))?;
-    if text.len() > MAX_TYPES_BYTES {
-        return Err(EngineError::Io("too many capture types".into()));
-    }
-    io::write_file(&library.join(TYPES_FILE).to_string_lossy(), &text)?;
+    let path = note(TYPE, p, |notes| &mut notes.types, kind.as_deref())?;
     Ok(json!({"path": path, "type": kind}))
 }
 
@@ -598,6 +729,51 @@ fn add_pack(library: &Path, path: &Path) -> Result<Value> {
     Ok(json!({"pack": pack.to_string_lossy(), "added": added, "skipped": skipped}))
 }
 
+/// Puts the plugin that plays a capture into a slot and loads the capture, as one undo step.
+fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
+    let path = str_param(p, "path").ok_or_else(|| bad(INSERT, "`path` required"))?;
+    let file = Path::new(path);
+    let nam = is_nam(file);
+    if !nam && !is_audio(file) {
+        return Err(EngineError::Io(format!("{path}: not a .nam file or an audio file")));
+    }
+    let plugin = if nam { AMP } else { RESPONSE };
+    let t = tracks_required(e, INSERT, p)?.first().copied().ok_or_else(|| bad(INSERT, "no track"))?;
+    let slots = e.session().track(t).map(|t| t.mixer.inserts.as_slice()).unwrap_or_default();
+    let slot = match optional_slot(p, INSERT, INSERT_SLOTS)? {
+        Some(slot) => slot,
+        // After the last one: the first free slot may be in the middle of the sound.
+        None => slots.iter().rposition(Option::is_some).map_or(0, |last| last + 1),
+    };
+    if slot >= INSERT_SLOTS {
+        return Err(bad(INSERT, "no free slot after the last insert: give `slot` to replace one"));
+    }
+    let plays = slots.get(slot).is_some_and(|ins| ins.as_ref().is_some_and(|ins| ins.plugin == plugin));
+    let at = json!({"track": t.0, "slot": slot});
+    if !plays {
+        let kind = match str_param(p, "type") {
+            Some(kind) => kind.to_string(),
+            None if nam => String::new(),
+            None => response_type(file, "", &file.file_stem().unwrap_or_default().to_string_lossy()).0,
+        };
+        let mut new = at.clone();
+        new["plugin"] = json!(plugin);
+        // The sound goes through a cabinet: none of it passes beside.
+        if kind == "Speaker Cabinet" {
+            new["params"] = json!({"mix": 100.0});
+        }
+        super::mix::insert(e, &new)?;
+    }
+    let mut load = at;
+    load["path"] = json!(path);
+    if nam {
+        super::plugin_presets::load(e, &load)?
+    } else {
+        super::impulse::load(e, &load)?
+    };
+    Ok(json!({"track": t.0, "slot": slot, "plugin": plugin}))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -676,6 +852,26 @@ mod tests {
         set("Screamer/B.nam", Value::Null).unwrap();
         assert_eq!(kind(d.path(), "B"), "Overdrive");
         assert!(set("../elsewhere.nam", json!("Fuzz")).is_err());
+        // A colour is kept beside the type, and neither takes the other away.
+        let paint = |path: &str, color: &str| run("mix.capture_color", json!({"folder": d.path(), "path": d.path().join(path), "color": color}));
+        paint("Screamer", "green").unwrap();
+        paint("Screamer/B.nam", "#102030").unwrap();
+        assert!(paint("Screamer", "#12é45").is_err());
+        set("Screamer/A.nam", json!("Boost")).unwrap();
+        let colors: Vec<_> = captures(d.path()).unwrap().into_iter().map(|c| (c.name, c.kind, c.color)).collect();
+        assert_eq!(colors[0], ("A".to_string(), "Boost".to_string(), super::named_color("Green")));
+        assert_eq!(colors[1], ("B".to_string(), "Overdrive".to_string(), Some([0x10, 0x20, 0x30])));
+        // Speakers go by the names until they are set.
+        assert_eq!(
+            ["Mesa 4X12 V30", "Øx 12x120 cab 2x10", "x", "4x120", "14x12"].map(super::speakers_in),
+            [Some("4x12"), Some("2x10"), None, None, None]
+        );
+        put(d.path(), "Cab 1x12/C.nam", &nam("amp_cab"));
+        let speakers = || captures(d.path()).unwrap().into_iter().find(|c| c.name == "C").unwrap().speakers;
+        assert_eq!(speakers(), Some("1x12"));
+        run("mix.capture_speakers", json!({"folder": d.path(), "path": d.path().join("Cab 1x12"), "speakers": "2X12"})).unwrap();
+        assert_eq!(speakers(), Some("2x12"));
+        assert!(run("mix.capture_speakers", json!({"folder": d.path(), "path": d.path().join("Cab 1x12"), "speakers": "3x12"})).is_err());
         // A list that can't be read is not written over.
         put(d.path(), TYPES_FILE, b"{");
         assert!(set("Screamer", json!("Fuzz")).is_err());
@@ -728,6 +924,37 @@ mod tests {
         let hall = super::details(&d.path().join("Hall.wav")).unwrap();
         assert_eq!(hall.echo_ms, None);
         assert!(hall.rings_seconds.unwrap() > echo.rings_seconds.unwrap());
+    }
+
+    #[test]
+    fn a_capture_goes_in_after_the_last_insert_with_the_plugin_that_plays_it_as_one_undo_step() {
+        let d = tempfile::tempdir().unwrap();
+        put(
+            d.path(),
+            "Amp.nam",
+            br#"{"version":"0.5.4","architecture":"Linear","config":{"receptive_field":1,"bias":false},"weights":[0.5],"sample_rate":48000}"#,
+        );
+        put(d.path(), "Box.wav", &wav(0.1));
+        put(d.path(), "Bad.nam", b"nothing");
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Guitar"})).unwrap();
+        e.execute("mix.insert", &json!({"track": "Guitar", "slot": 2, "plugin": "gain"})).unwrap();
+        let held = |e: &Engine| -> Vec<Option<String>> {
+            e.session().track_by_name("Guitar").unwrap().mixer.inserts.iter().map(|i| i.as_ref().map(|i| i.plugin.clone())).collect()
+        };
+        let before = held(&e);
+        let add = |e: &mut Engine, name: &str| e.execute("mix.capture_insert", &json!({"track": "Guitar", "path": d.path().join(name)}));
+        assert_eq!(add(&mut e, "Amp.nam").unwrap()["slot"], 3);
+        assert_eq!(add(&mut e, "Box.wav").unwrap()["plugin"], "ir_reverb");
+        assert_eq!(e.session().track_by_name("Guitar").unwrap().mixer.inserts[4].as_ref().unwrap().params["mix"], 100.0);
+        let two = held(&e);
+        // One that can't be played leaves no plugin behind.
+        add(&mut e, "Bad.nam").unwrap_err();
+        assert_eq!(held(&e), two);
+        for _ in 0..2 {
+            e.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(held(&e), before);
     }
 
     #[test]

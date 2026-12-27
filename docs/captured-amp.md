@@ -59,6 +59,24 @@ and set **Mix** to 100 %. A capture of an amp with its speaker needs no cabinet 
 
 For a pedal in front of an amp, use two Captured Amps: the pedal in the first insert, the amp in the next.
 
+## 5. See the whole chain on the Pedalboard
+
+**Window › Pedalboard** shows the inserts of the selected track as boxes, in the order the sound goes
+through them: pedals, amps, cabinets, and plain boxes for other effects. It is another view of Inserts A
+to J, so what you change there changes in the Mix window too.
+
+- **+ Add Capture** opens your captures folder below the boxes. A click puts a capture after the last
+  effect, with the plugin that plays it: the Captured Amp for a `.nam` file, the IR Reverb for an audio
+  file. **+ Other Effect…** opens the list of all plugins.
+- Drag a box to another place, or use **<** and **>** below it. **Change** puts another capture in its
+  place, **Open** shows the plugin's own window, and **×** takes it out.
+- The foot switch turns the effect on and off.
+- While you choose with **Change**, you can set the capture's type, its colour and, for a cabinet or an amp
+  with a speaker, which speakers it is drawn with. A name with "4x12" in it sets that by itself. These only
+  change the picture, never the sound.
+
+A usual order is pedals, amp, speaker cabinet, then delay and reverb.
+
 ## The knobs
 
 | Knob | What it does |
