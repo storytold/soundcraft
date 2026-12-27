@@ -799,6 +799,56 @@ fn saturator_adds_harmonics_and_stays_bounded() {
     assert!(spec[third - 1..=third + 1].iter().cloned().fold(f32::MIN, f32::max) > -30.0);
 }
 
+/// The Guitar Amp set as in `set`, playing `x` on one channel.
+fn amp(set: &[(&str, f32)], x: Vec<f32>) -> Vec<f32> {
+    let mut p = prepared("guitar_amp");
+    for (id, v) in set {
+        assert!(p.set_param(id, *v), "{id}");
+    }
+    p.reset();
+    run(p.as_mut(), &[x]).remove(0)
+}
+
+/// Clipping makes overtones above what the sample rate holds. They must not come back as notes that aren't there.
+#[test]
+fn guitar_amp_folds_no_overtones_back() {
+    let bin = SR / 8192.0;
+    // Not a divisor of the sample rate, or what folds back would land on the overtones.
+    let hz = 856.0 * bin;
+    let out = amp(&[("voice", 2.0), ("gain", 10.0), ("cabinet", 0.0)], sine(hz, 0.5, 16_384));
+    let spec = soundcraft_dsp::spectrum::magnitude_db(&out[8192..], 8192);
+    let (mut notes, mut false_notes) = (f32::MIN, f32::MIN);
+    for (i, db) in spec.iter().enumerate().skip(20).filter(|(i, _)| (*i as f32) * bin < 16_000.0) {
+        let off = i % 856;
+        let of = if off.min(856 - off) < 8 { &mut notes } else { &mut false_notes };
+        *of = of.max(*db);
+    }
+    assert!(false_notes < notes - 35.0, "{false_notes} dB of false notes under {notes} dB");
+}
+
+/// Gain adds distortion more than level, a dark cabinet takes the fizz away, and the knobs do what they say.
+#[test]
+fn guitar_amp_controls_do_what_they_say() {
+    let low = |set: &[(&str, f32)], hz: f32| amp(set, sine(hz, 0.1, 48_000))[24_000..].to_vec();
+    let dirt = |gain: f32| {
+        let out = low(&[("voice", 1.0), ("gain", gain), ("cabinet", 0.0)], 200.0);
+        tone_level(&out, 600.0) / tone_level(&out, 200.0)
+    };
+    assert!(dirt(9.0) > 1.5 * dirt(1.0), "{} against {}", dirt(9.0), dirt(1.0));
+    // A quiet guitar is brought up to where the amp clips.
+    let driven = |input: f32| {
+        let out = low(&[("voice", 1.0), ("gain", 1.0), ("cabinet", 0.0), ("input", input)], 200.0);
+        tone_level(&out, 600.0) / tone_level(&out, 200.0)
+    };
+    assert!(driven(18.0) > 1.5 * driven(0.0), "{} against {}", driven(18.0), driven(0.0));
+    let fizz = |cabinet: f32| rms(&low(&[("voice", 0.0), ("cabinet", cabinet)], 9_000.0));
+    assert!(fizz(1.0) < 0.3 * fizz(0.0) && fizz(2.0) < fizz(1.0));
+    for (knob, hz) in [("bass", 80.0), ("mid", 650.0), ("treble", 4_000.0), ("presence", 6_000.0)] {
+        let level = |v: f32| rms(&low(&[("voice", 0.0), ("gain", 0.0), ("cabinet", 0.0), (knob, v)], hz));
+        assert!(level(10.0) > 1.5 * level(0.0), "{knob}: {} against {}", level(10.0), level(0.0));
+    }
+}
+
 /// Amplitude of the `freq` component of `x` (a whole number of cycles keeps it exact).
 fn tone_level(x: &[f32], freq: f32) -> f32 {
     let (mut re, mut im) = (0.0f64, 0.0f64);
@@ -1437,7 +1487,7 @@ fn switches_do_not_click() {
         }
         out
     };
-    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 8] = [
+    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 10] = [
         ("phaser", &[("mix", 100.0)], "stages", [0.0, 4.0]),
         ("ring_mod", &[("frequency", 30.0)], "effect", [0.0, 1.0]),
         ("ring_mod", &[("frequency", 200.0)], "effect", [0.0, 2.0]),
@@ -1446,6 +1496,8 @@ fn switches_do_not_click() {
         ("saturator", &[], "tone", [1000.0, 20_000.0]),
         ("chorus", &[("mix", 100.0), ("rate", 5.0), ("depth", 100.0)], "spread", [0.0, 100.0]),
         ("de_esser", &[("freq", 2000.0)], "listen", [0.0, 1.0]),
+        ("guitar_amp", &[], "voice", [0.0, 2.0]),
+        ("guitar_amp", &[], "cabinet", [0.0, 2.0]),
     ];
     for (id, set, param, ends) in cases {
         for [before, after] in [ends, [ends[1], ends[0]]] {

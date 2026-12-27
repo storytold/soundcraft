@@ -25,6 +25,7 @@ The algorithm labels describe the existing behavior. This change does not add a 
 | --- | --- | --- |
 | 2026-12-15 | Monitor Input on Record-Enabled Tracks (`options.monitor_record_enabled_input`) | Says what the option does in ordinary words; the incumbent's own name for this option is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
 | 2026-12-24 | Headphone Mix (`mix.headphone_mix`) | Says what it is for in ordinary words: a mix of its own on an output path, for a performer's headphones. No trademark register search was run |
+| 2026-12-27 | Guitar Amp (`guitar_amp`), with the voices Clean, Crunch and Lead | Says what it is in ordinary words. Web search only: Apple's older "Guitar Amp Pro" is the closest product name; "guitar amp" itself is used throughout as the common word for the thing (Sound on Sound, Native Instruments, Apple's help). No trademark register search was run |
 
 ## Deferred to RFC-0029
 
@@ -55,7 +56,7 @@ The window keeps a second, UI-only list for commands that exist but whose featur
 | D-Verb | Room Reverb / `room_reverb` |
 | Mod Delay III | Mod Delay / `mod_delay` |
 | Sci-Fi | Ring Modulator / `ring_mod` |
-| Eleven Lite / SansAmp PSA-1 | Saturator / `saturator` |
+| Eleven Lite / SansAmp PSA-1 | Guitar Amp / `guitar_amp` |
 | Lo-Fi | Bit Crusher / `lofi` |
 | Recti-Fi | Rectifier / `rectifier` |
 
