@@ -1,7 +1,7 @@
 //! Synthetic impulse measurement for #2040. No third-party plug-ins or user sessions.
 
 use craft_audio::AudioBuffer;
-use soundcraft_mix::{MixEngine, PreparedPathPdc, render_bus, render_range};
+use soundcraft_mix::{Alignment, MixEngine, PreparedPathPdc, RangeRender, render_bus, render_range};
 use soundcraft_model::{BusId, ChannelFormat, Clip, Insert, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate};
 use std::sync::Arc;
@@ -847,4 +847,49 @@ fn an_unchanged_output_whose_delay_outgrows_its_kept_history_plays_every_sample(
         }
     }
     assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
+}
+
+/// A stem omits the plugins on a soloed-out feeder. Its still-audible sibling must
+/// wait exactly as it would with the silent feeder's plugins present, including
+/// the first partial output block after the render removes the latency.
+#[test]
+fn a_stem_keeps_the_timing_of_a_soloed_out_feeder() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let fast = click(&mut s, "Fast", SourceId(902), 0);
+    let slow = click(&mut s, "Slow", SourceId(903), 1);
+    let bus = s.add_bus("Joint", ChannelFormat::Stereo);
+    s.track_mut(fast).unwrap().mixer.output = Route::Bus(bus);
+    let slow_mixer = &mut s.track_mut(slow).unwrap().mixer;
+    slow_mixer.output = Route::Bus(bus);
+    slow_mixer.inserts[0] = Some(lookahead(5.0));
+    let aux = node(&mut s, TrackKind::Aux, "Joint return", bus, Route::Main);
+    let range = Range::new(0, FRAMES as i64);
+    let block = 1024;
+    let alignment = Alignment::of(&s, range);
+
+    s.track_mut(fast).unwrap().mixer.solo = true;
+    s.track_mut(aux).unwrap().mixer.solo_safe = true;
+    let render = |s: &Session, alignment: Option<Alignment>| {
+        let mut render = RangeRender::new(s, None, range, block);
+        if let Some(alignment) = alignment {
+            render.set_alignment(alignment);
+        }
+        let mut first = None;
+        let mut pcm = vec![Vec::new(); 2];
+        while let Some((chunk, n)) = render.next_block(s) {
+            first.get_or_insert(n);
+            for (out, data) in pcm.iter_mut().zip(chunk) {
+                out.extend_from_slice(&data[..n]);
+            }
+        }
+        (first.unwrap(), pcm)
+    };
+    let with_plugins = render(&s, None);
+    assert!(with_plugins.0 < block, "the original join must really wait");
+    assert_eq!(peaks(&with_plugins.1[0], true), [MARKER]);
+    assert!(peaks(&with_plugins.1[1], true).is_empty());
+    s.track_mut(slow).unwrap().mixer.inserts[0] = None;
+    let without_plugins = render(&s, Some(alignment));
+    assert_eq!(without_plugins, with_plugins, "the reduced render must keep the original join timing and PCM");
 }

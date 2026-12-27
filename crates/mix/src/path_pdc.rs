@@ -382,6 +382,11 @@ impl PreparedPathPdc {
     pub(crate) fn matches(&self, key: usize, rate: u32, block: usize) -> bool {
         self.key == key && self.rate == rate && self.block == block
     }
+    /// Snapshot the per-strip measured timing for an offline stem render.
+    pub(crate) fn intrinsic_latencies(&self) -> HashMap<TrackId, usize> {
+        self.nodes.iter().map(|n| (n.track, n.intrinsic)).collect()
+    }
+
     pub(crate) fn set_latency(&mut self, id: TrackId, latency: usize) {
         if let Some(&i) = self.tracks.get(&id) {
             self.nodes[i].intrinsic = latency;

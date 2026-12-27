@@ -546,6 +546,7 @@ impl AudioState {
             answered += u64::from(matches!(c, Cmd::Play { .. } | Cmd::Stop | Cmd::Locate(_)));
             match c {
                 Cmd::Input(r, direct) => {
+                    r.swap_block(&mut self.mix.input);
                     self.input = Some(r);
                     self.one_interface = direct;
                 }
@@ -1596,6 +1597,7 @@ impl AudioState {
         let monitoring = midi_live || auditioning || audio_monitoring;
         if !self.playing && !monitoring {
             self.drop_midi();
+            self.mix.flush_edits();
             // Tracks that were hearing their input drop what their delay compensation still
             // holds of it, so monitoring that starts again does not replay it; others keep theirs.
             self.mix.forget_live_input();
@@ -2021,6 +2023,9 @@ pub(crate) struct Side {
     #[cfg(test)]
     old_sessions: Option<Receiver<Arc<Session>>>,
     pub(crate) publications: Vec<Arc<PublicationSlot>>,
+    /// The live inputs sent, for as long as the callback may use them: it must not be the last to let one go.
+    pub(crate) inputs: Vec<Arc<record::InputRing>>,
+    pub(crate) feeds: Vec<Arc<midi::MidiFeed>>,
     /// Only plain edits may coalesce into this still-pending publication. Commands
     /// and plugin/shape changes make new boundaries.
     coalescible: Option<Weak<PublicationSlot>>,
@@ -2126,6 +2131,8 @@ impl Side {
             #[cfg(test)]
             old_sessions: None,
             publications: Vec::new(),
+            inputs: Vec::new(),
+            feeds: Vec::new(),
             coalescible: None,
             before: None,
             path_key: None,
@@ -2182,6 +2189,25 @@ impl Side {
             }
             false
         });
+        self.inputs.retain(|r| Arc::strong_count(r) != 1);
+        self.feeds.retain(|f| Arc::strong_count(f) != 1);
+    }
+
+    pub(crate) fn send_input(&mut self, tx: &Sender<Cmd>, ring: Arc<record::InputRing>, direct: bool) {
+        self.seal_publication();
+        ring.prepare_block();
+        if !self.inputs.iter().any(|r| Arc::ptr_eq(r, &ring)) {
+            self.inputs.push(Arc::clone(&ring));
+        }
+        let _ = tx.send(Cmd::Input(ring, direct));
+    }
+
+    pub(crate) fn send_midi(&mut self, tx: &Sender<Cmd>, feed: Arc<midi::MidiFeed>) {
+        self.seal_publication();
+        if !self.feeds.iter().any(|f| Arc::ptr_eq(f, &feed)) {
+            self.feeds.push(Arc::clone(&feed));
+        }
+        let _ = tx.send(Cmd::Midi(feed));
     }
 
     #[cfg(test)]

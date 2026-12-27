@@ -55,6 +55,42 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
     }
 }
 
+/// Measured delay-compensation timing of a session before some of its plugins are omitted for a stem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Alignment {
+    pub(crate) tracks: usize,
+    pub(crate) auxes: usize,
+    // The independent-path solver needs the latency of each omitted strip, not a global wait.
+    // Shared by the stems and by the measurement and render passes; never made on the audio thread.
+    pub(crate) path: Option<std::sync::Arc<std::collections::HashMap<TrackId, usize>>>,
+}
+
+impl Alignment {
+    /// Of the main mix of `s` where `range` starts. Makes every plugin of `s` once and renders one block.
+    pub fn of(s: &Session, range: Range) -> Self {
+        let mut render = RangeRender::new(s, None, range, 1024);
+        render.next_block(s);
+        let path = render.eng.path_pdc.as_ref().filter(|_| render.eng.path_pdc_active).map(|p| std::sync::Arc::new(p.intrinsic_latencies()));
+        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency, path }
+    }
+
+    /// A stem keeps soloed-out strips in its graph, with their plugins and sends removed. Their
+    /// (silent) routes still contribute the measured latency so the waits on audible joins stay
+    /// the same. The active strips always report their own actual measured latency.
+    pub(crate) fn path_latency(&self, t: &soundcraft_model::Track, soloed_out: bool, measured: usize) -> usize {
+        if let Some(path) = &self.path
+            && soloed_out
+            && t.instrument.is_none()
+            && t.mixer.inserts.iter().all(Option::is_none)
+            && t.mixer.sends.iter().all(Option::is_none)
+        {
+            measured.max(path.get(&t.id).copied().unwrap_or(0))
+        } else {
+            measured
+        }
+    }
+}
+
 /// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
 const FIRST_BLOCK_TRIES: usize = 4;
 
@@ -112,6 +148,12 @@ impl RangeRender {
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
         RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
+    }
+
+    /// Delay compensation waits at least as long as `a` says, so a session with some tracks left out plays the
+    /// rest exactly as the whole session `a` was taken from does.
+    pub fn set_alignment(&mut self, a: Alignment) {
+        self.eng.least = a;
     }
 
     /// The engine, for tests that hand it fake hosted plugins.

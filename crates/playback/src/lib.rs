@@ -1065,6 +1065,13 @@ impl Player {
         self.side().value_set((track, slot));
     }
 
+    /// Passes an edit made in the plugin's window on to its live instance (`PluginEditor::pass_on`).
+    pub fn editor_pass_on(&self, track: TrackId, slot: usize, id: &str, value: f32) {
+        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
+            e.pass_on(id, value);
+        }
+    }
+
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {
@@ -1117,9 +1124,8 @@ impl Player {
     /// Feed a recorder's live input into the mix for input monitoring. Low Latency Monitoring leaves it
     /// to the interface when [`Player::shares_interface`] says so.
     pub fn set_input(&self, recorder: &record::Recorder) {
-        let mut side = self.side();
-        side.seal_publication();
-        let _ = self.tx.send(Cmd::Input(Arc::clone(&recorder.monitor), self.shares_interface(recorder)));
+        let direct = self.shares_interface(recorder);
+        self.side().send_input(&self.tx, Arc::clone(&recorder.monitor), direct);
     }
 
     /// Whether the interface `recorder` captures from is known to be the one that plays, so that its
@@ -1132,9 +1138,7 @@ impl Player {
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
-        let mut side = self.side();
-        side.seal_publication();
-        let _ = self.tx.send(Cmd::Midi(feed));
+        self.side().send_midi(&self.tx, feed);
     }
 
     /// Sound or release a note on `track`'s instrument, whether or not the track is

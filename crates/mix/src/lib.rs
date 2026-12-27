@@ -115,8 +115,8 @@ pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{delayed_tick, midi_offset, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
-    MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
-    source_channels,
+    Alignment, MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range,
+    render_track_pre_fader, source_channels,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore};
@@ -131,7 +131,7 @@ use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
+pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams, open_streamed,
     open_streamed_until, prime_streams, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
@@ -273,6 +273,8 @@ pub struct MixEngine {
     path_pdc_active: bool,
     /// The path plan took over from the strip delay lines in this block (or started with them holding audio).
     path_entering: bool,
+    /// Delay compensation waits at least this long (see [`RangeRender::set_alignment`]).
+    least: Alignment,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
     /// The live input is captured on the interface that also plays, so Low Latency Monitoring can leave it to the interface.
@@ -405,6 +407,7 @@ impl MixEngine {
             path_pdc_controlled: false,
             path_pdc_active: false,
             path_entering: false,
+            least: Alignment::default(),
             input: Vec::new(),
             direct_monitor_available: false,
             midi: Vec::new(),
@@ -495,9 +498,7 @@ impl MixEngine {
             (t.mixer.inserts.get(slot).and_then(Option::as_ref), strip.plugins.get_mut(slot).and_then(Option::as_mut))
         };
         let (Some(ins), Some(live)) = (ins, live) else { return };
-        if ins.params.contains_key(id) {
-            live.send_again(id);
-        }
+        live.send_again(ins, id);
     }
 
     /// Instances taken out of service since the last call (drop them off the audio thread).
@@ -948,6 +949,14 @@ impl MixEngine {
         self.auditions
     }
 
+    /// While nothing is rendered: instruments take in what was edited in their own windows
+    /// ([`Plugin::flush_edits`]).
+    pub fn flush_edits(&mut self) {
+        for i in self.strips.values_mut().filter_map(|s| s.instrument.as_mut()).filter(|i| !i.failed) {
+            i.plugin.flush_edits();
+        }
+    }
+
     /// Hold `a` over the instances it names until the next call. No allocation.
     pub fn set_auditions(&mut self, a: Auditions) {
         self.auditions = a;
@@ -1224,15 +1233,22 @@ impl MixEngine {
             self.latency = 0;
             return true;
         }
+        // Stems of a session that used the legacy alignment also use it, even if removing
+        // unused sends makes their smaller route graph fit the independent-path solver.
+        if self.least.path.is_none() && (self.least.tracks != 0 || self.least.auxes != 0) {
+            return false;
+        }
         for (i, st) in work {
             if let Some(t) = s.tracks.get(*i) {
-                plan.set_latency(t.id, st.latency);
+                let latency = self.least.path_latency(t, self.solo_muted.get(*i).copied().unwrap_or(false), st.latency);
+                plan.set_latency(t.id, latency);
             }
         }
-        for t in s.tracks.iter().filter(|t| !t.inactive && is_aux(t)) {
+        for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| !t.inactive && is_aux(t)) {
             if let Some(st) = self.strips.get_mut(&t.id) {
                 note_insert_latency(t, st, blk, st.input_age);
-                plan.set_latency(t.id, st.latency);
+                let latency = self.least.path_latency(t, self.solo_muted.get(i).copied().unwrap_or(false), st.latency);
+                plan.set_latency(t.id, latency);
             }
         }
         if !plan.propagate() {
@@ -1269,9 +1285,9 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0).max(self.least.tracks) } else { 0 };
+        let slowest_aux = || self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0);
+        let lmax_a = if pdc { slowest_aux().max(self.least.auxes) } else { 0 };
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
         let mut lmax_m = 0usize;
