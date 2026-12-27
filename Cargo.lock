@@ -6776,6 +6776,7 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "icu_normalizer",
  "log",
  "nix",
  "proptest",
