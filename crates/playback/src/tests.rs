@@ -7123,6 +7123,23 @@ fn a_preview_on_the_main_path_follows_the_master_faders_automation_where_the_tra
     assert!((l - expected).abs() < 1e-3, "{l}: the lane where the transport stands, not the fader's 0 dB or the lane's start");
 }
 
+/// The device reopened narrower: a preview that begins then plays where the main path is on
+/// it, not on a path the device no longer has.
+#[test]
+fn a_preview_follows_a_change_of_the_devices_width() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (shared, _, _, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    let (tx, rx) = channel();
+    drop(tx);
+    let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.0, 0.0, 0.5, 0.25]);
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let mut stereo = vec![0.0; 2 * 64];
+    audio.fill(&mut stereo, 2);
+    assert_eq!(stereo[stereo.len() - 2..], [0.5, 0.25]);
+}
+
 #[test]
 fn a_preview_stays_where_it_began_and_the_next_one_takes_the_new_path() {
     use soundcraft_model::ChannelFormat::Stereo;

@@ -62,8 +62,8 @@ impl PreviewTarget {
     /// Left on device channel `first + left` and right on `first + right`; one channel takes
     /// their average when the two are the same.
     pub const fn pair(first: usize, left: usize, right: usize, main: bool) -> PreviewTarget {
-        // Speakers past the widest path can't be: kept in range rather than trusted.
-        let (left, right) = (if left < MAX_CHANNELS { left } else { MAX_CHANNELS - 1 }, if right < MAX_CHANNELS { right } else { MAX_CHANNELS - 1 });
+        // Speakers past the widest path can't be: rather than trust them, both sides on the first.
+        let (left, right) = if left < MAX_CHANNELS && right < MAX_CHANNELS { (left, right) } else { (0, 0) };
         let mut gains = [[0.0; 2]; MAX_CHANNELS];
         if left == right {
             gains[left] = [0.5, 0.5];
@@ -196,6 +196,11 @@ mod tests {
     }
 
     #[test]
+    fn speakers_past_the_widest_path_fall_back_to_the_first_channel() {
+        assert_eq!(placed(PreviewTarget::pair(4, 20, 21, false)), [(4, BOTH)]);
+    }
+
+    #[test]
     fn a_path_takes_the_sides_on_its_left_and_right_speakers() {
         let mut s = session(&[("Out 1-2", 0, ChannelFormat::Stereo), ("Mono", 6, ChannelFormat::Mono), ("LCR", 2, ChannelFormat::Lcr)]);
         name(&mut s, "Mono");
@@ -218,7 +223,13 @@ mod tests {
         // ACN/SN3D (W Y Z X) of sources at 30 degrees either side.
         let half = 0.5f32;
         let x = 3f32.sqrt() / 2.0;
-        assert_eq!(placed(t), [(2, [1.0, 1.0]), (3, [half, -half]), (5, [x, x])]);
+        let expected = [(2, [1.0, 1.0]), (3, [half, -half]), (5, [x, x])];
+        let got = placed(t);
+        assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), expected.map(|(c, _)| c), "{got:?}");
+        // (sine and cosine may differ in the last bit between platforms)
+        for ((_, g), (_, e)) in got.iter().zip(expected) {
+            assert!((g[0] - e[0]).abs() < 1e-6 && (g[1] - e[1]).abs() < 1e-6, "{got:?}");
+        }
         let wide = {
             let mut s = s.clone();
             s.outputs[1].format = ChannelFormat::Ambisonics(3);

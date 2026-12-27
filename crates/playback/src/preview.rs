@@ -380,7 +380,8 @@ impl PreviewOut {
         }
         let last = std::mem::take(&mut self.last);
         // With the one dying away where this one played, else in a silent slot. With all four
-        // dying away elsewhere, the quietest is cut short for it rather than moved here.
+        // dying away elsewhere, the quietest is cut short for it (a step of what is left of it,
+        // on its own channels) rather than moved here.
         let merge = self.tails.iter().position(|tail| !tail.silent() && tail.here).or_else(|| self.tails.iter().position(Tail::silent));
         let slot = merge.or_else(|| {
             let loudness = |tail: &Tail| tail.level[0].abs().max(tail.level[1].abs());
@@ -624,6 +625,26 @@ mod tests {
         }
         assert!(frames[95][0] > 0.2 && frames[95][2] > 0.2 && frames[95][4] > 0.7, "{:?}: all three still sound", frames[95]);
         assert!(frames.iter().all(|f| f[6] == 0.0 && f[7] == 0.0), "nothing anywhere else");
+    }
+
+    /// Six previews on six paths, each cut while the others still die away: the fifth to be cut
+    /// finds all four slots busy, so the oldest, the quietest, is cut short for it, and nothing of
+    /// it is moved onto the fifth's channels.
+    #[test]
+    fn with_every_tail_slot_busy_the_quietest_is_cut_short_not_moved() {
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let mut buf = vec![0.0f32; 12 * 32];
+        for first in [0, 2, 4, 6, 8, 10] {
+            let turn = ring.begin(48_000, 0.0);
+            ring.push(turn, &level(64, 0.8), 0);
+            buf.fill(0.0);
+            out.mix(&ring, &mut buf, 12, Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0 });
+        }
+        // The sixth preview's first frame: where the fifth was cut and had no slot of its own.
+        let frame = &buf[..12];
+        assert_eq!(frame[0], 0.0, "{frame:?}: the oldest is cut short");
+        assert!(frame[2] > 0.0 && frame[4] > 0.0 && frame[6] > 0.0, "{frame:?}: the others still die away");
+        assert!((frame[8] - 0.8 * FADE).abs() < 1e-6, "{frame:?}: the fifth's tail is its own, with nothing of the oldest");
     }
 
     #[test]

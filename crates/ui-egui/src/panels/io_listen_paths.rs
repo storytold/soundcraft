@@ -46,8 +46,8 @@ fn path_fits(app: &SoundApp, name: &str, channels: usize) -> bool {
     channels == 0 || soundcraft_mix::output_path_named(app.engine.session(), name).is_some_and(|(_, path)| soundcraft_mix::path_fits(path, channels))
 }
 
-/// `name`, with "(Unavailable)" after it when the path is beyond the device, as a track's output
-/// selector says it.
+/// `name`, with "(Unavailable)" after it when previews can't play on it on this device, in the
+/// words a track's output selector uses for a path beyond the device.
 fn path_label(app: &SoundApp, name: &str, channels: usize) -> String {
     if path_fits(app, name, channels) { name.to_string() } else { format!("{name} ({})", crate::localization::text("Unavailable")) }
 }
