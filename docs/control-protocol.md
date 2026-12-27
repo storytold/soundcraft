@@ -73,7 +73,8 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
 
 `track.input` and `track.output` accept only routing choices the session or the built-in input
 picker exposes: the `none` and `main` aliases, an existing bus, a numbered input or contiguous input
-range inside `In 1` through `In 8`, an output path configured in I/O Setup, or a MIDI input in the
+range (`In 1`, `In 9`, `In 1-12`, … — the picker lists the first eight, but any channel the open
+device provides can be named), an output path configured in I/O Setup, or a MIDI input in the
 `MIDI:<channel 1-16 or *>:<device or *>` form. The MIDI device part is not connection-checked, so a
 session can keep a device that is temporarily unplugged. Unless bus creation is explicitly
 requested, an unknown or malformed name is an error and leaves the track unchanged.

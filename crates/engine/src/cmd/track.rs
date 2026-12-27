@@ -1034,9 +1034,10 @@ fn decimal(text: &str) -> Option<usize> {
     (n.to_string() == text).then_some(n)
 }
 
-/// Whether `name` is one of the numbered hardware inputs the input picker exposes. Until named
-/// input paths are in the session, a hardware input must name a channel or contiguous channel
-/// range inside this built-in set.
+/// Whether `name` is a numbered hardware input channel or contiguous channel range ("In 1",
+/// "In 1-2", …). There is no upper bound: the picker lists the first
+/// [`NUMBERED_INPUT_COUNT`](crate::no_input::NUMBERED_INPUT_COUNT), but an interface can have more
+/// inputs and `plan_takes` records whichever channel the route names.
 fn numbered_input(name: &str) -> bool {
     if !name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("In ")) {
         return false;
@@ -1048,7 +1049,7 @@ fn numbered_input(name: &str) -> bool {
         None => (rest, rest),
     };
     let (Some(first), Some(last)) = (decimal(first), decimal(last)) else { return false };
-    first >= 1 && first <= last && last <= crate::no_input::NUMBERED_INPUT_COUNT
+    first >= 1 && first <= last
 }
 
 /// A route the MIDI input selector can express. Device names are runtime port names rather than
@@ -1126,8 +1127,6 @@ mod tests {
             ("track.output", "output", "Mian"),
             ("track.input", "input", "Inn 3"),
             ("track.input", "input", "In 0"),
-            ("track.input", "input", "In 9"),
-            ("track.input", "input", "In 8-9"),
             ("track.input", "input", "In 3-2"),
             ("track.input", "input", "MIDI:99:*"),
             ("track.input", "input", "Mic 1"),
