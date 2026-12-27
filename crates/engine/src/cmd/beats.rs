@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Moves clips by the amounts in `moves` so that each keeps its beginning, where its attack is: one that would reach into
-/// the next gives up its end. What overlapped before, as over a crossfade, goes on overlapping as much.
+/// the next gives up its end. One that goes on past the next is divided by it, as when a clip is dropped inside another.
 pub(super) fn move_keeping_starts(s: &mut Session, moves: &[(ClipId, Samples)]) -> usize {
     let mut rows: Vec<(TrackId, ClipId, Range, Samples)> =
         moves.iter().filter_map(|(id, by)| s.find_clip(*id).filter(|(_, c)| !edit::locked(c)).map(|(t, c)| (t, *id, c.range(), *by))).collect();
@@ -41,13 +41,14 @@ pub(super) fn move_keeping_starts(s: &mut Session, moves: &[(ClipId, Samples)]) 
     for pair in rows.windows(2) {
         let [(track, id, a, by), (next_track, _, b, next_by)] = pair else { continue };
         let (start, next) = (a.start.saturating_add(*by), b.start.saturating_add(*next_by));
-        let limit = next.saturating_add((a.end - b.start).max(0));
+        let end = start.saturating_add(a.len());
         if track == next_track
+            && end > next
+            && (*by > 0 || end <= next.saturating_add(b.len()))
             && next > start
-            && start.saturating_add(a.len()) > limit
             && let Some(c) = s.find_clip_mut(*id)
         {
-            c.trim_end_to(a.start.saturating_add(limit - start));
+            c.trim_end_to(a.start.saturating_add(next - start));
         }
     }
     // Away from each other: those that go later from the last on, then those that go earlier from the first on.
@@ -311,7 +312,7 @@ mod tests {
             // The first 30 ms of each hit, within 3 ms of its beat.
             let (from, to) = (*h as usize, i * 24_000);
             let apart = |late: usize| (0..1440).map(|k| (before[from + k] - after[to + late + k]).abs()).fold(0.0, f32::max);
-            let (least, late) = (0..144).map(|late| (apart(late), late)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            let least = (0..144).map(apart).fold(f32::MAX, f32::min);
             assert!(least < 0.02, "hit {i}: {least}");
         }
         let clips = e.session().track(t).unwrap().clips().to_vec();

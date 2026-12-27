@@ -709,6 +709,13 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ui.close();
         return;
     }
+    // Only where there are neighbours to join it with.
+    let selected = soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).len();
+    if selected > 1 && clip_in_selection(app.engine.session(), c) && ui.button(crate::localization::text("Fill Gaps and Crossfade")).clicked() {
+        let _ = app.run("clip.fill_gaps", json!({}));
+        ui.close();
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Unmix to Tracks...")).clicked() {
         app.open_unmix(Some(c));

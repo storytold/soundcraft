@@ -253,8 +253,7 @@ impl SoundApp {
         let p = json!({"clips": [clip.id.0], "sensitivity": ed.sensitivity / 100.0, "strength": ed.strength});
         let done = self.run("clip.align_beats", p);
         if let Some(done) = self.tell_audio(done) {
-            let said =
-                crate::localized_format!("{n} attacks were put on the grid; the clip is now in {m} parts.", n = done["moved"], m = done["pieces"]);
+            let said = crate::localized_format!("The attacks are on the grid; the clip is now in {n} parts.", n = done["pieces"]);
             self.ui.say(said.clone());
             self.audio_editor.said = Some(said);
         }

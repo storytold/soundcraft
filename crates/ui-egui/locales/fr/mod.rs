@@ -771,9 +771,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Le clip suivant ne laisse pas assez de place : la fin du son est conservée, mais masquée. Déplacez le clip suivant, puis rallongez celui-ci."
         }
         "Click where the fade ends first" => "Cliquez d'abord à l'endroit où le fondu s'arrête",
-        "{n} attacks were put on the grid; the clip is now in {m} parts." => {
-            "{n} attaques calées sur la grille ; le clip est maintenant en {m} morceaux."
-        }
+        "The attacks are on the grid; the clip is now in {n} parts." => "Les attaques sont sur la grille ; le clip est maintenant en {n} morceaux.",
         "Play or stop (Space)" => "Lire ou arrêter (Espace)",
         "Track Alone" => "Piste seule",
         "Solos the clip's track" => "Met en solo la piste du clip",

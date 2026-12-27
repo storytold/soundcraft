@@ -12,7 +12,7 @@ use serde_json::json;
 use soundcraft_model::{Clip, ClipContent, FadeShape, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 
-const SIDE_W: f32 = 216.0;
+const SIDE_W: f32 = 236.0;
 const RULER_H: f32 = 34.0;
 const BAR_H: f32 = 16.0;
 const WAVE: Color32 = Color32::from_rgb(120, 176, 255);
@@ -247,9 +247,8 @@ fn column(app: &mut SoundApp, ui: &mut Ui) {
             None => {}
         }
         let paste = "Puts the copied sound at the cursor, or in place of the selection (Ctrl+V)";
-        match pair(ui, [("Paste", paste), ("Paste Over", "Adds the copied sound to what is there (Ctrl+Shift+V)")]) {
-            Some(i) => app.paste_sound(i == 1),
-            None => {}
+        if let Some(i) = pair(ui, [("Paste", paste), ("Paste Over", "Adds the copied sound to what is there (Ctrl+Shift+V)")]) {
+            app.paste_sound(i == 1);
         }
         match pair(ui, [("Delete", "Takes the selection out without copying it (Delete)"), ("Silence", "Silences the selection; nothing moves")]) {
             Some(0) => app.cut_sound(false),
@@ -336,10 +335,11 @@ pub(super) fn sound_menu(app: &mut SoundApp, ui: &mut Ui) {
     }
 }
 
-fn clock(s: &Session, at: Samples) -> String {
+/// Minutes and seconds with this many decimals.
+fn clock(s: &Session, at: Samples, decimals: usize) -> String {
     let seconds = at as f64 / s.sample_rate.as_f64();
     let sign = if seconds < 0.0 { "-" } else { "" };
-    format!("{sign}{}:{:06.3}", (seconds.abs() / 60.0) as u64, seconds.abs() % 60.0)
+    format!("{sign}{}:{:0width$.decimals$}", (seconds.abs() / 60.0) as u64, seconds.abs() % 60.0, width = decimals + 3)
 }
 
 fn state_line(app: &SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
@@ -351,8 +351,8 @@ fn state_line(app: &SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let line = match app.selected_sound(track, clip) {
-            Some((a, b)) if a < b => format!("{} – {}  ({:.3} s)", clock(s, a), clock(s, b), (b - a) as f64 / s.sample_rate.as_f64()),
-            Some((a, _)) => clock(s, a),
+            Some((a, b)) if a < b => format!("{} – {}  ({:.3} s)", clock(s, a, 3), clock(s, b, 3), (b - a) as f64 / s.sample_rate.as_f64()),
+            Some((a, _)) => clock(s, a, 3),
             None => String::new(),
         };
         ui.label(egui::RichText::new(line).font(mono(12.0)));
@@ -500,11 +500,11 @@ fn ruler(app: &mut SoundApp, ui: &mut Ui, r: Rect, s: &Session, clip: &Clip) {
     let start_of = |bar| s.tempo.tick_to_samples(s.tempo.bar_start_tick(bar), s.sample_rate);
     let (first, last) = (bar_at(from), bar_at(to.max(from)));
     let fit = (r.width() / 46.0).max(1.0) as i64;
-    let step = [1, 2, 4, 8, 16, 32, 64, 128, 256].into_iter().find(|n| i64::from(last - first) / n <= fit).unwrap_or(512);
-    let mut bar = i64::from(first);
-    while bar <= i64::from(last) {
+    let step = [1, 2, 4, 8, 16, 32, 64, 128, 256].into_iter().find(|n| (last - first) / n <= fit).unwrap_or(512);
+    let mut bar = first;
+    while bar <= last {
         if (bar - 1) % step == 0 {
-            mark(start_of(bar as _), bar.to_string(), middle - 9.0);
+            mark(start_of(bar), bar.to_string(), middle - 9.0);
         }
         bar += 1;
     }
@@ -512,10 +512,11 @@ fn ruler(app: &mut SoundApp, ui: &mut Ui, r: Rect, s: &Session, clip: &Clip) {
     let least = (to - from) as f64 / rate * 80.0 / f64::from(r.width().max(1.0));
     let power = 10.0_f64.powf(least.max(1e-6).log10().floor());
     let every = [1.0, 2.0, 5.0, 10.0].into_iter().map(|n| n * power).find(|x| *x >= least).unwrap_or(least);
+    let decimals = (-every.log10().floor()).clamp(3.0, 6.0) as usize;
     let mut n = (from.max(0) as f64 / rate / every).ceil();
     while n * every * rate <= to as f64 {
         let at = (n * every * rate).round() as Samples;
-        mark(at, clock(s, at), middle + 9.0);
+        mark(at, clock(s, at, decimals), middle + 9.0);
         n += 1.0;
     }
 }
