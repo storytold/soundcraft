@@ -37,5 +37,5 @@ pub(super) fn name(s: &Session, name: &str) -> bool {
 /// The path setting `key` names: not its value for a deleted path (No Output), also where a
 /// session file has a path of that name.
 fn names_path<'a>(s: &'a Session, key: &str, deleted: Option<&str>) -> Option<&'a str> {
-    soundcraft_mix::path_setting(s, key).filter(|path| deleted.is_none_or(|word| !path.eq_ignore_ascii_case(word)))
+    soundcraft_mix::path_setting(s, key).filter(|path| deleted.is_none() || !soundcraft_mix::names_no_output(path))
 }

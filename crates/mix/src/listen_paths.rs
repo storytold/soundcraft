@@ -21,9 +21,16 @@ pub const AUDITION_PATH_KEY: &str = "io.audition_path";
 /// setting names.
 pub const AUDITION_NONE: &str = "none";
 
+/// Whether `name` says No Output, as track routing words it: "none" or "no output", in any case,
+/// with any space around it.
+pub fn names_no_output(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case(AUDITION_NONE) || name.eq_ignore_ascii_case("no output")
+}
+
 /// Whether the Audition Path is No Output: previews are not heard.
 pub fn audition_off(s: &Session) -> bool {
-    path_setting(s, AUDITION_PATH_KEY).is_some_and(|path| path.eq_ignore_ascii_case(AUDITION_NONE))
+    path_setting(s, AUDITION_PATH_KEY).is_some_and(names_no_output)
 }
 
 /// The path name the text setting `key` holds, if any. Allocates nothing.
@@ -258,6 +265,10 @@ mod tests {
         let mut s = session(&[("Out 1-2", 0, ChannelFormat::Stereo), ("None", 2, ChannelFormat::Stereo)]);
         name(&mut s, "NONE");
         assert!(audition_off(&s) && audition_path(&s).is_none());
+        for word in ["no output", " No Output ", "none\n"] {
+            assert!(names_no_output(word), "{word:?}");
+        }
+        assert!(!names_no_output("Nonesuch") && !names_no_output("no outputs"));
         for channels in [0, 1, 2, 4, 1024] {
             assert_eq!(placed(preview_target(&s, channels)), [], "{channels}");
         }

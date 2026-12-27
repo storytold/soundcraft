@@ -15,12 +15,11 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
     let stored = soundcraft_mix::path_setting(s, soundcraft_mix::AUDITION_PATH_KEY).is_some();
     // Each other path, named as the track output selectors name it: "(Unavailable)" beyond the device.
     // A path a session file calls by the No Output words can't be chosen: those words mean No Output.
-    let reserved = |name: &str| name.eq_ignore_ascii_case(soundcraft_mix::AUDITION_NONE) || name.eq_ignore_ascii_case("no output");
     let paths: Vec<(String, String)> = s
         .outputs
         .iter()
         .skip(1)
-        .filter(|path| !reserved(&path.name))
+        .filter(|path| !soundcraft_mix::names_no_output(&path.name))
         .map(|path| (path.name.clone(), path_label(app, &path.name, channels)))
         .collect();
     let default = crate::localized_format!("Default ({name})", name = main);

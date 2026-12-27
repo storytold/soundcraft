@@ -63,8 +63,7 @@ pub(super) const DELETED_NOTE: &str = "Audition Path set to No Output: its outpu
 
 /// Whether `name` asks for No Output, as track routing words it.
 fn is_no_output(name: &str) -> bool {
-    let name = name.trim();
-    name.eq_ignore_ascii_case(AUDITION_NONE) || name.eq_ignore_ascii_case("no output")
+    soundcraft_mix::names_no_output(name)
 }
 
 /// The setting, the path it names (the main path by default) and, on a device of `device` outputs,

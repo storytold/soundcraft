@@ -96,7 +96,7 @@ fn no_output_is_chosen_set_by_deleting_the_path_and_said_when_previewing() {
     let entries: Vec<String> = h.query_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
     let at = |label: &str| entries.iter().position(|e| e == label);
     assert!(at("No Output").is_some() && at("No Output") < at("Default (Out 1-2)"), "No Output first: {entries:?}");
-    assert_eq!(at("None"), None, "{entries:?}");
+    assert!(!entries.iter().any(|e| e.starts_with("None")), "{entries:?}");
     h.get_by_role_and_label(Role::Button, "No Output").click();
     h.run_steps(3);
     let off = |h: &Harness<'_, SoundApp>| soundcraft_mix::audition_off(h.state().engine.session());

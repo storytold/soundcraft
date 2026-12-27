@@ -299,11 +299,14 @@ pub(crate) struct PreviewOut {
     target: PreviewTarget,
     /// The preview count ([`PreviewRing::begun`]) `target` was taken for.
     seen: u64,
+    /// One heard nowhere took a path and fades in from silence: until its next frame is heard,
+    /// its level is not set straight to where it goes.
+    rising: bool,
 }
 
 impl Default for PreviewOut {
     fn default() -> Self {
-        PreviewOut { last: [0.0; 2], tails: [Tail::SILENT; TAILS], gain: 1.0, target: PreviewTarget::FRONT, seen: 0 }
+        PreviewOut { last: [0.0; 2], tails: [Tail::SILENT; TAILS], gain: 1.0, target: PreviewTarget::FRONT, seen: 0, rising: false }
     }
 }
 
@@ -338,6 +341,9 @@ impl PreviewOut {
         let mut fade_in = false;
         if !fresh && self.target.width == 0 && aim.target.width > 0 {
             fade_in = true;
+            self.rising = true;
+            // Nothing of it was heard, so nothing of it dies away.
+            self.last = [0.0; 2];
             self.target = aim.target;
             for tail in &mut self.tails {
                 tail.here = tail.target == self.target;
@@ -347,11 +353,14 @@ impl PreviewOut {
         if fresh {
             // A new preview starts at its own level, wherever the last one was.
             self.gain = gain;
+            self.rising = false;
         } else if fade_in {
             self.gain = 0.0;
         }
         if read == end && self.last == [0.0; 2] && self.tails.iter().all(Tail::silent) {
-            self.gain = gain;
+            if !self.rising {
+                self.gain = gain;
+            }
             ring.read.store(read, Ordering::Release);
             return;
         }
@@ -365,6 +374,7 @@ impl PreviewOut {
                     sample = [f32::from_bits(l.load(Ordering::Relaxed)), f32::from_bits(r.load(Ordering::Relaxed))];
                 }
                 read = read.wrapping_add(1);
+                self.rising = false;
                 self.gain += (gain - self.gain) * GLIDE;
                 sample = sample.map(|x| audible(x * self.gain));
                 self.last = sample;
@@ -755,6 +765,36 @@ mod tests {
             let side: Vec<f32> = frames.iter().map(|f| f[pair]).collect();
             assert!(side.windows(2).all(|w| w[0] - w[1] < 0.05), "channel {pair} cut short: {side:?}");
         }
+    }
+
+    /// A preview heard nowhere is never heard by surprise when a path is chosen: not as a burst of
+    /// its last frame when its audio ran out at the end of a buffer, and not at full level when
+    /// it was waiting for more audio meanwhile.
+    #[test]
+    fn a_path_chosen_for_a_preview_heard_nowhere_never_starts_with_a_step() {
+        let silent = Aim { target: PreviewTarget::SILENT, main_gain: 1.0 };
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
+        // Its audio ends on the buffer's last frame.
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &level(32, 0.8), 0);
+        out.mix(&ring, &mut vec![0.0; 4 * 32], 4, silent);
+        let mut buf = vec![0.0f32; 4 * 64];
+        out.mix(&ring, &mut buf, 4, phones);
+        assert!(buf.iter().all(|x| x.abs() < 0.05), "{:?}: a burst of what was never heard", &buf[..8]);
+        // It runs dry, a path is chosen while it waits, then its audio comes.
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &level(32, 0.8), 0);
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, silent);
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, phones);
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, phones);
+        ring.push(turn, &level(4096, 0.8), 0);
+        let mut buf = vec![0.0f32; 4 * 2048];
+        out.mix(&ring, &mut buf, 4, phones);
+        let side: Vec<f32> = buf.chunks(4).map(|f| f[2]).collect();
+        assert!(side[0] < 0.05 && side.windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "{:?}: it fades in", &side[..4]);
+        assert!((side[2047] - 0.8).abs() < 1e-3);
     }
 
     #[test]
