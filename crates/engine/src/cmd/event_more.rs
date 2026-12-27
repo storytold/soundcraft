@@ -769,6 +769,8 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     hits.sort_unstable();
+    // Before hits close together become one: the first of them may not be the one nearest the line.
+    let on_lines = subdivision.map(|g| nearest_to_lines(s, g, &hits));
     let min_gap = sr.samples(0.03);
     let mut beats: Vec<Samples> = Vec::new();
     for h in hits {
@@ -776,7 +778,6 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
             beats.push(h);
         }
     }
-    let on_lines = subdivision.map(|g| nearest_to_lines(s, g, &beats));
     let mut iois: Vec<f64> = beats.windows(2).filter_map(|w| Some((w.get(1)? - w.first()?) as f64)).filter(|d| *d > 0.0).collect();
     iois.sort_by(f64::total_cmp);
     let bpm = iois.get(iois.len() / 2).map(|d| {
@@ -1500,6 +1501,36 @@ mod tests {
         for wrong in [json!("1/7"), json!({"seconds": 1.0}), json!(4)] {
             assert!(e.execute("event.beat_detective", &json!({"tracks": [kick.0], "start": 0, "end": 192_000, "subdivision": wrong})).is_err());
         }
+    }
+
+    /// Hits on two tracks closer than 30 ms count as one, but the one on the line is the one to keep.
+    #[test]
+    fn a_hit_just_before_the_line_does_not_hide_the_one_on_it() {
+        let mut s = Session::default();
+        let mut track = |shift: usize| {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let mut x = vec![0.0f32; 192_000];
+            for beat in 1..8 {
+                for k in 0..600 {
+                    x[beat * 24_000 - shift + k] = 0.8 * (1.0 - k as f32 / 600.0) * (k as f32 * 0.9).sin();
+                }
+            }
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] };
+            let src = crate::io::add_source(&mut s, "clicks", buf, None, soundcraft_model::FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(&mut s, t, Clip::audio(id, "clicks", src, 0, 0, 192_000));
+            t
+        };
+        let (on, early) = (track(0), track(1_000));
+        let mut e = Engine::new(s);
+        let mut beats = |tracks: Value| {
+            let p = json!({"tracks": tracks, "start": 0, "end": 192_000, "subdivision": "1/32"});
+            e.execute("event.beat_detective", &p).unwrap()["beats"].clone()
+        };
+        let alone = beats(json!([on.0]));
+        assert_eq!(alone.as_array().unwrap().len(), 7, "{alone}");
+        assert_eq!(beats(json!([early.0])), json!([]));
+        assert_eq!(beats(json!([on.0, early.0])), alone);
     }
 
     #[test]
