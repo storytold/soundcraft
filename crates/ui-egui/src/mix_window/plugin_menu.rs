@@ -385,7 +385,7 @@ fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str
     if loaded && !app.ui.mix_views.iter().any(|v| v == "instruments") {
         app.ui.mix_views.push("instruments".into());
     }
-    let in_mix = if app.ui.mix_separate { ui.ctx().viewport_id() == super::separate_viewport() } else { app.ui.window == crate::MainWindow::Mix };
+    let in_mix = if app.ui.mix_separate { app.drawing_separate_mix } else { app.ui.window == crate::MainWindow::Mix };
     if loaded
         && !in_mix
         && !crate::edit_window::edit_columns(app.engine.session()).iter().any(|c| c.0 == "instruments")

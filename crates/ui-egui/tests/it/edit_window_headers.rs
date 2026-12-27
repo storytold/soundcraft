@@ -229,6 +229,34 @@ fn an_instrument_picked_in_the_edit_window_shows_there() {
     }
 }
 
+/// Picked in Mix, it leaves the Edit window's columns alone, also when Mix floats inside the main window.
+#[test]
+fn an_instrument_picked_in_a_floating_mix_leaves_the_edit_columns_alone() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Seq", "kind": "midi"})).unwrap();
+    app.run("window.mix_separate", json!({"value": true})).unwrap();
+    // The Edit window shows no inserts here, so the slot is the one in Mix.
+    let (mut h, id, _) = header_harness(app, "Seq", "medium", "view.edit_comments");
+    assert!(h.ctx.embed_viewports(), "Mix floats inside the main window");
+
+    let slot = h.get_by_label("Insert A for Seq").rect().center();
+    press(&mut h, slot, PointerButton::Secondary, Modifiers::NONE);
+    let instruments = h.get_by_label("Instruments").rect().center();
+    h.state_mut().synthetic.push(Event::PointerMoved(instruments));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let pick = h.get_by_label("Drum Synth").rect().center();
+    click(&mut h, pick);
+    for _ in 0..4 {
+        step(&mut h);
+    }
+
+    let session = h.state().engine.session();
+    assert_eq!(session.track(id).unwrap().instrument.as_ref().map(|i| i.plugin.as_str()), Some("drum_synth"));
+    assert!(!session.edit.flag("edit_view.instruments"));
+}
+
 /// Picking an instrument from a filled insert slot's menu still assigns the track's instrument:
 /// the existing effect in that insert slot is not replaced or lost (#372).
 #[test]
