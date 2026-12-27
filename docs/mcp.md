@@ -268,6 +268,12 @@ Use `execute` with `{"command":"event.add_key_change","params":{"key":"A minor",
 to set or replace a key signature at a position. Both detail levels of `inspect_session` return
 `key_signatures`, with each entry's `at` position in samples and its `key` name.
 
+The **M** key below the main-output meter toggles **Mono Listen** on the selected monitor pair.
+For surround it averages the stereo fold-down, which omits the LFE channel. Separately routed
+hardware outputs are unchanged. In the app, call
+`execute` with `ui.mono_listen` and `{"value":true}` to enable it, or omit `value`
+to read the switch. Mono Listen leaves the session and the selected bounce layout unchanged.
+
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
