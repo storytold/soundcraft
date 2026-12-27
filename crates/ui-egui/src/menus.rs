@@ -99,7 +99,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
-    ("ui.tuner", "Tuner Reading", "", None),
+    ("ui.tuner", "Tuner Input, Reference and Reading", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
@@ -1153,7 +1153,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         return Some(crate::windows::audio_device_command(app, p));
     }
     if id == "ui.tuner" {
-        return Some(Ok(crate::panels::tuner::reading_command(app)));
+        return Some(crate::panels::tuner::command(app, p));
     }
     if id == "ui.audio_load" {
         return Some(crate::windows::audio_load_command(app, p));

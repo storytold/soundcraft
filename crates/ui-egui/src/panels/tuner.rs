@@ -121,24 +121,86 @@ fn listen(app: &mut SoundApp, now: f64) {
     }
 }
 
+/// What A4 can be, in Hz.
+const REFERENCE: std::ops::RangeInclusive<f64> = 400.0..=480.0;
+
 /// What A4 is, in Hz.
 fn reference(app: &SoundApp) -> f64 {
-    if app.ui.tuner_a4.is_finite() { app.ui.tuner_a4.clamp(400.0, 480.0) } else { 440.0 }
+    if app.ui.tuner_a4.is_finite() { app.ui.tuner_a4.clamp(*REFERENCE.start(), *REFERENCE.end()) } else { 440.0 }
 }
 
-/// `ui.tuner`: `{open, reference, note, name, cents, hz}`, what the open window shows. `note` is a MIDI number; it, the
-/// name, the cents and the frequency are null while no note is heard, as always when the window is closed.
-pub(crate) fn reading_command(app: &SoundApp) -> serde_json::Value {
+/// Whether the tuner can hear anything.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hearing {
+    /// The input is open.
+    Listening,
+    /// The input opens once the output device has answered.
+    Waiting,
+    NoInput,
+}
+
+fn hearing(app: &SoundApp) -> Hearing {
+    match (&app.recorder, &app.player) {
+        (Some(_), _) => Hearing::Listening,
+        (None, Some(p)) if !app.recorder_failed && p.output_pending() => Hearing::Waiting,
+        // The next frame opens it.
+        (None, Some(_)) if !app.recorder_failed => Hearing::Listening,
+        // Without an audio output the input is never opened either.
+        _ => Hearing::NoInput,
+    }
+}
+
+/// `ui.tuner {input?, reference?}`: chooses the input channel, from 1, and what A4 is, in Hz, if given. Returns
+/// `{open, status, input, reference, note, name, cents, hz}`, what the open window shows. `status` is "closed",
+/// "no input", "waiting" (for the output device, before the input can open), "listening" or "heard". `note` is a MIDI
+/// number; it, the name, the cents and the frequency are null unless a note is heard.
+pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let given = |name: &str| p.get(name).filter(|v| !v.is_null());
+    let channels = app.recorder.as_ref().map(|r| r.channels.max(1));
+    let input = match given("input") {
+        None => None,
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n >= 1 && channels.is_none_or(|most| n <= most) => Some(n - 1),
+            _ => {
+                let most = channels.map(|most| format!(" to {most}")).unwrap_or_default();
+                return Err(format!("ui.tuner: `input` is an input channel, a whole number from 1{most}, not {v}"));
+            }
+        },
+    };
+    let a4 = match given("reference") {
+        None => None,
+        Some(v) => match v.as_f64().filter(|hz| REFERENCE.contains(hz)) {
+            Some(hz) => Some(hz),
+            None => return Err(format!("ui.tuner: `reference` is a frequency from {} to {} Hz, not {v}", REFERENCE.start(), REFERENCE.end())),
+        },
+    };
+    if let Some(input) = input.filter(|i| *i != app.ui.tuner_input) {
+        app.ui.tuner_input = input;
+        // What it has heard is another channel's.
+        app.tuner = Tuner::default();
+    }
+    if let Some(a4) = a4 {
+        app.ui.tuner_a4 = a4;
+    }
     let a4 = reference(app);
     let r = app.ui.show_tuner.then(|| app.tuner.reading(a4)).flatten();
-    serde_json::json!({
+    let status = match hearing(app) {
+        _ if !app.ui.show_tuner => "closed",
+        _ if r.is_some() => "heard",
+        Hearing::Listening => "listening",
+        Hearing::Waiting => "waiting",
+        Hearing::NoInput => "no input",
+    };
+    Ok(serde_json::json!({
         "open": app.ui.show_tuner,
+        "status": status,
+        "input": channels.map_or(app.ui.tuner_input, |most| app.ui.tuner_input.min(most - 1)) + 1,
         "reference": a4,
         "note": r.map(|r| r.note),
         "name": r.map(Reading::name),
         "cents": r.map(|r| r.cents),
         "hz": r.map(|r| r.hz),
-    })
+    }))
 }
 
 fn body(app: &mut SoundApp, ui: &mut Ui) {
@@ -151,9 +213,12 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             let cents = format!("{:+}", n.cents.round() as i32);
             crate::localized_format!("{verdict} · {cents} cents · {hz:.1} Hz", verdict = n.verdict(), cents = cents, hz = n.hz)
         }
-        // Without an audio output the input is never opened either.
-        None if app.recorder.is_none() && (app.recorder_failed || app.player.is_none()) => text("No audio input").to_owned(),
-        None => text("Play one note").to_owned(),
+        None => match hearing(app) {
+            Hearing::Listening => text("Play one note"),
+            Hearing::Waiting => text("Waiting for the audio device"),
+            Hearing::NoInput => text("No audio input"),
+        }
+        .to_owned(),
     };
     let figures = dial(ui, r, reading, &line);
     if reading.is_some() {
@@ -175,10 +240,10 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         let label = ui.label(text("Input"));
         egui::ComboBox::from_id_salt("tuner-input")
             .width(70.0)
-            .selected_text(format!("In {}", shown + 1))
+            .selected_text(crate::localized_format!("In {}", shown + 1))
             .show_ui(ui, |ui| {
                 for c in 0..channels {
-                    if ui.selectable_label(c == shown, format!("In {}", c + 1)).clicked() {
+                    if ui.selectable_label(c == shown, crate::localized_format!("In {}", c + 1)).clicked() {
                         app.ui.tuner_input = c;
                     }
                 }
@@ -188,7 +253,7 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         ui.add_space(12.0);
         let label = ui.label(text("Reference A"));
         let mut value = a4;
-        if ui.add(egui::DragValue::new(&mut value).range(400.0..=480.0).speed(0.1).max_decimals(1).suffix(" Hz")).labelled_by(label.id).changed() {
+        if ui.add(egui::DragValue::new(&mut value).range(REFERENCE).speed(0.1).max_decimals(1).suffix(" Hz")).labelled_by(label.id).changed() {
             app.ui.tuner_a4 = value;
         }
     });
@@ -411,6 +476,36 @@ mod tests {
         h.step();
         assert!(h.query_by_label("No audio input").is_some());
         assert!(h.query_by_label("Play one note").is_none());
+        let status = |h: &mut Harness<'_, SoundApp>| h.state_mut().run("ui.tuner", serde_json::json!({})).unwrap()["status"].clone();
+        assert_eq!(status(&mut h), "no input");
+        // An output device that has not answered yet: the input opens after it.
+        let (_answer, answered) = std::sync::mpsc::channel();
+        let session = h.state().engine.session_arc();
+        h.state_mut().player = Some(soundcraft_playback::Player::waiting_for_output(session, answered));
+        h.step();
+        assert!(h.query_by_label("Waiting for the audio device").is_some());
+        assert_eq!(status(&mut h), "waiting");
+    }
+
+    #[test]
+    fn the_command_chooses_the_input_and_the_reference() {
+        let mut h = window();
+        hear(&mut h, 110.0);
+        let mut run = |p: serde_json::Value| h.state_mut().run("ui.tuner", p);
+        let told = run(serde_json::json!({"reference": 446})).unwrap();
+        assert_eq!((&told["status"], &told["input"], &told["reference"]), (&"heard".into(), &2.into(), &446.0.into()), "{told}");
+        assert!(told["cents"].as_f64().unwrap() < -20.0, "{told}");
+        for bad in [
+            serde_json::json!({"input": 0}),
+            serde_json::json!({"input": 3}),
+            serde_json::json!({"input": "2"}),
+            serde_json::json!({"input": 1, "reference": 500}),
+        ] {
+            assert!(run(bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(run(serde_json::json!({})).unwrap()["input"], 2, "what is refused changes nothing");
+        let told = run(serde_json::json!({"input": 1})).unwrap();
+        assert_eq!((&told["status"], &told["input"], &told["note"]), (&"listening".into(), &1.into(), &serde_json::Value::Null), "{told}");
     }
 
     #[test]
@@ -445,9 +540,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes a picture for a person to look at"]
     fn picture() {
-        let dir = std::env::var("SHOT").unwrap();
+        // For a person to look at, only when asked for.
+        let Ok(dir) = std::env::var("SHOT") else { return };
         for light in [false, true] {
             for (name, cents) in [("flat", -28.0), ("tuned", 0.5)] {
                 let mut h = window();
