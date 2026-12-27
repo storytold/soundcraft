@@ -296,6 +296,13 @@ impl SoundApp {
         if let Some(why) = result["warning"].as_str().filter(|_| says) {
             self.ui.say(crate::localization::error_text(why));
         }
+        // What an I/O Setup edit did beyond what was asked, from the window, the control channel or
+        // an agent alike: deleting the Audition Path's output sets No Output.
+        if let Some(note) = result["note"].as_str().filter(|_| id == "setup.io") {
+            let note = crate::localization::text(note).to_string();
+            self.workspace.audition_note = Some(note.clone());
+            self.ui.say(note);
+        }
     }
 
     /// After a command that would have replaced the session (`replacing`) failed: the open session stays, and so does

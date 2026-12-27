@@ -489,3 +489,52 @@ fn a_preview_with_no_audition_path_says_nothing_is_heard() {
     preview(&mut h, "Bass.wav");
     assert!(!h.state().ui.status.contains("No Output"), "{}", h.state().ui.status);
 }
+
+/// Deleting the Audition Path's output while a preview plays says so on the status line, also when
+/// the delete comes from the control channel; Undo straight after gives the line back to the
+/// preview, which kept playing where it began.
+#[test]
+fn deleting_the_audition_paths_output_mid_preview_is_said_and_undo_gives_the_line_back() {
+    let (mut h, _dir) = workspace(60);
+    let run = |h: &mut Harness<'static, SoundApp>, id: &str, args: serde_json::Value| {
+        h.state_mut().run(id, args).unwrap();
+        h.run_steps(3);
+    };
+    run(&mut h, "setup.io", serde_json::json!({"action": "create_output", "name": "Phones", "first_channel": 2}));
+    run(&mut h, "setup.audition_path", serde_json::json!({"path": "Phones"}));
+    preview(&mut h, "Bass.wav");
+    assert_eq!(h.state().ui.status, "Previewing Bass.wav");
+    run(&mut h, "setup.io", serde_json::json!({"action": "delete_output", "name": "Phones"}));
+    h.run_steps(5);
+    assert!(sounding(&h), "the preview under way plays on");
+    assert_eq!(h.state().ui.status, "Audition Path set to No Output: its output path was deleted");
+    run(&mut h, "edit.undo", serde_json::json!({}));
+    h.run_steps(5);
+    assert_eq!(h.state().ui.status, "Previewing Bass.wav", "the note no longer holds");
+}
+
+/// A preview heard nowhere says so while it plays, says it is heard once a path is chosen, and
+/// leaves no "Previewing" line behind when it is stopped, nor after an Undo that follows.
+#[test]
+fn the_line_about_a_preview_follows_the_audition_path_and_goes_when_it_stops() {
+    let (mut h, _dir) = workspace(60);
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": "none"})).unwrap();
+    h.run_steps(2);
+    preview(&mut h, "Bass.wav");
+    assert_eq!(h.state().ui.status, "Previewing Bass.wav (Audition Path: No Output, nothing is heard)");
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": null})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, "Previewing Bass.wav", "heard once a path is chosen");
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": "none"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, "Previewing Bass.wav", "one heard keeps its path");
+    h.state_mut().run("file.preview_stop", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    preview(&mut h, "Keys.wav");
+    h.state_mut().run("file.preview_stop", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().ui.status.contains("Previewing"), "{}", h.state().ui.status);
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().ui.status.contains("Previewing"), "{}", h.state().ui.status);
+}
