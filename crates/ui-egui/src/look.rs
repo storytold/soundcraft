@@ -479,8 +479,10 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         if let Some(c) = color {
             pinned(&crate::theme::builtin_theme(), mode, token, c)?;
         }
-        app.ui.custom_look.set(mode, token, color);
-        app.ui.look_id = None;
+        if app.ui.custom_look.color(mode, token) != color {
+            app.ui.custom_look.set(mode, token, color);
+            app.ui.look_id = None;
+        }
     }
     let look = &app.ui.custom_look;
     // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
@@ -701,6 +703,10 @@ mod tests {
             app.run("ui.theme.look", json!({"id": both.id})).unwrap();
             app.run("ui.theme.reset", scope).unwrap();
             assert_eq!(app.ui.custom_look.light, both.look.light);
+            // Neither a colour set to what it is nor a window layout makes it the user's own.
+            app.run("ui.theme.color", json!({"token": "surface.lane", "color": null, "mode": "dark"})).unwrap();
+            let layout = serde_json::to_value(crate::UiState::default()).unwrap();
+            crate::panels::windows::recall_configuration(&mut app, &layout).unwrap();
             assert_eq!(chosen_look(&app), None, "`custom` is the kept colours here, not those in force");
             app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
             app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
