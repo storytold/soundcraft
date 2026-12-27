@@ -8,7 +8,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use midir::os::unix::VirtualOutput;
+    use midir::ext::VirtualOutput;
     use std::time::{Duration, Instant};
     let mut args = std::env::args().skip(1);
     let seconds: f64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(10.0);
