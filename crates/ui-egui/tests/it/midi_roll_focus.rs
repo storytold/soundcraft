@@ -455,3 +455,28 @@ fn a_long_clip_publishes_only_the_notes_near_the_current_one() {
     assert_ne!(published(&h).last(), first.last(), "the published notes did not follow the focus");
     assert!(published(&h).last().unwrap().1, "the last note is published and selected");
 }
+
+/// What the roll last announced.
+fn announced(h: &Harness<'_, SoundApp>) -> String {
+    h.state().midi.announcement.as_ref().map(|(_, words)| words.clone()).unwrap_or_default()
+}
+
+/// A count in an announcement is of the notes the edit changed, not of those it was asked for.
+#[test]
+fn an_announced_count_is_of_the_notes_the_edit_changed() {
+    // The highest note can't go up, so one of the two moves.
+    let (mut h, clip) = harness(&[126, 127]);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::A, Modifiers::COMMAND);
+    let before = notes(&h, clip);
+    press(&mut h, Key::ArrowUp);
+    assert_ne!(notes(&h, clip), before, "one note moved");
+    assert!(!announced(&h).contains("Notes moved"), "one note moved, not two: {}", announced(&h));
+    // A selection that names notes the clip no longer has.
+    let (mut h, clip) = harness(&[60, 64]);
+    focus_roll(&mut h);
+    h.state_mut().midi.selected = vec![1, 7];
+    press(&mut h, Key::Delete);
+    assert_eq!(notes(&h, clip).len(), 1, "the one note the selection had was deleted");
+    assert!(announced(&h).ends_with('1'), "one note was deleted, not two: {}", announced(&h));
+}

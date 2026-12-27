@@ -66,30 +66,35 @@ impl MidiEditorState {
     }
 }
 
+/// What tells notes apart: all of a note's values.
+fn key(n: &Note) -> (i64, u8, i64, u8, u8, u8) {
+    (n.start, n.pitch, n.length, n.velocity, n.channel, n.release_velocity)
+}
+
+/// The places of the notes of `a` that `b` does not have, counting equal notes.
+fn missing(a: &[Note], b: &[Note]) -> Vec<usize> {
+    let mut left: HashMap<_, usize> = HashMap::new();
+    for n in b {
+        *left.entry(key(n)).or_default() += 1;
+    }
+    let gone = |n: &Note| match left.get_mut(&key(n)) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            false
+        }
+        _ => true,
+    };
+    a.iter().map(gone).enumerate().filter_map(|(i, gone)| gone.then_some(i)).collect()
+}
+
 /// Where note `at` of `old` is in `new`. A note whose value changed is matched by its place among the changed notes that
 /// have in common what the change left alone: Quantize leaves the pitch, Transpose the start. When notes were only removed
 /// or added it is the note itself or, if it is gone, the one after it.
 fn followed(old: &[Note], new: &[Note], at: usize) -> usize {
-    let key = |n: &Note| (n.start, n.pitch, n.length, n.velocity, n.channel, n.release_velocity);
     let Some(note) = old.get(at) else { return at };
     if let Some(i) = (0..new.len()).filter(|&i| new[i] == *note).min_by_key(|i| i.abs_diff(at)) {
         return i;
     }
-    // The notes of `a` that `b` does not have, counting equal notes.
-    let missing = |a: &[Note], b: &[Note]| -> Vec<usize> {
-        let mut left: HashMap<_, usize> = HashMap::new();
-        for n in b {
-            *left.entry(key(n)).or_default() += 1;
-        }
-        let gone = |n: &Note| match left.get_mut(&key(n)) {
-            Some(count) if *count > 0 => {
-                *count -= 1;
-                false
-            }
-            _ => true,
-        };
-        a.iter().map(gone).enumerate().filter_map(|(i, gone)| gone.then_some(i)).collect()
-    };
     let (removed, added) = (missing(old, new), missing(new, old));
     let place = removed.iter().filter(|&&i| i < at).count();
     if removed.len() != added.len() {
@@ -307,6 +312,8 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
         return;
     }
     let notes = &g.sequence.notes;
+    // A drag released in this pass may have re-sorted the notes since `settle` ran: the cursor follows its note first.
+    app.midi.follow_notes(notes);
     let Some(current) = app.midi.current_note(notes.len()) else { return };
     if let Some((next, extend)) = step(ui, current, notes.len() - 1) {
         if !extend {
@@ -315,8 +322,9 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
             app.midi.selected.push(current);
         }
         // Home and End go past other notes, which Shift takes along too.
+        let mut chosen: std::collections::HashSet<usize> = app.midi.selected.iter().copied().collect();
         for i in if extend { current.min(next)..=current.max(next) } else { next..=next } {
-            if !app.midi.selected.contains(&i) {
+            if chosen.insert(i) {
                 app.midi.selected.push(i);
             }
         }
@@ -356,17 +364,23 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
             })
         };
         if let Some(words) = words {
-            let words = if edited.len() > 1 { crate::localized_format!("Notes moved: {n}. {note}", n = edited.len(), note = words) } else { words };
+            // The notes that changed, not those asked for: a note at the end of its range stays as it was.
+            let moved = missing(&app.midi.seen_notes, notes).len();
+            let words = if moved > 1 { crate::localized_format!("Notes moved: {n}. {note}", n = moved, note = words) } else { words };
             announce(app, words);
         }
         return;
     }
     if super::delete_pressed(ui) {
         let edited = app.midi.edited_notes(notes.len());
-        if app.run_note_edit("midi.note_delete", json!({"clip": clip.0, "indices": edited})).is_ok() {
+        if let Ok(done) = app.run_note_edit("midi.note_delete", json!({"clip": clip.0, "indices": edited})) {
             // The focus goes to the note after the current one (see `followed`).
             app.midi.selected.clear();
-            announce(app, crate::localized_format!("Notes deleted: {n}", n = edited.len()));
+            // What the engine removed, not what was asked for: a selection can name notes a command took away.
+            let deleted = done["deleted"].as_u64().unwrap_or(0);
+            if deleted > 0 {
+                announce(app, crate::localized_format!("Notes deleted: {n}", n = deleted));
+            }
         }
     }
 }
