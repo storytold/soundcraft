@@ -594,6 +594,8 @@ pub struct Maximizer {
     win_len: usize,
     clock: u64,
     smooth: Vec<f32>,
+    /// The gain each of the last `la` samples asked for, in step with `smooth`.
+    asked: Vec<f32>,
     idx: usize,
     /// The sums of all of `smooth`, and of its newest `avg`.
     sum: f64,
@@ -628,6 +630,7 @@ impl Maximizer {
             win_len: 0,
             clock: 0,
             smooth: vec![1.0],
+            asked: vec![f32::INFINITY],
             idx: 0,
             sum: 1.0,
             short_sum: 1.0,
@@ -655,12 +658,26 @@ impl Maximizer {
     }
 
     /// The ceiling is now `by` times what it was. The final clamp keeps the samples already in the
-    /// delay below a lower one, but not the signal between them, so their gain follows at once.
+    /// delay below a lower one, but not the signal between them, so their gain follows at once: each gain
+    /// in the average comes down to what the samples up to it that are still on their way ask for, so the
+    /// gain stays up before a peak and ramps down to it.
     fn move_ceiling(&mut self, by: f32) {
         self.win.iter_mut().for_each(|(_, v)| *v *= by);
-        let hold = if self.win_len > 0 { self.win.get(self.win_head).map_or(1.0, |&(_, v)| v.min(1.0)) } else { 1.0 };
-        self.held = self.held.min(hold);
-        self.smooth.iter_mut().for_each(|v| *v = v.min(hold));
+        self.asked.iter_mut().for_each(|v| *v *= by);
+        if by >= 1.0 {
+            // The gains already hold for the lower ceiling there was.
+            return;
+        }
+        let mut need = 1.0f32;
+        // The oldest sample has gone out.
+        for i in self.idx + 1..self.idx + self.la {
+            let i = wrap(i, self.la);
+            if let (Some(gain), Some(asked)) = (self.smooth.get_mut(i), self.asked.get(i)) {
+                need = need.min(*asked);
+                *gain = gain.min(need);
+            }
+        }
+        self.held = self.held.min(need);
         self.sum_up();
     }
 
@@ -726,6 +743,7 @@ impl Plugin for Maximizer {
             .collect();
         self.win = vec![(0, 1.0); self.la];
         self.smooth = vec![1.0; self.la];
+        self.asked = vec![f32::INFINITY; self.la];
         self.drive.set_time(20.0, self.sr);
         self.ceiling.set_time(20.0, self.sr);
         self.update();
@@ -738,6 +756,7 @@ impl Plugin for Maximizer {
         self.win_len = 0;
         self.clock = 0;
         self.smooth.iter_mut().for_each(|v| *v = 1.0);
+        self.asked.fill(f32::INFINITY);
         (self.sum, self.short_sum) = (self.la as f64, self.avg as f64);
         self.short = f32::from(u8::from(self.true_peak));
         self.due = 0;
@@ -781,6 +800,9 @@ impl Plugin for Maximizer {
                 self.short_sum += f64::from(self.held) - f64::from(leaving_short);
                 self.sum += f64::from(self.held) - f64::from(*s);
                 *s = self.held;
+            }
+            if let Some(a) = self.asked.get_mut(self.idx) {
+                *a = req;
             }
             self.idx = wrap(self.idx + 1, la);
             if self.idx == 0 {

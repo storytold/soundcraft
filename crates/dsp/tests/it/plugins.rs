@@ -494,6 +494,32 @@ fn maximizer_true_peak_follows_a_ceiling_that_comes_down() {
     assert!(out[late..].iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-6));
 }
 
+/// A ceiling moved while the gain ramps down to a peak makes no jump: a higher one lets the ramp go on, and a lower
+/// one takes the samples before the peak down only as far along as the ramp is.
+#[test]
+fn maximizer_true_peak_moves_its_ceiling_without_a_jump_while_the_gain_comes_down() {
+    // A quiet constant shows the gain. The peak comes in at 200.
+    let mut x = vec![0.1f32; 1_000];
+    x[200..240].fill(1.0);
+    for last in [-12.0, 0.0] {
+        for wait in [10, 20, 30] {
+            let mut p = prepared("maximizer");
+            p.set_param("true_peak", 1.0);
+            p.set_param("ceiling", -6.0);
+            p.reset();
+            let (before, after) = x.split_at(200 + wait);
+            let mut out = run(p.as_mut(), &[before.to_vec()]).remove(0);
+            p.set_param("ceiling", last);
+            out.extend(run(p.as_mut(), &[after.to_vec()]).remove(0));
+            let late = p.latency();
+            let gain = |i: usize| out[i] / x[i - late];
+            let (then, now) = (gain(200 + wait - 1), gain(200 + wait));
+            let full = db_to_gain(last.min(-6.0));
+            assert!(then - now < 0.6 * (then - full), "to {last} dB after {wait}: {then} to {now}, of {full}");
+        }
+    }
+}
+
 /// At a low sample rate the lookahead is only a few samples long.
 #[test]
 fn maximizer_true_peak_works_at_every_sample_rate() {

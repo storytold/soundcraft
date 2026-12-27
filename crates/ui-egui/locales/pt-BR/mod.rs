@@ -1619,7 +1619,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Tom Decay" => "Decaimento do tom",
         "Tom Tune" => "Ajuste do tom",
         "Tone" => "Tom",
-        "True Peak" => "Pico real",
         "Upper Gain" => "Ganho superior",
         "Upper Solo" => "Solo superior",
         "Velocity Sens" => "Sensibilidade à velocidade",

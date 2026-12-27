@@ -1534,7 +1534,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Tom Decay" => "Tomin decay",
         "Tom Tune" => "Tomin viritys",
         "Tone" => "Sävy",
-        "True Peak" => "Todellinen huippu",
         "Upper Gain" => "Ylempi vahvistus",
         "Upper Solo" => "Ylempi soolo",
         "Velocity Sens" => "Voimakkuusherkkyys",
