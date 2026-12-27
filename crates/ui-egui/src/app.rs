@@ -235,6 +235,8 @@ impl SoundApp {
             unmix: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             spectral: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            audio_editor: Default::default(),
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -359,7 +361,8 @@ impl SoundApp {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let spectral_seen = |i: &egui::InputState| {
-            self.spectral.open && i.raw.viewports.get(&crate::spectral::window::viewport()).is_some_and(|w| w.visible() != Some(false))
+            let seen = |id| i.raw.viewports.get(&id).is_some_and(|w| w.visible() != Some(false));
+            self.spectral.open && seen(crate::spectral::window::viewport()) || self.audio_editor.open && seen(crate::audio_editor::window::viewport())
         };
         #[cfg(target_arch = "wasm32")]
         let spectral_seen = |_: &egui::InputState| false;
@@ -648,6 +651,8 @@ impl SoundApp {
         midi_editor::window::show_separate(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::spectral::window::show(self, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::audio_editor::window::show(self, &ctx);
         let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
         let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();
         panels::floating(self, &ctx);

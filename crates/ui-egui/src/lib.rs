@@ -17,6 +17,8 @@ pub mod aaf_import;
 pub mod appearance;
 mod ara;
 pub mod audio_advice;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod audio_editor;
 mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
@@ -1118,6 +1120,9 @@ pub struct SoundApp {
     /// The clip being unmixed to tracks.
     #[cfg(not(target_arch = "wasm32"))]
     pub unmix: unmix::Unmix,
+    /// The Audio Editor and the clip in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub audio_editor: audio_editor::AudioEditor,
     /// The Spectral Editor and the clip in it.
     #[cfg(not(target_arch = "wasm32"))]
     pub spectral: spectral::Spectral,

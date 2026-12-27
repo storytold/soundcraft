@@ -87,8 +87,7 @@ fn align(e: &mut Engine, p: &Value) -> Result<Value> {
     // All are listened to before one is cut, so a file that can't be read leaves everything as it was.
     let mut found = Vec::with_capacity(clips.len());
     for (track, clip) in &clips {
-        let hits = crate::io::transients_in(e.session(), *track, clip.range(), sensitivity as f32)?;
-        found.push(hits.into_iter().filter(|h| (clip.start..clip.end()).contains(h)).collect::<Vec<_>>());
+        found.push(attacks_in(e.session(), *track, clip, sensitivity)?);
     }
     if found.iter().all(Vec::is_empty) {
         return Err(bad(ALIGN, "no attacks were found; raise the sensitivity"));
@@ -109,6 +108,31 @@ fn align(e: &mut Engine, p: &Value) -> Result<Value> {
     let filled = if p.get("fill").and_then(Value::as_bool).unwrap_or(true) { fill(s, &pieces, Gaps::default()) } else { 0 };
     s.edit.selected_clips.clone_from(&pieces);
     Ok(json!({"pieces": pieces.len(), "moved": moved, "filled": filled, "clips": pieces}))
+}
+
+/// Where the sound of `clip` begins again and again: its attacks, by their session positions, without those too soft beside
+/// the loudest to be meant. `sensitivity` is 0 to 1.
+pub fn attacks_in(s: &Session, track: TrackId, clip: &Clip, sensitivity: f64) -> Result<Vec<Samples>> {
+    let mut alone = s.clone();
+    alone.edit.set_flag(&format!("clip_fx.bypass.{}", clip.id.0), true);
+    if let Some(list) = alone.track_mut(track).and_then(|t| t.playlist_mut()) {
+        let bare =
+            Clip { muted: false, gain_db: 0.0, gain_env: Vec::new(), fade_in: Default::default(), fade_out: Default::default(), ..clip.clone() };
+        list.clips = vec![bare];
+    }
+    let hits = crate::io::transients_in(&alone, track, clip.range(), sensitivity as f32)?;
+    let sound = crate::io::render_track_checked(&alone, track, clip.range(), &clip.name, soundcraft_mix::render_clips)?;
+    let long = s.sample_rate.samples(0.03);
+    let loud = |at: Samples| {
+        let from = usize::try_from(at - clip.start).unwrap_or(0);
+        let part = sound.iter().filter_map(|c| c.get(from..(from + long as usize).min(c.len())));
+        part.flatten().fold(0.0_f32, |m, x| m.max(x.abs()))
+    };
+    let hits: Vec<(Samples, f32)> = hits.into_iter().filter(|h| (clip.start..clip.end()).contains(h)).map(|h| (h, loud(h))).collect();
+    let loudest = hits.iter().fold(0.0_f32, |m, h| m.max(h.1));
+    // 20 to 60 dB softer.
+    let least = loudest * soundcraft_dsp::db_to_gain(-20.0 - 40.0 * sensitivity as f32);
+    Ok(hits.into_iter().filter(|h| h.1 >= least).map(|h| h.0).collect())
 }
 
 /// The gaps that are filled, in seconds.
@@ -203,7 +227,7 @@ pub(super) fn tempo_of(beats: &[Samples], rate: f64) -> Option<f64> {
         .collect();
     let best = periods.iter().map(|p| p.1).fold(f64::MIN, f64::max);
     // The longest that fits nearly as well: halves and thirds of the beat fit too.
-    let top = periods.windows(3).filter(|w| w[1].1 >= w[0].1 && w[1].1 >= w[2].1 && w[1].1 >= best * 0.8).map(|w| w[1].0).last();
+    let top = periods.windows(3).filter(|w| w[1].1 >= w[0].1 && w[1].1 >= w[2].1 && w[1].1 >= best * 0.8).map(|w| w[1].0).next_back();
     let period = steady(&at, top.unwrap_or_else(|| periods.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.5, |p| p.0)));
     let mut bpm = 60.0 / period;
     while bpm < 70.0 {

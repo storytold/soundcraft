@@ -209,6 +209,12 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x, y), p(r, x + 0.54, y + 0.16)), 1.0, c);
             }
         }
+        "volume_line" => {
+            painter.add(Shape::line(vec![p(r, 0.1, 0.7), p(r, 0.36, 0.3), p(r, 0.64, 0.62), p(r, 0.9, 0.24)], s));
+            for (x, y) in [(0.36, 0.3), (0.64, 0.62)] {
+                painter.circle_filled(p(r, x, y), r.width() * 0.09, c);
+            }
+        }
         "spectral_box" => {
             painter.rect_stroke(Rect::from_min_max(p(r, 0.2, 0.28), p(r, 0.8, 0.72)), 0.0, s, egui::StrokeKind::Middle);
         }

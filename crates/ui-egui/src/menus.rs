@@ -107,6 +107,10 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     #[cfg(not(target_arch = "wasm32"))]
     ("ui.unmix", "Unmix to Tracks", "", None),
     #[cfg(not(target_arch = "wasm32"))]
+    ("window.audio_editor", "Audio Editor...", "Clip > Audio Editor...", None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("ui.audio_editor", "Audio Editor", "", None),
+    #[cfg(not(target_arch = "wasm32"))]
     ("window.spectral", "Spectral Editor...", "Clip > Spectral Editor...", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("ui.spectral", "Spectral Editor", "", None),
@@ -311,6 +315,10 @@ pub fn tree() -> Vec<MenuNode> {
     insert_path(&mut roots, "Window > Reset Panel Layout");
     insert_path(&mut roots, "Track > Batch Rename Tracks");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
+    #[cfg(not(target_arch = "wasm32"))]
+    for line in ["Clip > Audio Editor...", "Clip > Spectral Editor...", "Clip > Unmix to Tracks..."] {
+        insert_path(&mut roots, line);
+    }
     insert_path(&mut roots, "Window > MIDI Editor Window");
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
@@ -1133,6 +1141,13 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.unmix" => crate::unmix::command,
         #[cfg(not(target_arch = "wasm32"))]
         "ui.spectral" => crate::spectral::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "ui.audio_editor" => crate::audio_editor::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "window.audio_editor" => |app, _| {
+            app.open_audio_editor(None)?;
+            Ok(json!({"open": true}))
+        },
         #[cfg(not(target_arch = "wasm32"))]
         "window.spectral" => |app, _| {
             app.open_spectral(None)?;

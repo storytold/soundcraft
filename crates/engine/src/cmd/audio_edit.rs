@@ -61,6 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             insert_silence
         ),
+        cmd!("clip.fade_remove", "Remove the Fade", [], None, "{clip, side: in|out} — takes one fade off a clip", always, remove_fade),
         cmd!(
             "clip.audio_process",
             "Process Sound",
@@ -320,6 +321,18 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
     let (id, start) = (ed.clip.id, ed.clip.start);
     close(e, ed, &Some);
     Ok(reply(id, start, from, to))
+}
+
+fn remove_fade(e: &mut Engine, p: &Value) -> Result<Value> {
+    const ID: &str = "clip.fade_remove";
+    let clip = p.get("clip").and_then(Value::as_u64).map(ClipId).ok_or_else(|| bad(ID, "`clip` required"))?;
+    let c = e.session_mut().find_clip_mut(clip).ok_or_else(|| bad(ID, "clip not found"))?;
+    match str_param(p, "side") {
+        Some("in") => c.fade_in = Fade::default(),
+        Some("out") => c.fade_out = Fade::default(),
+        _ => return Err(bad(ID, "side must be in or out")),
+    }
+    Ok(json!({"clip": clip.0}))
 }
 
 /// The place nearest to `at`, up to 10 ms away, where the clip's sound crosses zero; `at` when there is none.

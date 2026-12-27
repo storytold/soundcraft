@@ -460,6 +460,10 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
         if matches!(c.content, ClipContent::Midi { .. }) {
             crate::panels::midi_editor::window::open_clip(app, c.id);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if c.is_audio() {
+            let _ = app.open_audio_editor(Some(c.id));
+        }
     }
 }
 
@@ -691,6 +695,17 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         && ui.button(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
     {
         app.dialogs.open_clip_gain(app.engine.session(), c);
+        ui.close();
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Audio Editor...")).clicked() {
+        let _ = app.open_audio_editor(Some(c));
+        ui.close();
+        return;
+    }
+    if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Align Beats to Grid")).clicked() {
+        let _ = app.run("clip.align_beats", json!({"clips": [c.0]}));
         ui.close();
         return;
     }

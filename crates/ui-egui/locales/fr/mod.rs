@@ -755,6 +755,80 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Spectrum" => "Spectre",
         "Drag to move in time; double-click to see the whole clip" => "Glissez pour vous déplacer ; double-cliquez pour voir tout le clip",
         "Repair With" => "Réparer avec",
+        "Audio Editor" => "Éditeur audio",
+        "Audio Editor..." => "Éditeur audio...",
+        "Align Beats to Grid" => "Caler les attaques sur la grille",
+        "Fill Gaps and Crossfade" => "Combler les trous avec des fondus enchaînés",
+        "Copy Sound" => "Copier le son",
+        "Cut Sound" => "Couper le son",
+        "Paste Sound" => "Coller le son",
+        "Insert Silence in the Clip" => "Insérer un silence dans le clip",
+        "Process Sound" => "Traiter le son",
+        "Remove the Fade" => "Supprimer le fondu",
+        "Copied" => "Copié",
+        "Select a part of the sound first" => "Sélectionnez d'abord une partie du son",
+        "The next clip leaves no room for all of it: the end of the sound is there, hidden. Move the next clip, then lengthen this one." => {
+            "Le clip suivant ne laisse pas assez de place : la fin du son est conservée, mais masquée. Déplacez le clip suivant, puis rallongez celui-ci."
+        }
+        "Click where the fade ends first" => "Cliquez d'abord à l'endroit où le fondu s'arrête",
+        "{n} attacks were put on the grid; the clip is now in {m} parts." => {
+            "{n} attaques calées sur la grille ; le clip est maintenant en {m} morceaux."
+        }
+        "Play or stop (Space)" => "Lire ou arrêter (Espace)",
+        "Track Alone" => "Piste seule",
+        "Solos the clip's track" => "Met en solo la piste du clip",
+        "Select: drag over the sound; Shift changes the selection (1)" => "Sélection : glissez sur le son ; Maj modifie la sélection (1)",
+        "Volume: click to add a point, drag to move it, Alt+click removes it (2)" => {
+            "Volume : cliquez pour ajouter un point, glissez pour le déplacer, Alt+clic le supprime (2)"
+        }
+        "Selections and fades go to the grid" => "Les sélections et les fondus se calent sur la grille",
+        "Zero" => "Zéro",
+        "Selections go to where the sound crosses zero, so cuts don't click" => {
+            "Les sélections se calent sur un passage par zéro, pour éviter les clics"
+        }
+        "Zoom out (−)" => "Zoom arrière (−)",
+        "Zoom in (+)" => "Zoom avant (+)",
+        "Shows the selection as large as it fits" => "Affiche la sélection en grand",
+        "Whole Clip" => "Clip entier",
+        "Edit the Sound" => "Retoucher le son",
+        "Takes the selection out; what follows moves up (Ctrl+X)" => "Retire la sélection ; la suite se rapproche (Ctrl+X)",
+        "Copies the selection (Ctrl+C)" => "Copie la sélection (Ctrl+C)",
+        "Puts the copied sound at the cursor, or in place of the selection (Ctrl+V)" => {
+            "Place le son copié au curseur, ou à la place de la sélection (Ctrl+V)"
+        }
+        "Paste Over" => "Superposer",
+        "Adds the copied sound to what is there (Ctrl+Shift+V)" => "Ajoute le son copié à celui qui est déjà là (Ctrl+Maj+V)",
+        "Takes the selection out without copying it (Delete)" => "Retire la sélection sans la copier (Suppr)",
+        "Silence" => "Silence",
+        "Silences the selection; nothing moves" => "Rend la sélection silencieuse ; rien ne bouge",
+        "Silence to Insert (s)" => "Silence à insérer (s)",
+        "Makes room at the cursor" => "Fait de la place au curseur",
+        "Makes the selection, or all of the clip, softer or louder" => "Rend la sélection, ou tout le clip, plus faible ou plus fort",
+        "Raises the sound until its peak is just below 0 dB" => "Monte le son jusqu'à ce que sa crête arrive juste sous 0 dB",
+        "Plays the sound backwards" => "Lit le son à l'envers",
+        "Turns the polarity over" => "Inverse la polarité",
+        "Remove DC" => "Recentrer",
+        "Centers a waveform that is above or below its middle line" => "Recentre une forme d'onde décalée par rapport à sa ligne médiane",
+        "Fade Shape" => "Forme du fondu",
+        "Fade In" => "Fondu d'entrée",
+        "Fade Out" => "Fondu de sortie",
+        "From the clip's start to the cursor" => "Du début du clip au curseur",
+        "From the cursor to the clip's end" => "Du curseur à la fin du clip",
+        "Or drag the handles at the top of the waveform" => "Ou glissez les poignées en haut de la forme d'onde",
+        "Show the attacks" => "Afficher les attaques",
+        "Sensitivity (%)" => "Sensibilité (%)",
+        "Strength (%)" => "Force (%)",
+        "Align to the Grid" => "Caler sur la grille",
+        "Divides the clip at its attacks, puts each on the grid and crossfades the parts" => {
+            "Découpe le clip à ses attaques, cale chacune sur la grille et raccorde les morceaux par des fondus enchaînés"
+        }
+        "Tab goes to the next attack" => "Tab passe à l'attaque suivante",
+        "Remove the Volume Point" => "Supprimer le point de volume",
+        "Wheel: move · Ctrl+wheel: zoom in time · Alt+wheel: waveform height · double-click: select all" => {
+            "Molette : se déplacer · Ctrl+molette : zoom temporel · Alt+molette : hauteur de l'onde · double-clic : tout sélectionner"
+        }
+        "Polarity" => "Polarité",
+        "Alignment" => "Calage",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",
@@ -4104,6 +4178,12 @@ error_templates! {
     "`{name}` is too long to edit (at most {secs} s)" => "`{name}` est trop long à retoucher ({secs} s au maximum)",
     "nothing was edited in the Spectral Editor" => "rien n'a été retouché dans l'éditeur spectral",
     "the clip was changed meanwhile" => "le clip a été modifié entre-temps",
+    "no attacks were found; raise the sensitivity" => "aucune attaque trouvée ; augmentez la sensibilité",
+    "no sound was copied in the Audio Editor" => "aucun son n'a été copié dans l'éditeur audio",
+    "select a part of the clip first" => "sélectionnez d'abord une partie du clip",
+    "all of the clip is selected; delete the clip instead" => "tout le clip est sélectionné ; supprimez plutôt le clip",
+    "the clip would be too long to edit" => "le clip serait trop long pour être retouché",
+    "there is only silence there" => "il n'y a que du silence à cet endroit",
     "that insert is empty" => "cet insert est vide",
     "outboard hardware is recorded, not rendered" => "un appareil externe s'enregistre, il ne peut pas être calculé",
     "too much audio to process in one command" => "trop d'audio à traiter en une seule fois",

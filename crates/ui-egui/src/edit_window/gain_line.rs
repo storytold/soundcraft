@@ -16,12 +16,12 @@ const LINE_GRAB: f32 = 4.0;
 const MIN_BODY: f32 = 12.0;
 
 /// Where the gain line draws `db` in a clip body.
-pub(super) fn gain_y(body: Rect, db: f32) -> f32 {
+pub(crate) fn gain_y(body: Rect, db: f32) -> f32 {
     body.max.y - 3.0 - ((db.clamp(-SHOWN_DB, SHOWN_DB) + SHOWN_DB) / (2.0 * SHOWN_DB)) * (body.height() - 6.0)
 }
 
 /// The level at height `y` in a clip body: the inverse of [`gain_y`].
-fn db_at_y(body: Rect, y: f32) -> f32 {
+pub(crate) fn db_at_y(body: Rect, y: f32) -> f32 {
     let k = ((body.max.y - 3.0 - y) / (body.height() - 6.0).max(1.0)).clamp(0.0, 1.0);
     k * 2.0 * SHOWN_DB - SHOWN_DB
 }

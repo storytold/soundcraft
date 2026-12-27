@@ -14,7 +14,7 @@ pub mod audio_edit;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
-mod beats;
+pub mod beats;
 pub(crate) mod clap;
 mod clip;
 mod clip_list;
