@@ -153,6 +153,19 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 impl OpsState {
+    /// Forget a Change Meter draft read from the session that was just replaced. Returns whether
+    /// the Time Operations window was showing it, so the caller can close that window.
+    pub(crate) fn discard_meter_draft(&mut self) -> bool {
+        let defaults = OpsState::default();
+        self.meter_num = defaults.meter_num;
+        self.meter_den = defaults.meter_den;
+        let showing = self.time_op == "change meter";
+        if showing {
+            self.time_op = defaults.time_op;
+        }
+        showing
+    }
+
     /// An offset being dragged belongs to the old session's track (the new one can have the same id), or to a track
     /// Undo or Redo may have replaced by another with its id. The drag itself goes on until the pointer is let go,
     /// but it sets nothing.

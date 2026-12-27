@@ -13,6 +13,7 @@ mod auto_rename;
 mod beat_analysis;
 mod bounce;
 mod bounce_dialog;
+mod change_meter;
 mod cleanq_editor;
 mod clear_solos_key;
 mod clip_gain_fader;
