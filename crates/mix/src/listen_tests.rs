@@ -403,9 +403,16 @@ fn the_main_mix_mute_keeps_step_behind_latent_inserts() {
     let (soloed, _) = render(&mut eng, &s, 6 * BLOCK, 6);
     let joined: Vec<f32> = before[0][3 * BLOCK..].iter().chain(&soloed[0]).copied().collect();
     let step = joined.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
-    assert!(step < 0.36 / 50.0, "the return doubled or dropped out: a step of {step}");
+    assert!(step < 0.36 / 50.0, "a step of {step}");
+    // Never more than the full mix (a doubled return), never below the return alone (a dropout).
+    let (full, alone) = (settled(&before[0]), settled(&soloed[0]));
+    assert!(joined.iter().all(|x| *x <= full + 1e-3 && *x >= alone - 1e-3), "the return doubled or dropped out: {full} {alone}");
 
-    // A monitored input skips the aux returns' wait; after a locate it must not reach the muted main mix.
+    // A monitored input skips the aux returns' wait; after a locate it must not reach the main mix
+    // a soloed track (left only) has replaced.
+    let tr = s.track_mut(x).unwrap();
+    (tr.mixer.pan, tr.mixer.solo) = (vec![-1.0], true);
+    s.track_mut(aux).unwrap().mixer.solo = false;
     let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     let tr = s.track_mut(live).unwrap();
     (tr.mixer.input, tr.mixer.input_monitor, tr.mixer.pan) = (Route::Hardware("In 1".into()), true, vec![1.0]);
