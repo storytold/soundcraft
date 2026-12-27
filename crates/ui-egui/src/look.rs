@@ -303,10 +303,6 @@ pub(crate) fn look_choices(app: &SoundApp) -> Vec<(&'static str, &'static str, &
 /// `ui.theme.look {id}`: put a look in force; without `id` it reads.
 fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if let Some(id) = optional_str(p, "id")? {
-        // A colour still being typed belongs to the look it was typed for, not to the next one.
-        if look_choices(app).iter().any(|(of, ..)| *of == id) {
-            crate::panels::look_window::apply_drafts(app);
-        }
         let look = look_choices(app).into_iter().find(|(of, ..)| *of == id).map(|(.., look)| look.clone()).ok_or_else(|| {
             let ids: Vec<&str> = look_choices(app).into_iter().map(|(id, ..)| id).collect();
             format!("unknown look `{id}` ({})", ids.join(", "))
@@ -314,6 +310,8 @@ fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         let was_own = taken_from(app).is_none() && preset_of(&app.ui.custom_look).is_none();
         let replaced = std::mem::replace(&mut app.ui.custom_look, look);
         app.ui.look_id = (id != CUSTOM).then(|| id.to_owned());
+        // A colour still being typed was meant for the look before; the window's list applies it first.
+        crate::panels::look_window::drop_drafts(app);
         // Only what a preset replaced: kept colours that `custom` put in force again are not kept twice.
         match (id == CUSTOM, was_own) {
             (false, true) => app.ui.kept_look = Some(replaced),
