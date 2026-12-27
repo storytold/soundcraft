@@ -18,14 +18,14 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             afl_pfl_path
         ),
-        cmd!(noundo "options.solo_mode_afl", "AFL (After Fader Listen)", [], None, "{xor?: bool} — options.solo_mode with mode afl: solos are heard after their faders on the AFL/PFL path. Needs an AFL/PFL path", has_path, |e, p| switch_mode(e, p, "afl")),
-        cmd!(noundo "options.solo_mode_pfl", "PFL (Pre Fader Listen)", [], None, "{xor?: bool} — options.solo_mode with mode pfl: solos are heard before their faders on the AFL/PFL path, and every solo is cleared first. Needs an AFL/PFL path", has_path, |e, p| switch_mode(e, p, "pfl")),
+        cmd!(noundo "options.solo_mode_afl", "AFL (After Fader Listen)", [], None, "{xor?: bool} — options.solo_mode with mode afl: solos are heard after their faders on the AFL/PFL path. Refused while the session has no AFL/PFL path (the window offers to open I/O Setup instead)", always, |e, p| switch_mode(e, p, "afl")),
+        cmd!(noundo "options.solo_mode_pfl", "PFL (Pre Fader Listen)", [], None, "{xor?: bool} — options.solo_mode with mode pfl: solos are heard before their faders on the AFL/PFL path, and every solo is cleared first. Refused while the session has no AFL/PFL path (the window offers to open I/O Setup instead)", always, |e, p| switch_mode(e, p, "pfl")),
         cmd!(
             noundo "mix.afl_pfl_level",
             "AFL/PFL Level",
             [],
             None,
-            "{mode?: afl|pfl (default: the solo mode in effect), db?: -144..12, reset?: bool (0 dB)} — the listen level of AFL or PFL solos, kept apart for each; set with no track soloed too. Without db or reset, reads",
+            "{mode?: afl|pfl (default: the solo mode in effect), db?: -144..6, reset?: bool (0 dB)} — the listen level of AFL or PFL solos, kept apart for each; set with no track soloed too. Without db or reset, reads",
             always,
             afl_pfl_level
         ),
@@ -50,11 +50,6 @@ pub(crate) fn state(s: &Session, device_channels: Option<usize>, cleared: &[u64]
         out["fits"] = json!(fits);
     }
     out
-}
-
-/// Enabled when the session has an AFL/PFL path: the AFL and PFL solo modes are heard there.
-fn has_path(e: &Engine) -> std::result::Result<(), String> {
-    if soundcraft_mix::afl_pfl_path_index(e.session()).is_some() { Ok(()) } else { Err("choose an AFL/PFL Path in Setup › I/O first".into()) }
 }
 
 /// `options.solo_mode` with `mode`.
@@ -204,6 +199,13 @@ mod tests {
         let r = mode(&mut e, json!({"mode": "afl"})).unwrap();
         assert_eq!((r["mode"].clone(), r["effective"].clone()), (json!("afl+xor"), json!("afl")), "X-OR kept");
         assert!(solos(&e).iter().all(|s| *s), "AFL keeps the solos");
+        // From SIP straight to PFL, too, the solos are cleared.
+        mode(&mut e, json!({"mode": "sip"})).unwrap();
+        assert!(solos(&e).iter().all(|s| *s), "SIP keeps them");
+        let r = mode(&mut e, json!({"mode": "pfl"})).unwrap();
+        assert_eq!(r["cleared"].as_array().map(Vec::len), Some(2), "SIP to PFL clears");
+        mode(&mut e, json!({"mode": "afl"})).unwrap();
+        solo_all(&mut e);
         let r = mode(&mut e, json!({"mode": "pfl"})).unwrap();
         assert_eq!(r["cleared"].as_array().map(Vec::len), Some(2));
         assert!(!solos(&e).iter().any(|s| *s), "PFL clears the solos first");
@@ -309,13 +311,16 @@ mod tests {
     fn the_path_says_whether_it_fits_the_device_and_the_modes_say_why_they_are_off() {
         let mut e = engine();
         let afl = crate::cmd::find_command("options.solo_mode_afl").unwrap();
-        assert!(afl.info(&e).disabled_reason.is_some_and(|r| r.contains("AFL/PFL Path")));
+        // Enabled, as the menu item is; run without a path it says what is missing.
+        assert!(afl.info(&e).enabled);
+        let refused = e.execute("options.solo_mode_afl", &json!({})).unwrap_err().to_string();
+        assert!(refused.contains("AFL/PFL Path"), "{refused}");
+        assert_eq!(effective(&e), "sip");
         let r = e.execute("setup.afl_pfl_path", &json!({"path": "Phones", "device_channels": 2})).unwrap();
         assert_eq!(r["fits"], false);
         assert_eq!(e.execute("setup.afl_pfl_path", &json!({"device_channels": 4})).unwrap()["fits"], true);
         e.execute("setup.afl_pfl_path", &json!({"path": "Out 1-2"})).unwrap();
         assert_eq!(e.execute("setup.afl_pfl_path", &json!({"device_channels": 1})).unwrap()["fits"], true, "the main path always plays");
-        assert!(afl.info(&e).enabled);
         assert_eq!(e.execute("options.solo_mode_afl", &json!({})).unwrap()["effective"], "afl");
     }
 
@@ -325,7 +330,8 @@ mod tests {
         let level = |e: &mut Engine, p: Value| e.execute("mix.afl_pfl_level", &p).map(|r| r["db"].as_f64().unwrap());
         assert!(level(&mut e, json!({"db": -6})).is_err(), "SIP: the mode has to be named");
         assert_eq!(level(&mut e, json!({"mode": "afl", "db": -10})).unwrap(), -10.0, "set with no solo and no path");
-        assert_eq!(level(&mut e, json!({"mode": "pfl", "db": 40})).unwrap(), 12.0, "bounded");
+        assert_eq!(level(&mut e, json!({"mode": "pfl", "db": 6})).unwrap(), 6.0, "up to +6 dB");
+        assert_eq!(level(&mut e, json!({"mode": "pfl", "db": 6.1})).unwrap(), 6.0, "no further");
         assert_eq!(level(&mut e, json!({"mode": "afl"})).unwrap(), -10.0, "PFL left AFL alone");
         e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
         mode(&mut e, json!({"mode": "pfl"})).unwrap();
@@ -458,7 +464,7 @@ mod tests {
                 let s = e.session();
                 for mode in [ListenMode::Afl, ListenMode::Pfl] {
                     let db = soundcraft_mix::listen_level_db(s, mode);
-                    assert!(db.is_finite() && (-144.0..=12.0).contains(&db), "seed {seed}: {id} {p}: {db}");
+                    assert!(db.is_finite() && (-144.0..=6.0).contains(&db), "seed {seed}: {id} {p}: {db}");
                 }
                 // PFL that came into effect with this command finds no solo.
                 if !undone && soundcraft_mix::listen_mode(s) == Some(ListenMode::Pfl) && before != Some(ListenMode::Pfl) {
