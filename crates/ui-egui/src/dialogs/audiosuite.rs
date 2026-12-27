@@ -19,7 +19,7 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
             for p in info.params {
                 let v = params.entry(p.id.to_string()).or_insert(p.default);
                 if !p.choices.is_empty() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(crate::localization::text(p.name));
                         for (i, name) in p.choices.iter().enumerate() {
                             crate::widgets::radio_value(ui, v, i as f32, crate::localization::text(name));

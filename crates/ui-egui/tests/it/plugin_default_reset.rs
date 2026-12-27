@@ -671,6 +671,22 @@ fn the_audiosuite_window_names_a_parameters_choices() {
     assert_eq!(params["voice"], lead as f32);
 }
 
+/// Many choices go on to the next line instead of out of the window.
+#[test]
+fn every_choice_of_an_audiosuite_parameter_is_inside_a_narrow_window() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.audiosuite = Some("auto_pan".into());
+    let mut h = harness(app);
+    h.set_size(vec2(480.0, 900.0));
+    h.run_steps(4);
+    let screen = h.ctx.content_rect();
+    let param = soundcraft_dsp::plugin_info("auto_pan").unwrap().params.iter().max_by_key(|p| p.choices.len()).unwrap();
+    for name in param.choices {
+        let r = h.get_by_role_and_label(Role::RadioButton, name).rect();
+        assert!(screen.contains_rect(r), "{name}: {r:?} in {screen:?}");
+    }
+}
+
 #[test]
 fn fallback_audiosuite_sliders_reset_with_alt_click() {
     for (process, label, id, default) in [
