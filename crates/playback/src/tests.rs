@@ -3806,6 +3806,33 @@ fn a_waiting_note_on_goes_when_the_list_it_waits_in_overflows() {
     assert_eq!(feed.dropped(), 0, "the queue from the devices held them all");
 }
 
+/// The list is full because of port 0, but the event that finds it full can be one of port 1, which sent little: port 0
+/// is the one that lets go of its notes.
+#[test]
+fn a_port_that_fills_the_waiting_list_does_not_cut_the_notes_of_another() {
+    for lead in 0..2 {
+        let (mut st, _tx, feed, ..) = keyboard_session();
+        feed.set_clock(1);
+        feed.receive(0, &[0x90, 64, 100]);
+        feed.receive(1, &[0x90, 72, 100]);
+        assert!(heard(&mut st, 4));
+        for _ in 0..callback::MIDI_WAITING / midi::INCOMING {
+            (0..midi::INCOMING).for_each(|_| feed.receive(0, &[0xB0, 1, 0]));
+            heard(&mut st, 1);
+        }
+        // Now the two take turns, port 1 on the even or the odd places: one of the two times it finds the list full.
+        (0..lead).for_each(|_| feed.receive(0, &[0xB0, 1, 0]));
+        for _ in 0..midi::INCOMING / 2 - 1 {
+            feed.receive(1, &[0xB0, 1, 0]);
+            feed.receive(0, &[0xB0, 1, 0]);
+        }
+        assert!(heard(&mut st, 60), "lead {lead}: port 1 still holds its key");
+        assert_eq!(feed.dropped(), 0, "the queue from the devices held them all");
+        feed.receive(1, &[0x80, 72, 0]);
+        assert!(!heard(&mut st, 60), "lead {lead}: port 0 let go of its key");
+    }
+}
+
 #[test]
 fn keys_held_while_nothing_listens_or_the_port_closes_do_not_stay_on() {
     let (mut st, tx, feed, mut s, t) = keyboard_session();

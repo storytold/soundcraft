@@ -405,8 +405,19 @@ pub(crate) const MIDI_EVENTS: usize = 256;
 
 /// Live MIDI events waiting to be played: all that one callback can find in the queue from the
 /// devices, on top of as many still waiting from the callbacks before. More than that counts as
-/// lost input for the ports concerned (see `capture_midi`).
+/// lost input for the port that has the most in it (see `capture_midi`).
 pub(crate) const MIDI_WAITING: usize = 2 * midi::INCOMING;
+
+/// The bit ([`midi_port_bit`]) of the port with the most events in `waiting`.
+fn busiest_port(waiting: &[(i64, LiveMidi)]) -> u64 {
+    let mut counts = [0usize; 64];
+    for (_, e) in waiting {
+        if let Some(n) = counts.get_mut(midi_port_bit(e.port).trailing_zeros() as usize) {
+            *n += 1;
+        }
+    }
+    (0..64u32).zip(counts).max_by_key(|(_, n)| *n).map_or(0, |(bit, _)| 1u64 << bit)
+}
 
 /// For a main mix of `main` channels, and a line with the device's `hardware` channels, as the output paths play on
 /// them, behind those.
@@ -1037,17 +1048,23 @@ impl AudioState {
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
             }
-            if self.midi_pending.len() < self.midi_pending.capacity() {
-                // Due a callback after it arrived, and not before what arrived ahead of it: the
-                // list is in order of arrival, so its last entry is the latest due.
-                let due = callback.saturating_sub(age).max(0);
-                let due = self.midi_pending.last().map_or(due, |(last, _)| due.max(*last));
-                self.midi_pending.push((due, e));
-            } else {
-                // More than can wait: this event is not played (it is recorded), and its port
-                // lets go of its notes.
-                unplayed |= midi_port_bit(e.port);
+            // More than can wait: the port that fills the list lets go of its notes, and what it has
+            // in this callback is not played (it is recorded). Another port, whose event may be the
+            // one that finds the list full, plays on. A port goes once a callback, so the list is
+            // counted no more often than there are ports.
+            if unplayed & midi_port_bit(e.port) == 0 && self.midi_pending.len() >= self.midi_pending.capacity() {
+                let most = busiest_port(&self.midi_pending);
+                self.midi_pending.retain(|(_, p)| most & midi_port_bit(p.port) == 0);
+                unplayed |= most;
             }
+            if unplayed & midi_port_bit(e.port) != 0 {
+                continue;
+            }
+            // Due a callback after it arrived, and not before what arrived ahead of it: the
+            // list is in order of arrival, so its last entry is the latest due.
+            let due = callback.saturating_sub(age).max(0);
+            let due = self.midi_pending.last().map_or(due, |(last, _)| due.max(*last));
+            self.midi_pending.push((due, e));
         }
         if record {
             // Nothing arrived after these losses: their marks close the callback's events.
