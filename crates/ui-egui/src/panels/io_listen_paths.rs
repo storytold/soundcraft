@@ -47,6 +47,10 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
 /// fader on the same dB taper as the mixer's faders, its value, the listen bus's peak, and a 0 dB
 /// button. Esc or a click outside closes it, as with other popups. It closes by itself in SIP.
 pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
+    // The press that closed the window is over once nothing is held or let go in this frame.
+    if !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        app.listen_level_closed_by_press = false;
+    }
     let was_open = egui::Id::unique("afl_pfl_level_was_open");
     let Some(mode) = soundcraft_mix::listen_mode(app.engine.session()).filter(|_| app.ui.show_listen_level) else {
         app.ui.show_listen_level = false;
@@ -93,7 +97,7 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
         && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)))
     {
         open = false;
-        app.ui.listen_level_closed_at = app.uptime;
+        app.listen_level_closed_by_press = true;
     }
     ctx.data_mut(|d| d.insert_temp(was_open, open));
     if let Some(p) = set {
@@ -112,15 +116,10 @@ pub(crate) fn solo_level_click(app: &mut SoundApp, mods: egui::Modifiers) {
     } else if app.ui.show_listen_level {
         app.ui.show_listen_level = false;
     } else {
-        // The press of this click, outside the window, has just closed it: it stays closed.
-        let just_closed = app.uptime - app.ui.listen_level_closed_at < CLOSED_BY_THIS_CLICK_SECS;
-        app.ui.show_listen_level = !just_closed;
+        // The press of this very click, outside the window, has closed it: it stays closed.
+        app.ui.show_listen_level = !app.listen_level_closed_by_press;
     }
 }
-
-/// How long after a press outside closed the level window a click still counts as the one that
-/// closed it.
-const CLOSED_BY_THIS_CLICK_SECS: f64 = 0.5;
 
 /// A Solo Mode menu leaf: switches the mode and says so on the status line, with where AFL and PFL
 /// are heard and the solos a switch to PFL cleared.
@@ -167,13 +166,8 @@ mod tests {
         assert!(app.ui.show_listen_level, "the level window opens");
         crate::solo_mute::solo_click(&mut app, track, cmd);
         assert!(!app.ui.show_listen_level, "and the next one closes it");
-        // A press outside the open window closed it already: the release of that same click keeps it closed.
-        app.ui.listen_level_closed_at = app.uptime;
         crate::solo_mute::solo_click(&mut app, track, cmd);
-        assert!(!app.ui.show_listen_level, "not opened again by the click that closed it");
-        app.ui.listen_level_closed_at = app.uptime - 10.0;
-        crate::solo_mute::solo_click(&mut app, track, cmd);
-        assert!(app.ui.show_listen_level, "a later click opens it");
+        assert!(app.ui.show_listen_level, "and the next opens it again");
         assert!(!app.engine.session().tracks[0].mixer.solo_safe && !app.engine.session().tracks[0].mixer.solo);
         app.run("mix.afl_pfl_level", json!({"db": -12})).unwrap();
         crate::solo_mute::solo_click(&mut app, track, Modifiers { ctrl: true, ..cmd });
@@ -214,7 +208,21 @@ mod tests {
             modifiers: Modifiers::NONE,
         });
         harness.run_steps(2);
-        assert!(!harness.state().ui.show_listen_level, "a click outside closes it");
+        assert!(!harness.state().ui.show_listen_level, "a press outside closes it");
+        // That press was a Command-click on a Solo button: its click doesn't open the window again.
+        let cmd = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+        solo_level_click(harness.state_mut(), cmd);
+        assert!(!harness.state().ui.show_listen_level, "the click that closed it leaves it closed");
+        harness.event(egui::Event::PointerButton {
+            pos: egui::pos2(880.0, 580.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(3);
+        // The next click, however soon, opens it.
+        solo_level_click(harness.state_mut(), cmd);
+        assert!(harness.state().ui.show_listen_level, "a new click opens it");
     }
 
     #[test]

@@ -112,6 +112,7 @@ impl SoundApp {
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
             listen_meter: MeterDisplay::default(),
+            listen_level_closed_by_press: false,
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
             stopped_volume_overrides: Default::default(),
@@ -737,7 +738,7 @@ impl SoundApp {
         if self.meters_live() {
             let hz = if self.ui.window == MainWindow::Mix { 60 } else { 30 };
             ctx.request_repaint_after(std::time::Duration::from_millis(1000 / hz));
-        } else if self.main_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
+        } else if self.main_meter.is_moving() || self.listen_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();

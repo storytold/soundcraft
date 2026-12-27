@@ -242,9 +242,6 @@ pub struct UiState {
     pub show_io_setup: bool,
     /// The AFL or PFL level window a Command-click on a Solo button opens.
     pub show_listen_level: bool,
-    /// When (app uptime, seconds) a press outside last closed that window: the Command-click that
-    /// pressed there closes it, rather than opening it again on release.
-    pub listen_level_closed_at: f64,
     pub show_shortcuts: bool,
     pub show_clip_effects: bool,
     pub show_beat_detective: bool,
@@ -396,7 +393,6 @@ impl Default for UiState {
             mix_separate: false,
             show_io_setup: false,
             show_listen_level: false,
-            listen_level_closed_at: f64::NEG_INFINITY,
             show_shortcuts: false,
             show_clip_effects: false,
             show_beat_detective: false,
@@ -840,6 +836,9 @@ pub struct SoundApp {
     pub main_meter: MeterDisplay,
     /// The AFL/PFL listen bus's meter, with the same fall and peak hold as the others.
     pub(crate) listen_meter: MeterDisplay,
+    /// The pointer press still going on closed the AFL/PFL level window: the click it ends (a
+    /// Command-click on a Solo button) leaves the window closed rather than opening it again.
+    pub(crate) listen_level_closed_by_press: bool,
     /// Reused meter snapshot, taken from the player at an adaptive rate by `logic`: the highest
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
