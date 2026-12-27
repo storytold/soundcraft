@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, and `pending: true` while an output that has not answered yet may still be taken up. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset but keeps only the device and buffer size, and returns applied: false and record_offset: null, with a note saying so when one was given; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Playback Engine...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, delay_compensation?: bool} — device, buffer and record offset as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Session Data...",
             ["File", "Import"],
             Some("Alt+Shift+I"),
-            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, and the groups that link them) from another session",
+            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, movies, and the groups that link them) from another session",
             always,
             import_session_data
         ),
@@ -208,12 +208,25 @@ fn device_param<'a>(id: &str, p: &'a Value) -> Result<Option<Option<&'a str>>> {
     }
 }
 
+/// `record_offset` as the desktop app takes it: whole samples within ±[`crate::RECORD_OFFSET_LIMIT`].
+fn record_offset_param(id: &str, p: &Value) -> Result<()> {
+    let limit = crate::RECORD_OFFSET_LIMIT;
+    match p.get("record_offset") {
+        None => Ok(()),
+        Some(v) if v.as_i64().is_some_and(|n| (-limit..=limit).contains(&n)) => Ok(()),
+        Some(_) => Err(bad(id, format!("`record_offset` must be a whole number of samples within ±{limit}"))),
+    }
+}
+
 /// Headless `setup.hardware` / `setup.playback_engine`. Playback never reads `engine.device` or
 /// `engine.buffer_size` (only this command does); they are kept so a later call can report the
 /// request. The result says `applied: false` and leaves `buffer_size` null until one was stored.
+/// A `record_offset` is checked as the desktop app checks it, but there is no recorder to place
+/// takes with it, so it is not kept and is reported as null.
 fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     let buffer = buffer_param(id, p)?;
     let device = device_param(id, p)?;
+    record_offset_param(id, p)?;
     if id == "setup.playback_engine"
         && let Some(on) = p.get("delay_compensation").and_then(Value::as_bool)
     {
@@ -237,14 +250,20 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         let n = v as u64;
         (v.is_finite() && (n as f64) == v).then_some(n)
     });
-    Ok(json!({
+    let mut r = json!({
         "applied": false,
         "device": text(&s.edit, "engine.device"),
         "buffer_size": buffer_size,
         "sample_rate": s.sample_rate.hz(),
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
-    }))
+        "record_offset": Value::Null,
+    });
+    // A record offset that was asked for and is in range: say in so many words that it was not kept.
+    if p.get("record_offset").is_some() {
+        r["note"] = json!("record_offset is not stored headless: only the desktop app records, so it is the only one that places takes with it");
+    }
+    Ok(r)
 }
 
 fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -881,6 +900,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
+        // (a time stamp counts samples at the session's rate, as the clips' times do)
+        ns.time_reference = crate::io::stamp_at_rate(src.time_reference, other.sample_rate.hz(), sr);
         let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
         if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
             ns.path = abs.to_string_lossy().into_owned();
@@ -902,6 +923,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         map.insert(src.id.0, ns.id);
         s.sources.push(ns);
     }
+    let (movies, gone) = import_movies(s, &mut other, Path::new(&path), &picked);
+    missing.extend(gone);
     let mut out = Vec::new();
     // Times count samples: a session at another rate has other numbers for the same places.
     let from = other.sample_rate.hz();
@@ -931,6 +954,10 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
                 {
                     *source = *n;
                 }
+                if let ClipContent::Video { source, .. } = &mut c.content {
+                    // A movie that the donor doesn't list gets a new id too: the old one can be that of a movie here.
+                    *source = movies.get(&source.0).copied().unwrap_or_else(|| SourceId(s.alloc()));
+                }
                 crate::edit::clip_at_rate(c, from, s);
                 c.auto_name = c.auto_name.and_then(|k| {
                     let scheme = other.auto_names.get(&k)?;
@@ -946,29 +973,6 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for plugin in crate::track_plugins_mut(&mut tr) {
             plugin.sample = plugin.sample.and_then(|sid| map.get(&sid.0).copied());
         }
-        // Busses are matched by name (created when missing); output paths by `import_output_route`.
-        // A donor bus missing here whose name an output path holds is not created (one name, one
-        // route); it is reported in `missing` and becomes no route, as an unavailable path does.
-        let track = tr.name.clone();
-        let remap = |s: &mut Session, r: &Route, missing: &mut Vec<String>| -> Route {
-            match r {
-                Route::Bus(b) => other.bus(*b).map_or(Route::None, |ob| {
-                    if s.bus_by_name(&ob.name).is_none() && s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(&ob.name)) {
-                        missing.push(format!("{track}: bus `{}` has the name of an output path in this session", ob.name));
-                        return Route::None;
-                    }
-                    Route::Bus(s.add_bus(&ob.name, ob.format))
-                }),
-                x => x.clone(),
-            }
-        };
-        tr.mixer.input = remap(s, &tr.mixer.input, &mut missing);
-        let output = remap(s, &tr.mixer.output, &mut missing);
-        tr.mixer.output = import_output_route(s, &other, &track, output, &mut missing);
-        for slot in tr.mixer.sends.iter_mut().flatten() {
-            let target = remap(s, &slot.target, &mut missing);
-            slot.target = import_output_route(s, &other, &track, target, &mut missing);
-        }
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
         s.tracks.insert(pos, tr);
@@ -981,9 +985,62 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
         }
     }
+    let tracks: Vec<_> = links.iter().map(|(donor, ..)| *donor).zip(out.iter().copied()).collect();
+    import_busses(s, &other, &tracks, &mut missing);
+    for &id in &out {
+        let Some((track, output, sends)) = s.track(id).map(|tr| {
+            (
+                tr.name.clone(),
+                tr.mixer.output.clone(),
+                tr.mixer.sends.iter().map(|slot| slot.as_ref().map(|send| send.target.clone())).collect::<Vec<_>>(),
+            )
+        }) else {
+            continue;
+        };
+        let output = import_output_route(s, &other, &track, output, &mut missing);
+        let sends: Vec<Option<Route>> =
+            sends.into_iter().map(|target| target.map(|route| import_output_route(s, &other, &track, route, &mut missing))).collect();
+        if let Some(tr) = s.track_mut(id) {
+            tr.mixer.output = output;
+            for (slot, target) in tr.mixer.sends.iter_mut().zip(sends) {
+                if let (Some(slot), Some(target)) = (slot.as_mut(), target) {
+                    slot.target = target;
+                }
+            }
+        }
+    }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
-    Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
+    Ok(json!({"tracks": out, "sources": map.len() + movies.len(), "missing": missing}))
+}
+
+/// Adds the movies that `tracks` show to this session, under ids of their own. `donor` is the session they come from, read
+/// from `path`. A movie stays where it is: only its path comes along. Returns the new ids by the donor's, which can be those
+/// of its audio too, and the movies that aren't found.
+fn import_movies(
+    s: &mut Session,
+    donor: &mut Session,
+    path: &Path,
+    tracks: &[soundcraft_model::Track],
+) -> (std::collections::BTreeMap<u64, SourceId>, Vec<String>) {
+    let shown: Vec<SourceId> =
+        tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.video_source()))).collect();
+    donor.videos.retain(|v| shown.contains(&v.id));
+    // The place of a movie found beside the donor is then a whole path too, not one to be read from the donor's folder.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let missing = crate::io::relink_videos(donor, &path);
+    let mut map = std::collections::BTreeMap::new();
+    for mut movie in donor.videos.drain(..) {
+        let id = SourceId(s.alloc());
+        map.insert(movie.id.0, id);
+        movie.id = id;
+        // One that isn't found has its path as stored, and that can be relative to the donor's folder.
+        if let Ok(file) = crate::io::stored_path(&movie.path, &path) {
+            movie.path = file.to_string_lossy().into_owned();
+        }
+        s.videos.push(movie);
+    }
+    (map, missing)
 }
 
 /// A donor track's route to the output path `name` in this session, as Import Session Data
@@ -1010,6 +1067,93 @@ fn import_output_route(s: &mut Session, donor: &Session, track: &str, route: Rou
     }
     missing.push(format!("{track}: output path `{name}` is unavailable or different in this session"));
     Route::None
+}
+
+/// Points the routes of imported tracks at the busses of this session. They are matched by name (created when missing),
+/// so that a track and its folder find each other when they are imported one after the other, in either order. A donor
+/// bus missing here whose name an output path holds is not created (one name, one route); it is reported in `missing`
+/// and becomes no route, as an unavailable path does. A folder that sums its tracks gets a bus of its own when a track
+/// here hears the one of that name already, and the folders that hear one bus with it share that. It is called after the
+/// folder as it is named here, when the donor's bus has its name from the folder's, and it is not made with the name of
+/// another of the donor's busses, whose tracks would find it (a bus here with that name is never taken for the folder,
+/// whatever plays into it), nor with the name of an output path.
+/// `tracks` holds each of the donor's tracks with what it is here.
+fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)], missing: &mut Vec<String>) {
+    let output_path = |s: &Session, name: &str| s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name));
+    let ids: Vec<TrackId> = tracks.iter().map(|(donors, _)| *donors).collect();
+    let folders = super::track::summing_folders(donor, &ids);
+    let mut busses: std::collections::BTreeMap<u64, BusId> = Default::default();
+    let mut blocked: std::collections::BTreeSet<u64> = Default::default();
+    for mixer in ids.iter().filter_map(|id| donor.track(*id)).map(|t| &t.mixer) {
+        let sends = mixer.sends.iter().flatten().map(|send| &send.target);
+        for route in [&mixer.input, &mixer.output].into_iter().chain(sends) {
+            if let Route::Bus(b) = route
+                && !folders.iter().any(|(_, own)| own == b)
+                && let Some(bus) = donor.bus(*b)
+            {
+                if s.bus_by_name(&bus.name).is_none() && output_path(s, &bus.name) {
+                    blocked.insert(b.0);
+                } else {
+                    busses.insert(b.0, s.add_bus(&bus.name, bus.format));
+                }
+            }
+        }
+    }
+    for (folder, b) in folders {
+        let here = tracks.iter().find(|(donors, _)| *donors == folder).and_then(|(_, here)| s.track(*here));
+        if let (Some(here), Some(there), Some(bus)) = (here, donor.track(folder), donor.bus(b))
+            && !busses.contains_key(&b.0)
+        {
+            if s.bus_by_name(&bus.name).is_none() && output_path(s, &bus.name) {
+                blocked.insert(b.0);
+                continue;
+            }
+            let heard = |name: &str| {
+                let Some(existing) = s.bus_by_name(name) else { return false };
+                s.tracks.iter().any(|t| {
+                    let Route::Bus(input) = t.mixer.input else { return false };
+                    // Incoming tracks still have the donor's bus ids. Only a bus already mapped here can be heard.
+                    if tracks.iter().any(|(_, id)| *id == t.id) { busses.get(&input.0) == Some(&existing.id) } else { input == existing.id }
+                })
+            };
+            let donors = |name: &str| donor.busses.iter().any(|other| other.id != b && other.name.eq_ignore_ascii_case(name));
+            // A name that another of the donor's busses has is never the folder's: a bus of that name here may be one that
+            // an earlier import or this import made for that route, and nothing tells it from one a local track made.
+            let donor_output = |name: &str| donor.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name));
+            let blocked_output = |name: &str| s.bus_by_name(name).is_none() && output_path(s, name);
+            let taken = |name: &str| heard(name) || donors(name) || blocked_output(name) || (name != bus.name && donor_output(name));
+            // The donor's name as long as it is free or nothing here hears that bus: the folder's tracks find it by that.
+            let mut name = bus.name.clone();
+            if here.name != there.name && super::track::bus_named_after(&name, &there.name) && heard(&name) {
+                name = format!("{} Bus", here.name);
+            }
+            if taken(&name) {
+                let used = |name: &str| s.bus_by_name(name).is_some() || donors(name) || output_path(s, name) || donor_output(name);
+                let count = s.busses.len().saturating_add(donor.busses.len()).saturating_add(s.outputs.len()).saturating_add(donor.outputs.len());
+                name = super::track::unused_bus_name(&name, count, used);
+            }
+            busses.insert(b.0, s.add_bus(&name, bus.format));
+        }
+    }
+    for (_, here) in tracks {
+        let Some(track) = s.track_mut(*here) else { continue };
+        let track_name = track.name.clone();
+        let sends = track.mixer.sends.iter_mut().flatten().map(|send| &mut send.target);
+        for route in [&mut track.mixer.input, &mut track.mixer.output].into_iter().chain(sends) {
+            if let Route::Bus(b) = route {
+                if let Some(mapped) = busses.get(&b.0) {
+                    *route = Route::Bus(*mapped);
+                } else {
+                    if blocked.contains(&b.0)
+                        && let Some(ob) = donor.bus(*b)
+                    {
+                        missing.push(format!("{track_name}: bus `{}` has the name of an output path in this session", ob.name));
+                    }
+                    *route = Route::None;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1621,6 +1765,25 @@ mod tests {
     }
 
     #[test]
+    fn headless_checks_the_record_offset_and_says_it_was_not_applied() {
+        let mut e = Engine::default();
+        for id in ["setup.hardware", "setup.playback_engine"] {
+            for wrong in [json!(crate::RECORD_OFFSET_LIMIT + 1), json!(-crate::RECORD_OFFSET_LIMIT - 1), json!(1.5), json!("64")] {
+                let err = e.execute(id, &json!({"record_offset": wrong, "buffer_size": 300})).unwrap_err();
+                assert!(err.to_string().contains("record_offset"), "{id} {wrong}: {err}");
+                assert!(!e.session().edit.values.contains_key("engine.buffer_size"), "{id} {wrong}: a refused offset changes nothing");
+            }
+            let r = e.execute(id, &json!({"record_offset": -crate::RECORD_OFFSET_LIMIT})).unwrap();
+            assert_eq!(r["applied"], false, "{id}");
+            assert!(r.get("record_offset").is_some_and(Value::is_null), "{id}: reported as not set headless: {r}");
+            let r = e.execute(id, &json!({"record_offset": 100})).unwrap();
+            assert!(r["note"].as_str().is_some_and(|n| n.contains("record_offset is not stored")), "{id}: the result says it wasn't kept: {r}");
+            let r = Engine::default().execute(id, &json!({"buffer_size": 256})).unwrap();
+            assert!(r.get("note").is_none(), "{id}: no note without a record offset: {r}");
+        }
+    }
+
+    #[test]
     fn import_session_data_brings_tracks_and_audio() {
         let dir = std::env::temp_dir().join(format!("sc-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1868,6 +2031,32 @@ mod tests {
         let volume: Vec<_> = tr.lane(&AutoParam::Volume).unwrap().points.iter().map(|p| (p.at, p.value)).collect();
         assert_eq!(volume, [(96_000, 0.0), (96_001, -6.0), (120_000, -6.0), (120_001, 0.0)]);
         assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Original Time Stamp of a clip is the same timecode here, so Spot sends the clip where it was recorded.
+    #[test]
+    fn import_session_data_keeps_the_time_stamps_of_a_session_at_another_sample_rate() {
+        use soundcraft_time::{SampleRate, TimeFormat};
+        let dir = std::env::temp_dir().join(format!("sc-import-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (from, to) in [(96_000, 48_000), (44_100, 48_000), (48_000, 96_000)] {
+            let path = dir.join(format!("donor-{from}.scraft")).to_string_lossy().into_owned();
+            let mut donor = Engine::new(Session::new("Donor", SampleRate::new(from).unwrap()));
+            let s = donor.session_mut();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+            let audio = craft_audio::AudioBuffer { sample_rate: from, channels: vec![vec![0.5; 4_800]] };
+            let source = crate::io::add_source(s, "vox", audio, None, soundcraft_model::FileFormat::Wav);
+            s.sources[0].time_reference = 3_605 * u64::from(from);
+            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "vox", source, 0, 0, 4_800);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips = vec![clip];
+            crate::io::save_session(&mut donor, &path).unwrap();
+
+            let mut e = Engine::new(Session::new("Here", SampleRate::new(to).unwrap()));
+            e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+            let stamp = e.session().sources[0].time_reference as i64;
+            assert_eq!(e.session().format_position(stamp, TimeFormat::Timecode), "01:00:05:00", "{from} to {to} Hz");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

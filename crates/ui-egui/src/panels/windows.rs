@@ -1,7 +1,7 @@
 //! Secondary floating windows (Window menu).
 
-use crate::SoundApp;
 use crate::theme::{Tokens, mono};
+use crate::{RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
@@ -226,8 +226,8 @@ fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
         match &app.bounce {
             Some(b) => {
-                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), b.progress() * 100.0));
-                ui.add(egui::ProgressBar::new(b.progress()));
+                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
+                ui.add(egui::ProgressBar::new(crate::bounce::progress(app)));
             }
             None => {
                 ui.label(crate::localization::text("No background tasks are running."));
@@ -584,7 +584,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.show_frame_time = app.ui.show_frame_time;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The record offset calibrates this machine's interface, not a window layout.
+    st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
+    st.impulse_folder.clone_from(&app.ui.impulse_folder);
     // How the Workspace window plays files is a way of working, not part of a layout.
     st.workspace_volume = app.ui.workspace_volume;
     st.workspace_loop = app.ui.workspace_loop;
@@ -944,6 +947,20 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Latency"));
             ui.label(latency_line(app));
             ui.end_row();
+            ui.label(crate::localization::text("Record offset"));
+            ui.horizontal(|ui| {
+                let mut offset = app.ui.record_offset;
+                let hint = crate::localization::text("Moves recorded takes by this many samples: positive places them later, negative earlier.");
+                let field = ui.add(egui::DragValue::new(&mut offset).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT)).on_hover_text(hint);
+                // Through the command, as `ui.audio_device` and `setup.playback_engine` set it.
+                if field.accessible_name(crate::localization::text("Record offset")).changed()
+                    && let Err(e) = app.run("ui.audio_device", json!({"record_offset": offset}))
+                {
+                    app.ui.status = e;
+                }
+                ui.label(crate::localization::text("samples"));
+            });
+            ui.end_row();
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -954,9 +971,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.end_row();
         });
         ui.label(
-            egui::RichText::new(crate::localization::text("The mix runs in 512-sample blocks; the buffer size sets the device's own latency."))
-                .small()
-                .color(t.text_dim),
+            egui::RichText::new(crate::localization::text(
+                "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks.",
+            ))
+            .small()
+            .color(t.text_dim),
         );
         let mut dc = app.engine.session().edit.delay_compensation;
         if crate::widgets::checkbox(ui, &mut dc, crate::localization::text("Delay compensation")).changed() {
@@ -1012,14 +1031,24 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// null while the output device has not answered yet: the audio system may be stuck, so it is not
 /// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice, the open device (with its `id`, the
+/// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
+/// record offset without reopening them. Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
-/// (`input_buffer_note` for the open input), and the `latency` the backend reports for the output
+/// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
 /// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
-/// null when nothing was reported, the report was zero, or the stream was lost).
+/// null when nothing was reported, the report was zero, or the stream was lost) and the
+/// `record_offset`.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
+    let record_offset = match p.get("record_offset") {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| (-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT).contains(n))
+                .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))?,
+        ),
+    };
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
     for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
@@ -1044,6 +1073,9 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
         json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
     });
+    if let Some(offset) = record_offset {
+        app.ui.record_offset = offset;
+    }
     let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
         "config": app.ui.audio,
@@ -1053,6 +1085,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         // Not while the output device has not answered: the audio system may be stuck, and
@@ -1139,18 +1172,18 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
     }
 }
 
-/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name and
-/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
-/// both go through [`audio_device_command`]. Delay compensation still goes through the engine
-/// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`: the size it was opened with, or on the
-/// device default the size the open stream runs at, null when it reports none), `buffer_default`
-/// (true when the output is open in Device default mode, with no fixed size chosen), a
-/// `buffer_note` when that is not the chosen size (`input_buffer_note` for the open input), its
-/// sample rate, the reported output and input `latency`, and delay compensation. `applied` is
-/// true only when an audio device is open. `pending` is true while the output device has not
-/// answered yet (as in `ui.audio_device`): `applied: false` then is not final, the device is taken
-/// up when it answers.
+/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name,
+/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list)
+/// and `record_offset` is whole samples within ±96000 (no reopen); all go through
+/// [`audio_device_command`]. Delay compensation still goes through the engine command, and only
+/// after the device change has been accepted. The result is the open device: its name, the buffer
+/// actually in use (`buffer_size`: the size it was opened with, or on the device default the size
+/// the open stream runs at, null when it reports none), `buffer_default` (true when the output is
+/// open in Device default mode, with no fixed size chosen), a `buffer_note` when that is not the
+/// chosen size (`input_buffer_note` for the open input), its sample rate, the reported output and
+/// input `latency`, the `record_offset`, and delay compensation. `applied` is true only when an
+/// audio device is open. `pending` is true while the output device has not answered yet (as in
+/// `ui.audio_device`): `applied: false` then is not final, the device is taken up when it answers.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -1162,6 +1195,9 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     }
     if let Some(buffer) = p.get("buffer_size") {
         audio.insert("buffer_size".to_string(), buffer.clone());
+    }
+    if let Some(offset) = p.get("record_offset") {
+        audio.insert("record_offset".to_string(), offset.clone());
     }
     if !audio.is_empty() {
         audio_device_command(app, &Value::Object(audio))?;
@@ -1194,6 +1230,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
         "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
         "delay_compensation": app.engine.session().edit.delay_compensation,
     }))
 }
@@ -1210,28 +1247,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
-        let busses: Vec<(String, String)> = app.engine.session().busses.iter().map(|b| (b.name.clone(), b.format.label().to_string())).collect();
-        egui::Grid::new("busses").num_columns(3).striped(true).show(ui, |ui| {
-            for (name, fmt) in busses {
-                let key = egui::Id::unique(("bus_name", name.clone()));
-                let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
-                // As wide as an output path's name: a grid cell would otherwise shrink it to a few letters.
-                let field = ui.add_sized([155.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut edit));
-                let r = crate::widgets::named_text_field(field, &crate::localized_format!("Bus name: {name}", name = name));
-                ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
-                if r.lost_focus() && edit != name {
-                    let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
-                }
-                ui.label(fmt);
-                let delete = ui.small_button(crate::localization::text("Delete"));
-                let delete_name = crate::localized_format!("Delete bus {name}", name = name);
-                delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
-                if delete.clicked() {
-                    let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_bus", "name": name}));
-                }
-                ui.end_row();
-            }
-        });
+        bus_rows(app, ui);
         if ui.button(crate::localization::text("New Bus")).clicked() {
             let name = crate::mix_window::free_bus_name(app.engine.session());
             let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
@@ -1258,6 +1274,49 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         output_paths(app, ui, channels);
     });
     app.ui.show_io_setup = open;
+}
+
+fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use egui_extras::{Column, TableBuilder};
+
+    let busses: Vec<_> = app.engine.session().busses.iter().map(|bus| (bus.name.clone(), bus.format)).collect();
+    let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
+    let min_name_width = ui.spacing().interact_size.x;
+    TableBuilder::new(ui)
+        .id_salt("busses")
+        .striped(true)
+        .vscroll(false)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::remainder().at_least(min_name_width).clip(true))
+        .column(Column::auto())
+        .column(Column::auto())
+        .body(|mut body| {
+            for (name, format) in busses {
+                body.row(row_height, |mut row| {
+                    row.col(|ui| {
+                        let key = egui::Id::unique(("bus_name", name.clone()));
+                        let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
+                        let response = ui.add(egui::TextEdit::singleline(&mut edit).desired_width(f32::INFINITY));
+                        let response = crate::widgets::named_text_field(response, &crate::localized_format!("Bus name: {name}", name = name));
+                        ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
+                        if response.lost_focus() && edit != name {
+                            let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(format.label());
+                    });
+                    row.col(|ui| {
+                        let delete = ui.small_button(crate::localization::text("Delete"));
+                        let delete_name = crate::localized_format!("Delete bus {name}", name = name);
+                        delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
+                        if delete.clicked() {
+                            let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_bus", "name": name}));
+                        }
+                    });
+                });
+            }
+        });
 }
 
 fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
@@ -1587,6 +1646,35 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod io_setup_tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn widening_bus_rows_gives_the_name_editors_the_spare_space() {
+        let names = ["A", "Long Destination - Parallel Guitar Room Return"];
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        for name in names {
+            assert!(app.run("setup.io", json!({"action": "create_bus", "name": name})).is_ok());
+        }
+        let mut harness = Harness::builder().with_size(vec2(420.0, 200.0)).build_ui_state(|ui, app| bus_rows(app, ui), app);
+        harness.run_steps(4);
+        let narrow = names.map(|name| harness.get_by_label(&format!("Bus name: {name}")).rect());
+        harness.set_size(vec2(740.0, 200.0));
+        harness.run_steps(4);
+        let wide = names.map(|name| harness.get_by_label(&format!("Bus name: {name}")).rect());
+        let formats: Vec<_> = harness.get_all_by_label("Stereo").map(|node| node.rect()).collect();
+        let deletes: Vec<_> = names.iter().map(|name| harness.get_by_label(&format!("Delete bus {name}")).rect()).collect();
+        assert_eq!((formats.len(), deletes.len()), (names.len(), names.len()));
+        for i in 0..names.len() {
+            assert!(wide[i].width() > narrow[i].width());
+            assert!(wide[i].right() <= formats[i].left() && formats[i].right() <= deletes[i].left());
+        }
     }
 }
 

@@ -419,6 +419,48 @@ fn a_key_on_the_frame_the_roll_moves_goes_by_its_new_place() {
     }
 }
 
+/// An Edit command given other keys works on the selected notes by those, as it did by its own, and its own do nothing.
+#[test]
+fn keys_given_to_an_edit_command_work_on_the_notes() {
+    let commands = [
+        (Key::X, "edit.cut"),
+        (Key::C, "edit.copy"),
+        (Key::V, "edit.paste"),
+        (Key::D, "edit.duplicate"),
+        (Key::E, "edit.separate"),
+        (Key::H, "edit.heal"),
+    ];
+    for (own, command) in commands {
+        // The clip selected, and in it two long notes that overlap on one pitch. One is copied, and the pointer is on the roll.
+        let after = |given: bool, key: Option<(Modifiers, Key)>| {
+            let mut h = harness();
+            let id = clip(&h).0.id.0;
+            // As after a click on the clip in the Edit window.
+            h.state_mut().run("edit.select", json!({"clips": [id]})).unwrap();
+            h.run_steps(2);
+            let app = h.state_mut();
+            app.run("midi.notes_copy", json!({"clip": id, "indices": [0]})).unwrap();
+            app.run("midi.notes_set", json!({"clip": id, "indices": [0], "length_ticks": 1_000_000})).unwrap();
+            let copy = app.run("midi.notes_duplicate", json!({"clip": id, "indices": [0], "ticks": 10})).unwrap()["indices"][0].as_u64().unwrap();
+            app.midi.selected = vec![0, copy as usize];
+            if given {
+                app.run("ui.shortcut", json!({"command": command, "shortcut": "Cmd+Alt+K"})).unwrap();
+            }
+            let at = roll(&h).center();
+            send(&mut h, Event::PointerMoved(at));
+            if let Some((modifiers, key)) = key {
+                press(&mut h, key, modifiers);
+            }
+            (clip(&h), h.state().engine.note_clipboard.notes.clone())
+        };
+        let before = after(true, None);
+        let by_default = after(false, Some((Modifiers::COMMAND, own)));
+        assert_ne!(by_default, before, "{command} does something to the notes");
+        assert_eq!(after(true, Some((Modifiers { alt: true, ..Modifiers::COMMAND }, Key::K))), by_default, "{command} by the keys it was given");
+        assert_eq!(after(true, Some((Modifiers::COMMAND, own))), before, "{command} by the keys it no longer has");
+    }
+}
+
 fn button(pos: egui::Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
 }
@@ -518,4 +560,119 @@ fn delete_during_a_held_note_trim_changes_no_other_note() {
     let others: Vec<_> = before.iter().enumerate().filter(|(i, _)| *i != held).map(|(_, n)| *n).collect();
     assert!(others.iter().all(|n| after.contains(n)), "a note that was not dragged changed");
     assert_eq!(after.len(), before.len(), "and Delete waits for the drag to end");
+}
+
+/// The keys that wait to see whether the pointer is over the roll run a command they were given at once: with the pointer
+/// over the roll as well as elsewhere.
+#[test]
+fn a_changed_shortcut_runs_with_the_pointer_over_the_roll() {
+    for (keys, key, mods) in
+        [("I", Key::I, Modifiers::NONE), ("O", Key::O, Modifiers::NONE), ("Cmd+E", Key::E, Modifiers::COMMAND), ("Cmd+V", Key::V, Modifiers::COMMAND)]
+    {
+        for over in [false, true] {
+            let mut h = harness();
+            let id = clip(&h).0.id.0;
+            // Paste is the roll's only with notes copied.
+            h.state_mut().run("midi.notes_copy", json!({"clip": id, "indices": [0]})).unwrap();
+            h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": keys})).unwrap();
+            let r = roll(&h);
+            let at = if over { r.center() } else { r.left_top() - vec2(20.0, 20.0) };
+            send(&mut h, Event::PointerMoved(at));
+            press(&mut h, key, mods);
+            h.run_steps(2);
+            assert!(h.state().ui.show_shortcuts, "{keys} runs its command, pointer over the roll: {over}");
+        }
+    }
+}
+
+/// Each key the roll acts on by itself, given to a command: the command runs, and the notes and their selection stay.
+#[test]
+fn a_key_given_to_a_command_leaves_the_notes_alone() {
+    let (none, cmd, alt) = (Modifiers::NONE, Modifiers::COMMAND, Modifiers::ALT);
+    for (keys, key, mods) in [
+        ("Cmd+V", Key::V, cmd),
+        ("Cmd+X", Key::X, cmd),
+        ("Cmd+D", Key::D, cmd),
+        ("Cmd+A", Key::A, cmd),
+        ("Up", Key::ArrowUp, none),
+        ("Alt+Left", Key::ArrowLeft, alt),
+        ("Alt+Shift+Left", Key::ArrowLeft, Modifiers { shift: true, ..alt }),
+        ("Plus", Key::Plus, none),
+        ("Delete", Key::Delete, none),
+    ] {
+        let mut h = harness();
+        let id = clip(&h).0.id.0;
+        h.state_mut().run("midi.notes_copy", json!({"clip": id, "indices": [0]})).unwrap();
+        h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": keys})).unwrap();
+        let at = roll(&h).center();
+        send(&mut h, Event::PointerMoved(at));
+        let (before, selected) = (notes(&clip(&h).0).to_vec(), h.state().midi.selected.clone());
+        press(&mut h, key, mods);
+        h.run_steps(2);
+        assert!(h.state().ui.show_shortcuts, "{keys} runs its command");
+        assert_eq!(notes(&clip(&h).0), before, "{keys} changed notes");
+        assert_eq!(h.state().midi.selected, selected, "{keys} changed which notes are selected");
+    }
+}
+
+/// Cmd+A is Select All's: with that shortcut taken away it selects no notes either.
+#[test]
+fn select_all_without_its_shortcut_selects_no_notes() {
+    let mut h = harness();
+    let at = roll(&h).center();
+    send(&mut h, Event::PointerMoved(at));
+    for (cleared, selects) in [(false, notes(&clip(&h).0).len()), (true, 0)] {
+        if cleared {
+            h.state_mut().run("ui.shortcut", json!({"command": "edit.select_all", "shortcut": null})).unwrap();
+        }
+        h.state_mut().midi.selected.clear();
+        press(&mut h, Key::A, Modifiers::COMMAND);
+        assert_eq!(h.state().midi.selected.len(), selects, "shortcut taken away: {cleared}");
+    }
+}
+
+/// Delete given to Clear, which it does for the notes anyway: the selected notes go, and the clip stays.
+#[test]
+fn delete_given_to_clear_still_deletes_the_notes() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.clear", "shortcut": "Delete"})).unwrap();
+    let (before, clips) = clip(&h);
+    press(&mut h, Key::Delete, Modifiers::NONE);
+    let (after, clips_after) = clip(&h);
+    assert_eq!(clips_after, clips);
+    assert_eq!(notes(&after).len(), notes(&before).len() - 2);
+}
+
+/// A quick Shift+Up can let go of Shift before the frame ends: it is still Shift+Up, also with Up given to a command.
+#[test]
+fn a_shift_let_go_in_the_same_frame_still_counts() {
+    for given in [false, true] {
+        let mut h = harness();
+        if given {
+            h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Up"})).unwrap();
+        }
+        let at = roll(&h).center();
+        send(&mut h, Event::PointerMoved(at));
+        let selected = |h: &Harness<'_, SoundApp>| -> Vec<_> { h.state().midi.selected.iter().map(|&i| notes(&clip(h).0)[i].pitch).collect() };
+        let before = selected(&h);
+        h.input_mut().events.push(Event::ModifiersChanged(Modifiers::SHIFT));
+        h.input_mut().events.push(Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT });
+        send(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(2);
+        let octave: Vec<_> = before.iter().map(|p| p + 12).collect();
+        assert_eq!(selected(&h), octave, "Up given to a command: {given}");
+        assert!(!h.state().ui.show_shortcuts);
+    }
+}
+
+/// The browser reports Cmd+X as a Cut event besides the key press: given to a command, neither cuts the notes.
+#[test]
+fn a_cut_event_of_keys_given_to_a_command_leaves_the_notes_alone() {
+    let mut h = harness();
+    h.state_mut().run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "Cmd+X"})).unwrap();
+    let (before, _) = clip(&h);
+    h.input_mut().events.push(Event::Cut);
+    press(&mut h, Key::X, Modifiers::COMMAND);
+    assert!(h.state().ui.show_shortcuts, "the command runs");
+    assert_eq!(notes(&clip(&h).0), notes(&before));
 }

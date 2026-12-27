@@ -17,6 +17,7 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if app.engine.transport.recording {
         return false;
     }
+    app.settle_take_tail();
     if !app.engine.is_dirty() {
         // An insert edit an export held back, or one not polled yet, reaches the session first.
         app.editor_poll_due = true;
@@ -145,6 +146,8 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
+    // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
+    app.settle_take_tail();
     let waiting_take = app.take_plan.clone();
     let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
     match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {

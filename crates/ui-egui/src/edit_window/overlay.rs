@@ -132,11 +132,10 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     // Outline of where a clip move lands (the lanes draw the clips themselves there). A copy
     // also marks each outline with a plus and shows the copy pointer, so it doesn't rest on colour.
     if let Some(Gesture::MoveClips(drag)) = &app.gesture {
-        for (clip, d, start) in ghost_landings(drag) {
-            let len = clip.length;
+        for (_, d, there) in ghost_landings(drag) {
             if let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == d.0) {
-                let x0 = x_of(s, tl, start);
-                let x1 = x_of(s, tl, start + len);
+                let x0 = x_of(s, tl, there.start);
+                let x1 = x_of(s, tl, there.end);
                 let outline = Rect::from_min_max(pos2(x0, r[1] + 1.0), pos2(x1, r[3] - 1.0));
                 painter.rect_stroke(outline, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
                 if drag.copy {
@@ -144,7 +143,9 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
                 }
             }
         }
-        if drag.copy {
+        if drag.plan.dest.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        } else if drag.copy {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
         }
     }
