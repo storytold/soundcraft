@@ -74,9 +74,42 @@ pub fn remove_token() {
     }
 }
 
+/// How often the control thread tries to make its token: the owner-only helper (PowerShell on
+/// Windows, `whoami` on macOS) has its own time limit and can miss it on a loaded machine (#3801).
+/// The wait before the second try is [`TOKEN_RETRY_START`], then twice as long before each later one.
+const TOKEN_ATTEMPTS: usize = 4;
+const TOKEN_RETRY_START: Duration = Duration::from_secs(1);
+
+/// Make this run's token with `issue`, trying again after a failure while attempts are left (`attempts`
+/// in all). The error of the last attempt is returned when every one failed. `wait` is called before
+/// every later attempt.
+fn make_token(
+    attempts: usize,
+    delay: Duration,
+    mut issue: impl FnMut() -> Result<(PathBuf, String), String>,
+    mut wait: impl FnMut(Duration),
+) -> Result<(PathBuf, String), String> {
+    let mut pause = delay;
+    let mut attempt = 1;
+    loop {
+        match issue() {
+            Ok(issued) => return Ok(issued),
+            Err(e) if attempt >= attempts => return Err(e),
+            Err(e) => {
+                log::warn!("control token attempt {attempt}/{attempts} failed, trying again in {pause:?}: {e}");
+                wait(pause);
+                pause = pause.saturating_mul(2);
+                attempt += 1;
+            }
+        }
+    }
+}
+
 /// Bind the loopback control listener and return the request receiver. Port 0 picks a free one and the actual port is
 /// printed, then the file holding this run's token (in the settings folder `settings`, or the temp folder without
-/// one). Bind, token or spawn failures are logged instead of panicking; without a token nothing is served.
+/// one). The token is made on the control thread, so a slow token helper doesn't hold up the window that calls this,
+/// and a failed attempt is tried again before the channel is given up ([`TOKEN_ATTEMPTS`]). Bind, token or spawn
+/// failures are logged instead of panicking; without a token nothing is served.
 pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver<ControlRequest> {
     let (tx, rx) = sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS);
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
@@ -87,29 +120,35 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
         }
     };
     let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-    let (token_file, token) = match soundcraft_automation::control_token::issue(settings, actual) {
-        Ok(issued) => issued,
-        Err(e) => {
-            log::error!("control server not started: cannot make its token: {e}");
-            return rx;
+    // The token is made in the thread, which announces the server only once it has one.
+    let settings = settings.map(Path::to_path_buf);
+    let spawned = std::thread::Builder::new().name("soundcraft-control".into()).spawn(move || {
+        let issued = make_token(
+            TOKEN_ATTEMPTS,
+            TOKEN_RETRY_START,
+            || soundcraft_automation::control_token::issue(settings.as_deref(), actual),
+            std::thread::sleep,
+        );
+        let (token_file, token) = match issued {
+            Ok(issued) => issued,
+            Err(e) => {
+                log::error!("control server not started: cannot make its token: {e}");
+                println!("SOUNDCRAFT_CONTROL_ERROR={e}");
+                return;
+            }
+        };
+        if let Ok(mut file) = TOKEN_FILE.lock() {
+            *file = Some(token_file.clone());
         }
-    };
-    if let Ok(mut file) = TOKEN_FILE.lock() {
-        *file = Some(token_file.clone());
-    }
-    log::info!("control server listening on 127.0.0.1:{actual}; token in {}", token_file.display());
-    let token: Arc<str> = token.into();
-    let spawned = std::thread::Builder::new().name("soundcraft-control".into()).spawn(move || accept_loop(listener, tx, ctx, token, LIMITS));
-    // Only a server that is running is announced; the listener went with the thread that failed.
-    match spawned {
-        Ok(_) => {
-            println!("SOUNDCRAFT_CONTROL_PORT={actual}");
-            println!("SOUNDCRAFT_CONTROL_TOKEN_FILE={}", token_file.display());
-        }
-        Err(e) => {
-            log::error!("control thread failed: {e}");
-            remove_token();
-        }
+        log::info!("control server listening on 127.0.0.1:{actual}; token in {}", token_file.display());
+        println!("SOUNDCRAFT_CONTROL_PORT={actual}");
+        println!("SOUNDCRAFT_CONTROL_TOKEN_FILE={}", token_file.display());
+        let token: Arc<str> = token.into();
+        accept_loop(listener, tx, ctx, token, LIMITS);
+    });
+    if let Err(e) = spawned {
+        log::error!("control thread failed: {e}");
+        remove_token();
     }
     rx
 }
@@ -351,6 +390,33 @@ mod tests {
         assert_eq!(read_bounded_line(&mut input, &mut buf, 10), Ok(true));
         assert_eq!(buf, b"cc", "a last line without a newline is still read");
         assert_eq!(read_bounded_line(&mut input, &mut buf, 10), Ok(false), "then end of stream");
+    }
+
+    /// A token step that failed once, as the owner-only helper does when it misses its time limit
+    /// on a loaded machine (#3801), is tried again and the server gets its token; one that keeps
+    /// failing is given up on after the last attempt, with that attempt's error.
+    #[test]
+    fn a_failed_token_attempt_is_tried_again_and_a_lasting_failure_gives_its_last_error() {
+        let mut outcomes = [Err("timed out".to_string()), Ok((PathBuf::from("token"), "abc".to_string()))].into_iter();
+        let mut waits = Vec::new();
+        let made = make_token(TOKEN_ATTEMPTS, Duration::from_millis(5), || outcomes.next().unwrap(), |d| waits.push(d));
+        assert_eq!(made, Ok((PathBuf::from("token"), "abc".to_string())));
+        assert_eq!(waits, vec![Duration::from_millis(5)], "later attempts wait, the successful one does not");
+
+        let attempts = std::cell::Cell::new(0);
+        let mut waits = Vec::new();
+        let failed = make_token(
+            TOKEN_ATTEMPTS,
+            Duration::from_millis(5),
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(format!("attempt {}", attempts.get()))
+            },
+            |d| waits.push(d),
+        );
+        assert_eq!(failed, Err(format!("attempt {TOKEN_ATTEMPTS}")));
+        assert_eq!(attempts.get(), TOKEN_ATTEMPTS);
+        assert_eq!(waits, vec![Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20)]);
     }
 
     #[test]
