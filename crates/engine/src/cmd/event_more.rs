@@ -1413,6 +1413,20 @@ mod tests {
         assert!(r["bpm"].as_f64().is_some());
     }
 
+    /// The silence put before the sound was as long as the clips are far before the session's start.
+    #[test]
+    fn beats_are_looked_for_before_the_session_without_taking_all_memory() {
+        let mut e = crate::demo::demo_engine();
+        let kick = e.session().track_by_name("Kick").unwrap().clone();
+        let far = -20_000_000_000;
+        let (id, length) = (kick.clips()[0].id, kick.clips()[0].length);
+        let clips = &mut e.session_mut().track_mut(kick.id).unwrap().playlist_mut().unwrap().clips;
+        clips.retain(|c| c.id == id);
+        clips[0].start = far;
+        let r = e.execute("event.beat_detective", &json!({"tracks": [kick.id.0], "start": far, "end": far + length.min(480_000)}));
+        assert!(r.is_ok(), "{r:?}");
+    }
+
     #[test]
     fn extract_chords_survives_huge_note_start() {
         let (mut e, t) = midi_engine();

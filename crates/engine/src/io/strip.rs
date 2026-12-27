@@ -19,7 +19,7 @@ pub fn transients_in(s: &Session, t: TrackId, r: Range, sens: f32) -> Result<Vec
     let label = s.track(t).map_or("", |x| x.name.as_str());
     // With what comes before it, silence at the very start, so that one right at its start is found as well.
     let lead = s.sample_rate.samples(0.05);
-    let early = lead.min(r.start);
+    let early = lead.min(r.start.max(0));
     let mut audio = super::render_track_checked(s, t, Range::new(r.start - early, r.end), label, soundcraft_mix::render_clips)?;
     for c in &mut audio {
         c.splice(0..0, std::iter::repeat_n(0.0, usize::try_from(lead - early).unwrap_or(0)));
