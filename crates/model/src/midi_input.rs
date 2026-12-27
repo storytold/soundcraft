@@ -2,9 +2,11 @@
 
 use crate::Route;
 
-/// The MIDI input a MIDI or instrument track listens to. It lives in the track's input route as
-/// `Route::Hardware("MIDI:<channel>:<device>")`, with `*` for any channel (else 1–16) and for any
-/// device; every other route means all devices, all channels.
+/// The MIDI input a MIDI or instrument track listens to, stored as
+/// `Route::Hardware("MIDI:<channel>:<device>")`. The two filters are independent.
+/// A channel outside `1`–`16` (including `*`) selects all channels on the named device.
+/// An empty device or `*` selects all devices. A route without both fields selects
+/// all channels on all devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MidiInput<'a> {
     /// Device (input port) name; `None`: all enabled devices.
@@ -61,7 +63,7 @@ mod tests {
             assert_eq!(MidiInput::of(&r), m, "{r:?}");
         }
         assert_eq!(MidiInput { device: None, channel: None }.route(), Route::None);
-        // Audio-style and broken routes mean everything.
+        // None of these routes restrict the channel.
         for h in ["In 1-2", "MIDI:", "MIDI:17:*", "MIDI:0:*", "MIDI:x"] {
             assert_eq!(MidiInput::of(&Route::Hardware(h.into())).channel, None, "{h}");
         }

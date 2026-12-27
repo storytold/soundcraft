@@ -467,17 +467,17 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn ok(v: Value) -> Value {
+pub(crate) fn ok(v: Value) -> Value {
     json!({"ok": true, "result": v})
 }
 
-fn err(e: impl std::fmt::Display) -> Value {
+pub(crate) fn err(e: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": e.to_string()})
 }
 
-/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered, or a
-/// take is about to end, so later requests observe its result. A request its sender gave up on is dropped without
-/// running. A panicking handler still gets one error reply.
+/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered, a stems
+/// bounce is running, or a take is about to end, so later requests observe its result. A request its sender gave up on
+/// is dropped without running. A panicking handler still gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
     #[cfg(not(target_arch = "wasm32"))]
@@ -489,7 +489,8 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     loop {
         // Do not let a request behind an undelivered gesture observe or mutate the state the
         // gesture is about to change. The request stays in the bounded transport queue.
-        if gesture_pending(app) {
+        // Nor one behind a stems bounce, which answers when its last file is written.
+        if gesture_pending(app) || app.stems.is_some() {
             break;
         }
         // A Stop, or whatever else ends the take, runs after the drain. What follows it waits for the next frame, so a
@@ -628,6 +629,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            if id == soundcraft_engine::io::BOUNCE_STEMS_ID {
+                return crate::bounce::start_stems(app, &params, req.reply.clone()).err().map(err);
+            }
             match app.run(id, params.clone()) {
                 Ok(v) if id == "app.quit" => ok(quit_unasked(app, &params, v)),
                 Ok(v) => ok(v),
