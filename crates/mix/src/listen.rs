@@ -159,10 +159,9 @@ pub(crate) struct Listen {
     /// Where the bus played in the last block, and whether that shared the main mix's channels.
     lanes: Option<Range<usize>>,
     overlap: bool,
-    /// Frames left of the fade out after the mode left AFL/PFL or the path went.
-    leaving: usize,
-    /// The bus played in the main mix's place in the last block.
-    path_was_main: bool,
+    /// The mode left AFL/PFL, or the path went, this many frames ago: the mode and path go on
+    /// for the taps to fade out and the main mix to come back through the delay lines.
+    leaving: Option<usize>,
     /// The buffers are made.
     ready: bool,
     sample_rate: f32,
@@ -214,6 +213,10 @@ impl Listen {
     /// Forget what the delay lines hold (a stop, a seek, or monitoring that stops), and start the
     /// next block at the levels it asks for. No allocation.
     pub(crate) fn reset(&mut self) {
+        if self.leaving.is_some() {
+            // The lines are emptied: nothing is left to fade out.
+            self.end_listening();
+        }
         self.wait_line.clear();
         self.bus_line.clear();
         self.mute_line.clear();
@@ -227,6 +230,12 @@ impl Listen {
         self.peaks = [0.0; MAX_CHANNELS];
     }
 
+    /// Nothing is listened any more: the mode, the path and the main mix's mute start from nothing.
+    fn end_listening(&mut self) {
+        (self.leaving, self.mode, self.path, self.lanes, self.overlap) = (None, None, None, None, false);
+        (self.mute, self.mute_now, self.hold_value) = (0.0, 0.0, 0.0);
+    }
+
     /// The loudest sample of each channel of the bus in the last block.
     pub(crate) fn peaks(&self) -> [f32; MAX_CHANNELS] {
         self.peaks
@@ -236,21 +245,20 @@ impl Listen {
     /// path, and empty the taps. Offline (no device channels) nothing is listened.
     pub(crate) fn begin(&mut self, s: &Session, frames: usize, device_channels: usize) {
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
-        if mode.is_none() && self.mode.is_some() {
-            // Back to Solo In Place, or the path is gone: what is listened fades out, and the main
-            // mix fades back in, over one fade rather than at once.
-            self.leaving = FADE;
-        } else if mode.is_some() {
-            self.leaving = 0;
-        }
-        self.mode = mode;
-        self.path = mode.and_then(|_| afl_pfl_path_index(s));
         (self.any, self.any_now) = (false, false);
-        if self.leaving > 0 {
+        if mode.is_none() && self.mode.is_some() {
+            // Back to Solo In Place, or the path is gone: the old mode and path go on while what is
+            // listened fades out and the main mix fades back in ([`Listen::finish`] ends them).
+            self.leaving.get_or_insert(0);
             for c in self.wait.iter_mut().chain(self.now.iter_mut()) {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
+            return;
         }
+        // Listening again before the fade was over goes on from where it is.
+        self.leaving = None;
+        self.mode = mode;
+        self.path = mode.and_then(|_| afl_pfl_path_index(s));
         let Some(path) = self.path else { return };
         let fmt = if path == 0 { s.main_format() } else { s.outputs.get(path).map_or(ChannelFormat::Stereo, |p| p.format) };
         let channels = if path == 0 { main_channels(s) } else { fmt.channels().clamp(1, MAX_CHANNELS) };
@@ -277,7 +285,8 @@ impl Listen {
             strip.listen_gain = 0.0;
             return;
         };
-        let target = if !strip.direct_monitor && super::routing::solo_source(s, t) { 1.0 } else { 0.0 };
+        let listened = self.leaving.is_none() && !strip.direct_monitor && super::routing::solo_source(s, t);
+        let target = if listened { 1.0 } else { 0.0 };
         let start = strip.listen_gain;
         let frames = blk.frames;
         strip.listen_gain = ramp_end(start, target, frames);
@@ -358,10 +367,6 @@ impl Listen {
         out: &mut [Vec<f32>],
         physical: &mut [Vec<f32>],
     ) {
-        if self.leaving > 0 {
-            self.leave(frames, out, physical);
-            return;
-        }
         let (Some(mode), Some(path)) = (self.mode, self.path) else { return };
         let nd = self.channels;
         let Some(wait) = self.wait.get_mut(..nd) else { return };
@@ -399,16 +404,27 @@ impl Listen {
         for (p, c) in self.peaks.iter_mut().zip(wait.iter()) {
             *p = c.iter().take(frames).fold(0.0f32, |m, x| m.max(x.abs()));
         }
-        // Where the bus plays, and whether that takes the main mix's place.
-        let lanes = if path == 0 {
-            (!main.is_empty()).then(|| main.clone())
+        // Where the bus plays, and whether that takes the main mix's place. While leaving, where it
+        // played: the path may be gone.
+        let (lanes, overlap) = if self.leaving.is_some() {
+            (self.lanes.clone(), self.overlap)
         } else {
-            s.outputs.get(path).and_then(|p| super::fitted_channels(p, physical.len()))
+            let lanes = if path == 0 {
+                (!main.is_empty()).then(|| main.clone())
+            } else {
+                s.outputs.get(path).and_then(|p| super::fitted_channels(p, physical.len()))
+            };
+            let overlap = lanes.as_ref().is_some_and(|l| l.start < main.end && main.start < l.end);
+            (lanes, overlap)
         };
-        let overlap = lanes.as_ref().is_some_and(|l| l.start < main.end && main.start < l.end);
-        // The mute of each kind of tap, waiting as long as those taps do.
+        // The mute of each kind of tap, waiting as long as those taps do. The longer wait covers
+        // both kinds, so a tap that moves from one kind to the other (a punch-out) leaves no gap.
         let on = |any: bool| if overlap && any { 1.0 } else { 0.0 };
-        let (target, target_now) = (on(self.any), on(self.any_now));
+        let (target, target_now) = (on(self.any || self.any_now), on(self.any_now));
+        if self.hold.is_none() && !self.any && !self.any_now {
+            // Nothing listened after a reset: the main mix is not held muted.
+            self.hold_value = 0.0;
+        }
         let (start, start_now) = (self.mute, self.mute_now);
         (self.mute, self.mute_now) = (ramp_end(start, target, frames), ramp_end(start_now, target_now, frames));
         for (env, start, target) in [(&mut self.mute_env, start, target), (&mut self.mute_now_env, start_now, target_now)] {
@@ -431,6 +447,9 @@ impl Listen {
             }
         }
         self.hold = Some(hold.saturating_sub(frames));
+        if hold <= frames {
+            self.hold_value = 0.0;
+        }
         // The main mix is muted while the envelope says so, also in the block a path stops
         // sharing its channels; the path's own channels only while it shares them.
         let muting = env.iter().take(frames).any(|m| *m > 0.0);
@@ -440,62 +459,22 @@ impl Listen {
         if overlap && let Some(l) = lanes.clone() {
             mute_by(physical.get_mut(l).into_iter().flatten(), env, frames);
         }
-        (self.lanes, self.overlap, self.path_was_main) = (lanes.clone(), overlap, path == 0);
-        let Some(lanes) = lanes else { return };
-        let dst = if path == 0 { Some(out) } else { physical.get_mut(lanes) };
-        for (d, c) in dst.into_iter().flatten().zip(wait.iter()) {
-            for (x, y) in d.iter_mut().zip(c).take(frames) {
-                *x += *y;
-            }
-        }
-    }
-
-    /// A block after the mode left AFL/PFL or the path went: the bus as the last block left it
-    /// fades out where it played, and the main mix fades back in, over [`FADE`] frames all told.
-    /// Then the listen state starts again from nothing.
-    fn leave(&mut self, frames: usize, out: &mut [Vec<f32>], physical: &mut [Vec<f32>]) {
-        let done = FADE - self.leaving;
-        let gain = |i: usize| 1.0 - ((done + i + 1) as f32 / FADE as f32).min(1.0);
-        let muted = self.hold_value.max(self.mute).max(self.mute_now);
-        let nd = self.channels;
-        // Nothing new is tapped: the lines play out what they hold, fading.
-        if let Some(wait) = self.wait.get_mut(..nd) {
-            self.wait_line.process(wait, frames);
-            for (w, n) in wait.iter_mut().zip(&self.now) {
-                for (x, y) in w.iter_mut().zip(n).take(frames) {
+        (self.lanes, self.overlap) = (lanes.clone(), overlap);
+        if let Some(lanes) = lanes {
+            let dst = if path == 0 { Some(out) } else { physical.get_mut(lanes) };
+            for (d, c) in dst.into_iter().flatten().zip(wait.iter()) {
+                for (x, y) in d.iter_mut().zip(c).take(frames) {
                     *x += *y;
                 }
             }
-            self.bus_line.process(wait, frames);
-            for c in wait.iter_mut() {
-                for (i, x) in c.iter_mut().take(frames).enumerate() {
-                    *x *= gain(i) * self.level;
-                }
-            }
         }
-        if let Some(env) = self.mute_env.first_mut() {
-            for (i, e) in env.iter_mut().take(frames).enumerate() {
-                *e = muted * gain(i);
+        // Left: done once the taps have faded and the lines and the mute have played them out.
+        if let Some(done) = self.leaving.as_mut() {
+            *done += frames;
+            if *done >= FADE + aux + master && self.mute == 0.0 && self.mute_now == 0.0 {
+                self.end_listening();
+                self.reset();
             }
-        }
-        let env = self.mute_env.first().map_or(&[][..], Vec::as_slice);
-        if muted > 0.0 {
-            mute_by(out.iter_mut(), env, frames);
-            if let Some(l) = self.lanes.clone().filter(|_| self.overlap) {
-                mute_by(physical.get_mut(l).into_iter().flatten(), env, frames);
-            }
-        }
-        let main_path = self.path_was_main;
-        let dst: Option<&mut [Vec<f32>]> = if main_path { Some(out) } else { self.lanes.clone().and_then(|l| physical.get_mut(l)) };
-        for (d, c) in dst.into_iter().flatten().zip(self.wait.iter().take(nd)) {
-            for (x, y) in d.iter_mut().zip(c).take(frames) {
-                *x += *y;
-            }
-        }
-        self.leaving = self.leaving.saturating_sub(frames);
-        if self.leaving == 0 {
-            self.reset();
-            (self.mute, self.mute_now, self.hold_value, self.lanes) = (0.0, 0.0, 0.0, None);
         }
     }
 }

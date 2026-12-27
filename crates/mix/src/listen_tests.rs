@@ -348,22 +348,71 @@ fn an_aux_added_during_playback_brings_its_listen_line_along() {
     assert_eq!(eng.parts_made_here(), 0);
 }
 
-/// Leaving AFL while a solo is listened on the main path brings the main mix back over a fade.
+/// Leaving AFL while a solo is listened fades the solo out and brings the main mix back, on the
+/// main path and on a path of its own, with latency or none.
 #[test]
-fn leaving_afl_on_the_main_path_fades_the_main_mix_back() {
+fn leaving_afl_fades_the_solo_out_and_the_main_mix_back() {
+    for (path, latent) in [("Out 1-2", false), ("Out 1-2", true), ("Phones", false), ("Phones", true)] {
+        let mut s = phones_session("afl");
+        s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+        s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}={path}"));
+        let a = dc_track(&mut s, 0.5, -1.0);
+        dc_track(&mut s, 0.25, 0.0);
+        if latent {
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        }
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let mut eng = device(4);
+        let (main1, phys1) = render(&mut eng, &s, 0, 4);
+        s.edit.solo_mode = "sip".into();
+        s.track_mut(a).unwrap().mixer.solo = false;
+        let (main2, phys2) = render(&mut eng, &s, 4 * BLOCK, 4);
+        assert!(settled(&main2[1]) > 0.1, "{path}: the full mix is back");
+        assert!(settled(&phys2[2]).abs() < 1e-6, "{path}: the solo is gone");
+        let channels = [(&main1[0], &main2[0]), (&main1[1], &main2[1]), (&phys1[2], &phys2[2])];
+        for (c, (before, after)) in channels.into_iter().enumerate() {
+            let joined: Vec<f32> = before.iter().chain(after.iter()).copied().collect();
+            // Skip the start, where a latent master begins from silence.
+            let step = joined[2 * BLOCK..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+            assert!(step < 0.7 / 50.0, "{path} latent {latent} channel {c}: a click of {step}");
+        }
+    }
+}
+
+/// A latent aux and master: the main mix's mute keeps step with what it mutes. Soloing an aux
+/// replaces the main mix without a doubled or missing return, and a locate while a solo is
+/// listened lets no monitored input through before the mute is back.
+#[test]
+fn the_main_mix_mute_keeps_step_behind_latent_inserts() {
     let mut s = phones_session("afl");
     s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
     s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
-    let a = dc_track(&mut s, 0.5, -1.0);
-    dc_track(&mut s, 0.25, 0.0);
-    s.track_mut(a).unwrap().mixer.solo = true;
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let x = dc_track(&mut s, 0.5, 0.0);
+    // The return is on the left only, so the right side tells what else comes through.
+    s.track_mut(x).unwrap().mixer.sends[0] = Some(SendSlot { level_db: 0.0, pan: -1.0, ..SendSlot::new(Route::Bus(bus)) });
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let tr = s.track_mut(aux).unwrap();
+    (tr.mixer.input, tr.mixer.inserts[0]) = (Route::Bus(bus), Some(lookahead()));
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
     let mut eng = device(4);
-    let (listened, _) = render(&mut eng, &s, 0, 4);
-    s.edit.solo_mode = "sip".into();
-    s.track_mut(a).unwrap().mixer.solo = false;
-    let (back, _) = render(&mut eng, &s, 4 * BLOCK, 4);
-    let joined: Vec<f32> = listened[1].iter().chain(&back[1]).copied().collect();
-    assert!(settled(&back[1]) > 0.1, "the full mix is back");
+    let (before, _) = render(&mut eng, &s, 0, 6);
+    s.track_mut(aux).unwrap().mixer.solo = true;
+    let (soloed, _) = render(&mut eng, &s, 6 * BLOCK, 6);
+    let joined: Vec<f32> = before[0][3 * BLOCK..].iter().chain(&soloed[0]).copied().collect();
     let step = joined.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
-    assert!(step < 0.25 * 0.71 / 50.0, "a click of {step}");
+    assert!(step < 0.36 / 50.0, "the return doubled or dropped out: a step of {step}");
+
+    // A monitored input skips the aux returns' wait; after a locate it must not reach the muted main mix.
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let tr = s.track_mut(live).unwrap();
+    (tr.mixer.input, tr.mixer.input_monitor, tr.mixer.pan) = (Route::Hardware("In 1".into()), true, vec![1.0]);
+    eng.input = vec![vec![0.5; BLOCK]];
+    render(&mut eng, &s, 12 * BLOCK, 4);
+    eng.reset();
+    let (after, _) = render(&mut eng, &s, 30 * BLOCK, 4);
+    let leak = after[1].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(leak < 1e-3, "the input came through on the right: {leak}");
 }

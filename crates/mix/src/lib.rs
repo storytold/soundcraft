@@ -1032,7 +1032,9 @@ impl MixEngine {
             self.solo_muted.iter_mut().for_each(|muted| *muted = false);
         }
         self.listen.begin(s, frames, self.device_channels);
-        let blk = Block { pos, start, frames, soloed_out: false, pre_tap: listening == Some(ListenMode::Pfl) };
+        // PFL taps also while its solos fade out after the mode changed.
+        let pre_tap = listening == Some(ListenMode::Pfl) || self.listen.mode() == Some(ListenMode::Pfl);
+        let blk = Block { pos, start, frames, soloed_out: false, pre_tap };
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);

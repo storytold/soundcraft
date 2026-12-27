@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AFL/PFL Path",
             [],
             None,
-            "{path?: output path name | null} — the output path AFL and PFL solos are heard on; null for none, which makes the AFL and PFL solo modes unavailable (an AFL or PFL mode then becomes SIP and keeps the solos). Without `path`, reads. Returns path, mode (the solo mode in effect), afl_level_db and pfl_level_db",
+            "{path?: output path name | null} — the output path AFL and PFL solos are heard on; null for none, which makes the AFL and PFL solo modes unavailable (an AFL or PFL mode then becomes SIP and keeps the solos). Without `path`, reads. Returns path, mode (the solo mode in effect), afl_level_db, pfl_level_db and, when it sets, cleared (the solos a path bringing PFL into effect cleared first)",
             always,
             afl_pfl_path
         ),
@@ -61,7 +61,9 @@ fn afl_pfl_path(e: &mut Engine, p: &Value) -> Result<Value> {
     let current = soundcraft_mix::afl_pfl_path_index(e.session()).and_then(|i| e.session().outputs.get(i)).map(|o| o.name.clone());
     // Set to what it is, nothing changes: no step to undo, and Redo stays.
     if current == name && soundcraft_mix::afl_pfl_path(e.session()) == name.as_deref() {
-        return Ok(state(e.session()));
+        let mut out = state(e.session());
+        out["cleared"] = json!([]);
+        return Ok(out);
     }
     let cleared = set_path(e.session_mut(), name.as_deref());
     let mut out = state(e.session());
