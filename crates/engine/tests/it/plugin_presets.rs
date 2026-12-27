@@ -250,6 +250,9 @@ fn a_captured_amp_plays_its_file_until_undone_and_after_a_save() {
     assert!(why.contains("can't be played"), "{why}");
     assert_eq!(peak(&e), played, "the amp plays on");
 
+    run(&mut e, "mix.insert_params", json!({"params": {"bass": 5.0}, "preset": "<factory default>"})).unwrap();
+    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().preset, "Loud", "still what plays");
+
     let saved = dir.path().join("song.scraft");
     e.execute("session.save_as", &json!({"path": saved})).unwrap();
     std::fs::remove_file(&file).unwrap();
