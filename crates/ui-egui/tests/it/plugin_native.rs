@@ -9,12 +9,16 @@ use soundcraft_ui_egui::{Services, SoundApp, video_window};
 thread_local! {
     /// The native windows the last frame drew: each one's id, title and the names of its controls.
     static DRAWN: RefCell<Vec<(ViewportId, String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
+    /// The bounds of the controls the last native window drew, by name.
+    static NODES: RefCell<Vec<(String, Rect)>> = const { RefCell::new(Vec::new()) };
     /// The next frame's events in the native windows, and whether their close button was pressed.
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static CLOSE: Cell<bool> = const { Cell::new(false) };
     /// Where the native window stands, and where it was last moved to.
     static PLACE: Cell<Option<Rect>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Pos2>> = const { Cell::new(None) };
+    /// Whether the main window was given the keyboard.
+    static MAIN_FOCUSED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn input(window: ViewportId, front: bool, events: Vec<Event>, close: bool) -> RawInput {
@@ -26,6 +30,12 @@ fn input(window: ViewportId, front: bool, events: Vec<Event>, close: bool) -> Ra
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
         events,
         ..Default::default()
+    }
+}
+
+fn see_main_focus(output: &egui::FullOutput) {
+    if output.viewport_output.get(&ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus)) {
+        MAIN_FOCUSED.set(true);
     }
 }
 
@@ -48,12 +58,18 @@ impl Windows {
             }
             let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
             output.textures_delta.clear();
+            see_main_focus(&output);
             for command in output.viewport_output.values().flat_map(|v| &v.commands) {
                 if let egui::ViewportCommand::OuterPosition(to) = command {
                     MOVED.set(Some(*to));
                 }
             }
             let nodes = output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+            let bounds = nodes.iter().filter_map(|(_, node)| {
+                let r = node.bounds()?;
+                Some((node.label()?.to_owned(), Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))))
+            });
+            NODES.set(bounds.collect());
             let names = nodes.iter().filter_map(|(_, node)| node.label().map(str::to_owned)).collect();
             DRAWN.with_borrow_mut(|drawn| drawn.push((viewport.ids.this, viewport.builder.title.clone().unwrap_or_default(), names)));
         });
@@ -77,6 +93,7 @@ impl Windows {
                 app.ui(ui);
             });
             output.textures_delta.clear();
+            see_main_focus(&output);
         }
     }
 
@@ -156,8 +173,51 @@ fn a_plugin_window_on_a_monitor_that_is_gone_comes_back() {
         video_window::set_monitors(&mut w.app, monitors);
         w.frames(1);
         assert!(!video_window::wants_monitors(&w.app));
-        assert_eq!(MOVED.take().is_some_and(|to| first.contains(to)), moved);
+        let to = MOVED.take();
+        assert_eq!(to.is_some(), moved, "{to:?}");
+        assert!(to.is_none_or(|to| first.contains(to)), "{to:?}");
         CLOSE.set(true);
         w.frames(2);
     }
+}
+
+/// Search opens in the main window, which gets the keyboard once the shortcut's key is up: a held one would close it again.
+#[test]
+fn search_opened_from_a_native_plugin_window_gets_the_keyboard() {
+    let mut w = Windows::new();
+    w.open(4);
+    MAIN_FOCUSED.set(false);
+    let mac = cfg!(target_os = "macos");
+    let modifiers = Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Modifiers::NONE };
+    let key = |pressed| vec![Event::Key { key: Key::S, physical_key: None, pressed, repeat: false, modifiers }];
+    w.app.run("ui.shortcut", json!({"command": "window.search", "shortcut": "Cmd+S"})).unwrap();
+    EVENTS.set(key(true));
+    w.frames(2);
+    assert!(w.app.ui.show_search);
+    assert!(!MAIN_FOCUSED.get(), "not while the key is down");
+    EVENTS.set(key(false));
+    w.frames(2);
+    assert!(MAIN_FOCUSED.get());
+}
+
+/// Alt held on a CleanQ node in a native window solos its band until the button comes up, though the main window sees no button.
+#[test]
+fn a_band_held_in_a_native_plugin_window_stays_soloed() {
+    let mut w = Windows::new();
+    let track = w.track.0;
+    w.app.engine.execute("mix.insert", &json!({"track": track, "slot": 5, "plugin": "cleanq"})).unwrap();
+    w.app.engine.execute("mix.insert_params", &json!({"track": track, "slot": 5, "params": {"b01_on": 2.0}})).unwrap();
+    w.open(5);
+    let at = NODES.with_borrow(|nodes| nodes.iter().find(|(name, _)| name == "Band 1").map(|(_, r)| r.center())).unwrap();
+    let modifiers = Modifiers::ALT;
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers };
+    let soloed = |w: &Windows| w.app.engine.auditions().iter().flatten().count();
+    EVENTS.set(vec![Event::PointerMoved(at)]);
+    w.frames(2);
+    EVENTS.set(vec![Event::ModifiersChanged(modifiers), button(true)]);
+    w.frames(4);
+    assert_eq!(soloed(&w), 1, "held");
+    EVENTS.set(vec![button(false)]);
+    w.frames(2);
+    assert_eq!(soloed(&w), 0, "let go");
 }

@@ -35,6 +35,8 @@ struct Native {
     /// A menu, a text field or a drag was open when it last drew, which takes the next Escape, or Escape was still
     /// down, whose repeats are no presses of their own.
     busy: bool,
+    /// Whether a dialog was open in the main window when it last drew.
+    dialog: bool,
     /// It was seen on a connected monitor, or brought back to one, since it opened.
     on_screen: bool,
 }
@@ -48,6 +50,11 @@ impl NativeWindows {
     /// Whether one of them has just opened, and may stand where a monitor was that is gone.
     pub fn wants_monitors(&self) -> bool {
         self.open.iter().any(|w| !w.on_screen)
+    }
+
+    /// Whether a button is held in one of them, as of its last pass.
+    pub fn pointer_down(&self, ctx: &Context) -> bool {
+        self.open.iter().any(|w| ctx.input_for(w.id, |i| i.pointer.any_down()))
     }
 
     /// The slot whose window has the keyboard.
@@ -80,7 +87,7 @@ impl NativeWindows {
         let start = seen.or_else(|| main.map(|m| m + FIRST + Vec2::splat(STEP * self.open.len() as f32)));
         self.made += 1;
         let id = ViewportId::from_hash_of(("soundcraft.plugin", self.made));
-        self.open.push(Native { at, id, start, focused: false, text: false, busy: false, on_screen: false });
+        self.open.push(Native { at, id, start, focused: false, text: false, busy: false, dialog: false, on_screen: false });
         self.open.len() - 1
     }
 
@@ -113,7 +120,9 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     let replaced = app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at).map(|(_, old)| old);
     let main = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
     let index = app.native_plugins.window(at, replaced, main);
-    let Some((id, start, was_busy)) = app.native_plugins.open.get(index).map(|w| (w.id, w.start, w.busy)) else { return true };
+    let Some((id, start, was_busy, dialog_before)) = app.native_plugins.open.get(index).map(|w| (w.id, w.start, w.busy, w.dialog)) else {
+        return true;
+    };
     // Over the main window while SoundCraft is in use, and out of the way of other programs.
     let in_use = ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)));
     let level = if in_use { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -133,6 +142,11 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
         if view.focus_into {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // With the keyboard, as of the last pass: the macOS menu bar runs its items before the windows draw.
+        let keyboard = ctx.input(|i| i.viewport().focused) == Some(true);
+        let dialog = if keyboard { dialog_before } else { crate::mix_window::dialog_in_main(app) };
+        // Before the shortcuts take them.
+        let keys = crate::mix_window::keys_pressed(&ctx);
         crate::shortcuts::clipboard_keys(&ctx, &[]);
         // The main window's pass saw only its own pointer: a knob held here is held too.
         app.pointer_down |= ctx.input(|i| i.pointer.any_down());
@@ -151,10 +165,18 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
             ui.set_min_size(ui.available_size());
             contents(app, ui, view, popups);
         });
+        // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
+        let dialog_now = crate::mix_window::dialog_in_main(app);
+        if !dialog && dialog_now {
+            crate::mix_window::bring_forward_after(app, crate::MainWindow::Edit, keys);
+        }
+        if !app.ui.mix_separate {
+            crate::mix_window::come_forward(app, &ctx);
+        }
         let (focused, close, outer) = ctx.input(|i| (i.focused, i.viewport().close_requested(), i.viewport().outer_rect));
         let text = ctx.text_edit_focused();
         if let Some(w) = app.native_plugins.open.get_mut(index) {
-            (w.focused, w.text) = (focused, text);
+            (w.focused, w.text, w.dialog) = (focused, text, dialog_now);
             w.busy = text || egui::Popup::is_any_open(&ctx) || ctx.dragged_id().is_some() || ctx.input(|i| i.key_down(egui::Key::Escape));
         }
         let NativeWindows { open, monitors, .. } = &mut app.native_plugins;

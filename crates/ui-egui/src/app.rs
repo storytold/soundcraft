@@ -455,7 +455,7 @@ impl SoundApp {
         // be the instances of the plugins the session has there, not of ones just replaced.
         self.await_output();
         // While hidden the pointer state is stale (see above): a held audition ends.
-        self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
+        self.follow_auditions(!hidden && (ctx.input(|i| i.pointer.any_down()) || self.native_plugins.pointer_down(ctx)));
         // Auditions go after the session that has their track.
         self.forward_auditions_in_frame();
         self.open_inserted();
