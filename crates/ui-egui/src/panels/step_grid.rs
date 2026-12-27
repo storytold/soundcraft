@@ -362,7 +362,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             }
             // After the cells, so Tab goes from the step to its row's controls.
             if let Some((pitch, rect)) = setup_at {
-                let (change, focused) = rows::controls(app, ui, rect, clip.0, pitch, &setup_of(pitch), g.steps, g.own.contains_key(&pitch));
+                let (change, focused) = rows::controls(app, ui, rect, (clip.0, pitch), &setup_of(pitch), g.steps, g.own.contains_key(&pitch));
                 row_change = change.map(|p| (pitch, p));
                 if focused {
                     ui.scroll_to_rect(rect, None);
