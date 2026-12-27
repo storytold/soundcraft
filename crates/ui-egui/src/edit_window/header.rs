@@ -1094,12 +1094,13 @@ fn slot_rows(height: f32) -> usize {
     if height < 16.0 { 0 } else { ((height - 16.0) / 18.0) as usize + 1 }
 }
 
-/// A track's inserts as one scrolling list over its `cols` insert columns, `r`: as many rows as the track is tall, or
-/// on tracks too short for three of them, rows of five squares.
+/// A track's inserts as one scrolling list over its `cols` insert columns, `r`: as many rows as the track is tall, but
+/// no more than the columns need together to show every slot, or on tracks too short for three rows, rows of five
+/// squares.
 pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
     let t = Tokens::current();
     ui.painter().rect_filled(r, 0.0, t.slot_well);
-    let rows = slot_rows(r.height()).min(soundcraft_model::INSERT_SLOTS);
+    let rows = slot_rows(r.height()).min(soundcraft_model::INSERT_SLOTS.div_ceil(cols.max(1)));
     if rows == 0 {
         return;
     }

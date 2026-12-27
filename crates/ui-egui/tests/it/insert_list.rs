@@ -137,6 +137,18 @@ fn two_edit_window_columns_scroll_a_column_at_a_time() {
     assert_eq!(place(&h, 'D', "Vox"), a, "the second column is now the first");
 }
 
+/// On a track tall enough for every slot in one column, two columns still share the slots: A to E, then F to J.
+#[test]
+fn two_columns_on_a_tall_track_share_the_slots() {
+    let mut h = harness("window.edit");
+    h.state_mut().run("view.edit_inserts_fj", json!({"value": true})).unwrap();
+    let vox = h.state().engine.session().tracks[0].id.0;
+    h.state_mut().run("track.height", json!({"tracks": [vox], "height": 240})).unwrap();
+    h.run_steps(4);
+    let (a, f) = (place(&h, 'A', "Vox"), place(&h, 'F', "Vox"));
+    assert!(f.x > a.x && f.y == a.y, "F starts the second column: {a:?} {f:?}");
+}
+
 /// `tracks` tracks with a Gain each, and eight on the one at `long`, in the Edit window. Its list shows
 /// the last of them: D to H.
 fn edit_with_a_long_chain(tracks: usize, long: usize) -> Harness {

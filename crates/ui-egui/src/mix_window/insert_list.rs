@@ -210,12 +210,13 @@ pub(crate) fn insert_list(app: &mut SoundApp, ui: &mut Ui, track: &Track, place:
         st.first = place.first_showing(st.first, slot);
     }
     // Asked before the list is noted: the wheel goes by where the lists were in the pass before.
-    let owner = wheel(ui.ctx()).0;
+    let (owner, under) = wheel(ui.ctx());
     if end > 0 {
         let (id, drawn) = (wheel_id(ui.ctx()), (state_id, ui.layer_id(), ui.clip_rect()));
         ui.data_mut(|d| d.get_temp_mut_or_default::<Wheel>(id).lists.push(drawn));
     }
-    let scrolls = end > 0 && owner == Some(state_id) && ui.rect_contains_pointer(place.area);
+    // The pointer is judged by the same rectangles as the window's: it leaves the wheel to this list, or to the window.
+    let scrolls = end > 0 && owner == Some(state_id) && under == Some(state_id);
     if scrolls {
         let step = place.step();
         st.carry -= wheel_steps(&ui);
