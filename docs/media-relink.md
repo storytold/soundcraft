@@ -10,7 +10,13 @@ using the session reader. A saved file digest must match. Without one, another
 take of the same duration and format can pass these checks. Confirm carefully.
 Matching missing sources with the same stored path, format dimensions and digest
 share the new link. Clips and their source offsets are unchanged. For recordings
-with an embedded Media Folder identity, use the existing Media Folder scan.
+with an embedded Media Folder identity, reconnect the drive if needed and use
+**Scan Media Folders** in the Clips panel's Linked Media section instead.
+Manual relinking is not available in the web build. If the original file can
+be restored at its stored location, reopen the session after restoring it.
+If a clip has lost its source metadata, reimport the recording and replace the
+clip; neither relinking nor restoring the original file alone will repair that
+missing metadata.
 
 The native command is `media.relink`. Supply `source` (numeric ID) and `path`.
 A source without a saved digest requires `allow_unverified: true`. This cannot
@@ -18,6 +24,15 @@ override a mismatched saved digest. Verification runs synchronously and can take
 time on large files.
 
 Relink refuses a file in the directory left behind by a disconnected Media
-Folder drive. Save As and Save Session Copy In also check that the new
-session can refer to a loaded external link without a catalog identity.
-A session on a different network share may need a local replacement first.
+Folder drive.
+
+**Save As** and **Save Session Copy In** may refuse a save to a different
+folder if the new session cannot reopen an existing loaded external audio link
+that has a saved digest and no Media Folder identity. This also applies to a
+first save into a new location, and to links that existed before you used
+Relink Audio. For example, a link on one network share may not be valid from a
+session saved to another share. The check rejects the save rather than writing
+a link that cannot be resolved from the new location. It checks the stored
+path, not whether the recording drive is online. Choose a destination where
+the link can be reopened, or replace the link with a local copy of the audio
+before saving.

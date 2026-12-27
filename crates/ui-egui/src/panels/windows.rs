@@ -77,7 +77,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
                                     text("clip"),
                                     if issue["active"] == true { "" } else { crate::localization::text(" (alternate playlist)") }
                                 ));
-                                ui.label(text("message"));
+                                ui.label(crate::localization::text(text("message")));
                                 if let Some(path) = issue["path"].as_str() {
                                     ui.label(path);
                                 }

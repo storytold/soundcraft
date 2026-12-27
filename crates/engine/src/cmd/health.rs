@@ -19,6 +19,21 @@ struct ClipContext<'a> {
     session_sample_rate: u32,
 }
 
+fn unavailable_audio_advice(metadata: Option<&soundcraft_model::Source>, session_rate: u32, desktop: bool) -> &'static str {
+    match metadata {
+        None => "Audio is not loaded; this clip will be silent. Reimport the audio and replace this clip.",
+        Some(src) if desktop && src.media_identity.is_some() => {
+            "Audio is not loaded; this clip will be silent. Reconnect the drive if needed and use Scan Media Folders in the Clips panel, or restore the original file and reopen the session."
+        }
+        Some(src) if desktop && session_rate > 0 && src.sample_rate == session_rate && src.frames > 0 && src.channels > 0 => {
+            "Audio is not loaded; this clip will be silent. Use Relink Audio in Session Audio Health, or restore the original file and reopen the session."
+        }
+        Some(_) => {
+            "Audio is not loaded; this clip will be silent. Restore the original file and reopen the session, or reimport the audio and replace this clip."
+        }
+    }
+}
+
 fn check_audio_clip(
     ctx: &ClipContext<'_>,
     clip: &soundcraft_model::Clip,
@@ -37,10 +52,8 @@ fn check_audio_clip(
         add("missing_source", "Source metadata is missing. Reimport the audio and replace this clip.");
     }
     let Some(audio) = audio else {
-        add(
-            "unavailable_audio",
-            "Audio is not loaded; this clip will be silent. Relink missing audio in Session Audio Health or restore the original file.",
-        );
+        let message = unavailable_audio_advice(metadata, ctx.session_sample_rate, cfg!(any(unix, windows)));
+        add("unavailable_audio", message);
         return;
     };
     if audio.buffer.sample_rate != ctx.session_sample_rate {
@@ -141,6 +154,39 @@ mod tests {
         assert_eq!(r["issues"][0]["code"], "missing_source");
         assert_eq!(r["issues"][1]["code"], "unavailable_audio");
         assert_eq!(r["issues"][0]["active"], false);
+        let message = r["issues"][1]["message"].as_str().unwrap();
+        assert!(message.contains("Reimport") && !message.contains("Relink"), "{message}");
+    }
+
+    #[test]
+    fn missing_audio_advice_matches_the_recovery_path() {
+        let mut e = crate::demo::demo_engine();
+        let id = e.session().sources.first().unwrap().id;
+        e.session_mut().pool.remove(id);
+        let advice = |e: &mut Engine| {
+            check(e)["issues"].as_array().unwrap().iter().find(|i| i["code"] == "unavailable_audio").unwrap()["message"].as_str().unwrap().to_owned()
+        };
+        let ordinary = advice(&mut e);
+        assert_eq!(ordinary.contains("Relink Audio"), cfg!(any(unix, windows)), "{ordinary}");
+        assert!(ordinary.contains("reopen the session"), "{ordinary}");
+        let web_advice = |e: &Engine| unavailable_audio_advice(e.session().sources.first(), e.session().sample_rate.hz(), false);
+        let web = web_advice(&e);
+        assert!(!web.contains("Relink Audio") && web.contains("reopen the session"), "{web}");
+
+        e.session_mut().sources[0].media_identity =
+            Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
+        let managed = advice(&mut e);
+        assert!(!managed.contains("Relink Audio"), "{managed}");
+        assert_eq!(managed.contains("Scan Media Folders"), cfg!(any(unix, windows)), "{managed}");
+        assert!(managed.contains("reopen the session"), "{managed}");
+        let web = web_advice(&e);
+        assert!(!web.contains("Relink Audio") && !web.contains("Scan Media Folders") && web.contains("reopen the session"), "{web}");
+
+        e.session_mut().sources[0].media_identity = None;
+        e.session_mut().sources[0].frames = 0;
+        let invalid = advice(&mut e);
+        assert!(!invalid.contains("Relink Audio"), "{invalid}");
+        assert!(invalid.contains("reopen the session"), "{invalid}");
     }
 
     #[test]
