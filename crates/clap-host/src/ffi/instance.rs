@@ -492,37 +492,70 @@ pub(crate) struct ProcessInput<'a> {
     pub transport: Option<&'a Transport>,
 }
 
-/// The plugin's [`Instance`]. Dropped on another thread, it waits for the main thread if it was made there or has its
-/// GUI there: CLAP destroys a plugin there, and what the plugin still has waiting there needs it alive. Otherwise it
-/// goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
+/// The plugin's [`Instance`]. CLAP destroys a plugin on the thread that made it (the main thread in
+/// the app), so one dropped on any other thread waits for its own thread to come by
+/// ([`release_dropped`]), and what the plugin still has waiting there needs it alive. An audio
+/// stream that ends late, say, lets go of its plugins on its own thread.
 pub(crate) struct Hosted {
     inst: ManuallyDrop<Instance>,
-    /// Made on the main thread.
-    made_on_main: bool,
+    /// The thread that made it, the only one that may destroy it.
+    made_on: std::thread::ThreadId,
 }
 
-/// Let go of on another thread, until the main thread comes by ([`release_dropped`]).
-static DROPPED: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
+/// Let go of on another thread than the one that made it, until that thread comes by
+/// ([`release_dropped`]).
+static DROPPED: Mutex<Vec<(std::thread::ThreadId, Instance)>> = Mutex::new(Vec::new());
 
-fn dropped() -> std::sync::MutexGuard<'static, Vec<Instance>> {
+fn dropped() -> std::sync::MutexGuard<'static, Vec<(std::thread::ThreadId, Instance)>> {
     DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Lets go of the plugins that were dropped on other threads. Main thread only (no-op elsewhere).
+/// Lets go of the waiting plugins that were made on this thread. A plugin may take its time, so
+/// they go one at a time outside the lock.
 pub(crate) fn release_dropped() {
-    if super::gui::on_main_thread() {
-        // Not under the lock: a plugin may take its time.
-        let gone = std::mem::take(&mut *dropped());
+    let here = std::thread::current().id();
+    loop {
+        let next = {
+            let mut waiting = dropped();
+            let ready = waiting.iter().position(|(made_on, inst)| *made_on == here && !inst.gui.busy());
+            ready.map(|i| waiting.remove(i).1)
+        };
+        let Some(inst) = next else { break };
         // One whose own nested event loop got here goes the next time, once its call returned.
-        let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.gui.busy());
-        dropped().extend(busy);
-        drop(gone);
+        drop(inst);
     }
+}
+
+/// Lets go of this thread's waiting plugins until `budget` has passed, always at least one when
+/// one is ready, and returns how many of this thread's still wait. One whose own nested event
+/// loop is busy stays queued.
+pub(crate) fn release_dropped_within(budget: std::time::Duration) -> usize {
+    let here = std::thread::current().id();
+    let started = std::time::Instant::now();
+    loop {
+        let next = {
+            let mut waiting = dropped();
+            let ready = waiting.iter().position(|(made_on, inst)| *made_on == here && !inst.gui.busy());
+            ready.map(|i| waiting.remove(i).1)
+        };
+        let Some(inst) = next else { break };
+        drop(inst);
+        if started.elapsed() >= budget {
+            break;
+        }
+    }
+    dropped().iter().filter(|(made_on, _)| *made_on == here).count()
+}
+
+/// How many dropped instances wait for the calling thread.
+pub(crate) fn dropped_pending() -> usize {
+    let here = std::thread::current().id();
+    dropped().iter().filter(|(made_on, _)| *made_on == here).count()
 }
 
 impl Hosted {
     pub fn new(inst: Instance) -> Hosted {
-        Hosted { inst: ManuallyDrop::new(inst), made_on_main: super::gui::on_main_thread() }
+        Hosted { inst: ManuallyDrop::new(inst), made_on: std::thread::current().id() }
     }
 }
 
@@ -543,9 +576,11 @@ impl Drop for Hosted {
     fn drop(&mut self) {
         // SAFETY: taken once, here, and `self.inst` is not used again.
         let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
-        // (else it goes here and now)
-        if !super::gui::on_main_thread() && inst.gui.leave_for_main(self.made_on_main) {
-            dropped().push(inst);
+        // On the thread that made it, it goes here and now. On any other it waits for its own
+        // thread: another one is not legal for it, also one that happens to be the main thread.
+        if std::thread::current().id() != self.made_on {
+            inst.gui.leave_for_main();
+            dropped().push((self.made_on, inst));
         }
     }
 }

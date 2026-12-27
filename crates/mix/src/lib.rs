@@ -35,8 +35,8 @@
 //!   there), and hands them over with [`MixEngine::adopt`]; `sync` then moves the matching one
 //!   into its slot. A slot whose instance has not arrived yet passes audio through.
 //! - every instance `sync` replaces or removes (built-in or not) goes to a retired list instead of
-//!   being dropped; the host takes it with [`MixEngine::take_retired`] and drops it on the control
-//!   thread, so plugin destruction never runs on the audio thread either.
+//!   being dropped; the host takes it with [`MixEngine::take_retired`] and drops it away from the
+//!   audio thread, so plugin destruction never runs there either.
 //! - without external instances (the default: offline [`render_range`], bounces, tests) `sync`
 //!   creates third-party plugins itself, synchronously, restores their stored state before the
 //!   first `process`, and drops retired instances at the end of `sync`.

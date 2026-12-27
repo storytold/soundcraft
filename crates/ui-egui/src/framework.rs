@@ -177,6 +177,33 @@ pub(crate) fn command_overrides(changed: &crate::keymap::Rebinds, mac: bool) -> 
     })
 }
 
+pub(crate) fn plugin_teardown_busy() -> bool {
+    soundcraft_playback::teardown_pending() > 0 || soundcraft_engine::dropped_plugins_pending() > 0
+}
+
+/// The modal closing state while plugin teardown is spread over frames: the close is already
+/// decided, so there is nothing to answer and the window's controls stay behind the modal.
+pub(crate) fn show_teardown_close(app: &SoundApp, ctx: &egui::Context) {
+    if !app.teardown_close_pending {
+        return;
+    }
+    let closing = crate::localized_format!("Closing plugins…");
+    let modal_id = egui::Id::unique("closing_plugins");
+    egui::Modal::new(modal_id).show(ctx, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        ui.set_width(300.0);
+        ui.label(egui::RichText::new(closing.clone()).strong());
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(crate::localized_format!("SoundCraft closes when they are done."));
+        });
+    });
+    let _ = ctx.accesskit_node_builder(modal_id, |node| {
+        node.set_label(closing);
+        node.set_modal();
+    });
+}
+
 impl SoundApp {
     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
     /// gathered since the last frame and gives the coming passes the root values (theme and its mode, interface scale).
@@ -214,28 +241,57 @@ impl SoundApp {
         if let Some(catalog) = crate::palette::catalog(mac) {
             commands = commands.catalog(catalog);
         }
-        FrameInput::new(root).commands(commands).host(Arc::clone(&self.framework_host))
+        FrameInput::new(root)
+            .commands(commands)
+            .host(Arc::clone(&self.framework_host))
+            .app_modal(self.teardown_close_pending.then_some(egui::ViewportId::ROOT))
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
     /// asked for itself goes through. One during a pass is refused, and the take goes on. Otherwise unsaved changes hold
     /// the window open while Save Changes asks, and its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
+        // A close approved earlier was held only to spread plugin teardown over frames. Ask for
+        // it again once the teardown queues are empty (a held native close was canceled).
+        if self.teardown_close_pending {
+            if plugin_teardown_busy() {
+                ctx.request_repaint();
+            } else {
+                self.teardown_close_pending = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         embed::logic(ctx, || {
             if crate::bounce::defer_close(self) {
                 return CloseDecision::Hold;
             }
             if self.quit_requested {
-                return CloseDecision::Close;
+                return self.close_after_teardown();
             }
             if crate::menus::refuse_while_recording(self, "app.quit").is_some()
                 || crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({}))
             {
                 CloseDecision::Hold
             } else {
-                CloseDecision::Close
+                self.close_after_teardown()
             }
         });
+    }
+
+    /// Starts the player's teardown now, then lets the close go once its plugin instances are
+    /// through the hosts' per-frame release queues. Closing without the wait would make shutdown
+    /// drain the same queues in one unresponsive burst.
+    fn close_after_teardown(&mut self) -> CloseDecision {
+        self.set_player(None);
+        if plugin_teardown_busy() {
+            if !self.teardown_close_pending {
+                self.ui.say(crate::localized_format!("Closing plugins…"));
+            }
+            self.teardown_close_pending = true;
+            CloseDecision::Hold
+        } else {
+            CloseDecision::Close
+        }
     }
 
     /// The framework dialogs open on [`SoundApp::framework_dialogs`], once per pass after SoundCraft's own UI.

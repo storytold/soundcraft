@@ -101,11 +101,28 @@ pub fn register_plugin_ui_thread() {
     soundcraft_vst3_host::register_ui_thread();
 }
 
-/// Lets go of the third-party plugins that were dropped on another thread, such as that of an audio
-/// stream that ended late: they wait for the UI thread. Call it there, once per frame.
+/// Lets go of the third-party plugins that were dropped on another thread than the one that made
+/// them, such as that of an audio stream that ended late: they wait for their own thread. Call it
+/// there, once per frame.
 pub fn release_dropped_plugins() {
     soundcraft_clap_host::release_dropped();
     soundcraft_vst3_host::release_dropped();
+}
+
+/// Lets go of this thread's waiting third-party plugins within one frame's teardown `budget`,
+/// shared between the hosts, and returns how many of them still wait. Each host always releases
+/// one ready instance, so the queue makes progress even when individual destructors overrun the
+/// budget.
+pub fn release_dropped_plugins_within(budget: std::time::Duration) -> usize {
+    let started = std::time::Instant::now();
+    let clap = soundcraft_clap_host::release_dropped_within(budget);
+    let remaining = budget.saturating_sub(started.elapsed());
+    clap + soundcraft_vst3_host::release_dropped_within(remaining)
+}
+
+/// How many third-party plugin instances still wait for release on the calling thread.
+pub fn dropped_plugins_pending() -> usize {
+    soundcraft_clap_host::dropped_pending() + soundcraft_vst3_host::dropped_pending()
 }
 
 /// Shuts the third-party plugin hosts down, running the module exit of every plugin binary they

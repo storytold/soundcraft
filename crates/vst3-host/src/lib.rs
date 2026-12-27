@@ -219,6 +219,12 @@ mod api {
     pub fn release_dropped() {
         ffi::release_dropped(ffi::Release::Frame);
     }
+    pub fn release_dropped_within(budget: std::time::Duration) -> usize {
+        crate::ffi::release_dropped_within(budget)
+    }
+    pub fn dropped_pending() -> usize {
+        crate::ffi::dropped_pending()
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         ffi::release_dropped(ffi::Release::All);
@@ -307,6 +313,12 @@ mod api {
         false
     }
     pub fn release_dropped() {}
+    pub fn release_dropped_within(_budget: std::time::Duration) -> usize {
+        0
+    }
+    pub fn dropped_pending() -> usize {
+        0
+    }
     pub fn shutdown() {}
     pub fn component_state(state: &[u8]) -> &[u8] {
         state
@@ -498,12 +510,25 @@ pub fn shutdown() {
     api::shutdown()
 }
 
-/// Lets go of the plugins that were dropped: on another thread than the UI thread that made them (VST3 wants that done
-/// there), or on the UI thread since the call before last (their own windows may still have had messages on the way).
-/// Call it on the UI thread once per frame (a no-op elsewhere). Making a plugin there and [`shutdown`] do it too. A
-/// program that never calls it has no window, and there a plugin dropped on the UI thread goes at once.
+/// Lets go of the plugins that were dropped: on another thread than the one that made them (VST3
+/// terminates a plugin there), or before their own windows' messages were delivered. Call it on
+/// the creating thread now and then, on the UI thread once per frame in the app. Making a plugin
+/// there and [`shutdown`] do it too. A program that never calls it has no window, and there a
+/// plugin dropped on its creating thread goes at once.
 pub fn release_dropped() {
     api::release_dropped();
+}
+
+/// Like [`release_dropped`], but returns after `budget` (always releasing at least one waiting
+/// plugin when one is ready) and reports how many still wait. For per-frame teardown of many
+/// instances; instance creation and shutdown still drain the queue fully.
+pub fn release_dropped_within(budget: std::time::Duration) -> usize {
+    api::release_dropped_within(budget)
+}
+
+/// How many dropped plugin instances still wait for the calling thread.
+pub fn dropped_pending() -> usize {
+    api::dropped_pending()
 }
 
 /// The audio module classes in one `.vst3` bundle or file.

@@ -2037,6 +2037,95 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
     assert!(drop_returned(&returned, std::time::Duration::from_secs(5)));
 }
 
+/// Occupies the teardown thread until the test lets it go.
+#[cfg(not(target_arch = "wasm32"))]
+struct BlockedTeardown {
+    started: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for BlockedTeardown {
+    fn drop(&mut self) {
+        let _ = self.started.send(());
+        let _ = self.release.recv();
+    }
+}
+
+/// Reports when the instance itself is dropped.
+struct DropSpy {
+    plugin: Box<dyn Plugin>,
+    dropped: mpsc::Sender<()>,
+}
+
+impl Plugin for DropSpy {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.plugin.info()
+    }
+    fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
+        self.plugin.prepare(rate, block, channels);
+    }
+    fn reset(&mut self) {
+        self.plugin.reset();
+    }
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.plugin.set_param(id, value)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.plugin.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.plugin.process(io, frames);
+    }
+}
+
+impl Drop for DropSpy {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(());
+    }
+}
+
+/// The player handoff itself is quick even when an instance in the returned audio state is not:
+/// instance destruction continues on the teardown path, not in `drop_returned`'s caller.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_returned_audio_state_is_torn_down_off_the_calling_thread() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("clap:test.fake"));
+    let s = Arc::new(s);
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
+        heard: Default::default(),
+        audition: Default::default(),
+        preview: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let (dropped, dropped_rx) = mpsc::channel();
+    let plugin = Box::new(DropSpy { plugin: soundcraft_dsp::create("gain").unwrap(), dropped });
+    let mut st = AudioState::new(rx, shared, Arc::new(soundcraft_model::Session::default()), 48_000.0, channel().0);
+    tx.send(Cmd::Session(Arc::clone(&s), vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin }], None)).unwrap();
+    st.fill(&mut [0.0; 512], 2);
+    let (back, returned) = mpsc::channel();
+    back.send(st).unwrap();
+
+    let (started, started_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    teardown_later(BlockedTeardown { started, release: release_rx });
+    started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+
+    assert!(drop_returned(&returned, std::time::Duration::from_secs(5)));
+    assert!(dropped_rx.try_recv().is_err(), "the caller did not wait for the instance teardown");
+    release.send(()).unwrap();
+    dropped_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+}
+
 #[test]
 fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editors_still_go() {
     let shared = || {

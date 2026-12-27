@@ -622,17 +622,18 @@ pub(crate) struct ProcessInput<'a> {
     pub transport: Option<&'a Transport>,
 }
 
-/// The plugin's [`Instance`]. Dropped on another thread, it waits for the UI thread if it was made there or has its
-/// editor open there: VST3 terminates a plugin there, and what the plugin still has waiting there needs it alive.
-/// Otherwise it goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
-/// One dropped on the UI thread waits too, until its messages have been delivered.
+/// The plugin's [`Instance`]. VST3 terminates a plugin on the thread that made it (the UI thread in
+/// the app), so one dropped on any other thread waits for its own thread to come by
+/// ([`release_dropped`]). One dropped on its thread can wait too, until messages it posted to a
+/// window of its own have been delivered. An audio stream that ends late, say, lets go of its
+/// plugins on its own thread.
 pub(crate) struct Hosted {
     inst: ManuallyDrop<Instance>,
-    /// Made on the UI thread.
-    made_on_ui: bool,
+    /// The thread that made it, the only one that may terminate it.
+    made_on: std::thread::ThreadId,
 }
 
-/// The plugins let go of, until the UI thread terminates them ([`release_dropped`]).
+/// The plugins let go of, until their creating thread terminates them ([`release_dropped`]).
 static DROPPED: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
 
 /// The most plugins that wait at once, for when many bounces follow each other in one frame. More than one bounce of a
@@ -641,6 +642,8 @@ const MAX_WAITING: usize = 256;
 
 struct Dropped {
     inst: Instance,
+    /// The thread that made it, the only one that may terminate it.
+    made_on: std::thread::ThreadId,
     /// Dropped in this one of the UI thread's [`ROUNDS`] (0: before the first, so it goes the next time).
     round: u64,
 }
@@ -668,41 +671,79 @@ pub(crate) fn any_waiting(bundle: &Arc<Bundle>) -> bool {
     dropped().iter().any(|d| Arc::ptr_eq(&d.inst.bundle, bundle))
 }
 
-/// Terminates the plugins of `bundle` that were let go of, when this is the UI thread, to make room for a new one. The
-/// others keep waiting for their messages. Whether there were any.
+/// One let go of in this frame, before this call, has had no messages yet: only the second call after it is past
+/// them for sure.
+fn waits_for_messages(d: &Dropped, round: u64, which: Release) -> bool {
+    which != Release::All && d.round > 0 && round < d.round + 2
+}
+
+/// One ready plugin made on `here`, or `None`. One whose own nested event loop is busy stays queued.
+fn take_ready(here: std::thread::ThreadId, round: u64, which: Release) -> Option<Instance> {
+    let mut waiting = dropped();
+    let ready = waiting.iter().position(|d| d.made_on == here && !waits_for_messages(d, round, which) && !d.inst.editor.busy());
+    ready.map(|i| waiting.remove(i).inst)
+}
+
+/// Terminates the plugins of `bundle` that were let go of, when they were made on this thread, to make room for a new
+/// one. The others keep waiting for their messages. Whether there were any.
 pub(crate) fn release_waiting(bundle: &Arc<Bundle>) -> bool {
-    if !super::window::on_main_thread() {
-        return false;
-    }
-    let goes = |d: &Dropped| Arc::ptr_eq(&d.inst.bundle, bundle) && !d.inst.editor.busy();
+    let here = std::thread::current().id();
+    let goes = |d: &Dropped| d.made_on == here && Arc::ptr_eq(&d.inst.bundle, bundle) && !d.inst.editor.busy();
     // Not under the lock: a plugin may take its time.
     let all = std::mem::take(&mut *dropped());
     let (gone, wait): (Vec<_>, Vec<_>) = all.into_iter().partition(goes);
     dropped().extend(wait);
-    !gone.is_empty()
+    let any = !gone.is_empty();
+    drop(gone);
+    any
 }
 
-/// Terminates the plugins that were let go of and waited for the UI thread. UI thread only (no-op elsewhere).
-pub(crate) fn release_dropped(which: Release) {
-    if super::window::on_main_thread() {
-        if which == Release::Frame {
-            ROUNDS.fetch_add(1, Ordering::Relaxed);
-        }
-        let round = ROUNDS.load(Ordering::Relaxed);
-        // Not under the lock: a plugin may take its time.
-        let gone = std::mem::take(&mut *dropped());
-        // One let go of in this frame, before this call, has had no messages yet: only the second call after it is past
-        // them for sure. One whose own nested event loop got here goes the next time, once its call returned.
-        let waits = |d: &Dropped| (which != Release::All && d.round > 0 && round < d.round + 2) || d.inst.editor.busy();
-        let (wait, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(waits);
-        dropped().extend(wait);
-        drop(gone);
+/// Count one frame's message-delivery round. Only the registered UI thread delivers them.
+fn count_frame(which: Release) {
+    if which == Release::Frame && super::window::on_main_thread() {
+        ROUNDS.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Terminates the plugins that were let go of and waited for the calling thread. Their own thread
+/// only: another one is not legal for them, also one that happens to be the UI thread.
+pub(crate) fn release_dropped(which: Release) {
+    count_frame(which);
+    let here = std::thread::current().id();
+    let round = ROUNDS.load(Ordering::Relaxed);
+    // Not under the lock: a plugin may take its time.
+    while let Some(inst) = take_ready(here, round, which) {
+        drop(inst);
+    }
+}
+
+/// Lets go of this thread's waiting plugins until `budget` has passed, always at least one when
+/// one is ready, and returns how many of this thread's still wait. One whose own nested event
+/// loop is busy stays queued.
+pub(crate) fn release_dropped_within(budget: std::time::Duration) -> usize {
+    count_frame(Release::Frame);
+    let here = std::thread::current().id();
+    let round = ROUNDS.load(Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    // Not under the lock: a plugin may take its time.
+    while let Some(inst) = take_ready(here, round, Release::Frame) {
+        drop(inst);
+        if started.elapsed() >= budget {
+            break;
+        }
+    }
+    dropped_pending()
+}
+
+/// How many dropped instances wait for the calling thread.
+pub(crate) fn dropped_pending() -> usize {
+    let here = std::thread::current().id();
+    dropped().iter().filter(|d| d.made_on == here).count()
 }
 
 impl Hosted {
     pub fn new(inst: Instance) -> Hosted {
-        Hosted { inst: ManuallyDrop::new(inst), made_on_ui: super::window::on_main_thread() }
+        Hosted { inst: ManuallyDrop::new(inst), made_on: std::thread::current().id() }
     }
 }
 
@@ -725,16 +766,18 @@ impl Drop for Hosted {
         let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
         // Messages that a plugin posted to a window of its own are delivered between two frames. Those still on their way
         // to the copy a bounce just used would find it gone, and take the app down.
-        let here = super::window::on_main_thread();
+        let here = std::thread::current().id();
         let round = ROUNDS.load(Ordering::Relaxed);
-        let waits = !here || (round > 0 && !inst.editor.has_window());
+        let waits = here != self.made_on || (round > 0 && !inst.editor.has_window());
         // (else it goes here and now)
-        if waits && inst.editor.leave_for_main(self.made_on_ui) {
+        if waits {
+            inst.editor.leave_for_creator();
             let mut list = dropped();
-            list.push(Dropped { inst, round });
-            // The one that has waited longest goes now, as it did before any waited.
-            let over = here && round > 0 && list.len() > MAX_WAITING;
-            let oldest = over.then(|| list.iter().position(|d| d.round > 0 && !d.inst.editor.busy())).flatten().map(|i| list.remove(i));
+            list.push(Dropped { inst, made_on: self.made_on, round });
+            // The one that has waited longest goes now, as it did before any waited, but only when
+            // this is its creating thread: the cap never licenses termination on another one.
+            let over = here == self.made_on && round > 0 && list.len() > MAX_WAITING;
+            let oldest = over.then(|| list.iter().position(|d| d.made_on == here && !d.inst.editor.busy())).flatten().map(|i| list.remove(i).inst);
             // Not under the lock: a plugin may take its time.
             drop(list);
             drop(oldest);

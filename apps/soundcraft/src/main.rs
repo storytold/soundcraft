@@ -231,6 +231,13 @@ impl eframe::App for App {
         // returns: release the player's plugin instances and shut plugin hosting down here, and
         // start the helper of an update that waits for the app to close.
         self.0.set_player(None);
+        // The player hands instance destruction to the teardown thread. Shutdown may not unload
+        // plugin modules until those drops have reached the hosts' main-thread queues; normally the
+        // held close has already emptied them, so this only waits on a platform quit that bypassed it.
+        while soundcraft_playback::teardown_pending() != 0 {
+            soundcraft_engine::release_dropped_plugins();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         soundcraft_engine::shutdown_plugin_hosts();
         self.0.start_pending_update();
         // The binary's last step: on Nightly, finishing the session-health record. macOS ends the

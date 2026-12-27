@@ -1047,6 +1047,8 @@ pub struct SoundApp {
     /// The quit came over the control channel, where nobody is asked to save: unsaved work stays in its autosave.
     pub(crate) quit_keeps_work: bool,
     pub(crate) bounce_close_pending: bool,
+    /// A close was approved and its player teardown is finishing before the window goes.
+    pub(crate) teardown_close_pending: bool,
     /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
     pub(crate) bounce_close_decided: bool,
     /// Reset floating-window positions next frame (Window › Arrange).

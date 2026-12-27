@@ -164,6 +164,19 @@ fn a_plugin_dropped_on_another_thread_goes_on_this_one() {
         soundcraft_clap_host::release_dropped();
         gone_here();
     }
+    // A bounded release takes only some of a queue, so a session with many instances does not
+    // spend one UI turn destroying all of them.
+    soundcraft_clap_host::release_dropped();
+    let waiting: Vec<_> = (0..2).map(|_| soundcraft_clap_host::create(GAIN).expect("fixture")).collect();
+    for p in waiting {
+        std::thread::spawn(move || drop(p)).join().expect("no panic");
+    }
+    let first = soundcraft_clap_host::release_dropped_within(std::time::Duration::ZERO);
+    assert!(first > 0, "one ready instance at a time with no frame budget");
+    let second = soundcraft_clap_host::release_dropped_within(std::time::Duration::ZERO);
+    assert!(second < first, "the bounded release makes progress: {first} -> {second}");
+    soundcraft_clap_host::release_dropped();
+
     // The app's exit leaves none behind.
     drop_elsewhere(true);
     soundcraft_clap_host::shutdown();

@@ -69,6 +69,7 @@ fn main() {
     a_plugin_dropped_here_waits_for_its_messages(&gain);
     a_waiting_copy_makes_room_for_a_new_one(&gain);
     stems_do_not_keep_every_copy(&gain);
+    a_plugin_made_on_another_thread_is_destroyed_there(&gain);
     #[cfg(windows)]
     a_plugin_that_goes_leaves_no_message_behind(&gain, true);
     // Stays last: it shuts the host down, and no plugin starts after that.
@@ -116,6 +117,20 @@ fn a_plugin_that_goes_leaves_no_message_behind(gain: &str, frames: bool) {
 fn a_plugin_dropped_on_another_thread_goes_on_this_one(gain: &str) {
     use soundcraft_dsp::Plugin as _;
     let end = |calls: Vec<String>| calls.iter().any(|c| c == "setActive(false)");
+
+    // A bounded release takes only some of a queue, so a session with many instances does not
+    // spend one UI turn terminating all of them.
+    soundcraft_vst3_host::release_dropped();
+    let waiting: Vec<_> = (0..2).map(|_| soundcraft_vst3_host::instantiate_plugin(gain).expect("instantiate")).collect();
+    for p in waiting {
+        std::thread::spawn(move || drop(p)).join().expect("no panic");
+    }
+    let first = soundcraft_vst3_host::release_dropped_within(std::time::Duration::ZERO);
+    assert!(first > 0, "one ready instance at a time with no frame budget");
+    let second = soundcraft_vst3_host::release_dropped_within(std::time::Duration::ZERO);
+    assert!(second < first, "the bounded release makes progress: {first} -> {second}");
+    soundcraft_vst3_host::release_dropped();
+
     for at_exit in [false, true] {
         let mut p = soundcraft_vst3_host::instantiate_plugin(gain).expect("instantiate");
         p.prepare(48_000.0, 64, 2);
@@ -196,6 +211,36 @@ fn stems_do_not_keep_every_copy(gain: &str) {
     assert!(ended > 0, "{made} copies wait in one frame");
     soundcraft_vst3_host::release_dropped();
     soundcraft_vst3_host::release_dropped();
+}
+
+/// A copy made off the UI thread is tied to that creating thread too. The UI thread's rounds
+/// still say when its messages are past; only its own thread may then terminate it.
+fn a_plugin_made_on_another_thread_is_destroyed_there(gain: &str) {
+    use soundcraft_dsp::Plugin as _;
+    // Be past the first round even when this harness's order changes.
+    soundcraft_vst3_host::release_dropped();
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let (pump_tx, pump_rx) = std::sync::mpsc::channel();
+    let ended = std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            let mut p = soundcraft_vst3_host::instantiate_plugin(gain).expect("instantiate");
+            p.prepare(48_000.0, 64, 2);
+            common::take_fixture_calls();
+            drop(p);
+            soundcraft_vst3_host::release_dropped();
+            let early = common::take_fixture_calls().iter().any(|c| c == "setActive(false)");
+            waiting_tx.send(early).expect("report");
+            pump_rx.recv().expect("pump signal");
+            soundcraft_vst3_host::release_dropped();
+            common::take_fixture_calls().iter().any(|c| c == "setActive(false)")
+        });
+        assert!(!waiting_rx.recv().expect("worker report"), "the message rounds still govern when it ends");
+        soundcraft_vst3_host::release_dropped();
+        soundcraft_vst3_host::release_dropped();
+        pump_tx.send(()).expect("pump signal");
+        worker.join().expect("no panic")
+    });
+    assert!(ended, "destroyed on its creating thread");
 }
 
 /// The view's size is probed without a window, and a resize is negotiated with the view.

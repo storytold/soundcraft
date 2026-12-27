@@ -185,6 +185,12 @@ mod api {
     pub fn release_dropped() {
         crate::ffi::release_dropped();
     }
+    pub fn release_dropped_within(budget: std::time::Duration) -> usize {
+        crate::ffi::release_dropped_within(budget)
+    }
+    pub fn dropped_pending() -> usize {
+        crate::ffi::dropped_pending()
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         crate::ffi::release_dropped();
@@ -266,6 +272,12 @@ mod api {
         false
     }
     pub fn release_dropped() {}
+    pub fn release_dropped_within(_budget: std::time::Duration) -> usize {
+        0
+    }
+    pub fn dropped_pending() -> usize {
+        0
+    }
     pub fn shutdown() {}
 }
 
@@ -468,11 +480,23 @@ pub fn shutdown() {
     api::shutdown();
 }
 
-/// Lets go of the plugins that were dropped on another thread than the main thread that made them:
-/// CLAP wants that done there, so they wait for this. Call it on the main thread now and then (a
-/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+/// Lets go of the plugins that were dropped on another thread than the one that made them: CLAP
+/// destroys a plugin on its creating thread (the main thread in the app), so they wait for this.
+/// Call it on that thread now and then; making a plugin there and [`shutdown`] do it too.
 pub fn release_dropped() {
     api::release_dropped();
+}
+
+/// Like [`release_dropped`], but returns after `budget` (always releasing at least one waiting
+/// plugin when one is ready) and reports how many still wait. For per-frame teardown of many
+/// instances; instance creation and shutdown still drain the queue fully.
+pub fn release_dropped_within(budget: std::time::Duration) -> usize {
+    api::release_dropped_within(budget)
+}
+
+/// How many dropped plugin instances still wait for the calling thread.
+pub fn dropped_pending() -> usize {
+    api::dropped_pending()
 }
 
 /// Whether this thread may ask a CLAP plugin to turn text into a value. The plugin's parser is

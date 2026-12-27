@@ -1395,6 +1395,7 @@ fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<cr
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
+    crate::framework::show_teardown_close(app, ctx);
     crate::bounce::show(app, ctx);
     crate::import::show(app, ctx);
     // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.

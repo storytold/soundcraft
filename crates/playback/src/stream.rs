@@ -53,8 +53,11 @@ impl ReturnedOnDrop {
 impl Drop for ReturnedOnDrop {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            // With the player already gone (nothing can be open any more) it drops here.
-            let _ = self.back.send(state);
+            // With the player already gone (nothing can be open any more) it still does not drop
+            // on the stream's thread.
+            if let Err(e) = self.back.send(state) {
+                crate::teardown_later(e.0);
+            }
         }
     }
 }

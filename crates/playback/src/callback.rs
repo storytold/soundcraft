@@ -9,7 +9,7 @@ use soundcraft_dsp::ParamAdmission;
 use soundcraft_dsp::offline::LiveKernel;
 use soundcraft_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
 use soundcraft_model::{ChannelFormat, TrackKind, TrackPlugins};
-use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 
 /// How the audio output is doing, for the UI.
 #[derive(Default)]
@@ -216,6 +216,23 @@ impl Publication {
             mix,
             meters,
         }
+    }
+
+    /// Takes the instances this slot owns outside its reusable clip-effect parts: prepared ones,
+    /// retired ones, and those of a whole replaced engine. They are the destructors control cannot
+    /// afford; sessions, buffers and reusable room keep their prompt, deterministic release here.
+    fn take_plugins(&mut self) -> Vec<Box<dyn Plugin>> {
+        let mut out: Vec<Box<dyn Plugin>> = self.instances.drain(..).map(|p| p.plugin).collect();
+        if let Some(mix) = &mut self.old_mix {
+            out.extend(mix.drain_plugins());
+        }
+        out.append(&mut self.retired);
+        out.append(&mut self.synced_retired);
+        out.append(&mut self.left_retired);
+        if let Some(mix) = &mut self.mix {
+            out.extend(mix.drain_plugins());
+        }
+        out
     }
 }
 
@@ -2246,13 +2263,16 @@ impl Side {
         gone
     }
 
-    /// Drops retired instances (closing their editors first, inside the plugin's drop) and
-    /// replaced session snapshots.
+    /// Hands retired instances to the teardown thread; hosted ones then finish on the main
+    /// thread a few at a time. Publications and replaced session snapshots still drop here: their
+    /// prompt release is how control reclaims superseded memory.
     pub(crate) fn collect_garbage(&mut self) {
         while let Ok(g) = self.garbage.try_recv() {
-            for p in g {
+            for p in &g {
                 log::debug!("plugin instance released: {}", p.info().name);
-                drop(p);
+            }
+            if !g.is_empty() {
+                crate::teardown_later(g);
             }
         }
         #[cfg(test)]
@@ -2260,10 +2280,32 @@ impl Side {
             rx.try_iter().for_each(drop);
         }
         // The control thread is the final strong owner. It does not release a slot
-        // merely because the callback has marked completion while still holding it.
-        self.publications.retain(|p| Arc::strong_count(p) != 1);
+        // merely because the callback has marked completion while still holding it. Plugin
+        // destructors go to teardown; the stripped slot and its snapshots drop here.
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.publications).into_iter().partition(|p| Arc::strong_count(p) == 1);
+        self.publications = kept;
+        for slot in gone {
+            let plugins = slot.lock().unwrap_or_else(PoisonError::into_inner).take_plugins();
+            if !plugins.is_empty() {
+                crate::teardown_later(plugins);
+            }
+            drop(slot);
+        }
         self.inputs.retain(|r| Arc::strong_count(r) != 1);
         self.feeds.retain(|f| Arc::strong_count(f) != 1);
+    }
+
+    /// Takes the instances still owned here once the audio state has come back for good: retired
+    /// ones, and prepared ones their publication never reached. The audio state owns the live ones.
+    pub(crate) fn take_plugin_teardown(&mut self) -> Vec<Box<dyn Plugin>> {
+        let mut out = Vec::new();
+        while let Ok(mut g) = self.garbage.try_recv() {
+            out.append(&mut g);
+        }
+        for slot in &self.publications {
+            out.extend(slot.lock().unwrap_or_else(PoisonError::into_inner).take_plugins());
+        }
+        out
     }
 
     pub(crate) fn send_input(&mut self, tx: &Sender<Cmd>, ring: Arc<record::InputRing>, direct: bool) {

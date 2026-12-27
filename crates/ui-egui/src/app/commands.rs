@@ -471,6 +471,11 @@ impl SoundApp {
 
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        if self.teardown_close_pending && id != "app.quit" {
+            let why = crate::localized_format!("SoundCraft is closing");
+            self.ui.say(why.clone());
+            return Err(why);
+        }
         // Every direct control command takes this path. Do not let one adopt media or open
         // another writer onto the reserved destination while the modal's worker is publishing.
         // Releasing a sounding MIDI note is not a document edit or a file write. A timed

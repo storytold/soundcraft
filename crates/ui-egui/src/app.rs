@@ -205,6 +205,7 @@ impl SoundApp {
             take_at_quit: false,
             quit_keeps_work: false,
             bounce_close_pending: false,
+            teardown_close_pending: false,
             bounce_close_decided: false,
             arrange_request: false,
             write_start: 0,
@@ -421,6 +422,9 @@ impl SoundApp {
         crate::plugin_browser::follow_scan(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
+        if crate::framework::plugin_teardown_busy() {
+            ctx.request_repaint();
+        }
         self.watch_plugin_windows();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
         // polling are per host frame.

@@ -6,8 +6,9 @@ impl SoundApp {
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.editor_poll_due = true;
         // Here rather than in the player: the one that let go of them may be gone itself. Not with the editor polls, which
-        // a command can ask for in the middle of a frame: this counts the frames.
-        soundcraft_engine::release_dropped_plugins();
+        // a command can ask for in the middle of a frame: this counts the frames. Keep one frame's share bounded:
+        // closing a large session can queue hundreds of instances.
+        soundcraft_engine::release_dropped_plugins_within(std::time::Duration::from_millis(4));
         self.note_host_geometry(ctx, raw);
         // Expire before injecting: a gesture that can no longer reach a UI pass must not put one
         // last copy of its events into this pass after its request was already canceled.

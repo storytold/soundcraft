@@ -15,9 +15,9 @@
 //! Plugins and threads: hosted third-party plugins (CLAP/VST3) are created, given their stored
 //! state and prepared on the thread that calls [`Player::update_session`] (the UI thread), and
 //! travel to the audio thread together with the session snapshot that needs them; the mix
-//! engine adopts them (see `soundcraft_mix`'s crate docs). Instances the engine retires, and the
-//! session snapshots the callback replaces, are retained in control-owned publications and dropped on the UI
-//! thread ([`Player::idle`]). Plugin editors are driven, and plugin states for saving read
+//! engine adopts them (see `soundcraft_mix`'s crate docs). Instances the engine retires go to the
+//! teardown thread when control collects them ([`Player::idle`]); hosted instances then finish on
+//! the UI thread a few at a time. Plugin editors are driven, and plugin states for saving read
 //! ([`Player::capture_states`]), on the UI thread
 //! through handles taken from each instance before it leaves ([`Player::open_editor`]).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -106,6 +106,94 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const BLOCK: usize = 512;
+
+/// What the teardown thread is still dropping. The hosts count what has reached their own
+/// main-thread queues; this counts only the handoff before that.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn teardown_pending() -> usize {
+    teardown().as_ref().map_or(0, |(_, pending)| pending.load(Ordering::Acquire))
+}
+
+/// One piece of teardown work. Its count ends when its value is gone.
+#[cfg(not(target_arch = "wasm32"))]
+struct Work {
+    value: Option<Box<dyn Send>>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Work {
+    /// The count ends with the value wherever the queued work is dropped (the worker, or the
+    /// channel itself after a panicking worker): a waiter never counts work nobody still owns.
+    fn drop(&mut self) {
+        struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _done = Done(&self.pending);
+        drop(self.value.take());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn teardown() -> &'static Option<(mpsc::Sender<Work>, Arc<std::sync::atomic::AtomicUsize>)> {
+    static TEARDOWN: std::sync::LazyLock<Option<(mpsc::Sender<Work>, Arc<std::sync::atomic::AtomicUsize>)>> = std::sync::LazyLock::new(|| {
+        let (tx, rx) = mpsc::channel::<Work>();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::Builder::new()
+            .name("soundcraft-teardown".into())
+            .spawn(move || {
+                while let Ok(work) = rx.recv() {
+                    drop(work);
+                }
+            })
+            .map(|_| (tx, pending))
+            .map_err(|e| log::warn!("plugin teardown thread did not start: {e}"))
+            .ok()
+    });
+    &TEARDOWN
+}
+
+/// Drops `value` on the teardown thread. Hosted plugin instances in it then wait in their host's
+/// main-thread release queue instead of being destroyed here all at once.
+#[cfg(not(target_arch = "wasm32"))]
+fn teardown_later<T: Send + 'static>(value: T) {
+    if let Some((tx, pending)) = teardown() {
+        pending.fetch_add(1, Ordering::AcqRel);
+        let work = Work { value: Some(Box::new(value)), pending: Arc::clone(pending) };
+        match tx.send(work) {
+            Ok(()) => return,
+            Err(e) => {
+                drop(e.0);
+                return;
+            }
+        }
+    }
+    drop(value);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn teardown_pending() -> usize {
+    0
+}
+
+#[cfg(target_arch = "wasm32")]
+fn teardown_later<T>(value: T) {
+    drop(value);
+}
+
+/// Drops the plugins of a returned audio state on the teardown thread and the state itself here:
+/// the instances are the destructors that scale with a large session, while the empty engine and
+/// its snapshot keep their prompt, deterministic release.
+fn teardown_state(mut state: AudioState) {
+    let plugins = state.mix.drain_plugins();
+    if !plugins.is_empty() {
+        teardown_later(plugins);
+    }
+    drop(state);
+}
 
 /// The legacy fixtures drive direct commands; production reserves a return slot per publication.
 #[cfg(test)]
@@ -1012,8 +1100,8 @@ impl Player {
         self.tx.flush();
     }
 
-    /// Per-UI-frame housekeeping: drops retired instances and services hosted plugins and their
-    /// editors (a hosted plugin's new latency is found here, a CLAP plugin's after a restart). Returns
+    /// Per-UI-frame housekeeping: hands retired instances to teardown and services hosted plugins
+    /// and their editors (a hosted plugin's new latency is found here, a CLAP plugin's after a restart). Returns
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {
         self.send_waiting();
@@ -1704,12 +1792,13 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
 /// How long a dropped player waits for its stream to hand the audio state back.
 const RETURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Waits up to `timeout` for the audio state a stream hands back and drops it on this thread.
-/// False if it did not come in time (a stream that never had one is disconnected: true).
+/// Waits up to `timeout` for the audio state a stream hands back and starts its plugin teardown
+/// off this thread. False if it did not come in time (a stream that never had one is disconnected:
+/// true).
 fn drop_returned(returned: &Receiver<AudioState>, timeout: std::time::Duration) -> bool {
     match returned.recv_timeout(timeout) {
         Ok(state) => {
-            drop(state);
+            teardown_state(state);
             true
         }
         Err(RecvTimeoutError::Disconnected) => true,
@@ -1720,8 +1809,9 @@ fn drop_returned(returned: &Receiver<AudioState>, timeout: std::time::Duration) 
 impl Drop for Player {
     /// The stream's callback owns the audio state, and with it the plugin instances. Close the
     /// editors first, on the thread dropping the player (the UI thread), then stop the stream and
-    /// drop here the state it hands back, rather than on cpal's thread. A state handed back
-    /// earlier (the device went away) has waited here until now, with its editors still usable.
+    /// hand the state it returns to the teardown thread, rather than dropping the plugin instances
+    /// here or on cpal's thread. A state handed back earlier (the device went away) has waited here
+    /// until now, with its editors still usable.
     fn drop(&mut self) {
         self.close_editors();
         // Its thread ends by itself, once it sees this.
@@ -1735,14 +1825,28 @@ impl Drop for Player {
             had_output = true;
         }
         // A state that came back earlier (the device went away) needs no waiting for.
-        let came_back = self.held.get_mut().unwrap_or_else(PoisonError::into_inner).take().is_some();
+        let came_back = if let Some(state) = self.held.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
+            teardown_state(state);
+            true
+        } else {
+            false
+        };
         // cpal may release the callback a moment after the stream is dropped, on another thread
         // (CoreAudio's device monitors briefly hold the stream): wait for it, so the receiver is
         // still here. The wasm player renders on this thread and cannot block.
-        if had_output && !came_back && cfg!(not(target_arch = "wasm32")) && !drop_returned(&self.returned, RETURN_TIMEOUT) {
+        let back = came_back || cfg!(target_arch = "wasm32") || !had_output || drop_returned(&self.returned, RETURN_TIMEOUT);
+        if !back {
             log::warn!("audio state not handed back in time; its plugins are released once it is");
         }
-        self.returned.try_iter().for_each(drop);
+        self.returned.try_iter().for_each(teardown_state);
+        if back {
+            // With rendering over, prepared and retired instances still owned through publications
+            // will never be adopted. They join the same teardown instead of going with `side` here.
+            let plugins = self.side().take_plugin_teardown();
+            if !plugins.is_empty() {
+                teardown_later(plugins);
+            }
+        }
     }
 }
 

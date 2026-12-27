@@ -552,19 +552,15 @@ impl GuiLink {
         (ok && value.is_finite()).then_some(value)
     }
 
-    /// The instance was dropped on another thread. Whether it must wait for the main thread to be
-    /// destroyed: it was made there, or has its GUI there. If so, its handles find it gone from now on.
-    pub(super) fn leave_for_main(&self, made_on_main: bool) -> bool {
+    /// The instance was dropped on a thread other than the one that made it: it waits for its own
+    /// thread to be destroyed, and its handles find it gone from now on.
+    pub(super) fn leave_for_main(&self) {
         let mut g = self.lock();
-        let wait = made_on_main || g.created;
-        if wait {
-            g.alive = false;
-            g.closing = g.created;
-            if let Some(s) = &g.sizer {
-                s.revoke();
-            }
+        g.alive = false;
+        g.closing = g.created;
+        if let Some(s) = &g.sizer {
+            s.revoke();
         }
-        wait
     }
 
     /// Whether a call into the plugin is still going, so it can't be destroyed yet: this thread negotiates
@@ -805,8 +801,8 @@ mod tests {
         ADJUSTS.fetch_add(1, Ordering::Relaxed);
         if let Some(link) = LET_GO.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let other = Arc::clone(&link);
-            let waits = std::thread::spawn(move || other.leave_for_main(true)).join();
-            assert!(waits.is_ok_and(|w| w) && link.busy(), "it can't be destroyed in here");
+            let left = std::thread::spawn(move || other.leave_for_main()).join();
+            assert!(left.is_ok() && link.busy(), "it can't be destroyed in here");
         }
         true
     }

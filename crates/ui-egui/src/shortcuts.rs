@@ -277,6 +277,9 @@ pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
 /// A press that depends on where the piano roll is waits for [`run_after_panels`], in the main window's pass only: a
 /// pass of another viewport (the separate Video window) runs its presses at once, and leaves the main window's waiting.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.teardown_close_pending {
+        return;
+    }
     crate::keymap::sync(&app.ui.shortcuts);
     let root = ctx.viewport_id() == egui::ViewportId::ROOT;
     // Left by a pass that ended before its panels: too old to run. Another viewport's pass runs in between and
