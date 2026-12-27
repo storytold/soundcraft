@@ -1673,6 +1673,11 @@ mod audio_health_tests {
         app.run("media.configure", json!({"enabled": true, "folders": []})).unwrap();
         let enabled = message(&mut app);
         assert!(!enabled.contains("Enable Media Catalog") && enabled.contains("Scan Media Folders"), "{enabled}");
+        app.run("ui.set", json!({"media_catalog": {"enabled": false, "folders": []}})).unwrap();
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+        app.run("ui.set", json!({"media_catalog": {"enabled": true, "folders": []}})).unwrap();
+        let enabled = message(&mut app);
+        assert!(!enabled.contains("Enable Media Catalog") && enabled.contains("Scan Media Folders"), "{enabled}");
         app.run("media.configure", json!({"enabled": false, "folders": []})).unwrap();
         assert!(message(&mut app).contains("Enable Media Catalog"));
     }

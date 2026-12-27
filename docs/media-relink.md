@@ -10,18 +10,23 @@ using the session reader. A saved file digest must match. Without one, another
 take of the same duration and format can pass these checks. Confirm carefully.
 Matching missing sources with the same stored path, format dimensions and digest
 share the new link. Clips and their source offsets are unchanged. For recordings
-with an embedded Media Folder identity, use the Media Catalog instead. Open
-Preferences, turn on **Enable Media Catalog** if it is off, and make sure the
-folder containing the recording is listed under **Media Folders**. Apply the
-settings, reconnect the drive if needed, then use **Scan Media Folders** in the
-Clips panel's Linked Media section. Restoring and reopening alone cannot resolve
-an unverified MXF recording while the Media Catalog is off. For automation,
+with an embedded Media Folder identity, use the Media Catalog instead. Reconnect
+the recording drive if needed, then open Preferences. Turn on **Enable Media
+Catalog** if it is off, and make sure the folder containing the recording is
+listed under **Media Folders**. Apply the
+settings, then use **Scan Media Folders** in the Clips panel's Linked Media
+section. If the recording has no saved channels or a zero saved length at the
+session rate, reimport it and replace the clip rather than scanning. Restoring
+and reopening alone cannot resolve an unverified MXF recording while the Media
+Catalog is off. For automation,
 use `media.configure` with `enabled: true` and the intended Media Folders
 (full paths, retaining any other settings you need), then `media.refresh`.
 
 Manual relinking and Media Folder scanning are not available in the web build.
-If the original file can be restored at its stored location, reopen the session
-after restoring it. Otherwise, reimport the recording and replace the clip.
+In the browser, reimport the recording and replace the clip; restoring a file
+at its former disk location does not resolve missing audio in the web bundle.
+On desktop, restoring the original file and reopening the session may recover
+a missing external source; otherwise reimport it and replace the clip.
 If a clip has lost its source metadata, reimport the recording and replace the
 clip; neither relinking nor restoring the original file alone will repair that
 missing metadata.
