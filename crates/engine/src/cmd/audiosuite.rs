@@ -1,13 +1,15 @@
 //! AudioSuite-style offline processing of selected clips.
 use super::{CommandSpec, bad, clip_ids_param, has_selection, range_param, str_param, tracks_param};
-use soundcraft_time::Range;
+use soundcraft_time::{Range, Samples};
 
 use crate::{Engine, Result, cmd};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
+use soundcraft_dsp::Transport;
 use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampSelection};
+#[cfg(test)]
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, TrackKind};
+use soundcraft_model::{Clip, ClipContent, Session, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -103,6 +105,10 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         if !clip.is_audio() {
             continue;
         }
+        // A generator doesn't use the clip's audio.
+        if !soundcraft_dsp::is_generator(&name) {
+            crate::io::refuse_missing_clip(e.session(), "audiosuite.process", clip)?;
+        }
         let channels = e.session().track(track).map_or(1, |t| t.channels()).max(1);
         crate::io::refuse_longer(e.session(), "audiosuite.process", &clip.name, "process", clip.length, most.min(crate::io::render_limit(channels)))?;
         let frames = (clip.length.max(0) as f64 * grows).ceil() as usize;
@@ -110,25 +116,36 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             .checked_sub(frames.saturating_mul(channels))
             .ok_or_else(|| bad("audiosuite.process", "too much audio to process in one command"))?;
     }
+    // Invert and Duplicate are phase/copy operations. The clip's gain stays a clip gain, the same
+    // way its fades stay editable. Other processes bake it into a new file at unity gain.
+    let keeps_gain = matches!(name.as_str(), "invert" | "duplicate");
     let mut done = 0;
     for id in ids {
         let Some((track, clip)) = e.session().find_clip(id).map(|(t, c)| (t, c.clone())) else { continue };
         if !clip.is_audio() {
             continue;
         }
-        let mut audio = soundcraft_mix::render_clips(e.session(), track, clip.range());
-        // Render without the clip's own fades: re-render a copy without fades so they stay editable.
+        // Render a copy without the clip's fades so they stay editable, and not muted: a muted
+        // clip stays muted, but its audio must not become silence.
         let mut tmp = e.session().clone();
         if let Some(c) = tmp.find_clip_mut(id) {
+            c.muted = false;
             c.fade_in = Default::default();
             c.fade_out = Default::default();
-            c.gain_db = 0.0;
-            c.gain_env.clear();
+            if keeps_gain {
+                c.gain_db = 0.0;
+                c.gain_env.clear();
+            }
         }
-        if let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) {
+        // The clip keeps its effects as well, so they must not be in its new audio too.
+        tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
+        let render_session = if let Some(pl) = tmp.track_mut(track).and_then(|t| t.playlist_mut()) {
             pl.clips.retain(|c| c.id == id);
-            audio = soundcraft_mix::render_clips(&tmp, track, clip.range());
-        }
+            &tmp
+        } else {
+            e.session()
+        };
+        let mut audio = crate::io::render_track_checked(render_session, track, clip.range(), &clip.name, soundcraft_mix::render_clips)?;
         let srf = sr.as_f64() as f32;
         let out: Vec<Vec<f32>> = match name.as_str() {
             "normalize" => {
@@ -153,7 +170,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             "varispeed" => soundcraft_dsp::offline::resample(&audio, sr.hz(), to),
             "speed_ramp" => soundcraft_dsp::offline::speed_ramp(&audio, change, selection, fades),
             plugin => {
-                apply(plugin, &params, &mut audio, srf)?;
+                apply(plugin, &params, &mut audio, srf, &tempo_at(e.session(), clip.start))?;
                 audio
             }
         };
@@ -163,8 +180,9 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
         let new_name = format!("{}-{}", clip.name, short(&name));
+        let folder = crate::io::RenderFolder::for_session(e);
         let s = e.session_mut();
-        let src = crate::io::add_source(s, &new_name, buf, None, FileFormat::Wav);
+        let src = crate::io::add_rendered(s, folder.as_ref(), &new_name, buf);
         let mut nc: Clip = clip.clone();
         nc.name = new_name;
         nc.content = ClipContent::Audio { source: src, offset: 0 };
@@ -172,9 +190,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.clamp_fades();
         // The render already has the clip's stretch applied; keeping it would stretch the new file again.
         nc.stretch = 1.0;
-        // Invert and Duplicate are phase/copy operations. The clip's gain stays a clip gain,
-        // the same way its fades stay editable. Other processes bake a new file at unity gain.
-        if !matches!(name.as_str(), "invert" | "duplicate") {
+        if !keeps_gain {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
@@ -208,9 +224,10 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
         let frames = usize::try_from(r.len()).unwrap_or(0).min(crate::io::render_limit(channels));
         let clip_name = format!("{}-{}", t.name, short(name));
         let mut audio = vec![vec![0.0; frames]; channels];
-        apply(name, params, &mut audio, sr.as_f64() as f32)?;
+        apply(name, params, &mut audio, sr.as_f64() as f32, &tempo_at(e.session(), r.start))?;
+        let folder = crate::io::RenderFolder::for_session(e);
         let s = e.session_mut();
-        let src = crate::io::add_source(s, &clip_name, AudioBuffer { sample_rate: sr.hz(), channels: audio }, None, FileFormat::Wav);
+        let src = crate::io::add_rendered(s, folder.as_ref(), &clip_name, AudioBuffer { sample_rate: sr.hz(), channels: audio });
         let id = s.new_clip_id();
         crate::edit::place_clip(s, track, Clip::audio(id, &clip_name, src, 0, r.start, i64::try_from(frames).unwrap_or(0)));
         clips.push(id.0);
@@ -221,13 +238,23 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
     Ok(json!({"processed": clips.len(), "process": name, "clips": clips}))
 }
 
-/// Run plugin `id` with `params` over `audio`, in place.
-fn apply(id: &str, params: &[(String, f32)], audio: &mut [Vec<f32>], srf: f32) -> Result<()> {
+/// The song's tempo and meter at `at`, for a process that follows them. A tempo change inside the
+/// clip isn't followed.
+fn tempo_at(s: &Session, at: Samples) -> Transport {
+    // To the nearest tick: a clip on the bar of a change starts on a whole sample, which can be just before the bar.
+    let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
+    let meter = s.tempo.meter_at_tick(tick);
+    Transport { tempo: s.tempo.tempo_at_tick(tick), numerator: meter.numerator, denominator: meter.denominator, ..Transport::default() }
+}
+
+/// Run plugin `id` with `params` over `audio`, in place, at the tempo in `transport`.
+fn apply(id: &str, params: &[(String, f32)], audio: &mut [Vec<f32>], srf: f32, transport: &Transport) -> Result<()> {
     let Some(mut pl) = soundcraft_dsp::create(id) else { return Err(bad("audiosuite.process", format!("cannot create `{id}`"))) };
     pl.prepare(srf, 1024, audio.len().max(1));
     for (k, v) in params {
         pl.set_param(k, *v);
     }
+    pl.set_transport(transport);
     soundcraft_dsp::offline::apply_plugin(audio, pl.as_mut(), srf);
     Ok(())
 }
@@ -241,7 +268,7 @@ fn short(n: &str) -> String {
 mod tests {
     use super::*;
     use craft_audio::AudioBuffer;
-    use soundcraft_model::{ChannelFormat, Session, TrackKind};
+    use soundcraft_model::{ChannelFormat, TrackKind};
 
     fn gained_clip() -> (crate::Engine, soundcraft_model::ClipId) {
         let mut s = Session::default();
@@ -258,7 +285,22 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_on_the_bar_of_a_change_takes_the_new_tempo_and_meter() {
+        let mut s = Session::default();
+        let bar = 4 * soundcraft_time::TICKS_PER_QUARTER;
+        s.tempo.set_tempo(0, 130.0).unwrap();
+        s.tempo.set_tempo(bar, 95.0).unwrap();
+        s.tempo.set_meter(bar, 3, 4).unwrap();
+        let at = s.tempo.tick_to_samples(bar, s.sample_rate);
+        let now = tempo_at(&s, at);
+        assert_eq!((now.tempo, now.numerator, now.denominator), (95.0, 3, 4));
+        let before = tempo_at(&s, at - 480);
+        assert_eq!((before.tempo, before.numerator, before.denominator), (130.0, 4, 4));
+    }
+
+    #[test]
     fn hosted_plugin_ids_are_refused_with_the_reason() {
+        crate::cmd::clap::leave_out_system_plugin_folders();
         let (mut e, id) = gained_clip();
         for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:dely:appl"] {
             let err = e.execute("audiosuite.process", &json!({"process": plugin, "clips": [id.0]})).unwrap_err().to_string();
@@ -285,6 +327,24 @@ mod tests {
         assert_eq!(c.gain_env, vec![(0, 0.0), (32, -12.0)]);
         let sample = e.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0];
         assert!((sample - 0.5).abs() < 1e-3, "duplicate keeps the file level and the clip gain, got {sample}");
+    }
+
+    /// Each of these leaves a constant signal as it is, so the clip must sound as before.
+    #[test]
+    fn other_processes_put_the_clip_gain_into_the_audio() {
+        for (process, params) in
+            [("gain", json!({"db": 0.0})), ("time_stretch", json!({"ratio": 1.0})), ("varispeed", json!({"speed": 1.0})), ("eq_7band", json!({}))]
+        {
+            let (mut e, id) = gained_clip();
+            let heard = |e: &crate::Engine| soundcraft_mix::render_clips(e.session(), e.session().tracks[0].id, Range::new(0, 64)).remove(0);
+            let before = heard(&e);
+            assert!(before[0] < 0.3 && before[40] < 0.1, "the gain and its envelope are heard: {} {}", before[0], before[40]);
+            e.execute("audiosuite.process", &json!({"process": process, "params": params, "clips": [id.0]})).unwrap();
+            let c = &e.session().tracks[0].clips()[0];
+            assert_eq!((c.gain_db, c.gain_env.len()), (0.0, 0), "{process}: it is in the audio, not in the clip too");
+            let diff = heard(&e).iter().zip(&before).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(diff < 1e-3, "{process} changed the level by {diff}");
+        }
     }
 
     #[test]
@@ -399,6 +459,29 @@ mod tests {
         let c = e.session().tracks[0].clips()[0].clone();
         assert!(c.length <= 64 * 4 + 64, "stretched once, not compounded: {}", c.length);
         assert_eq!(e.session().sources.len(), 2, "one new source, not one per listing");
+    }
+
+    #[test]
+    fn a_process_that_follows_the_song_renders_what_the_insert_plays() {
+        for (link, tempo, beats) in [(1, 90.0, 4), (1, 150.0, 3), (0, 90.0, 3)] {
+            let mut s = Session::default();
+            s.tempo.set_tempo(0, tempo).unwrap();
+            s.tempo.set_meter(0, beats, 4).unwrap();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Pad"));
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 96_000]; 2] };
+            let src = crate::io::add_source(&mut s, "pad", audio, None, FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(&mut s, t, Clip::audio(id, "pad", src, 0, 0, 96_000));
+            let mut e = Engine::new(s);
+            let play = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, 96_000), 512);
+            let params = json!({"link_tempo": link});
+            e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "auto_pan", "params": params})).unwrap();
+            let inserted = play(&e);
+            e.execute("edit.undo", &json!({})).unwrap();
+            e.execute("audiosuite.process", &json!({"process": "auto_pan", "params": params, "clips": [id.0]})).unwrap();
+            let apart = play(&e).iter().zip(&inserted).flat_map(|(a, b)| a.iter().zip(b)).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(apart < 1e-3, "link {link}, {tempo} bpm, {beats}/4: {apart}");
+        }
     }
 
     #[test]

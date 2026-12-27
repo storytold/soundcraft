@@ -8,11 +8,11 @@ use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteV
 /// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{}", always, |e, _| zoom(e, 0.5, None)),
-        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{}", always, |e, _| zoom(e, 2.0, None)),
-        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else the insertion point if on screen)}", always, |e, p| {
+        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the insertion point goes to its middle, unless a selection that starts left of the view ends there}", always, |e, p| zoom(e, 0.5, None, p)),
+        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the insertion point goes to its middle, unless a selection that starts left of the view ends there}", always, |e, p| zoom(e, 2.0, None, p)),
+        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px?)}", always, |e, p| {
             let f = p.get("factor").and_then(Value::as_f64).filter(|f| *f > 0.0).ok_or_else(|| bad("view.zoom_by", "factor must be a positive number"))?;
-            zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64))
+            zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64), p)
         }),
         cmd!(view "view.zoom_set", "Set Zoom", [], None, "{samples_per_px}", always, |e, p| {
             let v = f64_or(p, "samples_per_px", 1024.0).clamp(MIN_SPP, MAX_SPP);
@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(view "view.waveform_zoom", "Waveform Zoom", [], Some("Cmd+Alt+[ / ]"), "{factor?: 2 | value}", always, |e, p| {
             let z = e.zoom_mut();
             let w = if let Some(v) = p.get("value").and_then(Value::as_f64) { v as f32 } else { z.waveform_zoom * f32_or(p, "factor", 2.0) };
-            z.waveform_zoom = if w.is_finite() { w.clamp(0.25, 64.0) } else { 1.0 };
+            z.waveform_zoom = if w.is_finite() { w.clamp(MIN_WAVEFORM_ZOOM, MAX_WAVEFORM_ZOOM) } else { 1.0 };
             Ok(json!({"waveform_zoom": z.waveform_zoom}))
         }),
         cmd!(noundo "view.ruler", "Rulers", ["View", "Rulers"], None, "{ruler: bars_beats|min_secs|timecode|feet_frames|samples|tempo|meter|markers|key|chords, visible?: bool}", always, ruler),
@@ -140,24 +140,30 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-const MIN_SPP: f64 = 0.25;
-const MAX_SPP: f64 = 1_000_000.0;
-/// Pixel column an off-screen edit cursor is brought to when zooming (the engine does not know the viewport width).
-const OFFSCREEN_CURSOR_PX: f64 = 500.0;
+pub(crate) const MIN_SPP: f64 = 0.25;
+pub(crate) const MAX_SPP: f64 = 1_000_000.0;
+pub(crate) const MIN_WAVEFORM_ZOOM: f32 = 0.25;
+pub(crate) const MAX_WAVEFORM_ZOOM: f32 = 64.0;
+/// Pixel column the edit cursor is brought to when zooming and the caller gives no `width_px` (half a 1000 px timeline).
+const CURSOR_PX: f64 = 500.0;
 
-fn zoom(e: &mut Engine, f: f64, x: Option<f64>) -> Result<Value> {
-    let insertion = e.session().edit.selection.start as f64;
+fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
+    let selection = e.session().edit.selection;
+    let middle = p.get("width_px").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map_or(CURSOR_PX, |w| w / 2.0);
     let z = e.zoom_mut();
     let (old, scroll) = (z.samples_per_px, z.scroll as f64);
     let new = (old * f).clamp(MIN_SPP, MAX_SPP);
-    // Without a pointer, the edit cursor is the reference: held in place when visible, centred when off-screen.
-    let cursor_x = (insertion - scroll) / old;
     if let Some(x) = x {
         z.scroll = soundcraft_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
-    } else if (0.0..4000.0).contains(&cursor_x) {
-        z.scroll = soundcraft_time::to_samples(scroll + cursor_x * (old - new)).clamp(0, MAX_POSITION);
     } else {
-        z.scroll = soundcraft_time::to_samples(insertion - OFFSCREEN_CURSOR_PX * new).clamp(0, MAX_POSITION);
+        // Without a pointer the edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
+        // The end of a selection that starts left of the view stays there when Right Arrow has brought it to the
+        // middle (within a sample: scroll is in whole ones). An end left of the view's start is never "in" the view,
+        // however narrow the timeline.
+        let to_end = selection.end.saturating_sub(z.scroll);
+        let end_is_centred = selection.start < z.scroll && to_end > 0 && to_end.abs_diff(soundcraft_time::to_samples(middle * old)) <= 1;
+        let centre = if end_is_centred { selection.end } else { selection.start };
+        z.scroll = soundcraft_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
     }
     z.samples_per_px = new;
     Ok(json!({"samples_per_px": new, "scroll": z.scroll}))
@@ -165,16 +171,8 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>) -> Result<Value> {
 
 fn ruler(e: &mut Engine, p: &Value) -> Result<Value> {
     const ALL: [&str; 10] = ["bars_beats", "min_secs", "timecode", "feet_frames", "samples", "tempo", "meter", "markers", "key", "chords"];
-    let r = str_param(p, "ruler").filter(|r| ALL.contains(r)).ok_or_else(|| bad("view.ruler", "unknown ruler"))?.to_string();
-    let s = e.session_mut();
-    let shown = s.edit.rulers.contains(&r);
-    let vis = p.get("visible").and_then(Value::as_bool).unwrap_or(!shown);
-    s.edit.rulers.retain(|x| x != &r);
-    if vis {
-        s.edit.rulers.push(r.clone());
-        s.edit.rulers.sort_by_key(|x| ALL.iter().position(|a| a == x));
-    }
-    Ok(json!({"ruler": r, "visible": vis}))
+    let r = str_param(p, "ruler").filter(|r| ALL.contains(r)).ok_or_else(|| bad("view.ruler", "unknown ruler"))?;
+    super::view_more::toggle_ruler(e, p, r)
 }
 
 /// `value`, or the value `step` places larger (or smaller, when negative) than `current`.
@@ -326,7 +324,53 @@ mod tests {
         e.execute("view.zoom_in", &json!({})).unwrap();
         let (spp, scroll) = view(&e);
         let x = (1_000_000.0 - scroll as f64) / spp;
-        assert!((x - OFFSCREEN_CURSOR_PX).abs() < 1.0, "cursor at {x}px");
+        assert!((x - CURSOR_PX).abs() < 1.0, "cursor at {x}px");
+    }
+
+    #[test]
+    fn zoom_keys_bring_an_on_screen_edit_cursor_to_the_middle_like_an_off_screen_one() {
+        let width = 1400.0;
+        for start in [300_000, 10_000_000] {
+            for id in ["view.zoom_in", "view.zoom_out"] {
+                let mut e = Engine::default();
+                e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+                e.execute("view.scroll", &json!({"to": 200_000})).unwrap();
+                e.execute("edit.select", &json!({"start": start, "end": start})).unwrap();
+                e.execute(id, &json!({"width_px": width})).unwrap();
+                let (spp, scroll) = view(&e);
+                let x = (start as f64 - scroll as f64) / spp;
+                assert!((x - width / 2.0).abs() < 1.0, "{id} from {start}: cursor at {x}px");
+            }
+        }
+    }
+
+    #[test]
+    fn zooming_keeps_the_end_of_a_selection_in_the_middle_once_it_is_there() {
+        let width = 1400.0;
+        let (start, end) = (100_000, 1_000_001);
+        for id in ["view.zoom_in", "view.zoom_out"] {
+            let mut e = Engine::default();
+            e.execute("view.zoom_set", &json!({"samples_per_px": 77.7})).unwrap();
+            e.execute("edit.select", &json!({"start": start, "end": end})).unwrap();
+            e.execute("view.scroll", &json!({"to": end - soundcraft_time::to_samples(width / 2.0 * 77.7)})).unwrap();
+            for step in 0..3 {
+                e.execute(id, &json!({"width_px": width})).unwrap();
+                let (spp, scroll) = view(&e);
+                let x = (end - scroll) as f64 / spp;
+                assert!((x - width / 2.0).abs() < 1.0, "{id}, step {step}: selection end at {x}px");
+            }
+        }
+    }
+
+    #[test]
+    fn zooming_does_not_centre_a_selection_end_left_of_the_view() {
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 1.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 10, "end": 5_000})).unwrap();
+        e.execute("view.scroll", &json!({"to": 5_001})).unwrap();
+        // A 1 px timeline: its middle is under a sample, so an end one sample left of the view is "within a sample" of it.
+        e.execute("view.zoom_in", &json!({"width_px": 1.0})).unwrap();
+        assert_eq!(view(&e).1, 10);
     }
 
     #[test]
