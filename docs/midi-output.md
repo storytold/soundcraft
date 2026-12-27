@@ -31,10 +31,10 @@ sending. A new track sends nothing until you choose.
   included (also one connected while that port is open), so the numbers stay with the same ports
   after a restart: with "DIN" unplugged, the other interface stays "DIN (2)" and the tracks on
   "DIN" read (unavailable) rather than playing to it. SoundCraft keeps up to 256 such names: near
-  that limit the other ports' names ("DIN (2)") are saved before the name in use, as they are what
-  keeps it apart; with that many already saved, a name newly used is not saved, so after a restart
-  a port of the same name could take it. The other ports of the same name as a saved name in use
-  are saved even then.
+  that limit the name in use is saved before the other ports' names, and the other ports of the
+  same name ("DIN (2)", "DIN (3)") are then saved even when the list is full, as they are what
+  keeps it apart; only with that many already saved is a name newly used not saved, and then a
+  port of the same name could take it after a restart.
 - Ports are listed by the names the MIDI input list uses: on Linux without the ALSA client prefix
   and sequencer address ("UM-ONE MIDI 1", not "UM-ONE:UM-ONE MIDI 1 24:0"), and the kernel's
   loopback port as "Midi Through" ("Midi Through 0", "Midi Through 1" when there are several).
