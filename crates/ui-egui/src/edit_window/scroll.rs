@@ -133,7 +133,10 @@ fn selected(s: &soundcraft_model::Session) -> Vec<serde_json::Value> {
 
 /// Undoes what a press on the timeline did that a pinch took back, now that egui has let go of it.
 pub(crate) fn undo_pinched_press(app: &mut SoundApp, ctx: &egui::Context) {
-    if ctx.input(|i| i.pointer.any_down()) {
+    let taken = app.edit_layout.selected_before.as_ref().is_some_and(|(_, taken)| *taken);
+    let (down, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
+    // The pass of a release can bring the whole pinch.
+    if down || released && !taken {
         return;
     }
     if let Some((before, true)) = app.edit_layout.selected_before.take() {
@@ -178,6 +181,8 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
         let before = spread(fingers).1;
         match phase {
             Start if by_finger => {
+                // A tap after the pinch, in the same input, is its own press.
+                joined &= !fingers.is_empty();
                 if here(pos) && !fingers.values().any(|finger| finger.drags && now - finger.since > soon) {
                     fingers.insert(id, Finger { from: pos, since: now, at: pos, drags: false });
                 }
@@ -195,14 +200,14 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
             }
             End | Cancel => {
                 fingers.remove(&id);
-                joined &= !fingers.is_empty();
             }
         }
     }
-    if fingers.len() < 2 && factor == 1.0 {
-        return;
+    let pinched = joined && (fingers.len() > 1 || factor != 1.0);
+    if !pinched && !down {
+        app.edit_layout.selected_before.take_if(|(_, taken)| !*taken);
     }
-    if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| joined) {
+    if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| pinched) {
         *taken = true;
         app.taken_back.get_or_insert_default();
     }

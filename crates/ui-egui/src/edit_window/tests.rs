@@ -1394,24 +1394,35 @@ fn two_fingers_on_the_timeline_zoom_it_and_edit_nothing() {
 #[test]
 fn a_pinch_that_ends_in_one_input_zooms_as_far_and_leaves_the_next_tap_alone() {
     use egui::TouchPhase::{End, Move, Start};
-    // How many of these inputs come in frames of their own, before the others come together.
-    let after = |apart: usize| {
+    // How many of these inputs come in frames of their own, before the others come together. The tap can come a frame later.
+    let after = |apart: usize, tap: Option<usize>| {
         let (mut h, at, _) = drag_for("a clip");
+        let made = |h: &Harness<SoundApp>| (samples_per_px(h), json!(h.state().engine.session().edit.selected_clips));
+        let before = made(&h);
         let first = |phase, x: f32| finger(false, 1, phase, at + vec2(x, 0.0));
         let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
-        let pinch = [first(Start, 0.0), second(Start, 60.0), second(Move, 120.0), second(End, 120.0), first(Move, -20.0), first(End, -20.0)].concat();
-        let mut inputs = [pinch, finger(false, 3, Start, at)].concat();
-        let together = inputs.split_off(apart.min(inputs.len())).concat();
+        let pinch = [first(Start, 0.0), second(Start, 60.0), second(Move, 140.0), second(End, 140.0), first(End, 0.0)].concat();
+        let mut inputs = pinch.clone();
+        let mut together = vec![inputs.split_off(apart.min(inputs.len())).concat()];
+        if let Some(later) = tap {
+            together.resize(1 + later, Vec::new());
+            together[later].append(&mut finger(false, 3, Start, at).concat());
+        }
         feed(&mut h, inputs);
-        feed(&mut h, vec![together]);
-        feed(&mut h, finger(false, 3, End, at));
-        let edit = &h.state().engine.session().edit;
-        (json!(edit.zoom), edit.selected_clips.clone())
+        feed(&mut h, together);
+        if tap.is_some() {
+            feed(&mut h, [finger(false, 3, End, at), pinch].concat());
+        }
+        let now = made(&h);
+        assert!(now.0 < before.0, "{apart}: it zooms in");
+        assert_eq!(now.1 != before.1, tap.is_some(), "{apart}: only a tap selects the clip: {now:?}");
+        (now, json!(h.state().engine.session().edit.zoom))
     };
-    let (view, tapped) = after(usize::MAX);
-    assert!(!tapped.is_empty());
-    for apart in [0, 2] {
-        assert_eq!(after(apart), (view.clone(), tapped.clone()), "{apart}");
+    for tap in [Some(0), Some(1), None] {
+        let slowly = after(usize::MAX, tap);
+        for apart in [0, 2] {
+            assert_eq!(after(apart, tap), slowly, "{apart}, then a tap: {tap:?}");
+        }
     }
 }
 
