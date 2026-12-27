@@ -32,17 +32,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |tr| tr.mixer.mute
         )),
         cmd!("mix.solo", "Solo", [], Some("Shift+S"), "{tracks?, value?: bool, exclusive?: bool}", has_selection, solo),
-        cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
-            e,
-            p,
+        cmd!(
             "mix.solo_safe",
-            |s, t, v| {
-                if let Some(tr) = s.track_mut(t) {
-                    tr.mixer.solo_safe = v
-                }
-            },
-            |tr| tr.mixer.solo_safe
-        )),
+            "Solo Safe",
+            [],
+            None,
+            "{tracks?, value?: bool} — Solo In Place only: refused in AFL and PFL, where a solo mutes nothing",
+            has_selection,
+            solo_safe
+        ),
         cmd!("mix.clear_solos", "Clear All Solos", [], None, "{}", always, |e, _| {
             // With nothing soloed there's nothing to undo: leave the document, and so Redo, alone.
             if !e.session().tracks.iter().any(|t| t.mixer.solo) {
@@ -738,6 +736,25 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
     let pans: Vec<Value> =
         tracks.iter().filter_map(|t| s.track(*t)).filter_map(|tr| tr.mixer.pan.get(idx).map(|p| json!({"track": tr.id.0, "pan": p}))).collect();
     Ok(json!({"pan": v, "pans": pans}))
+}
+
+/// Solo Safe keeps a track from the mute of other tracks' solos. AFL and PFL solos mute no track,
+/// so it is refused there.
+fn solo_safe(e: &mut Engine, p: &Value) -> Result<Value> {
+    if soundcraft_mix::listen_mode(e.session()).is_some() {
+        return Err(bad("mix.solo_safe", "Solo Safe applies to Solo In Place"));
+    }
+    toggle(
+        e,
+        p,
+        "mix.solo_safe",
+        |s, t, v| {
+            if let Some(tr) = s.track_mut(t) {
+                tr.mixer.solo_safe = v
+            }
+        },
+        |tr| tr.mixer.solo_safe,
+    )
 }
 
 fn solo(e: &mut Engine, p: &Value) -> Result<Value> {

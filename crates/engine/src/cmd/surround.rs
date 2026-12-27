@@ -122,6 +122,7 @@ pub fn set_main_format(s: &mut Session, fmt: ChannelFormat) {
             let default_style = o.name.strip_prefix("Out 1-").is_some_and(|x| x.parse::<usize>().is_ok());
             if default_style && o.name != new_name {
                 let old = std::mem::replace(&mut o.name, new_name.clone());
+                super::afl_pfl::follow_output(s, &old, Some(&new_name));
                 for t in &mut s.tracks {
                     if t.mixer.output == Route::Hardware(old.clone()) {
                         t.mixer.output = Route::Hardware(new_name.clone());
