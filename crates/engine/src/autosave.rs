@@ -527,7 +527,9 @@ fn fresh_copy_name(audio_dir: &Path, name: &str, next: &mut u64) -> Result<Strin
         let path = audio_dir.join(&candidate);
         match std::fs::symlink_metadata(&path) {
             Ok(_) => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            // A blocked audio directory must reach the copy step, where a lost streamed
+            // original can still be linked. Exclusive creation remains the final check.
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(candidate),
             Err(err) => return Err(io_error(&path, err)),
         }
     }
@@ -754,6 +756,21 @@ impl Autosave {
         Ok(self.dir.join(LOCK).is_file())
     }
 
+    /// Makes the sources of `s` that play `audio` links to its original, when that can no longer be
+    /// read ([`crate::io::links_to_unreadable`]); `session` has them as they were before this write.
+    fn link_unreadable(s: &mut Session, session: &Session, audio: &Arc<SourceAudio>, failed: crate::io::Failed) -> bool {
+        let Some(st) = soundcraft_mix::streamed(audio) else { return false };
+        let plays = |src: &soundcraft_model::Source| session.pool.get(src.id).is_some_and(|a| Arc::ptr_eq(a, audio));
+        let sources: Vec<_> = session.sources.iter().filter(|src| plays(src)).collect();
+        let Some(links) = crate::io::links_to_unreadable(&sources, &st, failed) else { return false };
+        for link in links {
+            if let Some(src) = s.sources.iter_mut().find(|src| src.id == link.id) {
+                *src = link;
+            }
+        }
+        true
+    }
+
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
     /// running in it. Audio saved with it is referenced where it is; audio that exists only in
     /// memory is copied, once per recording or render.
@@ -781,6 +798,17 @@ impl Autosave {
         for src in &mut s.sources {
             let file = if Path::new(&src.path).is_absolute() { Some(PathBuf::from(&src.path)) } else { base.as_ref().map(|b| b.join(&src.path)) };
             let audio = s.pool.get(src.id);
+            // After Undo past a Save As a saved source still names the file in the folder saved in before, and plays
+            // the copy the save made. That copy is kept: the old folder may be deleted now.
+            let plays = audio.filter(|_| !src.unsaved && !crate::io::linked(src)).and_then(|a| soundcraft_mix::streamed(a));
+            let elsewhere = |p: &&Path| p.is_file() && !file.as_ref().is_some_and(|f| crate::io::same_path(p, f));
+            let copy = plays.as_ref().map(|st| st.path()).filter(elsewhere);
+            if let Some(full) = copy.and_then(Path::to_str).filter(|full| opens(full)) {
+                src.path = full.to_owned();
+                // The copy isn't the file this was the digest of.
+                src.reference.digest = None;
+                continue;
+            }
             if let Some(f) = &file
                 && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
             {
@@ -813,37 +841,77 @@ impl Autosave {
             };
             src.path = audio_dir.join(&name).to_string_lossy().into_owned();
             src.unsaved = true;
+            // The copy isn't the file this was the digest of.
+            src.reference.digest = None;
             written.insert(Arc::as_ptr(audio), name.clone());
             copies.insert(src.id, (Arc::downgrade(audio), name));
         }
-        let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
+        let mut text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
         // An autosave too large to recover is not written, nor its new copies: the last autosave
         // stays as it was, and the failure is reported (#892).
         crate::io::session_size("the autosave", text.len() as u64, true)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let rate = s.sample_rate.hz();
+        // How far the copy that failed got: a copy that couldn't be written (a full volume) says nothing of its
+        // original, and one that couldn't be started not much, so it is not read through to ask.
+        let failed = std::cell::Cell::new(crate::io::Failed::Before);
         let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<CopyStamp> {
+            failed.set(crate::io::Failed::Before);
+            // An import still played from its original can be larger than memory: a block at a time.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(st) = soundcraft_mix::streamed(audio) {
+                let path = audio_dir.join(name);
+                create_folder(&audio_dir).map_err(|err| io_error(&path, err))?;
+                let stamp = write_copy_with(&path, |file| {
+                    crate::io::write_streamed(file.try_clone()?, &st, rate).map_err(|err| {
+                        failed.set(if err.writing { crate::io::Failed::Writing } else { crate::io::Failed::Reading });
+                        std::io::Error::other(err.to_string())
+                    })
+                })
+                .map_err(|err| io_error(&path, err))?;
+                crate::io::note_autosaved(audio, path);
+                return Ok(stamp);
+            }
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
             let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
             create_folder(&audio_dir).and_then(|()| write_new_copy(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
         };
-        for (k, (name, audio)) in fresh.iter().enumerate() {
+        // The copies of a failed autosave are tracked nowhere, so no later cleanup would find them:
+        // they are removed at once.
+        let remove = |completed: &BTreeMap<String, CopyStamp>| {
+            for (name, _) in &fresh {
+                if let Some(stamp) = completed.get(name) {
+                    stamp.remove_if_unchanged(&audio_dir.join(name));
+                }
+            }
+        };
+        let mut linked = false;
+        for (name, audio) in &fresh {
             match copy(name, audio) {
                 Ok(stamp) => {
                     stamps.insert(name.clone(), stamp);
                 }
+                // A lost original becomes a link so the rest of the session can still be recovered.
+                Err(err) if Self::link_unreadable(&mut s, session, audio, failed.get()) => {
+                    log::warn!("autosave without a copy of {name}: {err}");
+                    copies.retain(|_, (_, copy)| copy != name);
+                    linked = true;
+                }
                 Err(err) => {
-                    // Only remove completed copies this write created. A failed exclusive create
-                    // could mean another file already occupies its name; leave that file alone.
-                    for (done, _) in fresh.iter().take(k) {
-                        if let Some(stamp) = stamps.get(done) {
-                            stamp.remove_if_unchanged(&audio_dir.join(done));
-                        }
-                    }
+                    remove(&stamps);
                     return Err(err);
                 }
             }
         }
-        self.next = next;
+        if linked {
+            // A link names the original in full, so the text can be longer than the one checked above.
+            text = s
+                .to_json()
+                .map_err(|err| EngineError::Io(err.to_string()))
+                .and_then(|text| crate::io::session_size("the autosave", text.len() as u64, true).map(|_| text))
+                .inspect_err(|_| remove(&stamps))?;
+        }
         let origin_len = origin.and_then(|o| std::fs::metadata(o).ok()).map(|m| m.len().to_string()).unwrap_or_default();
         // The anchor of this snapshot goes down before it, beside that of the one it replaces: a
         // crash from here on leaves a snapshot with an anchor either way.
@@ -859,20 +927,25 @@ impl Autosave {
             .and_then(|()| write_atomically(&self.dir.join(SESSION), text.as_bytes()));
         if saved.is_err() {
             // The copies of a failed autosave are tracked nowhere, so no later cleanup would find
-            // them: remove them now (a streamed source that no longer decodes fails here).
-            for (name, _) in &fresh {
-                if let Some(stamp) = stamps.get(name) {
-                    stamp.remove_if_unchanged(&audio_dir.join(name));
-                }
-            }
+            // them: remove them now.
+            remove(&stamps);
             return saved;
         }
         self.anchor = Some(anchor);
-        for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
-            // Don't remove a stale candidate that has been replaced outside the autosaver.
-            if !self.copies.values().any(|(_, kept)| *kept == name)
-                && let Some(stamp) = self.stamps.get(&name)
-            {
+        self.next = next;
+        for (id, (audio, name)) in std::mem::replace(&mut self.copies, copies) {
+            if self.copies.values().any(|(_, kept)| *kept == name) {
+                continue;
+            }
+            // Redo can bring back an import that plays its original, and this copy may be all that is left of it.
+            if !self.copies.contains_key(&id) && audio.upgrade().is_some_and(|a| soundcraft_mix::streamed(&a).is_some()) {
+                if let Some(stamp) = self.stamps.remove(&name) {
+                    stamps.insert(name.clone(), stamp);
+                }
+                self.copies.insert(id, (audio, name));
+                continue;
+            }
+            if let Some(stamp) = self.stamps.get(&name) {
                 stamp.remove_if_unchanged(&audio_dir.join(name));
             }
         }
@@ -1921,8 +1994,12 @@ pub fn create_unique_folder(parent: &Path, prefix: &str) -> std::io::Result<Path
 /// Write a new recovery WAV and remember the metadata of the file actually written,
 /// not that of a replacement opened later. Never truncate a file at this name.
 fn write_new_copy(path: &Path, bytes: &[u8]) -> std::io::Result<CopyStamp> {
+    write_copy_with(path, |file| file.write_all(bytes).and_then(|()| file.sync_all()))
+}
+
+fn write_copy_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<CopyStamp> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+    if let Err(err) = write(&mut f) {
         let stamp = f.metadata().ok().and_then(|m| CopyStamp::from_metadata(&m));
         drop(f);
         if let Some(stamp) = stamp {
@@ -4215,6 +4292,96 @@ mod tests {
         let after = state(&a);
         assert_eq!((after.0.len(), after.1.len()), (2, 2));
         assert!(after.0.contains(&before.0[0]));
+    }
+
+    #[test]
+    fn redo_autosaves_the_same_stream_copy_after_the_original_is_lost() {
+        let dir = Gone(folder("autosave-stream-redo"));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let wav = dir.0.join("long.wav");
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 200_000]] };
+        std::fs::write(&wav, craft_audio::encode(&tone, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        let _threshold = crate::io::StreamThreshold::set(10_000);
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), None, None).unwrap();
+        let stored = |a: &Autosave| {
+            let mut r = Engine::default();
+            open_session(&mut r, a.dir.join(SESSION)).unwrap();
+            PathBuf::from(&r.session().sources[0].path)
+        };
+        let first = stored(&a);
+        assert_ne!(first, wav);
+        std::fs::write(&wav, b"gone").unwrap();
+        assert!(e.undo());
+        a.write(e.session(), None, None).unwrap();
+        assert!(e.redo());
+        a.write(e.session(), None, None).unwrap();
+        assert_eq!(stored(&a), first);
+        assert!(first.is_file());
+    }
+
+    #[test]
+    fn an_autosave_that_grows_too_large_with_a_link_leaves_nothing() {
+        // An import whose original is gone is linked by its full path and digest, after the size check.
+        let dir = Gone(folder("autosave-link-too-large"));
+        let far = dir.0.join("a folder with a long name ".repeat(4).trim());
+        std::fs::create_dir_all(&far).unwrap();
+        let wav = far.join("long.wav");
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 200_000]] };
+        std::fs::write(&wav, craft_audio::encode(&tone, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        let _threshold = crate::io::StreamThreshold::set(10_000);
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+        record(&mut e, 0.5);
+        std::fs::write(&wav, b"gone").unwrap();
+        let write = |name: &str| {
+            let mut a = Autosave::create(&dir.0.join(name), "Song").unwrap();
+            let done = a.write(e.session(), None, None);
+            let copies = std::fs::read_dir(a.dir.join("Audio Files")).map_or(0, Iterator::count);
+            (done, copies, std::fs::metadata(a.dir.join(SESSION)).map(|m| m.len()).ok())
+        };
+        let (done, copies, linked) = write("Autosave");
+        done.unwrap();
+        assert_eq!(copies, 1, "the take is copied and the lost import linked");
+        // Well under the link's own length, so only the size with the link is too large.
+        let _limit = crate::io::SessionLimit::set(linked.unwrap() - 40);
+        let (done, copies, session) = write("Limited");
+        assert!(done.unwrap_err().to_string().starts_with("the autosave is too large to save"));
+        assert_eq!((copies, session), (0, None));
+    }
+
+    /// A copy that can't be made again and again doesn't read the original through each time to ask whether it
+    /// is lost; one that is lost is still found, and linked.
+    #[test]
+    fn a_copy_that_cannot_be_made_does_not_read_the_original_through() {
+        let dir = Gone(folder("autosave-copy-blocked"));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let wav = dir.0.join("long.wav");
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 200_000]] };
+        std::fs::write(&wav, craft_audio::encode(&tone, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        let _threshold = crate::io::StreamThreshold::set(10_000);
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+        let blocked = |name: &str| {
+            let a = Autosave::create(&dir.0.join(name), "Song").unwrap();
+            // A file where the audio folder goes.
+            std::fs::write(a.dir.join("Audio Files"), b"in the way").unwrap();
+            a
+        };
+        let mut a = blocked("Blocked");
+        let reads = crate::io::lost_reads();
+        for _ in 0..3 {
+            let err = a.write(e.session(), None, None).unwrap_err().to_string();
+            assert!(err.contains("Audio Files"), "{err}");
+        }
+        assert_eq!(crate::io::lost_reads(), reads, "the original that reads well was not read through");
+        // Lost, it is found by its two ends and linked, as before.
+        std::fs::write(&wav, b"gone").unwrap();
+        let mut b = blocked("Lost");
+        b.write(e.session(), None, None).unwrap();
+        assert!(b.dir.join(SESSION).is_file());
     }
 
     #[test]
