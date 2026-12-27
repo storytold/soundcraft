@@ -270,7 +270,8 @@ impl SoundApp {
 
     /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the
     /// autosave of a session it replaced (`replacing`; kept when `keep`), or of one a save made
-    /// unneeded, unless a take Stop couldn't read still waits in its plan.
+    /// unneeded, unless a take Stop couldn't read still waits in its plan, or an import that plays
+    /// its original and that Undo or Redo can bring back is not saved yet.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
         // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
         if matches!(id, "session.save" | "session.save_as") {
@@ -281,7 +282,10 @@ impl SoundApp {
             self.release_autosave(keep);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
             self.recovered_by_command = false;
-            self.release_autosave(false);
+            // (an import Redo can bring back may have its autosave's copy as all that is left of it)
+            if !self.engine.plays_unsaved_original() {
+                self.release_autosave(false);
+            }
         }
     }
 

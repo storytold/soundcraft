@@ -1617,6 +1617,17 @@ impl Engine {
         self.kept_doc_arcs().map(Arc::as_ref)
     }
 
+    /// Whether the open session, or one Undo or Redo can bring back, has an import that plays its
+    /// original from disk and is not saved yet: the autosave's copy may be all that is left of it
+    /// once that file is gone, so the autosave is kept while this holds.
+    pub fn plays_unsaved_original(&self) -> bool {
+        std::iter::once(self.session()).chain(self.kept_docs()).any(|s| {
+            s.sources
+                .iter()
+                .any(|src| src.unsaved && !io::linked(src) && s.pool.get(src.id).is_some_and(|audio| soundcraft_mix::streamed(audio).is_some()))
+        })
+    }
+
     /// [`Engine::kept_docs`], to hold on to them while the live one changes.
     pub(crate) fn kept_doc_arcs(&self) -> impl Iterator<Item = &Arc<Session>> {
         let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));

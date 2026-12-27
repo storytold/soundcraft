@@ -891,6 +891,48 @@ mod tests {
         assert!(app.ui.status.contains("long.wav") && app.ui.status.contains("saved without a copy"), "the status line tells it: {}", app.ui.status);
     }
 
+    /// An import that plays its original in a session never saved has its autosave's copy as the only other one.
+    /// Undo back to the saved state and a save with the import undone must leave that autosave, as Redo can bring
+    /// the import back after its original is gone.
+    #[test]
+    fn undoing_a_long_import_keeps_the_autosave_copy_for_redo() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 9_000_000]] };
+        let wav = dir.path().join("long.wav");
+        std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        for save_while_undone in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.autosave_dir = Some(dir.path().join(format!("Autosave-{save_while_undone}")));
+            std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+            start(&mut app, json!({"path": wav.to_str().unwrap()}));
+            settle(&mut app, &ctx);
+            app.autosave_changes();
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            assert!(app.latest_autosave().is_some(), "the import is autosaved");
+            std::fs::write(&wav, b"gone").unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            if save_while_undone {
+                app.run("session.save_as", json!({"path": dir.path().join("Song").join("Song.soundcraft")})).unwrap();
+            }
+            app.autosave_changes();
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let copies = |app: &SoundApp| {
+                let folders = std::fs::read_dir(app.autosave_dir.as_ref().unwrap()).unwrap().flatten();
+                folders.flat_map(|d| std::fs::read_dir(d.path().join("Audio Files")).into_iter().flatten().flatten()).count()
+            };
+            assert_eq!(copies(&app), 1, "the autosave's copy stays while Redo can bring the import back (saved: {save_while_undone})");
+            app.run("edit.redo", json!({})).unwrap();
+            let saved = app
+                .run(
+                    "session.save_as",
+                    json!({"path": dir.path().join(format!("Redone-{save_while_undone}")).join("Redone.soundcraft"), "overwrite": true}),
+                )
+                .unwrap();
+            assert!(saved.get("warning").is_none_or(Value::is_null), "the audio is saved, not linked: {saved}");
+        }
+    }
+
     /// Cancel lets go of a dropped file that is waiting for the decode started for its ghost, as of any other
     /// import: what that decode sends afterwards is not placed, and the next import waits until it has ended.
     #[test]
