@@ -1,0 +1,159 @@
+//! Setup › I/O's Audition Path: the output path previews of files play on (the Workspace
+//! browser's, and any later preview that plays through the player). Unset, it is the main path.
+
+use super::{CommandSpec, always, bad, i64_or, path_settings};
+use crate::{Engine, Result, cmd};
+use serde_json::{Value, json};
+use soundcraft_mix::{AUDITION_PATH_KEY, MAX_HARDWARE_CHANNELS, audition_path, output_path_named, path_setting};
+use soundcraft_model::Session;
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![cmd!(
+        "setup.audition_path",
+        "Audition Path",
+        [],
+        None,
+        "{path?: output path name, or null for the default (the main path); omitted: read, device_channels?: the device's outputs} — where previews of files play. Returns path (null: default), resolved (the path it plays on), first_channel (0-based), channels and, with device_channels, fits: false when the path is beyond the device, and previews play on the main path instead",
+        always,
+        run
+    )]
+}
+
+fn run(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "setup.audition_path";
+    if let Some(asked) = p.get("path") {
+        let path = match asked {
+            Value::Null => None,
+            Value::String(name) => {
+                let (_, path) = output_path_named(e.session(), name.trim()).ok_or_else(|| bad(id, format!("no output path `{}`", name.trim())))?;
+                Some(path.name.clone())
+            }
+            _ => return Err(bad(id, "`path` must be an output path's name, or null for the default")),
+        };
+        // Set to what it is, nothing changes: no step to undo, and Redo stays.
+        if path_setting(e.session(), AUDITION_PATH_KEY) != path.as_deref() {
+            path_settings::store(&mut e.session_mut().edit, AUDITION_PATH_KEY, path.as_deref());
+        }
+    }
+    let device =
+        p.get("device_channels").map(|_| usize::try_from(i64_or(p, "device_channels", 0).clamp(0, MAX_HARDWARE_CHANNELS as i64)).unwrap_or(0));
+    Ok(state(e.session(), device))
+}
+
+/// The setting, the path it names (the main path by default) and, on a device of `device` outputs,
+/// whether previews can play there.
+fn state(s: &Session, device: Option<usize>) -> Value {
+    let named = audition_path(s);
+    let (index, path) = named.or_else(|| s.outputs.first().map(|main| (0, main))).map_or((0, None), |(i, path)| (i, Some(path)));
+    let channels = if index == 0 { s.main_format().channels() } else { path.map_or(0, |path| path.format.channels()) };
+    let mut state = json!({
+        "path": named.map(|(_, path)| path.name.clone()),
+        "resolved": path.map(|path| path.name.clone()),
+        "first_channel": path.map_or(0, |path| path.first_channel),
+        "channels": channels,
+    });
+    if let Some(device) = device {
+        // The main mix plays on any device, folded when it is narrower; another path only where it fits.
+        state["fits"] = json!(index == 0 || !soundcraft_mix::preview_target(s, device).main);
+    }
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use serde_json::{Value, json};
+
+    fn set(e: &mut Engine, path: Value) -> Value {
+        e.execute("setup.audition_path", &json!({"path": path})).unwrap()
+    }
+
+    fn io(e: &mut Engine, args: Value) {
+        e.execute("setup.io", &args).unwrap();
+    }
+
+    fn named(e: &Engine) -> Option<&str> {
+        soundcraft_mix::path_setting(e.session(), soundcraft_mix::AUDITION_PATH_KEY)
+    }
+
+    /// An engine with a second stereo path, "Phones" on channels 3-4.
+    fn with_phones() -> Engine {
+        let mut e = Engine::default();
+        io(&mut e, json!({"action": "create_output", "name": "Phones", "first_channel": 2}));
+        e
+    }
+
+    #[test]
+    fn a_path_is_chosen_by_name_in_any_case_and_the_default_is_the_main_path() {
+        let mut e = with_phones();
+        let read = e.execute("setup.audition_path", &json!({})).unwrap();
+        assert_eq!(read["path"], Value::Null);
+        assert_eq!(read["resolved"], "Out 1-2");
+        let r = set(&mut e, json!("phones"));
+        assert_eq!((r["path"].as_str(), r["resolved"].as_str(), r["first_channel"].as_u64()), (Some("Phones"), Some("Phones"), Some(2)));
+        assert_eq!(named(&e), Some("Phones"), "stored as the path is spelt");
+        assert!(e.execute("setup.audition_path", &json!({"path": "Nowhere"})).unwrap_err().to_string().contains("no output path"));
+        assert!(e.execute("setup.audition_path", &json!({"path": 3})).is_err());
+        assert_eq!(named(&e), Some("Phones"), "a refusal changes nothing");
+        assert_eq!(set(&mut e, Value::Null)["path"], Value::Null);
+        assert_eq!(named(&e), None);
+    }
+
+    #[test]
+    fn a_choice_is_one_undo_step_and_choosing_it_again_is_none() {
+        let mut e = with_phones();
+        let steps = e.undo_history().len();
+        set(&mut e, json!("Phones"));
+        assert_eq!(e.undo_history().len(), steps + 1);
+        set(&mut e, json!("PHONES"));
+        e.execute("setup.audition_path", &json!({})).unwrap();
+        assert_eq!(e.undo_history().len(), steps + 1, "the same path again, or a read, is no step");
+        assert!(e.undo());
+        assert_eq!(named(&e), None);
+        assert!(e.redo());
+        assert_eq!(named(&e), Some("Phones"));
+    }
+
+    #[test]
+    fn the_choice_follows_the_path_through_renames_and_back_to_the_default_when_it_is_deleted() {
+        let mut e = with_phones();
+        set(&mut e, json!("Phones"));
+        io(&mut e, json!({"action": "rename_output", "name": "phones", "new_name": "Cans"}));
+        assert_eq!(named(&e), Some("Cans"));
+        io(&mut e, json!({"action": "delete_output", "name": "Cans"}));
+        assert_eq!(named(&e), None, "the main path again");
+        // The main path, renamed by a change of the main format.
+        set(&mut e, json!("Out 1-2"));
+        e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+        assert_eq!(named(&e), Some("Out 1-6"));
+        assert_eq!(e.execute("setup.audition_path", &json!({})).unwrap()["channels"], 6);
+    }
+
+    #[test]
+    fn default_keeps_the_chosen_path_as_one_in_use_and_names_it_as_it_names_the_others() {
+        let mut e = with_phones();
+        io(&mut e, json!({"action": "create_output", "name": "Spare", "first_channel": 6}));
+        set(&mut e, json!("Phones"));
+        io(&mut e, json!({"action": "default_outputs", "channels": 4}));
+        let names: Vec<&str> = e.session().outputs.iter().map(|path| path.name.as_str()).collect();
+        assert_eq!(names, ["Out 1-2", "Out 3-4"], "the unused path goes, the chosen one stays");
+        assert_eq!(named(&e), Some("Out 3-4"));
+    }
+
+    #[test]
+    fn a_path_beyond_the_device_does_not_fit_and_the_main_path_always_does() {
+        let mut e = with_phones();
+        assert_eq!(e.execute("setup.audition_path", &json!({"device_channels": 2})).unwrap()["fits"], true);
+        set(&mut e, json!("Phones"));
+        assert_eq!(e.execute("setup.audition_path", &json!({"device_channels": 2})).unwrap()["fits"], false);
+        assert_eq!(e.execute("setup.audition_path", &json!({"device_channels": 4})).unwrap()["fits"], true);
+        assert!(e.execute("setup.audition_path", &json!({})).unwrap().get("fits").is_none(), "no device, no answer");
+    }
+
+    #[test]
+    fn the_command_is_described_for_agents_and_kept_out_of_the_menus() {
+        let spec = crate::cmd::command_specs().iter().find(|spec| spec.id == "setup.audition_path").unwrap();
+        assert!(spec.menu.is_empty() && spec.undoable);
+        assert!(spec.params.contains("path?") && spec.params.contains("null"));
+    }
+}

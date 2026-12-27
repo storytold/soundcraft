@@ -471,14 +471,17 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(state)
 }
 
-/// Whether a track output or send uses the output path `name`.
+/// Whether a track output or send, or a setting such as the Audition Path, uses the output path `name`.
 fn output_in_use(s: &Session, name: &str) -> bool {
     let uses = |route: &Route| matches!(route, Route::Hardware(path) if path.eq_ignore_ascii_case(name));
     s.tracks.iter().any(|t| uses(&t.mixer.output) || t.mixer.sends.iter().flatten().any(|send| uses(&send.target)))
+        || super::path_settings::name(s, name)
 }
 
-/// Point every track output and send on the output path `old` at `new`, or at no output.
+/// Point every track output and send on the output path `old` at `new`, or at no output, and a
+/// setting such as the Audition Path at `new`, or back at its default.
 fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
+    super::path_settings::rename(s, old, new);
     for t in &mut s.tracks {
         let routes = std::iter::once(&mut t.mixer.output).chain(t.mixer.sends.iter_mut().flatten().map(|send| &mut send.target));
         for route in routes {

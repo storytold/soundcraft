@@ -127,6 +127,7 @@ pub fn set_main_format(s: &mut Session, fmt: ChannelFormat) {
                         t.mixer.output = Route::Hardware(new_name.clone());
                     }
                 }
+                super::path_settings::rename(s, &old, Some(&new_name));
             }
         }
         None => s.outputs.push(OutputPath { name: new_name, first_channel: 0, format: fmt }),
