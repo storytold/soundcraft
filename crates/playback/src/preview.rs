@@ -137,7 +137,7 @@ impl PreviewRing {
     fn cut_and_count(&self) -> Option<(usize, u64)> {
         for _ in 0..8 {
             let count = self.begun.load(Ordering::SeqCst);
-            if count % 2 == 0 {
+            if count.is_multiple_of(2) {
                 let cut = self.cut.load(Ordering::SeqCst);
                 if self.begun.load(Ordering::SeqCst) == count {
                     return Some((cut, count / 2));
