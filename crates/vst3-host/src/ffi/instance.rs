@@ -459,7 +459,8 @@ impl Instance {
     }
 
     /// Enters the processing state (`setProcessing(true)`). Plugins may clear their delay lines
-    /// here, which takes time. True when it was not in that state yet.
+    /// here, which takes time. True when this call entered it: not when it was in that state
+    /// already, isn't active or has no processor.
     pub fn start_processing(&mut self) -> bool {
         if !self.active || self.processing {
             return false;

@@ -596,7 +596,8 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
-    /// While stopped: lets one hosted plugin that a reset stopped start again ([`Plugin::start_ahead`]),
+    /// While stopped: lets one hosted plugin that isn't processing start ([`Plugin::start_ahead`]), whether
+    /// a reset stopped it or it hasn't played yet,
     /// so that the first block of the next pass does not have to start them all. One per call,
     /// as each may take a good part of a block. Only those the next block runs: not a bypassed or
     /// inactive insert, nor anything on an inactive track. No allocation.

@@ -733,8 +733,8 @@ impl Plugin for Vst3Plugin {
         self.all_notes_off();
         self.held = [false; 128];
         // What the processor still holds (a reverb's tail) would play when the transport starts
-        // again (#2011). The releases above are sent with the next block, which processing
-        // again begins.
+        // again (#2011). The releases above are sent with the next block, whether that block or
+        // `start_ahead` begins processing again.
         self.inst.stop_processing();
     }
 
