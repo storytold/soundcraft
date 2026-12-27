@@ -7140,6 +7140,28 @@ fn a_preview_follows_a_change_of_the_devices_width() {
     assert_eq!(stereo[stereo.len() - 2..], [0.5, 0.25]);
 }
 
+/// Previews are refused while the transport rolls, but one the callback still holds when it
+/// starts (a Play racing a preview) is added to the session's mix where it is aimed, at half
+/// speed too, with every sample a number in range.
+#[test]
+fn a_preview_held_while_the_session_plays_at_half_speed_adds_on_its_own_path() {
+    use soundcraft_model::{ChannelFormat, OutputPath};
+    let (shared, mut audio, tx, _) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut session = (*audio.session).clone();
+    session.outputs.push(OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    session.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    publish(&mut side, &tx, session);
+    shared.speed.store(500, Ordering::Relaxed);
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let mut frames = vec![0.0; 4 * 512];
+    audio.fill(&mut frames, 4);
+    let frames = frames.as_chunks::<4>().0;
+    assert!(frames.iter().all(|f| f.iter().all(|x| x.is_finite() && x.abs() <= 1.0)));
+    assert!(frames.iter().all(|f| f[2] == 0.5 && f[3] == 0.25), "the preview on 3-4 throughout");
+    assert!(frames.iter().any(|f| f[0] > 0.0), "and the session on 1-2");
+}
+
 #[test]
 fn a_preview_stays_where_it_began_and_the_next_one_takes_the_new_path() {
     use soundcraft_model::ChannelFormat::Stereo;

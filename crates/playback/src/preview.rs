@@ -647,6 +647,55 @@ mod tests {
         assert!((frame[8] - 0.8 * FADE).abs() < 1e-6, "{frame:?}: the fifth's tail is its own, with nothing of the oldest");
     }
 
+    /// A thousand previews started and stopped as fast as they can be asked for, each with the
+    /// path changed, the callback playing in between: no panic, every sample in range, nothing
+    /// left playing after the last Stop, and a preview after that plays whole where it is aimed.
+    #[test]
+    fn a_thousand_fast_starts_and_stops_leave_nothing_behind() {
+        let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
+        let aims = [
+            Aim::FRONT,
+            Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 0.5 },
+            Aim { target: PreviewTarget::pair(5, 0, 0, false), main_gain: 1.0 },
+        ];
+        let mut buf = vec![0.0f32; 8 * 64];
+        for i in 0..1000 {
+            // A refusal while workers still give up is the busy drive's answer, not a failure.
+            let _ = start(&ring, 8_000, 0.0, ramp);
+            buf.fill(0.0);
+            out.mix(&ring, &mut buf, 8, aims[i % 3]);
+            assert!(buf.iter().all(|x| x.is_finite() && x.abs() <= 1.0), "{i}");
+            if i % 2 == 0 {
+                ring.stop();
+            }
+        }
+        ring.stop();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while ring.workers.load(Ordering::Relaxed) > 0 {
+            assert!(std::time::Instant::now() < deadline, "workers left running");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // What died away is gone, then the output is left alone.
+        out.mix(&ring, &mut vec![0.0; 8 * 4096], 8, Aim::FRONT);
+        let mut quiet = vec![0.25f32; 8 * 64];
+        out.mix(&ring, &mut quiet, 8, Aim::FRONT);
+        assert!(quiet.iter().all(|x| *x == 0.25), "nothing left playing");
+        assert_eq!(ring.status(), None);
+        let _ = ring.take_error();
+        start(&ring, 8_000, 0.0, ramp).unwrap();
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
+        let mut heard = Vec::new();
+        while heard.len() < 4_000 {
+            assert!(std::time::Instant::now() < deadline, "the last preview never came");
+            let ready = ring.write.load(Ordering::Acquire).wrapping_sub(ring.read.load(Ordering::Relaxed)).min(256);
+            let mut buf = vec![0.0f32; 8 * ready];
+            out.mix(&ring, &mut buf, 8, phones);
+            assert!(buf.chunks(8).all(|f| f[0] == 0.0 && f[1] == 0.0), "only where it is aimed");
+            heard.extend(buf.chunks(8).map(|f| f[2]));
+        }
+        assert!(heard.windows(2).all(|w| w[1] >= w[0]), "the ramp whole, from its start");
+    }
+
     #[test]
     fn a_preview_cut_off_where_all_of_it_was_played_fades_too() {
         let (ring, mut out) = (PreviewRing::with_frames(1024), PreviewOut::default());

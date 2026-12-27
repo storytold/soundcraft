@@ -1860,6 +1860,31 @@ fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     assert!(markers.iter().any(|m| m.name == "Song" && m.track.is_none()), "ruler markers stay");
 }
 
+/// A file that is gone, a folder, or something that isn't audio is refused or fails when opened,
+/// with a reason; nothing is left waiting to play and the session is untouched.
+#[test]
+fn previewing_a_missing_or_unreadable_file_says_so_and_changes_nothing() {
+    let dir = fresh_dir("preview-odd");
+    std::fs::write(dir.join("text.wav"), b"not audio").unwrap();
+    let mut e = Engine::default();
+    e.live_audio = true;
+    let (before, revision) = (e.session().clone(), e.revision);
+    for path in [dir.join("gone.wav"), dir.clone(), dir.join("text.wav")] {
+        match e.execute("file.preview_audio", &json!({"path": path})) {
+            Err(error) => assert!(!error.to_string().is_empty()),
+            Ok(sent) => {
+                // Opened on the player's thread: the decoder says why.
+                assert_eq!(sent["sent"], true, "{path:?}: {sent}");
+                let source = e.take_preview().unwrap();
+                assert!(source.decoder(|| true).is_err(), "{path:?} decodes");
+            }
+        }
+        e.transport_requests.clear();
+        assert!(e.take_preview().is_none(), "{path:?}: nothing left waiting");
+    }
+    assert!(*e.session() == before && e.revision == revision && !e.can_undo());
+}
+
 /// Listening to a file asks the host to play it and changes nothing else.
 #[test]
 fn previewing_a_file_leaves_the_session_and_undo_alone() {

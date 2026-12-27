@@ -175,4 +175,32 @@ mod tests {
         assert!(spec.menu.is_empty() && spec.undoable);
         assert!(spec.params.contains("path?") && spec.params.contains("null"));
     }
+
+    /// What a control-port client may send: every wrong kind of value, names no path has, a very
+    /// long name, and thousands of changes in a row. Refusals change nothing; the rest leave one
+    /// well-formed setting that Undo takes back.
+    #[test]
+    fn odd_requests_are_refused_or_kept_whole() {
+        let mut e = with_phones();
+        for wrong in [json!(true), json!(1.5), json!(f64::MAX), json!([]), json!({}), json!(["Phones"]), json!(""), json!("   ")] {
+            assert!(e.execute("setup.audition_path", &json!({"path": wrong})).is_err(), "{wrong}");
+        }
+        for wrong in [json!(u64::MAX), json!(-0.0), json!(1e300), json!(1025)] {
+            assert!(e.execute("setup.audition_path", &json!({"device_channels": wrong})).is_err(), "{wrong}");
+        }
+        for name in ["x".repeat(100_000), "Phones\0".into(), "Pho nes".into(), "Phönes".into()] {
+            assert!(e.execute("setup.audition_path", &json!({"path": name})).is_err());
+        }
+        assert_eq!(named(&e), None, "refusals change nothing");
+        assert_eq!(set(&mut e, json!("  phones\n"))["path"], "Phones", "white space around a name is dropped as setup.io drops it");
+        let steps = e.undo_history().len();
+        for i in 0..10_000 {
+            set(&mut e, if i % 2 == 0 { Value::Null } else { json!("Phones") });
+        }
+        assert_eq!(named(&e), Some("Phones"));
+        assert!(e.session().edit.flags.iter().filter(|f| f.starts_with("io.audition_path=")).count() == 1, "one setting");
+        assert!(e.undo_history().len() >= steps, "each change a step, as far as Undo keeps them");
+        assert!(e.undo());
+        assert_eq!(named(&e), None);
+    }
 }

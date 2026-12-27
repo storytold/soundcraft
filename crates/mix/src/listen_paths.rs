@@ -195,6 +195,41 @@ mod tests {
         assert!(preview_target(&s, 8).main);
     }
 
+    /// Settings a session file may hold that no command writes: an empty name, a name with '=' in
+    /// it, two settings at once, a path far past any device, paths and a main wider than the
+    /// widest strip. None of them panics, every gain is a number, and every channel is one the
+    /// device has (or channel 1 when it reports none).
+    #[test]
+    fn odd_settings_from_a_session_file_play_somewhere_the_device_has() {
+        let odd = [
+            ("Out 1-2", 0, ChannelFormat::Stereo),
+            ("a=b", 2, ChannelFormat::Stereo),
+            ("Far", u16::MAX, ChannelFormat::Stereo),
+            ("Huge", 0, ChannelFormat::Ambisonics(7)),
+            ("", 4, ChannelFormat::Mono),
+        ];
+        let flags: [&[&str]; 6] = [&[""], &["a=b"], &["Far"], &["Huge"], &["Gone", "a=b"], &["a=b", "Far"]];
+        for main in [ChannelFormat::Stereo, ChannelFormat::Ambisonics(7), ChannelFormat::Atmos916] {
+            for names in flags {
+                let mut s = session(&odd);
+                s.outputs[0].format = main;
+                for n in names {
+                    name(&mut s, n);
+                }
+                for channels in [0, 1, 2, 3, 16, 64, 1024, usize::MAX] {
+                    let t = preview_target(&s, channels);
+                    assert!(t.width <= MAX_CHANNELS && t.gains.iter().flatten().all(|g| g.is_finite()), "{names:?} {channels}: {t:?}");
+                    assert!(t.channels().count() > 0, "{names:?} {channels}: plays nowhere");
+                    assert!(t.channels().all(|(c, _)| c < channels.max(1)), "{names:?} on {channels}: {:?}", placed(t));
+                }
+            }
+        }
+        // A name with '=' in it is found whole.
+        let mut s = session(&odd);
+        name(&mut s, "a=b");
+        assert_eq!(audition_path(&s).map(|(i, _)| i), Some(1));
+    }
+
     #[test]
     fn speakers_past_the_widest_path_fall_back_to_the_first_channel() {
         assert_eq!(placed(PreviewTarget::pair(4, 20, 21, false)), [(4, BOTH)]);
