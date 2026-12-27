@@ -643,8 +643,10 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
             app.plugin_slot.reveal
         };
     }
-    // `show` still brings it in front of Mix, unless it was closed or put behind another tab meanwhile.
-    let waits = |p: Panel| if edit || !app.ui.mix_separate { shows(layout, p) } else { elsewhere };
+    // `show` still brings it in front of Mix, unless it was closed or put behind another tab meanwhile. A Mix window of its
+    // own would take the request.
+    let one_page = !app.ui.mix_separate || plugin_panels_elsewhere(app, false);
+    let waits = |p: Panel| if shown(p) { one_page && shows(layout, p) } else { elsewhere };
     app.plugin_manager.reveal = asked.0 && waits(Panel::Plugins);
     app.plugin_browser.reveal = asked.1 && waits(Panel::PluginBrowser);
     if edit {
@@ -1098,11 +1100,13 @@ mod tests {
             sync_both(&mut app);
             let shows = [&app.ui.docking, &app.ui.mix_docking].map(|w| w.layout().contains(&super::Panel::PluginBrowser));
             assert_eq!(shows, [true, !one_page], "(Edit, Mix), on one page: {one_page}");
-            (app.plugin_browser.reveal, app.plugin_manager.reveal) = (true, true);
-            let mix = app.ui.mix_docking.clone();
-            super::publish_visibility(&mut app, &mix, false, None);
-            let asked = (app.plugin_browser.reveal, app.plugin_manager.reveal);
-            assert_eq!(asked, (one_page, one_page), "asked for in Mix, they still have to come to the front in Edit");
+            for edit in [false, true] {
+                (app.plugin_browser.reveal, app.plugin_manager.reveal) = (true, true);
+                let dock = if edit { app.ui.docking.clone() } else { app.ui.mix_docking.clone() };
+                super::publish_visibility(&mut app, &dock, edit, None);
+                let asked = (app.plugin_browser.reveal, app.plugin_manager.reveal);
+                assert_eq!(asked, (one_page, one_page), "asked for while a window is drawn, they come to the front in Edit and never in the other");
+            }
         }
     }
 

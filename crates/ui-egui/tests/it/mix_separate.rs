@@ -446,7 +446,8 @@ fn plugin_panels_come_in_front_of_mix_when_both_are_asked_for_and_from_a_docked_
     };
     cover(&mut h);
     let app = h.state_mut();
-    (app.plugin_browser.opened(), app.plugin_manager.opened());
+    app.plugin_browser.opened();
+    app.plugin_manager.opened();
     assert_eq!(covered(&mut h), [false, false]);
     cover(&mut h);
     h.get_by_label("Full browser").click();
