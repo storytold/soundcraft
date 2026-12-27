@@ -255,6 +255,12 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        self.stop_play_following();
+    }
+
+    /// [`Self::stop_play`]. Whether the insertion went to where the transport stopped, which a selection made
+    /// during a record pass keeps it from.
+    fn stop_play_following(&mut self) -> bool {
         let speed = self.pass_speed();
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
@@ -288,7 +294,8 @@ impl SoundApp {
         };
         // A selection moved or made during the record pass is where the transport goes after it.
         let cued = std::mem::take(&mut self.selection_cued);
-        if follow_insertion && !cued {
+        let follows = follow_insertion && !cued;
+        if follows {
             let pos = self.engine.transport.position;
             let edit = &mut self.engine.session_mut().edit;
             edit.selection = Range::point(pos);
@@ -298,6 +305,7 @@ impl SoundApp {
         }
         self.edit_layout.stopped = after_playback.then_some((scroll, self.engine.transport.position));
         self.edit_layout.follow_hold = false;
+        follows
     }
 
     /// Stop, with `rest` asked for right after it. A move among those set the insertion when its command ran, before
@@ -320,10 +328,10 @@ impl SoundApp {
             };
             (selection.start == at || selection.contains(at)).then_some((at, own))
         });
-        let collapses = edit.insertion_follows_playback && !self.selection_cued;
         self.selection_cued |= moved.is_some_and(|(_, own)| own);
-        self.stop_play();
-        if collapses && let Some((at, false)) = moved {
+        if self.stop_play_following()
+            && let Some((at, false)) = moved
+        {
             let edit = &mut self.engine.session_mut().edit;
             edit.selection = Range::point(at);
             if edit.link_timeline_edit {
@@ -4700,6 +4708,22 @@ mod tests {
             app.handle_transport(1.0 / 60.0);
             let expected = if drag { Range::new(96_000, 144_000) } else { Range::point(stopped) };
             assert_eq!(app.engine.session().edit.selection, expected, "selection made during the pass: {drag}");
+        }
+    }
+
+    /// So it is when the Stop and a move into the selection are handled in one go.
+    #[test]
+    fn a_selection_made_during_a_record_pass_is_kept_with_a_move_right_after_the_stop() {
+        for stop in ["transport.stop", "transport.cancel_take"] {
+            let mut app = midi_pass();
+            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
+            app.handle_transport(0.25);
+            assert!(app.engine.transport.recording, "recording goes on");
+            app.run(stop, json!({})).unwrap();
+            app.engine.transport_requests.push(TransportRequest::Locate(120_000));
+            app.handle_transport(1.0 / 60.0);
+            assert_eq!(app.engine.session().edit.selection, Range::new(96_000, 144_000), "{stop}");
         }
     }
 
