@@ -1,0 +1,173 @@
+//! Plugin windows in native windows of their own (Window › Plugins in Separate Windows), so they can stand outside the
+//! main window, also on another monitor. They show what they show inside it ([`super::plugins::contents`]).
+
+use egui::{Context, Pos2, Vec2, ViewportId, pos2, vec2};
+
+use super::SoundApp;
+use super::plugins::{Contents, Popups, contents};
+use crate::plugin_windows::Slot;
+
+const MARGIN: f32 = 8.0;
+/// How far a new window stands from the main window's corner, and from the one opened before it.
+const FIRST: Vec2 = vec2(80.0, 90.0);
+const STEP: f32 = 26.0;
+
+/// The native plugin windows, for as long as the app runs.
+#[derive(Default)]
+pub(crate) struct NativeWindows {
+    open: Vec<Native>,
+    /// Where each slot's window stood when it was last seen, for when it opens again.
+    places: Vec<(Slot, Pos2)>,
+    made: u64,
+    /// The connected monitors, in the pass after a window that has just opened asked for them.
+    monitors: Option<Vec<egui::Rect>>,
+}
+
+struct Native {
+    at: Slot,
+    /// Stays with the window when it shows another slot's plugin.
+    id: ViewportId,
+    /// Where it was asked to open. Asked for again it would move back there, so it stays as it was.
+    start: Option<Pos2>,
+    focused: bool,
+    /// A text field in it had the keyboard when it last drew.
+    text: bool,
+    /// A menu, a text field or a drag was open when it last drew, which takes the next Escape, or Escape was still
+    /// down, whose repeats are no presses of their own.
+    busy: bool,
+    /// It was seen on a connected monitor, or brought back to one, since it opened.
+    on_screen: bool,
+}
+
+impl NativeWindows {
+    /// Whether `id` is one of these windows.
+    pub fn has(&self, id: ViewportId) -> bool {
+        self.open.iter().any(|w| w.id == id)
+    }
+
+    /// Whether one of them has just opened, and may stand where a monitor was that is gone.
+    pub fn wants_monitors(&self) -> bool {
+        self.open.iter().any(|w| !w.on_screen)
+    }
+
+    /// The slot whose window has the keyboard.
+    pub fn focused(&self) -> Option<Slot> {
+        self.open.iter().find(|w| w.focused).map(|w| w.at)
+    }
+
+    /// Whether a text field in one of them has the keyboard.
+    pub fn text_focused(&self) -> bool {
+        self.open.iter().any(|w| w.focused && w.text)
+    }
+
+    /// Forgets the windows of slots that aren't `open` any more, but for the one about to show `next` instead.
+    fn keep(&mut self, open: &[Slot], next: Option<(Slot, Slot)>) {
+        self.open.retain(|w| open.contains(&w.at) || next.is_some_and(|(_, old)| old == w.at));
+    }
+
+    /// The window of `at`: its own, the one that showed `replaced`, or a new one near `main`, the main window's corner.
+    fn window(&mut self, at: Slot, replaced: Option<Slot>, main: Option<Pos2>) -> usize {
+        if let Some(i) = self.open.iter().position(|w| w.at == at) {
+            return i;
+        }
+        if let Some(i) = replaced.and_then(|old| self.open.iter().position(|w| w.at == old)) {
+            if let Some(w) = self.open.get_mut(i) {
+                w.at = at;
+            }
+            return i;
+        }
+        let seen = self.places.iter().find(|(slot, _)| *slot == at).map(|(_, place)| *place);
+        let start = seen.or_else(|| main.map(|m| m + FIRST + Vec2::splat(STEP * self.open.len() as f32)));
+        self.made += 1;
+        let id = ViewportId::from_hash_of(("soundcraft.plugin", self.made));
+        self.open.push(Native { at, id, start, focused: false, text: false, busy: false, on_screen: false });
+        self.open.len() - 1
+    }
+
+    fn stands(&mut self, at: Slot, place: Pos2) {
+        match self.places.iter_mut().find(|(slot, _)| *slot == at) {
+            Some(seen) => seen.1 = place,
+            None => self.places.push((at, place)),
+        }
+    }
+}
+
+/// Whether plugin windows are native ones now: asked for, and possible here.
+pub(super) fn on(app: &SoundApp, ctx: &Context) -> bool {
+    app.ui.plugins_separate && !ctx.embed_viewports()
+}
+
+/// Before the plugin windows draw.
+pub(super) fn begin(app: &mut SoundApp, ctx: &Context) {
+    if on(app, ctx) {
+        app.native_plugins.keep(&app.ui.plugin_windows, app.ui.plugin_window_focus.replaced);
+    } else {
+        app.native_plugins.open.clear();
+    }
+    app.native_plugins.monitors = if app.native_plugins.wants_monitors() { app.video_window.monitors.take() } else { None };
+}
+
+/// Shows `view` in a native window, opened with room for `size`. Returns whether it stays open.
+pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title: &str, size: Vec2, popups: &mut Popups) -> bool {
+    let at = view.at;
+    let replaced = app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at).map(|(_, old)| old);
+    let main = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
+    let index = app.native_plugins.window(at, replaced, main);
+    let Some((id, start, was_busy)) = app.native_plugins.open.get(index).map(|w| (w.id, w.start, w.busy)) else { return true };
+    // Over the main window while SoundCraft is in use, and out of the way of other programs.
+    let in_use = ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)));
+    let level = if in_use { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+    let mut builder = crate::os_window::builder()
+        .with_title(title)
+        .with_inner_size(size + Vec2::splat(2.0 * MARGIN))
+        .with_min_inner_size([240.0, 120.0])
+        .with_window_level(level);
+    if let Some(start) = start {
+        builder = builder.with_position(start);
+    }
+    // A modal dialog in the main window holds back the shortcuts here too, as in the separate Mix window.
+    let held = app.ui.show_search || crate::framework::modal_open(ctx);
+    ctx.show_viewport_immediate(id, builder, |ui, _| {
+        ui.set_style(ui.ctx().global_style());
+        let ctx = ui.ctx().clone();
+        if view.focus_into {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        crate::shortcuts::clipboard_keys(&ctx, &[]);
+        // The main window's pass saw only its own pointer: a knob held here is held too.
+        app.pointer_down |= ctx.input(|i| i.pointer.any_down());
+        app.end_step_at_new_gesture(&ctx);
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            app.end_plugin_turn();
+        }
+        if !held {
+            // The main window's dialogs go by its own focus, which this window's shortcuts must leave as it was.
+            let main_focus = (app.dialogs.focus_elsewhere, app.dialogs.focus_before);
+            crate::shortcuts::handle(app, &ctx);
+            (app.dialogs.focus_elsewhere, app.dialogs.focus_before) = main_focus;
+        }
+        let escape = !was_busy && crate::framework::escape_pressed(&ctx);
+        egui::Frame::NONE.fill(ui.visuals().window_fill).inner_margin(MARGIN).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            contents(app, ui, view, popups);
+        });
+        let (focused, close, outer) = ctx.input(|i| (i.focused, i.viewport().close_requested(), i.viewport().outer_rect));
+        let text = ctx.text_edit_focused();
+        if let Some(w) = app.native_plugins.open.get_mut(index) {
+            (w.focused, w.text) = (focused, text);
+            w.busy = text || egui::Popup::is_any_open(&ctx) || ctx.dragged_id().is_some() || ctx.input(|i| i.key_down(egui::Key::Escape));
+        }
+        let NativeWindows { open, monitors, .. } = &mut app.native_plugins;
+        let moved = match open.get_mut(index).filter(|w| !w.on_screen).zip(monitors.as_ref()) {
+            Some((w, monitors)) => {
+                w.on_screen = true;
+                super::video_window::bring_to(&ctx, outer, monitors)
+            }
+            None => false,
+        };
+        if let Some(outer) = outer.filter(|_| !moved) {
+            app.native_plugins.stands(at, pos2(outer.min.x, outer.min.y));
+        }
+        !(close || escape)
+    })
+}

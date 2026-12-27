@@ -125,6 +125,7 @@ impl SoundApp {
             forward: None,
             text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
+            native_plugins: Default::default(),
             pending_send_pre_fader: HashMap::new(),
             song_start_warning_doc: None,
             edit_scroll_into_view: None,
@@ -369,7 +370,8 @@ impl SoundApp {
         let mix_seen = |i: &egui::InputState| {
             self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
         };
-        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
+        let plugin_seen = |i: &egui::InputState| i.raw.viewports.iter().any(|(id, w)| self.native_plugins.has(*id) && w.visible() != Some(false));
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i) && !plugin_seen(i));
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
@@ -795,6 +797,12 @@ impl SoundApp {
                 p.set_auditions(self.engine.auditions());
             }
         }
+    }
+
+    /// Whether a text field has the keyboard in a window other than the main one, which the macOS menu bar leaves the
+    /// editing keys to.
+    pub fn types_in_other_window(&self) -> bool {
+        self.ui.mix_separate && self.text_focused_in_other_window || self.native_plugins.text_focused()
     }
 
     /// Ends the open undo step when this pass of a window (the main one or the separate Mix window, each with a pointer

@@ -1,0 +1,163 @@
+//! Window › Plugins in Separate Windows: a plugin window is a native window, which works as one inside the main window.
+use std::cell::{Cell, RefCell};
+
+use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, vec2};
+use serde_json::json;
+use soundcraft_model::TrackId;
+use soundcraft_ui_egui::{Services, SoundApp, video_window};
+
+thread_local! {
+    /// The native windows the last frame drew: each one's id, title and the names of its controls.
+    static DRAWN: RefCell<Vec<(ViewportId, String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
+    /// The next frame's events in the native windows, and whether their close button was pressed.
+    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    static CLOSE: Cell<bool> = const { Cell::new(false) };
+    /// Where the native window stands, and where it was last moved to.
+    static PLACE: Cell<Option<Rect>> = const { Cell::new(None) };
+    static MOVED: Cell<Option<Pos2>> = const { Cell::new(None) };
+}
+
+fn input(window: ViewportId, front: bool, events: Vec<Event>, close: bool) -> RawInput {
+    let info = ViewportInfo { focused: Some(front), events: close.then_some(ViewportEvent::Close).into_iter().collect(), ..Default::default() };
+    RawInput {
+        viewport_id: window,
+        viewports: [(window, info)].into_iter().collect(),
+        focused: front,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
+        events,
+        ..Default::default()
+    }
+}
+
+struct Windows {
+    ctx: egui::Context,
+    app: SoundApp,
+    track: TrackId,
+}
+
+impl Windows {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        ctx.enable_accesskit();
+        ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(|ctx, viewport| {
+            let mut raw = input(viewport.ids.this, true, EVENTS.take(), CLOSE.take());
+            for info in raw.viewports.values_mut() {
+                info.outer_rect = PLACE.get();
+            }
+            let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
+            output.textures_delta.clear();
+            for command in output.viewport_output.values().flat_map(|v| &v.commands) {
+                if let egui::ViewportCommand::OuterPosition(to) = command {
+                    MOVED.set(Some(*to));
+                }
+            }
+            let nodes = output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+            let names = nodes.iter().filter_map(|(_, node)| node.label().map(str::to_owned)).collect();
+            DRAWN.with_borrow_mut(|drawn| drawn.push((viewport.ids.this, viewport.builder.title.clone().unwrap_or_default(), names)));
+        });
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let track = app.engine.session().tracks[0].id;
+        for (slot, plugin) in [(3, "mod_delay"), (4, "compressor")] {
+            app.engine.execute("mix.insert", &json!({"track": track.0, "slot": slot, "plugin": plugin})).unwrap();
+        }
+        let mut w = Windows { ctx, app, track };
+        w.frames(2);
+        w.app.run("window.plugins_separate", json!({"value": true})).unwrap();
+        w
+    }
+
+    fn frames(&mut self, count: usize) {
+        for _ in 0..count {
+            DRAWN.take();
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input(ViewportId::ROOT, false, Vec::new(), false), |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    fn open(&mut self, slot: usize) {
+        self.app.run("window.plugin", json!({"track": self.track.0, "slot": slot})).unwrap();
+        self.frames(3);
+    }
+
+    fn press(&mut self, key: Key) {
+        for pressed in [true, false] {
+            EVENTS.set(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+            self.frames(2);
+        }
+    }
+
+    /// The one native window there is: its id, title and controls.
+    fn only(&self) -> (ViewportId, String, Vec<String>) {
+        let drawn = DRAWN.with_borrow(Clone::clone);
+        assert_eq!(drawn.len(), 1, "one native window: {drawn:?}");
+        drawn[0].clone()
+    }
+}
+
+/// The reusable window stays the same native window, where the user put it, when it shows another insert.
+#[test]
+fn another_plugin_shows_in_the_same_native_window() {
+    let mut w = Windows::new();
+    w.open(3);
+    let (id, title, _) = w.only();
+    assert!(title.contains("Delay"), "{title}");
+    w.open(4);
+    let (now, title, names) = w.only();
+    assert_eq!(now, id);
+    assert!(title.contains("Compressor") && names.iter().any(|n| n == "Release"), "{title}: {names:?}");
+    assert!(w.ctx.memory(|m| m.area_rect(egui::Id::unique(("plugin", w.track.0, 4_usize)))).is_none(), "and not in the main window too");
+}
+
+/// Space plays from a native plugin window, whose first control has the focus; Escape and the close button close it.
+#[test]
+fn a_native_plugin_window_takes_the_transport_keys_and_closes() {
+    let mut w = Windows::new();
+    w.open(4);
+    w.press(Key::Space);
+    assert!(w.app.is_playing());
+    w.press(Key::Space);
+    assert!(!w.app.is_playing());
+    w.press(Key::Escape);
+    assert!(w.app.ui.plugin_windows.is_empty(), "Escape closes it");
+    w.open(4);
+    w.only();
+    CLOSE.set(true);
+    w.frames(2);
+    assert!(w.app.ui.plugin_windows.is_empty(), "and so does its close button");
+}
+
+/// Turned off, the open windows go back into the main one.
+#[test]
+fn turned_off_the_plugin_windows_return_to_the_main_window() {
+    let mut w = Windows::new();
+    w.open(4);
+    w.app.run("window.plugins_separate", json!({"value": false})).unwrap();
+    w.frames(3);
+    assert!(DRAWN.with_borrow(Vec::is_empty));
+    assert!(w.ctx.memory(|m| m.area_rect(egui::Id::unique(("plugin", w.track.0, 4_usize)))).is_some());
+}
+
+/// A window that opens again where a monitor was that is gone comes back to one that is there, and stays on one that is.
+#[test]
+fn a_plugin_window_on_a_monitor_that_is_gone_comes_back() {
+    let first = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let second = first.translate(vec2(1920.0, 0.0));
+    let mut w = Windows::new();
+    PLACE.set(Some(Rect::from_min_size(second.min + vec2(200.0, 200.0), vec2(500.0, 400.0))));
+    for (monitors, moved) in [(vec![first, second], false), (vec![first], true)] {
+        w.open(4);
+        assert!(video_window::wants_monitors(&w.app));
+        video_window::set_monitors(&mut w.app, monitors);
+        w.frames(1);
+        assert!(!video_window::wants_monitors(&w.app));
+        assert_eq!(MOVED.take().is_some_and(|to| first.contains(to)), moved);
+        CLOSE.set(true);
+        w.frames(2);
+    }
+}

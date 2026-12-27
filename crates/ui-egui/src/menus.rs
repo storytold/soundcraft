@@ -26,6 +26,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.edit", "Edit", "Window > Edit", Some("Cmd+=")),
     ("window.toggle_mix_edit", "Toggle Mix/Edit", "", Some("Cmd+=")),
     ("window.mix_separate", "Mix in Separate Window", "", None),
+    ("window.plugins_separate", "Plugins in Separate Windows", "", None),
     ("window.transport", "Transport", "Window > Transport", Some("Cmd+1")),
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
     ("window.memory_locations", "Memory Locations", "Window > Memory Locations", Some("Cmd+5")),
@@ -443,6 +444,18 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                         .changed()
                                     {
                                         let _ = run_ui_command(app, "window.mix_separate", &json!({"value": separate}));
+                                        ui.close();
+                                    }
+                                    let mut separate = app.ui.plugins_separate;
+                                    if !ui.ctx().embed_viewports()
+                                        && ui
+                                            .checkbox(&mut separate, crate::localization::text("Plugins in Separate Windows"))
+                                            .on_hover_text(crate::localization::text(
+                                                "Plugin windows can leave the main window, e.g. for a second monitor",
+                                            ))
+                                            .changed()
+                                    {
+                                        let _ = run_ui_command(app, "window.plugins_separate", &json!({"value": separate}));
                                         ui.close();
                                     }
                                     let mut separate = app.ui.video_separate;
@@ -1196,6 +1209,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             let v = toggle(&mut app.ui.mix_separate);
             crate::mix_window::bring_forward(app, MainWindow::Mix);
             v
+        }
+        "window.plugins_separate" => {
+            if app.docking_context.as_ref().map_or(crate::video_window::EMBEDDED_UNTIL_ASKED, egui::Context::embed_viewports) {
+                return Some(Err("window.plugins_separate: this build cannot open more than one native window".into()));
+            }
+            toggle(&mut app.ui.plugins_separate)
         }
         "window.edit" => {
             app.ui.window = MainWindow::Edit;

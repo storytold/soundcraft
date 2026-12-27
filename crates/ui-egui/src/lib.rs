@@ -239,6 +239,8 @@ pub struct UiState {
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
+    /// Plugin windows are native windows of their own (Window › Plugins in Separate Windows).
+    pub plugins_separate: bool,
     pub show_io_setup: bool,
     pub show_shortcuts: bool,
     pub show_clip_effects: bool,
@@ -389,6 +391,7 @@ impl Default for UiState {
             audio: soundcraft_playback::AudioConfig::default(),
             record_offset: 0,
             mix_separate: false,
+            plugins_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
             show_clip_effects: false,
@@ -861,6 +864,7 @@ pub struct SoundApp {
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
     pub text_focused_in_other_window: bool,
     pub(crate) video_window: video_window::SeparateState,
+    pub(crate) native_plugins: panels::plugin_native::NativeWindows,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells

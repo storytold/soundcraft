@@ -105,6 +105,7 @@ mod plugin_drag;
 mod plugin_eq_view;
 mod plugin_fine_sliders;
 mod plugin_manager;
+mod plugin_native;
 mod plugin_preset_file;
 mod plugin_slot;
 mod plugin_typed_values;
