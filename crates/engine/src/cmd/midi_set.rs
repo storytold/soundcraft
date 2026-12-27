@@ -36,7 +36,7 @@ fn store(e: &mut Engine, id: ClipId, sequence: Sequence) -> bool {
         return false;
     };
     let mut sorted = old.clone();
-    sorted.sort();
+    super::midi::sort_tracked(&mut sorted);
     if *old == sequence || sorted == sequence {
         return false;
     }
@@ -46,14 +46,12 @@ fn store(e: &mut Engine, id: ClipId, sequence: Sequence) -> bool {
     true
 }
 
-/// Sort as `Sequence::sort` does and say where the marked notes end up. Matching by value would
+/// Sort as [`super::midi::sort_tracked`] does and say where the marked notes end up. Matching by value would
 /// pick the wrong one of two equal notes.
 fn sort_marked(sequence: &mut Sequence, marked: Vec<bool>) -> Vec<usize> {
-    let mut notes: Vec<(Note, bool)> = sequence.notes.drain(..).zip(marked).collect();
-    notes.sort_by_key(|(n, _)| (n.start, n.pitch, n.channel, n.length, n.velocity));
-    let indices = notes.iter().enumerate().filter(|(_, n)| n.1).map(|(i, _)| i).collect();
-    sequence.notes = notes.into_iter().map(|n| n.0).collect();
-    sequence.sort();
+    let new_of = super::midi::sort_tracked(sequence);
+    let mut indices: Vec<usize> = new_of.into_iter().zip(marked).filter(|n| n.1).map(|n| n.0).collect();
+    indices.sort_unstable();
     indices
 }
 

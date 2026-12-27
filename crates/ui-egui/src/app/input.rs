@@ -5,6 +5,9 @@ impl SoundApp {
     /// frame (so drags span frames like real ones), keys as press+release pairs, text at once.
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.editor_poll_due = true;
+        // Here rather than in the player: the one that let go of them may be gone itself. Not with the editor polls, which
+        // a command can ask for in the middle of a frame: this counts the frames.
+        soundcraft_engine::release_dropped_plugins();
         self.note_host_geometry(ctx, raw);
         // Expire before injecting: a gesture that can no longer reach a UI pass must not put one
         // last copy of its events into this pass after its request was already canceled.
@@ -119,7 +122,7 @@ impl SoundApp {
             *events = waiting;
         }
         // A press on nothing leaves egui free for the next one, such as a pen's after a palm's.
-        let free = held && !ctx.egui_is_using_pointer();
+        let free = !(held && ctx.egui_is_using_pointer());
         // Where in `events` that press is, if it came in this input.
         let mut came = None;
         let mut coming = std::mem::take(events).into_iter().peekable();
@@ -263,7 +266,7 @@ impl SoundApp {
                         let r = self.run("mix.sampler_load", json!({"track": track.0, "path": path}));
                         self.sample_loaded(track, path, r);
                     }
-                    Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
+                    Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
                 }
             } else {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
@@ -278,7 +281,7 @@ impl SoundApp {
             Ok(path) => {
                 let _ = self.run("mix.impulse_load", json!({"track": track.0, "slot": slot, "path": path}));
             }
-            Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
+            Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
         }
     }
 }

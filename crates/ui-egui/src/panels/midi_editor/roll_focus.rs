@@ -302,6 +302,10 @@ fn step(ui: &Ui, current: usize, last: usize) -> Option<(usize, bool)> {
 /// The keys of the focused roll: go to a note and select it (with Shift, add it to the selection), select all, move and
 /// delete. An edit is announced, since the note it changed may be spoken only when the focus reaches it.
 pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base_tick: i64) {
+    // The roll reads raw key events before egui draws a modal in the same frame.
+    if app.dialogs.batch_rename_open() {
+        return;
+    }
     let notes = &g.sequence.notes;
     let Some(current) = app.midi.current_note(notes.len()) else { return };
     if let Some((next, extend)) = step(ui, current, notes.len() - 1) {

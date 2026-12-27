@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use soundcraft_engine::{Engine, file_access};
 use soundcraft_interchange::aaf::{AafOptions, MediaError, MediaInfo, MediaResolver, read_aaf, read_turnover_from};
 use soundcraft_model::{ChannelFormat, MAX_NAME_CHARS, Session, TrackKind};
-use soundcraft_time::SampleRate;
+use soundcraft_time::{SampleRate, TimeFormat};
 use std::{
     io::{Cursor, Read},
     path::PathBuf,
@@ -301,6 +301,106 @@ fn rust_reader_turns_an_aaf_file_into_editable_tracks() {
     assert_eq!(edits, [(48000, 96000, 48000), (192000, 48000, 168000), (0, 240000, 72000)]);
     assert_eq!(e.session().timecode_start, 3600 * 48000);
     assert_eq!(e.session().tracks[1].channels(), 2);
+}
+
+/// A synthetic AAF in the shape Logic Pro 10.7 exports (issue #2504), written by
+/// `tests/fixtures/logic-pro-shape.py`: one stereo track as two mono slots, each edit inside a
+/// Mono Audio Gain effect, the timecode slot clocked in samples. Its two mono WAVs are written
+/// here.
+struct LogicFolder {
+    dir: PathBuf,
+}
+impl LogicFolder {
+    fn new() -> Self {
+        Self::with(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logic-pro-shape.aaf")).unwrap())
+    }
+    fn with(aaf: Vec<u8>) -> Self {
+        let dir = Fixture::new().dir.with_extension("logic");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Scene.aaf"), aaf).unwrap();
+        for name in ["Synthetic door.L.wav", "Synthetic door.R.wav"] {
+            let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.25; 96000]] };
+            let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+            std::fs::write(dir.join(name), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+        }
+        Self { dir }
+    }
+    fn preview(&self) -> soundcraft_engine::Result<Value> {
+        Engine::default().execute("file.preview_aaf", &json!({"path": self.dir.join("Scene.aaf"), "media_dir": self.dir}))
+    }
+    /// Why the file is refused: what the preview says, which is the shared reader's reason, and the
+    /// reason of the reader that gets a turn after it and reads Logic Pro's exports.
+    fn refusals(&self) -> [String; 2] {
+        let options = AafOptions { composition: None, base_dir: &self.dir, default_name: "Scene" };
+        let mut media = soundcraft_engine::io::LocalMedia { media_dir: Some(std::fs::canonicalize(&self.dir).unwrap()) };
+        let file = std::fs::File::open(self.dir.join("Scene.aaf")).unwrap();
+        [self.preview().unwrap_err().to_string(), read_aaf(file, &options, &mut media).unwrap_err().to_string()]
+    }
+}
+impl Drop for LogicFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Issue #2504: a Logic Pro export was refused at its timecode slot, and then at its sound
+/// definition, its gain effects and its master clips. Its tracks and edits now import, and the
+/// levels it carries are said to be left out.
+#[test]
+fn a_logic_pro_export_imports_its_tracks_and_edits() {
+    let f = LogicFolder::new();
+    let preview = f.preview().unwrap();
+    let plan = &preview["plan"];
+    assert_eq!(plan["name"], "Synthetic Logic scene");
+    assert_eq!(plan["frame_rate"], json!({"rate": [24, 1], "drop": false}));
+    assert_eq!(plan["timecode_start"], json!([0, 1]));
+    assert_eq!(plan["sample_rate"], 48000);
+    let names: Vec<_> = plan["tracks"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Door -L", "Door -R"]);
+    let sources: Vec<_> = plan["sources"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(sources, ["Synthetic door.L.wav", "Synthetic door.R.wav"]);
+    let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    // One edit a side has a level envelope with points; the envelope without points is no level.
+    assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 2 edit(s)")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("Timecode is clocked in samples: its rate is read as 24 fps")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("Skipped non-audio slot")), "{warnings:?}");
+
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+    let tracks: Vec<Vec<_>> = e.session().tracks.iter().map(|t| t.clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect()).collect();
+    let edits = vec![(24000, 36000, 12000), (66000, 24000, 48000)];
+    assert_eq!(tracks, [edits.clone(), edits]);
+}
+
+/// An edit whose recording is missing doesn't play, so its level isn't counted among those that are left out.
+#[test]
+fn the_levels_left_out_of_a_logic_pro_export_are_those_of_the_edits_that_play() {
+    let f = LogicFolder::new();
+    std::fs::remove_file(f.dir.join("Synthetic door.R.wav")).unwrap();
+    let preview = f.preview().unwrap();
+    let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 1 edit(s)")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("Missing media: ") && w.ends_with("; 2 edit(s) skipped")), "{warnings:?}");
+}
+
+/// Only the gain effect Logic Pro puts on each edit is looked through: an edit inside any other
+/// effect is still refused, by name.
+#[test]
+fn an_effect_other_than_gain_on_an_edit_is_still_refused() {
+    // The Mono Audio Gain operation's identifier as the file stores it, and one that is not it.
+    let gain = [0x94, 0xa8, 0x2e, 0x9d, 0x68, 0x09, 0xd3, 0x11, 0x8a, 0x38, 0x00, 0x50, 0x04, 0x0e, 0xf7, 0xd2];
+    let mut bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logic-pro-shape.aaf")).unwrap();
+    let mut found = 0;
+    let mut at = 0;
+    while let Some(i) = bytes[at..].windows(gain.len()).position(|w| w == gain) {
+        bytes[at + i] ^= 0xff;
+        at += i + gain.len();
+        found += 1;
+    }
+    assert!(found > 4, "the operation is named by its definition and by each edit: {found}");
+    let [shown, own] = LogicFolder::with(bytes).refusals();
+    assert!(shown.contains("in Door -L"), "{shown}");
+    assert!(own.contains("Unsupported component in Door -L: OperationGroup"), "{own}");
 }
 
 /// The recordings an import of `f` brings in, by the first sample of each.
@@ -1371,6 +1471,67 @@ fn an_audio_only_composition_clocked_at_its_sample_rate_keeps_the_default_frame_
     let mut e = Engine::default();
     e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
     assert_eq!(e.session().frame_rate, Session::new("default", SampleRate::new(48000).unwrap()).frame_rate);
+}
+
+/// An AAF at 29.97 drop that starts at 01:00:00;00, a frame that begins between two samples, with
+/// one edit at its very start, and its preview. Embedded media goes through one reader, a linked WAV
+/// through the other.
+fn drop_frame_reel(sample_rate: u32, embedded: bool) -> (DocAaf, Value) {
+    use craft_aaf::{model::Document, time::FrameRate};
+    let f = DocAaf::new();
+    let mut c = sound_composition("Reel 1", FrameRate::FPS_29_97, vec![cut(0, 0, 25)]);
+    (c.start_tc, c.drop, c.sample_rate) = (107_892, true, sample_rate);
+    let mut source = f.source("Reel.wav", 96000, embedded);
+    source.sample_rate = sample_rate;
+    source.length = craft_aaf::time::Tick::from_units(96000, i64::from(sample_rate));
+    if !embedded {
+        let audio = AudioBuffer { sample_rate, channels: vec![vec![0.25; 96000]] };
+        let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+        std::fs::write(f.dir.join("Reel.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    }
+    f.write(&Document { compositions: vec![c], sources: vec![source], ..Default::default() });
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded, "the reader this is for");
+    (f, p)
+}
+
+/// An empty session at 29.97 drop whose start is set to `timecode` as the user sets it.
+fn drop_frame_session(sample_rate: u32, timecode: &str) -> Engine {
+    let mut e = Engine::new(Session::new("Reel", SampleRate::new(sample_rate).unwrap()));
+    e.execute("setup.session", &json!({"frame_rate": "29.97 Drop"})).unwrap();
+    e.execute("setup.current_timecode", &json!({"timecode": timecode})).unwrap();
+    e
+}
+
+/// Issue #3300: the preview showed 00:59:59;29, and the session started there.
+#[test]
+fn a_drop_frame_start_keeps_its_timecode() {
+    for (rate, embedded) in [(44100, false), (48000, false), (44100, true), (48000, true)] {
+        let (f, p) = drop_frame_reel(rate, embedded);
+        assert_eq!(p["start_timecode"], "01:00:00;00", "{rate} Hz, embedded: {embedded}");
+        let mut e = Engine::default();
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        let want = drop_frame_session(rate, "01:00:00;00").session().timecode_start;
+        assert_eq!(e.session().timecode_start, want, "{rate} Hz, embedded: {embedded}");
+    }
+}
+
+/// Issue #3300: absolute mapping into a session at the AAF's own start was refused, as the edit there
+/// came out a sample before the session. In a session that starts earlier it came in a frame early.
+#[test]
+fn a_drop_frame_aaf_lands_at_its_timecode_in_a_session_with_tracks() {
+    for (rate, embedded) in [(44100, false), (48000, false), (44100, true), (48000, true)] {
+        let (f, p) = drop_frame_reel(rate, embedded);
+        for start in ["01:00:00;00", "00:59:52;00"] {
+            let mut e = drop_frame_session(rate, start);
+            e.execute("track.new", &json!({"name": "Keep"})).unwrap();
+            let params = json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0], "mapping": "absolute"});
+            e.execute("file.import_aaf", &params).unwrap();
+            let s = e.session();
+            let at = s.format_position(s.tracks[1].clips()[0].start, TimeFormat::Timecode);
+            assert_eq!(at, "01:00:00;00", "{rate} Hz, embedded: {embedded}, session at {start}");
+        }
+    }
 }
 
 /// The session has only pairwise crossfades, so where a clip has no room for both its fades the later
@@ -2488,7 +2649,7 @@ fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
         e.execute("session.save", &json!({"path": f.dir.join("fourth.scraft")})).unwrap();
         e.session_mut().sources[0].path = r"\Media\take.mxf".into();
         e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/fourth.scraft")})).unwrap();
-        let kept = std::path::absolute(&f.dir).unwrap().join(r"\Media\take.mxf");
+        let kept = std::path::absolute(&f.dir).unwrap().ancestors().last().unwrap().join(r"Media\take.mxf");
         assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
     }
     // One that names no file from the old folder could name one from the new folder.
@@ -3034,5 +3195,33 @@ fn long_names_and_taken_track_names_import_with_a_notice() {
             notes.filter(|w| w.contains("are shortened")).map(str::to_owned).collect::<Vec<_>>()
         };
         assert_eq!(count(&p), count(&r));
+    }
+}
+
+/// A track gets no name that another track of the same file has, and the report names the ones that get another. A song
+/// without a name takes the file's.
+#[test]
+fn an_aaf_whose_track_names_repeat_and_whose_song_has_none_imports() {
+    use craft_aaf::model::{CTrack, Document};
+    use craft_aaf::time::FrameRate;
+    // The longest name has no room for a number, and is cut back for it.
+    let [long, short] = [MAX_NAME_CHARS, MAX_NAME_CHARS - 8].map(|n| "n".repeat(n));
+    let numbered = format!("{short} 1");
+    for (file, second) in [(["Kick", "Kick", "Kick 1"], "Kick 2"), ([&*long, &*long, &*short], &*numbered)] {
+        for embedded in [true, false] {
+            let f = DocAaf::new();
+            let mut c = sound_composition("", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+            c.tracks = file.map(|name| CTrack { name: name.into(), ..c.tracks[0].clone() }).into();
+            f.write(&Document { compositions: vec![c], sources: vec![f.source("Kick.wav", 48000, embedded)], ..Default::default() });
+            let mut e = Engine::default();
+            let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+            let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2]})).unwrap();
+            let names: Vec<&str> = e.session().tracks.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, [file[0], second, file[2]], "embedded: {embedded}");
+            let notes = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+            let renamed: Vec<&str> = notes.filter(|w| w.contains("is renamed")).collect();
+            assert_eq!(renamed, [format!("Track {} is renamed to {second}", file[1])], "embedded: {embedded}");
+            assert_eq!(e.session().name, "Doc", "embedded: {embedded}");
+        }
     }
 }

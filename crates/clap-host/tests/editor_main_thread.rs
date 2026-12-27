@@ -84,6 +84,7 @@ fn main() {
     // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
     block(&mut p);
     assert!(ed.idle().is_empty(), "shown once, not again at every idle");
+    assert!(ed.is_open(), "raising it hides it only for a moment, whatever the plugin says from inside `hide`");
     // At full gain the fixture declines to be hidden, which could mean it is hidden already: the click
     // gets a fresh editor, shown once (the fixture refuses a second `show` on the same one).
     p.set_param("7", 2.0);
@@ -94,6 +95,14 @@ fn main() {
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)], "shown once on the fresh editor");
     p.set_param("7", 0.25);
     block(&mut p);
+    // The plugin asks to be hidden, and says so again from inside `hide`. The next click brings it back to stay.
+    p.set_param("3", 1.0);
+    block(&mut p);
+    ed.idle();
+    assert!(!ed.is_open(), "hidden, as it asked");
+    ed.open().expect("open again");
+    ed.idle();
+    assert!(ed.is_open(), "the request from inside `hide` was about that hide");
     ed.close();
     assert!(!ed.is_open());
     // Through the Plugin trait as well.

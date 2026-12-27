@@ -254,7 +254,7 @@ fn shift_with_home_and_end_selects_every_note_on_the_way() {
     assert_eq!(selected(&h), [true, true, true, false]);
 }
 
-/// Notes can trade places when they are moved together: at one start and pitch the shorter is first.
+/// Notes can trade places when one of them is moved past another that starts with it.
 #[test]
 fn the_focus_keeps_its_note_when_the_ones_changed_with_it_trade_places() {
     let long = |h: &Harness<'_, SoundApp>, clip: u64| notes(h, clip).iter().position(|n| n.length == STEP).unwrap();
@@ -269,10 +269,9 @@ fn the_focus_keeps_its_note_when_the_ones_changed_with_it_trade_places() {
         let name = focused(&h).unwrap();
         assert_eq!(long(&h, clip), 0, "the focus starts on the long note, the lower one: {name}");
         if by_key {
-            press_with(&mut h, Key::A, Modifiers::COMMAND);
-            press_with(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+            press_with(&mut h, Key::ArrowUp, Modifiers::SHIFT);
         } else {
-            h.state_mut().run("midi.notes_move", json!({"clip": clip, "indices": [0, 1], "ticks": 0, "semitones": -12})).unwrap();
+            h.state_mut().run("midi.notes_move", json!({"clip": clip, "indices": [0], "ticks": 0, "semitones": 12})).unwrap();
             h.run_steps(2);
         }
         assert_eq!(long(&h, clip), 1, "they traded places");

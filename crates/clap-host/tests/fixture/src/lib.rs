@@ -247,7 +247,16 @@ fn apply(f: &mut Fx, h: &clap_event_header) {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_param_value) };
             match e.param_id {
                 7 | 12 => f.gain = e.value,
-                3 => f.mode = e.value,
+                3 => {
+                    f.mode = e.value;
+                    // Mode B: the plugin wants its editor hidden.
+                    if f.mode == 1.0 && f.gui_visible {
+                        let host = unsafe { &*f.host };
+                        let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
+                        let hg = unsafe { hg.as_ref() }.expect("host gui extension");
+                        assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
+                    }
+                }
                 _ => {}
             }
         }
@@ -438,7 +447,8 @@ unsafe extern "C" fn params_get_value(p: *const clap_plugin, id: clap_id, out: *
     let v = match id {
         7 if !f.synth => f.gain,
         12 if f.synth => f.gain,
-        3 => f.mode,
+        // A state can hold a mode between the steps, which has no value to report.
+        3 if f.mode.fract() == 0.0 => f.mode,
         9 => 0.0,
         _ => return false,
     };
@@ -643,6 +653,12 @@ unsafe extern "C" fn gui_hide(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     // At full gain it declines, and stays on screen.
     f.gui_visible = f.gain == 2.0;
+    // A plugin may say that its window went away, whoever hid it.
+    let host = unsafe { &*f.host };
+    let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
+    let hg = unsafe { hg.as_ref() }.expect("host gui extension");
+    assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
+    unsafe { (hg.closed.unwrap())(f.host, false) };
     !f.gui_visible
 }
 
