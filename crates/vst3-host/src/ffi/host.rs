@@ -64,7 +64,7 @@ impl IHostApplicationTrait for HostContext {
         let (cid, iid) = (tuid_bytes(cid), tuid_bytes(iid));
         let wants = |class: [u8; 16]| cid == class && (iid == class || iid == FUnknown::IID);
         let made = if wants(sv::IMessage::IID) {
-            ComWrapper::new(HostMessage::default()).to_com_ptr::<sv::IMessage>().map(|p| p.into_raw().cast::<c_void>())
+            HostMessage::default().into_com().map(|p| p.into_raw().cast::<c_void>())
         } else if wants(sv::IAttributeList::IID) {
             ComWrapper::new(HostAttributes::default()).to_com_ptr::<sv::IAttributeList>().map(|p| p.into_raw().cast::<c_void>())
         } else {
@@ -291,6 +291,9 @@ impl Class for HostMessage {
     type Interfaces = (sv::IMessage, IHostMessage);
 }
 
+/// The `IMessage` table of every [`HostMessage`]; null until the first one is made.
+static HOST_MESSAGE_TABLE: std::sync::atomic::AtomicPtr<sv::IMessageVtbl> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
 /// What a [`HostMessage`] holds at one moment. Taking it copies no data and allocates nothing.
 #[derive(Clone)]
 struct Contents {
@@ -311,6 +314,24 @@ impl HostMessage {
         Some(Contents { id: now(&self.id)?.current.clone(), values: Arc::clone(&*now(&self.attributes.values)?) })
     }
 
+    /// The message as a plugin gets it. Every host message is made here, the one place that names its
+    /// table, so they all have the same one ([`HostMessage::of`]).
+    #[inline(never)]
+    fn into_com(self) -> Option<ComPtr<sv::IMessage>> {
+        let message = ComWrapper::new(self).to_com_ptr::<sv::IMessage>()?;
+        // SAFETY: a live `IMessage`, which starts with the pointer to its table.
+        HOST_MESSAGE_TABLE.store(unsafe { (*message.as_ptr()).vtbl }.cast_mut(), Ordering::Release);
+        Some(message)
+    }
+
+    /// `message` when the host made it. Told by its table, without a call into a plugin's own message:
+    /// that could take its time on the audio thread, or say it has an interface it doesn't have.
+    fn of(message: &ComPtr<sv::IMessage>) -> Option<ComPtr<IHostMessage>> {
+        // SAFETY: a live `IMessage`, which starts with the pointer to its table.
+        let table = unsafe { (*message.as_ptr()).vtbl };
+        if std::ptr::eq(table, HOST_MESSAGE_TABLE.load(Ordering::Acquire)) { message.cast() } else { None }
+    }
+
     /// A message of its own with these contents.
     fn with(contents: Contents) -> HostMessage {
         HostMessage {
@@ -320,8 +341,8 @@ impl HostMessage {
     }
 }
 
-/// An interface only [`HostMessage`] has: how [`ConnProxy`] knows a message the host made from one a
-/// plugin made itself, whose attributes can't be listed, and gets at its contents.
+/// An interface only [`HostMessage`] has: how [`ConnProxy`] gets at the contents of a message the host
+/// made. Only asked of those ([`HostMessage::of`]).
 #[repr(C)]
 pub(crate) struct IHostMessage {
     vtbl: *const IHostMessageVtbl,
@@ -513,7 +534,7 @@ impl ConnProxy {
             replacement
         };
         for Sent { message, contents } in queue {
-            let as_sent = contents.and_then(|c| ComWrapper::new(HostMessage::with(c)).to_com_ptr::<sv::IMessage>());
+            let as_sent = contents.and_then(|c| HostMessage::with(c).into_com());
             let m = as_sent.as_ref().unwrap_or(&message);
             // SAFETY: the peer's connection point lives while the instance does; the caller
             // holds the link lock that guards that lifetime.
@@ -561,7 +582,7 @@ impl IConnectionPointTrait for ConnProxy {
             }
         };
         if q.len() < CONN_CAP {
-            let contents = match msg.cast::<IHostMessage>() {
+            let contents = match HostMessage::of(&msg) {
                 None => None,
                 Some(ours) => match IHostMessage::contents(&ours) {
                     None => {
@@ -751,13 +772,52 @@ mod tests {
         assert_eq!(got.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["theirs"]);
     }
 
+    /// A plugin's own message that claims to have every interface it is asked for.
+    #[test]
+    fn a_plugins_own_message_is_not_asked_what_it_is() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn yes(this: *mut FUnknown, _: *const sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the caller's out-pointer.
+            unsafe { *obj = this.cast() };
+            sb::kResultOk
+        }
+        unsafe extern "system" fn count(_: *mut FUnknown) -> sb::uint32 {
+            1
+        }
+        unsafe extern "system" fn id(_: *mut sv::IMessage) -> sb::FIDString {
+            c"theirs".as_ptr()
+        }
+        unsafe extern "system" fn set_id(_: *mut sv::IMessage, _: sb::FIDString) {}
+        unsafe extern "system" fn attributes(_: *mut sv::IMessage) -> *mut sv::IAttributeList {
+            std::ptr::null_mut()
+        }
+        let table = sv::IMessageVtbl {
+            base: sb::FUnknownVtbl { queryInterface: yes, addRef: count, release: count },
+            getMessageID: id,
+            setMessageID: set_id,
+            getAttributes: attributes,
+        };
+        let mut theirs = sv::IMessage { vtbl: &table };
+        let (proxy, reader) = read_through_proxy();
+        // The host's own table is known by now.
+        create_message(&ComWrapper::new(HostContext::default())).expect("IMessage");
+        // SAFETY: a valid connection point, and a message that outlives the delivery below.
+        assert_eq!(unsafe { proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy").notify(&mut theirs) }, sb::kResultOk);
+        proxy.deliver();
+        assert_eq!(ASKED.load(Ordering::Relaxed), 0);
+        assert_eq!(reader.got.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["theirs"]);
+    }
+
     #[test]
     fn a_message_another_thread_is_writing_is_refused_instead_of_waited_for() {
         let (proxy, reader) = read_through_proxy();
-        let message = ComWrapper::new(HostMessage::default());
-        let msg = message.as_com_ref::<sv::IMessage>().expect("IMessage");
+        let message = HostMessage::default();
+        let attributes = message.attributes.clone();
+        let msg = message.into_com().expect("IMessage");
         let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy");
-        let writing = message.attributes.values.lock().unwrap_or_else(PoisonError::into_inner);
+        let writing = attributes.values.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: valid message and connection point.
         assert_eq!(unsafe { p.notify(msg.as_ptr()) }, sb::kResultFalse, "it returns at once");
         drop(writing);
