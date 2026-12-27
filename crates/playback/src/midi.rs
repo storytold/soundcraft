@@ -30,12 +30,23 @@
 //!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports.
 //!   The UI reports a take with either as incomplete.
 //!
+//! # A MIDI system that does not answer
+//!
+//! The system's MIDI calls can block without end (CoreMIDI, when its server hangs), and
+//! [`MidiInputs`] lives on the UI thread. So they are all made on a thread of their own
+//! (`Service`), which a scan waits for only so long. An answer that comes later is taken up by a
+//! later scan.
+//!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
 use soundcraft_mix::{LiveMidi, MidiPorts, midi_port_bit};
 use soundcraft_time::Samples;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -617,6 +628,9 @@ impl PortNews {
     }
 }
 
+/// [`MidiInputs::error`] while the system's MIDI has not answered in time.
+const NO_ANSWER: &str = "the system's MIDI service does not answer";
+
 /// The MIDI input ports of this machine and the connections to the enabled ones.
 pub struct MidiInputs {
     feed: Arc<MidiFeed>,
@@ -624,7 +638,7 @@ pub struct MidiInputs {
     disabled: Vec<String>,
     ports: Vec<MidiPort>,
     error: Option<String>,
-    backend: backend::Backend,
+    service: backend::Service,
     /// A given list of port names stands in for the system's (see [`MidiInputs::with_port_names`]).
     stand_in: Option<Vec<String>>,
     /// The ports of the last scan that answered, which the next one that answers is compared with
@@ -645,7 +659,7 @@ impl MidiInputs {
             disabled,
             ports: Vec::new(),
             error: None,
-            backend: backend::Backend::default(),
+            service: backend::Service::default(),
             stand_in: None,
             followed: Vec::new(),
             missing: Vec::new(),
@@ -665,7 +679,7 @@ impl MidiInputs {
             disabled,
             ports: Vec::new(),
             error: None,
-            backend: backend::Backend::default(),
+            service: backend::Service::default(),
             stand_in: Some(names),
             followed: Vec::new(),
             missing: Vec::new(),
@@ -714,7 +728,11 @@ impl MidiInputs {
     /// Look for ports again: open the new ones, close the ones that went away or were switched
     /// off. True when the list changed.
     pub fn rescan(&mut self) -> bool {
-        let before = std::mem::take(&mut self.ports);
+        self.scan(false)
+    }
+
+    /// [`MidiInputs::rescan`]; `afresh` closes every connection first.
+    fn scan(&mut self, afresh: bool) -> bool {
         let found = match &self.stand_in {
             Some(names) => Ok(names
                 .iter()
@@ -725,8 +743,19 @@ impl MidiInputs {
                     MidiPort { name: name.clone(), enabled, open: enabled }
                 })
                 .collect()),
-            None => self.backend.sync(&self.disabled, &self.feed),
+            None => match self.service.ask(&self.disabled, afresh, &self.feed) {
+                Some(found) => found,
+                // Nothing is known to have changed: the ports stay as they were.
+                None => {
+                    if self.error.as_deref() != Some(NO_ANSWER) {
+                        log::warn!("MIDI input: {NO_ANSWER}");
+                        self.error = Some(NO_ANSWER.to_string());
+                    }
+                    return false;
+                }
+            },
         };
+        let before = std::mem::take(&mut self.ports);
         self.take_scan(before, found)
     }
 
@@ -795,15 +824,114 @@ impl MidiInputs {
 
     /// Close every connection and open them again (after a device was replugged in place).
     pub fn reconnect(&mut self) {
-        // Close first: once the old connections are gone, nothing more arrives through them.
-        // Only then say that their ports lost input, so that no note-on can slip in after the
-        // release it stands for; then open them again.
-        self.backend.close_all(&self.feed);
-        self.backend = backend::Backend::default();
+        // What is held now has no release coming. Each connection says so once more as it is shut
+        // off, so that no note-on can slip in between; then they are opened again.
         for p in self.ports.iter().filter(|p| p.open) {
             self.feed.port_lost(self.feed.ports().assign(&p.name));
         }
-        self.rescan();
+        self.scan(true);
+    }
+}
+
+/// What a scan came to: the ports, or why the system's MIDI could not be read.
+type Found = Result<Vec<MidiPort>, String>;
+
+/// How long a scan may hold the calling thread (the UI thread). The first one may have to wait for
+/// the system to start its MIDI server.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const ANSWER_LIMIT: Duration = Duration::from_secs(1);
+
+/// One scan for the service thread: the ports switched off, and whether to close every connection
+/// first.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scan {
+    disabled: Vec<String>,
+    afresh: bool,
+}
+
+/// The thread that makes the calls to the system's MIDI, one scan at a time.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+struct Worker {
+    /// `None` once the worker is to end.
+    scans: Option<Sender<Scan>>,
+    /// What each scan found and how long it took.
+    answers: Receiver<(Found, Duration)>,
+    limit: Duration,
+    /// The scan that has not been answered yet.
+    asked: Option<Scan>,
+    /// Whether the last answer came within the limit. A slow system is not waited for: its answer
+    /// is taken up by the next scan.
+    prompt: bool,
+    /// A scan that was to close every connection could not be asked for yet.
+    afresh_owed: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl Worker {
+    /// `make` runs on the new thread and gives what scans there.
+    fn start<S: FnMut(Scan) -> Found>(limit: Duration, make: impl FnOnce() -> S + Send + 'static) -> Result<Worker, String> {
+        let (scans, to_do) = channel::<Scan>();
+        let (answer, answers) = channel();
+        std::thread::Builder::new()
+            .name("soundcraft-midi".to_string())
+            .spawn(move || {
+                let mut scan = make();
+                for s in to_do {
+                    let start = Instant::now();
+                    let found = scan(s);
+                    if answer.send((found, start.elapsed())).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("the MIDI thread failed: {e}"))?;
+        Ok(Worker { scans: Some(scans), answers, limit, asked: None, prompt: true, afresh_owed: false })
+    }
+
+    /// Ask for a scan. `None` when there is no answer yet; a later call has it.
+    fn ask(&mut self, disabled: &[String], afresh: bool) -> Option<Found> {
+        let ended = || Some(Err("the MIDI thread ended".to_string()));
+        self.afresh_owed |= afresh;
+        if let Some(asked) = &self.asked {
+            match self.answers.try_recv() {
+                Ok((found, took)) => {
+                    self.prompt = took <= self.limit;
+                    let current = asked.disabled == disabled && !self.afresh_owed;
+                    self.asked = None;
+                    if current {
+                        return Some(found);
+                    }
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return ended(),
+            }
+        }
+        let scan = Scan { disabled: disabled.to_vec(), afresh: std::mem::take(&mut self.afresh_owed) };
+        if self.scans.as_ref().is_none_or(|s| s.send(scan.clone()).is_err()) {
+            return ended();
+        }
+        let wait = if self.prompt { self.limit } else { Duration::ZERO };
+        match self.answers.recv_timeout(wait) {
+            Ok((found, _)) => Some(found),
+            Err(RecvTimeoutError::Timeout) => {
+                self.asked = Some(scan);
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => ended(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl Drop for Worker {
+    /// The connections are closed when this returns, unless the system does not answer.
+    fn drop(&mut self) {
+        self.scans = None;
+        if self.asked.is_none() {
+            // No answer is due: this ends when the thread has.
+            let _ = self.answers.recv_timeout(self.limit);
+        }
     }
 }
 
@@ -943,7 +1071,7 @@ fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
-    use super::{FailedPorts, Gate, MidiFeed, MidiPort, assign_names};
+    use super::{ANSWER_LIMIT, FailedPorts, Found, Gate, MidiFeed, MidiPort, Scan, Worker, assign_names};
     use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
@@ -951,8 +1079,57 @@ mod backend {
 
     const CLIENT: &str = "SoundCraft";
 
+    /// The system's MIDI, asked on a thread of its own from the first scan on.
     #[derive(Default)]
-    pub(super) struct Backend {
+    pub(super) struct Service(pub(super) Option<Worker>);
+
+    impl Service {
+        /// Open the enabled ports that are not open yet, close the rest, and return the list;
+        /// `None` when the system has not answered yet.
+        pub(super) fn ask(&mut self, disabled: &[String], afresh: bool, feed: &Arc<MidiFeed>) -> Option<Found> {
+            if self.0.is_none() {
+                let feed = Arc::clone(feed);
+                let started = Worker::start(ANSWER_LIMIT, move || {
+                    let mut backend = Backend::default();
+                    move |scan: Scan| {
+                        if scan.afresh {
+                            backend.close_all(&feed);
+                            backend = Backend::default();
+                        }
+                        hear_of_changes();
+                        backend.sync(&scan.disabled, &feed)
+                    }
+                });
+                match started {
+                    Ok(w) => self.0 = Some(w),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            self.0.as_mut()?.ask(disabled, afresh)
+        }
+    }
+
+    /// CoreMIDI tells a process of devices that come and go through the run loop of the thread
+    /// that first used it, and lists the same ports for ever when that loop never runs. This runs
+    /// what is waiting there.
+    #[cfg(target_os = "macos")]
+    fn hear_of_changes() {
+        use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, CFString};
+        /// More than this waits for the next scan.
+        const MOST: usize = 256;
+        let mode = CFString::from_static_str("kCFRunLoopDefaultMode");
+        for _ in 0..MOST {
+            if CFRunLoop::run_in_mode(Some(&mode), 0.0, true) != CFRunLoopRunResult::HandledSource {
+                break;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn hear_of_changes() {}
+
+    #[derive(Default)]
+    struct Backend {
         /// Lists the ports; kept, so a rescan does not make a new client each time.
         scanner: Option<MidiInput>,
         /// The name each port that is there goes by: `(identity, name)`, see `assign_names`.
@@ -972,14 +1149,14 @@ mod backend {
     impl Backend {
         /// Shut every connection off and mark its port as having lost its input, before the
         /// connections are dropped.
-        pub(super) fn close_all(&mut self, feed: &MidiFeed) {
+        fn close_all(&mut self, feed: &MidiFeed) {
             for (_, name, gate, _) in &self.open {
                 feed.close_port(gate, feed.ports().assign(name));
             }
         }
 
         /// Open the enabled ports that are not open yet, close the rest, and return the list.
-        pub(super) fn sync(&mut self, disabled: &[String], feed: &Arc<MidiFeed>) -> Result<Vec<MidiPort>, String> {
+        fn sync(&mut self, disabled: &[String], feed: &Arc<MidiFeed>) -> Result<Vec<MidiPort>, String> {
             // midir panics on a few failures of the MIDI system (it unwraps them); those become
             // errors here.
             catch_unwind(AssertUnwindSafe(|| self.sync_inner(disabled, feed))).unwrap_or_else(|_| {
@@ -1053,17 +1230,15 @@ mod backend {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod backend {
-    use super::{MidiFeed, MidiPort};
+    use super::{Found, MidiFeed};
     use std::sync::Arc;
 
     #[derive(Default)]
-    pub(super) struct Backend;
+    pub(super) struct Service;
 
-    impl Backend {
-        pub(super) fn close_all(&mut self, _feed: &MidiFeed) {}
-
-        pub(super) fn sync(&mut self, _disabled: &[String], _feed: &Arc<MidiFeed>) -> Result<Vec<MidiPort>, String> {
-            Err("MIDI devices are not supported on this system yet".to_string())
+    impl Service {
+        pub(super) fn ask(&mut self, _disabled: &[String], _afresh: bool, _feed: &Arc<MidiFeed>) -> Option<Found> {
+            Some(Err("MIDI devices are not supported on this system yet".to_string()))
         }
     }
 }
@@ -1091,6 +1266,41 @@ mod tests {
         assert_eq!(scan(&[keys, pads], &[(keys, "no driver"), (pads, "in use")]), [pads], "it came back");
         assert_eq!((ports.opened(keys), ports.opened(keys)), (104, 0), "the attempts that failed, once");
         assert!(ports.failed(keys, "no driver"), "a port that had opened fails again");
+    }
+
+    /// A MIDI system that hangs must not hold the caller (the UI thread), and what it says when it
+    /// answers after all is taken up, with the switches as they are by then.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_midi_system_that_hangs_does_not_hold_the_caller() {
+        let (let_go, held) = channel::<()>();
+        let worker = Worker::start(Duration::from_millis(20), move || {
+            move |scan: Scan| {
+                // Hangs until the test lets go; answers at once after that.
+                let _ = held.recv();
+                let port = |name: &str| {
+                    let enabled = !scan.disabled.iter().any(|d| d == name);
+                    MidiPort { name: name.to_string(), enabled, open: enabled }
+                };
+                Ok(vec![port("Keys"), port("Pad")])
+            }
+        });
+        let mut m = MidiInputs::with_port_names(Vec::new(), Vec::new());
+        m.stand_in = None;
+        m.service = backend::Service(Some(worker.unwrap()));
+        // Each of these would never return if it waited for the answer.
+        assert!(!m.rescan());
+        m.set_enabled("Pad", false);
+        m.reconnect();
+        assert_eq!((m.ports().len(), m.error()), (0, Some(NO_ANSWER)));
+        drop(let_go);
+        let start = Instant::now();
+        while m.ports().is_empty() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+            m.rescan();
+        }
+        let open: Vec<_> = m.ports().iter().map(|p| (p.name.as_str(), p.open)).collect();
+        assert_eq!((open, m.error()), (vec![("Keys", true), ("Pad", false)], None));
     }
 
     #[test]
@@ -1290,6 +1500,45 @@ mod tests {
             found(&inputs).is_none()
         }));
         assert_ne!(feed.take_lost() & midi_port_bit(index), 0, "a device that goes away lets go of its notes");
+    }
+
+    /// A device another program makes after the inputs were opened is found. CoreMIDI tells a process of
+    /// it only through a run loop ([`backend`]), but knows of the process's own devices without, so
+    /// this takes two processes: the test runs itself again as the one that looks.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_device_that_another_program_adds_later_is_found() {
+        use midir::os::unix::VirtualOutput;
+        use std::io::BufRead;
+        const LOOK_FOR: &str = "SOUNDCRAFT_TEST_LOOK_FOR_MIDI";
+        if let Ok(name) = std::env::var(LOOK_FOR) {
+            let mut inputs = MidiInputs::open(Vec::new());
+            println!("\nlooking");
+            let start = Instant::now();
+            while !inputs.ports().iter().any(|p| p.name.contains(&name)) {
+                assert!(start.elapsed() < Duration::from_secs(10), "{name} is not among {:?} ({:?})", inputs.ports(), inputs.error());
+                std::thread::sleep(Duration::from_millis(20));
+                inputs.rescan();
+            }
+            return;
+        }
+        let Ok(out) = midir::MidiOutput::new("SoundCraft test program") else {
+            eprintln!("skipped: this machine has no MIDI service to make a virtual device with");
+            return;
+        };
+        let name = format!("soundcraft-later-{}", std::process::id());
+        let mut looks = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "midi::tests::a_device_that_another_program_adds_later_is_found", "--nocapture"])
+            .env(LOOK_FOR, &name)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = std::io::BufReader::new(looks.stdout.take().unwrap()).lines();
+        assert!(said.any(|l| l.is_ok_and(|l| l == "looking")), "the other process opened its inputs");
+        let device = out.create_virtual(&name).ok();
+        // Read on to the end, so that it is not cut off while it writes.
+        said.for_each(drop);
+        assert!(looks.wait().unwrap().success(), "the device is found (made: {})", device.is_some());
     }
 
     #[test]

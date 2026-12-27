@@ -24,6 +24,9 @@ cpal.workspace = true
 # Already in the tree through cpal; its property calls are safe.
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-rs = { version = "0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
+# The run loop CoreMIDI tells of devices that come and go through (midi.rs). In the tree through
+# cpal and winit; its calls are safe.
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDate", "CFRunLoop", "CFString"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cpal = { workspace = true, features = ["wasm-bindgen"] }
