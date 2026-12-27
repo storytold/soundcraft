@@ -423,6 +423,18 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(id, format!("an output named `{name}` exists")));
             }
             check_name_free_of_busses(s, &name)?;
+            // The first path is the main output, which carries at most `MAX_MAIN_CHANNELS`.
+            if s.outputs.is_empty() && format.channels() > soundcraft_mix::MAX_MAIN_CHANNELS {
+                return Err(bad(
+                    id,
+                    format!(
+                        "the main output must have 2 to {} channels (`{}` has {})",
+                        soundcraft_mix::MAX_MAIN_CHANNELS,
+                        format.label(),
+                        format.channels()
+                    ),
+                ));
+            }
             let first = output_first_channel(i64_or(p, "first_channel", 0), format)?;
             s.outputs.push(OutputPath { name, first_channel: first, format });
         }
@@ -1490,6 +1502,22 @@ mod tests {
         e.session_mut().outputs.clear();
         assert!(e.execute("setup.io", &json!({"action": "create_output", "name": "No Output"})).is_err());
         assert!(e.session().outputs.is_empty());
+    }
+
+    /// The first path is the main output: a format wider than the main mix carries is refused,
+    /// while a later path may be as wide as any format.
+    #[test]
+    fn the_first_output_path_is_no_wider_than_the_main_mix_carries() {
+        let mut e = Engine::default();
+        e.session_mut().outputs.clear();
+        for format in ChannelFormat::ALL.into_iter().filter(|f| f.channels() > soundcraft_mix::MAX_MAIN_CHANNELS) {
+            let result = e.execute("setup.io", &json!({"action": "create_output", "name": "Wide", "format": format.label()}));
+            assert!(result.unwrap_err().to_string().contains("2 to 16"), "{}", format.label());
+            assert!(e.session().outputs.is_empty());
+        }
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Main"})).unwrap();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Wide", "format": ChannelFormat::Ambisonics(7).label()})).unwrap();
+        assert_eq!(e.session().outputs[1].format, ChannelFormat::Ambisonics(7));
     }
 
     /// Default on a session saved with no output paths makes the main path on channels 1-2
