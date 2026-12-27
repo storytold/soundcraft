@@ -127,6 +127,59 @@ pub fn solo_shades(s: &Session, t: &Track) -> bool {
     listen_mode(s).is_none() && super::solo_mutes(s, t)
 }
 
+/// Whether a soloed routing folder is heard by its own output (true), which holds the tracks routed
+/// into it, or by those tracks (false). Either way each is heard once: a track routed into a
+/// listened folder is not heard on its own as well.
+pub(crate) const FOLDER_SOLO_HEARS_ITS_OUTPUT: bool = true;
+
+/// How many folders deep [`listened`] looks.
+const FOLDER_DEPTH: usize = 16;
+
+/// The folder `t` routes its output into: a folder track whose input is the bus `t` outputs to.
+fn routing_folder_of<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
+    let super::Route::Bus(bus) = &t.mixer.output else { return None };
+    s.tracks.iter().find(|f| f.kind == TrackKind::Folder && !f.inactive && f.mixer.input == super::Route::Bus(*bus))
+}
+
+/// Whether `t` is a folder that sums tracks on a bus (a routing folder), rather than one that only
+/// holds them.
+fn is_routing_folder(t: &Track) -> bool {
+    t.kind == TrackKind::Folder && matches!(t.mixer.input, super::Route::Bus(_))
+}
+
+/// Whether `t` is heard on the listen bus in AFL or PFL: it is soloed ([`super::routing::solo_source`]),
+/// or a folder that holds it without routing it (its members are what it plays) is. A MIDI track
+/// passes no audio and a holding folder plays none of its own, so neither is heard. A track routed
+/// into a listened routing folder is heard there, not again on its own ([`FOLDER_SOLO_HEARS_ITS_OUTPUT`]).
+pub(crate) fn listened(s: &Session, t: &Track) -> bool {
+    use super::routing::solo_source;
+    if t.kind == TrackKind::Midi || (t.kind == TrackKind::Folder && !is_routing_folder(t)) {
+        return false;
+    }
+    let held_by = |folder: &Track| solo_source(s, folder) && (!is_routing_folder(folder) || !FOLDER_SOLO_HEARS_ITS_OUTPUT);
+    // Soloed, or in a soloed folder, going outwards.
+    let mut heard = solo_source(s, t) && (FOLDER_SOLO_HEARS_ITS_OUTPUT || !is_routing_folder(t));
+    let mut up = t.folder;
+    for _ in 0..FOLDER_DEPTH {
+        let Some(f) = up.and_then(|id| s.track(id)) else { break };
+        heard |= held_by(f);
+        up = f.folder;
+    }
+    if !heard {
+        return false;
+    }
+    // Already heard through a listened routing folder it goes into.
+    let mut into = routing_folder_of(s, t);
+    for _ in 0..FOLDER_DEPTH {
+        let Some(f) = into else { break };
+        if FOLDER_SOLO_HEARS_ITS_OUTPUT && solo_source(s, f) {
+            return false;
+        }
+        into = routing_folder_of(s, f);
+    }
+    true
+}
+
 /// The device channels the main mix plays on in a stream of `channels`, as playback places it: from
 /// [`main_first_channel`] for its width, or folded onto the first one or two channels of a device
 /// narrower than the main mix.
@@ -153,6 +206,13 @@ pub(crate) struct Listen {
     mute_now_line: DelayLine,
     mute_env: Vec<Vec<f32>>,
     mute_now_env: Vec<Vec<f32>>,
+    /// What the surround panners send to the LFE channel, before its low-pass: of the waiting taps
+    /// and of the others, with the low-pass of each.
+    lfe_wait: Vec<f32>,
+    lfe_now: Vec<f32>,
+    lfe_filters: Option<[super::lfe::LfeFeed; 2]>,
+    /// The session's LFE low-pass corner for this block, Hz (0: off).
+    lfe_hz: f32,
     /// After a reset the lines hold nothing: for that many frames the mute stays where it was.
     hold: Option<usize>,
     hold_value: f32,
@@ -202,6 +262,11 @@ impl Listen {
         self.bus_line.reserve(MAX_CHANNELS);
         self.mute_line.reserve(1);
         self.mute_now_line.reserve(1);
+        self.lfe_wait = vec![0.0; max_block];
+        self.lfe_now = vec![0.0; max_block];
+        let mut filters = [super::lfe::LfeFeed::new(), super::lfe::LfeFeed::new()];
+        filters.iter_mut().for_each(|f| f.prepare(max_block));
+        self.lfe_filters = Some(filters);
         self.ready = true;
     }
 
@@ -221,6 +286,9 @@ impl Listen {
         self.bus_line.clear();
         self.mute_line.clear();
         self.mute_now_line.clear();
+        if let Some(filters) = &mut self.lfe_filters {
+            filters.iter_mut().for_each(super::lfe::LfeFeed::reset);
+        }
         // The lines no longer say how muted the main mix is: it stays as it was until they do,
         // so a play or a locate while listening lets no burst of the main mix through.
         self.hold = None;
@@ -243,7 +311,11 @@ impl Listen {
 
     /// Start a block of `frames` on a device of `device_channels` outputs: find the mode and the
     /// path, and empty the taps. Offline (no device channels) nothing is listened.
-    pub(crate) fn begin(&mut self, s: &Session, frames: usize, device_channels: usize) {
+    pub(crate) fn begin(&mut self, s: &Session, frames: usize, device_channels: usize, lfe_hz: f32) {
+        self.lfe_hz = lfe_hz;
+        for lfe in [&mut self.lfe_wait, &mut self.lfe_now] {
+            lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
+        }
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
         (self.any, self.any_now) = (false, false);
         if mode.is_none() && self.mode.is_some() {
@@ -285,7 +357,7 @@ impl Listen {
             strip.listen_gain = 0.0;
             return;
         };
-        let listened = self.leaving.is_none() && !strip.direct_monitor && super::routing::solo_source(s, t);
+        let listened = self.leaving.is_none() && !strip.direct_monitor && listened(s, t);
         let target = if listened { 1.0 } else { 0.0 };
         let start = strip.listen_gain;
         let frames = blk.frames;
@@ -330,7 +402,7 @@ impl Listen {
             if span.is_empty() {
                 continue;
             }
-            let dst = if live || aux || whole { &mut self.now } else { &mut self.wait };
+            let (dst, lfe) = if live || aux || whole { (&mut self.now, &mut self.lfe_now) } else { (&mut self.wait, &mut self.lfe_wait) };
             let Some(dst) = dst.get_mut(..nd) else { continue };
             match mode {
                 ListenMode::Pfl => {
@@ -345,8 +417,15 @@ impl Listen {
                         let (pos, end): (Samples, usize) = pan_segment(t, clock, at, span.end);
                         let end = end.clamp(at + 1, span.end);
                         let spec = PanSpec { stereo: pan_pair(t, ns, pos), surround: t.mixer.surround.as_ref() };
-                        let m = build_matrix(src_fmt, ns, fmt, nd, &spec, law);
-                        add_faded(src, at..end, dst, &m, start, target);
+                        // With the session's LFE low-pass on, the panner's LFE send is filtered
+                        // apart, as on the main mix ([`Listen::finish`] filters it).
+                        match (self.lfe_hz > 0.0).then(|| super::lfe::split(src_fmt, ns, fmt, nd, &spec, law)).flatten() {
+                            Some(split) => {
+                                add_faded(src, at..end, dst, &split.rest, start, target);
+                                add_lfe(src, at..end, lfe, &split.gains, start, target);
+                            }
+                            None => add_faded(src, at..end, dst, &build_matrix(src_fmt, ns, fmt, nd, &spec, law), start, target),
+                        }
                         at = end;
                     }
                 }
@@ -370,6 +449,21 @@ impl Listen {
         let (Some(mode), Some(path)) = (self.mode, self.path) else { return };
         let nd = self.channels;
         let Some(wait) = self.wait.get_mut(..nd) else { return };
+        // The panners' LFE sends, low-passed, onto the LFE channel.
+        let lfe_channel = self.fmt.speakers().iter().position(|x| *x == super::Speaker::Lfe).filter(|c| *c < nd);
+        if let (Some(c), Some([fw, fn_]), true) = (lfe_channel, self.lfe_filters.as_mut(), self.lfe_hz > 0.0) {
+            for (filter, acc, dst) in [(fw, &self.lfe_wait, wait.get_mut(c)), (fn_, &self.lfe_now, self.now.get_mut(c))] {
+                filter.filter(self.lfe_hz, self.sample_rate, std::slice::from_ref(acc), 0..frames, &ONE);
+                if let (Some(dst), Some(out)) = (dst, filter.buf.first()) {
+                    for (x, y) in dst.iter_mut().zip(out).take(frames) {
+                        *x += *y;
+                    }
+                }
+            }
+        } else if let Some(filters) = &mut self.lfe_filters {
+            // Off: nothing rings on when it comes back.
+            filters.iter_mut().for_each(super::lfe::LfeFeed::reset);
+        }
         self.wait_line.set(aux, MAX_CHANNELS);
         self.wait_line.process(wait, frames);
         for (w, n) in wait.iter_mut().zip(&self.now) {
@@ -498,6 +592,24 @@ fn ramp_at(start: f32, target: f32, i: usize) -> f32 {
 /// Where [`ramp_at`] ends a block of `frames`.
 fn ramp_end(start: f32, target: f32, frames: usize) -> f32 {
     if frames == 0 { start } else { ramp_at(start, target, frames - 1) }
+}
+
+/// Gains that take the first channel as it is.
+const ONE: [f32; MAX_CHANNELS] = {
+    let mut g = [0.0; MAX_CHANNELS];
+    g[0] = 1.0;
+    g
+};
+
+/// `lfe += Σ src[s] × gains[s] × g` over `span`, `g` fading as in [`add_faded`]. No allocation.
+fn add_lfe(src: &[Vec<f32>], span: Range<usize>, lfe: &mut [f32], gains: &[f32; MAX_CHANNELS], start: f32, target: f32) {
+    for (input, g) in src.iter().zip(gains).filter(|(_, g)| **g != 0.0) {
+        for i in span.clone() {
+            if let (Some(o), Some(x)) = (lfe.get_mut(i), input.get(i)) {
+                *o += x * g * ramp_at(start, target, i);
+            }
+        }
+    }
 }
 
 /// `dst[d] += src[s] × m[s][d] × g` over `span`, where `g` fades from `start` towards `target` along

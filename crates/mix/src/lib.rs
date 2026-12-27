@@ -1031,7 +1031,7 @@ impl MixEngine {
         if listening.is_some() {
             self.solo_muted.iter_mut().for_each(|muted| *muted = false);
         }
-        self.listen.begin(s, frames, self.device_channels);
+        self.listen.begin(s, frames, self.device_channels, self.lfe_lowpass_hz);
         // PFL taps also while its solos fade out after the mode changed.
         let pre_tap = listening == Some(ListenMode::Pfl) || self.listen.mode() == Some(ListenMode::Pfl);
         let blk = Block { pos, start, frames, soloed_out: false, pre_tap };
@@ -1391,8 +1391,24 @@ impl MixEngine {
         }
         self.main_meter.measure(&self.main, frames, 0.0);
         let main = listen::main_device_channels(s, self.device_channels);
-        let waits = (self.aux_latency, self.master_latency);
+        // With delay compensation off nothing waits, but the master faders' inserts still delay
+        // the main mix: the bus waits as long, so it is not ahead of it.
+        let master = if s.edit.delay_compensation { self.master_latency } else { self.master_insert_latency(s) };
+        let waits = (self.aux_latency, master);
         self.listen.finish(s, frames, waits, main, out, &mut self.physical);
+    }
+
+    /// How long the master faders' working inserts delay the main mix now, whether or not delay
+    /// compensation is on. No allocation.
+    fn master_insert_latency(&self, s: &Session) -> usize {
+        let masters = s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive);
+        masters
+            .filter_map(|t| Some((t, self.strips.get(&t.id)?)))
+            .map(|(t, strip)| {
+                let working = t.mixer.inserts.iter().zip(&strip.plugins).filter_map(|(ins, slot)| Some((ins.as_ref()?, slot.as_ref()?)));
+                working.filter(|(ins, slot)| ins.active && !ins.bypass && !slot.failed).map(|(_, slot)| slot.plugin.latency()).sum::<usize>()
+            })
+            .sum()
     }
 
     /// The loudest sample of each channel of the AFL/PFL listen bus in the last block, after its level.

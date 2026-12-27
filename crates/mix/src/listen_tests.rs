@@ -423,3 +423,89 @@ fn the_main_mix_mute_keeps_step_behind_latent_inserts() {
     let leak = after[1].iter().fold(0.0f32, |m, x| m.max(x.abs()));
     assert!(leak < 1e-3, "the input came through on the right: {leak}");
 }
+
+/// A soloed routing folder is heard once: its output, not again the soloed track routed into it. A
+/// folder that only holds tracks is heard through them.
+#[test]
+fn a_soloed_folder_is_heard_once() {
+    let mut s = phones_session("afl");
+    let bus = s.add_bus("Drums", ChannelFormat::Stereo);
+    let member = dc_track(&mut s, 0.5, 0.0);
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+    s.track_mut(folder).unwrap().mixer.input = Route::Bus(bus);
+    let m = s.track_mut(member).unwrap();
+    (m.mixer.output, m.folder) = (Route::Bus(bus), Some(folder));
+    s.track_mut(folder).unwrap().mixer.solo = true;
+    let (_, folder_only) = render(&mut device(4), &s, 0, 4);
+    assert!(settled(&folder_only[2]) > 0.1, "the folder's output is heard");
+    s.track_mut(member).unwrap().mixer.solo = true;
+    let (_, both) = render(&mut device(4), &s, 0, 4);
+    assert!(close(settled(&both[2]), settled(&folder_only[2])), "not twice: {} {}", settled(&both[2]), settled(&folder_only[2]));
+
+    // A folder that holds a track without routing it: soloing it listens to the track.
+    let mut s = phones_session("afl");
+    let member = dc_track(&mut s, 0.5, 0.0);
+    let holder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+    s.track_mut(member).unwrap().folder = Some(holder);
+    s.track_mut(holder).unwrap().mixer.solo = true;
+    let (_, held) = render(&mut device(4), &s, 0, 4);
+    assert!(close(settled(&held[2]), 0.5 * gains(0.0, PanLaw::Minus3).0), "{}", settled(&held[2]));
+}
+
+/// A MIDI track passes no audio: soloed in AFL on the main path, it neither plays there nor
+/// takes the main mix away. An instrument track's audio is heard.
+#[test]
+fn a_soloed_midi_track_neither_plays_nor_mutes_the_main_mix() {
+    let mut s = phones_session("afl");
+    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+    dc_track(&mut s, 0.5, 0.0);
+    let midi = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let (full, _) = render(&mut device(4), &s, 0, 4);
+    s.track_mut(midi).unwrap().mixer.solo = true;
+    let (soloed, _) = render(&mut device(4), &s, 0, 4);
+    assert_eq!(soloed, full);
+}
+
+/// With the session's LFE low-pass on, a surround panner's LFE send reaches the path's LFE channel
+/// filtered, as it reaches the main mix's.
+#[test]
+fn the_lfe_send_on_a_surround_path_passes_the_low_pass() {
+    let lfe_rms = |hz: Option<f64>| {
+        let mut s = phones_session("afl");
+        s.outputs[1] = OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Surround51 };
+        if let Some(hz) = hz {
+            s.edit.values.insert(LFE_LOWPASS_KEY.into(), hz);
+        }
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let src = SourceId(88);
+        let tone: Vec<f32> = (0..48_000).map(|i| 0.5 * (i as f32 * 2.0 * std::f32::consts::PI * 4000.0 / 48_000.0).sin()).collect();
+        s.pool.insert(src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+        let id = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", src, 0, 0, 48_000));
+        tr.mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+        tr.mixer.solo = true;
+        let (_, physical) = render(&mut device(8), &s, 0, 8);
+        let lfe = &physical[2 + 3][4 * BLOCK..];
+        (lfe.iter().map(|x| x * x).sum::<f32>() / lfe.len() as f32).sqrt()
+    };
+    let (open, filtered) = (lfe_rms(None), lfe_rms(Some(80.0)));
+    assert!(open > 0.05, "the send reaches the LFE: {open}");
+    assert!(filtered < open / 30.0, "a 4 kHz tone through an 80 Hz low-pass: {filtered} against {open}");
+}
+
+/// With delay compensation off the master faders' inserts still delay the main mix: the bus waits
+/// as long, so it is not ahead.
+#[test]
+fn with_delay_compensation_off_the_bus_is_not_ahead_of_the_main_mix() {
+    let mut s = phones_session("afl");
+    s.edit.delay_compensation = false;
+    let t = impulse_track(&mut s, 3000);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    s.track_mut(t).unwrap().mixer.solo = true;
+    let (main, physical) = render(&mut device(4), &s, 0, 16);
+    assert!(peak_at(&main[0]) > 3000, "the master insert delays the main mix");
+    assert_eq!(peak_at(&physical[2]), peak_at(&main[0]));
+}
