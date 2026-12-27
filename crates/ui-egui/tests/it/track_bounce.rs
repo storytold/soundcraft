@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn track_menu_opens_the_file_dialog_and_cancel_does_not_edit_or_create_files() {
     use egui::vec2;
@@ -31,7 +31,7 @@ fn track_menu_opens_the_file_dialog_and_cancel_does_not_edit_or_create_files() {
     assert!(Arc::ptr_eq(&snapshot, &h.state().engine.session_arc()));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn track_dialog_delivers_only_the_selected_source_through_the_native_worker() {
     use craft_audio::{AudioBuffer, decode};
@@ -111,7 +111,7 @@ fn track_dialog_delivers_only_the_selected_source_through_the_native_worker() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn track_dialog_refreshes_its_manifest_and_retains_inputs_after_rejection() {
     use egui::{Key, vec2};

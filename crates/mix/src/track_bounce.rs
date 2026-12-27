@@ -1,9 +1,8 @@
 //! Bounded, source-only offline Track Bounce. Never calls full-session plugin sync.
 
-use super::midi::midi_offset;
 use super::{
-    Block, INSTRUMENT_SLOT, LiveInput, MAX_CHANNELS, MAX_RENDER_SAMPLES, PanSpec, SlotCtx, Strip, apply_matrix_span, build_matrix, pan_at,
-    pan_segment, process_strip, source_frames, streamed, strip_channels, strip_format, sync_sample, track_read_failures,
+    Block, INSTRUMENT_SLOT, LiveInput, MAX_CHANNELS, MAX_RENDER_SAMPLES, PanSpec, SlotCtx, Strip, apply_matrix_span, build_matrix, pan_pair,
+    pan_segment, process_strip, source_frames, streamed, strip_channels, strip_format, sync_impulse, sync_sample,
 };
 use soundcraft_dsp::pan::PanLaw;
 use soundcraft_model::{AutoParam, ChannelFormat, ClipContent, Route, Session, Track, TrackId, TrackKind};
@@ -11,7 +10,18 @@ use soundcraft_time::{Range, Samples};
 use std::collections::HashMap;
 
 const BLOCK: usize = 1024;
-/// Policy cap on the conservative PCM/codec/workspace estimate; not an allocator guarantee.
+
+// Offline source reads run synchronously on this render thread. A failure
+// in another export of the same stream must not invalidate this one.
+thread_local! {
+    static READ_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn failed_read() {
+    READ_FAILURES.set(READ_FAILURES.get().wrapping_add(1));
+}
+/// Separate cap on plugin and clip effect scratch space for a single render.
 pub const MAX_BOUNCE_BYTES: usize = 512 << 20;
 
 #[derive(Debug, Clone, Copy)]
@@ -144,8 +154,8 @@ pub fn validate_metadata(s: &Session, t: &Track) -> std::result::Result<(), Stri
         }
         if let ClipContent::Midi { sequence } = &c.content {
             notes = add(notes, sequence.notes.len())?;
-            if notes > 128 {
-                return Err("Instrument Track Bounce currently supports at most 128 notes per source (bounded event queue)".into());
+            if notes > 100_000 {
+                return Err("MIDI note metadata exceeds the bounded export limit".into());
             }
             if !sequence.ctrls.is_empty() {
                 return Err("MIDI controller events are not rendered by this Instrument bounce subset".into());
@@ -245,6 +255,14 @@ pub fn plan(s: &Session, id: TrackId, range: Range, capture_end: Samples, option
     let mut plugins = 0usize;
     for ins in t.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass) {
         builtin(ins, false)?;
+        if ins.plugin == "ir_reverb"
+            && let Some(id) = ins.sample
+        {
+            audio(s, id, false)?;
+            if s.pool.get(id).and_then(|sample| streamed(sample)).is_some() {
+                return Err("IR Reverb requires a fully loaded impulse response".into());
+            }
+        }
         plugins += 1;
     }
     if t.automation.iter().any(|l| matches!(&l.param, AutoParam::Plugin { param, .. } if param == "lookahead") && !l.points.is_empty()) {
@@ -301,6 +319,9 @@ pub fn plan(s: &Session, id: TrackId, range: Range, capture_end: Samples, option
             }
             _ => return Err("track contains unsupported clip content".into()),
         }
+        if s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)) {
+            continue;
+        }
         let prefix = format!("clip_fx.{}.", c.id.0);
         let mut fx_count = 0usize;
         let mut fx_bytes = 0usize;
@@ -318,13 +339,14 @@ pub fn plan(s: &Session, id: TrackId, range: Range, capture_end: Samples, option
             workspace = add(workspace, add(mul(strip_ch, add(s.sample_rate.hz() as usize / 25, 1 << 17)?)?, fx_bytes)?)?;
         }
     }
-    // Every note may enqueue both edges in one block. The registered instruments currently
-    // have a fixed 512-event queue; keep the whole source below that capacity conservatively.
+    if t.kind == TrackKind::Instrument {
+        check_note_queue(s, t, capture_end)?;
+    }
     // PCM + worst-case integer/float codec output; extra block buffers, strip state, and
     // lazy per-clip effect buffers. No latency extension is allocated in this first subset.
     let memory_bytes = add(add(mul(mul(processing_frames, format.channels())?, 12)?, workspace)?, mul(width, BLOCK * 32)?)?;
-    if memory_bytes > MAX_BOUNCE_BYTES {
-        return Err("PCM, codec and plugin workspaces exceed the 512 MiB Track Bounce allocation budget".into());
+    if workspace > MAX_BOUNCE_BYTES {
+        return Err("Plugin workspaces exceed the 512 MiB Track Bounce allocation budget".into());
     }
     Ok(Plan { track: id, range, capture_end, format, frames, processing_frames, memory_bytes, options })
 }
@@ -363,26 +385,50 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
     strip.bounce_skip_fader = !p.options.volume;
     strip.buf = planar(ch, BLOCK)?;
     strip.scratch = vec![0.0; BLOCK];
+    strip.steps = super::param_steps::room(ch);
     let mut adopt = HashMap::new();
     let mut retired = Vec::new();
-    let mut slots = SlotCtx { sr: s.sample_rate.as_f64() as f32, mb: BLOCK, external: true, offline: true, adopt: &mut adopt, retired: &mut retired };
+    let mut slots = SlotCtx {
+        sr: s.sample_rate.as_f64() as f32,
+        mb: BLOCK,
+        external: false,
+        offline: true,
+        unload: &[],
+        offered: &mut super::parts::Offered::default(),
+        adopt: &mut adopt,
+        retired: &mut retired,
+    };
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         strip.plugins.push(match ins.as_ref().filter(|i| i.active && !i.bypass) {
-            Some(ins) => Some(slots.make(t.id, i, ins, ch).ok_or_else(|| "built-in effect unavailable".to_string())?),
+            Some(ins) => {
+                let mut slot = slots.make(t.id, i, ins, ch).ok_or_else(|| "built-in effect unavailable".to_string())?;
+                sync_impulse(&mut slot, ins, s, false);
+                Some(slot)
+            }
             None => None,
         });
     }
     if let Some(ins) = t.instrument.as_ref().filter(|_| t.kind == TrackKind::Instrument) {
         strip.instrument = Some(slots.make(t.id, INSTRUMENT_SLOT, ins, ch).ok_or_else(|| "built-in instrument unavailable".to_string())?);
-        sync_sample(&mut strip, Some(ins), s);
+        sync_sample(t.id, &mut strip, Some(ins), s, slots.offered);
     }
     let mut out = planar(p.format.channels(), p.frames)?;
     let empty_busses = HashMap::new();
-    let live = LiveInput { input: &[], midi: &[], ports: None, midi_lost: 0, monitor_only: false, recording: false };
+    let live = LiveInput {
+        input: &[],
+        midi: &[],
+        ports: None,
+        midi_lost: 0,
+        audition: &[],
+        audition_lost: false,
+        direct_monitor_available: false,
+        armed_input: super::ArmedInput::Clips,
+        monitor_only: false,
+        recording: false,
+    };
     let mut routed = planar(p.format.channels(), BLOCK)?;
     let processing_start = if t.kind == TrackKind::Instrument { checked_midi_offset(s, t)?.min(0) } else { p.range.start };
-    let checked_reads = Range::new(processing_start, p.capture_end);
-    let read_errors = track_read_failures(s, t.id, checked_reads);
+    let read_errors = READ_FAILURES.get();
     let mut done = 0usize;
     while done < p.processing_frames {
         if canceled() {
@@ -403,10 +449,9 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
             }
             strip.bounce_skip_source = true;
         }
-        if !strip.bounce_skip_source {
-            release_clip_boundary(s, t, &mut strip, pos);
-        }
-        process_strip(s, t, &mut strip, &empty_busses, &live, Block { pos, frames: n, any_solo: false });
+
+        let block = Block { pos, frames: n, start: Some(processing_start), soloed_out: false };
+        process_strip(s, t, &mut strip, &empty_busses, &live, block);
         // Realtime mixing silences a failed plugin's block. File delivery must still fail,
         // rather than publish that contained silence as a successful source render.
         if strip.failures.count != 0 {
@@ -426,8 +471,8 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
             }
             let mut start = 0;
             while start < n {
-                let (at, end) = pan_segment(t, pos, start, n);
-                let pan = PanSpec { stereo: [pan_at(t, 0, at), pan_at(t, 1, at)], surround: t.mixer.surround.as_ref() };
+                let (at, end) = pan_segment(t, strip.clock, start, n);
+                let pan = PanSpec { stereo: pan_pair(t, ch, at), surround: t.mixer.surround.as_ref() };
                 let matrix = build_matrix(strip_format(t, ch), ch, p.format, routed.len(), &pan, PanLaw::Minus3);
                 apply_matrix_span(&strip.buf, start..end, &mut routed, &matrix, 1.0);
                 start = end;
@@ -453,39 +498,48 @@ pub fn render_with_cancel(s: &Session, p: &Plan, canceled: impl Fn() -> bool) ->
         }
         done += n;
     }
-    if track_read_failures(s, t.id, checked_reads) > read_errors {
+    if READ_FAILURES.get() != read_errors {
         return Err("could not read a source file while rendering Track Bounce".into());
     }
     Ok(out)
 }
 
-// Shared realtime scheduling does not visit a clip after its half-open range ends. An edge
-// exactly at the start of this block therefore needs an explicit note-off for an offline tail.
-fn release_clip_boundary(s: &Session, t: &Track, strip: &mut Strip, pos: Samples) {
-    let Some(inst) = strip.instrument.as_mut() else { return };
-    // schedule_notes subtracts this sample offset before inspecting clip/note coordinates.
-    let pos = pos.saturating_sub(midi_offset(s, t));
-    let rtp = |key: &str, default: f64| s.edit.value(&format!("rtp.{}.{key}", t.id.0), default);
-    let transpose = rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64;
-    let duration = rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0;
-    let delay = rtp("delay", 0.0).clamp(-1e7, 1e7) as i64;
-    for c in t.clips().iter().filter(|c| !c.muted && c.end() == pos) {
-        if let ClipContent::Midi { sequence } = &c.content {
-            let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
-            for note in &sequence.notes {
-                let on = base.saturating_add(note.start.saturating_add(delay).max(0));
-                let off = on.saturating_add(((note.length as f64 * duration) as i64).max(1));
-                if s.tempo.tick_to_samples(on, s.sample_rate) >= c.end() || s.tempo.tick_to_samples(off, s.sample_rate).min(c.end()) != pos {
+// Count the note edges in each block of the actual preroll and capture.
+// Reserve room for releasing held notes. The tail starts its own block.
+fn check_note_queue(s: &Session, t: &Track, capture_end: Samples) -> Result<(), String> {
+    let offset = checked_midi_offset(s, t)?;
+    let start = offset.min(0);
+    let delay = super::midi::rtp_delay(s, t.id);
+    let duration = s.edit.value(&format!("rtp.{}.duration", t.id.0), 100.0).clamp(1.0, 1000.0) / 100.0;
+    let mut edges = HashMap::<i64, usize>::new();
+    for clip in t.clips().iter().filter(|c| !c.muted) {
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+        for note in &sequence.notes {
+            let tick = base.saturating_add(super::midi::delayed_tick(note.start, delay));
+            let on = s.tempo.tick_to_samples(tick, s.sample_rate).max(clip.start);
+            if on >= clip.end() {
+                continue;
+            }
+            let end_tick = tick.saturating_add(((note.length as f64 * duration) as i64).max(1));
+            let off = s.tempo.tick_to_samples(end_tick, s.sample_rate).min(clip.end()).max(on);
+            if off.saturating_add(offset) < start {
+                continue;
+            }
+            for at in [on, off] {
+                let at = at.saturating_add(offset).max(start);
+                if at >= capture_end {
                     continue;
                 }
-                let pitch = (i64::from(note.pitch) + transpose).clamp(0, 127) as u8;
-                if strip.held.contains(&pitch) {
-                    inst.plugin.note_off(0, pitch);
-                    strip.held.retain(|p| *p != pitch);
+                let count = edges.entry(at.saturating_sub(start) / BLOCK as i64).or_default();
+                *count += 1;
+                if *count > 256 {
+                    return Err("Instrument Track Bounce supports at most 256 note events per 1024-frame block".into());
                 }
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -563,5 +617,60 @@ mod tests {
         assert_eq!(p.preroll_frames(), 0);
         assert!(render(&s, &p).is_err());
         assert!(plan(&s, id, Range::new(0, i64::MAX), i64::MAX, Options { volume: false, pan: false }).is_err());
+    }
+
+    #[test]
+    fn bypassed_clip_lookahead_does_not_block_an_unprocessed_bounce() {
+        let mut s = Session::default();
+        let t = mono(&mut s, 0.25);
+        let id = s.track(t).unwrap().clips()[0].id.0;
+        s.edit.values.insert(format!("clip_fx.{id}.comp.lookahead"), 5.0);
+        let preview = |s: &Session| plan(s, t, Range::new(0, 256), 256, Options { volume: true, pan: false });
+        assert!(preview(&s).is_err());
+        s.edit.set_flag(&format!("clip_fx.bypass.{id}"), true);
+        assert_eq!(render(&s, &preview(&s).unwrap()).unwrap()[0], vec![0.25; 256]);
+    }
+
+    #[test]
+    fn a_wet_insert_uses_its_response_and_refuses_a_missing_response() {
+        let mut s = Session::default();
+        let t = mono(&mut s, 0.25);
+        let mut ins = Insert::new("ir_reverb");
+        ins.params.insert("mix".into(), 100.0);
+        ins.sample = Some(SourceId(910));
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let preview = |s: &Session| plan(s, t, Range::new(0, 256), 256, Options { volume: true, pan: false });
+        assert!(preview(&s).is_err());
+        let mut ir = vec![0.0; 65];
+        ir[64] = 1.0;
+        s.pool.insert(SourceId(910), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![ir] })));
+        let out = render(&s, &preview(&s).unwrap()).unwrap();
+        assert!(out[0][..64].iter().all(|x| x.abs() < 1e-5));
+        assert!(out[0][64..].iter().any(|x| x.abs() > 0.1));
+    }
+
+    #[test]
+    fn long_instrument_parts_fit_but_an_overfull_event_block_is_refused() {
+        use soundcraft_midi::{Note, Sequence};
+        let part = |spacing: i64| {
+            let mut s = Session::default();
+            let id = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+            let mut seq = Sequence::default();
+            for i in 0i64..300 {
+                seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: i * spacing, length: 12 });
+            }
+            let clip = Clip::midi(s.new_clip_id(), "notes", 0, 960_000, seq);
+            let t = s.track_mut(id).unwrap();
+            t.instrument = Some(Insert::new("subtractive_synth"));
+            t.playlist_mut().unwrap().clips.push(clip);
+            (s, id)
+        };
+        let preview = |s: &Session, id| plan(s, id, Range::new(0, 960_000), 960_000, Options { volume: true, pan: false });
+        let (s, id) = part(96);
+        let plan = preview(&s, id).unwrap();
+        let out = render(&s, &plan).unwrap();
+        assert!(out[0][400_000..].iter().any(|x| x.abs() > 0.001));
+        let (s, id) = part(0);
+        assert!(preview(&s, id).unwrap_err().contains("note events"));
     }
 }

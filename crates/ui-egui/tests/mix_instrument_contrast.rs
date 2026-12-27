@@ -72,15 +72,18 @@ fn contrast(a: Color32, b: Color32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// A primary click at `at`, one frame for the press and one for the release.
-fn press_and_release(harness: &mut egui_kittest::Harness<'_, SoundApp>, at: egui::Pos2) {
+/// A click on the used instrument slot at `at` shows its plugin window, and a second click closes it.
+fn click_opens_then_closes_its_window(harness: &mut egui_kittest::Harness<'_, SoundApp>, at: egui::Pos2) {
+    press_and_release(harness, at, egui::PointerButton::Primary);
+    assert_eq!(harness.state().ui.plugin_windows.len(), 1, "a click on a used instrument slot shows its window");
+    press_and_release(harness, at, egui::PointerButton::Primary);
+    assert!(harness.state().ui.plugin_windows.is_empty(), "a second click closes it");
+}
+
+/// A click of `button` at `at`, one frame for the press and one for the release.
+fn press_and_release(harness: &mut egui_kittest::Harness<'_, SoundApp>, at: egui::Pos2, button: egui::PointerButton) {
     for pressed in [true, false] {
-        harness.input_mut().events.push(Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Default::default(),
-        });
+        harness.input_mut().events.push(Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() });
         harness.step();
     }
 }
@@ -183,9 +186,11 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 
-    // Exercise the same painted control's ordinary click/picker path after palette changes.
+    // Exercise the same painted control's click and picker paths after palette changes: a click shows the
+    // instrument in its plugin window and a second click closes it; a right-click opens the picker.
     let at = slot(harness.output(), "SubSynth").rect.center();
-    press_and_release(&mut harness, at);
+    click_opens_then_closes_its_window(&mut harness, at);
+    press_and_release(&mut harness, at, egui::PointerButton::Secondary);
     harness.step(); // Let the popup finish its initial sizing pass.
     harness.get_by_label("Built-in").hover();
     harness.step();
@@ -201,7 +206,61 @@ fn populated_mix_instrument_uses_readable_palette_in_real_frames() {
     }
     assert_eq!(app.engine.session().edit.selected_tracks, session.edit.selected_tracks);
     assert_eq!(app.engine.session().pool, session.pool);
-    assert!(app.ui.plugin_windows.is_empty(), "a built-in instrument opens its picker");
+    assert!(app.ui.plugin_windows.is_empty(), "picking a replacement opens no window");
     harness.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(harness.state().engine.session(), &session);
+}
+
+/// The colours of `label` in a track's header in the Edit window, and of the field it is on.
+fn header_field(output: &FullOutput, label: &str) -> [Color32; 2] {
+    let shapes = || output.shapes.iter().map(|shape| &shape.shape);
+    let text = shapes().find_map(|shape| if let Shape::Text(text) = shape { (text.galley.text() == label).then_some(text) } else { None });
+    let text = text.unwrap_or_else(|| panic!("missing painted label {label}"));
+    let at = text.visual_bounding_rect().center();
+    let fields = shapes().filter_map(|shape| if let Shape::Rect(field) = shape { Some(field) } else { None });
+    let field = fields.filter(|field| field.fill.a() == 255 && field.rect.contains(at)).min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()));
+    [text.galley.job.sections[0].format.color, field.unwrap_or_else(|| panic!("nothing is painted behind {label}")).fill]
+}
+
+/// The id that stands for the name of a plugin that isn't installed is text like any other.
+#[test]
+fn the_id_of_a_plugin_that_is_not_installed_reads_in_its_slot() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    let missing = |id: &str| Some(soundcraft_model::Insert::new(id));
+    let keys = &mut app.engine.session_mut().tracks[0];
+    keys.height = soundcraft_model::TrackHeight::Large;
+    keys.instrument = missing("clap:keys");
+    keys.mixer.inserts[0] = missing("clap:on");
+    keys.mixer.inserts[1] = missing("clap:off");
+    keys.mixer.inserts[1].as_mut().unwrap().bypass = true;
+    for section in ["minimal", "instruments", "inserts_ae"] {
+        app.run("view.mix_section", json!({"section": section})).unwrap();
+    }
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        harness.state_mut().run("ui.theme", json!({"mode": mode.id()})).unwrap();
+        harness.state_mut().run("window.mix", json!({})).unwrap();
+        harness.run_steps(4);
+        let mix = ["clap:keys", "clap:on", "clap:off"].map(|id| {
+            let painted = slot(harness.output(), id);
+            (id, [painted.text, painted.fill])
+        });
+        harness.state_mut().run("window.edit", json!({})).unwrap();
+        harness.run_steps(4);
+        let edit = ("clap:keys in the Edit window", header_field(harness.output(), "clap:keys"));
+        for (what, [ink, face]) in mix.into_iter().chain([edit]) {
+            let ratio = contrast(ink, face);
+            assert!(ratio >= 4.5, "{mode:?}, {what}: {ink:?} on {face:?} is {ratio:.2}:1");
+        }
+    }
 }

@@ -1,25 +1,41 @@
-# Selected-track bounce renderer checkpoint
+# Bounce selected tracks to files
 
-The selected-track file delivery uses a source-only renderer, distinct from Commit.
+Choose **Track > Bounce** to preview the filenames, range and any unsupported
+tracks before exporting. Use a new filename for one track or a **new folder**
+inside an existing writable directory for a batch. Existing destinations,
+including symlinks, are refused. Commit still creates a derived track.
+The command equivalents are `track.bounce_preview` and `track.bounce`.
+Supply `path` for a single file or `dir` for a native batch.
 
-## Source contract
+## What you hear
 
-The renderer works on one audio track or one instrument with supported built-in processors. It uses that source's active playlist and strip processing without loading plugins on other tracks or rendering sends, aux returns, master processing, or live inputs. It retains clip fades/gain/effects, source trim and phase, applicable mute policy, and tracks the source-only stream read errors. With fader rendering enabled, normal fader/trim/VCA automation applies. With pan rendering enabled, the target's main/bus layout and the same pan segment grid as playback apply; with pan off, preserve the source strip width except where layout conversion would be ambiguous. Unsupported or latency-producing processors are rejected instead of silently bypassed.
+Each file contains one audio or supported instrument track from its active
+playlist. Clip gain, fades, clip effects, trim, polarity and applicable mute
+settings are retained. Rendering volume includes fader and VCA automation.
+Rendering pan uses the destination layout and playback pan grid. Sends,
+returns, downstream processing and live inputs are excluded.
 
-The caller provides a half-open delivery range and an optional earlier capture end for a release tail. Instrument preroll may process an earlier timeline region without putting those frames in the returned output. Both the working-buffer estimate and span are validated before allocating. Counts are checked or saturating, including the public method for reporting preroll. Explicit tail processing never ingests later source clips.
+A range includes its start and excludes its end. An instrument can process
+earlier notes to establish its state before the range starts. An optional
+release tail adds no later source clips. The desktop job uses the session and
+file access rules captured when you start it. You can continue editing.
 
-## Wired delivery contract
+## Limits and delivery
 
-Track > Bounce opens a distinct selected-track file form. The programmatic commands are
-`track.bounce_preview` and `track.bounce`; `track.commit` still creates a derived track.
-One file uses `path`; a batch uses `dir`, which **must be a new named folder under an existing
-parent**. The batch is rendered and synced in a private sibling directory and all of its files
-become visible together in one exclusive rename. Existing files, folders, and symlinks are
-never overwritten. Do not pass an existing exports folder as `dir`: provide a path for a new
-delivery inside it. Atomic native delivery is available on macOS and Linux; the web app only
-downloads one file, and other native platforms explicitly refuse this command.
-
-The snapshot and file-access rules of a desktop job are captured when Bounce is pressed. Editing
-the open document later does not change the delivery. Cancellation is cooperative during render
-blocks and before publication; once the final rename succeeds, the delivery is complete rather
-than deleted by a late cancellation. Uncommitted staging is removed automatically.
+- WAV and AIFF support 16-bit, 24-bit and 32-bit float. FLAC supports 16-bit
+  and 24-bit. Float output skips dither. The encoder can clamp over-range
+  samples, so check levels before exporting.
+- Use supported built-in processors without latency. Load sampler sounds and
+  impulse responses into memory. Instrument bounce rejects stretched MIDI,
+  controller events, more than 100,000 notes or more than 256 note events
+  per 1,024-frame processing block to leave room for releases.
+- Tracks render one at a time. Each must fit the offline sample limit including
+  preroll and tail. Processor workspaces have a separate 512 MiB budget.
+- Desktop exports stage the files before publication. Linux and macOS use an
+  exclusive rename where available. Windows uses a same-volume move without
+  replacement. On volumes without exclusive rename support, Linux and macOS
+  can copy into newly created files. During that copy, files become visible
+  before completion. If the copy fails, inspect the destination for partial
+  files before retrying. The browser downloads one file at a time.
+- Cancellation is checked between render blocks and before publication.
+  Once publication starts, cancellation cannot undo it.

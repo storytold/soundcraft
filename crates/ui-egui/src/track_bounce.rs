@@ -82,6 +82,14 @@ impl Request {
         let preview_changed = refresh || self.preview.as_ref().is_none_or(|preview| preview.params != params);
         if preview_changed {
             let result = engine.execute("track.bounce_preview", &params).map_err(|error| crate::localization::error_text(&error.to_string()));
+            let announcement = match &result {
+                Ok(plan) if plan["ready"] == true => {
+                    crate::localized_format!("Ready to bounce {} track(s)", plan["files"].as_array().map_or(0, Vec::len))
+                }
+                Ok(plan) => crate::localization::error_text(plan["issues"][0]["reason"].as_str().unwrap_or("Track Bounce unavailable")),
+                Err(error) => error.clone(),
+            };
+            craft_ui::runtime::access::announce(ui.ctx(), announcement, craft_ui::runtime::access::Politeness::Polite);
             self.preview = Some(Preview { params: params.clone(), result });
             // A submit event from this frame must not accept a plan just produced by that event's edits.
             ui.ctx().request_repaint();
@@ -179,10 +187,10 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) -> Result<
 }
 
 fn finish(app: &mut SoundApp, result: Result<Value, String>) {
-    app.ui.status = match result {
+    app.ui.say(match result {
         Ok(value) => crate::localized_format!("Bounced {} track(s)", value["files"].as_array().map_or(0, Vec::len)),
         Err(error) => crate::localization::error_text(&error),
-    };
+    });
 }
 
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
@@ -203,7 +211,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
         egui::Window::new(text("Track Bounce in Progress")).id(egui::Id::unique("track_bounce_progress")).collapsible(false).show(ctx, |ui| {
-            ui.spinner();
+            let spinner = ui.spinner();
+            let _ = ctx.accesskit_node_builder(spinner.id, |node| node.set_label(text("Bouncing tracks")));
             let canceled = running.canceled.load(Ordering::Acquire);
             if ui.add_enabled(!canceled, egui::Button::new(text("Cancel Track Bounce"))).clicked() {
                 running.canceled.store(true, Ordering::Release);

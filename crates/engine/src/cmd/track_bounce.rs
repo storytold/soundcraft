@@ -103,8 +103,8 @@ fn stem(name: &str, id: TrackId) -> String {
 }
 
 fn plan(e: &Engine, p: &Value) -> Result<Plan> {
-    if cfg!(not(any(target_os = "linux", target_os = "macos", target_arch = "wasm32"))) {
-        return Err(bad(ID, "native atomic Track Bounce delivery is supported on macOS and Linux"));
+    if cfg!(not(any(windows, target_os = "linux", target_os = "macos", target_arch = "wasm32"))) {
+        return Err(bad(ID, "native atomic Track Bounce delivery is supported on Windows, macOS and Linux"));
     }
     let object = p.as_object().ok_or_else(|| bad(ID, "parameters must be an object"))?;
     let keys = [
@@ -203,7 +203,6 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
     let tail = e.session().sample_rate.samples(seconds);
     let mut files = Vec::new();
     let mut issues = Vec::new();
-    let mut aggregate = 0usize;
     for id in tracks {
         let t = e.session().track(id).ok_or_else(|| bad(ID, "unknown track"))?;
         if t.name.len() > 4096 {
@@ -221,11 +220,7 @@ fn plan(e: &Engine, p: &Value) -> Result<Plan> {
             if format == EncodeFormat::Flac && (render.format.channels() > 8 || e.session().sample_rate.hz() > 655_350) {
                 return Err(bad(ID, "FLAC supports at most eight channels and 655350 Hz"));
             }
-            aggregate = aggregate
-                .checked_add(render.memory_bytes)
-                .filter(|n| *n <= render::MAX_BOUNCE_BYTES)
-                .ok_or_else(|| bad(ID, "batch PCM, codec, workspace and Instrument preroll estimates exceed the 512 MiB aggregate policy budget"))?;
-            crate::file_access::check_write(&file).map_err(EngineError::Io)?;
+            crate::io::preflight_bounce_destination(e, &file, false)?;
             Ok(render)
         })();
         match result {

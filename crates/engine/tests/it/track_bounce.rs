@@ -1,4 +1,4 @@
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 use craft_audio::{AudioBuffer, decode};
 use serde_json::json;
@@ -156,4 +156,22 @@ fn commit_remains_a_separate_undoable_edit() {
     e.execute("track.commit", &json!({"track": a})).unwrap();
     assert_eq!(e.session().tracks.len(), tracks + 1);
     assert_eq!(e.undo_label(), Some("Commit..."));
+}
+
+// The files are encoded in sequence. Their combined estimate is not the peak.
+#[test]
+fn preview_accepts_ten_minute_long_parts_and_one_eight_minute_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = Engine::default();
+    let ids: Vec<_> = (0..10).map(|i| track(&mut e, &format!("Part {i}"), 0.25)).collect();
+    let minute = i64::from(e.session().sample_rate.hz()) * 60;
+    for params in [
+        json!({"tracks":ids,"dir":dir.path().join("Parts"),"start":0,"end":minute,"render_pan":true}),
+        json!({"track":ids[0],"path":dir.path().join("Long.wav"),"start":0,"end":minute*8,"render_pan":true}),
+    ] {
+        let preview = e.execute("track.bounce_preview", &params).unwrap();
+        assert_eq!(preview["ready"], true, "{}", preview["issues"]);
+        assert_eq!(preview["files"].as_array().unwrap().len(), if params.get("dir").is_some() { 10 } else { 1 });
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
