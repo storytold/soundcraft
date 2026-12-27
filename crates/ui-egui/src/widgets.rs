@@ -1814,8 +1814,8 @@ pub fn focus_first_item(menu: &Response, pending: egui::Id) {
 /// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
 /// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
 /// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
-/// choosing an item, the focus goes back to `resp` unless something else has taken it, or `give_back` is
-/// false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
+/// choosing an item with the keyboard, the focus goes back to `resp` unless something else has taken it, the pointer
+/// was used in the menu, or `give_back` is false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
 /// dialog gives the focus back when it closes.
 pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = &resp.ctx;
@@ -1839,11 +1839,12 @@ pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(
 
 /// The menu a press of the button `resp` opens, by the pointer or by Enter or Space, with the
 /// keyboard and focus rules of [`context_menu`]. Opened by the pointer it leaves the focus alone until an
-/// arrow key is pressed, so Space still plays after a choice made with the pointer.
-pub fn button_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+/// arrow key is pressed, so Space still plays after a choice made with the pointer. `close` says whether a choice
+/// closes the menu.
+pub fn button_menu(resp: &Response, give_back: bool, close: egui::PopupCloseBehavior, add_contents: impl FnOnce(&mut Ui)) {
     let by_key = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
     let popup_id = egui::Popup::default_response_id(resp);
-    show_menu(resp, egui::Popup::menu(resp), popup_id, by_key, give_back, add_contents);
+    show_menu(resp, egui::Popup::menu(resp).close_behavior(close), popup_id, by_key, give_back, add_contents);
     let ctx = &resp.ctx;
     let arrow = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp));
     if arrow && egui::Popup::is_id_open(ctx, popup_id) && !crate::framework::widget_has_keyboard(ctx) {
@@ -1860,13 +1861,15 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
     if by_key {
         ctx.data_mut(|d| d.insert_temp(pending, true));
     }
+    // Used, or closed, by the pointer: then the focus does not go back to `resp`, so Space still plays.
+    let pointer = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
     let Some(shown) = popup.show(add_contents) else {
         ctx.data_mut(|d| d.remove::<bool>(pending));
         // Escape clears the focus as it closes the menu, and a chosen item's focus dies with the menu:
         // give it back to the control the menu belongs to.
-        if let Some(item) = ctx.data(|d| d.get_temp::<egui::Id>(focus_inside)) {
-            ctx.data_mut(|d| d.remove::<egui::Id>(focus_inside));
-            if give_back && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
+        if let Some((item, by_keys)) = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside)) {
+            ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
+            if give_back && by_keys && !pointer && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
                 ctx.memory_mut(|m| m.request_focus(resp.id));
             }
         }
@@ -1877,7 +1880,12 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
     if let Some(f) = ctx.memory(|m| m.focused())
         && in_menu(ctx, menu, f)
     {
-        ctx.data_mut(|d| d.insert_temp(focus_inside, f));
+        // Whether the keyboard or a click, on a number field say, brought the focus there.
+        let before = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside));
+        let by_keys = !pointer && before.is_none_or(|(was, by_keys)| was != f || by_keys);
+        ctx.data_mut(|d| d.insert_temp(focus_inside, (f, by_keys)));
+    } else if pointer || ctx.memory(|m| m.focused()).is_some_and(|f| f != resp.id) {
+        ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
     }
 }
 

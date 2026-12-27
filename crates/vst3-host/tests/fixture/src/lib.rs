@@ -139,6 +139,12 @@ extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
 }
 
+/// Test hook: whether the gain is a plugin that allows only one copy of itself at a time.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_one_copy(only: bool) {
+    ONE_COPY.store(only, Ordering::SeqCst);
+}
+
 /// Test hook: while `hidden` on this thread, the gain controller reports no usable gain value.
 #[unsafe(no_mangle)]
 extern "C" fn fixture_set_gain_hidden(hidden: bool) {
@@ -179,8 +185,8 @@ fn host_message(context: *mut FUnknown) -> Option<ComPtr<IMessage>> {
 }
 
 /// Writes the message's one binary payload and posts it. The caller may rewrite and post the
-/// same object again before the host's delivery idle: deferred delivery is specified to carry
-/// the object's newest contents, not a send-time snapshot.
+/// same object again before the host's delivery idle: each delivery carries what the object held
+/// when it was posted.
 fn post_fixture_sync(peer: &ComPtr<IConnectionPoint>, message: &ComPtr<IMessage>, payload: u32) {
     unsafe {
         let attrs = message.getAttributes();
@@ -221,6 +227,7 @@ struct GainProcessor {
     host_message: Mutex<Option<ComPtr<IMessage>>>,
     /// Offline blocks already posted (drives the repeated-send fixture sequence).
     message_block: AtomicU32,
+    _one: Live,
     /// Optional 1-sample-from-previous-block memory (`f32` bits), cleared on `setActive(true)`.
     prev_sample: AtomicU32,
     _live: Live,
@@ -433,7 +440,7 @@ impl IAudioProcessorTrait for GainProcessor {
         // Offline renders have no UI idle loop of their own: post the sync message here, like
         // NI's processors do every block, so the tests can check which thread delivers it. From
         // the second block, rewrite the reusable host message and post it twice before the idle:
-        // both deliveries are specified to observe the newest payload, not a send-time snapshot.
+        // each delivery has to bring the payload of its own post.
         if d.processMode == ProcessModes_::kOffline as i32
             && let Some((peer, message)) = &*self.conn.lock().unwrap()
         {
@@ -598,9 +605,9 @@ impl IConnectionPointTrait for GainController {
             return kResultOk;
         }
         // `notify` is a UI-thread call in the VST3 contract. Report the thread it ran on as a
-        // Level edit the host's tests read back. The repeated-send pair must both contain the
-        // odd, newest payload: an even first payload would mean the host snapshotted it before
-        // the rewrite, which is not the deferred-delivery semantics.
+        // Level edit the host's tests read back. Of a repeated-send pair the first must bring the
+        // even payload and the second the odd one after it: the odd one twice means the rewrite
+        // reached the message that was already posted.
         let on_ui_thread = os_thread() == ENTRY_THREAD.load(Ordering::SeqCst);
         let payload = fixture_sync_payload(message);
         let mut check = self.conn_check.lock().unwrap();
@@ -611,8 +618,8 @@ impl IConnectionPointTrait for GainController {
         } else if check.deliveries % 2 == 0 {
             check.pair_payload = payload;
         } else {
-            let repeated_newest = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first == last && last % 2 == 1);
-            if repeated_newest {
+            let each_its_own = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first % 2 == 0 && last == first + 1);
+            if each_its_own {
                 report += 0.5;
             }
         }
@@ -1528,7 +1535,9 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         set_up_late_state();
         let cid = unsafe { *(cid as *const TUID) };
-        let unknown = if cid == GAIN_CID {
+        let unknown = if cid == GAIN_CID && ONE_COPY.load(Ordering::SeqCst) && GAINS.load(Ordering::SeqCst) > 0 {
+            None
+        } else if cid == GAIN_CID {
             ComWrapper::new(GainProcessor {
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
@@ -1536,6 +1545,7 @@ impl IPluginFactoryTrait for Factory {
                 conn: Mutex::new(None),
                 host_message: Mutex::new(None),
                 message_block: AtomicU32::new(0),
+                _one: Live::new(&GAINS),
                 prev_sample: AtomicU32::new(0.0f32.to_bits()),
                 _live: Live::new(&OBJECTS),
             })
@@ -1558,10 +1568,20 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(Synth { level: AtomicU32::new(0), thread: AtomicUsize::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
-            ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], mono_in, any_layout: cid == ANY_LAYOUT_CID, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Echo {
+                held: [AtomicU32::new(0), AtomicU32::new(0)],
+                mono_in,
+                any_layout: cid == ANY_LAYOUT_CID,
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if cid == CC_SYNTH_CID {
-            ComWrapper::new(CcSynth { controllers: std::sync::Mutex::new([[0.0; CC_PER_CHANNEL as usize]; 16]), reported: std::sync::Mutex::new(0.0), _live: Live::new(&OBJECTS) })
-                .to_com_ptr::<FUnknown>()
+            ComWrapper::new(CcSynth {
+                controllers: std::sync::Mutex::new([[0.0; CC_PER_CHANNEL as usize]; 16]),
+                reported: std::sync::Mutex::new(0.0),
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))
@@ -1614,6 +1634,10 @@ static ENTRY_THREAD: AtomicUsize = AtomicUsize::new(0);
 static FACTORIES: AtomicI64 = AtomicI64::new(0);
 /// Plugin objects alive: components, controllers, views.
 static OBJECTS: AtomicI64 = AtomicI64::new(0);
+/// Gain components alive.
+static GAINS: AtomicI64 = AtomicI64::new(0);
+/// The factory refuses a second gain component while there is one.
+static ONE_COPY: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// With `VST3_FIXTURE_LATE_STATE` set, the first plugin made sets up state that the process exit
 /// tears down, like a static a real plugin initialises lazily; the module exit needs it.

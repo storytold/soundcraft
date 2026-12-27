@@ -30,6 +30,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_audio_health;
     win(ctx, &mut open, "Session Audio Health", vec2(620.0, 360.0), |ui| {
+        #[cfg(any(unix, windows))]
+        egui::ScrollArea::vertical().id_salt("missing_files").max_height(105.0).show(ui, |ui| {
+            let session = app.engine.session();
+            for src in session.sources.iter().filter(|x| x.media_identity.is_none() && !session.pool.contains(x.id)) {
+                ui.horizontal(|ui| {
+                    if ui.button(crate::localization::text("Relink Audio…")).clicked() {
+                        app.dialogs.set(crate::dialogs::Dialog::RelinkAudio {
+                            source: src.id,
+                            name: format!("{} — {}", src.name, src.path),
+                            path: String::new(),
+                            confirmed: false,
+                            error: String::new(),
+                        });
+                    }
+                    ui.label(format!("{} — {}", src.name, src.path));
+                });
+            }
+        });
         let refresh = ui.button(crate::localization::text("Refresh Report")).clicked();
         if app.audio_health_report.is_none() || refresh {
             app.audio_health_report = Some(app.engine.execute("session.audio_health", &json!({})).map_err(|error| error.to_string()));
@@ -226,8 +244,8 @@ fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
         match &app.bounce {
             Some(b) => {
-                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), b.progress() * 100.0));
-                ui.add(egui::ProgressBar::new(b.progress()));
+                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
+                ui.add(egui::ProgressBar::new(crate::bounce::progress(app)));
             }
             None => {
                 ui.label(crate::localization::text("No background tasks are running."));

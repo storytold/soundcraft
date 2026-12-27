@@ -46,6 +46,10 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            recent_checking: None,
+            recent_opened_since: Vec::new(),
+            recent_repaint: Default::default(),
+            start_hint_frame: None,
             engine,
             player: None,
             recorder: None,
@@ -230,6 +234,7 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            stems: None,
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
