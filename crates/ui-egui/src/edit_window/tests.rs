@@ -9917,6 +9917,44 @@ fn another_send_or_plugin_in_the_slot_is_another_thing_to_trim() {
     assert_eq!(seen[0].2, seen[1].2);
 }
 
+/// A lane without breakpoints is drawn at what its control is set to, so another setting is another line; once it has
+/// breakpoints the setting no longer counts.
+#[test]
+fn a_control_set_anew_moves_the_line_of_a_lane_without_breakpoints() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let bus = app.engine.session().busses[0].name.clone();
+    app.engine.execute("mix.send", &json!({"track": kick.0, "slot": 5, "bus": bus})).unwrap();
+    app.engine.execute("mix.insert", &json!({"track": kick.0, "slot": 5, "plugin": "gain"})).unwrap();
+    let gain = soundcraft_dsp::plugin_info("gain").unwrap().params[0].id.to_string();
+    let params =
+        [AutoParam::Volume, AutoParam::Pan(0), AutoParam::SendLevel(5), AutoParam::SendPan(5), AutoParam::Plugin { slot: 5, param: gain.clone() }];
+    for param in &params {
+        app.engine.session_mut().track_mut(kick).unwrap().automation.retain(|l| l.param != *param);
+    }
+    let seen = |app: &SoundApp| params.clone().map(|p| super::drag::trim_source(app, kick, &p).unwrap());
+    let set = |app: &mut SoundApp, to: f32| {
+        let t = app.engine.session_mut().track_mut(kick).unwrap();
+        t.mixer.volume_db = to;
+        t.mixer.pan[0] = to / 100.0;
+        let send = t.mixer.sends[5].as_mut().unwrap();
+        (send.level_db, send.pan) = (to, to / 100.0);
+        t.mixer.inserts[5].as_mut().unwrap().params.insert(gain.clone(), to);
+    };
+    set(&mut app, -20.0);
+    let before = seen(&app);
+    assert_eq!(seen(&app), before);
+    set(&mut app, -10.0);
+    for ((was, now), param) in before.iter().zip(seen(&app)).zip(&params) {
+        assert_ne!(*was, now, "{param:?}");
+    }
+    app.engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": 0, "value": -3.0})).unwrap();
+    let written = super::drag::trim_source(&app, kick, &AutoParam::Volume);
+    set(&mut app, -5.0);
+    assert_eq!(super::drag::trim_source(&app, kick, &AutoParam::Volume), written);
+}
+
 /// A click there still places the insertion point, and Escape drops a trim.
 #[test]
 fn a_click_at_the_top_of_an_automation_lane_places_the_insertion_and_escape_drops_a_trim() {

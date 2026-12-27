@@ -72,7 +72,7 @@ pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     mix::plugin_slots_taken(e, id, p)
 }
 
-pub use mix::{send_level_target, send_slot_target, trimmed_automation};
+pub use mix::{current_value, send_level_target, send_slot_target, trimmed_automation};
 
 #[cfg(test)]
 mod panic_probe {
@@ -112,7 +112,7 @@ pub use midi::{
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
 
 pub(crate) use edit::remember_selection;
-pub(crate) use mix::{LinkedMoves, current_value};
+pub(crate) use mix::LinkedMoves;
 pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;

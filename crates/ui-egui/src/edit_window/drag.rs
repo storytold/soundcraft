@@ -3,7 +3,7 @@ use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
 use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
-use soundcraft_model::AutoParam;
+use soundcraft_model::{AutoParam, TrackPlugins};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -134,6 +134,8 @@ pub struct TrimSource {
     lane: Option<soundcraft_model::AutomationLane>,
     /// Where the send plays, or the plugin a parameter is of.
     drives: Option<String>,
+    /// What the control is set to, which is the line as long as it has no breakpoints.
+    set_to: Option<f32>,
 }
 
 /// The [`TrimSource`] of `param` on `track` now, or `None` without the track.
@@ -143,13 +145,12 @@ pub(super) fn trim_source(app: &SoundApp, track: TrackId, param: &AutoParam) -> 
         AutoParam::SendLevel(slot) | AutoParam::SendPan(slot) | AutoParam::SendMute(slot) => {
             t.mixer.sends.get(usize::from(*slot)).and_then(Option::as_ref).map(|send| format!("{:?}", send.target))
         }
-        // A slot past the inserts is the instrument's.
-        AutoParam::Plugin { slot, .. } => {
-            t.mixer.inserts.get(usize::from(*slot)).map_or(t.instrument.as_ref(), Option::as_ref).map(|insert| insert.plugin.clone())
-        }
+        AutoParam::Plugin { slot, .. } => t.plugin_at(*slot).map(|insert| insert.plugin.clone()),
         AutoParam::Volume | AutoParam::Pan(_) | AutoParam::Mute => None,
     };
-    Some(TrimSource { document: app.doc_epoch, lane: t.lane(param).cloned(), drives })
+    let lane = t.lane(param).filter(|lane| !lane.points.is_empty()).cloned();
+    let set_to = lane.is_none().then(|| soundcraft_engine::cmd::current_value(t, param));
+    Some(TrimSource { document: app.doc_epoch, lane, drives, set_to })
 }
 
 /// Runs before anything is painted, against the last frame's layout.
