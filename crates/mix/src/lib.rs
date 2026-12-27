@@ -542,6 +542,7 @@ impl MixEngine {
         std::mem::swap(&mut self.device_channels, &mut old.device_channels);
         std::mem::swap(&mut self.physical, &mut old.physical);
         std::mem::swap(&mut self.listen, &mut old.listen);
+        self.listen.set_sample_rate(self.sample_rate);
         self.listen.reset();
         self.clear_hardware_output(self.max_block);
     }
@@ -850,7 +851,11 @@ impl MixEngine {
                     strip.align_pre.reserve(ch);
                     strip.out_extra.reserve(ch);
                 } else {
-                    // PFL lines an aux's pre-fader signal up with its output, in `outbuf`.
+                    // PFL lines an aux's pre-fader signal up with its output, in `outbuf`. A strip
+                    // made ahead has the room already.
+                    if cx.external && !strip.listen_align.has_room(ch) {
+                        cx.offered.made_here();
+                    }
                     strip.listen_align.reserve(ch);
                 }
                 strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));

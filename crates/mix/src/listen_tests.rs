@@ -314,10 +314,56 @@ fn a_bounce_in_afl_mode_is_the_full_mix() {
 fn a_path_the_device_lacks_plays_nothing_and_leaves_the_main_mix() {
     let mut s = phones_session("afl");
     let a = dc_track(&mut s, 0.5, 0.0);
+    dc_track(&mut s, 0.25, 0.0);
     let (full, _) = render(&mut device(2), &s, 0, 4);
     s.track_mut(a).unwrap().mixer.solo = true;
     let mut eng = device(2);
     let (main, physical) = render(&mut eng, &s, 0, 4);
     assert_eq!(main, full);
     assert!(physical.iter().flatten().all(|x| *x == 0.0));
+}
+
+/// An aux added during playback comes with the room its PFL alignment needs: the audio thread makes none.
+#[test]
+fn an_aux_added_during_playback_brings_its_listen_line_along() {
+    let mut s = phones_session("pfl");
+    dc_track(&mut s, 0.5, 0.0);
+    let mut with_aux = s.clone();
+    let aux = with_aux.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mut eng = device(4);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut out = vec![vec![0.0; BLOCK]; 2];
+    for block in 0..8 {
+        let now = if block < 4 { &s } else { &with_aux };
+        if [0, 4].contains(&block) {
+            let (parts, next) = maker.parts(now, 48_000.0, BLOCK, &[], &[]).expect("parts");
+            assert!(eng.offer(parts).is_none());
+            maker = next;
+        }
+        eng.render(now, (block * BLOCK) as i64, BLOCK, &mut out);
+        eng.take_offered(&mut offers());
+    }
+    assert!(eng.strips[&aux].listen_align.has_room(2));
+    assert_eq!(eng.parts_made_here(), 0);
+}
+
+/// Leaving AFL while a solo is listened on the main path brings the main mix back over a fade.
+#[test]
+fn leaving_afl_on_the_main_path_fades_the_main_mix_back() {
+    let mut s = phones_session("afl");
+    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+    let a = dc_track(&mut s, 0.5, -1.0);
+    dc_track(&mut s, 0.25, 0.0);
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let mut eng = device(4);
+    let (listened, _) = render(&mut eng, &s, 0, 4);
+    s.edit.solo_mode = "sip".into();
+    s.track_mut(a).unwrap().mixer.solo = false;
+    let (back, _) = render(&mut eng, &s, 4 * BLOCK, 4);
+    let joined: Vec<f32> = listened[1].iter().chain(&back[1]).copied().collect();
+    assert!(settled(&back[1]) > 0.1, "the full mix is back");
+    let step = joined.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(step < 0.25 * 0.71 / 50.0, "a click of {step}");
 }

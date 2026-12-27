@@ -548,7 +548,7 @@ impl Strip {
             copies.clear();
             copies.resize_with(ch, || Vec::with_capacity(mb));
         }
-        for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra] {
+        for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra, &mut self.listen_align] {
             line.reserve(ch);
         }
     }
@@ -595,6 +595,7 @@ impl Strip {
         self.align.move_to(&mut room.align);
         self.align_pre.move_to(&mut room.align_pre);
         self.out_extra.move_to(&mut room.out_extra);
+        self.listen_align.move_to(&mut room.listen_align);
         self.lfe.move_to(&mut room.lfe);
     }
 
@@ -656,7 +657,7 @@ impl Strip {
     /// The [`place`] of the strip's own render buffers. Not the LFE feeds, and not what plugins
     /// and clip effects keep inside.
     pub(crate) fn places(&self) -> Vec<(usize, usize)> {
-        let lines = [&self.align, &self.align_pre, &self.out_extra].map(|d| &d.bufs);
+        let lines = [&self.align, &self.align_pre, &self.out_extra, &self.listen_align].map(|d| &d.bufs);
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf, &self.steps].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
         let mut out = vec![place(&self.scratch), place(&self.held), place(&self.plugins)];

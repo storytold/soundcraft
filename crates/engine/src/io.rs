@@ -2137,6 +2137,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         let mut solo = s.clone();
         // A stem is the solo heard in place: in AFL or PFL a solo would mute nothing.
         solo.edit.solo_mode = "sip".into();
+        crate::cmd::more_util::set_text(&mut solo.edit, soundcraft_mix::AFL_PFL_PATH_KEY, None);
         let behind = soundcraft_mix::returns_behind(s, id, r);
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;

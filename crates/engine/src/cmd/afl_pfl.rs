@@ -63,23 +63,36 @@ fn afl_pfl_path(e: &mut Engine, p: &Value) -> Result<Value> {
     if current == name && soundcraft_mix::afl_pfl_path(e.session()) == name.as_deref() {
         return Ok(state(e.session()));
     }
-    set_path(e.session_mut(), name.as_deref());
-    Ok(state(e.session()))
+    let cleared = set_path(e.session_mut(), name.as_deref());
+    let mut out = state(e.session());
+    out["cleared"] = json!(cleared);
+    Ok(out)
 }
 
 /// Store `name` as the AFL/PFL path, or none. With none, an AFL or PFL solo mode becomes SIP (with its
-/// X-OR choice), and the solos stay as they are, as any switch to SIP keeps them.
-fn set_path(s: &mut Session, name: Option<&str>) {
+/// X-OR choice), and the solos stay as they are, as any switch to SIP keeps them. A path that brings a
+/// stored PFL into effect clears the solos first, as a switch to PFL does. Returns the tracks it unsoloed.
+fn set_path(s: &mut Session, name: Option<&str>) -> Vec<u64> {
+    let before = soundcraft_mix::listen_mode(s);
     super::more_util::set_text(&mut s.edit, AFL_PFL_PATH_KEY, name);
     if name.is_none() && soundcraft_mix::stored_listen_mode(s).is_some() {
         s.edit.solo_mode = if s.edit.solo_mode.contains("xor") { "sip+xor".into() } else { "sip".into() };
     }
+    let mut cleared = Vec::new();
+    if soundcraft_mix::listen_mode(s) == Some(ListenMode::Pfl) && before != Some(ListenMode::Pfl) {
+        for t in s.tracks.iter_mut().filter(|t| t.mixer.solo) {
+            t.mixer.solo = false;
+            cleared.push(t.id.0);
+        }
+    }
+    cleared
 }
 
 /// The output path `old` was renamed to `new`, or deleted (`None`): the AFL/PFL path follows.
 pub(crate) fn follow_output(s: &mut Session, old: &str, new: Option<&str>) {
     if soundcraft_mix::afl_pfl_path(s).is_some_and(|path| path.eq_ignore_ascii_case(old)) {
-        set_path(s, new);
+        // A rename keeps the mode in effect, so it clears nothing.
+        let _ = set_path(s, new);
     }
 }
 
@@ -235,6 +248,20 @@ mod tests {
         assert!(r["note"].as_str().is_some_and(|n| n.contains("AFL/PFL path")));
         assert_eq!(e.execute("setup.afl_pfl_path", &json!({})).unwrap()["mode"], "sip");
         assert_eq!(soundcraft_mix::listen_level_db(e.session(), soundcraft_mix::ListenMode::Afl), -10.0);
+    }
+
+    /// A stored PFL that a new path brings into effect clears the solos, as a switch to PFL does.
+    #[test]
+    fn a_path_that_brings_pfl_into_effect_clears_the_solos() {
+        let mut e = engine();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        mode(&mut e, json!({"mode": "pfl"})).unwrap();
+        e.execute("setup.afl_pfl_path", &json!({"path": null})).unwrap();
+        e.session_mut().edit.solo_mode = "pfl".into();
+        solo_all(&mut e);
+        let r = e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        assert_eq!((r["mode"].clone(), r["cleared"].as_array().map(Vec::len)), (json!("pfl"), Some(2)));
+        assert!(!solos(&e).iter().any(|s| *s));
     }
 
     #[test]
