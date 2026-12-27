@@ -143,6 +143,8 @@ impl SoundApp {
             "midi_events": self.midi_inputs.as_ref().map(|m| m.feed().activity().0),
             "midi_events_dropped": self.midi_inputs.as_ref().map(|m| m.feed().dropped()),
             "status": self.ui.status,
+            // The AFL/PFL listen bus's peak on each channel of its path, as last taken from playback.
+            "listen_peaks": self.meter_snapshot.listen,
         })
     }
 }

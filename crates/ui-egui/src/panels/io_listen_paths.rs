@@ -44,33 +44,56 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
 }
 
 /// The level window of the solo mode in effect, "AFL Level" or "PFL Level", while it is open: a
-/// fader with its dB value and a 0 dB button. Esc closes it. It closes by itself in SIP.
+/// fader on the same dB taper as the mixer's faders, its value, the listen bus's peak, and a 0 dB
+/// button. Esc or a click outside closes it, as with other popups. It closes by itself in SIP.
 pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some(mode) = soundcraft_mix::listen_mode(app.engine.session()) else {
+    let was_open = egui::Id::new("afl_pfl_level_was_open");
+    let Some(mode) = soundcraft_mix::listen_mode(app.engine.session()).filter(|_| app.ui.show_listen_level) else {
         app.ui.show_listen_level = false;
+        ctx.data_mut(|d| d.insert_temp(was_open, false));
         return;
     };
-    let mut open = app.ui.show_listen_level;
+    let mut open = true;
     let title = match mode {
         ListenMode::Afl => "AFL Level",
         ListenMode::Pfl => "PFL Level",
     };
-    let mut db = soundcraft_mix::listen_level_db(app.engine.session(), mode);
+    let db = soundcraft_mix::listen_level_db(app.engine.session(), mode);
+    let mut pos = soundcraft_model::fader_db_to_pos(db);
+    let peak = app.meter_snapshot.listen.iter().fold(0.0f32, |m, x| m.max(*x));
+    let shown_db = |db: f32| if db <= LISTEN_LEVEL_RANGE_DB.0 { "-∞ dB".to_string() } else { format!("{db:+.1} dB") };
     let mut set: Option<Value> = None;
-    super::windows::win(ctx, &mut open, title, vec2(260.0, 80.0), |ui| {
-        ui.horizontal(|ui| {
-            let (low, high) = LISTEN_LEVEL_RANGE_DB;
-            let fader = ui.add(egui::Slider::new(&mut db, low..=high).suffix(" dB").clamping(egui::SliderClamping::Always));
-            let fader = fader.on_hover_text(crate::localization::text(title));
-            fader.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), crate::localization::text(title)));
-            if fader.changed() {
-                set = Some(json!({"mode": mode.id(), "db": db}));
-            }
-            if ui.button(crate::localization::text("0 dB")).clicked() {
-                set = Some(json!({"mode": mode.id(), "reset": true}));
-            }
+    let shown = egui::Window::new(crate::localization::text(title))
+        .id(egui::Id::unique(title))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_size(vec2(280.0, 80.0))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let fader = ui.add(egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false));
+                let name = crate::localization::text(title);
+                fader.widget_info(|| egui::WidgetInfo::slider(true, f64::from(soundcraft_model::fader_pos_to_db(pos)), name));
+                ui.label(shown_db(soundcraft_model::fader_pos_to_db(pos)));
+                if fader.changed() {
+                    set = Some(json!({"mode": mode.id(), "db": soundcraft_model::fader_pos_to_db(pos)}));
+                }
+                if ui.button(crate::localization::text("0 dB")).clicked() {
+                    set = Some(json!({"mode": mode.id(), "reset": true}));
+                }
+            });
+            let peak_db = if peak > 0.0 { 20.0 * peak.log10() } else { LISTEN_LEVEL_RANGE_DB.0 };
+            ui.label(crate::localized_format!("Peak: {level}", level = shown_db(peak_db)));
         });
-    });
+    super::escape::window(ctx, &shown, &mut open);
+    // A click outside closes it, once it has been shown: the click that opened it is not one.
+    if ctx.data(|d| d.get_temp::<bool>(was_open)).unwrap_or(false)
+        && let Some(rect) = shown.as_ref().map(|s| s.response.rect)
+        && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)))
+    {
+        open = false;
+    }
+    ctx.data_mut(|d| d.insert_temp(was_open, open));
     if let Some(p) = set {
         let _ = app.run("mix.afl_pfl_level", p);
     }
@@ -90,8 +113,8 @@ pub(crate) fn solo_level_click(app: &mut SoundApp, mods: egui::Modifiers) {
 
 /// A Solo Mode menu leaf: switches the mode and says so on the status line, with where AFL and PFL
 /// are heard and the solos a switch to PFL cleared.
-pub(crate) fn solo_mode_menu(app: &mut SoundApp, params: Value) {
-    let Ok(r) = app.run("options.solo_mode", params) else { return };
+pub(crate) fn solo_mode_menu(app: &mut SoundApp, id: &str, params: Value) {
+    let Ok(r) = app.run(id, params) else { return };
     let s = app.engine.session();
     let path = soundcraft_mix::afl_pfl_path_index(s).and_then(|i| s.outputs.get(i)).map(|p| p.name.clone()).unwrap_or_default();
     let cleared = r["cleared"].as_array().is_some_and(|c| !c.is_empty());
@@ -142,6 +165,36 @@ mod tests {
     }
 
     #[test]
+    fn the_level_window_sets_0_db_and_closes_on_a_click_outside() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.run("mix.afl_pfl_level", json!({"db": -12})).unwrap();
+        app.ui.show_listen_level = true;
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(900.0, 600.0))
+            .build_ui_state(|ui, app: &mut SoundApp| listen_level(app, &ui.ctx().clone()), app);
+        harness.run_steps(3);
+        let _ = harness.get_by_role(egui::accesskit::Role::Slider);
+        assert!(harness.state().ui.show_listen_level, "open");
+        harness.get_by_label("0 dB").click();
+        harness.run_steps(2);
+        assert_eq!(soundcraft_mix::listen_level_db(harness.state().engine.session(), ListenMode::Afl), 0.0);
+        harness.hover_at(egui::pos2(880.0, 580.0));
+        harness.event(egui::Event::PointerButton {
+            pos: egui::pos2(880.0, 580.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        assert!(!harness.state().ui.show_listen_level, "a click outside closes it");
+    }
+
+    #[test]
     fn the_io_setup_row_and_the_solo_mode_menu_run_their_commands() {
         use egui_kittest::Harness;
         use egui_kittest::kittest::Queryable;
@@ -156,9 +209,9 @@ mod tests {
         harness.run_steps(2);
         let mut app = harness.into_state();
         assert_eq!(soundcraft_mix::afl_pfl_path(app.engine.session()), Some("Phones"), "the row runs setup.afl_pfl_path");
-        solo_mode_menu(&mut app, json!({"mode": "pfl"}));
+        solo_mode_menu(&mut app, "options.solo_mode_pfl", json!({}));
         assert!(app.ui.status.contains("PFL") && app.ui.status.contains("Phones"), "{}", app.ui.status);
-        solo_mode_menu(&mut app, json!({"mode": "sip"}));
+        solo_mode_menu(&mut app, "options.solo_mode", json!({"mode": "sip"}));
         assert!(app.ui.status.contains("SIP"), "{}", app.ui.status);
     }
 }

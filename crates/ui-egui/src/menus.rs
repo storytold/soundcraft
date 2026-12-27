@@ -537,8 +537,8 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let response = ui.add_enabled(enabled, btn);
     let response = if says_not_available_yet(&n.path, id.as_deref()) {
         response.on_disabled_hover_text(crate::localization::text("Not available yet."))
-    } else if let Some(why) = solo_mode_leaf_refusal(app, &n.path) {
-        response.on_disabled_hover_text(crate::localization::text(why))
+    } else if let Some(why) = id.as_deref().and_then(|id| listen_mode_refusal(app, id)) {
+        response.on_disabled_hover_text(crate::localization::error_text(&why))
     } else {
         response
     };
@@ -654,7 +654,7 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
-    let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) || solo_mode_leaf_refusal(app, path).is_some() {
+    let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) {
         false
     } else {
         match id {
@@ -702,11 +702,11 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.low_latency_monitoring") => e.flag("options.low_latency_monitoring"),
         Some("options.pre_fader_metering") => e.pre_fader_metering,
         Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
+        Some("options.solo_mode_afl") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Afl),
+        Some("options.solo_mode_pfl") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Pfl),
         Some("options.solo_mode") => match path.rsplit(" > ").next().unwrap_or("") {
             // The mode in effect: a stored AFL or PFL without a path plays as SIP.
             l if l.starts_with("SIP") => soundcraft_mix::listen_mode(app.engine.session()).is_none(),
-            l if l.starts_with("AFL") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Afl),
-            l if l.starts_with("PFL") => soundcraft_mix::listen_mode(app.engine.session()) == Some(soundcraft_mix::ListenMode::Pfl),
             l if l.starts_with("X-OR") => e.solo_mode.contains("xor"),
             "Latch" => !e.solo_mode.contains("xor"),
             _ => false,
@@ -773,11 +773,13 @@ fn unavailable_solo_mode(path: &str) -> bool {
     path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| leaf.starts_with("Momentary"))
 }
 
-/// Why the Solo Mode leaf `path` is disabled for now: AFL and PFL until the session has an AFL/PFL path.
-pub(crate) fn solo_mode_leaf_refusal(app: &SoundApp, path: &str) -> Option<&'static str> {
-    let leaf = path.strip_prefix("Options > Solo Mode > ")?;
-    let listen = leaf.starts_with("AFL") || leaf.starts_with("PFL");
-    (listen && soundcraft_mix::afl_pfl_path_index(app.engine.session()).is_none()).then_some("Choose an AFL/PFL Path in Setup › I/O first.")
+/// Why the AFL or PFL Solo Mode command `id` is off now (the session has no AFL/PFL path), as
+/// the command says it.
+pub(crate) fn listen_mode_refusal(app: &SoundApp, id: &str) -> Option<String> {
+    if !matches!(id, "options.solo_mode_afl" | "options.solo_mode_pfl") {
+        return None;
+    }
+    soundcraft_engine::find_command(id).and_then(|c| c.info(&app.engine).disabled_reason)
 }
 
 /// Parameters implied by the menu item a command was reached through.
@@ -971,8 +973,8 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     let params = params_for(path, id);
-    if id == "options.solo_mode" {
-        crate::panels::io_listen_paths::solo_mode_menu(app, params);
+    if matches!(id, "options.solo_mode" | "options.solo_mode_afl" | "options.solo_mode_pfl") {
+        crate::panels::io_listen_paths::solo_mode_menu(app, id, params);
         return;
     }
     let _ = crate::dialogs::run_or_ask(app, id, params);
@@ -1568,17 +1570,22 @@ mod tests {
         const MOMENTARY: &str = "Options > Solo Mode > Momentary";
         assert_eq!(state(&app, MOMENTARY), (false, false), "Momentary: disabled, never ticked");
         assert!(says_not_available_yet(MOMENTARY, None), "hovering says it isn't available yet");
+        let id = |path: &str| command_for_path(path, &ui_aliases()).expect("a command");
+        let state = |app: &SoundApp, path: &str| item_state(app, path, Some(&id(path)));
         for path in [AFL, PFL] {
             assert_eq!(state(&app, path), (false, false), "{path}: disabled without a path");
-            assert!(!says_not_available_yet(path, None) && solo_mode_leaf_refusal(&app, path).is_some(), "{path}: hovering says what is missing");
+            assert!(
+                !says_not_available_yet(path, Some(&id(path))) && listen_mode_refusal(&app, &id(path)).is_some(),
+                "{path}: hovering says what is missing"
+            );
         }
         assert!(![SIP, XOR, LATCH].iter().any(|p| says_not_available_yet(p, None)));
         app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
         app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
         assert!(state(&app, AFL).0 && state(&app, PFL).0, "enabled with a path");
-        invoke_menu(&mut app, "options.solo_mode", AFL);
+        invoke_menu(&mut app, &id(AFL), AFL);
         assert_eq!([SIP, AFL, PFL].map(|p| state(&app, p).1), [false, true, false]);
-        invoke_menu(&mut app, "options.solo_mode", PFL);
+        invoke_menu(&mut app, &id(PFL), PFL);
         assert_eq!([SIP, AFL, PFL].map(|p| state(&app, p).1), [false, false, true]);
         // With the path gone the mode in effect is SIP, and the tick says so.
         app.run("setup.afl_pfl_path", json!({"path": null})).unwrap();
