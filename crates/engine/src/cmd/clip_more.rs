@@ -911,7 +911,8 @@ mod tests {
         assert_eq!(e.session().find_clip(piece.id).unwrap().1, &piece);
     }
 
-    /// Each of these gives the clip a new file that already has the clip's speed.
+    /// Each of these gives the clip a new file that already has the clip's speed. `speed` is the factor the tempo the
+    /// clip plays at changed by: a speed ramp that makes the clip longer leaves it at 1.
     #[test]
     fn conforming_a_clip_again_after_a_render_does_not_stretch_it_twice() {
         for (command, params, speed) in [
@@ -920,6 +921,7 @@ mod tests {
             ("clip.remove_pitch_shift", json!({}), 1.0),
             ("audiosuite.process", json!({"process": "reverse"}), 1.0),
             ("audiosuite.process", json!({"process": "time_stretch", "params": {"ratio": 1.5}}), 1.5),
+            ("audiosuite.process", json!({"process": "speed_ramp", "params": {"change": 1, "selection": 1, "fades": 0}}), 1.0),
             ("edit.tce_to_timeline", json!({"start": 0, "end": 120_000}), 1.5),
         ] {
             let (mut e, t, id) = steady(96_000);
@@ -942,7 +944,9 @@ mod tests {
             e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
             e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
             let slow = e.session().find_clip(id).unwrap().1.length;
-            assert!((slow - conformed * 2).abs() <= 2, "{command}: at half the tempo {conformed} became {slow}");
+            // Half the tempo doubles the clip it is now, whatever tempo it was made at.
+            let expected = (rendered.length as f64 * 2.0 / speed).round() as i64;
+            assert!((slow - expected).abs() <= 2, "{command}: at half the tempo {conformed} became {slow}, not {expected}");
             let audio = soundcraft_mix::render_clips(e.session(), t, Range::new(slow - 4_800, slow - 2_400));
             let tail = audio.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
             assert!(tail > 0.1, "{command}: the end of the clip went silent ({tail})");
@@ -966,13 +970,13 @@ mod tests {
 
     #[test]
     fn a_render_of_a_clip_with_a_damaged_stretch_records_no_impossible_tempo() {
-        for stretch in [f64::NAN, 0.0, -1.0, 1e-307, 1e307] {
+        for stretch in [f64::NAN, 0.0, -1.0, 1e-307, 1e-300, 1e300, 1e307] {
             let (mut e, _, id) = steady(4_800);
             e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
             e.session_mut().find_clip_mut(id).unwrap().stretch = stretch;
             e.execute("clip.gain_render", &json!({"clip": id.0})).unwrap();
             let bpm = e.session().edit.values.get(&format!("clip.bpm.{}", id.0)).copied();
-            assert!(bpm.is_none_or(|bpm| bpm.is_finite() && bpm > 0.0), "{stretch}: {bpm:?}");
+            assert!(bpm.is_none_or(|bpm| (0.1..=100_000.0).contains(&bpm)), "{stretch}: {bpm:?}");
         }
     }
 
