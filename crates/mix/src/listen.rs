@@ -147,12 +147,18 @@ fn sums(t: &Track) -> bool {
     t.kind == TrackKind::Folder && matches!(t.mixer.input, super::Route::Bus(_))
 }
 
-/// Where output path `i` puts the bus: whether it is the main path, its first channel and its
-/// format (the main path's is the main mix's).
-fn path_key(s: &Session, i: usize) -> Option<(bool, u16, ChannelFormat)> {
+/// Where output path `i` puts the bus on a device of `channels` outputs: whether it is the main path,
+/// the device channels it plays on, the ones the main mix plays on, and its format (the main path's
+/// is the main mix's). Another of any of them is another place for the bus.
+fn path_key(s: &Session, i: usize, channels: usize) -> Option<PathKey> {
     let p = s.outputs.get(i)?;
-    Some((i == 0, p.first_channel, if i == 0 { s.main_format() } else { p.format }))
+    let main = main_device_channels(s, channels);
+    let lanes = if i == 0 { Some(main.clone()) } else { super::fitted_channels(p, channels.min(super::MAX_HARDWARE_CHANNELS)) };
+    Some((i == 0, lanes, main, if i == 0 { s.main_format() } else { p.format }))
 }
+
+/// See [`path_key`].
+type PathKey = (bool, Option<Range<usize>>, Range<usize>, ChannelFormat);
 
 /// Whether `t` plays into nothing: no output (or one to a bus or path the session doesn't have) and
 /// no send. A track that feeds nothing adds nothing to the mix, so AFL and PFL don't hear it.
@@ -272,7 +278,7 @@ pub(crate) struct Listen {
     lanes: Option<Range<usize>>,
     overlap: bool,
     /// Where the bus plays: the main path or not, its first channel and its format.
-    path_key: Option<(bool, u16, ChannelFormat)>,
+    path_key: Option<PathKey>,
     /// The mode left AFL/PFL, or the path went, this many frames ago: the mode and path go on
     /// for the taps to fade out and the main mix to come back through the delay lines.
     leaving: Option<usize>,
@@ -382,7 +388,7 @@ impl Listen {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
-        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i));
+        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels));
         (self.any, self.any_now) = (false, false);
         if self.mode.is_some() && (mode.is_none() || key != self.path_key) {
             // Back to Solo In Place, the path gone, or moved to other channels or another width:

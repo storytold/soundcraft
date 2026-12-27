@@ -57,6 +57,10 @@ pub(crate) struct LevelPress {
     start: Option<(f32, f32)>,
     /// The pointer moved far enough to be a drag.
     dragged: bool,
+    /// The native window the press was in: its pointer is the one followed.
+    viewport: egui::ViewportId,
+    /// Let go in an earlier frame: any further press is a new one.
+    over: bool,
 }
 
 /// Points the pointer moves before a press counts as a drag.
@@ -68,21 +72,21 @@ const DRAG_PER_POINT: f32 = 0.003;
 /// level window opens there, and follows the pointer while it is held ([`listen_level`]). With
 /// Control as well on macOS, or Shift elsewhere, it sets the level to 0 dB instead; on a window that
 /// is open, it closes it. The solo itself never changes.
-pub(crate) fn level_press(app: &mut SoundApp, mods: egui::Modifiers, at: egui::Pos2) {
+pub(crate) fn level_press(app: &mut SoundApp, mods: egui::Modifiers, at: egui::Pos2, viewport: egui::ViewportId, here: bool) {
     let Some(mode) = soundcraft_mix::listen_mode(app.engine.session()) else { return };
     let zero = if mods.mac_cmd { mods.ctrl } else { mods.shift };
     if zero {
         let _ = app.run("mix.afl_pfl_level", json!({"reset": true}));
-        app.level_press = Some(LevelPress { start: None, dragged: false });
+        app.level_press = Some(LevelPress { start: None, dragged: false, viewport, over: false });
     } else if app.ui.show_listen_level || app.listen_level_closed_by_press {
         // Open (or closed by this very press, outside it): this press closes it.
         app.ui.show_listen_level = false;
-        app.level_press = Some(LevelPress { start: None, dragged: false });
+        app.level_press = Some(LevelPress { start: None, dragged: false, viewport, over: false });
     } else {
         app.ui.show_listen_level = true;
-        app.listen_level_at = Some(at);
+        app.listen_level_at = here.then_some(at);
         let db = soundcraft_mix::listen_level_db(app.engine.session(), mode);
-        app.level_press = Some(LevelPress { start: Some((at.y, db)), dragged: false });
+        app.level_press = Some(LevelPress { start: Some((at.y, db)), dragged: false, viewport, over: false });
     }
 }
 
@@ -92,7 +96,8 @@ pub(crate) fn level_press(app: &mut SoundApp, mods: egui::Modifiers, at: egui::P
 /// let go.
 pub(crate) fn level_follow(app: &mut SoundApp, down: bool, released: bool, at: Option<egui::Pos2>) {
     let Some(mut press) = app.level_press else { return };
-    if !down && !released {
+    // Over once nothing is held or let go, or a press after the release is a new one.
+    if (!down && !released) || (press.over && down) {
         app.level_press = None;
         return;
     }
@@ -117,8 +122,18 @@ pub(crate) fn level_follow(app: &mut SoundApp, down: bool, released: bool, at: O
             // Opened by a click: the keys go to its fader.
             app.focus_listen_level = true;
         }
+        press.over = true;
     }
     app.level_press = Some(press);
+}
+
+/// Follows the press [`level_press`] began when it was in the native window `ctx` is drawing: the
+/// main window, or the Mix window on its own, whose pointer only its own pass sees.
+pub(crate) fn follow_press(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.level_press.is_some_and(|p| p.viewport == ctx.viewport_id()) {
+        let (down, released, at) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released(), i.pointer.interact_pos()));
+        level_follow(app, down, released, at);
+    }
 }
 
 /// The level window of the solo mode in effect, "AFL Level" or "PFL Level", while it is open: a
@@ -127,8 +142,13 @@ pub(crate) fn level_follow(app: &mut SoundApp, down: bool, released: bool, at: O
 /// there; let go after a drag, it closes, and after a plain click it stays open until a click
 /// outside or Esc, so the keys and a screen reader can set it. It closes by itself in SIP.
 pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
-    let (down, released, at) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released(), i.pointer.interact_pos()));
-    level_follow(app, down, released, at);
+    // A press in the main window is followed here; one in the Mix window on its own, in its pass.
+    follow_press(app, ctx);
+    if app.level_press.is_some_and(|p| p.viewport != ctx.viewport_id()) && !app.ui.mix_separate {
+        // That window went away with the press held.
+        app.level_press = None;
+    }
+    let (down, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
     // The press that closed the window is over once nothing is held or let go in this frame.
     if !down && !released {
         app.listen_level_closed_by_press = false;
@@ -219,6 +239,8 @@ pub(crate) fn solo_level_click(app: &mut SoundApp, mods: egui::Modifiers) {
     } else if !app.listen_level_closed_by_press {
         app.ui.show_listen_level = true;
         app.focus_listen_level = true;
+        // Not beside a button an earlier press was on.
+        app.listen_level_at = None;
     }
 }
 
@@ -360,7 +382,7 @@ mod tests {
         let at = egui::pos2(100.0, 200.0);
         for mods in [Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE }, Modifiers { command: true, ctrl: true, ..Modifiers::NONE }] {
             app.run("mix.afl_pfl_level", json!({"reset": true})).unwrap();
-            level_press(&mut app, mods, at);
+            level_press(&mut app, mods, at, egui::ViewportId::ROOT, true);
             assert!(app.ui.show_listen_level, "opens on the press");
             level_follow(&mut app, true, false, Some(at - vec2(0.0, 60.0)));
             let raised = soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl);
@@ -371,7 +393,7 @@ mod tests {
             level_follow(&mut app, false, false, None);
             assert!(app.level_press.is_none() && !solo(&app));
             // A click: open, and stays open with the keys on its fader.
-            level_press(&mut app, mods, at);
+            level_press(&mut app, mods, at, egui::ViewportId::ROOT, true);
             level_follow(&mut app, false, true, Some(at));
             assert!(app.ui.show_listen_level && app.focus_listen_level, "stays open for the keys");
             // The click's own Solo click does nothing more.
@@ -380,20 +402,20 @@ mod tests {
             assert!(app.ui.show_listen_level && !solo(&app));
             level_follow(&mut app, false, false, None);
             // A press on the open window closes it.
-            level_press(&mut app, mods, at);
+            level_press(&mut app, mods, at, egui::ViewportId::ROOT, true);
             assert!(!app.ui.show_listen_level, "closes");
             level_follow(&mut app, false, true, Some(at));
             level_follow(&mut app, false, false, None);
             assert!(!app.ui.show_listen_level && !solo(&app));
         }
         app.run("mix.afl_pfl_level", json!({"db": -12})).unwrap();
-        level_press(&mut app, Modifiers { command: true, mac_cmd: true, ctrl: true, ..Modifiers::NONE }, at);
+        level_press(&mut app, Modifiers { command: true, mac_cmd: true, ctrl: true, ..Modifiers::NONE }, at, egui::ViewportId::ROOT, true);
         assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl), 0.0, "Command-Control: 0 dB");
         assert!(!app.ui.show_listen_level, "and nothing opens");
         level_follow(&mut app, false, true, Some(at));
         level_follow(&mut app, false, false, None);
         app.run("mix.afl_pfl_level", json!({"db": -12})).unwrap();
-        level_press(&mut app, Modifiers { command: true, ctrl: true, shift: true, ..Modifiers::NONE }, at);
+        level_press(&mut app, Modifiers { command: true, ctrl: true, shift: true, ..Modifiers::NONE }, at, egui::ViewportId::ROOT, true);
         assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl), 0.0, "Control-Shift: 0 dB");
         assert!(!solo(&app));
     }
@@ -438,5 +460,82 @@ mod tests {
         assert!(!shows(&app) && app.engine.session().tracks[0].mixer.solo_safe);
         app.run("options.solo_mode", json!({"mode": "sip"})).unwrap();
         assert!(shows(&app));
+    }
+
+    /// A pass of `viewport` with `events`: the main window's, or the Mix window's on its own.
+    fn viewport_pass(ctx: &egui::Context, viewport: egui::ViewportId, events: Vec<egui::Event>, mut run: impl FnMut(&egui::Context)) {
+        let windows = [egui::ViewportId::ROOT, viewport].into_iter().map(|id| (id, egui::ViewportInfo::default())).collect();
+        let raw = egui::RawInput { viewport_id: viewport, viewports: windows, events, ..Default::default() };
+        ctx.run_ui(raw, |ui| run(ui.ctx())).textures_delta.clear();
+    }
+
+    /// A Command-press on Solo in the Mix window on its own: the main window's pass follows that
+    /// window's pointer, so the drag sets the level and the release closes the level window.
+    #[test]
+    fn a_press_in_the_mix_window_on_its_own_is_followed_there() {
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        let ctx = egui::Context::default();
+        let mix = egui::ViewportId::from_hash_of("mix");
+        let at = egui::pos2(50.0, 200.0);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::COMMAND };
+        app.ui.mix_separate = true;
+        // The Mix window's passes, with the main window's in between (its own context here: a test
+        // can't keep two native windows' input apart in one).
+        let main = egui::Context::default();
+        let up = at - vec2(0.0, 80.0);
+        viewport_pass(&ctx, mix, vec![egui::Event::PointerMoved(at), button(at, true)], |ctx| {
+            level_press(&mut app, Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE }, at, mix, false);
+            follow_press(&mut app, ctx);
+        });
+        viewport_pass(&main, egui::ViewportId::ROOT, Vec::new(), |ctx| listen_level(&mut app, ctx));
+        assert!(app.level_press.is_some() && app.ui.show_listen_level, "the main window's idle pointer doesn't end it");
+        assert!(app.listen_level_at.is_none(), "not placed by a press in another window");
+        viewport_pass(&ctx, mix, vec![egui::Event::PointerMoved(up)], |ctx| follow_press(&mut app, ctx));
+        viewport_pass(&main, egui::ViewportId::ROOT, Vec::new(), |ctx| listen_level(&mut app, ctx));
+        assert!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl) > 0.5, "the drag set the level");
+        viewport_pass(&ctx, mix, vec![button(up, false)], |ctx| follow_press(&mut app, ctx));
+        viewport_pass(&main, egui::ViewportId::ROOT, Vec::new(), |ctx| listen_level(&mut app, ctx));
+        assert!(!app.ui.show_listen_level, "closed on release after the drag");
+    }
+
+    /// Alt with Command on Solo sets every solo, as Alt-click does; it opens no level window. A key
+    /// given to AFL with no path offers to open I/O Setup, as the menu does. A press after a click
+    /// is a new press, not the old one dragged.
+    #[test]
+    fn alt_shortcuts_and_a_second_press_behave() {
+        use egui_kittest::Harness;
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        let mods = Modifiers { command: true, mac_cmd: true, alt: true, ..Modifiers::NONE };
+        let mut h = Harness::builder().with_size(vec2(200.0, 100.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let resp = ui.add(egui::Button::new("S"));
+                crate::solo_mute::solo_press(app, &resp);
+            },
+            app,
+        );
+        h.run_steps(1);
+        let centre = egui::pos2(20.0, 15.0);
+        h.event(egui::Event::PointerMoved(centre));
+        h.event(egui::Event::PointerButton { pos: centre, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
+        h.run_steps(1);
+        assert!(!h.state().ui.show_listen_level && h.state().level_press.is_none(), "Alt goes first");
+        let mut app = h.into_state();
+        app.run("setup.afl_pfl_path", json!({"path": null})).unwrap();
+        assert!(crate::menus::invoke_shortcut_dialog(&mut app, "options.solo_mode_afl"));
+        assert_eq!(app.dialogs.open_name(), Some("afl_pfl_path_prompt"));
+        app.dialogs.open = None;
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        let at = egui::pos2(100.0, 200.0);
+        level_press(&mut app, Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE }, at, egui::ViewportId::ROOT, true);
+        level_follow(&mut app, false, true, Some(at));
+        // The next frame already has a new press down: the old one is over, not dragged.
+        level_follow(&mut app, true, false, Some(at - vec2(0.0, 80.0)));
+        assert!(app.level_press.is_none());
+        assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl), 0.0, "the level didn't move");
     }
 }

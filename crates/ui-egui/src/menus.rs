@@ -1064,6 +1064,11 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
+    // AFL or PFL with no AFL/PFL path offers to open I/O Setup, as their menu items do.
+    if wants_afl_pfl_path(app, id, &json!({})) {
+        app.dialogs.set(crate::dialogs::Dialog::AflPflPathPrompt);
+        return true;
+    }
     // A command that waits for the take is greyed out in its menu; its shortcut has the engine refuse it with the
     // reason, and never reaches a dialog or the save question, which would stop the take.
     if refuse_while_recording(app, id).is_some() {

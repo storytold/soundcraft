@@ -63,8 +63,12 @@ fn all_tracks(app: &SoundApp) -> Vec<u64> {
 /// (Control on Windows and Linux) opens the level window there ([`crate::panels::io_listen_paths::level_press`]).
 pub(crate) fn solo_press(app: &mut SoundApp, resp: &Response) {
     let (pressed, mods, at) = resp.ctx.input(|i| (i.pointer.primary_pressed(), i.modifiers, i.pointer.interact_pos()));
-    if pressed && mods.command && resp.hovered() && soundcraft_mix::listen_mode(app.engine.session()).is_some() {
-        crate::panels::io_listen_paths::level_press(app, mods, at.unwrap_or(resp.rect.center()));
+    // Alt goes first, as on a click: it sets every track's solo.
+    if pressed && mods.command && !mods.alt && resp.hovered() && soundcraft_mix::listen_mode(app.engine.session()).is_some() {
+        // A press in another native window (the Mix window on its own) is followed there; the
+        // level window opens in the main window, where it is not placed by that press.
+        let main = resp.ctx.viewport_id() == egui::ViewportId::ROOT;
+        crate::panels::io_listen_paths::level_press(app, mods, at.unwrap_or(resp.rect.center()), resp.ctx.viewport_id(), main);
     }
 }
 

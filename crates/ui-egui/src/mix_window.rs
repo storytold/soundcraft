@@ -97,6 +97,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             app.end_plugin_turn();
         }
         show(app, ui);
+        // A Command-press on a Solo button here is followed by this window's pointer.
+        crate::panels::io_listen_paths::follow_press(app, ui.ctx());
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
