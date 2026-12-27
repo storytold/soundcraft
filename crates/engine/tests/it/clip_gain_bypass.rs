@@ -2,6 +2,7 @@
 
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
+use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampMap, SpeedRampSelection};
 use soundcraft_engine::{Engine, edit, io};
 use soundcraft_mix::{clip_gain_bypassed, render_clips};
 use soundcraft_model::{AutoParam, ChannelFormat, Clip, ClipId, FileFormat, Session, TrackId, TrackKind};
@@ -171,6 +172,27 @@ fn processing_a_clip_renders_what_is_heard_and_keeps_the_bypassed_gain() {
     }
     e.execute("edit.duplicate", &json!({"tracks": [track], "start": 0, "end": 48_000})).unwrap();
     assert!(e.execute("clip.gain_render", &json!({"clips": [clip]})).is_err(), "a bypassed gain has nothing to render");
+}
+
+#[test]
+fn a_speed_ramp_bends_the_bypassed_gain_line_with_the_audio() {
+    let original = quiet().0;
+    let clip = original.session().all_clips().next().unwrap().clone();
+    for (change, selection) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let (mut e, _, id) = quiet();
+        bypass(&mut e, id);
+        let params = json!({"change": change, "selection": selection});
+        e.execute("audiosuite.process", &json!({"plugin": "speed_ramp", "params": params, "clips": [id]})).unwrap();
+        let ramped = e.session().find_clip(id).unwrap().1;
+        let change = if change == 1 { SpeedRampChange::SpeedUp } else { SpeedRampChange::SlowDown };
+        let selection = if selection == 1 { SpeedRampSelection::Extend } else { SpeedRampSelection::FitTo };
+        let map = SpeedRampMap::new(48_000, change, selection);
+        for n in (0..ramped.length).step_by(500) {
+            let played = map.source(n as usize).round() as i64;
+            let (now, then) = (ramped.env_db_at(n), clip.env_db_at(played));
+            assert!((now - then).abs() < 0.2, "{change:?} {selection:?} at {n}: {now} dB over audio that had {then} dB");
+        }
+    }
 }
 
 #[test]

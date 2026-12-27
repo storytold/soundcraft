@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, ClipId, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, Samples};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "scgrp";
@@ -153,7 +153,8 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     if file.format != FORMAT {
         return Err(EngineError::BadParams(id.into(), "not a SoundCraft clip group file".into()));
     }
-    if file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>() > MAX_CLIPS || file.audio.len() > MAX_CLIPS {
+    let clips = file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>();
+    if clips > MAX_CLIPS || file.audio.len() > MAX_CLIPS || file.gain_bypassed.len() > MAX_CLIPS {
         return Err(EngineError::BadParams(id.into(), "clip group file has too many clips".into()));
     }
     // Only audio and MIDI clips are imported, so a lane that has none takes no track.
@@ -173,6 +174,8 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     if file.lanes.is_empty() {
         return Ok(Vec::new());
     }
+    // Looked up once for each clip, so not by going through the file's list every time.
+    let gain_bypassed: BTreeSet<ClipId> = file.gain_bypassed.iter().copied().collect();
     let s = e.session_mut();
     let sources: Vec<SourceId> = decoded
         .into_iter()
@@ -222,7 +225,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             } else if !matches!(c.content, ClipContent::Midi { .. }) || !target_kind.is_some_and(TrackKind::is_midi) {
                 continue;
             }
-            let bypassed = file.gain_bypassed.contains(&c.id);
+            let bypassed = gain_bypassed.contains(&c.id);
             c.id = s.new_clip_id();
             crate::clip_effects::bypass_gain(s, c.id, bypassed);
             c.start = c.start.max(0);
@@ -668,6 +671,22 @@ mod tests {
         let before = e.session().sources.len();
         let r = e.execute("file.import_clip_groups", &json!({"path": p.to_string_lossy()})).unwrap();
         assert_eq!((r["clips"].as_array().unwrap().len(), e.session().sources.len()), (3, before + 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_group_that_lists_more_bypassed_gains_than_it_may_hold_clips_is_refused() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "bypassed", &["Kick"]);
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (listed, fits) in [(super::MAX_CLIPS + 1, false), (super::MAX_CLIPS, true)] {
+            file["gain_bypassed"] = json!(vec![0; listed]);
+            std::fs::write(&path, file.to_string()).unwrap();
+            let before = e.session().clone();
+            let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0}));
+            assert_eq!(r.is_ok(), fits, "{listed} listed: {r:?}");
+            assert_eq!(*e.session() == before, !fits, "{listed} listed");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
