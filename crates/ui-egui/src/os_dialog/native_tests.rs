@@ -12,11 +12,15 @@ thread_local! {
 }
 
 fn frame(ctx: &Context, app: &mut SoundApp, title: &str, events: Vec<Event>) {
+    child_frame(ctx, app, title, events, vec![]);
+}
+
+fn child_frame(ctx: &Context, app: &mut SoundApp, title: &str, events: Vec<Event>, viewport_events: Vec<egui::ViewportEvent>) {
     INPUT.set(events);
     let id = ViewportId::from_hash_of(("soundcraft.dialog", title));
     let focused = FOCUSED.get();
     let root = ViewportInfo { focused: Some(!focused), ..Default::default() };
-    let child = ViewportInfo { parent: Some(ViewportId::ROOT), focused: Some(focused), ..Default::default() };
+    let child = ViewportInfo { parent: Some(ViewportId::ROOT), focused: Some(focused), events: viewport_events, ..Default::default() };
     let viewports = [(ViewportId::ROOT, root), (id, child)].into_iter().collect();
     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1100.0)));
     let input = RawInput { viewports, screen_rect, focused: !focused, ..Default::default() };
@@ -63,8 +67,7 @@ fn press(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
 }
 
-#[test]
-fn appearance_applies_scale_after_release_or_focus_loss() {
+fn drag_appearance_scale() -> (SoundApp, Context, Pos2) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.extra.show_ui_customization = true;
     let ctx = prepare(&mut app, "Appearance");
@@ -80,6 +83,29 @@ fn appearance_applies_scale_after_release_or_focus_loss() {
     assert!(last > first && last > 1.0, "{first}, {last}");
     draw(&mut app, vec![]);
     assert_eq!((app.extra.applied_scale(), ctx.zoom_factor()), (1.0, 1.0));
+    (app, ctx, end)
+}
+
+#[test]
+fn closing_appearance_mid_drag_applies_the_last_scale() {
+    let (mut app, ctx, _) = drag_appearance_scale();
+    let pending = app.extra.ui_scale;
+    // The child still has focus and the button is down. Only the close request ends the drag.
+    child_frame(&ctx, &mut app, "Appearance", vec![], vec![egui::ViewportEvent::Close]);
+    assert!(!app.extra.show_ui_customization);
+    assert_eq!(app.extra.applied_scale(), pending);
+    frame(&ctx, &mut app, "Appearance", vec![]);
+    assert_eq!(ctx.zoom_factor(), pending);
+    app.extra.show_ui_customization = true;
+    frame(&ctx, &mut app, "Appearance", vec![]);
+    assert_eq!((app.extra.applied_scale(), ctx.zoom_factor()), (pending, pending));
+}
+
+#[test]
+fn appearance_applies_scale_after_release_or_focus_loss() {
+    let (mut app, ctx, end) = drag_appearance_scale();
+    let last = app.extra.ui_scale;
+    let draw = |app: &mut SoundApp, events| frame(&ctx, app, "Appearance", events);
     draw(&mut app, vec![press(end, false)]);
     draw(&mut app, vec![]);
     assert_eq!((app.extra.applied_scale(), ctx.zoom_factor()), (last, last));
