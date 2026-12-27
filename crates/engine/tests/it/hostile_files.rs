@@ -1,5 +1,6 @@
-//! Damaged clip group files, track presets and recovery folders are read (or refused) cleanly:
-//! no panic, and what they bring in renders to finite samples.
+//! Damaged session files, audio and MIDI files to import, clip group files, track presets and
+//! recovery folders are read (or refused) cleanly: no panic, and what they bring in renders to
+//! finite samples.
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -22,6 +23,8 @@ const EDGES: &[&str] = &[
     "18446744073709551615",
     "1e300",
     "-1e300",
+    "3e38",
+    "-3e38",
     "1e-300",
     "0.5",
     "null",
@@ -43,6 +46,16 @@ fn paths(v: &Value, path: String, out: &mut Vec<String>) {
     }
 }
 
+/// One path for each kind of value in `v`: paths that differ only in their place in a list (two
+/// notes' pitches) count as one, or the notes would take almost every pick.
+fn kinds_of_value(v: &Value) -> Vec<String> {
+    let mut all = Vec::new();
+    paths(v, String::new(), &mut all);
+    let mut seen = HashSet::new();
+    all.retain(|p| seen.insert(p.split('/').map(|k| if k.parse::<usize>().is_ok() { "*" } else { k }).collect::<Vec<_>>().join("/")));
+    all
+}
+
 fn kind(v: &Value) -> u8 {
     match v {
         Value::Number(_) => 0,
@@ -55,9 +68,14 @@ fn kind(v: &Value) -> u8 {
 /// `good` with the values `picks` points at replaced by edge values, written out and then cut to
 /// `keep` thousandths of its length (all of it from 1000 up).
 fn damaged(good: &Value, picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
-    let mut v = good.clone();
     let mut all = Vec::new();
-    paths(&v, String::new(), &mut all);
+    paths(good, String::new(), &mut all);
+    damaged_at(good, &all, picks, keep)
+}
+
+/// [`damaged`], with `picks` pointing into `all`.
+fn damaged_at(good: &Value, all: &[String], picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
+    let mut v = good.clone();
     for (at, edge) in picks {
         let p = all[*at as usize % all.len()].clone();
         if let Some(slot) = v.pointer_mut(&p) {
@@ -72,6 +90,68 @@ fn damaged(good: &Value, picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
     bytes
 }
 
+/// `good` with the bytes `picks` points at replaced, and then cut like [`damaged`]. Half of the
+/// picks land in the first 128 bytes, where the headers are.
+fn damaged_bytes(good: &[u8], picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
+    let mut bytes = good.to_vec();
+    for (at, value) in picks {
+        let end = if at % 2 == 0 { bytes.len().min(128) } else { bytes.len() };
+        bytes[(at / 2) as usize % end] = *value;
+    }
+    bytes.truncate(bytes.len() * usize::from(keep.min(1000)) / 1000);
+    bytes
+}
+
+/// A tenth of a second of stereo sine, in the format the engine writes for `ext`.
+fn audio_file(ext: &str) -> Vec<u8> {
+    let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+    let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] };
+    craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::encode_format_for(ext).unwrap())).unwrap()
+}
+
+const AUDIO_READERS: [&str; 3] = ["file.import_audio", "mix.sampler_load", "mix.impulse_load"];
+
+/// A session with an instrument track that plays a note, so its Sampler and the Convolution Reverb in slot a are heard.
+fn keys_engine() -> Engine {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys", "instrument": "subtractive_synth"})).unwrap();
+    let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 96_000})).unwrap()["clip"].clone();
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 960, "velocity": 100})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Keys", "plugin": "ir_reverb", "slot": "a"})).unwrap();
+    // All wet, so that a loaded response that gives nothing is silent and not the synth's dry signal.
+    e.execute("mix.insert_param", &json!({"track": "Keys", "slot": "a", "param": "mix", "value": 100.0})).unwrap();
+    e
+}
+
+/// Reads the audio file with one of [`AUDIO_READERS`]. Import Audio makes a track of its own.
+fn read_audio(e: &mut Engine, command: &str, path: &Path) -> Result<Value, EngineError> {
+    match command {
+        "file.import_audio" => e.execute(command, &json!({"path": path})),
+        _ => e.execute(command, &json!({"path": path, "track": "Keys", "slot": "a"})),
+    }
+}
+
+/// Without this, the audio sweep would pass with a command that refuses every file or whose audio is not heard.
+#[test]
+fn whole_audio_files_are_read_and_heard() {
+    let render = |e: &Engine| soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 48_000), 512);
+    let before = render(&keys_engine());
+    let dir = scratch("whole");
+    for ext in craft_audio::ENCODE_EXTENSIONS {
+        let path = dir.path().join(format!("whole.{ext}"));
+        std::fs::write(&path, audio_file(ext)).unwrap();
+        for command in AUDIO_READERS {
+            let mut e = keys_engine();
+            let read = read_audio(&mut e, command, &path);
+            assert!(read.is_ok(), "{ext}, {command}: {read:?}");
+            let heard = render(&e);
+            assert!(heard != before, "{ext}, {command}: the file is not heard");
+            // The Sampler replaces the synth, so a file read as silence would also differ from `before`.
+            assert!(heard.iter().flatten().any(|x| *x != 0.0), "{ext}, {command}: the file is read as silence");
+        }
+    }
+}
+
 /// A scratch folder, removed when the guard drops, also when a case fails.
 fn scratch(tag: &str) -> TempDir {
     tempfile::Builder::new().prefix(&format!("soundcraft-hostile-{tag}-")).tempdir().unwrap()
@@ -84,15 +164,26 @@ fn clip_ids(e: &Engine) -> HashSet<u64> {
 /// The first 4 s, and 4 s from the start of each clip not in `before`: a damaged start can place
 /// what was brought in far past the first window.
 fn renders_finite(e: &Engine, before: &HashSet<u64>) -> bool {
+    renders_finite_for(e, before, 4 * 48_000)
+}
+
+fn renders_finite_for(e: &Engine, before: &HashSet<u64>, frames: i64) -> bool {
     let mut from = vec![0];
     from.extend(e.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| !before.contains(&c.id.0)).map(|c| c.start));
     from.sort_unstable();
     from.dedup();
     from.into_iter().all(|at| {
-        let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(at, at.saturating_add(4 * 48_000)), 512);
+        let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(at, at.saturating_add(frames)), 512);
         // An empty render would pass as finite: a clip at `i64::MAX` gives one.
         !out.is_empty() && out.iter().all(|c| !c.is_empty() && c.iter().all(|x| x.is_finite()))
     })
+}
+
+/// The demo session saved in `dir` with its audio.
+fn saved_session(dir: &Path) -> Value {
+    let path = dir.join("Good.scraft");
+    demo_engine().execute("session.save_as", &json!({"path": path})).unwrap();
+    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
 }
 
 /// A clip group file of a clip from each demo track, with its audio folder.
@@ -186,6 +277,71 @@ fn a_take_with_an_impossible_channel_count_is_left_as_it_was() {
     assert_eq!(std::fs::read(&take).unwrap(), take_bytes);
 }
 
+#[test]
+fn a_damaged_view_opens_in_the_range_the_view_commands_keep() {
+    let dir = scratch("view");
+    let good = saved_session(dir.path());
+    let path = dir.path().join("Damaged.scraft");
+    for (key, value, cmd, param) in [
+        ("samples_per_px", json!(1e300), "view.zoom_set", "samples_per_px"),
+        ("samples_per_px", json!(1e-300), "view.zoom_set", "samples_per_px"),
+        ("waveform_zoom", json!(3e38), "view.waveform_zoom", "value"),
+        ("waveform_zoom", json!(-1.0), "view.waveform_zoom", "value"),
+        ("scroll", json!(i64::MIN), "view.scroll", "to"),
+    ] {
+        let mut v = good.clone();
+        v["edit"]["zoom"][key] = value.clone();
+        std::fs::write(&path, v.to_string()).unwrap();
+        let mut e = Engine::default();
+        e.execute("session.open", &json!({"path": path})).unwrap();
+        // Setting what is already there changes nothing, unless the command would not allow it.
+        let opened = serde_json::to_value(e.session().edit.zoom).unwrap();
+        e.execute(cmd, &json!({param: opened[key]})).unwrap();
+        assert_eq!(serde_json::to_value(e.session().edit.zoom).unwrap(), opened, "{key} = {value}");
+    }
+}
+
+/// The commands that read a session file: Open, Import Session Data, New from a template and the list of
+/// templates. One that opens also saves and opens again as it was.
+#[test]
+fn damaged_session_files_open_or_fail_cleanly() {
+    let dir = scratch("session");
+    let good = saved_session(dir.path());
+    let all = kinds_of_value(&good);
+    let (path, again) = (dir.path().join("Damaged.scraft"), dir.path().join("Again.scraft"));
+    // Every clip is new here, so a short stretch of each keeps this quick.
+    let finite = |e: &Engine| renders_finite_for(e, &HashSet::new(), 1024);
+    proptest!(ProptestConfig::with_cases(64), |(picks in picks(), keep in 960u16..1400)| {
+        std::fs::write(&path, damaged_at(&good, &all, &picks, keep)).unwrap();
+        let mut e = Engine::default();
+        let before = e.session().clone();
+        let opened = e.execute("session.open", &json!({"path": path}));
+        prop_assert!(!matches!(opened, Err(EngineError::Internal(..))), "{opened:?}");
+        if opened.is_ok() {
+            prop_assert!(finite(&e));
+            e.execute("session.save_as", &json!({"path": again, "replace": true})).unwrap();
+            let mut r = Engine::default();
+            r.execute("session.open", &json!({"path": again})).unwrap();
+            prop_assert_eq!(&r.session().tracks, &e.session().tracks);
+        } else {
+            prop_assert!(*e.session() == before, "a refused file leaves the open session alone");
+        }
+        for (cmd, params) in [
+            ("file.import_session_data", json!({"path": path})),
+            ("session.new", json!({"template": path})),
+            ("session.templates", json!({"folder": dir.path()})),
+        ] {
+            let mut e = Engine::default();
+            let read = e.execute(cmd, &params);
+            prop_assert!(!matches!(read, Err(EngineError::Internal(..))), "{cmd}: {read:?}");
+            // Listing templates opens none of them.
+            if read.is_ok() && cmd != "session.templates" {
+                prop_assert!(finite(&e), "{cmd}");
+            }
+        }
+    });
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
 
@@ -217,6 +373,44 @@ proptest! {
         prop_assert!(!matches!(loaded, Err(EngineError::Internal(..))), "{loaded:?}");
         if loaded.is_ok() {
             prop_assert!(renders_finite(&e, &before));
+        }
+    }
+
+    #[test]
+    fn damaged_audio_files_import_or_fail_cleanly(ext in proptest::sample::select(craft_audio::ENCODE_EXTENSIONS), picks in picks(), keep in 0u16..2000) {
+        let dir = scratch("audio");
+        let path = dir.path().join(format!("damaged.{ext}"));
+        std::fs::write(&path, damaged_bytes(&audio_file(ext), &picks, keep)).unwrap();
+        for command in AUDIO_READERS {
+            let mut e = keys_engine();
+            let session = serde_json::to_value(e.session()).unwrap();
+            let read = read_audio(&mut e, command, &path);
+            prop_assert!(!matches!(read, Err(EngineError::Internal(..))), "{ext}, {command}: {read:?}");
+            if read.is_ok() {
+                prop_assert!(renders_finite(&e, &HashSet::new()), "{ext}, {command}: {read:?}");
+            } else {
+                prop_assert!(serde_json::to_value(e.session()).unwrap() == session, "{ext}, {command}: refused, but the session changed");
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_midi_files_import_or_fail_cleanly(picks in picks(), keep in 0u16..2000) {
+        let dir = scratch("midi");
+        let path = dir.path().join("damaged.mid");
+        demo_engine().execute("file.export_midi", &json!({"path": path})).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, damaged_bytes(&good, &picks, keep)).unwrap();
+        let mut e = demo_engine();
+        let before = clip_ids(&e);
+        let session = serde_json::to_value(e.session()).unwrap();
+        let imported = e.execute("file.import_midi", &json!({"path": path}));
+        prop_assert!(!matches!(imported, Err(EngineError::Internal(..))), "{imported:?}");
+        prop_assert!(imported.is_ok() || !picks.is_empty() || keep < 1000, "the whole file is refused: {imported:?}");
+        if imported.is_ok() {
+            prop_assert!(renders_finite(&e, &before), "{imported:?}");
+        } else {
+            prop_assert!(serde_json::to_value(e.session()).unwrap() == session, "refused, but the session changed");
         }
     }
 

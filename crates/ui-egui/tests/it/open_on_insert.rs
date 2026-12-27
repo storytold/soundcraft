@@ -86,6 +86,43 @@ fn picking_from_the_slot_panel_opens_it_too() {
     assert_eq!(h.state().ui.plugin_windows, vec![(id, 0)]);
 }
 
+/// A window opened from the slot panel leaves the panel's search in sight, also when it takes the place of a window that
+/// stood there before the panel opened.
+#[test]
+fn a_plugin_window_does_not_cover_the_slot_panel_it_was_picked_from() {
+    for first_window_open in [false, true] {
+        let mut engine = vox();
+        let track = engine.session().tracks[0].id;
+        engine.execute("mix.insert", &json!({"track": track.0, "slot": 0, "plugin": two_effects().1.id})).unwrap();
+        let mut h = harness(engine, MainWindow::Mix);
+        if first_window_open {
+            h.get_by_label("Insert A for Vox").click();
+            h.run_steps(3);
+            assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
+        }
+        h.get_by_label("Insert B for Vox").click();
+        h.run_steps(3);
+        h.event(egui::Event::Text("reverb".into()));
+        h.run_steps(2);
+        let search = h.get_by_label("Search plugins and presets").rect();
+        h.key_press(Key::ArrowDown);
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+        assert_eq!(h.state().ui.plugin_windows, vec![(track, 1)]);
+        let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("plugin", track.0, 1usize)))).unwrap();
+        assert!(!window.intersects(search), "{window:?} covers the search at {search:?}, a window open before: {first_window_open}");
+        if first_window_open {
+            // Back to the first plugin, whose window stood over the panel's place before the panel was there.
+            h.get_by_label("Insert A for Vox").click();
+            h.run_steps(5);
+            assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
+            let window = h.ctx.memory(|m| m.area_rect(egui::Id::unique(("plugin", track.0, 0usize)))).unwrap();
+            assert!(!window.intersects(search), "{window:?} covers the search at {search:?} once it's back");
+        }
+    }
+}
+
 /// Replacing a filled insert inserts the new plugin and opens that plugin's window.
 #[test]
 fn replacing_a_filled_insert_opens_the_new_plugin() {
@@ -237,6 +274,25 @@ fn a_search_typed_in_the_dot_list_does_not_carry_into_the_slot_menu() {
     h.run_steps(3);
     assert!(h.query_by_label("Bypass").is_some(), "the slot's menu opens with an empty search");
     assert!(h.query_by_label("no insert").is_some());
+}
+
+#[test]
+fn picking_the_plugin_the_slot_holds_keeps_its_settings() {
+    let (category, first, _) = two_effects();
+    let (engine, param, tweaked) = filled_with_a_tweak(first);
+    let mut h = harness(engine, MainWindow::Mix);
+    let track = vox_id(&h);
+    let revision = h.state().engine.revision;
+    h.get_by_label("Replace Insert A for Vox").click();
+    h.run_steps(3);
+    h.get_by_label(&category).hover();
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, first.name).click();
+    h.run_steps(3);
+    let ins = h.state().engine.session().tracks[0].mixer.inserts[0].clone().unwrap();
+    assert_eq!((ins.plugin.as_str(), ins.params.get(&param).copied()), (first.id, Some(tweaked)));
+    assert_eq!(h.state().engine.revision, revision, "the document is untouched");
+    assert_eq!(h.state().ui.plugin_windows, vec![(track, 0)]);
 }
 
 /// #2680: the CLAP and VST3 submenus of an insert menu open on hover, like the categories next

@@ -6,6 +6,8 @@ use crate::util::{DelayLine, Smoother, frames_in, ms_to_samples, sane_channels, 
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit};
 
 const WINDOW_MS: f32 = 50.0;
+/// How long the fade to one read head takes once the shift is back at 0.
+const SETTLE_MS: f32 = 20.0;
 
 static PITCH_PARAMS: [ParamInfo; 3] = [
     lin("semitones", "Semitones", -24.0, 24.0, 0.0, Unit::Semitones),
@@ -31,6 +33,9 @@ pub struct PitchShifter {
     phase: f32,
     shift: Smoother,
     mix: Smoother,
+    /// Back at no shift, the two read heads stand still wherever they were and comb the sound. This
+    /// fades to one clean head (0 to 1); then the heads go back to where they start.
+    settle: f32,
 }
 
 impl Default for PitchShifter {
@@ -49,6 +54,7 @@ impl PitchShifter {
             phase: 0.0,
             shift: Smoother::new(0.0),
             mix: Smoother::new(1.0),
+            settle: 0.0,
         };
         p.update();
         p
@@ -65,7 +71,9 @@ impl Plugin for PitchShifter {
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
-        self.window = ms_to_samples(WINDOW_MS, self.sr).max(16.0);
+        // Even, so half of it is a whole number of samples: read between two samples, the sound
+        // would lose its top (44.1 kHz has 2,205 samples in 50 ms).
+        self.window = ((ms_to_samples(WINDOW_MS, self.sr) * 0.5).round() * 2.0).max(16.0);
         self.lines = (0..sane_channels(channels))
             .map(|_| {
                 let mut d = DelayLine::default();
@@ -82,6 +90,7 @@ impl Plugin for PitchShifter {
     fn reset(&mut self) {
         self.lines.iter_mut().for_each(DelayLine::clear);
         self.phase = 0.0;
+        self.settle = 0.0;
         self.shift.snap();
         self.mix.snap();
     }
@@ -91,14 +100,26 @@ impl Plugin for PitchShifter {
         let frames = frames_in(io, frames, ch);
         let w = self.window;
         let half = w * 0.5 + 2.0;
+        let settle_step = 1.0 / ms_to_samples(SETTLE_MS, self.sr).max(1.0);
         for n in 0..frames {
-            let ratio = 2f32.powf(self.shift.next() / 12.0);
+            let shift = self.shift.next();
+            let ratio = 2f32.powf(shift / 12.0);
             let m = self.mix.next();
             self.phase += (1.0 - ratio) / w;
             self.phase -= self.phase.floor();
             if !self.phase.is_finite() {
                 self.phase = 0.0;
             }
+            if shift == 0.0 && self.phase != 0.0 {
+                self.settle += settle_step;
+                if self.settle >= 1.0 {
+                    self.settle = 0.0;
+                    self.phase = 0.0;
+                }
+            } else if self.settle > 0.0 {
+                self.settle = (self.settle - settle_step).max(0.0);
+            }
+            let settle = self.settle;
             let p2 = if self.phase >= 0.5 { self.phase - 0.5 } else { self.phase + 0.5 };
             let g1 = (std::f32::consts::PI * self.phase).sin().powi(2);
             let g2 = 1.0 - g1;
@@ -109,6 +130,7 @@ impl Plugin for PitchShifter {
                 line.push(if x.is_finite() { *x } else { 0.0 });
                 let wet = g1 * line.read(d1) + g2 * line.read(d2);
                 let dry = line.read(half);
+                let wet = if settle > 0.0 { wet + (dry - wet) * settle } else { wet };
                 *x = dry * (1.0 - m) + wet * m;
             }
         }

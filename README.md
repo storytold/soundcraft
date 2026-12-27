@@ -134,7 +134,8 @@ where things are.
   and Audio-to-MIDI from a sung or played melody. MIDI keyboards play the instruments live and
   are recorded into MIDI clips ([how](docs/midi-input.md)).
 - **Recording:** punch in on a selection or on the fly, pre/post-roll, loop recording with a
-  playlist per take, input monitoring through the full channel strip, and autosave with recovery.
+  playlist per take, Cmd+. (Ctrl+.) to cancel a take while it records, input monitoring through
+  the full channel strip, and autosave with recovery.
 - **Time and tempo:** Bars|Beats, Min:Secs, Timecode (every rate, drop-frame included),
   Feet+Frames and Samples; tempo and meter maps with a tempo editor; linear, parabolic and
   S-curve tempo ramps; key signatures and detected chords; Beat Analysis and Identify Beat;
@@ -168,7 +169,8 @@ cd apps/soundcraft-web && trunk serve --release   # then open http://127.0.0.1:8
 Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edit,
 <kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F9</kbd> tools, <kbd>⌘</kbd><kbd>6</kbd> Pencil, <kbd>⌘</kbd><kbd>E</kbd>
 separate, <kbd>⌘</kbd><kbd>D</kbd> duplicate, <kbd>Enter</kbd> new marker, <kbd>⌘</kbd><kbd>⇧</kbd><kbd>N</kbd>
-new tracks. **Setup › Keyboard Shortcuts** lists them all.
+new tracks. **Setup › Keyboard Shortcuts** lists every command and changes its keys: choose a
+command's keys, then press the new ones.
 
 In **New Tracks**, each row has its own count, format, type, Samples/Ticks timebase and name.
 Use **+** to add a row below or **−** to remove it; **Create** makes all rows in order, with one
@@ -261,10 +263,11 @@ variables, man pages and completions), [`docs/control-protocol.md`](docs/control
 one's parameters and details, as JSON).
 
 Open **SoundCraft › Session Audio Health** to check loaded audio availability, sample-rate
-mismatches and clip source bounds across all playlists, including alternate takes. The report
-offers a refresh button and suggests how to resolve each issue. Scripts can obtain the same JSON
-report with `soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media,
-not files on disk, signal levels, plugins or routing.
+mismatches, clip source bounds and clips whose track plays only some of their channels, across all
+playlists, including alternate takes. The report offers a refresh button and suggests how to
+resolve each issue. Scripts can obtain the same JSON report with
+`soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media, not files on
+disk, signal levels, plugins or routing.
 
 ## How it's built
 
@@ -306,12 +309,15 @@ time. All these entries are covered by a test, placeholders match, keys are uniq
 `pt-BR` catalog is chosen automatically when `ui.language` is `pt-BR` (or "Portuguese (Brazil)")
 under `Setup › Appearance`. Engine errors keep their run-time values and a decimal comma in
 `pt-BR`. The remaining localization work is a native-speaker (human) review of wording plus CJK /
-Devanagari / Arabic font fallbacks and RTL layout — not new UI translation. The status, the stage
+Devanagari / Arabic font fallbacks and RTL layout — not new UI translation. A Finnish (`fi`) catalog
+covers most of the same strings (the rest show in English) and is checked by the same tests. The status, the stage
 and our effort estimates are in [`ROADMAP.md`](ROADMAP.md); the full assessment is in
 [`docs/target-app-parity.md`](docs/target-app-parity.md), the ranked list of what's missing in
 [`docs/gaps.md`](docs/gaps.md), and the menu-by-menu comparison in
 [`docs/parity-checklist.md`](docs/parity-checklist.md). Bug reports and wish lists are
-very welcome, in the issues or on Discord.
+very welcome, in the issues or on Discord. To help test recording, follow the steps in
+[`docs/recording-tests.md`](docs/recording-tests.md). To help test songs from other programs, see
+[`docs/exchange-tries`](docs/exchange-tries/README.md).
 
 ## Downloads
 
@@ -344,6 +350,16 @@ Remove-Item Env:WGPU_BACKEND                     # restore the default for later
 An explicit `gl` override can bring the driver crash back on affected systems. The macOS, Linux
 and web backend defaults are unchanged.
 
+**If SoundCraft is slow and keeps the processor busy on Windows:** a graphics card without a
+DirectX 12 driver leaves only Windows' software renderer ("Microsoft Basic Render Driver"), which
+draws every frame on the CPU. At start, SoundCraft asks wgpu which DirectX 12 adapters exist (it
+creates no window surface and keeps no device), and when only that software renderer is there it
+draws with OpenGL on the graphics card's own driver instead. `soundcraft.log` names the renderer it picked and why. If OpenGL can't
+start either, SoundCraft stays on the software renderer and says so in the status line; updating
+the graphics driver should fix it. Setting `WGPU_BACKEND` skips the check. In v0.21.0 and earlier,
+which always use DirectX 12, start SoundCraft with `$env:WGPU_BACKEND = "gl"` as in the example
+above to get the same result.
+
 DirectX 12 shaders are compiled with FXC, which is part of Windows, so no `dxcompiler.dll` or
 `dxil.dll` is needed ("Parent device is lost" at start, #185). `$env:WGPU_DX12_COMPILER = "dxc"`
 (or `"auto"`) selects wgpu's DXC handling again for troubleshooting.
@@ -371,6 +387,12 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 RISC-V (riscv64) packages are `soundcraft-<ver>-linux-riscv64.deb`,
 `soundcraft-<ver>-linux-riscv64.rpm`, and `soundcraft-<ver>-linux-riscv64.tar.gz`
 (glibc 2.39+, e.g. Ubuntu 24.04).
+
+SoundCraft asks Linux for realtime priority for its audio threads, so other programs interrupt the
+sound less. Many systems don't give it to ordinary users; the log says so then, and playback works as
+usual. To allow it, put `@audio - rtprio 95` in `/etc/security/limits.d/audio.conf`, add yourself to
+the `audio` group and sign in again. If the log names `RLIMIT_RTTIME` instead, your desktop limits how
+long its programs may work without a pause; starting SoundCraft from a terminal can help.
 
 ### FreeBSD
 
