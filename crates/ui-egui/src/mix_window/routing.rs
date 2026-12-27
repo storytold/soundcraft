@@ -131,7 +131,12 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let mut n = busses.len() + 1;
-        while busses.contains(&format!("Bus {n}")) || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
+        // An I/O-setup output path of that name would be routed to instead of a new bus.
+        let taken = |name: &str| {
+            let s = app.engine.session();
+            busses.iter().any(|b| b == name) || s.track_by_name(name).is_some() || s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(name))
+        };
+        while taken(&format!("Bus {n}")) {
             n += 1;
         }
         let _ = app.run(cmd, json!({"track": id.0, key: format!("Bus {n}"), "create_bus": true}));

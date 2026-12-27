@@ -1039,10 +1039,9 @@ fn decimal(text: &str) -> Option<usize> {
 /// [`NUMBERED_INPUT_COUNT`](crate::no_input::NUMBERED_INPUT_COUNT), but an interface can have more
 /// inputs and `plan_takes` records whichever channel the route names.
 fn numbered_input(name: &str) -> bool {
-    if !name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("In ")) {
-        return false;
-    }
-    let rest = &name[3..];
+    // The prefix is case-sensitive: `plan_takes` and the input monitor read the channel number
+    // after exactly "In ", so another spelling would silently take channel 1.
+    let Some(rest) = name.strip_prefix("In ") else { return false };
     let (first, last) = match rest.split_once('-') {
         Some((first, last)) if !last.contains('-') => (first, last),
         Some(_) => return false,
@@ -1070,27 +1069,30 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", false);
-    let s = e.session_mut();
-    let mut r = parse_route(s, &v);
-    let mut created_bus = None;
+    // Validate against the shared session first: taking `session_mut` copies the document, which
+    // would end an active undo-merge gesture even when the route is then refused.
+    let mut r = parse_route(e.session(), &v);
+    let mut new_bus = None;
     if let Route::Hardware(name) = &r {
-        let name = name.clone();
         // Only a route the session exposes may be assigned: a numbered input or MIDI selector
         // input for inputs, an I/O-setup output path for outputs. Anything else is either an
         // explicitly requested new bus or an error; it is never stored as a dangling route.
-        let known = known_hardware_route(s, &name, input);
-        if !known {
-            if create_bus {
-                let fmt = tracks
-                    .first()
-                    .and_then(|t| s.track(*t))
-                    .map_or(ChannelFormat::Stereo, |t| if t.kind == TrackKind::Aux { t.format } else { ChannelFormat::Stereo });
-                r = Route::Bus(s.add_bus(&name, fmt));
-                created_bus = Some(name);
-            } else {
+        if !known_hardware_route(e.session(), name, input) {
+            if !create_bus {
                 return Err(bad(id, format!("no {} or bus named \"{name}\"", if input { "input" } else { "output path" })));
             }
+            new_bus = Some(name.clone());
         }
+    }
+    let mut created_bus = None;
+    let s = e.session_mut();
+    if let Some(name) = new_bus {
+        let fmt = tracks
+            .first()
+            .and_then(|t| s.track(*t))
+            .map_or(ChannelFormat::Stereo, |t| if t.kind == TrackKind::Aux { t.format } else { ChannelFormat::Stereo });
+        r = Route::Bus(s.add_bus(&name, fmt));
+        created_bus = Some(name);
     }
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
@@ -1126,6 +1128,7 @@ mod tests {
         for (cmd, key, name) in [
             ("track.output", "output", "Mian"),
             ("track.input", "input", "Inn 3"),
+            ("track.input", "input", "in 9"),
             ("track.input", "input", "In 0"),
             ("track.input", "input", "In 3-2"),
             ("track.input", "input", "MIDI:99:*"),
@@ -1139,6 +1142,19 @@ mod tests {
         }
         let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
         assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), before, "the routes did not move");
+    }
+
+    /// A refused route leaves the document alone, so it does not end the gesture being merged.
+    #[test]
+    fn a_refused_route_keeps_the_active_undo_merge() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute_merged("track.input", &json!({"tracks": [id], "input": "In 2"}), "route-gesture").unwrap();
+        assert_eq!(e.merge_key(), Some("route-gesture"));
+        let depth = e.undo_history().len();
+        e.execute("track.output", &json!({"tracks": [id], "output": "Mian"})).unwrap_err();
+        assert_eq!(e.merge_key(), Some("route-gesture"), "the gesture is still being merged");
+        assert_eq!(e.undo_history().len(), depth);
     }
 
     /// #1859: `create_bus: true` is the explicit opt-in — it makes the bus and the result says so;

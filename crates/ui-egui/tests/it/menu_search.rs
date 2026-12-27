@@ -207,6 +207,27 @@ fn the_output_menus_new_bus_choice_creates_and_routes_the_bus() {
     assert!(h.query_by_label("new bus...").is_none(), "picking closes the menu");
 }
 
+/// "new bus..." never picks a name an I/O-setup output path already has: it would route the track
+/// to that hardware path instead of making a bus.
+#[test]
+fn the_new_bus_choice_skips_names_of_output_paths() {
+    let mut engine = vox();
+    engine.session_mut().outputs.push(soundcraft_model::OutputPath {
+        name: "bus 1".into(),
+        first_channel: 2,
+        format: soundcraft_model::ChannelFormat::Stereo,
+    });
+    let mut h = harness(engine);
+    open(&mut h, "Output for Vox");
+    h.get_by_label("new bus...").click();
+    h.run_steps(3);
+
+    let session = &h.state().engine.session();
+    assert_eq!(session.busses.len(), 1, "a bus was made");
+    assert_eq!(session.busses[0].name, "Bus 2");
+    assert_eq!(session.tracks[0].mixer.output, Route::Bus(session.busses[0].id));
+}
+
 /// Scripted typing and Enter reach a menu search even when the host window is unfocused.
 #[test]
 fn scripted_keys_reach_the_search_with_the_window_in_the_background() {
