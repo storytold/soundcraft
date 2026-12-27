@@ -191,7 +191,8 @@ pub(crate) fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
     if !next.keys.is_empty() && ctx.input_for(next.pressed_in, |i| i.viewport().focused) == Some(false) {
         return;
     }
-    let to = if next.window == crate::MainWindow::Mix { ctx.viewport_id() } else { egui::ViewportId::ROOT };
+    // Mix inside the main window comes forward with it.
+    let to = if next.window == crate::MainWindow::Mix && app.ui.mix_separate { ctx.viewport_id() } else { egui::ViewportId::ROOT };
     ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
 }
 

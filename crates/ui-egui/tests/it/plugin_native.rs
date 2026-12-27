@@ -200,6 +200,22 @@ fn search_opened_from_a_native_plugin_window_gets_the_keyboard() {
     assert!(MAIN_FOCUSED.get());
 }
 
+/// The Mix/Edit key in a native plugin window shows Mix inside the main window, so that window gets the keyboard.
+#[test]
+fn mix_shown_from_a_native_plugin_window_gets_the_keyboard() {
+    let mut w = Windows::new();
+    w.open(4);
+    MAIN_FOCUSED.set(false);
+    let mac = cfg!(target_os = "macos");
+    let modifiers = Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Modifiers::NONE };
+    for pressed in [true, false] {
+        EVENTS.set(vec![Event::Key { key: Key::Equals, physical_key: None, pressed, repeat: false, modifiers }]);
+        w.frames(2);
+    }
+    assert_eq!(w.app.ui.window, soundcraft_ui_egui::MainWindow::Mix);
+    assert!(MAIN_FOCUSED.get());
+}
+
 /// Alt held on a CleanQ node in a native window solos its band until the button comes up, though the main window sees no button.
 #[test]
 fn a_band_held_in_a_native_plugin_window_stays_soloed() {
