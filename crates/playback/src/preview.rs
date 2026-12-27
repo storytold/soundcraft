@@ -72,7 +72,9 @@ pub(crate) struct PreviewRing {
     read: AtomicUsize,
     /// Nothing before this place is heard any more.
     cut: AtomicUsize,
-    /// Counts the previews begun, for the callback to see where one begins.
+    /// Twice the previews begun, odd while one is moving the cut: the callback reads the cut and
+    /// the count as one ([`PreviewRing::cut_and_count`]), so it never pairs one preview's cut
+    /// with another's count.
     begun: AtomicU64,
     /// The level, as an `f32`.
     gain: AtomicU32,
@@ -121,12 +123,35 @@ impl PreviewRing {
     fn begin(&self, rate: u32, at: f64) -> u64 {
         let mut c = self.control();
         let start = self.write.load(Ordering::Relaxed);
-        // Counted before the cut moves: a callback that sees the cut sees the count, and puts
-        // nothing of this preview anywhere but where it is to play.
-        self.begun.fetch_add(1, Ordering::Release);
-        self.cut.store(start, Ordering::Release);
+        // The cut moves between two counts: odd while it moves, so the callback takes the cut and
+        // the count of the same preview, and puts nothing of one where the other is to play.
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        self.cut.store(start, Ordering::SeqCst);
+        self.begun.fetch_add(1, Ordering::SeqCst);
         *c = Control { turn: c.turn.wrapping_add(1), running: true, starts: VecDeque::from([(start, at)]), rate, ..Control::default() };
         c.turn
+    }
+
+    /// Audio thread: the cut and how many previews were begun, read together; `None` while a
+    /// preview is being begun, for the few instructions that takes, after a few tries.
+    fn cut_and_count(&self) -> Option<(usize, u64)> {
+        for _ in 0..8 {
+            let count = self.begun.load(Ordering::SeqCst);
+            if count % 2 == 0 {
+                let cut = self.cut.load(Ordering::SeqCst);
+                if self.begun.load(Ordering::SeqCst) == count {
+                    return Some((cut, count / 2));
+                }
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    /// The first half of [`Self::begin`]: a preview is being begun and its cut hasn't moved yet.
+    #[cfg(test)]
+    fn begin_halfway(&self) {
+        self.begun.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Ends the preview under way, if any: it is silent within a few milliseconds of the next callback.
@@ -315,14 +340,17 @@ impl PreviewOut {
     /// in this buffer, else where it began. Leaves the buffer alone when there is none.
     pub(crate) fn mix(&mut self, ring: &PreviewRing, out: &mut [f32], channels: usize, aim: Aim) {
         let mut read = ring.read.load(Ordering::Relaxed);
+        // The cut and the count of the same preview. While one is being begun (it holds the lock the
+        // workers write under, so nothing of it is written yet) the one under way plays on, and the
+        // next buffer takes the new one.
+        let snapshot = ring.cut_and_count();
         // The cut before the end: the end read after it is never behind it.
-        let cut = ring.cut.load(Ordering::Acquire);
         let end = ring.write.load(Ordering::Acquire);
-        // The count after the cut: one that moved with it is never missed.
-        let begun = ring.begun.load(Ordering::Acquire);
         let mut fresh = false;
         // (also where all that was written had been played: the last frame still sounds then)
-        if !before(cut, read) {
+        if let Some((cut, begun)) = snapshot
+            && !before(cut, read)
+        {
             read = cut;
             self.release();
             // A new preview is taken where its cut is passed, never before: what is left of the
@@ -821,6 +849,22 @@ mod tests {
         assert!((after[0] - reached).abs() < 0.05, "{:?} after {reached}: back at full level, or from nothing", &after[..4]);
         assert!(after.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 0.05), "it goes on rising without a step");
         assert!((after[2047] - 0.8).abs() < 1e-3, "{}: it gets there", after[2047]);
+    }
+
+    /// A preview begun while the callback reads: until its cut has moved the callback keeps to the
+    /// one under way and its path, and none of the old one is put on the new one's path.
+    #[test]
+    fn a_preview_being_begun_never_pairs_its_path_with_the_old_ones_audio() {
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &level(4096, 0.8), 0);
+        // The old preview hasn't been heard yet: the callback stands at its cut.
+        ring.begin_halfway();
+        let mut buf = vec![0.0f32; 4 * 64];
+        out.mix(&ring, &mut buf, 4, phones);
+        assert!(buf.chunks(4).all(|f| f[2] == 0.0 && f[3] == 0.0), "{:?}: the old preview on the new path", &buf[..8]);
+        assert!(buf.chunks(4).all(|f| f[0] == 0.8 && f[1] == 0.8), "{:?}: it plays on where it is", &buf[..8]);
     }
 
     #[test]

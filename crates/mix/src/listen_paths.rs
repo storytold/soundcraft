@@ -151,7 +151,9 @@ pub fn preview_target(s: &Session, channels: usize) -> PreviewTarget {
 
 /// The level the master faders give what plays on the main path at session sample `at`, as a
 /// factor: their levels one after the other, with volume automation read where the main mix
-/// reads it. Inactive ones play no part.
+/// reads it. Inactive ones play no part. Previews play while the transport stands, where the mix
+/// reads a lane at the stopped position itself, without the delay compensation it reads with
+/// while playing.
 pub fn main_fader_gain(s: &Session, at: Samples) -> f32 {
     s.tracks
         .iter()

@@ -476,6 +476,11 @@ fn a_preview_with_no_audition_path_says_nothing_is_heard() {
     let (mut h, _dir) = workspace(60);
     h.state_mut().run("setup.audition_path", serde_json::json!({"path": "none"})).unwrap();
     h.run_steps(2);
+    click(&mut h, Role::ListBoxOption, "Bass.wav");
+    h.get_by_role_and_label(Role::Button, "Preview").hover();
+    h.run_steps(30);
+    let tip = "The Audition Path is No Output: nothing is heard. Choose one in Setup › I/O.";
+    assert!(h.query_by_label(tip).is_some(), "the Preview button says so before it's pressed");
     preview(&mut h, "Bass.wav");
     let status = &h.state().ui.status;
     assert!(status.contains("Bass.wav") && status.contains("No Output"), "{status}");

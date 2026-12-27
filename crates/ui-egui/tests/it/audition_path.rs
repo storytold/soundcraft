@@ -40,6 +40,11 @@ fn io_setup_chooses_the_audition_path() {
     assert_eq!(audition_path(&h), None);
     assert!(h.state_mut().engine.undo());
     assert_eq!(audition_path(&h).as_deref(), Some("Phones"), "each choice is a step");
+    assert!(h.state_mut().engine.undo());
+    assert_eq!(audition_path(&h), None, "the first choice too");
+    h.run_steps(2);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Audition Path");
+    assert_eq!(combo.accesskit_node().value().as_deref(), Some("Default (Out 1-2)"), "and the selector follows");
 }
 
 /// A path beyond the device is named "(Unavailable)" in the list and in the selector's value, as

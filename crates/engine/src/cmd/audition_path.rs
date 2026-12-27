@@ -23,13 +23,19 @@ pub fn specs() -> Vec<CommandSpec> {
 fn run(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.audition_path";
     if let Some(asked) = p.get("path") {
+        // Naming the main path when the setting already names it explicitly (as a session file may)
+        // changes nothing that plays.
+        let mut main_named = false;
         let path = match asked {
             Value::Null => None,
+            // A session file may hold a path without a name; no one chooses it by an empty one.
+            Value::String(name) if name.trim().is_empty() => return Err(bad(id, "`path` must name an output path, or be null for the default")),
             Value::String(name) if is_no_output(name) => Some(AUDITION_NONE.to_string()),
             Value::String(name) => {
                 let (index, path) =
                     output_path_named(e.session(), name.trim()).ok_or_else(|| bad(id, format!("no output path `{}`", name.trim())))?;
                 // The main path is the default: one setting for it, which follows it as the main path does.
+                main_named = index == 0;
                 (index > 0).then(|| path.name.clone())
             }
             _ => return Err(bad(id, "`path` must be an output path's name, or null for the default")),
@@ -39,7 +45,7 @@ fn run(e: &mut Engine, p: &Value) -> Result<Value> {
             (Some(now), Some(asked)) if asked == AUDITION_NONE => soundcraft_mix::names_no_output(now),
             (Some(now), Some(asked)) => now == asked,
             (now, asked) => now == asked,
-        };
+        } || (main_named && matches!(audition_path(e.session()), Some((0, _))));
         if !same {
             path_settings::store(&mut e.session_mut().edit, AUDITION_PATH_KEY, path.as_deref());
         }
@@ -306,5 +312,27 @@ mod tests {
         io(&mut e, json!({"action": "default_outputs", "channels": 8}));
         assert!(soundcraft_mix::audition_off(e.session()), "{:?}", named(&e));
         assert!(!e.session().outputs.iter().any(|path| path.name == "None"), "not kept in use by No Output");
+    }
+
+    /// A session file may hold a path without a name: no one chooses it by an empty one. And naming
+    /// the main path where the setting already names it explicitly is no step: nothing changes.
+    #[test]
+    fn an_empty_name_is_refused_and_naming_the_main_path_again_is_no_step() {
+        let mut e = with_phones();
+        let nameless = soundcraft_model::OutputPath { name: String::new(), first_channel: 4, format: soundcraft_model::ChannelFormat::Stereo };
+        e.session_mut().outputs.push(nameless);
+        for empty in ["", "   "] {
+            assert!(e.execute("setup.audition_path", &json!({"path": empty})).is_err(), "{empty:?}");
+        }
+        assert_eq!(named(&e), None, "the nameless path wasn't chosen");
+        crate::cmd::path_settings::store(&mut e.session_mut().edit, soundcraft_mix::AUDITION_PATH_KEY, Some("Out 1-2"));
+        let steps = e.undo_history().len();
+        for main in ["Out 1-2", "out 1-2"] {
+            let r = set(&mut e, json!(main));
+            assert_eq!((r["path"].clone(), r["resolved"].as_str()), (Value::Null, Some("Out 1-2")));
+        }
+        assert_eq!(e.undo_history().len(), steps, "the main path, as it was: no step");
+        set(&mut e, Value::Null);
+        assert_eq!((named(&e), e.undo_history().len()), (None, steps + 1), "Default takes the explicit name off");
     }
 }
