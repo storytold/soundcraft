@@ -1167,7 +1167,10 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
         if !ins.active || ins.bypass || slot.failed {
             continue;
         }
-        apply_params(slot, ins, t, i, blk.clock(age.delayed(latency)).at(0));
+        // Only to learn the latency: the settings here are read on an earlier clock than the
+        // processing pass reads them on (an aux's input age is the last block's), so the start of
+        // the plugin waits for that pass.
+        push_params(slot, ins, t, i, blk.clock(age.delayed(latency)).at(0));
         latency = latency.saturating_add(slot.plugin.latency());
     }
     strip.latency = latency.min(MAX_LATENCY);
@@ -1525,6 +1528,37 @@ mod apply_params_tests {
             l.set_point(0, v);
         }
         l
+    }
+
+    /// Finding a plugin's latency takes the settings of an earlier clock than the block's processing
+    /// pass does, so it leaves the start of the plugin to that pass.
+    #[test]
+    fn finding_the_latency_does_not_start_a_plugin() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.automation = vec![{
+            let mut l = lane(0, "gain", Some(0.0));
+            l.set_point(99, 0.0);
+            l.set_point(100, -12.0);
+            l
+        }];
+        tr.mixer.inserts[0] = Some(Insert::new("gain"));
+        let tr = s.track(t).unwrap();
+        let ins = tr.mixer.inserts[0].clone().unwrap();
+        let (slot, sets) = recorder();
+        let mut strip = Strip::new();
+        strip.plugins = vec![Some(slot)];
+        let blk = Block { pos: 100, start: Some(0), frames: 16, soloed_out: false };
+        // The input is as late as in the last block, which had nothing: the value before the step.
+        note_insert_latency(tr, &mut strip, blk, SignalAge::Known(50));
+        let slot = strip.plugins[0].as_mut().unwrap();
+        assert_eq!(sets.lock().unwrap().last().map(|s| s.1), Some(0.0));
+        assert!(slot.starting, "the plugin has not started");
+        // The processing pass has the final clock: the value after it, and the plugin starts there.
+        apply_params(slot, &ins, tr, 0, blk.clock(SignalAge::Known(0)).at(0));
+        assert_eq!(sets.lock().unwrap().last().map(|s| s.1), Some(-12.0));
+        assert!(!slot.starting);
     }
 
     #[test]
