@@ -376,7 +376,7 @@ impl PreviewOut {
                 read = read.wrapping_add(1);
                 self.gain += (gain - self.gain) * GLIDE;
                 // Risen once the glide is there: a gap before then comes back still rising.
-                if (gain - self.gain).abs() < 1e-3 {
+                if (gain - self.gain).abs() <= 1e-3 * gain.abs().max(1.0) {
                     self.rising = false;
                 }
                 sample = sample.map(|x| audible(x * self.gain));
@@ -810,9 +810,17 @@ mod tests {
             out.mix(&ring, &mut vec![0.0; 4 * 64], 4, phones);
         }
         ring.push(turn, &level(4096, 0.8), 0);
-        let mut buf = vec![0.0f32; 4 * 64];
+        // Its 32 frames left before the gap, rising; then what dies away of them.
+        let before: Vec<f32> = heard.chunks(4).take(32).map(|f| f[2]).collect();
+        assert!(before.windows(2).all(|w| w[1] > w[0]) && before[0] < 0.05, "{before:?}: it was fading in");
+        let mut buf = vec![0.0f32; 4 * 2048];
         out.mix(&ring, &mut buf, 4, phones);
-        assert!(buf[2] < 0.2, "{:?}: back at full level after the gap", &buf[..4]);
+        let after: Vec<f32> = buf.chunks(4).map(|f| f[2]).collect();
+        // It goes on from about where it was, not at full level and not from nothing again.
+        let reached = *before.last().unwrap();
+        assert!((after[0] - reached).abs() < 0.05, "{:?} after {reached}: back at full level, or from nothing", &after[..4]);
+        assert!(after.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 0.05), "it goes on rising without a step");
+        assert!((after[2047] - 0.8).abs() < 1e-3, "{}: it gets there", after[2047]);
     }
 
     #[test]

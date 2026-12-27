@@ -288,9 +288,12 @@ mod tests {
             e
         };
         let mut e = loaded();
-        let steps = e.undo_history().len();
-        set(&mut e, json!("none"));
-        assert_eq!(e.undo_history().len(), steps, "No Output already, in another case");
+        for stored in ["NONE", " No Output ", "no output"] {
+            crate::cmd::path_settings::store(&mut e.session_mut().edit, soundcraft_mix::AUDITION_PATH_KEY, Some(stored));
+            let steps = e.undo_history().len();
+            set(&mut e, json!("none"));
+            assert_eq!((e.undo_history().len(), named(&e)), (steps, Some(stored)), "No Output already, in other words");
+        }
         // A path stored in another case than the path has is a real change: it's stored as spelt.
         crate::cmd::path_settings::store(&mut e.session_mut().edit, soundcraft_mix::AUDITION_PATH_KEY, Some("phones"));
         let steps = e.undo_history().len();
