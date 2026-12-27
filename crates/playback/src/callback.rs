@@ -390,9 +390,10 @@ pub(crate) struct AudioState {
     path_transfer: Option<(PathTransfer, Arc<PublicationSlot>)>,
     end: Option<Samples>,
     looped: Option<Range>,
+    mono_listen: bool,
     /// The block just rendered (planar, main channels), before it joins `line`.
     pending: Vec<Vec<f32>>,
-    /// Stereo fold-down gains per main channel (used when the device has fewer channels).
+    /// Stereo fold-down gains per main channel for smaller devices and Mono Listen.
     fold: [(f32, f32); MAX_MAIN_CHANNELS],
     /// The rendered frames that wait to be played: how many, the position in them (fractional) of
     /// the next frame out, and the frames. The last one is the frame before `next`.
@@ -634,6 +635,7 @@ impl AudioState {
             before_publication_sync: None,
             taken: None,
             fold: fold_gains(&session),
+            mono_listen: false,
             rx,
             shared,
             mix: new_engine(sr),
@@ -737,6 +739,7 @@ impl AudioState {
                     self.input = Some(r);
                     self.one_interface = direct;
                 }
+                Cmd::MonoListen(enabled) => self.mono_listen = enabled,
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
@@ -2001,14 +2004,15 @@ impl AudioState {
         for (i, frame) in out.chunks_mut(channels).enumerate() {
             self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), demand, monitoring);
             first_latency.get_or_insert(self.waiting_latency());
-            let sounding = self.playing || monitoring;
-            if sounding {
-                self.line.aim(self.read, step, ahead);
-                self.read += step;
+            if !self.playing && !monitoring {
+                frame.fill(0.0);
+                continue;
             }
+            self.line.aim(self.read, step, ahead);
+            self.read += step;
             // The output paths' channels wait behind the main mix's in the same line.
             let nch = self.pending.len();
-            write_frame(frame, first..main, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
+            write_frame(frame, first..main, nch, self.mono_listen, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
         }
         if self.playing {
             self.move_playhead();
@@ -2477,7 +2481,7 @@ impl TakeWriter<'_> {
 }
 
 /// Write one device frame from `nch` rendered main-mix channels placed from device channel
-/// `main_range.start`: fold surround to stereo when `main_range` is narrower (a mono device
+/// `main_range.start`: fold surround to stereo for Mono Listen or a narrower device (a mono device
 /// averages the two sides), or copy the channels straight through. `sample(c)` is main channel
 /// `c`; `physical(c)`, the named output paths' signal on device channel `c`, is added to every
 /// channel.
@@ -2485,21 +2489,20 @@ fn write_frame(
     frame: &mut [f32],
     main_range: std::ops::Range<usize>,
     nch: usize,
-    sounding: bool,
+    mono_listen: bool,
     fold: &[(f32, f32)],
     sample: impl Fn(usize) -> f32,
     physical: impl Fn(usize) -> f32,
 ) {
-    if !sounding {
-        frame.fill(0.0);
-        return;
-    }
     let first = main_range.start;
     let channels = main_range.len();
-    if channels > 0 && channels < nch {
+    if channels > 0 && (channels < nch || mono_listen) {
         // Fold surround to stereo first; a mono device averages the two sides.
         let (mut l, mut r) = (0.0f32, 0.0f32);
-        if nch == 2 {
+        if nch == 1 {
+            l = sample(0);
+            r = l;
+        } else if nch == 2 {
             (l, r) = (sample(0), sample(1));
         } else {
             for (c, (gl, gr)) in fold.iter().enumerate().take(nch) {
@@ -2508,9 +2511,12 @@ fn write_frame(
                 r += v * gr;
             }
         }
+        if channels == 1 || mono_listen {
+            l = 0.5 * l + 0.5 * r;
+            r = l;
+        }
         for (c, o) in frame.iter_mut().enumerate() {
             let main = match c.checked_sub(first) {
-                Some(0) if channels == 1 => 0.5 * l + 0.5 * r,
                 Some(0) => l,
                 Some(1) if channels > 1 => r,
                 _ => 0.0,
