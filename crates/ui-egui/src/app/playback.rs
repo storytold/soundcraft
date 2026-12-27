@@ -300,6 +300,38 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
     }
 
+    /// Stop, with `rest` asked for right after it. A move among those set the insertion when its command ran, before
+    /// this Stop, so the insertion ends where the last one went and not where the Stop was.
+    fn stop_before(&mut self, rest: &[TransportRequest]) {
+        let edit = &self.engine.session().edit;
+        let (selection, linked) = (edit.selection, edit.link_timeline_edit);
+        let moved = rest.iter().enumerate().rev().find_map(|(i, q)| {
+            let plays_range = matches!(rest.get(i + 1), Some(TransportRequest::PlayRange(_)));
+            // Where it went, and whether the selection now is its own. A move alone sets an insertion point: a range
+            // around that is the one from before, which the Stop takes away.
+            let (at, own) = match *q {
+                // Play Timeline is a move and its range. It leaves an unlinked edit selection alone.
+                TransportRequest::Locate(_) if plays_range && !linked => return None,
+                TransportRequest::Locate(at) => (at, plays_range),
+                TransportRequest::Cue(at) => (at, selection.start == at),
+                TransportRequest::Step(at) | TransportRequest::GoToEnd(at) => (at, false),
+                TransportRequest::ReturnToZero => (0, false),
+                _ => return None,
+            };
+            (selection.start == at || selection.contains(at)).then_some((at, own))
+        });
+        let collapses = edit.insertion_follows_playback && !self.selection_cued;
+        self.selection_cued |= moved.is_some_and(|(_, own)| own);
+        self.stop_play();
+        if collapses && let Some((at, false)) = moved {
+            let edit = &mut self.engine.session_mut().edit;
+            edit.selection = Range::point(at);
+            if edit.link_timeline_edit {
+                edit.timeline_selection = edit.selection;
+            }
+        }
+    }
+
     /// Start a record pass, into `asked` when the Record was asked with another selection than
     /// the edit selection now (a Return to Zero after it moved that), else the edit selection.
     pub(crate) fn start_recording(&mut self, asked: Option<Range>) {
@@ -1078,10 +1110,11 @@ impl SoundApp {
     /// Cmd+. (Ctrl+. off macOS). While recording it stops and discards the take: its files leave
     /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
     /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
-    fn cancel_take(&mut self) {
+    /// `rest` is what was asked for after it ([`Self::stop_before`]).
+    fn cancel_take(&mut self, rest: &[TransportRequest]) {
         if !self.engine.transport.recording {
             if self.is_playing() {
-                self.stop_play();
+                self.stop_before(rest);
             }
             return;
         }
@@ -1091,7 +1124,7 @@ impl SoundApp {
         }
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
         let kept = self.discard_recording();
-        self.stop_play();
+        self.stop_before(rest);
         self.ui.status = if looped {
             crate::localization::text("Loop record cancelled: every take of the pass was discarded")
         } else {
@@ -2071,24 +2104,11 @@ impl SoundApp {
                 }
                 TransportRequest::Stop | TransportRequest::Pause => {
                     self.drop_record_request();
-                    // A move asked for right after the Stop already set the selection, which stays. Play Timeline (a move
-                    // and its range) leaves an unlinked edit selection alone, so the Stop moves that as always.
-                    let edit = &self.engine.session().edit;
-                    let (selection, linked) = (edit.selection, edit.link_timeline_edit);
-                    let rest = reqs.as_slice();
-                    self.selection_cued |= rest.iter().enumerate().any(|(i, q)| match *q {
-                        TransportRequest::Locate(_) if !linked && matches!(rest.get(i + 1), Some(TransportRequest::PlayRange(_))) => false,
-                        TransportRequest::Locate(at) | TransportRequest::Step(at) | TransportRequest::GoToEnd(at) | TransportRequest::Cue(at) => {
-                            selection.start == at || selection.contains(at)
-                        }
-                        TransportRequest::ReturnToZero => selection.start == 0,
-                        _ => false,
-                    });
-                    self.stop_play();
+                    self.stop_before(reqs.as_slice());
                 }
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
-                        self.stop_play();
+                        self.stop_before(reqs.as_slice());
                     } else {
                         self.play_from_selection();
                     }
@@ -2112,7 +2132,7 @@ impl SoundApp {
                         self.start_recording(asked);
                     }
                 }
-                TransportRequest::CancelTake => self.cancel_take(),
+                TransportRequest::CancelTake => self.cancel_take(reqs.as_slice()),
                 // Recording goes on: the selection the command moved applies after Stop.
                 TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
@@ -4202,30 +4222,54 @@ mod tests {
     }
 
     /// A Stop and a move handled in one go, as from a control surface: with Insertion Follows Playback on, the
-    /// next Play starts where the move went, not where the Stop was.
+    /// next Play starts where the move went, not where the Stop was, nor at the start of the range that played.
     #[test]
     fn a_move_right_after_a_stop_is_where_the_next_play_starts() {
-        for follow in [false, true] {
-            for (id, params) in
-                [("transport.rtz", json!({})), ("transport.locate", json!({"at": 48_000})), ("transport.rewind", json!({"seconds": 1.0}))]
-            {
+        let moves = [("transport.rtz", json!({})), ("transport.locate", json!({"at": 48_000})), ("transport.rewind", json!({"seconds": 1.0}))];
+        for (follow, range, stop) in [
+            (false, None, "transport.stop"),
+            (true, None, "transport.stop"),
+            (true, None, "transport.toggle"),
+            (true, None, "transport.cancel_take"),
+            (true, Some((0, 960_000)), "transport.stop"),
+            (true, Some((24_000, 960_000)), "transport.toggle"),
+        ] {
+            for (id, params) in &moves {
                 let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
                 app.run("options.insertion_follows_playback", json!({"value": follow})).unwrap();
                 app.run("transport.locate", json!({"at": 192_000})).unwrap();
-                app.run("transport.play", json!({})).unwrap();
-                app.handle_transport(1.0 / 60.0);
-                assert!(app.is_playing());
-                app.run("transport.stop", json!({})).unwrap();
-                let at = app.run(id, params).unwrap()["at"].as_i64().unwrap();
-                app.handle_transport(1.0 / 60.0);
-                assert!(!app.is_playing());
-                assert!(at < 192_000, "{id}: {at}");
-                assert_eq!((app.position(), app.engine.session().edit.selection), (at, Range::point(at)), "{id}, follow {follow}");
+                if let Some((start, end)) = range {
+                    app.run("edit.select", json!({"start": start, "end": end})).unwrap();
+                }
                 app.run("transport.play", json!({})).unwrap();
                 app.handle_transport(0.0);
-                assert_eq!(app.position(), at, "{id}, follow {follow}: play starts there");
+                app.handle_transport(4.0);
+                assert!(app.is_playing());
+                app.run(stop, json!({})).unwrap();
+                let at = app.run(id, params.clone()).unwrap()["at"].as_i64().unwrap();
+                app.handle_transport(1.0 / 60.0);
+                let what = format!("{stop}, {id}, range {range:?}, follow {follow}");
+                assert!(!app.is_playing(), "{what}");
+                assert_eq!((app.position(), app.engine.session().edit.selection), (at, Range::point(at)), "{what}");
+                app.run("transport.play", json!({})).unwrap();
+                app.handle_transport(0.0);
+                assert_eq!((app.position(), app.play_end), (at, None), "{what}: play goes on from there");
             }
         }
+    }
+
+    /// Without Insertion Follows Playback, a move inside the range leaves the range selected, also right after a Stop.
+    #[test]
+    fn a_move_right_after_a_stop_keeps_the_range_when_the_insertion_does_not_follow() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("options.insertion_follows_playback", json!({"value": false})).unwrap();
+        app.run("edit.select", json!({"start": 0, "end": 480_000})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.run("transport.stop", json!({})).unwrap();
+        app.run("transport.locate", json!({"at": 48_000})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!((app.engine.transport.position, app.engine.session().edit.selection), (48_000, Range::new(0, 480_000)));
     }
 
     /// Play Timeline with the selections unlinked moves only the playhead: a Stop just before it still leaves the
