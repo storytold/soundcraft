@@ -839,6 +839,13 @@ pub struct SoundApp {
     /// The pointer press still going on closed the AFL/PFL level window: the click it ends (a
     /// Command-click on a Solo button) leaves the window closed rather than opening it again.
     pub(crate) listen_level_closed_by_press: bool,
+    /// The solo mode the status line last said ([`SoundApp::follow_solo_mode`]), the outputs of the
+    /// open device it was judged by (`None`: none open), whether a switch into PFL just cleared the
+    /// solos, and whether a session was just opened.
+    pub(crate) solo_seen: Option<crate::panels::io_listen_paths::SoloSeen>,
+    pub(crate) solo_device: Option<usize>,
+    pub(crate) solos_cleared: bool,
+    pub(crate) solo_after_open: bool,
     /// The AFL/PFL Path row of I/O Setup takes the keyboard focus the next time it is drawn.
     pub(crate) focus_afl_pfl_path: bool,
     /// A Command-press on a Solo button the AFL/PFL level window follows, where it opened, and

@@ -259,37 +259,81 @@ pub(crate) fn solo_level_click(app: &mut SoundApp, mods: egui::Modifiers) {
     }
 }
 
-/// A Solo Mode menu leaf: switches the mode and says so on the status line, with where AFL and PFL
-/// are heard and the solos a switch to PFL cleared.
+/// A Solo Mode menu leaf: switches the mode. The status line says what it switched to, as for
+/// every other way the mode changes ([`SoundApp::follow_solo_mode`]).
 pub(crate) fn solo_mode_menu(app: &mut SoundApp, id: &str, params: Value) {
-    let Ok(r) = app.run(id, params) else { return };
-    let cleared = r["cleared"].as_array().is_some_and(|c| !c.is_empty());
-    // The silent clock that plays with no audio device has no channels: no device to say anything about.
-    let device = app.player.as_ref().map(|player| usize::from(player.device_channels)).filter(|channels| *channels > 0);
-    let said = solo_mode_status(app.engine.session(), r["effective"].as_str(), cleared, device);
-    app.ui.say(said);
+    let _ = app.run(id, params);
 }
 
-/// The status line for the solo mode in effect: where AFL and PFL are heard, or that the path is
-/// missing on the open device (`device` outputs, when one is open), so solos are heard nowhere.
-fn solo_mode_status(s: &soundcraft_model::Session, effective: Option<&str>, cleared: bool, device: Option<usize>) -> String {
-    let index = soundcraft_mix::afl_pfl_path_index(s);
-    let path = index.and_then(|i| s.outputs.get(i));
-    let name = path.map(|p| p.name.clone()).unwrap_or_default();
-    // The main path always plays; another needs its channels on the device.
-    let lacking = index != Some(0) && path.zip(device).is_some_and(|(p, channels)| !soundcraft_mix::output_path_fits(p, channels));
-    let mode = match effective {
-        Some("pfl") => "PFL",
-        Some("afl") => "AFL",
-        _ => return crate::localization::text("Solo Mode: SIP").to_string(),
+/// The solo mode the status line last said (or found when the app started): the mode in effect and,
+/// in AFL or PFL, the path's name and whether it is missing on the open device.
+#[derive(Debug, Default)]
+pub(crate) struct SoloSeen {
+    mode: Option<ListenMode>,
+    path: String,
+    lacking: bool,
+}
+
+/// The commands whose `cleared` lists the solos a switch into PFL cleared.
+fn clears_for_pfl(id: &str) -> bool {
+    matches!(id, "options.solo_mode" | "options.solo_mode_pfl" | "setup.afl_pfl_path" | "setup.io" | "file.import_session_data")
+}
+
+impl SoundApp {
+    /// After the command `id` returned `result`: notes the solos a switch into PFL cleared, and says
+    /// the solo mode if the command changed it ([`Self::follow_solo_mode`]).
+    pub(crate) fn follow_solo_mode_after(&mut self, id: &str, result: &Value) {
+        if clears_for_pfl(id) && result["cleared"].as_array().is_some_and(|c| !c.is_empty()) {
+            self.solos_cleared = true;
+        }
+        self.follow_solo_mode();
+    }
+
+    /// Says the solo mode in effect on the status line when it changes, whatever changed it: a menu, a
+    /// command from anywhere, Undo or Redo, another session, its AFL/PFL path set or deleted, or a
+    /// device with more or fewer outputs, which the path then fits or not. Once per change; nothing
+    /// otherwise, so a newer line stays. After a session opens, the line goes after what that said.
+    /// Allocates only when it changes.
+    pub(crate) fn follow_solo_mode(&mut self) {
+        let after_open = std::mem::take(&mut self.solo_after_open);
+        let s = self.engine.session();
+        let mode = soundcraft_mix::listen_mode(s);
+        let path = mode.and_then(|_| soundcraft_mix::afl_pfl_path_index(s).map(|i| (i, s.outputs.get(i))));
+        let name = path.and_then(|(_, p)| p).map_or("", |p| p.name.as_str());
+        // The main path always plays; another needs its channels on the device.
+        let lacking =
+            path.is_some_and(|(i, p)| i != 0 && p.zip(self.solo_device).is_some_and(|(p, channels)| !soundcraft_mix::output_path_fits(p, channels)));
+        if self.solo_seen.as_ref().is_some_and(|seen| seen.mode == mode && seen.path == name && seen.lacking == lacking) {
+            self.solos_cleared = false;
+            return;
+        }
+        let first = self.solo_seen.is_none();
+        let line = solo_mode_line(mode, name, lacking, std::mem::take(&mut self.solos_cleared));
+        self.solo_seen = Some(SoloSeen { mode, path: name.to_owned(), lacking });
+        if first {
+            return;
+        }
+        let said = if after_open && !self.ui.status.is_empty() { format!("{}. {line}", self.ui.status) } else { line };
+        self.ui.say(said);
+    }
+}
+
+/// The status line for solo mode `mode` (`None`: SIP): where AFL and PFL are heard, on the path
+/// `path`, or that the path is missing on the open device (`lacking`), so solos are heard nowhere;
+/// and whether the switch into PFL cleared the solos.
+fn solo_mode_line(mode: Option<ListenMode>, path: &str, lacking: bool, cleared: bool) -> String {
+    let mode = match mode {
+        Some(ListenMode::Pfl) => "PFL",
+        Some(ListenMode::Afl) => "AFL",
+        None => return crate::localization::text("Solo Mode: SIP").to_string(),
     };
     match (lacking, mode == "PFL" && cleared) {
         (true, true) => {
-            crate::localized_format!("Solo Mode: {mode} ({path} unavailable: solos aren't heard), solos cleared", mode = mode, path = name)
+            crate::localized_format!("Solo Mode: {mode} ({path} unavailable: solos aren't heard), solos cleared", mode = mode, path = path)
         }
-        (true, false) => crate::localized_format!("Solo Mode: {mode} ({path} unavailable: solos aren't heard)", mode = mode, path = name),
-        (false, true) => crate::localized_format!("Solo Mode: {mode} (to {path}), solos cleared", mode = mode, path = name),
-        (false, false) => crate::localized_format!("Solo Mode: {mode} (to {path})", mode = mode, path = name),
+        (true, false) => crate::localized_format!("Solo Mode: {mode} ({path} unavailable: solos aren't heard)", mode = mode, path = path),
+        (false, true) => crate::localized_format!("Solo Mode: {mode} (to {path}), solos cleared", mode = mode, path = path),
+        (false, false) => crate::localized_format!("Solo Mode: {mode} (to {path})", mode = mode, path = path),
     }
 }
 
@@ -308,19 +352,103 @@ mod tests {
     }
 
     #[test]
-    fn the_status_says_when_the_path_is_missing_on_the_device() {
+    fn the_status_line_words_each_solo_mode() {
+        assert_eq!(solo_mode_line(Some(ListenMode::Afl), "Phones", false, false), "Solo Mode: AFL (to Phones)");
+        assert_eq!(solo_mode_line(Some(ListenMode::Afl), "Phones", true, false), "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        assert_eq!(
+            solo_mode_line(Some(ListenMode::Pfl), "Phones", true, true),
+            "Solo Mode: PFL (Phones unavailable: solos aren't heard), solos cleared"
+        );
+        assert_eq!(solo_mode_line(Some(ListenMode::Pfl), "Phones", false, true), "Solo Mode: PFL (to Phones), solos cleared");
+        assert_eq!(solo_mode_line(None, "", false, false), "Solo Mode: SIP");
+    }
+
+    /// An app on a device of `outputs` outputs, with "Phones" (channels 3-4) as the AFL/PFL path.
+    fn on_device(outputs: usize) -> SoundApp {
         let mut app = app();
+        app.solo_device = Some(outputs);
         app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
-        let s = app.engine.session();
-        assert_eq!(solo_mode_status(s, Some("afl"), false, Some(4)), "Solo Mode: AFL (to Phones)");
-        assert_eq!(solo_mode_status(s, Some("afl"), false, None), "Solo Mode: AFL (to Phones)", "no device open: nothing to say");
-        assert_eq!(solo_mode_status(s, Some("afl"), false, Some(2)), "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
-        assert_eq!(solo_mode_status(s, Some("pfl"), true, Some(2)), "Solo Mode: PFL (Phones unavailable: solos aren't heard), solos cleared");
-        assert_eq!(solo_mode_status(s, Some("pfl"), true, Some(4)), "Solo Mode: PFL (to Phones), solos cleared");
-        assert_eq!(solo_mode_status(s, Some("sip"), false, Some(2)), "Solo Mode: SIP");
-        // The main path plays on any device.
+        app
+    }
+
+    /// The control port's and agents' route: a command, not the menu, says the mode it set, once.
+    #[test]
+    fn a_solo_mode_command_says_the_mode_and_a_path_the_device_lacks() {
+        let mut app = on_device(2);
+        app.ui.say("an older line".into());
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        // Said once: a newer line stays, through more commands and frames that change nothing.
+        app.ui.say("a newer line".into());
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.follow_solo_mode();
+        assert_eq!(app.ui.status, "a newer line");
+        app.run("options.solo_mode_pfl", json!({})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: PFL (Phones unavailable: solos aren't heard)");
+        app.run("mix.solo", json!({"tracks": ["A"], "value": true})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "sip"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: SIP");
+        app.run("options.solo_mode", json!({"mode": "pfl"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: PFL (Phones unavailable: solos aren't heard), solos cleared");
+    }
+
+    #[test]
+    fn undo_and_redo_say_the_mode_they_bring_back() {
+        let mut app = on_device(4);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Phones)");
         app.run("setup.afl_pfl_path", json!({"path": "Out 1-2"})).unwrap();
-        assert_eq!(solo_mode_status(app.engine.session(), Some("afl"), false, Some(1)), "Solo Mode: AFL (to Out 1-2)");
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Out 1-2)");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Phones)");
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Out 1-2)");
+    }
+
+    #[test]
+    fn deleting_the_path_says_sip() {
+        let mut app = on_device(4);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.run("setup.io", json!({"action": "delete_output", "name": "Phones"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: SIP");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Phones)");
+        app.run("setup.afl_pfl_path", json!({"path": null})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: SIP");
+    }
+
+    /// Another session opened: its solo mode, where it differs, goes after what the opening says.
+    #[test]
+    fn opening_a_session_says_its_solo_mode_after_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("Listen.scraft");
+        let mut app = on_device(2);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.run("session.save_as", json!({"path": path})).unwrap();
+        app.run("session.new", json!({"force": true})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: SIP");
+        app.run("session.open", json!({"path": path})).unwrap();
+        assert_eq!(app.ui.status, "Opened Listen. Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        // The same mode again says only what opening says.
+        app.run("session.open", json!({"path": path})).unwrap();
+        assert_eq!(app.ui.status, "Opened Listen");
+    }
+
+    /// A device with fewer or more outputs: said once when the path stops fitting, and again when it
+    /// fits; frames in between say nothing.
+    #[test]
+    fn a_device_channel_count_change_says_whether_the_path_fits() {
+        let mut app = on_device(4);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.solo_device = Some(2);
+        app.follow_solo_mode();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        app.ui.say("a newer line".into());
+        app.follow_solo_mode();
+        assert_eq!(app.ui.status, "a newer line");
+        app.solo_device = Some(8);
+        app.follow_solo_mode();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Phones)");
     }
 
     #[test]

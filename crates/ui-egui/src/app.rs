@@ -113,6 +113,10 @@ impl SoundApp {
             main_meter: MeterDisplay::default(),
             listen_meter: MeterDisplay::default(),
             listen_level_closed_by_press: false,
+            solo_seen: None,
+            solo_device: None,
+            solos_cleared: false,
+            solo_after_open: false,
             focus_afl_pfl_path: false,
             level_press: None,
             listen_level_at: None,
@@ -393,6 +397,10 @@ impl SoundApp {
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
         crate::control::drain(self, ctx);
+        // A device with more or fewer outputs, which the AFL/PFL path then fits or not. The silent
+        // clock that plays with no audio device has no channels: no device to judge by.
+        self.solo_device = self.player.as_ref().map(|player| usize::from(player.device_channels)).filter(|channels| *channels > 0);
+        self.follow_solo_mode();
         // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
         // next frame.
