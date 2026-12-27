@@ -38,5 +38,6 @@ pub(super) fn name(s: &Session, name: &str) -> bool {
 /// is deleted (the only kind there is: one with another word would need that word here), also where
 /// a session file has a path called by the No Output words.
 fn names_path<'a>(s: &'a Session, key: &str, deleted: Option<&str>) -> Option<&'a str> {
-    soundcraft_mix::path_setting(s, key).filter(|path| deleted.is_none() || !soundcraft_mix::names_no_output(path))
+    // An empty value names no path either, also one a session file holds without a name.
+    soundcraft_mix::path_setting(s, key).filter(|path| !path.trim().is_empty() && (deleted.is_none() || !soundcraft_mix::names_no_output(path)))
 }

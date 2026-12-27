@@ -72,9 +72,9 @@ pub(crate) struct PreviewRing {
     read: AtomicUsize,
     /// Nothing before this place is heard any more.
     cut: AtomicUsize,
-    /// Twice the previews begun, odd while one is moving the cut: the callback reads the cut and
-    /// the count as one ([`PreviewRing::cut_and_count`]), so it never pairs one preview's cut
-    /// with another's count.
+    /// Twice the previews begun, odd while one is moving the cut: the callback reads the cut, the
+    /// end of what was written and the count as one ([`PreviewRing::cut_end_and_count`]), so it
+    /// never pairs one preview's cut or audio with another's count.
     begun: AtomicU64,
     /// The level, as an `f32`.
     gain: AtomicU32,
@@ -155,6 +155,17 @@ impl PreviewRing {
     #[cfg(test)]
     fn begin_halfway(&self) {
         self.begun.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The rest of [`Self::begin`] after [`Self::begin_halfway`]. Returns the new preview's number.
+    #[cfg(test)]
+    fn begin_rest(&self) -> u64 {
+        let mut c = self.control();
+        let start = self.write.load(Ordering::Relaxed);
+        self.cut.store(start, Ordering::SeqCst);
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        *c = Control { turn: c.turn.wrapping_add(1), running: true, starts: VecDeque::from([(start, 0.0)]), rate: 48_000, ..Control::default() };
+        c.turn
     }
 
     /// Ends the preview under way, if any: it is silent within a few milliseconds of the next callback.
@@ -869,6 +880,7 @@ mod tests {
         let mut buf = vec![0.0f32; 4 * 64];
         out.mix(&ring, &mut buf, 4, phones);
         assert!(buf.iter().all(|x| *x == 0.0), "{:?}: the old preview heard while being ended", &buf[..8]);
+        assert_eq!(ring.read.load(Ordering::Relaxed), 0, "nothing of the ring read");
         // One heard, then stopped, then another begun: what was heard dies away where it played.
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         let turn = ring.begin(48_000, 0.0);
@@ -879,8 +891,16 @@ mod tests {
         let mut buf = vec![0.0f32; 4 * 64];
         out.mix(&ring, &mut buf, 4, phones);
         let side: Vec<f32> = buf.chunks(4).map(|f| f[0]).collect();
-        assert!(side[0] < 0.8 && side.windows(2).all(|w| w[1] <= w[0]), "{side:?}: the stopped one came back");
+        assert!((side[0] - 0.8 * FADE).abs() < 1e-3 && side.windows(2).all(|w| w[1] <= w[0]), "{side:?}: it doesn't die away");
         assert!(buf.chunks(4).all(|f| f[2] == 0.0 && f[3] == 0.0), "nothing on the new path");
+        assert_eq!(ring.read.load(Ordering::Relaxed), 64, "nothing more of the ring read");
+        // The begin done, the next buffer takes the new preview on its own path, fresh.
+        let next = ring.begin_rest();
+        ring.push(next, &level(256, 0.5), 0);
+        let mut buf = vec![0.0f32; 4 * 64];
+        out.mix(&ring, &mut buf, 4, phones);
+        assert!(buf.chunks(4).all(|f| f[2] == 0.5 && f[3] == 0.5), "{:?}: the new one on its path at its level", &buf[..8]);
+        assert!(buf.chunks(4).map(|f| f[0]).collect::<Vec<_>>().windows(2).all(|w| w[1] <= w[0]), "only the tail on the old path");
     }
 
     #[test]

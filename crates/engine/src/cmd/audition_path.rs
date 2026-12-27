@@ -336,4 +336,18 @@ mod tests {
         set(&mut e, Value::Null);
         assert_eq!((named(&e), e.undo_history().len()), (None, steps + 1), "Default takes the explicit name off");
     }
+
+    /// An empty value in a session file names no path: Default on the Output page doesn't keep a
+    /// path without a name for it, nor make it the Audition Path by renaming it.
+    #[test]
+    fn an_empty_value_never_names_a_path_without_a_name() {
+        let mut e = Engine::default();
+        let nameless = soundcraft_model::OutputPath { name: String::new(), first_channel: 4, format: soundcraft_model::ChannelFormat::Stereo };
+        e.session_mut().outputs.push(nameless);
+        crate::cmd::path_settings::store(&mut e.session_mut().edit, soundcraft_mix::AUDITION_PATH_KEY, Some(""));
+        assert!(soundcraft_mix::audition_path(e.session()).is_none());
+        io(&mut e, json!({"action": "default_outputs", "channels": 8}));
+        assert!(soundcraft_mix::audition_path(e.session()).is_none(), "{:?}", named(&e));
+        assert!(soundcraft_mix::preview_target(e.session(), 8).main, "previews stay on the main path");
+    }
 }
