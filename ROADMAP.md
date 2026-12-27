@@ -2,7 +2,7 @@
 
 **Stage: pre-alpha** · next: alpha, ~5% and ~110–180 h away (the alpha gate's three failing workflows)
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-12 · **Change:** trivial (macOS menu bar shortcuts; previously trivial: progress log: mix-engine verification harness, G-07 phase 1; previously trivial: AU editors hosted (#501); previously trivial: docking runs on craft-ui's `DockArea`; previously trivial: Languages table: Spanish full; previously trivial: French and Spanish partial; previously minor: long takes kept whole; previously minor: room tone fill, strict external-WAV AAF import and MIDI input in the progress log; previously trivial: Frequency Shifter plugin, Command-click target priority and cursor, Command-click automation points, plugin editors on Linux/X11, Cancel Zoom Toggle, side panels in dock columns, Auto Pan stereo balance, Alt-click returns a plugin parameter to its default, Clip List Auto Rename, Strip Silence rectangles, Strip Silence Rename, Strip Silence Extract and Separate, Clip Looping dialog, AudioSuite Vari-Fi speed ramps, Auto Pan plugin, Subharmonic plugin, Ring Modulator plugin, Float32 file headroom) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-28 · **Change:** trivial (why pre-alpha: devices, rate and buffer can be chosen; previously trivial: macOS menu bar shortcuts; previously trivial: progress log: mix-engine verification harness, G-07 phase 1; previously trivial: AU editors hosted (#501); previously trivial: docking runs on craft-ui's `DockArea`; previously trivial: Languages table: Spanish full; previously trivial: French and Spanish partial; previously minor: long takes kept whole; previously minor: room tone fill, strict external-WAV AAF import and MIDI input in the progress log; previously trivial: Frequency Shifter plugin, Command-click target priority and cursor, Command-click automation points, plugin editors on Linux/X11, Cancel Zoom Toggle, side panels in dock columns, Auto Pan stereo balance, Alt-click returns a plugin parameter to its default, Clip List Auto Rename, Strip Silence rectangles, Strip Silence Rename, Strip Silence Extract and Separate, Clip Looping dialog, AudioSuite Vari-Fi speed ramps, Auto Pan plugin, Subharmonic plugin, Ring Modulator plugin, Float32 file headroom) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft is a clean-room, pure-Rust digital audio workstation that aims at full parity with
 Avid Pro Tools, and then beyond it: faster, open, scriptable and agent-controllable. This page is
@@ -34,9 +34,10 @@ Hours are Opus 5.5 agent wall-clock hours, calibrated on this repo's PRs; 60–7
 Detail: [target-app-parity.md](docs/target-app-parity.md#readiness-by-audience).
 
 **Why pre-alpha:** the core-workflow gate in [docs/roadmap.md](docs/roadmap.md#alpha-gate) fails.
-Editing, mixing, bouncing, and saving and reopening work end to end. But a Pro Tools user can't
-record from a chosen audio interface at a chosen buffer size (only the default devices, a fixed
-512-sample block). MIDI input is built. Linux hardware live play and virtual recording have
+Editing, mixing, bouncing, and saving and reopening work end to end. But recording from a chosen
+audio interface at a chosen buffer size doesn't pass yet: device, rate and buffer are chosen in the
+Playback Engine, and mix blocks follow the device callback, up to 512 samples, but input and output
+are separate streams. MIDI input is built. Linux hardware live play and virtual recording have
 been checked; macOS virtual recording and saved-clip playback passed on main, and earlier
 Windows virtual recording was measured. Current physical checks and a Windows record-and-playback
 check are still needed; see [MIDI input verification](docs/midi-input.md#midi-input-verification).
