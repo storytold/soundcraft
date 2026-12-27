@@ -67,6 +67,11 @@ pub(crate) fn enabled() -> bool {
     CONFIG.get().is_some()
 }
 
+/// An earlier run left results on disk that this version can use.
+pub(crate) fn has_cache() -> bool {
+    CONFIG.get().and_then(|c| c.cache.as_deref()).is_some_and(|p| !read_cache(p).is_empty())
+}
+
 /// Which helpers are running, and whether the app is quitting. A helper outlives the app that
 /// started it, and its [`TIMEOUT`] and kill run only in that app, so a quit stops them first.
 struct Gate {
@@ -763,6 +768,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     let mut found = 0usize;
     let mut results = Vec::with_capacity(bundles.len());
     let mut entries = Vec::new();
+    let unread = left_unread(bundles, &outcomes);
     let (mut failed, mut crashed) = (0usize, 0usize);
     for ((bundle, outcome), stamp) in bundles.iter().zip(outcomes).zip(stamps) {
         let Some(outcome) = outcome else {
@@ -817,15 +823,12 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     if let Some(p) = &config.cache {
         match cache_use {
             CacheUse::None => {}
-            CacheUse::ReadWrite | CacheUse::WriteOnly => write_cache(p, entries),
             // Some of the files, all answered by the cache: it is as it should be already.
             CacheUse::Update if todo.is_empty() => {}
-            // Some of the files: every other file's entry is kept as it is on disk now.
-            CacheUse::Update | CacheUse::Refresh => {
-                let mut kept = read_cache(p);
-                let read: HashSet<&PathBuf> = bundles.iter().collect();
-                kept.retain(|path, _| !read.contains(path));
-                write_cache(p, kept.into_values().chain(entries).collect());
+            CacheUse::ReadWrite | CacheUse::WriteOnly if unread.is_empty() => write_cache(p, entries),
+            CacheUse::ReadWrite | CacheUse::WriteOnly | CacheUse::Update | CacheUse::Refresh => {
+                let whole = matches!(cache_use, CacheUse::ReadWrite | CacheUse::WriteOnly);
+                write_cache(p, kept_entries(read_cache(p), bundles, &unread, whole).into_iter().chain(entries).collect());
             }
         }
     }
@@ -837,6 +840,24 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
         started.elapsed().as_secs_f64()
     );
     results
+}
+
+/// The files a scan didn't get to, as the app is quitting. One whose helper couldn't start for another reason isn't
+/// among them: an old answer kept for it (a crash, say) would stop later scans from reading the file again.
+fn left_unread<'a>(bundles: &'a [PathBuf], outcomes: &[Option<Outcome>]) -> HashSet<&'a PathBuf> {
+    let unread = |o: &Option<Outcome>| match o {
+        None => true,
+        Some(Outcome::NotStarted(why)) => why.ends_with(QUITTING),
+        Some(_) => false,
+    };
+    bundles.iter().zip(outcomes).filter(|(_, o)| unread(o)).map(|(b, _)| b).collect()
+}
+
+/// The entries on disk that stay after a scan of `bundles`: those of the files it left `unread` (the app quit, say), so
+/// the next start doesn't read them all again, and, unless the scan took in the `whole` of the folders, every other file's.
+fn kept_entries(on_disk: HashMap<PathBuf, CacheEntry>, bundles: &[PathBuf], unread: &HashSet<&PathBuf>, whole: bool) -> Vec<CacheEntry> {
+    let answered: HashSet<&PathBuf> = bundles.iter().filter(|b| !unread.contains(b)).collect();
+    on_disk.into_iter().filter(|(p, _)| unread.contains(p) || !(whole || answered.contains(p))).map(|(_, e)| e).collect()
 }
 
 /// The answers the cache holds for `bundles` (a file unchanged since: the same stamp), by position, and the positions
@@ -944,6 +965,44 @@ mod tests {
         let (_, todo) = from_cache(&bundles[..1], &cache, &stamps[..1]);
         assert!(todo.is_empty(), "a scan the cache answers reads nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scan of every file cut short by a quit keeps what the cache held for the files it didn't get to.
+    #[test]
+    fn a_scan_cut_short_keeps_the_answers_of_the_files_it_left_unread() {
+        let [read, unread, gone, other] = ["read", "unread", "gone", "other"].map(|n| PathBuf::from(format!("{n}.clap")));
+        let on_disk = || -> HashMap<PathBuf, CacheEntry> {
+            let entry =
+                |p: &PathBuf| CacheEntry { path: NativePath(p.clone()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::TimedOut };
+            [&read, &unread, &gone, &other].into_iter().map(|p| (p.clone(), entry(p))).collect()
+        };
+        let kept = |bundles: &[PathBuf], whole| {
+            let mut kept: Vec<PathBuf> = kept_entries(on_disk(), bundles, &HashSet::from([&unread]), whole).into_iter().map(|e| e.path.0).collect();
+            kept.sort();
+            kept
+        };
+        let bundles = [read.clone(), unread.clone()];
+        assert_eq!(kept(&bundles, true), std::slice::from_ref(&unread), "a file no longer there goes");
+        assert_eq!(kept(&bundles, false), [gone.clone(), other.clone(), unread.clone()], "a scan of some files keeps the others");
+    }
+
+    /// A plugin that crashed once is read again after a rescan whose helper couldn't start: its old answer goes. Only a
+    /// quit keeps the answers of the files the scan didn't get to.
+    #[test]
+    fn a_helper_that_could_not_start_leaves_no_old_answer() {
+        let bundles = ["read", "no-helper", "stopped", "skipped"].map(|n| PathBuf::from(format!("{n}.clap")));
+        let on_disk: HashMap<PathBuf, CacheEntry> = bundles
+            .iter()
+            .map(|p| {
+                let outcome = Outcome::Crashed("signal 11".into());
+                (p.clone(), CacheEntry { path: NativePath(p.clone()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome })
+            })
+            .collect();
+        let not_started = |why: &str| Some(Outcome::NotStarted(format!("{NOT_STARTED} {why}")));
+        let outcomes = [Some(Outcome::Found(Vec::new())), not_started("no such file"), not_started(QUITTING), None];
+        let mut kept: Vec<PathBuf> = kept_entries(on_disk, &bundles, &left_unread(&bundles, &outcomes), true).into_iter().map(|e| e.path.0).collect();
+        kept.sort();
+        assert_eq!(kept, [bundles[3].clone(), bundles[2].clone()]);
     }
 
     #[test]

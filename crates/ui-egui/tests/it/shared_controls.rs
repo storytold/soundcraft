@@ -81,9 +81,13 @@ fn tool_and_record_buttons_handle_keyboard_disabled_state_and_cancelled_clicks()
             button_frame(&ctx, &mut state, vec![]);
             let response = state.response.clone().unwrap();
             ctx.memory_mut(|m| m.request_focus(response.id));
-            let out = button_frame(&ctx, &mut state, vec![]);
-            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                if r.rect == response.rect.shrink(2.0) && r.stroke.color == theme::Tokens::current().accent)));
+            // The frame is in the text's colour: a lit button is filled with the accent.
+            for selected in [true, false] {
+                state.selected = selected;
+                let out = button_frame(&ctx, &mut state, vec![]);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if response.rect.contains_rect(r.rect) && r.stroke.width > 0.0 && r.stroke.color == theme::Tokens::current().text)));
+            }
             button_frame(&ctx, &mut state, vec![key(key_code, true)]);
             button_frame(&ctx, &mut state, vec![key(key_code, false)]);
             assert_eq!(state.clicks, 1);

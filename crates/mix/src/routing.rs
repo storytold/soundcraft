@@ -1,4 +1,4 @@
-use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation};
+use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation, strip};
 use crate::automation::{Level, ever_opens, trim_level, volume_level};
 use soundcraft_model::SendSlot;
 use std::collections::{HashMap, HashSet};
@@ -9,6 +9,36 @@ use std::sync::Arc;
 /// `strip::process_strip`), whatever input another kind is given.
 pub fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
+}
+
+/// The channel, counted from zero, at which the hardware input `name` starts: 2 for "In 3" and "In 3-4". `None` for a
+/// name with no number, such as a MIDI input's.
+pub(crate) fn input_channel(name: &str) -> Option<usize> {
+    name.trim_start_matches("In ").split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
+}
+
+/// Whether `name` is the name of an audio input of the device and nothing else: "In 3" or "In 3-4" (the "In " may be
+/// left out, and a script may put spaces around the numbers, which `input_channel` reads past). A number with other
+/// text after it, such as "3 mic", is no audio input.
+fn is_audio_input_name(name: &str) -> bool {
+    let digits = |s: &str| !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit());
+    let numbers = name.strip_prefix("In ").unwrap_or(name);
+    let (first, last) = numbers.split_once('-').map_or((numbers, None), |(first, last)| (first, Some(last)));
+    digits(first) && last.is_none_or(digits)
+}
+
+/// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
+/// aux or folder track that has one as its input. A name that isn't one of the device's inputs plays nothing.
+pub fn plays_live_input(t: &Track) -> bool {
+    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if is_audio_input_name(name) && input_channel(name).is_some())
+}
+
+/// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
+/// (#42): only the input-monitor switch, or Options > Monitor Input on Record-Enabled Tracks. An aux or folder on a
+/// hardware input plays it all the time.
+pub fn hears_audio_input(s: &Session) -> bool {
+    let armed_heard = crate::monitors_armed_input(s);
+    s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard) || plays_live_input(t))
 }
 
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {
@@ -209,7 +239,8 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
 fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range) -> bool {
     let ordinary = matches!(&send.target, Route::Bus(bus)
         if !t.format.is_ambisonic() && !s.busses.iter().any(|b| b.id == *bus && b.format.is_ambisonic()));
-    if send.mute && (!ordinary || send_automation::Reader::for_send(t, AutoParam::SendMute, slot, 0).is_none()) {
+    let automated = if ordinary { send_automation::Reader::for_send(t, AutoParam::SendMute, slot, range.start) } else { None };
+    if automated.map_or(send.mute, |mute| mute.stays_muted(range)) {
         return false;
     }
     let lane = u8::try_from(slot).ok().and_then(|i| t.lane(&AutoParam::SendLevel(i)));
@@ -240,6 +271,35 @@ pub(crate) fn receives_solo(s: &Session, t: &Track) -> bool {
 fn feeds(from: &Track, to: &Track) -> bool {
     let Route::Bus(b) = &to.mixer.input else { return false };
     from.mixer.output == Route::Bus(*b) || from.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))
+}
+
+/// The auxes and folders that the sound of `track` goes through over `range`, however many come one behind the other:
+/// those its output or a send feeds, those that these feed, and so on. A track or send that is muted or turned down all
+/// through the range leads nowhere; one that automation opens for a part of it does.
+pub fn returns_behind(s: &Session, track: TrackId, range: Range) -> HashSet<TrackId> {
+    let mut reached = HashSet::new();
+    let mut next: Vec<TrackId> = vec![track];
+    while let Some(from) = next.pop().and_then(|id| s.track(id)) {
+        let vca = active_vca(s, from);
+        let muted = from.mixer.mute
+            || vca.is_some_and(|vca| vca.mixer.mute)
+            || strip::automation_keeps_muted(from, vca, range)
+            || !fader_opens(s, from, range);
+        let sends = from.mixer.sends.iter().enumerate().filter_map(|(slot, send)| Some((slot, send.as_ref()?)));
+        let mut routes: Vec<&Route> = sends
+            .filter(|(slot, send)| (!muted || send.pre_fader) && send_opens(s, from, *slot, send, range))
+            .map(|(_, send)| &send.target)
+            .collect();
+        if !muted {
+            routes.push(&from.mixer.output);
+        }
+        for t in s.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder) && !t.inactive) {
+            if matches!(t.mixer.input, Route::Bus(_)) && routes.contains(&&t.mixer.input) && reached.insert(t.id) {
+                next.push(t.id);
+            }
+        }
+    }
+    reached
 }
 
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.

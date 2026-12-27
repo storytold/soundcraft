@@ -22,6 +22,7 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
     if app.engine.transport.recording {
         return false;
     }
+    app.settle_take_tail();
     if !unread && !app.engine.is_dirty() {
         return false;
     }
@@ -85,7 +86,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
             return;
         }
     };
@@ -137,6 +138,8 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
+    // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
+    app.settle_take_tail();
     let waiting_take = app.take_plan.clone();
     let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
     match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
@@ -151,7 +154,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         Err(e) => {
             // The open session stays, and so does the take waiting to be placed in it.
             app.take_plan = waiting_take;
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
         }
     }
 }
@@ -219,7 +222,7 @@ pub(super) fn templates_folder(dir: &std::path::Path) -> Option<String> {
     Some(text)
 }
 
-pub(super) fn default_dir() -> String {
+pub(crate) fn default_dir() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
         std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into())

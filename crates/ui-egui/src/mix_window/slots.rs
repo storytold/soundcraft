@@ -1,6 +1,7 @@
 use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
 use super::plugin_menu::{hosts_instrument, instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
+use crate::widgets::show_focus;
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
 
@@ -21,6 +22,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         Some(name) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, t.text, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
     }
+    show_focus(ui.painter(), r, &resp);
     let used = ins.is_some();
     if used {
         crate::plugin_windows::slot_drawn(app, (id, slot), &resp);
@@ -208,6 +210,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             used_slot(ui.painter(), r, faces, Mark::Dot, name, t.text, None);
         }
     }
+    show_focus(ui.painter(), r, &resp);
     let used = ins.is_some();
     if used {
         crate::plugin_windows::slot_drawn(app, (id, slot), &resp);

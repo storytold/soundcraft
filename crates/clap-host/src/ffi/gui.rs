@@ -408,6 +408,19 @@ impl GuiLink {
         }
     }
 
+    /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
+    /// keeps the message queue busy (#1447). Main thread only.
+    pub fn service_window(&self) {
+        let g = self.lock();
+        if g.alive
+            && g.created
+            && !g.closing
+            && let Some(w) = &g.window
+        {
+            w.service();
+        }
+    }
+
     /// Main-thread housekeeping: runs a requested `on_main_thread`, restarts a plugin that asked
     /// for it (its new latency counts from there), follows the plugin's
     /// show/hide/closed requests, and returns the parameter edits reported since the last call.
@@ -434,11 +447,6 @@ impl GuiLink {
         if g.closing {
             GuiLink::close_gui(&mut g);
         } else if g.created {
-            // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
-            // the transport keeps the queue busy (#1447)
-            if let Some(w) = &g.window {
-                w.service();
-            }
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
             // An editor whose window the user closed is freed below: it is not told a size any more.
             if resize != 0

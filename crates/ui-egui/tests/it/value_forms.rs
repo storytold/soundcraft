@@ -324,9 +324,9 @@ fn length(app: &SoundApp, id: ClipId) -> i64 {
     app.engine.session().find_clip(id).unwrap().1.length
 }
 
-/// The number shown in the Stretch ratio field; none while it is blank.
+/// The number shown in the Stretch ratio field; none while it is blank. Its decimal separator is the system's.
 fn shown_ratio(h: &AppHarness) -> Option<f64> {
-    h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").accesskit_node().value().and_then(|v| v.parse().ok())
+    h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").accesskit_node().value().and_then(|v| v.replace(',', ".").parse().ok())
 }
 
 /// Whether a screen reader hears a status message with `text` in it.
@@ -497,7 +497,7 @@ fn elastic_properties_stays_open_when_the_longer_clips_would_cover_each_other() 
 fn elastic_properties_takes_the_reason_for_a_refused_ratio_with_it_however_it_closes() {
     let ways: [(&str, fn(&mut SoundApp)); 3] = [
         ("Undo", |app| drop(app.run("edit.undo", json!({})).unwrap())),
-        ("a new session", |app| drop(app.run("session.new", json!({})).unwrap())),
+        ("a new session", |app| drop(app.run("session.new", json!({"replace": true})).unwrap())),
         ("another dialog", |app| menus::invoke_menu(app, "clip.rename", "Clip > Rename...")),
     ];
     for (name, close) in ways {

@@ -136,12 +136,20 @@ pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_blo
 }
 
 /// The instance `spec` asks for, for session `s`: [`create_instance`], and then the impulse response
-/// the spec names, worked out here. For the control thread.
+/// the spec names, worked out here, with the settings of its insert. For the control thread.
 pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, max_block: usize) -> Option<NewInstance> {
     let mut made = create_instance(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch)?;
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
+        // It takes over while the track plays: it starts at its settings. On the way there from the
+        // defaults, a reverb at Mix 100 % would let the dry track through.
+        if let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref()) {
+            for (id, value) in &ins.params {
+                made.plugin.set_param(id, *value);
+            }
+            made.plugin.reset();
+        }
     }
     Some(made)
 }
@@ -166,6 +174,15 @@ pub(crate) fn create_instance_for(
     }
     plugin.prepare(sample_rate, max_block, ch);
     Some(NewInstance { plugin, refused_state })
+}
+
+/// Whether two saved states of the hosted plugin `id` hold the same settings. A VST3 plugin's state also has a part for
+/// what its editor shows, which is not compared.
+pub fn same_settings(id: &str, a: &[u8], b: &[u8]) -> bool {
+    if !id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        return a == b;
+    }
+    soundcraft_vst3_host::component_state(a) == soundcraft_vst3_host::component_state(b)
 }
 
 /// How often a strip's plugins were taken out of the signal path for putting out NaN or infinity.

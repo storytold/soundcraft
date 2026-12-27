@@ -207,7 +207,7 @@ fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, delay: i64, s
 pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let p = with_extension(path);
     // First, so a refused group file leaves nothing behind and is refused whatever else is wrong.
-    crate::file_access::check_write(&p).map_err(EngineError::Io)?;
+    crate::io::check_export_target(&p.to_string_lossy())?;
     let s = e.session();
     let mut lanes: Vec<(usize, Vec<Clip>)> = Vec::new();
     for id in ids {
@@ -227,7 +227,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let n = clips.len();
     lanes.sort_by_key(|(i, _)| *i);
     let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group").to_string();
-    let audio_dir_name = format!("{} Audio", crate::io::sanitize_name(&stem));
+    let audio_dir_name = crate::io::with_ending(&crate::io::sanitize_name(&stem), " Audio");
     let audio_dir = p.with_file_name(&audio_dir_name);
     let (mut audio, mut beside) = (BTreeMap::new(), BTreeMap::new());
     let mut out_lanes = Vec::new();
@@ -256,7 +256,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     }
     let file = GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio, beside };
     let text = serde_json::to_string_pretty(&file).map_err(|err| EngineError::Io(err.to_string()))?;
-    crate::io::write_path(&p, text)?;
+    crate::io::write_file(&p.to_string_lossy(), text.as_bytes())?;
     Ok(n)
 }
 
@@ -317,9 +317,22 @@ fn plays(kind: TrackKind, lane: &[Clip]) -> bool {
 /// their notes at this tempo.
 pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<(Vec<ClipId>, usize)> {
     let id = "file.import_clip_groups";
-    let text = crate::io::read_text(path)?;
-    let mut file: GroupFile =
-        serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))?;
+    let read = || -> Result<GroupFile> {
+        let text = crate::io::read_text(path)?;
+        serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))
+    };
+    // An export that stopped partway over an old group left it cut short, which never parses, and what it held beside
+    // it. A whole group is read as it is. If putting the old one back is refused (a file that may only be read), the
+    // error is still the one the file itself gave.
+    let mut file = match read() {
+        Ok(file) => file,
+        Err(unread) => {
+            if crate::io::recover_interrupted_save(path).is_err() {
+                return Err(unread);
+            }
+            read()?
+        }
+    };
     if file.format != FORMAT {
         return Err(EngineError::BadParams(id.into(), "not a SoundCraft clip group file".into()));
     }
@@ -471,6 +484,27 @@ mod tests {
         e.undo();
         assert_eq!(e.session().tracks.len(), before);
         assert!(e.session().find_clip(soundcraft_model::ClipId(placed[0])).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A group file written straight over the old one would be lost when the write fails. Written the
+    /// way other exports are, one with a second name is refused, and what it holds stays.
+    #[test]
+    fn exporting_over_a_group_file_never_writes_into_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("sc-grp-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, other_name) = (dir.join("drums.scgrp"), dir.join("kept.scgrp"));
+        std::fs::write(&path, "the old group").unwrap();
+        std::fs::hard_link(&path, &other_name).unwrap();
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+        let export = json!({"path": path, "clips": [clip], "replace": true});
+        assert!(e.execute("file.export_clip_groups", &export).is_err());
+        assert_eq!(std::fs::read_to_string(&other_name).unwrap(), "the old group");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "a refused export leaves no audio behind");
+        std::fs::remove_file(&other_name).unwrap();
+        e.execute("file.export_clip_groups", &export).unwrap();
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), "the old group");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -36,7 +36,10 @@ impl SoundApp {
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
             return poll(&mut Vec::new()).0;
         }
-        self.player.as_ref().map_or_else(Vec::new, |p| p.idle())
+        self.player.as_ref().map_or_else(Vec::new, |p| {
+            p.service_every_window();
+            p.idle()
+        })
     }
 
     // idle drains native reports. Keep them until the normal poll can run the gesture
@@ -131,10 +134,15 @@ impl SoundApp {
 
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         self.take_editor_edits_for_export();
-        let (mut copy, unread) = self.export_engine_checked();
-        let mut result = copy.execute(id, params).map_err(|error| error.to_string());
+        let (mut exporter, unread) = self.export_engine_checked();
+        exporter.keep_saved_copy();
+        let mut result = exporter.execute(id, params).map_err(|error| error.to_string());
+        // A copy that failed can have written audio too.
+        soundcraft_engine::io::follow_saved_copy(&mut self.engine, &mut exporter);
         match &mut result {
             Ok(reply) => {
+                // (a copy that had to link an import's lost original says so)
+                self.say_warning(id, reply);
                 crate::bounce::explain_what_is_missing(self, reply);
                 self.report_settings_not_saved(id, &unread, reply);
             }
