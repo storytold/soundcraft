@@ -222,3 +222,45 @@ fn an_edit_in_a_stopped_vst3_instruments_own_window_is_in_its_state() {
     reopened.process(&mut io, 512);
     assert_eq!(io[0][400], 0.25 * 1.8);
 }
+
+/// A `.nam` file whose network only passes the signal on, at `gain`.
+fn amp_file(gain: f32) -> String {
+    let config = r#"{"receptive_field":1,"bias":false}"#;
+    format!(r#"{{"version":"0.5.4","architecture":"Linear","config":{config},"weights":[{gain}],"sample_rate":48000}}"#)
+}
+
+/// The Captured Amp plays a file at the levels it has, and the session holds the file.
+#[test]
+fn a_captured_amp_plays_its_file_until_undone_and_after_a_save() {
+    let mut e = engine_with("captured_amp", 200.0);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Loud.nam");
+    std::fs::write(&file, amp_file(2.0)).unwrap();
+    std::fs::write(dir.path().join("Broken.nam"), "{}").unwrap();
+    let before = peak(&e);
+    run(&mut e, "mix.insert_params", json!({"params": {"output": -12.0}})).unwrap();
+    assert_eq!(peak(&e), before, "without a file the track passes unchanged");
+
+    let loaded = run(&mut e, "mix.load_plugin_preset", json!({"path": file})).unwrap();
+    assert_eq!(loaded["preset"], "Loud");
+    let played = peak(&e);
+    assert!(played < 0.7 * before && played > 0.3 * before, "{before} before, {played} through the amp, turned down");
+
+    let why = run(&mut e, "mix.load_plugin_preset", json!({"path": dir.path().join("Broken.nam")})).unwrap_err();
+    assert!(why.contains("can't be played"), "{why}");
+    assert_eq!(peak(&e), played, "the amp plays on");
+
+    let saved = dir.path().join("song.scraft");
+    e.execute("session.save_as", &json!({"path": saved})).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let mut again = Engine::default();
+    again.execute("session.open", &json!({"path": saved})).unwrap();
+    // The amp alone: the tone was never a file.
+    let insert = |e: &Engine| e.session().tracks[0].mixer.inserts[0].clone();
+    assert!(insert(&again).is_some_and(|i| i.state.is_some()) && insert(&again) == insert(&e));
+
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(peak(&e), before);
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(peak(&e), played);
+}
