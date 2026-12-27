@@ -273,6 +273,10 @@ pub enum ParamAdmission {
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
 /// of at most the channel count given to `prepare`; extra channels are left untouched.
 /// Instruments replace the buffer contents with their output.
+///
+/// The mixer runs a built-in plugin in several short `process` calls where its automation moves,
+/// after one `set_transport` and one set of note events for the whole block: a built-in
+/// instrument keeps the events past `frames` for the calls after it.
 pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
@@ -289,6 +293,9 @@ pub trait Plugin: Send {
     fn resume(&mut self) {
         self.reset();
     }
+    /// Takes in the edits passed on by [`PluginEditor::pass_on`] when no block is asked for (stopped),
+    /// so a state read then has them. Realtime-safe.
+    fn flush_edits(&mut self) {}
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
@@ -317,6 +324,11 @@ pub trait Plugin: Send {
     /// Processing latency in samples (for delay compensation).
     fn latency(&self) -> usize {
         0
+    }
+    /// The parameters that change [`Plugin::latency`]. Under automation the mixer moves them only
+    /// between blocks, where delay compensation can follow.
+    fn latency_params(&self) -> &'static [&'static str] {
+        &[]
     }
     /// Main-thread time between blocks, for hosted plugins: runs the callbacks the plugin asked
     /// for, restarts it when it asked to, reads its latency again (some plugins only know it
@@ -429,6 +441,9 @@ pub trait PluginEditor: Send {
     /// Tells the editor that a parameter changed elsewhere (generic editor, automation), so the
     /// GUI shows it. Values are in SoundCraft units.
     fn set_param(&mut self, _id: &str, _value: f32) {}
+    /// Passes an edit [`PluginEditor::idle`] reported on to the processing instance, for one the
+    /// session doesn't store. Only for a plugin whose window tells nobody but the host (VST3).
+    fn pass_on(&mut self, _id: &str, _value: f32) {}
     /// Whether [`Self::set_param`] reaches what the editor shows. An editor that only shows the
     /// processing instance's values (CLAP) can't be told a value from here.
     fn shows_host_values(&self) -> bool {
@@ -466,7 +481,7 @@ pub trait PluginEditor: Send {
         None
     }
     /// Whether this handle can open a window. Handles without one (an Audio Unit without a Cocoa
-    /// view, a CLAP plugin without a GUI) return false so the UI does not offer an editor button.
+    /// view, a CLAP plugin without a GUI, a VST3 plugin without a controller) return false so the UI does not offer an editor button.
     fn has_window(&self) -> bool {
         true
     }
@@ -570,6 +585,24 @@ pub fn midi_to_hz(note: f64) -> f64 {
 #[cfg(test)]
 mod trait_default_tests {
     use super::*;
+
+    /// One left out would slip out of delay compensation inside a block.
+    #[test]
+    fn built_ins_name_every_parameter_that_changes_their_latency() {
+        for info in plugins() {
+            for param in info.params {
+                let mut p = create(info.id).unwrap();
+                p.prepare(48_000.0, 512, 2);
+                let mut latency = |v| {
+                    p.set_param(param.id, v);
+                    p.process(&mut vec![vec![0.0; 512]; 2], 512);
+                    p.latency()
+                };
+                let changes = latency(param.min) != latency(param.max);
+                assert_eq!(changes, p.latency_params().contains(&param.id), "{} {}", info.id, param.id);
+            }
+        }
+    }
 
     #[test]
     fn built_ins_have_no_state_or_editor() {

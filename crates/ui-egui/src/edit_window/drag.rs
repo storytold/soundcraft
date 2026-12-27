@@ -1,10 +1,8 @@
-use super::automation::{automation_id, dragged_value, lane_range, plugin_range};
+use super::automation::{auto_value, automation_id, dragged_value, lane_range};
 use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
-use super::{
-    Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
-};
+use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -147,7 +145,16 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if super::folder_block::drive(app, ctx, &s, tl, released.or(p)) {
         return;
     }
-    if released.is_some() || !ctx.input(|i| i.pointer.any_down()) {
+    let held = ctx.input(|i| i.pointer.any_down());
+    // A Pencil stroke is only a preview until a real release. Escape, even
+    // alongside that release, and losing the gesture without a release discard it.
+    if matches!(app.gesture, Some(Gesture::Pencil { .. })) && (crate::framework::take_escape(ctx) || released.is_none() && !held) {
+        app.gesture = None;
+        ctx.stop_dragging();
+        ctx.request_repaint();
+        return;
+    }
+    if released.is_some() || !held {
         // The pointer may have moved in the same input as the release: before it, and on after it.
         let p = released.or(p);
         // A move, or an Alt press or let-go, in the same input as the release still decides the
@@ -292,21 +299,17 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
         }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(t) = s.track(*track)
-                && let Some(param) = soundcraft_model::parse_auto_param(&t.view)
+                && let Some(param) = super::automation::shown_automation(t)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
                 let lane = lane_rect(&s, t, rect(*row), tl);
-                let (lo, hi, _) = param.range();
-                let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
-                    (-60.0, 12.0)
-                } else if matches!(param, AutoParam::Plugin { .. }) {
-                    plugin_range(t, &param)
-                } else {
-                    (lo, hi)
-                };
-                let k = ((lane.max.y - 4.0 - p.y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
-                if points.last().is_none_or(|(a, _)| (at - a).abs() as f64 > s.edit.zoom.samples_per_px * 3.0) {
-                    points.push((at, lo + (hi - lo) * k));
+                let at = at.min(soundcraft_time::MAX_POSITION - 1);
+                let value = auto_value(lane, lane_range(t, &param), p.y);
+                // Preserve vertical motion and close pointer samples; a horizontal
+                // distance threshold discards the latest point when drawing slowly.
+                if points.last().is_none_or(|&(a, v)| a != at || v != value) {
+                    points.push((at, value));
+                    ctx.request_repaint();
                 }
             }
         }
@@ -387,7 +390,7 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::TrimEnd { clip, to, .. }) => trim_clip(app, clip, to, false),
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
         Some(Gesture::Pencil { track, points }) => {
-            if let Some(param) = s.track(track).and_then(|t| soundcraft_model::parse_auto_param(&t.view)) {
+            if let Some(param) = s.track(track).and_then(super::automation::shown_automation) {
                 write_stroke(app, track, &automation_id(&param), &points);
             }
         }
@@ -411,7 +414,16 @@ pub(super) fn stroke_curve(points: &[(Samples, f32)]) -> BTreeMap<Samples, f32> 
     let mut last = None;
     for &(at, value) in points {
         let from = last.replace(at).unwrap_or(at);
-        curve.retain(|t, _| *t <= from.min(at) || *t >= from.max(at));
+        // Monotone samples usually cross no earlier points. Look only in the
+        // traversed interval rather than rescanning the accumulated curve on
+        // each sample (the held Pencil also needs this function each frame).
+        if from != at {
+            use std::ops::Bound::Excluded;
+            let overwritten: Vec<_> = curve.range((Excluded(from.min(at)), Excluded(from.max(at)))).map(|(&t, _)| t).collect();
+            for t in overwritten {
+                curve.remove(&t);
+            }
+        }
         curve.insert(at, value);
     }
     curve
@@ -452,6 +464,8 @@ pub(super) fn trim_drag_snap(s: &Session, clip: ClipId, at: Samples, start: bool
 #[derive(Debug)]
 pub(super) struct DragPlan {
     pub(super) dest: Option<Vec<(TrackId, TrackId)>>,
+    /// Why there is no `dest` when a track is too narrow for one of the clips.
+    refusal: Option<String>,
     pub(super) groups: Vec<(TrackId, Samples, Vec<Samples>)>,
     /// The Shuffle slots for a copy, which leaves the clips (and so their slots) in place.
     copy_groups: Vec<(TrackId, Samples, Vec<Samples>)>,
@@ -580,6 +594,8 @@ fn build_plan(s: &Session, clips: &[ClipId], group_companions: bool, (from, to):
     let clips = horizontal_move_clips(s, clips, group_companions, from, to);
     let clips = clips.as_ref();
     let dest = if to == from { Some(Vec::new()) } else { ops::destinations(s, clips, from, to) };
+    let refusal = dest.as_ref().and_then(|dest| ops::move_refusal(s, clips, dest));
+    let dest = dest.filter(|_| refusal.is_none());
     let slots = |lifted: &[ClipId]| match &dest {
         Some(d) if s.edit.edit_mode == EditMode::Shuffle => {
             ops::shuffle_groups(s, clips, d).into_iter().map(|(t, first)| (t, first, ops::shuffle_slots(s, t, lifted))).collect()
@@ -596,7 +612,7 @@ fn build_plan(s: &Session, clips: &[ClipId], group_companions: bool, (from, to):
     let first = moving.iter().map(|c| c.start).min();
     let anchor = grabbed.as_ref().filter(|c| Some(c.start) != first && !matches!(s.edit.edit_mode, EditMode::Shuffle | EditMode::Spot)).map(|c| c.id);
     let time = (s.edit.edit_mode != EditMode::Shuffle).then(|| LandingTime::new(s, &moving, anchor, dest.as_deref().unwrap_or_default()));
-    DragPlan { dest, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed, anchor, time }
+    DragPlan { dest, refusal, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed, anchor, time }
 }
 
 impl DragPlan {
@@ -708,8 +724,8 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
     let Some(dest) = &plan.dest else {
         // A track the clips can't land on: say so in the command's own words, so it reads (and
         // is translated) the same as when the command refuses it.
-        let why = crate::localization::error_text("the clips can't land there: past the last track, or on a track that can't hold them");
-        refuse_drop(app, why);
+        let why = plan.refusal.as_deref().unwrap_or("the clips can't land there: past the last track, or on a track that can't hold them");
+        refuse_drop(app, crate::localization::error_text(why));
         return;
     };
     let ids = plan.clips.iter().copied().collect();

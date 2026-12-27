@@ -14,14 +14,15 @@ mod files;
 mod input;
 mod midi;
 mod playback;
+pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::SignalWatch;
+pub(crate) use audio::{LowLatency, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::LinkEchoes;
+pub(crate) use plugins::{HistoryMove, LinkEchoes, PluginTurn};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -59,7 +60,10 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
+            low_latency_said: None,
             stop_note: Vec::new(),
+            lost_refusal: None,
+            stall: None,
             output_wait_said: false,
             audio_problem: None,
             presses_after_panels: Vec::new(),
@@ -90,6 +94,7 @@ impl SoundApp {
             fallback_take_dir: None,
             autosaver: None,
             autosaved_rev: 0,
+            recovered_by_command: false,
             leftovers: Vec::new(),
             plugin_crash_notices: Vec::new(),
             open_after_crash_notice: Vec::new(),
@@ -124,6 +129,7 @@ impl SoundApp {
             song_start_warning_doc: None,
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
+            mix_find: mix_window::MixFind::default(),
             synthetic: Vec::new(),
             synthetic_batch: None,
             synthetic_pointer_active: false,
@@ -201,11 +207,17 @@ impl SoundApp {
             replaced_states: Default::default(),
             editor_states_unread: Vec::new(),
             linked_echoes: LinkEchoes::default(),
+            history_moves: Vec::new(),
+            plugin_turn: None,
+            instrument_panel_step: None,
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
+            watched_plugins: std::collections::BTreeMap::new(),
             export_edits: Vec::new(),
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            resent_params: Vec::new(),
             #[cfg(test)]
             live_generation_fixture: None,
             editor_instrument_params: Vec::new(),
@@ -396,6 +408,7 @@ impl SoundApp {
         crate::plugin_browser::follow_scan(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
+        self.watch_plugin_windows();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
@@ -460,11 +473,20 @@ impl SoundApp {
         if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
+        self.say_low_latency_monitoring();
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.
         let editors = self.player.as_ref().is_some_and(Player::any_editor_open);
-        ctx.request_repaint_after_secs(if editors { 0.03 } else { 1.0 });
+        // A covered window gets no other frames, and a playing plugin may change its latency.
+        let plugins_play = self.is_playing() && self.player.as_ref().is_some_and(Player::has_hosted_plugins);
+        ctx.request_repaint_after_secs(if editors {
+            0.03
+        } else if plugins_play {
+            0.1
+        } else {
+            1.0
+        });
         crate::control::drain_screenshots(self, ctx);
         if crate::control::screenshots_need_paint(self) {
             // An admitted capture that has not reached a UI pass needs an explicit hidden paint;
@@ -573,7 +595,10 @@ impl SoundApp {
         }
         // Input preparation: remember this pass's real pointer/keyboard state, which `logic` (run
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
-        self.pointer_down = ctx.input(|i| i.pointer.any_down());
+        let was_down = std::mem::replace(&mut self.pointer_down, ctx.input(|i| i.pointer.any_down()));
+        if self.pointer_down && !was_down {
+            self.end_plugin_turn();
+        }
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
         if self.end_step_at_new_gesture(&ctx) {
             self.wants_keyboard = false;

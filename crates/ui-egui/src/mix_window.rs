@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -12,6 +12,7 @@ use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 pub(crate) mod drop_notice;
+mod find;
 mod insert_drag;
 mod instrument_drag;
 mod modifiers;
@@ -23,6 +24,7 @@ mod send_drag;
 mod sends;
 mod slots;
 
+pub(crate) use find::{MixFind, command as find_command, heading as find_heading};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
@@ -89,6 +91,10 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             if !held {
                 crate::shortcuts::handle(app, ui.ctx());
             }
+        }
+        // As the main window does for a press of its own, which it sees also when Mix is shown inside it.
+        if ui.ctx().viewport_id() == id && ui.input(|i| i.pointer.any_pressed()) {
+            app.end_plugin_turn();
         }
         show(app, ui);
         // Read here, while egui is in this window: its focus is kept per window.
@@ -258,12 +264,12 @@ fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
     chain
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each folder's own strip
+/// Draw the horizontal Mix window strips for visible non-video tracks, or those of them it keeps, with a frame round each folder's own strip
 /// and its members (a closed or empty folder's frame holds only its strip), scroll one requested strip into view and open New Tracks when the space past the last strip is
 /// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
+    let ids = find::update(app, ui.ctx());
     let s = app.engine.session();
-    let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
     let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
     let folders: Vec<bool> = ids.iter().map(|id| s.track(*id).is_some_and(Track::is_folder)).collect();
     // A cyclic chain is cut at 64 links by `enclosing_folders`, so a hostile file can't make this unbounded. A
@@ -1179,12 +1185,12 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(9.0), t.text_dim);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(am_r));
         let mode = track.mixer.automation_mode;
-        let col = if mode == soundcraft_model::AutomationMode::Read {
-            t.auto_read
+        let colors = if mode == soundcraft_model::AutomationMode::Read {
+            [t.auto_read; 2]
         } else if mode == soundcraft_model::AutomationMode::Off {
-            t.text_dim
+            [t.text_dim; 2]
         } else {
-            t.auto_write
+            [t.auto_write, t.auto_write_hover]
         };
         let full_label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
         let label = if mode == soundcraft_model::AutomationMode::TouchLatch {
@@ -1194,12 +1200,12 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         } else {
             &full_label
         };
-        let resp = selector_box_named(
+        let resp = selector_box_hovering(
             &mut c,
             am_r.width(),
             am_r.height(),
             label,
-            col,
+            colors,
             SelectorLabels { name: &crate::localized_format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
         );
         egui::Popup::menu(&resp).show(|ui| {
@@ -1686,12 +1692,19 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         ui.painter().rect_stroke(nr, CornerRadius::same(2), Stroke::new(FOCUS_RING_W, ring), StrokeKind::Inside);
     }
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
+        // Shift adds only strips on screen, not ones Find or Spill left out between them.
+        let shown = find::shown(app.engine.session(), &app.mix_find);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| shown.contains(&t.id));
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
-    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    nresp.context_menu(|ui| {
+        find::spill_item(app, ui, id);
+        let session = app.engine.session();
+        let selected = find::in_reach(session, &app.mix_find, session.edit.selected_tracks.clone());
+        crate::edit_window::track_context_menu_among(app, ui, id, nresp.id, &selected);
+    });
     // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
     crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));

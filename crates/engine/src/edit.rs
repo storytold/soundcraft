@@ -6,7 +6,9 @@
 //! mode also ripples later clips.
 
 use soundcraft_midi::Sequence;
-use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, Track, TrackId};
+use soundcraft_model::{
+    AutoParam, AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, SourceId, Track, TrackId, TrackKind,
+};
 use soundcraft_time::{MAX_POSITION, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -2387,15 +2389,61 @@ pub fn destinations(s: &Session, ids: &[ClipId], from: TrackId, to: TrackId) -> 
         .collect()
 }
 
+/// How many channels an audio file has: as loaded, which is what plays, or as the session notes it
+/// while the file is missing.
+fn source_channels(s: &Session, id: SourceId) -> usize {
+    let loaded = s.pool.get(id).map_or(0, |a| a.buffer.channels.len());
+    if loaded > 0 { loaded } else { s.source(id).map_or(0, |x| usize::from(x.channels)) }
+}
+
+/// Why audio `name` with this many channels would not all play on track `t`, which plays one of them
+/// per channel of its own. None when it would.
+fn too_narrow(name: &str, channels: usize, t: &Track) -> Option<String> {
+    let width = t.channels();
+    (width < channels).then(|| format!("{name}: {channels} channels on the {width}-channel track {} — not all of them would play", t.name))
+}
+
+/// Why audio file `source` can't be placed on track `to`; None when it can.
+pub fn source_refusal(s: &Session, source: SourceId, to: TrackId) -> Option<String> {
+    let Some(t) = s.track(to).filter(|t| t.kind == TrackKind::Audio) else { return Some("audio files go on audio tracks".into()) };
+    too_narrow(&s.source(source)?.name, source_channels(s, source), t)
+}
+
+/// Why clips `ids` can't go where `dest` sends their tracks (see [`destinations`]): one of them would
+/// play fewer of its channels there than it does now. None when they all can. A clip that already is
+/// on a track too narrow for it can go to one as wide, and a locked clip stays, so it doesn't count.
+pub fn move_refusal(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Option<String> {
+    let ids: HashSet<ClipId> = ids.iter().copied().collect();
+    dest.iter().find_map(|(from, to)| {
+        let (from, to) = (s.track(*from)?, s.track(*to)?);
+        if to.channels() >= from.channels() {
+            return None;
+        }
+        let mut moving = from.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c));
+        moving.find_map(|c| too_narrow(&c.name, source_channels(s, c.source()?), to))
+    })
+}
+
 /// Where clips `ids` go when moved to the nearest shown track above, or `down`, that can hold them
-/// all (see [`destinations`]); None when there is none.
-pub fn next_destinations(s: &Session, ids: &[ClipId], down: bool) -> Option<Vec<(TrackId, TrackId)>> {
-    let (from, _) = s.find_clip(*ids.first()?)?;
-    let at = s.track_index(from)?;
+/// all (see [`destinations`] and [`move_refusal`]), or why there is none.
+pub fn next_destinations(s: &Session, ids: &[ClipId], down: bool) -> Result<Vec<(TrackId, TrackId)>, String> {
+    let none = "no track that way can hold the clips";
+    let (from, _) = ids.first().and_then(|id| s.find_clip(*id)).ok_or(none)?;
+    let at = s.track_index(from).ok_or(none)?;
     // With a hidden source track, `destinations` counts hidden rows too, so check every target.
     let all_shown = |dest: &Vec<(TrackId, TrackId)>| dest.iter().all(|(_, d)| s.track(*d).is_some_and(|d| shown(s, d)));
-    let to = |t: &Track| destinations(s, ids, from, t.id).filter(all_shown);
-    if down { s.tracks.iter().skip(at + 1).find_map(to) } else { s.tracks.iter().take(at).rev().find_map(to) }
+    let mut nearest_refusal = None;
+    let to = |t: &Track| {
+        let dest = destinations(s, ids, from, t.id).filter(all_shown)?;
+        let refusal = move_refusal(s, ids, &dest);
+        if refusal.is_none() {
+            return Some(dest);
+        }
+        nearest_refusal = nearest_refusal.take().or(refusal);
+        None
+    };
+    let dest = if down { s.tracks.iter().skip(at + 1).find_map(to) } else { s.tracks.iter().take(at).rev().find_map(to) };
+    dest.ok_or_else(|| nearest_refusal.unwrap_or_else(|| none.into()))
 }
 
 /// The track that clips on `t` land on under a [`destinations`] map.

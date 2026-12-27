@@ -458,6 +458,29 @@ fn stems_of_a_song_and_tracks_with_long_names_are_written() {
     assert!(names[..3].iter().all(|n| n.contains(" - 声声声")) && names[3].ends_with(" - Kick.wav"), "{names:?}");
 }
 
+/// Two songs whose long names only differ near the end can be delivered to one folder: neither takes the other's stems,
+/// and bouncing a song again replaces its own.
+#[test]
+fn songs_with_long_names_alike_at_the_start_keep_their_own_stems() {
+    let vocal = "声".repeat(60);
+    for (start, track) in [("歌".repeat(60), vocal.as_str()), ("a long song ".repeat(12), "Vocal")] {
+        let dir = scratch("bounce-stems-two-long-songs");
+        let bounce = |song: &str, tracks: &[&str]| {
+            let mut e = louder_and_louder(tracks);
+            e.session_mut().name = format!("{start}{song}");
+            bounce_stems(&e, &dir.to_string_lossy(), Range::new(0, 480), &EncodeOptions::default()).unwrap()
+        };
+        let first = bounce("一", &[track]);
+        let before = peak(&first[0]);
+        let second = bounce("二", &["Kick", track]);
+        let (after, files) = (peak(&first[0]), std::fs::read_dir(&dir).unwrap().count());
+        let again = bounce("一", &[track]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, before, "the first song's stem is still its own: {first:?} {second:?}");
+        assert_eq!((files, again), (3, first));
+    }
+}
+
 #[test]
 fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     let e = soundcraft_engine::demo::demo_engine();
@@ -1561,28 +1584,46 @@ fn stems_hold_what_comes_through_several_returns_in_a_row() {
 fn stems_leave_out_a_return_that_nothing_reaches() {
     use serde_json::json;
     use soundcraft_model::AutoParam;
-    /// Whether the tone of "Second" is in the stems of "Vox" and "Bass".
-    fn tone_in_stems(change: impl Fn(&mut soundcraft_model::Track)) -> Vec<bool> {
+    /// Whether the tone of "Second" is in the stems of "Vox" and "Bass" after `change` to the track `on`: "First", or
+    /// "Group", the VCA Master it is a member of.
+    fn tone_in_stems(on: &str, change: impl Fn(&mut soundcraft_model::Track)) -> Vec<bool> {
         let mut e = two_returns_in_a_row("aux", true);
+        let group = e.session_mut().add_track(soundcraft_model::TrackKind::Vca, soundcraft_model::ChannelFormat::Mono, Some("Group"));
         let stems = |e: &soundcraft_engine::Engine| -> Vec<_> {
             let dir = tempfile::tempdir().unwrap();
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let files = bounce_stems(e, &dir.path().to_string_lossy(), Range::new(0, 2_000), &opts).unwrap();
             files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1.channels).collect()
         };
-        change(e.session_mut().tracks.iter_mut().find(|t| t.name == "First").unwrap());
+        e.session_mut().tracks.iter_mut().find(|t| t.name == "First").unwrap().mixer.vca = Some(group.0);
+        change(e.session_mut().tracks.iter_mut().find(|t| t.name == on).unwrap());
         let without = stems(&e);
         e.execute("mix.insert", &json!({"track": "Second", "slot": 0, "plugin": "signal_generator"})).unwrap();
         stems(&e).iter().zip(&without).map(|(with, without)| with != without).collect()
     }
     let send_muted = |t: &mut soundcraft_model::Track| t.mixer.sends[0].as_mut().unwrap().mute = true;
-    assert_eq!(tone_in_stems(send_muted), [false, false], "a muted send");
-    assert_eq!(tone_in_stems(|t| t.mixer.mute = true), [false, false], "a muted return");
-    let opened_later = |t: &mut soundcraft_model::Track| {
-        send_muted(t);
-        t.lane_mut(&AutoParam::SendMute(0)).set_point(0, 1.0);
-        t.lane_mut(&AutoParam::SendMute(0)).set_point(1_000, 0.0);
+    assert_eq!(tone_in_stems("First", send_muted), [false, false], "a muted send");
+    assert_eq!(tone_in_stems("First", |t| t.mixer.mute = true), [false, false], "a muted return");
+    let send = AutoParam::SendMute(0);
+    for (on, param, switch_muted) in
+        [("First", &send, false), ("First", &send, true), ("First", &AutoParam::Mute, false), ("Group", &AutoParam::Mute, false)]
+    {
+        let mute = |t: &mut soundcraft_model::Track| {
+            t.mixer.sends[0].iter_mut().for_each(|send| send.mute = switch_muted);
+            t.lane_mut(param).set_point(0, 1.0);
+        };
+        let opened_later = |t: &mut soundcraft_model::Track| {
+            mute(t);
+            t.lane_mut(param).set_point(1_000, 0.0);
+        };
+        let case = format!("{param:?} of {on}, send switch muted {switch_muted}");
+        assert_eq!(tone_in_stems(on, mute), [false, false], "{case}: muted all through");
+        assert_eq!(tone_in_stems(on, opened_later), [true, true], "{case}: opened later");
+    }
+    let pre_fader = |t: &mut soundcraft_model::Track| {
+        t.mixer.sends[0].as_mut().unwrap().pre_fader = true;
+        t.lane_mut(&AutoParam::Mute).set_point(0, 1.0);
     };
-    assert_eq!(tone_in_stems(opened_later), [true, true], "a send that automation opens");
-    assert_eq!(tone_in_stems(|_| {}), [true, true], "an open send");
+    assert_eq!(tone_in_stems("First", pre_fader), [true, true], "a pre-fader send of a muted return");
+    assert_eq!(tone_in_stems("First", |_| {}), [true, true], "an open send");
 }

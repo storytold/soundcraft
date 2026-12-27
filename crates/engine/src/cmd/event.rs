@@ -458,7 +458,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    midi_op_in_clip(e, p, false, |notes, _| f(notes))
+    midi_op_in_clip(e, p, false, |seq, _| f(&mut seq.notes))
 }
 
 /// Where a clip is on the timeline, and the real-time delay its track plays it with, in ticks.
@@ -477,7 +477,7 @@ impl ClipPlace {
 /// [`midi_op`] for an operation that also needs to know where the clip plays. With `louder_last` (Quantize), notes that
 /// only come together through the operation go in the order of the velocity heard at their old places, the louder
 /// last; without it every note keeps its place in the clip's list, as after any other edit.
-fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnMut(&mut [soundcraft_midi::Note], ClipPlace)) -> Result<Value> {
+fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnMut(&mut soundcraft_midi::Sequence, ClipPlace)) -> Result<Value> {
     let mut ids = clip_ids_param(e, p);
     // Each clip once: a clip the selection names twice would otherwise get the operation twice.
     let mut seen = std::collections::HashSet::new();
@@ -491,7 +491,7 @@ fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnM
             && let ClipContent::Midi { sequence } = &mut c.content
         {
             let was: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.pitch)).collect();
-            f(&mut sequence.notes, place);
+            f(sequence, place);
             let new_of = if louder_last { super::midi::sort_moved(sequence, &was) } else { super::midi::sort_tracked(sequence) };
             maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
@@ -550,7 +550,11 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
     let mut stayed = 0;
-    let mut reply = midi_op_in_clip(e, p, true, |notes, clip| stayed += quantize_in_clip(notes, clip, &tempo, sr, &opts))?;
+    let mut reply = midi_op_in_clip(e, p, true, |seq, clip| {
+        let before = seq.notes.clone();
+        stayed += quantize_in_clip(&mut seq.notes, clip, &tempo, sr, &opts);
+        super::midi::pressure_follows(&mut seq.ctrls, &before, &seq.notes, false);
+    })?;
     if stayed > 0 {
         reply["left_in_place"] = json!(stayed);
     }

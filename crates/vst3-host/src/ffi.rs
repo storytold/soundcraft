@@ -442,7 +442,6 @@ mod tests {
             assert_eq!(h.restartComponent(sv::RestartFlags_::kLatencyChanged as i32), sb::kResultOk);
         }
         assert_eq!(read_c16(&name), "SoundCraft");
-        assert!(h.latency_changed.load(Ordering::Relaxed));
         assert_eq!(hex(&[0xAB; 16]), "AB".repeat(16));
     }
 

@@ -103,6 +103,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.mix_find", "Find Mix Strips", "", None),
+    ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
@@ -195,6 +197,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.scroll_to",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
@@ -939,6 +942,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if id == "event.meter" {
+        let s = app.engine.session();
+        let tick = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate);
+        let meter = s.tempo.meter_at_tick(tick);
+        app.ops.time_op = "change meter".into();
+        app.ops.meter_num = meter.numerator;
+        app.ops.meter_den = meter.denominator;
+        app.ui.show_time_ops = true;
+        return;
+    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
@@ -1081,6 +1094,20 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
+}
+
+/// Asks the Edit and Mix windows to bring `track` into view. A window only takes a request it has a row or strip
+/// for: a track it can't show (a hidden one, one in a closed folder, a video track in the Mix) must not replace the
+/// request that window still has waiting.
+fn request_scroll_into_view(app: &mut SoundApp, track: TrackId) {
+    let s = app.engine.session();
+    let (edit, mix) = s.track(track).map_or((false, false), |t| (s.track_shown(t), crate::mix_window::in_mix(s, t)));
+    if edit {
+        app.edit_scroll_into_view = Some(track);
+    }
+    if mix {
+        app.mix_scroll_into_view = Some(track);
+    }
 }
 
 /// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset is in range.
@@ -1385,10 +1412,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             {
                 return Some(Err(e.to_string()));
             }
-            app.edit_scroll_into_view = Some(track);
-            app.mix_scroll_into_view = Some(track);
+            request_scroll_into_view(app, track);
             json!({"track": track.0})
         }
+        "view.mix_find" | "view.mix_spill" => return Some(crate::mix_window::find_command(app, id, p)),
         "ui.new_tracks_dialog" => {
             return Some(Err("ui.new_tracks_dialog opens a dialog from the menu only; call track.new with parameters".into()));
         }

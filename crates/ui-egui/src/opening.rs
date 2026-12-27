@@ -475,6 +475,8 @@ mod tests {
         assert!(app.run("session.save", json!({"path": saved.song(), "replace": true})).is_err());
         app.remote_request = false;
         assert!(app.run("session.new", json!({})).is_err(), "another session replaced the one being opened");
+        let recover = app.run("session.recovery.open", json!({"dir": "/nowhere"})).unwrap_err();
+        assert!(recover.contains("being opened"), "recovered work took its place: {recover}");
         tx.send(saved.read()).unwrap();
         step(&mut app);
         assert!(!app.opening.busy());

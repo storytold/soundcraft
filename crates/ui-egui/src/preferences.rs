@@ -1234,7 +1234,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 let mut selected = 0usize;
                 ui.indent(id, |ui| {
                     for (value_index, value) in values.iter().enumerate() {
-                        ui.radio_value(&mut selected, value_index, crate::localization::text(value));
+                        crate::widgets::radio_value(ui, &mut selected, value_index, crate::localization::text(value));
                     }
                 });
             })

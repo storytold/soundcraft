@@ -1318,7 +1318,7 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
     let resp = ui.menu_button(crate::localized_format!("Grid: {value}", value = shown), |ui| {
         for v in NoteValue::ALL {
             let on = current.is_some_and(|(c, _, _)| c == v);
-            if ui.radio(on, note_value_name(v)).clicked() {
+            if crate::widgets::radio(ui, on, note_value_name(v)).clicked() {
                 pick = Some(id(v, dotted, triplet));
             }
         }

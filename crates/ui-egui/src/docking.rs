@@ -511,7 +511,12 @@ pub(crate) fn in_front(app: &crate::SoundApp, panel: Panel) -> bool {
     if sync(&mut workspace, app, edit, None).is_err() {
         return false;
     }
-    let layout = workspace.layout();
+    shows(workspace.layout(), panel)
+}
+
+/// Whether `panel` is drawn in `layout`: open and not behind another tab, or the active tab of a group in a collapsed
+/// column, which the layout calls open and shows in a flyout.
+fn shows(layout: &Layout<Panel>, panel: Panel) -> bool {
     match layout.panel_state(&panel) {
         PanelState::Front => true,
         PanelState::Open => {
@@ -560,6 +565,10 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
         // Revealed, not only activated: a column collapsed to icons opens too.
         checked(workspace, |next| next.apply(Action::reveal(Panel::PluginSlot), false, permissions).map(drop))?;
     }
+    // Its heading says what the Mix window is narrowed to.
+    if !edit && app.mix_find.reveal && workspace.layout().panel_state(&Panel::Tracks) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::reveal(Panel::Tracks), false, permissions).map(drop))?;
+    }
     // Opened on request (the menu, Full browser, the Browser's Plugin Manager button) while a tab behind another: brought to the front.
     if app.plugin_manager.reveal && workspace.layout().panel_state(&Panel::Plugins) == PanelState::Open {
         checked(workspace, |next| next.apply(Action::reveal(Panel::Plugins), false, permissions).map(drop))?;
@@ -581,6 +590,17 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
 fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bool, here: Option<egui::ViewportId>) {
     let layout = workspace.layout();
     app.ui.show_tracks_list = layout.contains(&Panel::Tracks);
+    // `sync` has opened a panel asked for by now, so one that isn't there was closed since.
+    app.mix_find.reveal &= app.ui.show_tracks_list;
+    if !edit {
+        app.mix_find.out_of_sight = layout.panel_state(&Panel::Tracks) != PanelState::Front;
+    }
+    // A picker that isn't drawn can't have the keyboard: the mark its last draw left must not hold Escape back.
+    let other = layout_shown(app, !edit).then(|| if edit { app.ui.mix_docking.layout() } else { app.ui.docking.layout() });
+    let in_front = |p: Panel| shows(layout, p) || other.is_some_and(|l| shows(l, p));
+    let (browser, slot) = (in_front(Panel::PluginBrowser), in_front(Panel::PluginSlot));
+    app.plugin_browser.line_focused &= browser;
+    app.plugin_slot.item_focused &= slot;
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
     // A plugin window put back by docking reads the marks again, as opening it from the menu does.

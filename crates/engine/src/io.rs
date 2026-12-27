@@ -33,6 +33,7 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+pub(crate) use import::RenderFolder;
 use import::soundtrack_name;
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, frames_on_disk, import_audio_bytes,
@@ -61,7 +62,8 @@ pub use render::{
     render_clip_gain, render_limit, sanitize_name,
 };
 pub(crate) use render::{
-    missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio, with_ending,
+    add_rendered, begin_rendered, end_rendered, missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins,
+    report_missing_audio, with_ending,
 };
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
@@ -310,21 +312,29 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
 /// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
 /// entries, is an error rather than a shorter list.
 pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    Ok(folder_contents(folder)?.0)
+}
+
+/// [`folder_files`], and the folders directly in `folder`. Links are neither.
+pub(crate) fn folder_contents(folder: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     crate::file_access::check_read(folder).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((files, folders)),
         Err(e) => return Err(err(e)),
     };
-    let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(err)?;
-        if entry.file_type().map_err(err)?.is_file() {
+        let kind = entry.file_type().map_err(err)?;
+        if kind.is_file() {
             files.push(entry.path());
+        } else if kind.is_dir() {
+            folders.push(entry.path());
         }
     }
-    Ok(files)
+    Ok((files, folders))
 }
 
 /// A search of folders for files: what it left out, and how many more entries it may look at.
@@ -2354,6 +2364,8 @@ fn write_session_at(
     check_replaceable(&p)?;
     let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
     let audio_dir = dir.join("Audio Files");
+    // Takes and long renders are stored absolute, whichever way the session's own path is given.
+    let full_audio_dir = std::path::absolute(&audio_dir).unwrap_or_else(|_| audio_dir.clone());
     let mut s = session.clone();
     let from = s.folder.clone();
     let same_dir = from.as_deref().is_some_and(|f| same_path(f, &dir));
@@ -2401,7 +2413,8 @@ fn write_session_at(
         if exists_rel && !src.unsaved && !shared {
             continue;
         }
-        let in_folder = Path::new(&src.path).strip_prefix(&audio_dir).ok().and_then(Path::to_str).map(str::to_string);
+        let at = Path::new(&src.path);
+        let in_folder = at.strip_prefix(&audio_dir).or_else(|_| at.strip_prefix(&full_audio_dir)).ok().and_then(Path::to_str).map(str::to_string);
         if let Some(f) = in_folder.filter(|_| !src.unsaved && file_found(&src.path)) {
             src.path = format!("Audio Files/{f}");
             continue;
@@ -2489,8 +2502,9 @@ fn write_session_at(
             store_wav(&audio_dir, stem, &bytes, &named, &mut made).map(Ok)
         };
         let stored = store().inspect_err(|_| {
-            // With the session's whole folder away, its files come back with it.
-            if crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
+            // With the session's whole folder away, its files come back with it. The empty folder of a bare
+            // file name is the working folder, which is there.
+            if !dir.as_os_str().is_empty() && crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
                 return;
             }
             // Its own file went away while the session was open, so for now only memory has this audio.
@@ -4550,6 +4564,13 @@ pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     (0..8).map(move |n| name_beside(&file, &format!(".{pid}-{n}.part")))
 }
 
+/// "~" and 16 digits that tell a name cut short from others that start the same: FNV-1a over all of its bytes, so the
+/// same in every run.
+fn name_mark(name: &[u8]) -> String {
+    let number = name.iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    format!("~{number:016x}")
+}
+
 /// `file`'s name with `ending` added, for a file kept beside it. A name too long to take the
 /// ending is cut short and told apart by a number made from the whole name, so a file whose name
 /// is near the longest a file system allows can still be written. The number is the same in every
@@ -4576,9 +4597,7 @@ fn name_beside(file: &Path, ending: &str) -> PathBuf {
                 Some(text) if whole => fold_case(text).into(),
                 _ => name.to_os_string(),
             };
-            // FNV-1a over the name's bytes.
-            let number = spelled.as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
-            let mark = format!("~{number:016x}");
+            let mark = name_mark(spelled.as_encoded_bytes());
             let name = name.to_string_lossy();
             let mut end = room.saturating_sub(mark.len()).min(name.len());
             while !name.is_char_boundary(end) {

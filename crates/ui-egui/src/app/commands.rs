@@ -60,6 +60,15 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, how many seams Heal Separation healed
+    /// and how many it skipped.
+    fn announce_heal(&mut self, v: &Value) {
+        if let (Some(healed), Some(skipped)) = (v["healed"].as_u64(), v["skipped"].as_array()) {
+            let count = skipped.len();
+            self.ui.say(crate::localized_format!("Healed: {healed}. Skipped: {count}.", healed = healed, count = count));
+        }
+    }
+
     /// A punch still in its tail belongs to this document: it is placed before a save, a bounce or
     /// an export, which then hold it, before an edit, which then comes after it, and before the document is replaced (`replacing`; the
     /// control channel comes here with no `ask_to_save`), so it is neither dropped nor put into the
@@ -216,6 +225,30 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, that Write, Trim or Glide to Current left
+    /// lanes alone: it would otherwise look like it worked, or like nothing happened.
+    fn explain_skipped_lanes(&mut self, result: &Value) {
+        let n = result["skipped"].as_u64().unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        self.ui.status = if n == 1 {
+            crate::localization::text("1 plugin automation lane skipped: the session holds no current value for it").into()
+        } else {
+            crate::localized_format!("{n} plugin automation lanes skipped: the session holds no current value for them", n = n)
+        };
+        self.ui.announce_status();
+    }
+
+    /// After command `id` succeeded, say on the status line what its result alone doesn't show.
+    fn explain_result(&mut self, id: &str, result: &Value) {
+        match id {
+            "automation.write_to_current" | "automation.write_to_all" => self.explain_skipped_lanes(result),
+            c if c.starts_with("edit.automation_trim") || c.starts_with("edit.automation_glide") => self.explain_skipped_lanes(result),
+            _ => {}
+        }
+    }
+
     /// Say on the status line, and through its live region, how many of the tracks have no such send. When all have one,
     /// the line is cleared if it still shows how an earlier copy went; any other message stays.
     fn announce_copy_to_send(&mut self, result: &Value) {
@@ -235,17 +268,19 @@ impl SoundApp {
         self.copy_to_send_status = Some(self.ui.status.clone());
     }
 
-    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the autosave of a session it replaced (`replacing`;
-    /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
-    /// still waits in its plan.
-    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
+    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the
+    /// autosave of a session it replaced (`replacing`; kept when `keep`), or of one a save made
+    /// unneeded, unless a take Stop couldn't read still waits in its plan.
+    fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
         // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
         if matches!(id, "session.save" | "session.save_as") {
             self.editor_states_unread.clear();
         }
         if replacing {
-            self.release_autosave(keep_take);
+            self.recovered_by_command = false;
+            self.release_autosave(keep);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
+            self.recovered_by_command = false;
             self.release_autosave(false);
         }
     }
@@ -408,10 +443,12 @@ impl SoundApp {
             return result;
         }
         self.add_timeline_width(id, &mut params);
-        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
+        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
+            && bounce::refuses_session_switch(self)
+        {
             return Err(self.ui.status.clone());
         }
-        if let Some(r) = menus::run_ui_command(self, id, &params) {
+        if let Some(r) = self.run_recovery(id, &params).or_else(|| menus::run_ui_command(self, id, &params)) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
             }
@@ -428,6 +465,7 @@ impl SoundApp {
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
+            self.take_waiting_edits();
             // Undo can remove a track and a later one take its id: a MIDI Track Offset still being dragged is the
             // old track's.
             self.ops.forget_offset_drag();
@@ -453,6 +491,7 @@ impl SoundApp {
         // The plan of a take still waiting to be placed: it goes with the open session, so it stays when that one does.
         let waiting_take = replacing.then(|| self.take_plan.clone()).flatten();
         let (keep_take, take_note) = replacing.then(|| self.preserve_unplaced_take()).transpose()?.unwrap_or_default();
+        let keep_recovered = replacing && self.keep_recovered();
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -500,6 +539,7 @@ impl SoundApp {
                     && v[result] == true
                 {
                     self.queue_restored_send_pre_fader(&before);
+                    self.show_restored_params(&before);
                     self.announce_restored_group_suspension(&before);
                     crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
@@ -534,7 +574,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
-                self.release_autosave_after(id, replacing, keep_take);
+                self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
                 if id == "app.quit" {
                     self.request_quit();
@@ -548,6 +588,7 @@ impl SoundApp {
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
                 }
+                self.answer_direct_monitoring(id, &mut v);
                 if id == "file.import_midi" && v["tempo_map_changed"] == true {
                     // #1702: say so when the file's tempo or meter replaced the session's, on the status
                     // line and through its live region, so a screen reader hears it too.
@@ -555,6 +596,11 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    // Undo and Redo roll the id counter back too: a track made afterwards can take the id of one that went
+                    // while a window not on screen still had a scroll request for it.
+                    let s = self.engine.session();
+                    self.edit_scroll_into_view = self.edit_scroll_into_view.filter(|t| s.track(*t).is_some());
+                    self.mix_scroll_into_view = self.mix_scroll_into_view.filter(|t| s.track(*t).is_some());
                 }
                 bounce::explain_what_is_missing(self, &v);
                 // Any other edit (or a replaced document) makes the next Undo something else.
@@ -565,25 +611,31 @@ impl SoundApp {
                     "edit.trim_block" => self.announce_block_trim(&v),
                     "mix.insert" => self.show_insert_section(&mut v),
                     "edit.paste" => self.announce_paste(&v),
+                    "edit.heal" => self.announce_heal(&v),
                     "track.playlist_promote" => self.announce_promotion(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "track.scroll_to" => {
+                        self.run("view.scroll_into_view", serde_json::json!({"track": v["track"], "reveal": true}))?;
+                    }
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
+                    "track.merge_to_stereo" => self.report_merge(&v),
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "event.move_song_start" => self.report_song_start(&v),
                     "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
                     "track.split_into_mono" => self.report_split(&v),
                     "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
-                    _ => {}
+                    _ => self.explain_result(id, &v),
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.mix_find.follow(self.engine.session());
                 Ok(v)
             }
             Err(e) => {
@@ -642,6 +694,35 @@ impl SoundApp {
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
+    }
+
+    /// Says what Merge into Stereo couldn't take over from the two mono tracks, which can change how they sound.
+    fn report_merge(&mut self, v: &Value) {
+        let text = crate::localization::text;
+        let names = v["started_fresh"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|what| match what {
+            "level" => text("level"),
+            "pan" => text("pan"),
+            "mute" => text("mute"),
+            "solo" => text("solo"),
+            "polarity" => text("polarity"),
+            "trim" => text("trim"),
+            "vca" => text("VCA"),
+            "sends" => text("sends"),
+            "send_pan" => text("send pan automation"),
+            "automation" => text("automation mode"),
+            "inactive" => text("inactive state"),
+            _ => text("timebase"),
+        });
+        let fresh = names.collect::<Vec<_>>().join(", ");
+        let plugins = v["plugins_left_out"].as_u64().unwrap_or(0) > 0;
+        self.ui.say(match (fresh.is_empty(), plugins) {
+            (true, false) => return,
+            (true, true) => text("Merged into stereo without the plug-ins, which stay on the mono tracks").to_string(),
+            (false, false) => crate::localized_format!("Merged into stereo. Not kept: {settings}", settings = fresh),
+            (false, true) => {
+                crate::localized_format!("Merged into stereo without the plug-ins. Not kept: {settings}", settings = fresh)
+            }
+        });
     }
 
     /// Says which way Record Safe was switched, in place of the hint a refused click may have left.

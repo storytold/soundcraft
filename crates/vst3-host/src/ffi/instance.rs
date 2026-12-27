@@ -118,7 +118,7 @@ impl Instance {
         self.editor.has_controller().then(|| Arc::clone(&self.editor))
     }
 
-    /// The same link, for state handles.
+    /// The same link, also without an edit controller: for state handles and the latency.
     pub fn state_link(&self) -> Arc<EditorLink> {
         Arc::clone(&self.editor)
     }
@@ -223,6 +223,27 @@ impl Instance {
             .collect()
     }
 
+    /// Every parameter some MIDI controller drives on any of the 16 channels (`IMidiMapping`),
+    /// sorted and deduplicated. JUCE reports these as stand-in parameters: a change to one is
+    /// turned into a MIDI message, not stored state. Main thread only.
+    pub fn midi_mapped_ids(&self) -> Vec<u32> {
+        let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else { return Vec::new() };
+        let mut ids = Vec::new();
+        for channel in 0..16i16 {
+            for n in 0..=PITCH_BEND {
+                let mut id: sv::ParamID = 0;
+                let n = i16::try_from(n).unwrap_or(0);
+                // SAFETY: valid mapping interface on the main thread; `id` is a local.
+                if ok(unsafe { m.getMidiControllerAssignment(0, channel, n, &mut id) }) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     pub fn value_text(&self, id: u32, normalized: f64) -> Option<String> {
         // The edit controller is shared with the editor and is main-thread only.
         self.editor.value_text(id, normalized)
@@ -232,9 +253,17 @@ impl Instance {
         self.editor.value_from_text(id, text)
     }
 
+    /// The latency the plugin last gave. Any thread; asks it nothing.
     pub fn latency(&self) -> u32 {
+        self.host.latency.load(Ordering::Relaxed)
+    }
+
+    /// Asks the plugin for its latency: for the owner, outside realtime playback (there, the
+    /// editor handle asks on the main thread).
+    pub fn refresh_latency(&self) {
         // SAFETY: valid processor.
-        self.processor().map_or(0, |p| unsafe { p.getLatencySamples() })
+        let samples = self.processor().map_or(0, |p| unsafe { p.getLatencySamples() });
+        self.host.latency.store(samples, Ordering::Relaxed);
     }
 
     pub fn tail(&self) -> u32 {
@@ -405,12 +434,14 @@ impl Instance {
         #[allow(clippy::unnecessary_cast)]
         let flags = (sv::ProcessContext_::StatesAndFlags_::kTempoValid | sv::ProcessContext_::StatesAndFlags_::kTimeSigValid) as u32;
         self.context.state = flags;
-        self.host.latency_changed.store(false, Ordering::Relaxed);
+        self.refresh_latency();
+        self.editor.set_processor(self.processor.clone());
         Ok(layout)
     }
 
     /// `setProcessing(false)` + `setActive(false)` when needed.
     pub fn shutdown(&mut self) {
+        self.editor.set_processor(None);
         if self.processing {
             if let Some(p) = self.processor() {
                 // SAFETY: valid processor in the processing state.
@@ -455,6 +486,8 @@ impl Instance {
             return Err(Vst3Error::Process("not active".into()));
         }
         let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
+        // The handles leave the plugin alone until it is active again.
+        self.editor.set_processor(None);
         let was_processing = self.processing;
         if was_processing {
             // SAFETY: valid processor in the processing state.
@@ -474,6 +507,8 @@ impl Instance {
             unsafe { p.setProcessing(1) };
             self.processing = true;
         }
+        self.refresh_latency();
+        self.editor.set_processor(Some(p));
         Ok(())
     }
 
