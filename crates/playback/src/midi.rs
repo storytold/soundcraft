@@ -163,6 +163,9 @@ pub struct MidiFeed {
     /// Device threads write one at a time. Holds the ports ([`midi_port_bit`]) whose loss from
     /// a full queue is not written into the queue yet.
     writers: Mutex<u64>,
+    /// Ports ([`midi_port_bit`]) whose connections are not heard, whether or not they are closed yet
+    /// ([`Self::shut_off`]).
+    shut: AtomicU64,
     recorded: Ring,
     /// When the feed was made. Not on the web: there is no MIDI input there, and no clock in std.
     #[cfg(not(target_arch = "wasm32"))]
@@ -213,6 +216,7 @@ impl Default for MidiFeed {
             ports: Arc::new(MidiPorts::default()),
             incoming: Ring::new(INCOMING),
             writers: Mutex::new(0),
+            shut: AtomicU64::new(0),
             recorded: Ring::new(RECORDED),
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
@@ -305,7 +309,8 @@ impl MidiFeed {
             let mut owed = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
             // Shut off under the same lock that `close_port` holds: a message is either in the
             // queue before the port's loss is marked, or it is discarded here.
-            if open.is_some_and(|o| !o.load(Ordering::Acquire)) {
+            let shut = || self.shut.load(Ordering::Acquire) & midi_port_bit(port) != 0;
+            if open.is_some_and(|o| !o.load(Ordering::Acquire) || shut()) {
                 return;
             }
             let now = self.now();
@@ -346,6 +351,13 @@ impl MidiFeed {
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         open.store(false, Ordering::Release);
         self.port_lost(port);
+    }
+
+    /// From now on nothing from the connections of these ports ([`midi_port_bit`]) gets into the queue,
+    /// and from all others it does.
+    fn shut_off(&self, ports: u64) {
+        let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shut.store(ports, Ordering::Release);
     }
 
     /// Events of `port` did not (or will not) reach the audio thread: it releases what the port
@@ -641,6 +653,8 @@ pub struct MidiInputs {
     service: backend::Service,
     /// A given list of port names stands in for the system's (see [`MidiInputs::with_port_names`]).
     stand_in: Option<Vec<String>>,
+    /// Every connection is to be closed and opened again, and no scan has answered since.
+    reconnecting: bool,
     /// The ports of the last scan that answered, which the next one that answers is compared with
     /// for [`MidiInputs::take_news`]: a failed scan lists none, and must not hide a device that went
     /// away during it.
@@ -662,6 +676,7 @@ impl MidiInputs {
             service: backend::Service::default(),
             stand_in: None,
             followed: Vec::new(),
+            reconnecting: false,
             missing: Vec::new(),
             news: PortNews::default(),
         };
@@ -682,6 +697,7 @@ impl MidiInputs {
             service: backend::Service::default(),
             stand_in: Some(names),
             followed: Vec::new(),
+            reconnecting: false,
             missing: Vec::new(),
             news: PortNews::default(),
         };
@@ -731,8 +747,28 @@ impl MidiInputs {
         self.scan(false)
     }
 
+    /// Stops listening to the ports switched off, and to all of them while `reconnecting`. The
+    /// connections are closed by the next scan, which may have to wait for the system's MIDI.
+    fn shut_off(&mut self) {
+        // The ports past the last index share its bit, so one of those is heard until it is closed.
+        let off = |name: &String| Some(self.feed.ports().assign(name)).filter(|p| lost_bit(*p) < 63).map_or(0, midi_port_bit);
+        let shut = if self.reconnecting { u64::MAX } else { self.disabled.iter().map(off).fold(0, |all, bit| all | bit) };
+        self.feed.shut_off(shut);
+        for p in &mut self.ports {
+            p.enabled = !self.disabled.contains(&p.name);
+            // What it holds has no release coming.
+            if p.open && (self.reconnecting || !p.enabled) {
+                self.feed.port_lost(self.feed.ports().assign(&p.name));
+            }
+            p.open &= p.enabled;
+        }
+    }
+
     /// [`MidiInputs::rescan`]; `afresh` closes every connection first.
     fn scan(&mut self, afresh: bool) -> bool {
+        let before = self.ports.clone();
+        self.reconnecting |= afresh;
+        self.shut_off();
         let found = match &self.stand_in {
             Some(names) => Ok(names
                 .iter()
@@ -745,17 +781,21 @@ impl MidiInputs {
                 .collect()),
             None => match self.service.ask(&self.disabled, afresh, &self.feed) {
                 Some(found) => found,
-                // Nothing is known to have changed: the ports stay as they were.
+                // Nothing else is known to have changed: the ports stay as they were.
                 None => {
                     if self.error.as_deref() != Some(NO_ANSWER) {
                         log::warn!("MIDI input: {NO_ANSWER}");
                         self.error = Some(NO_ANSWER.to_string());
                     }
-                    return false;
+                    self.feed.set_connected(self.ports.iter().filter(|p| p.open).count());
+                    return before != self.ports;
                 }
             },
         };
-        let before = std::mem::take(&mut self.ports);
+        self.ports.clear();
+        if std::mem::take(&mut self.reconnecting) {
+            self.shut_off();
+        }
         self.take_scan(before, found)
     }
 
@@ -824,11 +864,6 @@ impl MidiInputs {
 
     /// Close every connection and open them again (after a device was replugged in place).
     pub fn reconnect(&mut self) {
-        // What is held now has no release coming. Each connection says so once more as it is shut
-        // off, so that no note-on can slip in between; then they are opened again.
-        for p in self.ports.iter().filter(|p| p.open) {
-            self.feed.port_lost(self.feed.ports().assign(&p.name));
-        }
         self.scan(true);
     }
 }
@@ -1303,6 +1338,51 @@ mod tests {
         assert_eq!((open, m.error()), (vec![("Keys", true), ("Pad", false)], None));
     }
 
+    /// A port that is switched off, or reconnected, is not heard from then on, also while the system's
+    /// MIDI doesn't answer and its old connection is still there.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_port_is_shut_off_before_the_midi_system_answers() {
+        let (let_go, held) = channel::<()>();
+        let worker = Worker::start(Duration::from_millis(20), move || {
+            move |scan: Scan| {
+                let _ = held.recv();
+                let enabled = scan.disabled.is_empty();
+                Ok(vec![MidiPort { name: "Keys".to_string(), enabled, open: enabled }])
+            }
+        });
+        let mut m = MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]);
+        m.stand_in = None;
+        m.service = backend::Service(Some(worker.unwrap()));
+        let feed = Arc::clone(m.feed());
+        let keys = feed.ports().assign("Keys");
+        // The connection, which nobody closes here.
+        let open = AtomicBool::new(true);
+        let heard = || {
+            let before = feed.activity().0;
+            feed.receive_while_open(&open, keys, &[0x90, 60, 100]);
+            feed.activity().0 != before
+        };
+        assert!(heard());
+        feed.take_lost();
+        m.set_enabled("Keys", false);
+        assert_eq!(m.error(), Some(NO_ANSWER));
+        assert!(!heard(), "switched off");
+        assert_ne!(feed.take_lost() & midi_port_bit(keys), 0, "what it held is let go of");
+        assert_eq!(m.ports().iter().map(|p| (p.enabled, p.open)).collect::<Vec<_>>(), [(false, false)]);
+        m.set_enabled("Keys", true);
+        assert!(heard(), "on again");
+        m.reconnect();
+        assert!(!heard(), "the old connection is not heard while the ports are opened again");
+        drop(let_go);
+        let start = Instant::now();
+        while m.error().is_some() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+            m.rescan();
+        }
+        assert!(heard(), "{:?}", m.error());
+    }
+
     #[test]
     fn port_names_lose_addresses_and_repeated_client_names() {
         for (raw, want) in [
@@ -1513,6 +1593,13 @@ mod tests {
         const LOOK_FOR: &str = "SOUNDCRAFT_TEST_LOOK_FOR_MIDI";
         if let Ok(name) = std::env::var(LOOK_FOR) {
             let mut inputs = MidiInputs::open(Vec::new());
+            let start = Instant::now();
+            // The device is to come after a scan that has answered.
+            while inputs.error() == Some(NO_ANSWER) && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+                inputs.rescan();
+            }
+            assert_eq!(inputs.error(), None);
             println!("\nlooking");
             let start = Instant::now();
             while !inputs.ports().iter().any(|p| p.name.contains(&name)) {
