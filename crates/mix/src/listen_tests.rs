@@ -560,3 +560,20 @@ fn with_delay_compensation_off_a_bypassed_master_insert_holds_nothing_back() {
     assert_eq!(peak_at(&main[0]), 3000, "the bypassed insert delays the main mix by nothing");
     assert_eq!(peak_at(&physical[2]), 3000);
 }
+
+/// An output path fits a device while it is at most [`MAX_CHANNELS`] wide and ends within the
+/// device's channels, up to [`MAX_HARDWARE_CHANNELS`]: at each limit it fits, one past it does not.
+#[test]
+fn an_output_path_fits_up_to_the_width_and_device_limits() {
+    let path = |first: u16, format: ChannelFormat| OutputPath { name: "P".into(), first_channel: first, format };
+    // 16 channels wide fits a 16-channel device, not a 15-channel one; a wider format never fits.
+    assert!(output_path_fits(&path(0, ChannelFormat::Atmos916), 16));
+    assert!(!output_path_fits(&path(0, ChannelFormat::Atmos916), 15));
+    assert!(ChannelFormat::Ambisonics(4).channels() > MAX_CHANNELS);
+    assert!(!output_path_fits(&path(0, ChannelFormat::Ambisonics(4)), MAX_HARDWARE_CHANNELS));
+    // Ending on device channel 1024 fits; one past does not, however many the device has.
+    let last = (MAX_HARDWARE_CHANNELS - 2) as u16;
+    assert!(output_path_fits(&path(last, ChannelFormat::Stereo), MAX_HARDWARE_CHANNELS));
+    assert!(!output_path_fits(&path(last + 1, ChannelFormat::Stereo), 4 * MAX_HARDWARE_CHANNELS));
+    assert!(output_path_fits(&path(last, ChannelFormat::Stereo), 4 * MAX_HARDWARE_CHANNELS));
+}
