@@ -198,9 +198,10 @@ impl WebShell {
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
-                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|_| {
+                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|placed| {
                     e.push_undo(localization::text("Import Audio"), before);
-                    localized_format!("Imported {name}", name = name)
+                    // What the import could not do, as the desktop app says it.
+                    placed["warning"].as_str().map_or_else(|| localized_format!("Imported {name}", name = name), localization::error_text)
                 })
             }
             Purpose::Midi => {
