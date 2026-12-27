@@ -397,7 +397,12 @@ impl SoundApp {
 
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_following(id, params, true)
+        let revision = self.engine.revision;
+        let result = self.run_following(id, params, true);
+        if revision != self.engine.revision {
+            self.audio_health_report = None;
+        }
+        result
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
