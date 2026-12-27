@@ -697,8 +697,18 @@ pub struct SoundApp {
     /// last saved it (see `recent`).
     recent_seen: Option<String>,
     recent_changed: bool,
-    /// When the recent sessions were last checked for existence, which list, and the result.
-    recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
+    /// When the recent sessions were last checked for existence (or no thread could be started to check), which list, and
+    /// each path's answer, if it has one that still counts.
+    recent_checked: Option<(web_time::Instant, Vec<String>, Vec<Option<bool>>)>,
+    /// The check still running on its own thread; it sends the list it looked for and the result.
+    recent_checking: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<bool>)>>,
+    /// Sessions opened or saved since the running check began: what it says of them is out of date.
+    recent_opened_since: Vec<String>,
+    /// Where the running check repaints when it answers: the context and viewport of the latest caller that gave one,
+    /// so a check a menu bar started still wakes the window that waits on it.
+    recent_repaint: std::sync::Arc<std::sync::Mutex<Option<(egui::Context, egui::ViewportId)>>>,
+    /// The last frame that showed the empty session's hint, to announce it when it comes up.
+    start_hint_frame: Option<u64>,
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
@@ -730,6 +740,8 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// What the status line last said about Low Latency Monitoring, while that still holds.
+    low_latency_said: Option<app::LowLatency>,
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
     /// words that say it), for the status of a stop the app makes on its own.
     stop_note: Vec<(String, String)>,
@@ -1086,6 +1098,8 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    /// The stems bounce that [`Self::bounce`] renders one stem of.
+    pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     /// The session being read in the background, to open next.

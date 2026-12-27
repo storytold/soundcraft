@@ -53,6 +53,9 @@ A request that gets no reply in time (90 s with `--control`, 60 s on the agents 
 `timeout`. `timeout: not run` means the request was still waiting for the app: it was dropped, will not run later, and is safe to
 send again. Any other `timeout` means it had started and may still apply, so inspect the session before sending it again.
 
+`file.bounce_stems` renders over many frames behind the bounce progress window and is answered when its last file is written.
+Requests behind it wait. If it is cancelled or fails, the stems already written stay.
+
 ### Signing in
 
 Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
@@ -146,6 +149,8 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
 A save (`session.save`, `session.save_as`, `session.save_copy`, `session.save_template`) asks every hosted plugin for its current settings first. When one can't give them, the file is written with the settings the session last had for it, and the reply names it in `unread_plugins` (`[{plugin, track}]`) with a sentence in `warning`; the status line says the same.
 
 A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`sample`) and the impulse response of the IR Reverb in each insert slot (`insert_samples`, one entry per slot, `null` where there is none) it keeps the name, the length, the channel count and a fingerprint of the samples; `file` has the same for the audio file at its own rate, where that is known, so that a session at another rate finds it too. `track.load_preset` looks for that audio among the sources of the open session, whatever their names or ids. What it doesn't find is left out: the plugin loads with its settings, `missing_samples` has the names, and `warning` says what to load again. An older preset without these entries has only the source ids of the session that saved it, which are never used: the plugin loads without that audio, with `unverified_sample: true`.
+
+In the window, `options.low_latency_monitoring` also answers with `direct_monitoring`: whether the audio interface, and not SoundCraft, plays the monitored inputs now. It is `false` when no input is open, and when the input and the output aren't known to be one interface.
 
 The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4, 8, 16, 32 or 64, including whole-number JSON values such as `4.0`. The command rejects unsupported denominators and non-boolean `dotted` values before changing any setting. For example, `{"note_value":4,"dotted":true}` selects a dotted-quarter click, giving two clicks per 6/8 bar. Omit `note_value` to keep the stored denominator or pass `null` to restore the meter-denominator click. The separate `dotted` flag remains stored and is used when an explicit note value is selected again. When a session contains an unsupported stored denominator, readback reports `null` to match the meter-based playback fallback.
 
