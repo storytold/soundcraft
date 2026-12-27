@@ -1096,11 +1096,15 @@ fn slot_rows(height: f32) -> usize {
 
 /// A track's inserts as one scrolling list over its `cols` insert columns, `r`: as many rows as the track is tall, but
 /// no more than the columns need together to show every slot, or on tracks too short for three rows, rows of five
-/// squares.
+/// squares, again no more than the columns need.
 pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
     let t = Tokens::current();
     ui.painter().rect_filled(r, 0.0, t.slot_well);
-    let rows = slot_rows(r.height()).min(soundcraft_model::INSERT_SLOTS.div_ceil(cols.max(1)));
+    // What the height allows decides between cells and squares; the cap on the rows comes after.
+    let fit = slot_rows(r.height());
+    let short = fit < 3;
+    let per_row = if short { 5 } else { 1 };
+    let rows = fit.min(soundcraft_model::INSERT_SLOTS.div_ceil(cols.max(1) * per_row).max(1));
     if rows == 0 {
         return;
     }
@@ -1111,7 +1115,6 @@ pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track
         Rect::from_min_size(min, vec2(10.0, 15.0))
     };
     let cells = |col: isize, row: isize| Rect::from_min_size(at(col, row), vec2(w - 8.0, 15.0));
-    let short = rows < 3;
     let area = r.with_max_y((r.min.y + rows as f32 * 18.0).min(r.max.y));
     let bar = Rect::from_min_max(pos2(r.max.x - 2.5, area.min.y), pos2(r.max.x - 0.5, area.max.y));
     let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar };
