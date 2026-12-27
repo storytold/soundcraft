@@ -538,6 +538,25 @@ fn maximizer_true_peak_keeps_the_gain_of_a_waiting_peak_when_switched() {
     }
 }
 
+/// Sound that came in with True Peak on keeps its ceiling between the samples when that is switched off
+/// while it waits: also a peak not found yet, and one the gain is still coming down for.
+#[test]
+fn maximizer_true_peak_holds_for_waiting_sound_when_switched_off() {
+    for wait in 0..80 {
+        let mut p = prepared("maximizer");
+        p.set_param("ceiling", -1.0);
+        p.set_param("true_peak", 1.0);
+        p.reset();
+        let mut x = vec![0.0; 100 + wait];
+        x[98..100].fill(db_to_gain(-1.0));
+        let mut out = run(p.as_mut(), &[x]).remove(0);
+        p.set_param("true_peak", 0.0);
+        out.extend(run(p.as_mut(), &[vec![0.0; 200]]).remove(0));
+        let peak = gain_to_db(peak_between_samples(&padded(&out)));
+        assert!(peak <= -0.9, "switched off {wait} samples after the peak: {peak} dBTP");
+    }
+}
+
 /// Switched during playback, the limiter goes on from the gain it had.
 #[test]
 fn maximizer_true_peak_switches_without_a_jump() {

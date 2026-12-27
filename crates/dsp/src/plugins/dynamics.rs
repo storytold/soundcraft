@@ -575,7 +575,7 @@ impl PeakFinder {
 /// or a lossy encoder makes it. Such a peak is known only [`PEAK_TAPS`] / 2 samples later, so the
 /// average is shorter: the gain is down in time without more latency, and stays down over every
 /// sample the peak was worked out from. Switched during playback, the gain goes over from one average
-/// to the other. Sound that is on its way through the lookahead then is limited as when it came in.
+/// to the other. Switched off, that waits until the sound that came in before is out ([`Self::due`]).
 pub struct Maximizer {
     p: Params,
     sr: f32,
@@ -586,6 +586,8 @@ pub struct Maximizer {
     short: f32,
     finder: PeakFinder,
     true_peak: bool,
+    /// Samples until the last sound that came in with `true_peak` on is out.
+    due: usize,
     delay: Vec<DelayLine>,
     win: Vec<(u64, f32)>,
     win_head: usize,
@@ -619,6 +621,7 @@ impl Maximizer {
             short: 0.0,
             finder: PeakFinder::new(1),
             true_peak: false,
+            due: 0,
             delay: Vec::new(),
             win: vec![(0, 1.0)],
             win_head: 0,
@@ -646,7 +649,7 @@ impl Maximizer {
         self.ceiling.snap();
         self.rel = time_coef(self.p.v(2), self.sr);
         self.true_peak = self.p.on(3);
-        if self.true_peak && ceiling != old && old > 0.0 {
+        if (self.true_peak || self.due > 0) && ceiling != old && old > 0.0 {
             self.move_ceiling(ceiling / old);
         }
     }
@@ -737,6 +740,7 @@ impl Plugin for Maximizer {
         self.smooth.iter_mut().for_each(|v| *v = 1.0);
         (self.sum, self.short_sum) = (self.la as f64, self.avg as f64);
         self.short = f32::from(u8::from(self.true_peak));
+        self.due = 0;
         self.held = 1.0;
         self.idx = 0;
         self.drive.snap();
@@ -748,19 +752,22 @@ impl Plugin for Maximizer {
         let ch = self.delay.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let (la, avg) = (self.la.max(1), self.avg.max(1));
-        // Gone over before the first sound that came in after a switch goes out.
-        let (to_short, over) = (f32::from(u8::from(self.true_peak)), 1.0 / avg as f32);
+        // Switched on, gone over before the first sound that came in after that goes out.
+        let over = 1.0 / avg as f32;
         let mut min_gain = 1.0f32;
         for n in 0..frames {
             let drive = self.drive.next();
             let ceil = self.ceiling.next();
+            self.due = if self.true_peak { la } else { self.due.saturating_sub(1) };
+            let between = self.due > 0;
+            let to_short = f32::from(u8::from(between));
             let mut peak = 0.0f32;
             for c in 0..ch {
                 let (Some(buf), Some(d)) = (io.get(c), self.delay.get_mut(c)) else { continue };
                 let x = buf.get(n).copied().filter(|v| v.is_finite()).unwrap_or(0.0) * drive;
                 d.push(x);
                 peak = peak.max(x.abs());
-                if self.true_peak {
+                if between {
                     peak = peak.max(self.finder.peak(d));
                 }
             }
