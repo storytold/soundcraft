@@ -834,3 +834,40 @@ fn moving_the_path_while_listening_crosses_over() {
     let heard = |c: usize, from: usize| channels[c][from..from + 2000].iter().fold(0.0f32, |m, x| m.max(x.abs())) > 0.1;
     assert!(heard(2, 2000) && heard(4, 6000) && heard(0, 10_000), "heard on Phones, then Far, then the main path");
 }
+
+/// The main path moved onto the AFL path's channels while a solo is heard there: the bus there
+/// plays on with no step or dip, and the main mix it now shares channels with is muted. (The main mix itself is placed on its new channels at
+/// once, as playback always places it.)
+#[test]
+fn the_main_path_moving_under_the_path_crosses_over() {
+    let mut s = phones_session("afl");
+    let tone: Vec<f32> = (0..200_000).map(|i| 0.4 * (i as f32 * 2.0 * std::f32::consts::PI * 50.0 / 48_000.0).sin()).collect();
+    s.pool.insert(SourceId(63), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let id = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(63), 0, 0, 200_000));
+    tr.mixer.solo = true;
+    dc_track(&mut s, 0.25, 0.0);
+    let mut eng = device(4);
+    let mut out = vec![vec![0.0; BLOCK]; 2];
+    let (mut bus, mut main) = (Vec::new(), Vec::new());
+    let mut pos = 0i64;
+    for block in 0..80 {
+        if block == 40 {
+            // The main path onto channels 3-4, where Phones is.
+            s.outputs[0].first_channel = 2;
+        }
+        eng.render(&s, pos, 100, &mut out);
+        pos += 100;
+        bus.extend_from_slice(&eng.hardware_output()[2][..100]);
+        main.extend_from_slice(&out[0][..100]);
+    }
+    let step = bus[2000..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(step < 0.02, "the bus steps by {step}");
+    // Nor does it dip: every half cycle of the tone carries it.
+    let quietest =
+        bus[2000..].chunks(480).filter(|c| c.len() == 480).map(|c| (c.iter().map(|x| x * x).sum::<f32>() / 480.0).sqrt()).fold(f32::MAX, f32::min);
+    assert!(quietest > 0.15, "the bus dips: rms {quietest}");
+    assert!(main.last().is_some_and(|x| x.abs() < 1e-6), "the main mix, now on the path's channels, is muted");
+}

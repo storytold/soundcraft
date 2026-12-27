@@ -1064,9 +1064,14 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    // AFL or PFL with no AFL/PFL path offers to open I/O Setup, as their menu items do.
+    // AFL or PFL with no AFL/PFL path offers to open I/O Setup, as their menu items do; with one,
+    // the switch says so on the status line, as theirs does.
     if wants_afl_pfl_path(app, id, &json!({})) {
         app.dialogs.set(crate::dialogs::Dialog::AflPflPathPrompt);
+        return true;
+    }
+    if matches!(id, "options.solo_mode_afl" | "options.solo_mode_pfl") {
+        crate::panels::io_listen_paths::solo_mode_menu(app, id, json!({}));
         return true;
     }
     // A command that waits for the take is greyed out in its menu; its shortcut has the engine refuse it with the

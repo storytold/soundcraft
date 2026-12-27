@@ -148,17 +148,17 @@ fn sums(t: &Track) -> bool {
 }
 
 /// Where output path `i` puts the bus on a device of `channels` outputs: whether it is the main path,
-/// the device channels it plays on, the ones the main mix plays on, and its format (the main path's
-/// is the main mix's). Another of any of them is another place for the bus.
+/// the device channels it plays on (none when it doesn't fit), and its format (the main path's is the
+/// main mix's). Another of any of them is another place for the bus. The main mix moving on or off
+/// its channels is not: the main mix's mute crosses over then, and the bus plays on.
 fn path_key(s: &Session, i: usize, channels: usize) -> Option<PathKey> {
     let p = s.outputs.get(i)?;
-    let main = main_device_channels(s, channels);
-    let lanes = if i == 0 { Some(main.clone()) } else { super::fitted_channels(p, channels.min(super::MAX_HARDWARE_CHANNELS)) };
-    Some((i == 0, lanes, main, if i == 0 { s.main_format() } else { p.format }))
+    let lanes = if i == 0 { Some(main_device_channels(s, channels)) } else { super::fitted_channels(p, channels.min(super::MAX_HARDWARE_CHANNELS)) };
+    Some((i == 0, lanes, if i == 0 { s.main_format() } else { p.format }))
 }
 
 /// See [`path_key`].
-type PathKey = (bool, Option<Range<usize>>, Range<usize>, ChannelFormat);
+type PathKey = (bool, Option<Range<usize>>, ChannelFormat);
 
 /// Whether `t` plays into nothing: no output (or one to a bus or path the session doesn't have) and
 /// no send. A track that feeds nothing adds nothing to the mix, so AFL and PFL don't hear it.

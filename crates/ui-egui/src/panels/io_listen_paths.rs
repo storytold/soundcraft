@@ -130,9 +130,24 @@ pub(crate) fn level_follow(app: &mut SoundApp, down: bool, released: bool, at: O
 /// Follows the press [`level_press`] began when it was in the native window `ctx` is drawing: the
 /// main window, or the Mix window on its own, whose pointer only its own pass sees.
 pub(crate) fn follow_press(app: &mut SoundApp, ctx: &egui::Context) {
-    if app.level_press.is_some_and(|p| p.viewport == ctx.viewport_id()) {
-        let (down, released, at) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released(), i.pointer.interact_pos()));
+    let here = ctx.viewport_id();
+    let (pressed, down, released, at) =
+        ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_down(), i.pointer.any_released(), i.pointer.interact_pos()));
+    if here != egui::ViewportId::ROOT {
+        // A press in the Mix window on its own that is not a Command-press on Solo is a press
+        // outside the level window, which is in the main window.
+        let own = app.level_press.is_some_and(|p| p.viewport == here && !p.over);
+        if pressed && !own && app.ui.show_listen_level {
+            app.ui.show_listen_level = false;
+            app.listen_level_closed_by_press = true;
+        }
+    }
+    if app.level_press.is_some_and(|p| p.viewport == here) {
         level_follow(app, down, released, at);
+        // Opened by a click there: the keys go to the main window, where its fader is.
+        if released && here != egui::ViewportId::ROOT && app.focus_listen_level {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
     }
 }
 
@@ -537,5 +552,38 @@ mod tests {
         level_follow(&mut app, true, false, Some(at - vec2(0.0, 80.0)));
         assert!(app.level_press.is_none());
         assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl), 0.0, "the level didn't move");
+    }
+
+    /// A press elsewhere in the Mix window on its own closes the level window that one of its Solo
+    /// buttons opened; a window opened from the keyboard isn't placed by an old press.
+    #[test]
+    fn the_mix_window_on_its_own_closes_the_level_and_the_keys_place_none() {
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.ui.mix_separate = true;
+        let ctx = egui::Context::default();
+        let mix = egui::ViewportId::from_hash_of("mix");
+        let at = egui::pos2(50.0, 200.0);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // A click on Solo with Command there opens it and leaves it open.
+        viewport_pass(&ctx, mix, vec![egui::Event::PointerMoved(at), button(at, true)], |ctx| {
+            level_press(&mut app, Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE }, at, mix, false);
+            follow_press(&mut app, ctx);
+        });
+        viewport_pass(&ctx, mix, vec![button(at, false)], |ctx| follow_press(&mut app, ctx));
+        viewport_pass(&ctx, mix, Vec::new(), |ctx| follow_press(&mut app, ctx));
+        assert!(app.ui.show_listen_level, "open after the click");
+        // Any other press in that window closes it.
+        let elsewhere = egui::pos2(300.0, 40.0);
+        viewport_pass(&ctx, mix, vec![egui::Event::PointerMoved(elsewhere), button(elsewhere, true)], |ctx| follow_press(&mut app, ctx));
+        assert!(!app.ui.show_listen_level, "a press elsewhere there closes it");
+        // From the keyboard: not where an earlier press was.
+        app.listen_level_at = Some(at);
+        app.level_press = None;
+        app.listen_level_closed_by_press = false;
+        let track = app.engine.session().tracks[0].id;
+        crate::solo_mute::solo_click(&mut app, track, Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE });
+        assert!(app.ui.show_listen_level && app.listen_level_at.is_none());
     }
 }
