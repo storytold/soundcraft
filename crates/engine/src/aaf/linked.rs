@@ -51,7 +51,7 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
         // another drive) is looked for under the recording's own name instead.
         match crate::io::locator_name_in(named, &dir).filter(|name| !crate::file_access::names_no_file(name)) {
             Some(name) => dir.join(name),
-            None => dir.join(format!("{}.mxf", crate::io::sanitize_name(&media.name))),
+            None => dir.join(crate::io::with_ending(&crate::io::sanitize_name(&media.name), ".mxf")),
         }
     };
     // A file there that is a link to another computer isn't looked up: no hint, so the recording

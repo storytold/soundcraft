@@ -130,9 +130,9 @@ fn master_and_vca_strips_offer_no_trim_reset() {
     for (name, kind) in [("Main", "master"), ("Lead", "vca"), ("Keys", "instrument")] {
         engine.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
     }
-    for name in ["Main", "Lead", "Keys"] {
-        let t = engine.session().tracks.iter().find(|t| t.name == name).unwrap().id;
-        engine.execute("mix.trim", &json!({"tracks": [t.0], "db": -12.0})).unwrap();
+    // As an older session has it saved: `mix.trim` refuses a Master and a VCA.
+    for track in &mut engine.session_mut().tracks {
+        track.mixer.trim_db = -12.0;
     }
     let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.mix", json!({})).unwrap();

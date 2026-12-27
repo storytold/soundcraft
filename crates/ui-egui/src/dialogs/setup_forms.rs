@@ -1,7 +1,9 @@
-//! The setup forms: Session Setup (`Dialog::Session`), Score Setup and New Session, the memory-location dialog and the
-//! rename forms ([`rename_forms`](super::rename_forms)), as craft-ui's shared parameter dialog on the app's dialog host ([`SoundApp::framework_dialogs`]), so the host's clients
-//! see and set their fields (`json_fields`, `set_json_field`). The dialog's values stay in [`Dialog`]: each pass copies
-//! the host's fields back into it, so automation, the tests and the rest of `dialogs` read them as before.
+//! The setup forms: Session Setup (`Dialog::Session`), Score Setup and New Session, the position forms
+//! ([`position_forms`](super::position_forms)), the memory-location dialog and the rename forms
+//! ([`rename_forms`](super::rename_forms)), as craft-ui's shared parameter dialog on the app's dialog host
+//! ([`SoundApp::framework_dialogs`]), so the host's clients see and set their fields (`json_fields`, `set_json_field`).
+//! The dialog's values stay in [`Dialog`]: each pass copies the host's fields back into it, so automation, the tests and
+//! the rest of `dialogs` read them as before.
 
 use super::value_forms::Outcome;
 use super::{Dialog, rename_forms};
@@ -83,7 +85,7 @@ fn template_preview_row(listed: std::sync::Arc<Vec<Value>>) -> Param {
 
 /// The form open on the dialog host: its host id, its command (the key it was opened with) and which of that command's
 /// dialogs it is ([`instance`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Hosted(DialogId, &'static str, u64);
 
 /// Whether the hosted form has closed on the host, set by the form itself the moment a client answers it.
@@ -110,6 +112,7 @@ fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
     match d {
         Dialog::MemoryLocation(l) => l.serial(),
         Dialog::MidiInputFilter { document_epoch, opened, .. } => identity((document_epoch, opened)),
+        Dialog::Position(p) => identity(p.instance()),
         d if rename_forms::handles(d) => identity((rename_forms::instance(d), ids_epoch)),
         _ => 0,
     }
@@ -119,7 +122,12 @@ fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
 pub(super) fn handles(d: &Dialog) -> bool {
     matches!(
         d,
-        Dialog::Session { .. } | Dialog::MidiInputFilter { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_)
+        Dialog::Session { .. }
+            | Dialog::MidiInputFilter { .. }
+            | Dialog::Position(_)
+            | Dialog::ScoreSetup { .. }
+            | Dialog::NewSession { .. }
+            | Dialog::MemoryLocation(_)
     ) || rename_forms::handles(d)
 }
 
@@ -128,6 +136,7 @@ fn command(d: &Dialog) -> &'static str {
     match d {
         Dialog::Session { .. } => "setup.session",
         Dialog::MidiInputFilter { .. } => "setup.midi_input_filter",
+        Dialog::Position(p) => p.command(),
         Dialog::ScoreSetup { .. } => "file.score_setup",
         Dialog::MemoryLocation(l) => l.key(),
         d if rename_forms::handles(d) => rename_forms::command(d),
@@ -208,6 +217,7 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
             ]);
             rows
         }
+        Dialog::Position(p) => p.params(),
         Dialog::MemoryLocation(l) => l.params(),
         d => rename_forms::params(d),
     }
@@ -241,6 +251,7 @@ fn fields(d: &Dialog) -> DialogFields {
             (ERROR, FieldValue::Text(String::new())),
             (ERROR_FOR, FieldValue::Text(String::new())),
         ]),
+        Dialog::Position(p) => p.fields(),
         Dialog::MemoryLocation(l) => l.fields(),
         d => rename_forms::fields(d),
     }
@@ -284,6 +295,7 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
             }
             *demo = fields.bool("demo").unwrap_or(*demo);
         }
+        Dialog::Position(p) => p.store(fields),
         d => rename_forms::store(d, fields),
     }
 }
@@ -308,6 +320,7 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
         Dialog::NewSession { name, sample_rate, demo, .. } => {
             Some(("session.new".into(), json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }})))
         }
+        Dialog::Position(p) => p.action(),
         d => rename_forms::action(d),
     }
 }
@@ -361,9 +374,10 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, can_pick: bool, template
     // Location and rename forms use distinct instances. MIDI Input Filter uses the current document's instance so a
     // close or confirmation addressed to the outgoing document cannot reach the replacement form.
     let form = form.on_close_values(move |_, _, _| closed.store(true, std::sync::atomic::Ordering::Relaxed));
-    // New Session holds its Create too, so a template that can't be used keeps the form open ([`held_create`]).
+    // New Session holds its Create too, so a template that can't be used keeps the form open ([`held_create`]), and a
+    // position form its OK, so a position its command refuses does ([`answer_position`]).
     match d {
-        Dialog::MemoryLocation(_) => form.held_ok().instance(n),
+        Dialog::MemoryLocation(_) | Dialog::Position(_) => form.held_ok().instance(n),
         Dialog::NewSession { .. } => form.held_ok(),
         Dialog::MidiInputFilter { .. } => form.instance(n),
         d if rename_forms::handles(d) => form.instance(n),
@@ -556,6 +570,11 @@ pub(crate) fn release_turned_down(app: &mut SoundApp, ctx: &egui::Context) {
 /// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
 /// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 pub(crate) fn finish(app: &mut SoundApp) {
+    apply_answer(app);
+    forget_refusal(app);
+}
+
+fn apply_answer(app: &mut SoundApp) {
     take_closed(app);
     let Some(Hosted(id, key, n)) = app.dialogs.hosted else { return };
     // The answer is for the form that was shown: a form set in its place since (another one, or the same one opened
@@ -564,11 +583,13 @@ pub(crate) fn finish(app: &mut SoundApp) {
     let answered = |d: &Dialog| handles(d) && command(d) == key && instance(d, ids_epoch) == n;
     if let Some(ok) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok) {
         // New Session's Create runs `session.new` while the form waits ([`held_create`]); the memory-location
-        // dialog's OK is checked against its values ([`answer_held`]).
+        // dialog's OK is checked against its values ([`answer_held`]), a position form's by its command
+        // ([`answer_position`]).
         if key == "session.new" {
             held_create(app, id, &ok.fields);
         } else if app.dialogs.open.as_ref().is_some_and(answered) {
             answer_held(app, id, &ok.fields);
+            answer_position(app, id, &ok.fields);
         }
         return;
     }
@@ -673,13 +694,45 @@ fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     }
 }
 
-/// Closes the hosted setup form once the open dialog is no longer a setup form: it closed, or another took its place.
-pub(super) fn close_stale(app: &mut SoundApp) {
-    if app.dialogs.open.as_ref().is_some_and(handles) {
+/// Answers the OK a position form filed with `fields`: its command runs while the form waits, so a position the command
+/// refuses leaves the form open with what was typed and the reason under it.
+fn answer_position(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
+    let Some(Dialog::Position(p)) = app.dialogs.open.as_mut() else { return };
+    p.store(fields);
+    if let Some((cmd, params)) = p.action()
+        && let Err(e) = super::run_then(app, &cmd, params, false)
+    {
+        if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) {
+            form.answer_ok(Err(crate::mix_window::drop_notice::reason(&e).into()));
+        }
+        // The line under the row is not a live region; the status line is, and not every refusal is on it yet.
+        app.ui.say(crate::localization::error_text(&e));
+        app.dialogs.refused = app.dialogs.hosted.map(|form| (form, app.ui.status.clone()));
         return;
     }
-    if let Some(Hosted(id, ..)) = app.dialogs.hosted.take() {
+    app.dialogs.open = None;
+    app.dialogs.hosted = None;
+    close(app, id);
+}
+
+/// Closes the hosted setup form once the open dialog is no longer a setup form: it closed, or another took its place.
+pub(super) fn close_stale(app: &mut SoundApp) {
+    if !app.dialogs.open.as_ref().is_some_and(handles)
+        && let Some(Hosted(id, ..)) = app.dialogs.hosted.take()
+    {
         close(app, id);
+    }
+    forget_refusal(app);
+}
+
+/// Takes the reason a position form's value was refused off the status line once that form is gone: it closed, or another
+/// dialog took its place. Something else on the status line by then stays.
+fn forget_refusal(app: &mut SoundApp) {
+    let hosted = app.dialogs.hosted;
+    if let Some((_, reason)) = app.dialogs.refused.take_if(|(form, _)| hosted != Some(*form))
+        && app.ui.status == reason
+    {
+        app.ui.status.clear();
     }
 }
 

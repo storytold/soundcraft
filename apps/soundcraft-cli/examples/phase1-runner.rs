@@ -33,6 +33,8 @@ mod typical_session;
 
 /// Playback time left out of the reading: the first blocks create plugins and may read late.
 const WARM_UP: u64 = 5;
+/// How long the app may take to read the session it was started with.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Tracks of the typical project that are not audio tracks: two instruments, the aux and the folder.
 const OTHER_TRACKS: usize = 4;
 
@@ -213,11 +215,15 @@ fn launch(args: &Args, config: &Path, no_audio: bool, session: Option<&Path>) ->
     };
     let remote = Remote::control(&ControlTarget { host: None, port }, Some(token));
     let mut app = App { child, remote };
-    // The app only logs a session it can't read, and starts with an empty one.
-    if let Some(file) = session
-        && app.call("session.inspect", json!({}))?["path"].is_null()
-    {
-        return Err(Fail::Setup(format!("the app did not open {}", file.display())));
+    // The app reads it in the background, with an empty session meanwhile, and only logs one it can't read.
+    if let Some(file) = session {
+        let started = Instant::now();
+        while app.call("session.inspect", json!({}))?["path"].is_null() {
+            if started.elapsed() > OPEN_TIMEOUT {
+                return Err(Fail::Setup(format!("the app did not open {}", file.display())));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     Ok(app)
 }
