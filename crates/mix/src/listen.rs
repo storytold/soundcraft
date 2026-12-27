@@ -252,6 +252,8 @@ pub(crate) struct Listen {
     /// Where the bus played in the last block, and whether that shared the main mix's channels.
     lanes: Option<Range<usize>>,
     overlap: bool,
+    /// Frames left in which a PFL tap may still be fading out, after the mode left PFL.
+    pfl_tail: usize,
     /// The mode left AFL/PFL, or the path went, this many frames ago: the mode and path go on
     /// for the taps to fade out and the main mix to come back through the delay lines.
     leaving: Option<usize>,
@@ -357,6 +359,7 @@ impl Listen {
     /// path, and empty the taps. Offline (no device channels) nothing is listened.
     pub(crate) fn begin(&mut self, s: &Session, frames: usize, device_channels: usize, lfe_hz: f32) {
         self.lfe_hz = lfe_hz;
+        self.pfl_tail = if self.mode() == Some(ListenMode::Pfl) { FADE } else { self.pfl_tail.saturating_sub(frames) };
         for lfe in [&mut self.lfe_wait, &mut self.lfe_now] {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
@@ -423,6 +426,11 @@ impl Listen {
         heard.sort_unstable();
     }
 
+    /// Whether strips keep their pre-fader signal in this block: in PFL, and for a fade after it.
+    pub(crate) fn wants_pre(&self) -> bool {
+        self.mode() == Some(ListenMode::Pfl) || self.pfl_tail > 0
+    }
+
     /// The mode of the block being rendered, if a track can be listened in it.
     pub(crate) fn mode(&self) -> Option<ListenMode> {
         self.mode.filter(|_| self.path.is_some())
@@ -433,12 +441,21 @@ impl Listen {
     pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw) {
         let Some(mode) = self.mode() else {
             strip.listen_gain = 0.0;
+            strip.listen_old = None;
             return;
         };
         let listened = self.leaving.is_none() && !strip.direct_monitor && self.heard.binary_search(&t.id).is_ok();
         let target = if listened { 1.0 } else { 0.0 };
-        let start = strip.listen_gain;
         let frames = blk.frames;
+        // From AFL to PFL or back with the solo held: the tap it was heard by fades out while the
+        // new one fades in, so the fader's level comes or goes without a step.
+        if strip.listen_mode != Some(mode) {
+            if let Some(was) = strip.listen_mode.filter(|_| strip.listen_gain > 0.0) {
+                strip.listen_old = Some((was, strip.listen_gain));
+            }
+            (strip.listen_mode, strip.listen_gain) = (Some(mode), 0.0);
+        }
+        let start = strip.listen_gain;
         strip.listen_gain = ramp_end(start, target, frames);
         let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         // The main mix's mute goes with the taps: those that wait for the aux returns, or not.
@@ -449,11 +466,27 @@ impl Listen {
                 self.any = true;
             }
         }
+        let old = strip.listen_old.take();
+        if let Some((was, gain)) = old {
+            self.add_tap(t, strip, blk, law, was, (gain, 0.0));
+            let left = ramp_end(gain, 0.0, frames);
+            strip.listen_old = (left > 0.0).then_some((was, left));
+        }
         if start == 0.0 && target == 0.0 {
-            // What it held is no longer the audio just before the next solo.
-            strip.listen_align.clear();
+            if old.is_none() {
+                // What it held is no longer the audio just before the next solo.
+                strip.listen_align.clear();
+            }
             return;
         }
+        self.add_tap(t, strip, blk, law, mode, (start, target));
+    }
+
+    /// Adds `t`'s strip tapped as `mode` to the bus, its gain going from `start` towards `target`
+    /// over the block.
+    fn add_tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, mode: ListenMode, (start, target): (f32, f32)) {
+        let frames = blk.frames;
+        let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         let src: &[Vec<f32>] = match mode {
             ListenMode::Afl => &strip.buf,
             // Filled in every block of PFL mode; a block where it is not has nothing to fade.

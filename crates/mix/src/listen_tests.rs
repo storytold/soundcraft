@@ -577,3 +577,23 @@ fn an_output_path_fits_up_to_the_width_and_device_limits() {
     assert!(!output_path_fits(&path(last + 1, ChannelFormat::Stereo), 4 * MAX_HARDWARE_CHANNELS));
     assert!(output_path_fits(&path(last, ChannelFormat::Stereo), 4 * MAX_HARDWARE_CHANNELS));
 }
+
+/// Switching between AFL and PFL with a solo held (it stays soloed, R25) crosses from the one tap to
+/// the other: the fader's level is not a step on the path.
+#[test]
+fn switching_between_afl_and_pfl_with_a_solo_held_crossfades_the_taps() {
+    let mut s = phones_session("pfl");
+    let a = dc_track(&mut s, 0.5, 0.0);
+    let tr = s.track_mut(a).unwrap();
+    (tr.mixer.volume_db, tr.mixer.solo) = (-20.0, true);
+    let mut eng = device(4);
+    let (_, pfl) = render(&mut eng, &s, 0, 4);
+    s.edit.solo_mode = "afl".into();
+    let (_, afl) = render(&mut eng, &s, 4 * BLOCK, 4);
+    s.edit.solo_mode = "pfl".into();
+    let (_, back) = render(&mut eng, &s, 8 * BLOCK, 4);
+    let joined: Vec<f32> = pfl[2].iter().chain(&afl[2]).chain(&back[2]).copied().collect();
+    assert!(settled(&afl[2]) < settled(&pfl[2]) / 5.0, "AFL hears the fader");
+    let step = joined[BLOCK..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(step < 0.36 / 50.0, "a click of {step}");
+}

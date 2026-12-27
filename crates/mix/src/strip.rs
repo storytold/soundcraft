@@ -343,6 +343,9 @@ pub(crate) struct Strip {
     pub(crate) listen_gain: f32,
     /// An aux's alignment of its pre-fader signal on the listen bus (its pre-fader sends go unaligned).
     pub(crate) listen_align: DelayLine,
+    /// The tap `listen_gain` is for, and the one fading out after a switch between AFL and PFL.
+    pub(crate) listen_mode: Option<crate::ListenMode>,
+    pub(crate) listen_old: Option<(crate::ListenMode, f32)>,
 }
 
 /// Most clip notes a strip keeps track of for their note-offs.
@@ -641,6 +644,8 @@ impl Strip {
             failures: PluginFailures::default(),
             listen_gain: 0.0,
             listen_align: DelayLine::default(),
+            listen_mode: None,
+            listen_old: None,
         }
     }
 }

@@ -1033,7 +1033,7 @@ impl MixEngine {
         }
         self.listen.begin(s, frames, self.device_channels, self.lfe_lowpass_hz);
         // PFL taps also while its solos fade out after the mode changed.
-        let pre_tap = listening == Some(ListenMode::Pfl) || self.listen.mode() == Some(ListenMode::Pfl);
+        let pre_tap = listening == Some(ListenMode::Pfl) || self.listen.wants_pre();
         let blk = Block { pos, start, frames, soloed_out: false, pre_tap };
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);
