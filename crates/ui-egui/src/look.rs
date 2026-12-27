@@ -275,14 +275,22 @@ fn preset_of(look: &CustomLook) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.look == *look)
 }
 
-/// The id of the look in force.
-pub(crate) fn chosen_look(look: &CustomLook) -> &'static str {
-    preset_of(look).map_or(CUSTOM, |p| p.id)
+/// The id of the look in force; `None` for what a reset leaves of a preset while `custom` stands for other colours.
+pub(crate) fn chosen_look(app: &SoundApp) -> Option<&'static str> {
+    look_choices(app).into_iter().find(|(.., look)| **look == app.ui.custom_look).map(|(id, ..)| id)
 }
 
-/// The user's own colours: those in force when they match no preset, else the ones a preset last replaced.
+/// Colours the user chose: neither a preset nor what a reset of one mode leaves of one.
+fn is_own(look: &CustomLook) -> bool {
+    !PRESETS
+        .iter()
+        .any(|Preset { look: p, .. }| p == look || (look.light.is_empty() && p.dark == look.dark) || (look.dark.is_empty() && p.light == look.light))
+}
+
+/// The colours `custom` stands for: the user's own in force, else the ones a preset last replaced, else what is left of a preset.
 fn own_look(app: &SoundApp) -> Option<&CustomLook> {
-    std::iter::once(&app.ui.custom_look).chain(&app.ui.kept_look).find(|look| preset_of(look).is_none())
+    let in_force = &app.ui.custom_look;
+    std::iter::once(in_force).chain(&app.ui.kept_look).find(|look| is_own(look)).or_else(|| preset_of(in_force).is_none().then_some(in_force))
 }
 
 /// The entries of the list as (id, name, colours): the presets, and `custom` second while there are colours for it.
@@ -302,15 +310,15 @@ fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
             format!("unknown look `{id}` ({})", ids.join(", "))
         })?;
         let replaced = std::mem::replace(&mut app.ui.custom_look, look);
-        // Only what a preset replaced: the user's own colours are in force again after `custom`, and a reset clears them for good.
-        if id == CUSTOM {
-            app.ui.kept_look = None;
-        } else if preset_of(&replaced).is_none() {
-            app.ui.kept_look = Some(replaced);
+        // Only what a preset replaced: kept colours that `custom` put in force again are not kept twice.
+        match (id == CUSTOM, is_own(&replaced)) {
+            (false, true) => app.ui.kept_look = Some(replaced),
+            (true, false) => app.ui.kept_look = None,
+            _ => {}
         }
     }
     let looks: Vec<Value> = look_choices(app).into_iter().map(|(id, name, _)| json!({"id": id, "name": name})).collect();
-    Ok(json!({"id": chosen_look(&app.ui.custom_look), "looks": looks}))
+    Ok(json!({"id": chosen_look(app), "looks": looks}))
 }
 
 /// An optional string parameter. Present with another JSON type (a number, `null`) is refused: treating it as
@@ -396,7 +404,8 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
         "ui.theme.import" => "{path} — replace the look with a theme file's colours. Reply: {path, colors: n}",
         "ui.theme.look" => concat!(
             "{id?: string} — replace the custom colours with a ready-made look, or with \"custom\", your own colours as they ",
-            "were before; without `id` it reads. Reply: {id, looks: [{id, name}]}, where `looks` lists the ids to take"
+            "were before; without `id` it reads. Reply: {id, looks: [{id, name}]}, where `looks` lists the ids to take",
+            " and `id` is null for what a reset leaves of a look"
         ),
         "ui.interface_scale" => "{scale?: 0.75..1.5} — set the interface scale (1 is 100 %); without `scale` it reads. Reply: {scale}",
         "window.ui_customization" => concat!(
@@ -503,6 +512,10 @@ fn reset(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     for mode in &modes {
         for token in &tokens {
             app.ui.custom_look.set(*mode, *token, None);
+            // Else `custom` would bring them back.
+            if let Some(kept) = &mut app.ui.kept_look {
+                kept.set(*mode, *token, None);
+            }
         }
     }
     Ok(json!({"reset": tokens.len() * modes.len()}))
@@ -665,10 +678,30 @@ mod tests {
             app.run("ui.theme.reset", json!({})).unwrap();
             assert!(look_choices(&app).iter().all(|(id, ..)| *id != CUSTOM), "back from another look: {back}");
         }
-        // Kept colours that a later built-in look has too are that look.
+        // Reset while another look is in force.
         let mut app = app();
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        app.run("ui.theme.reset", json!({})).unwrap();
+        assert!(app.run("ui.theme.look", json!({"id": "custom"})).is_err());
+        // Kept colours that a later built-in look has too are that look.
         app.ui.kept_look = Some(CustomLook::default());
         assert!(app.run("ui.theme.look", json!({"id": "custom"})).is_err());
+    }
+
+    #[test]
+    fn what_a_reset_leaves_of_a_look_does_not_replace_your_own_colors() {
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "light"})).unwrap();
+        let ours = app.ui.custom_look.clone();
+        let both = PRESETS.iter().find(|p| !p.look.dark.is_empty() && !p.look.light.is_empty()).unwrap();
+        app.run("ui.theme.look", json!({"id": both.id})).unwrap();
+        app.run("ui.theme.reset", json!({"mode": "dark"})).unwrap();
+        assert_eq!(app.ui.custom_look.light, both.look.light);
+        assert_eq!(chosen_look(&app), None, "`custom` is the kept colours here, not those in force");
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(app.ui.custom_look, ours);
     }
 
     #[test]

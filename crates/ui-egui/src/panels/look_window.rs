@@ -395,17 +395,17 @@ fn set(app: &mut SoundApp, ctx: &egui::Context, mode: Mode, token: ColorToken, c
 
 /// The ready-made looks, each with its background, panel, text and accent in the mode on show.
 fn look_picker(app: &mut SoundApp, ui: &mut egui::Ui) {
-    const SHOWN: [ColorToken; 4] = [ColorToken::SurfaceBackground, ColorToken::SurfaceLane, ColorToken::TextNormal, ColorToken::AccentSolid];
+    const SHOWN: [ColorToken; 4] = [ColorToken::SurfaceBackground, ColorToken::SurfacePanel, ColorToken::TextNormal, ColorToken::AccentSolid];
     const SWATCH: f32 = 12.0;
     let mode = crate::look::showing();
     let own = crate::theme::builtin_tokens(mode);
-    let current = crate::look::chosen_look(&app.ui.custom_look);
+    let current = crate::look::chosen_look(app);
     let choices = crate::look::look_choices(app);
     // Only "Custom" is our word; the others are names.
     let shown = |id: &str, name: &'static str| if id == "custom" { text(name) } else { name };
-    let selected = choices.iter().find(|(id, ..)| *id == current).map_or("", |&(id, name, _)| shown(id, name));
+    let selected = choices.iter().find(|(id, ..)| Some(*id) == current).map_or(text("Custom"), |&(id, name, _)| shown(id, name));
     let mut chosen = None;
-    egui::ComboBox::from_label(text("Look")).width(230.0).selected_text(selected).show_ui(ui, |ui| {
+    let list = egui::ComboBox::from_label(text("Look")).width(230.0).selected_text(selected).show_ui(ui, |ui| {
         // Room for the longest name beside the colours.
         let name_width = |&(id, name, _): &(&str, &'static str, _)| {
             let name = egui::WidgetText::from(shown(id, name));
@@ -414,7 +414,7 @@ fn look_picker(app: &mut SoundApp, ui: &mut egui::Ui) {
         let widest = choices.iter().map(name_width).fold(0.0, f32::max);
         ui.set_min_width(widest + SHOWN.len() as f32 * (SWATCH + 4.0) + 24.0);
         for &(id, name, look) in &choices {
-            let row = ui.selectable_label(current == id, shown(id, name));
+            let row = ui.selectable_label(current == Some(id), shown(id, name));
             for (i, token) in SHOWN.into_iter().rev().enumerate() {
                 let at = row.rect.right_center() - vec2(4.0 + SWATCH / 2.0 + i as f32 * (SWATCH + 4.0), 0.0);
                 let swatch = Rect::from_center_size(at, egui::Vec2::splat(SWATCH));
@@ -424,15 +424,17 @@ fn look_picker(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
             }
             if row.clicked() {
-                chosen = Some((id, name));
+                chosen = Some((id, shown(id, name)));
             }
         }
     });
+    // One set only: changing a ready-made look and then choosing another replaces the colours kept before.
+    list.response.on_hover_text(text("Custom is the last set of colors of your own."));
     if let Some((id, name)) = chosen
         && commit_drafts(app, ui.ctx())
     {
         let result = app.run("ui.theme.look", json!({"id": id}));
-        report(app, ui.ctx(), result, name);
+        report(app, ui.ctx(), result, &crate::localized_format!("Look: {}", name));
     }
 }
 
