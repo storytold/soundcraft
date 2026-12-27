@@ -204,6 +204,12 @@ impl Publication {
         self.retired_path.is_some()
     }
 
+    /// Whether a path plan waits here for the callback.
+    #[cfg(test)]
+    pub(crate) fn waits_with_path(&self) -> bool {
+        self.path.as_ref().is_some_and(|change| change.0.is_some())
+    }
+
     fn new(
         session: Arc<Session>,
         generation: u64,
@@ -2721,6 +2727,9 @@ impl Side {
         // coalescing slot. Build replacements before locking that slot.
         let key = PreparedPathPdc::session_key(&session);
         let mut path = (self.path_key != Some(key)).then(|| PathChange(PreparedPathPdc::prepare_reusing(&session, BLOCK, self.spare_path.take())));
+        if path.is_some() {
+            self.withdraw_waiting_plans();
+        }
         // Keep only the last edit in the most recent pending slot. A rate change, new hosted
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
@@ -2794,6 +2803,25 @@ impl Side {
         self.coalescible = Some(Arc::downgrade(&slot));
         self.publications.push(slot);
         true
+    }
+
+    /// Takes the plan out of every earlier publication the callback has not used yet. A new plan
+    /// follows them in the queue and replaces the engine's plan at the first block that renders
+    /// after it, so those plans would only wait for memory: each one holds up to the per-plan
+    /// sample budget. A block that renders between two such publications plays with the plan
+    /// the engine has, or the strip's own delays when that plan is not for the session. A publication
+    /// the callback holds just now keeps its plan; the callback replaces it when it takes the next.
+    /// The plans are dropped after the slots are free again, so the callback never waits for it.
+    fn withdraw_waiting_plans(&mut self) {
+        let mut withdrawn = Vec::new();
+        for slot in &self.publications {
+            if let Some(mut publication) = lock_if_free(slot)
+                && let Some(PathChange(Some(plan))) = publication.path.take()
+            {
+                withdrawn.push(plan);
+            }
+        }
+        drop(withdrawn);
     }
 
     /// The engine may have as many offers waiting as it keeps, and refuse the next one with its larger tables.

@@ -7534,6 +7534,34 @@ fn path_pdc_replacements_do_not_wait_for_previous_retirement() {
 }
 
 #[test]
+fn a_lagging_callback_leaves_one_waiting_plan_not_one_per_publication() {
+    let (mut s, _, _, _) = pdc_session(vec![0.125; 8192]);
+    let shared = test_shared();
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let mut state = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, gtx);
+    let mut slots = Vec::new();
+    for n in 0..4 {
+        s.add_bus(&format!("Edit {n}"), soundcraft_model::ChannelFormat::Stereo);
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        // A command between two edits keeps the second from coalescing into the first.
+        side.seal_publication();
+        slots.push(side.last_publication().unwrap());
+    }
+    let waiting = |slots: &[Arc<PublicationSlot>]| slots.iter().filter(|slot| slot.lock().unwrap().waits_with_path()).count();
+    assert_eq!(waiting(&slots), 1, "only the newest plan waits while the callback lags");
+    assert!(slots[3].lock().unwrap().waits_with_path());
+
+    // Once the callback catches up it plays the newest plan, and the control side takes the storage back.
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * BLOCK];
+    state.fill(&mut out, 2);
+    assert_eq!(state.mix.latency, 240);
+    assert_eq!(waiting(&slots), 0);
+}
+
+#[test]
 fn live_path_edits_preserve_pending_and_incoming_transients() {
     use soundcraft_model::{Route, SendSlot, TrackKind};
     for moving in [false, true] {
