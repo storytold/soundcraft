@@ -354,10 +354,15 @@ impl MidiFeed {
     }
 
     /// From now on nothing from these ports ([`midi_port_bit`]) gets into the queue,
-    /// and from all others it does.
+    /// and from all others it does. Those that were heard until now are marked as having lost their input in the same
+    /// step: what they hold has no release coming.
     fn shut_off(&self, ports: u64) {
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shut.store(ports, Ordering::Release);
+        let new = ports & !self.shut.swap(ports, Ordering::AcqRel);
+        let now = self.now();
+        for bit in (0..64u8).filter(|b| new & (1u64 << b) != 0) {
+            self.port_lost_at(if bit == 63 { u8::MAX } else { bit }, now);
+        }
     }
 
     /// Events of `port` did not (or will not) reach the audio thread: it releases what the port
@@ -743,7 +748,10 @@ impl MidiInputs {
         if !on {
             self.disabled.push(name.to_string());
             // A scan still under way may be about to connect it: with an index it can be shut off before that.
-            self.feed.ports().assign(name);
+            // The next one is told that it is off, and the indices are few.
+            if self.service.scanning() {
+                self.feed.ports().assign(name);
+            }
         }
         self.rescan();
     }
@@ -764,9 +772,10 @@ impl MidiInputs {
         self.feed.shut_off(shut);
         for p in &mut self.ports {
             p.enabled = !self.disabled.contains(&p.name);
-            // What it holds has no release coming.
-            if p.open && (self.reconnecting || !p.enabled) {
-                self.feed.port_lost(self.feed.ports().assign(&p.name));
+            // Without an index of its own it can't be shut off, but what it holds has no release coming either.
+            let port = self.feed.ports().index(&p.name).unwrap_or(u8::MAX);
+            if p.open && !p.enabled && lost_bit(port) == 63 {
+                self.feed.port_lost(port);
             }
             // Switched on again before its connection was closed, it is heard as before.
             p.open = p.enabled && !self.reconnecting && self.live.contains(&p.name);
@@ -792,7 +801,7 @@ impl MidiInputs {
                 Some(found) => found,
                 // Nothing else is known to have changed: the ports stay as they were.
                 None => {
-                    if self.error.as_deref() != Some(NO_ANSWER) {
+                    if self.service.overdue() && self.error.as_deref() != Some(NO_ANSWER) {
                         log::warn!("MIDI input: {NO_ANSWER}");
                         self.error = Some(NO_ANSWER.to_string());
                     }
@@ -904,8 +913,8 @@ struct Worker {
     /// What each scan found and how long it took.
     answers: Receiver<(Found, Duration)>,
     limit: Duration,
-    /// The scan that has not been answered yet.
-    asked: Option<Scan>,
+    /// The scan that has not been answered yet, and when it was asked for.
+    asked: Option<(Scan, Instant)>,
     /// Whether the last answer came within the limit. A slow system is not waited for: its answer
     /// is taken up by the next scan.
     prompt: bool,
@@ -935,11 +944,17 @@ impl Worker {
         Ok(Worker { scans: Some(scans), answers, limit, asked: None, prompt: true, afresh_owed: false })
     }
 
+    /// Whether a scan has been waited for as long as one may take. One that was asked for a moment ago has not, also
+    /// when the call did not wait for it.
+    fn overdue(&self) -> bool {
+        self.asked.as_ref().is_some_and(|(_, start)| start.elapsed() >= self.limit)
+    }
+
     /// Ask for a scan. `None` when there is no answer yet; a later call has it.
     fn ask(&mut self, disabled: &[String], afresh: bool) -> Option<Found> {
         let ended = || Some(Err("the MIDI thread ended".to_string()));
         self.afresh_owed |= afresh;
-        if let Some(asked) = &self.asked {
+        if let Some((asked, _)) = &self.asked {
             match self.answers.try_recv() {
                 Ok((found, took)) => {
                     self.prompt = took <= self.limit;
@@ -954,6 +969,7 @@ impl Worker {
             }
         }
         let scan = Scan { disabled: disabled.to_vec(), afresh: std::mem::take(&mut self.afresh_owed) };
+        let start = Instant::now();
         if self.scans.as_ref().is_none_or(|s| s.send(scan.clone()).is_err()) {
             return ended();
         }
@@ -961,7 +977,7 @@ impl Worker {
         match self.answers.recv_timeout(wait) {
             Ok((found, _)) => Some(found),
             Err(RecvTimeoutError::Timeout) => {
-                self.asked = Some(scan);
+                self.asked = Some((scan, start));
                 None
             }
             Err(RecvTimeoutError::Disconnected) => ended(),
@@ -1153,6 +1169,16 @@ mod backend {
             }
             self.0.as_mut()?.ask(disabled, afresh)
         }
+
+        /// Whether a scan has not been answered yet.
+        pub(super) fn scanning(&self) -> bool {
+            self.0.as_ref().is_some_and(|w| w.asked.is_some())
+        }
+
+        /// Whether one should have been by now.
+        pub(super) fn overdue(&self) -> bool {
+            self.0.as_ref().is_some_and(Worker::overdue)
+        }
     }
 
     /// CoreMIDI tells a process of devices that come and go through the run loop of the thread
@@ -1286,6 +1312,14 @@ mod backend {
         pub(super) fn ask(&mut self, _disabled: &[String], _afresh: bool, _feed: &Arc<MidiFeed>) -> Option<Found> {
             Some(Err("MIDI devices are not supported on this system yet".to_string()))
         }
+
+        pub(super) fn scanning(&self) -> bool {
+            false
+        }
+
+        pub(super) fn overdue(&self) -> bool {
+            false
+        }
     }
 }
 
@@ -1412,6 +1446,73 @@ mod tests {
         let before = m.feed().activity().0;
         m.feed().receive(keys, &[0x90, 60, 100]);
         assert_eq!(m.feed().activity().0, before);
+        for n in 0..soundcraft_mix::MAX_MIDI_PORTS {
+            m.set_enabled(&format!("Never here {n}"), false);
+        }
+        m.set_port_names(vec!["Keys".to_string(), "Pad".to_string()]);
+        m.rescan();
+        assert!(m.feed().ports().index("Pad").is_some(), "nor do those switched off while they are not here");
+    }
+
+    /// After a slow scan the next ones are not waited for. One that has only just been asked for is no news; one that
+    /// goes unanswered is.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_scan_that_was_not_waited_for_is_not_reported_as_unanswered() {
+        let limit = Duration::from_millis(200);
+        let (answer, held) = channel::<()>();
+        let worker = Worker::start(limit, move || {
+            move |_: Scan| {
+                let _ = held.recv();
+                Ok(vec![MidiPort { name: "Keys".to_string(), enabled: true, open: true }])
+            }
+        });
+        let mut m = MidiInputs::with_port_names(Vec::new(), Vec::new());
+        m.stand_in = None;
+        m.service = backend::Service(Some(worker.unwrap()));
+        m.rescan();
+        assert_eq!(m.error(), Some(NO_ANSWER));
+        // Well past the limit, whenever the thread took the scan up.
+        std::thread::sleep(limit / 2);
+        answer.send(()).unwrap();
+        let start = Instant::now();
+        while m.ports().is_empty() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+            m.rescan();
+        }
+        assert_eq!((m.ports().len(), m.error()), (1, None));
+        m.rescan();
+        assert_eq!((m.ports().len(), m.error()), (1, None), "asked for just now");
+        std::thread::sleep(limit);
+        m.rescan();
+        assert_eq!(m.error(), Some(NO_ANSWER), "and not answered since");
+    }
+
+    /// A port is heard from the moment it is connected, which may be long before the scan that connects it answers.
+    /// Switched off in between, it lets go of what it holds.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_port_connected_by_an_unanswered_scan_lets_go_when_it_is_switched_off() {
+        let (_let_go, held) = channel::<()>();
+        let worker = Worker::start(Duration::from_millis(20), move || {
+            move |_: Scan| {
+                let _ = held.recv();
+                Ok(Vec::new())
+            }
+        });
+        let mut m = MidiInputs::with_port_names(vec!["Keys".to_string()], vec!["Keys".to_string()]);
+        m.stand_in = None;
+        m.service = backend::Service(Some(worker.unwrap()));
+        let feed = Arc::clone(m.feed());
+        m.set_enabled("Keys", true);
+        let keys = feed.ports().assign("Keys");
+        feed.receive_while_open(&AtomicBool::new(true), keys, &[0x90, 60, 100]);
+        assert_eq!(feed.activity().0, 1);
+        feed.take_lost();
+        m.set_enabled("Keys", false);
+        assert_ne!(feed.take_lost() & midi_port_bit(keys), 0);
+        m.rescan();
+        assert_eq!(feed.take_lost(), 0, "once");
     }
 
     #[test]
