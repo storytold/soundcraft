@@ -797,6 +797,8 @@ pub struct Engine {
     offered_session: Option<io::LoadedSession>,
     /// The parts of a clip, waiting for their `clip.unmix_place`.
     unmixed: Option<cmd::unmix::UnmixedClip>,
+    /// What was copied in the Audio Editor.
+    pub copied_sound: Option<cmd::audio_edit::CopiedSound>,
     /// An edited clip, waiting for its `clip.spectral_place`.
     spectral: Option<cmd::spectral::SpectralClip>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
@@ -1022,6 +1024,7 @@ impl Engine {
             offered_session: None,
             unmixed: None,
             spectral: None,
+            copied_sound: None,
             movie: None,
             live_plugins: None,
             temporary_plugins: true,

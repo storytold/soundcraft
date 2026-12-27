@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
+pub mod audio_edit;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
@@ -248,6 +249,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(room_tone::specs());
         v.extend(unmix::specs());
         v.extend(beats::specs());
+        v.extend(audio_edit::specs());
         v.extend(spectral::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());
