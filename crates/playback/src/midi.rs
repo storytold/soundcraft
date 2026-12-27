@@ -166,6 +166,8 @@ pub struct MidiFeed {
     /// Ports ([`midi_port_bit`]) whose connections are not heard, whether or not they are closed yet
     /// ([`Self::shut_off`]).
     shut: AtomicU64,
+    /// Ports whose last connection was closed, or is being closed ([`midi_port_bit`]).
+    closed: AtomicU64,
     recorded: Ring,
     /// When the feed was made. Not on the web: there is no MIDI input there, and no clock in std.
     #[cfg(not(target_arch = "wasm32"))]
@@ -217,6 +219,7 @@ impl Default for MidiFeed {
             incoming: Ring::new(INCOMING),
             writers: Mutex::new(0),
             shut: AtomicU64::new(0),
+            closed: AtomicU64::new(0),
             recorded: Ring::new(RECORDED),
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
@@ -350,7 +353,14 @@ impl MidiFeed {
     pub fn close_port(&self, open: &AtomicBool, port: u8) {
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         open.store(false, Ordering::Release);
+        self.closed.fetch_or(midi_port_bit(port), Ordering::Release);
         self.port_lost(port);
+    }
+
+    /// A new connection of `port` is about to be made.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn port_opening(&self, port: u8) {
+        self.closed.fetch_and(!midi_port_bit(port), Ordering::Release);
     }
 
     /// From now on nothing from these ports ([`midi_port_bit`]) gets into the queue,
@@ -778,7 +788,9 @@ impl MidiInputs {
                 self.feed.port_lost(port);
             }
             // Switched on again before its connection was closed, it is heard as before.
-            p.open = p.enabled && !self.reconnecting && self.live.contains(&p.name);
+            // The service may have begun closing it since the scan `live` is from.
+            let closed = self.feed.closed.load(Ordering::Acquire) & midi_port_bit(port) != 0;
+            p.open = p.enabled && !self.reconnecting && !closed && self.live.contains(&p.name);
         }
     }
 
@@ -1297,6 +1309,7 @@ mod backend {
         // Clock, SysEx and active sensing are not used; do not wake up for them.
         input.ignore(Ignore::All);
         let index = feed.ports().assign(name);
+        feed.port_opening(index);
         let feed = Arc::clone(feed);
         let gate: Gate = Arc::new(AtomicBool::new(true));
         let open = Arc::clone(&gate);
@@ -1532,6 +1545,30 @@ mod tests {
         assert_ne!(feed.take_lost() & midi_port_bit(keys), 0);
         m.rescan();
         assert_eq!(feed.take_lost(), 0, "once");
+    }
+
+    /// Switched on again while its connection is being closed, a port doesn't count as open: that connection sends nothing
+    /// more, and a new one has to wait for the next scan.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_port_whose_connection_is_being_closed_is_not_open() {
+        let (_let_go, held) = channel::<()>();
+        let worker = Worker::start(Duration::from_millis(20), move || {
+            move |_: Scan| {
+                let _ = held.recv();
+                Ok(Vec::new())
+            }
+        });
+        let mut m = MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]);
+        m.stand_in = None;
+        m.service = backend::Service(Some(worker.unwrap()));
+        let feed = Arc::clone(m.feed());
+        let connection = AtomicBool::new(true);
+        m.set_enabled("Keys", false);
+        // What the service does first, before the system lets go of the connection.
+        feed.close_port(&connection, feed.ports().assign("Keys"));
+        m.set_enabled("Keys", true);
+        assert_eq!((m.ports()[0].enabled, m.ports()[0].open, feed.connected()), (true, false, 0));
     }
 
     #[test]
