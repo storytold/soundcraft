@@ -637,9 +637,10 @@ mod tests {
     #[test]
     fn an_ambisonics_file_plays_its_first_channel_on_both_sides() {
         let block: Vec<Vec<f32>> = (0..25).map(|c| vec![if c == 0 { 0.5 } else { -1.0 }; 4]).collect();
-        let [left, right] = fold(&block, ChannelFormat::Ambisonics(4));
-        assert_eq!(left, right);
-        assert!(left.iter().all(|x| *x > 0.0), "{left:?}");
+        let format = ChannelFormat::Ambisonics(4);
+        let sides = fold(&block, format);
+        assert!(sides.iter().flatten().all(|x| *x > 0.0), "{sides:?}");
+        assert_eq!(sides.to_vec(), soundcraft_mix::fold_down_stereo(format, &block), "as loud as a bounce folded down to stereo");
     }
 
     #[test]
