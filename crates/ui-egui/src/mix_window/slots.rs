@@ -204,13 +204,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let name = ins.as_ref().map(shown_name).unwrap_or_default();
     resp.widget_info(|| {
         let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
-        w.current_text_value = ins.as_ref().map(|i| match i {
-            // Made of the two that are translated.
-            i if !i.active && i.bypass => crate::localized_format!("{}, inactive", crate::localized_format!("{}, bypassed", name)),
-            i if !i.active => crate::localized_format!("{}, inactive", name),
-            i if i.bypass => crate::localized_format!("{}, bypassed", name),
-            _ => crate::localized_format!("{}, active", name),
-        });
+        w.current_text_value = ins.as_ref().map(name_and_state);
         w
     });
     match &ins {
@@ -238,7 +232,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         if used
             && modifiers::inactive_gesture(mods)
             && (resp.contains_pointer() || dot.as_ref().is_some_and(egui::Response::contains_pointer))
-            && r.contains(at)
+            && (r.contains(at) || dot.as_ref().is_some_and(|d| d.rect.contains(at)))
         {
             ui.data_mut(|d| d.insert_temp(inactive_press, (id, slot)));
         } else if r.contains(at) || dot.as_ref().is_some_and(|d| d.rect.contains(at)) {
@@ -263,8 +257,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         Some(mouse) if used && if mouse { by_press } else { ui.input(|i| modifiers::inactive_gesture(i.modifiers)) } => {
             ui.data_mut(|d| d.remove::<(TrackId, usize)>(inactive_press));
             bypass_owns_click = true;
-            if let Ok(done) = app.run("mix.insert_active", json!({"track": id.0, "slot": slot})) {
-                say_insert_active(app, ui.ctx(), name, &done);
+            if app.run("mix.insert_active", json!({"track": id.0, "slot": slot})).is_ok() {
+                say_insert_active(app, ui.ctx(), (id, slot));
             }
         }
         Some(false) => {
@@ -330,11 +324,24 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     }
 }
 
-/// Shows and speaks what `mix.insert_active` left the plugin `name` as.
-pub(super) fn say_insert_active(app: &mut SoundApp, ctx: &egui::Context, name: &str, done: &serde_json::Value) {
-    app.ui.status =
-        if done["active"] == true { crate::localized_format!("{}, active", name) } else { crate::localized_format!("{}, inactive", name) };
-    announce(ctx, &app.ui.status);
+/// A plugin's name, and whether it is active, bypassed, inactive or both of the last two.
+fn name_and_state(i: &soundcraft_model::Insert) -> String {
+    let name = shown_name(i);
+    match i {
+        // Made of the two that are translated.
+        i if !i.active && i.bypass => crate::localized_format!("{}, inactive", crate::localized_format!("{}, bypassed", name)),
+        i if !i.active => crate::localized_format!("{}, inactive", name),
+        i if i.bypass => crate::localized_format!("{}, bypassed", name),
+        _ => crate::localized_format!("{}, active", name),
+    }
+}
+
+/// Shows and speaks the state `mix.insert_active` left a slot's plugin in, as the slot itself says it.
+pub(super) fn say_insert_active(app: &mut SoundApp, ctx: &egui::Context, (track, slot): (TrackId, usize)) {
+    let insert = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)).and_then(Option::as_ref);
+    let Some(said) = insert.map(name_and_state) else { return };
+    announce(ctx, &said);
+    app.ui.status = said;
 }
 
 /// The dot at the left of a used insert slot's name: a button of its own, above the slot. A plain

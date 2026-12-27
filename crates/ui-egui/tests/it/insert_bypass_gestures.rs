@@ -521,6 +521,17 @@ fn cmd_ctrl_click_on_macos_makes_a_plugin_inactive_and_active_again() {
     assert!(egui::Popup::is_any_open(&h.ctx), "the plugin list");
     h.key_press(Key::Escape);
     h.run_steps(3);
+    // With the keys that edge is the slot's too. What is said is what the slot itself says, bypassed or not.
+    for after in [false, true] {
+        press(&mut h, edge, CMD_CTRL);
+        h.run_steps(1);
+        release(&mut h, edge, CMD_CTRL);
+        h.run_steps(3);
+        assert_eq!(active(&h), [true, after, true]);
+        assert!(h.state().ui.plugin_windows.is_empty(), "the plugin stays closed");
+        assert_eq!(h.state().ui.status, value(&h, "Insert B for One"));
+        assert!(h.state().ui.status.contains("bypassed"), "{}", h.state().ui.status);
+    }
     // Cmd-click alone still bypasses.
     click(&mut h, "Insert A for One", CMD);
     assert_eq!((active(&h), states(&h, 0)[0]), ([true; 3], Some(true)));

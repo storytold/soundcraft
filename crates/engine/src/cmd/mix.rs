@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Insert Active or Inactive",
             [],
             None,
-            "{track? (absent: the first selected track), slot, value?: bool (absent: the other state)}. One track at a time. An inactive plugin keeps its place, settings and automation, but isn't run and adds no latency. Its bypass state is kept beside it",
+            "{track? | tracks?: [one track] (absent: the first selected track), slot, value?: bool (absent: the other state)}. One track at a time. An inactive plugin keeps its place, settings and automation, but isn't run and adds no latency. Its bypass state is kept beside it",
             has_selection,
             insert_active
         ),
@@ -1746,6 +1746,12 @@ fn bypass_plan(s: &Session, tracks: &[TrackId], slots: &[usize], value: Option<b
 /// Makes the plugin in one slot of one track inactive, or active again.
 fn insert_active(e: &mut Engine, p: &Value) -> Result<Value> {
     let cmd = "mix.insert_active";
+    if p.get("track").is_some() && p.get("tracks").is_some() {
+        return Err(bad(cmd, "pass `track` or `tracks`, not both"));
+    }
+    if p.get("tracks").is_some_and(|t| !t.is_array()) {
+        return Err(bad(cmd, "`tracks` must be a list of one track"));
+    }
     let tracks = tracks_required(e, cmd, p)?;
     if p.get("tracks").is_some() && tracks.len() > 1 {
         return Err(bad(cmd, "takes one track at a time"));
