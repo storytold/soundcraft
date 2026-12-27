@@ -33,7 +33,8 @@ sending. A new track sends nothing until you choose.
   "DIN" read (unavailable) rather than playing to it. SoundCraft keeps up to 256 such names: near
   that limit the other ports' names ("DIN (2)") are saved before the name in use, as they are what
   keeps it apart; with that many already saved, a name newly used is not saved, so after a restart
-  a port of the same name could take it.
+  a port of the same name could take it. The other ports of the same name as a saved name in use
+  are saved even then.
 - Ports are listed by the names the MIDI input list uses: on Linux without the ALSA client prefix
   and sequencer address ("UM-ONE MIDI 1", not "UM-ONE:UM-ONE MIDI 1 24:0"), and the kernel's
   loopback port as "Midi Through" ("Midi Through 0", "Midi Through 1" when there are several).
@@ -61,7 +62,9 @@ sending. A new track sends nothing until you choose.
   port was last opened, in case the device still holds notes it never heard end (a Stop's
   Note-Offs sent while the port was failing are lost), and again at the next reconnect if the
   port failed before those went out; while playing, it then carries on from the play position
-  with the controllers and program chased. The log records each port opened, lost and
+  with the controllers and program chased. If the audio stopped coming while playing and has not
+  come back (one cable carried both, say), the reconnected port gets pedal up, All Notes Off and
+  All Sound Off on all 16 channels at once. The log records each port opened, lost and
   reconnected.
 - When a name is bound to another physical port while it is open (a recalled window
   configuration can do that), the notes and sustain pedals the old port holds are released on it

@@ -43,13 +43,15 @@ impl MidiSync {
     /// left, the same-name labels beside a used one are saved first, then the labels in use, then
     /// the others: a saved twin is what keeps a used label from moving to that twin (its port
     /// still gets the label by name when it is listed), and the others cannot take the last free
-    /// entries.
+    /// entries. A label of the same name as a saved used one is saved even when none is left, for
+    /// the same reason.
     fn bind_used(&mut self, available: BTreeMap<String, String>, used: &BTreeSet<String>) {
         let names: BTreeSet<_> = used.iter().map(|label| port_name(label)).collect();
         let (in_use, rest): (Vec<_>, Vec<_>) = available.into_iter().partition(|(label, _)| used.contains(label));
         let (twins, beside): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(label, _)| names.contains(port_name(label)));
         for (label, id) in twins.into_iter().chain(in_use).chain(beside) {
-            let room = self.port_ids.contains_key(&label) || self.port_ids.len() < MAX_SYNC_PORTS;
+            let keeps_apart = used.iter().any(|u| *u != label && port_name(u) == port_name(&label) && self.port_ids.contains_key(u));
+            let room = keeps_apart || self.port_ids.contains_key(&label) || self.port_ids.len() < MAX_SYNC_PORTS;
             if !valid_port(&id) || !room {
                 continue;
             }
@@ -367,6 +369,22 @@ mod tests {
         let opened = BTreeMap::from([("DIN".to_string(), "a".to_string()), ("DINO (2)".to_string(), "b".to_string())]);
         sync.bind_used(opened, &BTreeSet::from(["DIN".to_string()]));
         assert_eq!(sync.port_ids.get("DIN").map(String::as_str), Some("a"));
+    }
+
+    #[test]
+    fn the_same_name_ports_of_a_saved_used_label_are_saved_when_no_entry_is_left() {
+        let mut port_ids: BTreeMap<_, _> = (0..MAX_SYNC_PORTS - 1).map(|i| (format!("Old {i:03}"), format!("old-{i}"))).collect();
+        port_ids.insert("DIN".into(), "a".into());
+        let mut sync = MidiSync { port_ids, ..MidiSync::default() };
+        let port = |label: &str, id: &str| (label.to_string(), id.to_string());
+        let opened = BTreeMap::from([port("DIN", "a"), port("DIN (2)", "b"), port("IAC", "c")]);
+        sync.bind_used(opened.clone(), &BTreeSet::from(["DIN".to_string()]));
+        assert_eq!(sync.port_ids.get("DIN (2)").map(String::as_str), Some("b"), "unsaved, B would take \"DIN\" once A is gone");
+        assert!(!sync.port_ids.contains_key("IAC"), "another name is over the limit");
+        // The same when tracks use both.
+        sync.port_ids.remove("DIN (2)");
+        sync.bind_used(opened, &BTreeSet::from(["DIN".to_string(), "DIN (2)".to_string()]));
+        assert_eq!(sync.port_ids.get("DIN (2)").map(String::as_str), Some("b"));
     }
 
     #[test]

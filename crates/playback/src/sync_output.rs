@@ -347,7 +347,8 @@ struct Route {
     compensate: bool,
     encoder: Box<dyn SyncEncoder>,
     /// The playing block (by when it is heard) whose audio ran out with no block after it: the
-    /// encoder's notes were ended then, and it waits for a new block.
+    /// encoder's notes were ended then, and it waits for a new block. Forgotten when the port is
+    /// reopened, so that the new connection gets the releases too.
     ran_out: Option<Instant>,
 }
 struct Port<C> {
@@ -648,7 +649,9 @@ const OPENING_POLL: Duration = Duration::from_millis(2);
 /// Once a second, close an open port that is no longer `listed` (when the list is known); open a
 /// closed one when its retry is due, resetting its encoders. A port closed because its label is
 /// now bound to another port may still be there: its encoders release their notes on it first
-/// (sent to a port that is gone, they go nowhere). The reopen still quiets what they played.
+/// (sent to a port that is gone, they go nowhere). The reopen still quiets what they played: at
+/// the encoder's next update or, when the last playing block's audio ran out (the audio went with
+/// the port, say), at once, as for the loss itself.
 fn keep_open<C: SyncPort>(
     name: &str,
     p: &mut Port<C>,
@@ -691,6 +694,9 @@ fn keep_open<C: SyncPort>(
                 p.failure = warn;
                 for r in p.routes.iter_mut().flatten() {
                     r.encoder.reset();
+                    // A block whose audio ran out has not ended the notes on this connection:
+                    // with no block after it, only that quiets the port now.
+                    r.ran_out = None;
                 }
             }
             Err(e) => {

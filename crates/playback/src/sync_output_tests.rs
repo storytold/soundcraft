@@ -1,6 +1,6 @@
 use super::*;
 use crate::sync_clock::{DeviceTiming, Presentation};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[derive(Default)]
 struct FakePort {
@@ -374,6 +374,83 @@ fn a_port_that_leaves_the_list_is_named_unavailable_and_reopened_with_a_reset_wh
     assert!(wait_for(&|| trouble.lock().unwrap().is_none()));
     assert!(stats.connected().contains("DIN"));
     assert_eq!(opens.load(Relaxed), 2);
+    drop(tx);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}
+
+/// One cable carries the audio and the MIDI, and is pulled during a long note: the releases sent
+/// when the audio runs out go nowhere. Plugged back in while no block has come since, the port
+/// is quieted on its new connection all the same.
+#[test]
+fn a_port_reopened_after_the_audio_ran_out_is_quieted_without_a_new_block() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    /// Each message sent, and whether it arrived.
+    struct Link {
+        deaf: Arc<AtomicBool>,
+        wire: Sender<(bool, Vec<u8>)>,
+    }
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            // Like CoreMIDI for a removed destination: sending never fails.
+            let _ = self.wire.send((!self.deaf.load(Relaxed), bytes.to_vec()));
+            Ok(at)
+        }
+    }
+    struct Cable {
+        listed: Arc<AtomicBool>,
+        deaf: Arc<AtomicBool>,
+        wire: Sender<(bool, Vec<u8>)>,
+    }
+    impl ports::Connect<Link> for Cable {
+        fn open(&mut self, label: &str) -> Option<Result<(Link, Option<String>), String>> {
+            if !self.listed.load(Relaxed) {
+                return Some(Err(format!("MIDI output {label} unavailable")));
+            }
+            Some(Ok((Link { deaf: self.deaf.clone(), wire: self.wire.clone() }, None)))
+        }
+        fn lists(&self) -> bool {
+            true
+        }
+        fn listed(&mut self, labels: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+            Some(if self.listed.load(Relaxed) { labels.clone() } else { BTreeSet::new() })
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480_000 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let view = View::default();
+    let ((tx, rx), (wire, got)) = (channel(), channel());
+    let (listed, deaf) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let cable = Cable { listed: listed.clone(), deaf: deaf.clone(), wire };
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let (view, stats) = (view.clone(), stats.clone());
+        std::thread::spawn(move || drive_ports(view, Arc::new(s), rx, Arc::default(), stats, cable))
+    };
+    tx.send(Update::Routes(RouteKind::Notes, vec![("DIN".into(), 0)], false, crate::track_midi::TrackMidi::boxed)).unwrap();
+    // The only block: the note starts in it, and no other block follows.
+    view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    let wait = Duration::from_secs(4);
+    let expect = |arrived: bool, message: [u8; 3]| while got.recv_timeout(wait).expect("a message") != (arrived, message.to_vec()) {};
+    expect(true, [0x90, 60, 100]);
+    // The cable is out, the port not yet missed: it takes the releases of the run-out audio.
+    deaf.store(true, Relaxed);
+    expect(false, [0xbf, 120, 0]);
+    listed.store(false, Relaxed);
+    let deadline = Instant::now() + wait;
+    while stats.connected().contains("DIN") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!stats.connected().contains("DIN"));
+    deaf.store(false, Relaxed);
+    listed.store(true, Relaxed);
+    expect(true, [0xb0, 64, 0]);
+    expect(true, [0xb0, 123, 0]);
     drop(tx);
     handle.thread().unpark();
     handle.join().unwrap();
