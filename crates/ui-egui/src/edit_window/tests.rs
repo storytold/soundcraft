@@ -1896,7 +1896,7 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
     for (active, selection, moves) in [
         (true, vec![], [true, true, false, false, false, false]),
         (false, vec![], [true, false, false, false, false, false]),
-        (true, vec![a.0], [true, false, false, false, false, false]),
+        (true, vec![a.0], [true, true, false, false, false, false]),
         (true, vec![a.0, c.0], [true, false, false, true, false, false]),
     ] {
         if group_is_active(&h, group) != active {
@@ -1916,12 +1916,11 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
     }
 }
 
-/// #1989: a click selected only the clip under it, and a drag of a selected clip moves the selection.
+/// #1989: a click selects the clip under it, and a drag after that left the group behind.
 #[test]
-fn grabber_click_selects_the_edit_group_companion_so_a_drag_after_it_moves_both() {
+fn a_grabber_drag_after_a_click_moves_the_edit_group_companion_too() {
     for active in [true, false] {
         let (mut h, clips, group) = grouped_grabber();
-        let [a, b, ..] = clips;
         if !active {
             h.state_mut().run("track.group_toggle", json!({"group": group})).unwrap();
             h.run_steps(2);
@@ -1932,7 +1931,7 @@ fn grabber_click_selects_the_edit_group_companion_so_a_drag_after_it_moves_both(
         h.drag_at(grab);
         h.drop_at(grab);
         h.run_steps(30);
-        assert_eq!(h.state().engine.session().edit.selected_clips, if active { vec![a, b] } else { vec![a] });
+        assert_eq!(h.state().engine.session().edit.selected_clips, [clips[0]], "the click selects what is under it, for Delete too");
         quick_drag(&mut h, grab, grab + vec2(60.0, 0.0));
         let after = clip_starts(&h, clips);
         let by = after[0] - baseline[0];

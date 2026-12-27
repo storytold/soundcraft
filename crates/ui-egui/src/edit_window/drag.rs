@@ -34,7 +34,8 @@ impl ClipDrag {
     pub(super) fn new(ctx: &egui::Context, s: &Session, revision: u64, clip: ClipId, from: TrackId, grab_at: Samples) -> Self {
         let selected = s.edit.selected_clips.contains(&clip);
         let clips = if selected { s.edit.selected_clips.clone() } else { vec![clip] };
-        let group_companions = !selected;
+        // Also of a clip selected alone, as a click before the drag leaves it.
+        let group_companions = clips.len() == 1;
         let plan = drag_plan(ctx, s, revision, &clips, group_companions, (from, from), grab_at);
         Self {
             clips,
@@ -539,32 +540,30 @@ fn movable_clips<'a>(s: &'a Session, ids: &'a HashSet<ClipId>) -> impl Iterator<
     })
 }
 
-/// The whole clips in the time span of `clip` on the other visible tracks of its active edit groups: what
-/// the Grabber selects and moves with it in Slip and Grid. Locked clips stay out.
-pub(super) fn group_companions(s: &Session, clip: ClipId) -> Vec<ClipId> {
-    if !matches!(s.edit.edit_mode, EditMode::Slip | EditMode::Grid | EditMode::GridRelative) {
-        return Vec::new();
+/// A horizontal Slip or Grid drag of one clip carries whole clips in the grabbed time span
+/// on other visible tracks in its active edit groups.
+fn horizontal_move_clips<'a>(s: &Session, clips: &'a [ClipId], group_companions: bool, from: TrackId, to: TrackId) -> Cow<'a, [ClipId]> {
+    let [anchor] = clips else { return Cow::Borrowed(clips) };
+    if !group_companions || from != to || !matches!(s.edit.edit_mode, EditMode::Slip | EditMode::Grid | EditMode::GridRelative) {
+        return Cow::Borrowed(clips);
     }
-    let Some((from, grabbed)) = s.find_clip(clip).filter(|(_, c)| !ops::locked(c)) else { return Vec::new() };
+    let Some((_, grabbed)) = s.find_clip(*anchor).filter(|(t, c)| *t == from && !ops::locked(c)) else { return Cow::Borrowed(clips) };
     let members: HashSet<TrackId> =
         s.groups.iter().filter(|g| g.active && g.edit && g.members.contains(&from)).flat_map(|g| g.members.iter().copied()).collect();
-    s.tracks
+    if members.is_empty() {
+        return Cow::Borrowed(clips);
+    }
+    let mut companions = s
+        .tracks
         .iter()
         .filter(|t| t.id != from && members.contains(&t.id) && super::tracks::in_edit_window(s, t))
         .flat_map(|t| t.clips())
         .filter(|c| c.start >= grabbed.start && c.end() <= grabbed.end() && !ops::locked(c))
-        .map(|c| c.id)
-        .collect()
-}
-
-/// An unselected horizontal drag carries the clip's [`group_companions`].
-fn horizontal_move_clips<'a>(s: &Session, clips: &'a [ClipId], with_group: bool, from: TrackId, to: TrackId) -> Cow<'a, [ClipId]> {
-    let [anchor] = clips else { return Cow::Borrowed(clips) };
-    if !with_group || from != to {
-        return Cow::Borrowed(clips);
-    }
-    let companions = group_companions(s, *anchor);
-    if companions.is_empty() { Cow::Borrowed(clips) } else { Cow::Owned(std::iter::once(*anchor).chain(companions).collect()) }
+        .map(|c| c.id);
+    let Some(first) = companions.next() else { return Cow::Borrowed(clips) };
+    let mut moved = vec![*anchor, first];
+    moved.extend(companions);
+    Cow::Owned(moved)
 }
 
 /// The [`DragPlan`] for `clips` grabbed at `grab_at` on track `from` and dragged onto `to`, kept
