@@ -213,3 +213,28 @@ fn a_built_in_instruments_menu_opens_its_parameters() {
     h.step();
     assert_eq!(h.state().ui.plugin_windows, vec![(keys, soundcraft_mix::INSTRUMENT_SLOT)]);
 }
+
+/// What a drop did is published in the pass that handled it, before another message can take its place.
+#[test]
+fn a_dropped_file_is_announced_in_the_same_pass() {
+    let path = std::env::temp_dir().join(format!("sc-sampler-announced-{}.wav", std::process::id()));
+    std::fs::write(&path, wav(0.1)).unwrap();
+    let (mut h, keys) = harness();
+    let r = h.state().sample_drop_targets.iter().rev().find(|(_, t)| *t == keys).map(|(r, _)| *r).unwrap();
+    h.state_mut().synthetic.push(Event::PointerMoved(r.center()));
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    let said = h.state().ui.announcements;
+    h.input_mut().dropped_files.push(Arc::new(Dropped { path: path.clone(), bytes: Vec::new() }));
+    for _ in 0..4 {
+        step(&mut h);
+        if h.state().ui.announcements > said {
+            break;
+        }
+    }
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("loaded into the sampler"), "{status}");
+    assert!(h.query_by_role_and_label(Role::Status, &status).is_some(), "{status}");
+    std::fs::remove_file(&path).unwrap();
+}

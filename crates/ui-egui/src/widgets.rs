@@ -70,8 +70,14 @@ pub fn key_fill(resp: &Response) -> Color32 {
 /// The [`shade`] of a pressed key's face, top and bottom of its gradient.
 pub const PRESSED_SHADE: [f32; 2] = [-0.14, 0.02];
 
-/// A key in `fill`, softly lit from above; it sinks while pressed.
+/// A key in `fill`, softly lit from above; it sinks while pressed and shows the keyboard focus.
 pub fn key(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
+    key_unfocused(p, r, resp, fill);
+    show_focus(p, r, resp);
+}
+
+/// [`key`] for a caller that shows the focus itself.
+pub(crate) fn key_unfocused(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
     let face = r.shrink(1.0);
     if resp.is_pointer_button_down_on() {
         let [top, bottom] = PRESSED_SHADE;
@@ -106,8 +112,6 @@ struct IconButtonStyle {
     pressed: Option<ButtonVisuals>,
     selected: ButtonVisuals,
     corner_radius: CornerRadius,
-    /// An inset outline while the button has keyboard focus.
-    focus_stroke: Stroke,
 }
 
 impl IconButtonStyle {
@@ -173,12 +177,9 @@ impl<'a> IconButton<'a> {
             }
         }
         paint_icon(ui, rect, visuals.icon);
-        if response.has_focus() && rect.width() > 4.0 && rect.height() > 4.0 {
-            let focus_rect = rect.shrink(2.0);
-            let stroke = bounded_stroke(self.style.focus_stroke, focus_rect);
-            if !stroke.is_empty() {
-                ui.painter().rect_stroke(focus_rect, self.style.corner_radius, stroke, StrokeKind::Inside);
-            }
+        // Not in the accent: a lit button is filled with it.
+        if rect.width() > 4.0 && rect.height() > 4.0 {
+            show_focus(ui.painter(), rect, &response);
         }
         response
     }
@@ -203,7 +204,6 @@ fn button_style(selected_fill: Color32, normal_icon: Color32, radius: u8) -> Ico
         pressed: Some(visuals(shade(t.button, -0.1), normal_icon)),
         selected: visuals(selected_fill, Color32::WHITE),
         corner_radius: CornerRadius::same(radius),
-        focus_stroke: Stroke::new(1.0, t.accent),
     }
 }
 
@@ -224,6 +224,17 @@ pub(crate) fn end_value_edit(engine: &mut soundcraft_engine::Engine, resp: &Resp
 pub(crate) fn named_text_field(resp: egui::Response, name: &str) -> egui::Response {
     let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_label(name));
     resp
+}
+
+/// Give the slider `resp` the value the window shows for it ("On", "-6 dB"): without it a screen reader reads the bare
+/// number.
+pub(crate) fn say_value(resp: &Response, shown: impl FnOnce() -> String) {
+    let _ = resp.ctx.accesskit_node_builder(resp.id, |node| {
+        // While its number box has the focus, `resp` is that box, which says what is typed in it.
+        if node.role() == egui::accesskit::Role::Slider {
+            node.set_value(shown());
+        }
+    });
 }
 
 /// A toolbar button with an icon; `on` draws the blue selected state.
@@ -262,13 +273,20 @@ pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
     craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
+/// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.
+pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
+    let t = Tokens::current();
+    egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+}
+
 /// Square text toggle used for S / M / I / record etc.
 pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color: Color32, tip: &str) -> Response {
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tip));
     key(ui.painter(), r, &resp, if on { on_color } else { key_fill(&resp) });
-    let col = if on { t.text_dark } else { t.text };
+    // A see-through accent shows the panel behind the key.
+    let col = if on { t.text_on(crate::theme::composite(on_color, t.panel_bg)) } else { t.text };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold((size.y * 0.62).clamp(8.0, 13.0)), col);
     resp.on_hover_text(tip)
 }
@@ -329,6 +347,11 @@ pub(crate) struct SelectorLabels<'a> {
 /// A selector whose accessible name is unique (for example per track), with its current value
 /// published separately in the accessibility tree.
 pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32, labels: SelectorLabels<'_>) -> Response {
+    selector_box_hovering(ui, width, height, text, [color; 2], labels)
+}
+
+/// [`selector_box_named`] whose text is `colors[0]`, or `colors[1]` while the pointer is on it.
+pub(crate) fn selector_box_hovering(ui: &mut Ui, width: f32, height: f32, text: &str, colors: [Color32; 2], labels: SelectorLabels<'_>) -> Response {
     let t = Tokens::current();
     // `text` and `value` can be user-defined route or group names (a bus called "Read"), so they
     // are shown unchanged. Callers pass every label already translated.
@@ -342,6 +365,7 @@ pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &st
         info
     });
     key(ui.painter(), r, &resp, key_fill(&resp));
+    let color = colors[usize::from(resp.hovered())];
     let tr = Rect::from_min_max(pos2(r.max.x - height * 0.8, r.min.y), r.max);
     icons::draw(ui.painter(), tr.shrink(height * 0.15), "triangle_down", t.text_dim);
     let text_rect = Rect::from_min_max(r.min + vec2(3.0, 1.0), pos2(tr.left() - 2.0, r.bottom() - 1.0));
@@ -393,6 +417,7 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     p.circle_stroke(c, rad - 0.75, Stroke::new(1.5, t.knob_ring));
     let d = vec2(at.cos(), at.sin());
     p.line_segment([c + d * rad * 0.15, c + d * (rad - 2.5)], Stroke::new(2.0, t.knob_pointer));
+    show_focus(p, r, &resp);
     resp.on_hover_text(tip)
 }
 
@@ -490,6 +515,17 @@ pub(crate) fn focus_ring(p: &Painter, r: Rect) {
     p.rect_stroke(r.expand(2.0), 0.0, Stroke::new(1.0, outer), StrokeKind::Outside);
 }
 
+/// The tones of [`focus_ring`] along the inside of `r` while `resp` has the keyboard focus. Every control that paints
+/// itself calls this: inside its own edge no neighbour paints over it, and no clip rectangle cuts it off.
+pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
+    if !resp.has_focus() {
+        return;
+    }
+    let [outer, inner] = focus_ring_colors(&Tokens::current());
+    p.rect_stroke(r, 0.0, Stroke::new(1.0, outer), StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
+}
+
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
     let t = Tokens::current();
@@ -576,6 +612,9 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
         p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
+    }
+    if resp.has_focus() {
+        focus_ring(p, cap);
     }
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);
@@ -799,7 +838,7 @@ impl<'a> FineSlider<'a> {
         if fine {
             slider = slider.drag_value_speed(speed);
         }
-        let mut resp = ui.add(slider);
+        let mut resp = add_slider(ui, slider);
         if curve.is_some() {
             ui.data_mut(|d| d.insert_temp(rail_id, resp.id));
             let shown = *value;
@@ -846,6 +885,42 @@ impl<'a> FineSlider<'a> {
         });
         resp
     }
+}
+
+/// Adds `slider` with a slim rail that stands out from the panel. egui paints the rail in the fill of a button,
+/// which is close to the panel's own colour. Every slider goes through here.
+pub fn add_slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
+    let own = ui.style().clone();
+    let edge = crate::theme::control_edge(ui.visuals());
+    ui.spacing_mut().slider_rail_height = 4.0;
+    let w = &mut ui.visuals_mut().widgets;
+    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        state.bg_fill = edge;
+    }
+    let resp = ui.add(slider);
+    ui.set_style(own);
+    resp
+}
+
+/// egui's radio button with the outline of a tick box. Every radio button goes through here.
+pub fn radio(ui: &mut Ui, on: bool, text: impl Into<egui::WidgetText>) -> Response {
+    let own = ui.style().clone();
+    let v = ui.visuals_mut();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, crate::theme::control_edge(v));
+    v.widgets.inactive.bg_fill = v.extreme_bg_color;
+    let resp = ui.radio(on, text.into());
+    ui.set_style(own);
+    resp
+}
+
+/// [`radio`] for one `choice` of `value`, as [`Ui::radio_value`].
+pub fn radio_value<T: PartialEq>(ui: &mut Ui, value: &mut T, choice: T, text: impl Into<egui::WidgetText>) -> Response {
+    let mut resp = radio(ui, *value == choice, text);
+    if resp.clicked() && *value != choice {
+        *value = choice;
+        resp.mark_changed();
+    }
+    resp
 }
 
 /// A speaker dot on the surround panner: label, square position (-1..1, y up = front), height layer.
@@ -1661,6 +1736,44 @@ pub fn context_menu_by_key(resp: &Response) -> bool {
     let pending = egui::Popup::default_response_id(resp).with("focus_first");
     let menu_key = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::F10, pressed: true, modifiers, .. } if modifiers.matches_logically(egui::Modifiers::SHIFT));
     (resp.has_focus() && ctx.input(|i| i.events.iter().any(menu_key))) || ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false)
+}
+
+/// `Ui::menu_button` for a menu with a text field in it: a click inside leaves the menu open, so the field can be typed
+/// in. Its items close it themselves (`Ui::close`).
+pub fn menu_with_a_field<R>(ui: &mut egui::Ui, label: &str, items: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let stays = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let (response, menu) = egui::containers::menu::MenuButton::new(label).config(stays).ui(ui, items);
+    egui::InnerResponse::new(menu.map(|menu| menu.inner), response)
+}
+
+/// The name field of a menu takes the keyboard when the menu opens, also from its button with a key, and whenever nothing
+/// else has it (a click went beside its items), so a key such as Delete never reaches the clips selected behind the menu.
+pub(crate) fn menu_field_has_keys(field: &egui::Response) {
+    let ctx = &field.ctx;
+    let pass = menu_pass(ctx);
+    let drawn = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<(egui::ViewportId, u64)>>(field.id.with("drawn")).replace(pass));
+    let opens = !drawn.is_some_and(|drawn| drawn_last_pass(ctx, drawn));
+    if (opens || ctx.memory(|m| m.focused()).is_none()) && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        field.request_focus();
+    }
+}
+
+/// Whether Enter ended the typing in `field` this pass: it does what the button beside the field does. An Enter still
+/// held down from opening the menu doesn't.
+pub(crate) fn entered(field: &egui::Response) -> bool {
+    let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
+    field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter))
+}
+
+/// The pass that draws a menu with a name field in it, for [`drawn_last_pass`]. Each viewport counts its own passes.
+pub(crate) fn menu_pass(ctx: &egui::Context) -> (egui::ViewportId, u64) {
+    (ctx.viewport_id(), ctx.cumulative_pass_nr())
+}
+
+/// Whether the menu drawn in pass `drawn` is still open now: closed in between, what was typed in it is given up.
+pub(crate) fn drawn_last_pass(ctx: &egui::Context, drawn: (egui::ViewportId, u64)) -> bool {
+    let (viewport, now) = menu_pass(ctx);
+    drawn.0 == viewport && drawn.1 + 1 >= now
 }
 
 /// Whether `id` is a widget of the menu on `layer`, or of a submenu that menu (or one of its submenus) opened.

@@ -28,6 +28,9 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("An import is using that file: wait for it to finish, or cancel it").to_owned());
         return false;
     }
+    // A punch still in its tail is placed first, so the bounce holds it (the dialog comes here
+    // without `run`, which does the same for the command).
+    app.settle_take_tail();
     app.take_editor_edits_for_export();
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
@@ -139,7 +142,7 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
         app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
         return Some(Ok(serde_json::json!({})));
     }
-    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause"));
+    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause" | "cancel_take"));
     if !stops_playback && refuse_during_publication(app) {
         return Some(Err(app.ui.status.clone()));
     }
@@ -272,6 +275,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     });
     if cancel {
         app.bounce = None;
-        app.ui.status = crate::localization::text("Bounce cancelled").into();
+        app.ui.say(crate::localization::text("Bounce cancelled").into());
     }
 }

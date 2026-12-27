@@ -141,7 +141,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
             let rad = side * 0.40;
             p.circle_stroke(c, rad, Stroke::new(1.0, Color32::from_rgb(60, 68, 78)));
             p.circle_stroke(c, rad * 0.55, Stroke::new(1.0, Color32::from_rgb(44, 50, 58)));
-            p.text(pos2(c.x, r.min.y + 8.0), Align2::CENTER_TOP, crate::localization::text("front"), regular(9.0), t.text_dim);
+            p.text(pos2(c.x, r.min.y + 8.0), Align2::CENTER_TOP, crate::localization::text("front"), regular(9.0), Color32::from_rgb(178, 178, 180));
             for (i, sp) in fmt.speakers().iter().enumerate() {
                 let level = peaks.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
                 let ring = if sp.is_height() { rad * 0.55 } else { rad };

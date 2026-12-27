@@ -134,7 +134,8 @@ where things are.
   and Audio-to-MIDI from a sung or played melody. MIDI keyboards play the instruments live and
   are recorded into MIDI clips ([how](docs/midi-input.md)).
 - **Recording:** punch in on a selection or on the fly, pre/post-roll, loop recording with a
-  playlist per take, input monitoring through the full channel strip, and autosave with recovery.
+  playlist per take, Cmd+. (Ctrl+.) to cancel a take while it records, input monitoring through
+  the full channel strip, and autosave with recovery.
 - **Time and tempo:** Bars|Beats, Min:Secs, Timecode (every rate, drop-frame included),
   Feet+Frames and Samples; tempo and meter maps with a tempo editor; linear, parabolic and
   S-curve tempo ramps; key signatures and detected chords; Beat Analysis and Identify Beat;
@@ -262,10 +263,11 @@ variables, man pages and completions), [`docs/control-protocol.md`](docs/control
 one's parameters and details, as JSON).
 
 Open **SoundCraft › Session Audio Health** to check loaded audio availability, sample-rate
-mismatches and clip source bounds across all playlists, including alternate takes. The report
-offers a refresh button and suggests how to resolve each issue. Scripts can obtain the same JSON
-report with `soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media,
-not files on disk, signal levels, plugins or routing.
+mismatches, clip source bounds and clips whose track plays only some of their channels, across all
+playlists, including alternate takes. The report offers a refresh button and suggests how to
+resolve each issue. Scripts can obtain the same JSON report with
+`soundcraft-cli run --demo --cmd 'session.audio_health={}'`. This checks loaded media, not files on
+disk, signal levels, plugins or routing.
 
 ## How it's built
 
@@ -314,7 +316,8 @@ and our effort estimates are in [`ROADMAP.md`](ROADMAP.md); the full assessment 
 [`docs/gaps.md`](docs/gaps.md), and the menu-by-menu comparison in
 [`docs/parity-checklist.md`](docs/parity-checklist.md). Bug reports and wish lists are
 very welcome, in the issues or on Discord. To help test recording, follow the steps in
-[`docs/recording-tests.md`](docs/recording-tests.md).
+[`docs/recording-tests.md`](docs/recording-tests.md). To help test songs from other programs, see
+[`docs/exchange-tries`](docs/exchange-tries/README.md).
 
 ## Downloads
 
@@ -384,6 +387,12 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 RISC-V (riscv64) packages are `soundcraft-<ver>-linux-riscv64.deb`,
 `soundcraft-<ver>-linux-riscv64.rpm`, and `soundcraft-<ver>-linux-riscv64.tar.gz`
 (glibc 2.39+, e.g. Ubuntu 24.04).
+
+SoundCraft asks Linux for realtime priority for its audio threads, so other programs interrupt the
+sound less. Many systems don't give it to ordinary users; the log says so then, and playback works as
+usual. To allow it, put `@audio - rtprio 95` in `/etc/security/limits.d/audio.conf`, add yourself to
+the `audio` group and sign in again. If the log names `RLIMIT_RTTIME` instead, your desktop limits how
+long its programs may work without a pause; starting SoundCraft from a terminal can help.
 
 ### FreeBSD
 

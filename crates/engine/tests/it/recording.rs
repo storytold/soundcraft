@@ -18,7 +18,7 @@ fn nothing_replaces_or_quits_a_session_while_it_records() {
     }
     assert!(e.execute("track.rename", &json!({"track": track, "name": "Take"})).is_ok(), "editing goes on");
     e.transport.recording = false;
-    assert!(e.execute("session.close", &json!({})).is_ok());
+    assert!(e.execute("session.close", &json!({"replace": true})).is_ok());
 }
 
 /// The commands that start playback over somewhere else, three of them with an end: a take would go there with them, and
