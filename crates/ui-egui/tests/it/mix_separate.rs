@@ -475,13 +475,19 @@ fn a_drag_whose_finger_the_system_takes_back_drops_nothing_in_the_separate_windo
         if window == Edit {
             continue;
         }
-        for slow in [false, true] {
+        // How many inputs come at once, from the cancel on or, without a drag, from the first finger's press on.
+        for (dragged, together) in [(true, 1), (true, 2), (true, 3), (false, 2), (false, 4)] {
             let taken_back = after(&|from, to, next| {
-                let next_press = [finger(1, Cancel, to), finger(2, Start, next)];
-                let next_press = if slow { vec![(Mix, next_press.map(|(_, events)| events).concat())] } else { next_press.to_vec() };
-                [finger_drag(1, from, to), next_press, vec![finger(2, End, next)]].concat()
+                let mut at_once = vec![finger(1, Cancel, to), finger(2, Start, next), finger(2, End, next)];
+                let mut inputs = if dragged { finger_drag(1, from, to) } else { Vec::new() };
+                if !dragged {
+                    at_once.insert(0, finger(1, Start, from));
+                }
+                let after = at_once.split_off(together);
+                inputs.push((Mix, at_once.into_iter().flat_map(|(_, events)| events).collect()));
+                [inputs, after].concat()
             });
-            assert!(taken_back == untouched, "{what}: the next tap drops nothing, pressed in the input of the cancel: {slow}");
+            assert!(taken_back == untouched, "{what}: the next tap drops nothing, dragged: {dragged}, {together} at once");
         }
         let again = after(&|from, to, _| {
             [finger_drag(1, from, to), vec![finger(1, Cancel, to)], finger_drag(2, from, to), vec![finger(2, End, to)]].concat()
