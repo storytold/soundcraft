@@ -974,6 +974,39 @@ mod save_tests {
         assert!(given.values().all(|new| new.whole));
     }
 
+    /// The folder is moved away after the first of two same-named imports is written: the name it had is free in the
+    /// folder made again, and the second import must not be given it.
+    #[test]
+    fn two_long_imports_of_one_name_keep_their_own_files_when_the_folder_is_moved_mid_save() {
+        let dir = Scratch::new("moved-mid-save");
+        let _threshold = StreamThreshold::set(1_000);
+        let mut e = Engine::default();
+        for (folder, level) in [("a", 0.25), ("b", 0.5)] {
+            std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+            let wav = dir.0.join(folder).join("long.wav");
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 60_000]] };
+            std::fs::write(&wav, craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+            e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+        }
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let audio_files = dir.0.join("Song/Audio Files");
+        let away = dir.0.join("Song/Away");
+        let _moved = crate::io::AfterAudio::set({
+            let (from, to) = (audio_files.clone(), away.clone());
+            move || {
+                if !to.exists() {
+                    std::fs::rename(&from, &to).unwrap();
+                }
+            }
+        });
+        let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
+        let (saved, ..) = write_session(e.session(), &path, false, &mut given, Some(&mut left_out)).unwrap();
+        let paths: Vec<_> = saved.sources.iter().map(|src| src.path.clone()).collect();
+        assert_eq!(paths.len(), 2);
+        assert_ne!(paths[0], paths[1], "each import has a file of its own");
+        assert!(audio_files.join(paths[1].trim_start_matches("Audio Files/")).is_file());
+    }
+
     /// Two takes in the undo history name one file, and the saved session has neither of them.
     #[test]
     fn two_takes_that_name_one_file_keep_their_own_audio() {

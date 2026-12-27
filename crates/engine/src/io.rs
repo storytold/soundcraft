@@ -2523,6 +2523,14 @@ fn write_session_at(
                 continue;
             }
         };
+        // The name is taken for the rest of this save, whatever the folder holds by then (it may have been moved).
+        names.entry(fold_case(&name)).or_default().extend(sources.iter().copied());
+        #[cfg(test)]
+        AFTER_AUDIO.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -3060,6 +3068,8 @@ thread_local! {
     static DISK_GOES_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The disk is there, without room for another file ([`DiskGoes::full`]).
     static DISK_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What a test does on this thread after each audio file a save has given its name ([`AfterAudio`]).
+    static AFTER_AUDIO: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
     /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
     static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Names [`store_streamed`] on this thread leaves out of a folder's listing.
@@ -3107,6 +3117,25 @@ fn disk_still_there() -> std::io::Result<()> {
             Ok(())
         }
     })
+}
+
+/// While held, `hook` runs after each audio file a save on this thread has written and named.
+#[cfg(test)]
+pub(crate) struct AfterAudio;
+
+#[cfg(test)]
+impl AfterAudio {
+    pub(crate) fn set(hook: impl Fn() + 'static) -> AfterAudio {
+        AFTER_AUDIO.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        AfterAudio
+    }
+}
+
+#[cfg(test)]
+impl Drop for AfterAudio {
+    fn drop(&mut self) {
+        AFTER_AUDIO.with(|h| *h.borrow_mut() = None);
+    }
 }
 
 /// While held, saves on this thread list folders without `name`, as a volume that ignores Unicode
