@@ -468,3 +468,19 @@ fn the_window_keeps_its_size() {
         assert!(narrow.contains_rect(h.get_by_role_and_label(role, name).rect()), "{name}");
     }
 }
+
+/// With the Audition Path set to No Output, the Preview button and the status line say nothing
+/// is heard, so a preview isn't taken for a silent file.
+#[test]
+fn a_preview_with_no_audition_path_says_nothing_is_heard() {
+    let (mut h, _dir) = workspace(60);
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": "none"})).unwrap();
+    h.run_steps(2);
+    preview(&mut h, "Bass.wav");
+    let status = &h.state().ui.status;
+    assert!(status.contains("Bass.wav") && status.contains("No Output"), "{status}");
+    click(&mut h, Role::Button, "Stop Preview");
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": null})).unwrap();
+    preview(&mut h, "Bass.wav");
+    assert!(!h.state().ui.status.contains("No Output"), "{}", h.state().ui.status);
+}

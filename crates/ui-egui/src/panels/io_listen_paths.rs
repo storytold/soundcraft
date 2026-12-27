@@ -1,5 +1,5 @@
 //! Setup › I/O's rows for the output paths the session listens on outside the tracks' own
-//! outputs: the Audition Path, where previews of files play.
+//! outputs: the Audition Path, where previews of files play (or No Output: they are not heard).
 
 use crate::SoundApp;
 use serde_json::{Value, json};
@@ -16,12 +16,18 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
     // Each other path, named as the track output selectors name it: "(Unavailable)" beyond the device.
     let paths: Vec<(String, String)> = s.outputs.iter().skip(1).map(|path| (path.name.clone(), path_label(app, &path.name, channels))).collect();
     let default = crate::localized_format!("Default ({name})", name = main);
+    // No Output: previews are not heard.
+    let off = soundcraft_mix::audition_off(s);
+    let no_output = crate::localization::text("No Output").to_string();
     let mut chosen = None;
     ui.horizontal(|ui| {
         let label = ui.label(crate::localization::text("Audition Path"));
-        let selected = named.as_ref().map_or_else(|| default.clone(), |name| path_label(app, name, channels));
+        let selected = if off { no_output.clone() } else { named.as_ref().map_or_else(|| default.clone(), |name| path_label(app, name, channels)) };
         let combo = egui::ComboBox::from_id_salt("audition_path").selected_text(selected).show_ui(ui, |ui| {
-            if ui.selectable_label(named.is_none(), &default).clicked() && stored {
+            if ui.selectable_label(off, &no_output).clicked() && !off {
+                chosen = Some(json!(soundcraft_mix::AUDITION_NONE));
+            }
+            if ui.selectable_label(named.is_none() && !off, &default).clicked() && stored {
                 chosen = Some(Value::Null);
             }
             for (name, shown) in &paths {
@@ -32,8 +38,13 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
             }
         });
         let available = named.as_ref().is_none_or(|name| path_fits(app, name, channels));
-        let hover =
-            if available { "Where previews of files play" } else { "The path is beyond this device's outputs: previews play on the main path" };
+        let hover = if off {
+            "Previews of files are not heard: choose an output path for them"
+        } else if available {
+            "Where previews of files play"
+        } else {
+            "The path is beyond this device's outputs: previews play on the main path"
+        };
         combo.response.labelled_by(label.id).on_hover_text(crate::localization::text(hover));
     });
     if let Some(path) = chosen {

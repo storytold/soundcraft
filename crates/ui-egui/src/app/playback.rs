@@ -1936,7 +1936,16 @@ impl SoundApp {
         self.set_preview_sound(p);
         match p.preview(at, move |wanted| source.decoder(wanted)) {
             Ok(()) => {
-                self.ui.say(previewing(&path));
+                // Played on no output: said, so it isn't taken for a silent file.
+                let said = if soundcraft_mix::audition_off(self.engine.session()) {
+                    crate::localized_format!(
+                        "Previewing {name} (Audition Path: No Output, nothing is heard)",
+                        name = crate::panels::workspace::file_name(&path)
+                    )
+                } else {
+                    previewing(&path)
+                };
+                self.ui.say(said);
                 self.workspace.previewing = Some(path);
                 self.workspace.downloading = downloads;
             }

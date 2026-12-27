@@ -1439,7 +1439,13 @@ fn io_error_id() -> egui::Id {
 pub(super) fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {
-        Ok(_) => ctx.data_mut(|data| data.remove::<String>(io_error_id())),
+        Ok(v) => {
+            ctx.data_mut(|data| data.remove::<String>(io_error_id()));
+            // What the edit did beyond what was asked, such as the Audition Path set to No Output.
+            if let Some(note) = v.get("note").and_then(Value::as_str) {
+                app.ui.say(crate::localization::text(note).to_string());
+            }
+        }
         Err(error) => {
             let text = crate::localization::error_text(plain_error(error));
             app.ui.status = text.clone();

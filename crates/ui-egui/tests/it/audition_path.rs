@@ -70,3 +70,42 @@ fn a_path_beyond_the_device_is_named_unavailable() {
     let combo = h.get_by_role_and_label(Role::ComboBox, "Audition Path");
     assert_eq!(combo.accesskit_node().value().as_deref(), Some("Phones (Unavailable)"));
 }
+
+/// No Output is listed first. Choosing it, and deleting the chosen path (which sets it), are said,
+/// and a preview then says it isn't heard.
+#[test]
+fn no_output_is_chosen_set_by_deleting_the_path_and_said_when_previewing() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+    app.run("window.io_setup", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::ComboBox, "Audition Path").click();
+    h.run_steps(3);
+    let entries: Vec<String> = h.query_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
+    let at = |label: &str| entries.iter().position(|e| e == label);
+    assert!(at("No Output").is_some() && at("No Output") < at("Default (Out 1-2)"), "No Output first: {entries:?}");
+    h.get_by_role_and_label(Role::Button, "No Output").click();
+    h.run_steps(3);
+    let off = |h: &Harness<'_, SoundApp>| soundcraft_mix::audition_off(h.state().engine.session());
+    assert!(off(&h));
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Audition Path").accesskit_node().value().as_deref(), Some("No Output"));
+    assert!(h.state_mut().engine.undo());
+    h.run_steps(2);
+    assert!(!off(&h));
+    // Phones chosen, then deleted in the window.
+    h.state_mut().run("setup.audition_path", json!({"path": "Phones"})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Delete output Phones").click();
+    h.run_steps(3);
+    assert!(off(&h), "deleting the chosen path sets No Output");
+    assert!(h.state().ui.status.contains("No Output"), "and says so: {}", h.state().ui.status);
+}

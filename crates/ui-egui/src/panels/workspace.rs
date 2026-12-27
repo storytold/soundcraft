@@ -504,7 +504,13 @@ fn play_or_stop(app: &mut SoundApp, ui: &mut Ui, audio: Option<&Path>) {
     let button = ui.add_enabled(why.is_none(), framed(text("Preview")));
     if let Some(why) = why {
         button.on_disabled_hover_text(why);
-    } else if button.on_hover_text(text("Listen to the chosen file without importing it")).clicked()
+    } else if button
+        .on_hover_text(text(if soundcraft_mix::audition_off(app.engine.session()) {
+            "The Audition Path is No Output: nothing is heard. Choose one in Setup › I/O."
+        } else {
+            "Listen to the chosen file without importing it"
+        }))
+        .clicked()
         && let Some(path) = audio
     {
         preview(app, path, 0.0);
