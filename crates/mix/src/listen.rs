@@ -337,6 +337,17 @@ impl Listen {
         (self.mute, self.mute_now, self.hold_value) = (0.0, 0.0, 0.0);
     }
 
+    /// Where its buffers are and how much room they have, for tests that see a render make none.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> Vec<(usize, usize)> {
+        use super::strip::place;
+        let planar = [&self.wait, &self.now, &self.mute_env, &self.mute_now_env];
+        let lines = [&self.wait_line, &self.bus_line, &self.mute_line, &self.mute_now_line].map(|l| &l.bufs);
+        let mut out: Vec<_> = planar.into_iter().chain(lines).flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))).collect();
+        out.extend([place(&self.lfe_wait), place(&self.lfe_now), place(&self.by_id), place(&self.folders), place(&self.heard)]);
+        out
+    }
+
     /// The loudest sample of each channel of the bus in the last block.
     pub(crate) fn peaks(&self) -> [f32; MAX_CHANNELS] {
         self.peaks

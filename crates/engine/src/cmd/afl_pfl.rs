@@ -164,6 +164,7 @@ fn afl_pfl_level(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use crate::Engine;
     use serde_json::{Value, json};
+    use soundcraft_mix::ListenMode;
 
     /// An engine with two tracks and a stereo "Phones" output path on channels 3-4.
     fn engine() -> Engine {
@@ -388,5 +389,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(sip.len() > 1);
         assert!(sip == afl, "the stems are the same in AFL mode");
+    }
+
+    /// A tiny deterministic generator, so a failing sequence can be run again from its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n.max(1) as u64) as usize
+        }
+    }
+
+    /// What Undo and Redo take back and bring again: the tracks, the paths and busses, and the
+    /// session's AFL/PFL settings.
+    fn doc(e: &Engine) -> Value {
+        let s = e.session();
+        json!({
+            "tracks": s.tracks, "outputs": s.outputs, "busses": s.busses,
+            "path": soundcraft_mix::afl_pfl_path(s), "mode": s.edit.solo_mode,
+            "afl": soundcraft_mix::listen_level_db(s, ListenMode::Afl), "pfl": soundcraft_mix::listen_level_db(s, ListenMode::Pfl),
+        })
+    }
+
+    /// Random commands as a script or a person might send them, bad ones included: ids of tracks
+    /// that are gone, numbers out of range or not numbers, unknown modes and paths. Nothing panics,
+    /// the levels stay in range, PFL never comes into effect with a solo made outside it, and
+    /// undoing every step and redoing them all ends where the commands left the session.
+    #[test]
+    fn random_commands_keep_the_afl_pfl_state_sound() {
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut e = engine();
+            for _ in 0..120 {
+                let ids: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).chain([9_999]).collect();
+                let track = ids[rng.below(ids.len())];
+                let before = soundcraft_mix::listen_mode(e.session());
+                let (id, p) = match rng.below(14) {
+                    0 | 1 => ("mix.solo", json!({"track": track, "value": rng.below(2) == 0})),
+                    2 => ("mix.solo", json!({"tracks": ids, "exclusive": true, "value": true})),
+                    3 => ("options.solo_mode", json!({"mode": (["sip", "afl", "pfl", "momentary", "AFL", "", "pfl+xor"][rng.below(7)])})),
+                    4 => ("options.solo_mode", json!({"xor": rng.below(2) == 0})),
+                    5 => (
+                        "setup.afl_pfl_path",
+                        json!({"path": ([json!("Phones"), json!("phones"), json!("Out 1-2"), Value::Null, json!("Nowhere"), json!(7)][rng.below(6)])}),
+                    ),
+                    6 => (
+                        "mix.afl_pfl_level",
+                        json!({"mode": (["afl", "pfl", "cue"][rng.below(3)]), "db": ([json!(-1e308), json!(1e308), json!(-0.0), json!("nan"), json!(f64::NAN), json!(6.0)][rng.below(6)])}),
+                    ),
+                    7 => ("mix.afl_pfl_level", json!({"reset": true})),
+                    8 => (
+                        "setup.io",
+                        json!({"action": "rename_output", "name": (["Phones", "Cue"][rng.below(2)]), "new_name": (["Cue", "Phones"][rng.below(2)])}),
+                    ),
+                    9 => ("setup.io", json!({"action": (["delete_output", "create_output"][rng.below(2)]), "name": "Phones", "first_channel": 2})),
+                    10 => ("mix.mute", json!({"track": track})),
+                    11 => ("mix.solo_safe", json!({"track": track})),
+                    12 => ("mix.clear_solos", json!({})),
+                    _ => ("track.new", json!({"kind": (["audio", "aux", "midi", "folder"][rng.below(4)])})),
+                };
+                let _ = e.execute(id, &p);
+                // An Undo may bring back PFL as it was, with the solos made in it: that is no switch.
+                let undone = rng.below(10) == 0 && e.undo();
+                let s = e.session();
+                for mode in [ListenMode::Afl, ListenMode::Pfl] {
+                    let db = soundcraft_mix::listen_level_db(s, mode);
+                    assert!(db.is_finite() && (-144.0..=12.0).contains(&db), "seed {seed}: {id} {p}: {db}");
+                }
+                // PFL that came into effect with this command finds no solo.
+                if !undone && soundcraft_mix::listen_mode(s) == Some(ListenMode::Pfl) && before != Some(ListenMode::Pfl) {
+                    assert!(!solos(&e).iter().any(|x| *x), "seed {seed}: {id} {p} brought PFL in with solos");
+                }
+            }
+            let end = doc(&e);
+            let mut undone = 0;
+            while e.undo() {
+                undone += 1;
+            }
+            for _ in 0..undone {
+                assert!(e.redo());
+            }
+            // Redo may clear solos that come back into PFL from outside it; the rest is as it was.
+            let mut back = doc(&e);
+            let mut want = end.clone();
+            if soundcraft_mix::listen_mode(e.session()) == Some(ListenMode::Pfl) {
+                for d in [&mut back, &mut want] {
+                    for t in d["tracks"].as_array_mut().into_iter().flatten() {
+                        t["mixer"]["solo"] = json!(false);
+                    }
+                }
+            }
+            assert_eq!(back, want, "seed {seed}: undo all, redo all");
+        }
+    }
+
+    /// Ten thousand mode switches in a row, with solos coming and going: every switch to PFL
+    /// clears them, every other keeps them, and nothing builds up.
+    #[test]
+    fn ten_thousand_mode_switches_follow_the_rule_every_time() {
+        let mut e = engine();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        for i in 0..10_000 {
+            let to = ["afl", "pfl", "sip"][i % 3];
+            if i % 2 == 0 {
+                solo_all(&mut e);
+            }
+            let had = solos(&e);
+            let was = effective(&e);
+            mode(&mut e, json!({"mode": to})).unwrap();
+            let want = if to == "pfl" && was != "pfl" { vec![false; had.len()] } else { had };
+            assert_eq!(solos(&e), want, "switch {i} to {to}");
+        }
+        assert!(e.session().edit.flags.iter().filter(|f| f.starts_with(soundcraft_mix::AFL_PFL_PATH_KEY)).count() == 1);
     }
 }
