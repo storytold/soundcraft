@@ -118,6 +118,12 @@ pub(crate) fn connected(app: &SoundApp, first: usize, count: usize) -> bool {
     app.player.as_ref().is_none_or(|player| player.device_channels == 0 || player.has_outputs(first..first + count))
 }
 
+/// Whether the `count` hardware outputs from `first` (counted from 0) are played by devices that
+/// have asked for audio, not only by ones still opening; true without a device.
+pub(crate) fn confirmed(app: &SoundApp, first: usize, count: usize) -> bool {
+    app.player.as_ref().is_none_or(|player| player.device_channels == 0 || player.confirmed_outputs(first..first + count))
+}
+
 /// What the status line says when further devices leave outputs silent.
 pub(crate) fn trouble(silent: &[ExtraStatus]) -> Option<String> {
     let names: Vec<String> = silent.iter().map(|s| format!("{} (“{}”)", outputs(&s.output), s.output.device)).collect();

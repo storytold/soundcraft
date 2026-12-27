@@ -273,6 +273,18 @@ impl Extras {
         outputs.all(|c| c < main_channels || self.lines.iter().any(|(_, f)| self.state(f).silent() < 2 && f.plays(c)))
     }
 
+    /// Like [`Extras::have`], but a device that has not yet asked for audio does not count: whether
+    /// each output is played by a device that has shown it plays, not only by one that was asked for.
+    pub(crate) fn confirmed(&self, main_channels: usize, mut outputs: std::ops::Range<usize>) -> bool {
+        outputs.all(|c| {
+            c < main_channels
+                || self.lines.iter().any(|(_, f)| {
+                    let state = self.state(f);
+                    state != ExtraState::Opening && state.silent() < 2 && f.plays(c)
+                })
+        })
+    }
+
     /// The hardware outputs there are with a main device of `main_channels`.
     pub(crate) fn width(&self, main_channels: usize) -> usize {
         self.lines.iter().map(|(o, _)| o.end()).fold(main_channels, usize::max)

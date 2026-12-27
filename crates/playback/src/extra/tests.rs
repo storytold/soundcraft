@@ -227,6 +227,24 @@ fn outputs_of_a_device_that_cannot_play_are_not_available() {
     assert!(extras.have(2, 0..4) && !extras.have(2, 4..5) && !extras.have(2, 3..6));
 }
 
+/// A device that has not asked for audio yet covers its outputs, but they are not confirmed.
+#[test]
+fn outputs_of_a_device_that_is_opening_are_not_confirmed() {
+    let output = ExtraOutput { device: "A".into(), first: 2, channels: 2 };
+    let extras = Extras::new("WASAPI", &AudioConfig { extra_outputs: vec![output], ..Default::default() }, 2);
+    let feed = Arc::clone(&extras.feeds()[0]);
+    feed.set_state(ExtraState::Opening);
+    assert!(extras.have(2, 0..4) && extras.confirmed(2, 0..2) && !extras.confirmed(2, 0..4) && !extras.confirmed(2, 3..4));
+    for state in [ExtraState::Playing, ExtraState::Narrow] {
+        feed.set_state(state);
+        assert!(extras.confirmed(2, 0..4), "{state:?}");
+    }
+    for state in [ExtraState::Unavailable, ExtraState::Lost, ExtraState::Taken, ExtraState::NotAnswering] {
+        feed.set_state(state);
+        assert!(!extras.confirmed(2, 2..3), "{state:?}");
+    }
+}
+
 #[test]
 fn the_main_device_and_the_further_ones_each_get_their_outputs() {
     let feed = Arc::new(Feed::new(3, 1));

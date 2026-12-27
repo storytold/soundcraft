@@ -437,6 +437,12 @@ impl Player {
         self.extras.have(usize::from(self.main_device_channels), outputs)
     }
 
+    /// [`Player::has_outputs`], but only for outputs whose device has already asked for audio: one
+    /// still opening may yet be refused.
+    pub fn confirmed_outputs(&self, outputs: std::ops::Range<usize>) -> bool {
+        self.extras.confirmed(usize::from(self.main_device_channels), outputs)
+    }
+
     /// The further output devices that leave outputs silent, each told once.
     pub fn extra_trouble(&self) -> Vec<extra::ExtraStatus> {
         self.extras.trouble()
