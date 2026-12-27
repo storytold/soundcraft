@@ -2007,30 +2007,30 @@ impl SoundApp {
         }
     }
 
-    /// Keeps the line about a preview `running` true when the Audition Path changes, by a command,
-    /// Undo or Redo, or another session. One heard nowhere is heard once a path is chosen (it fades
-    /// in there); one heard keeps its path, so its line stays. A note an I/O Setup edit said stays
-    /// while what it says holds: one undone gives way to the preview's line.
+    /// Keeps the status line true when the Audition Path changes, by a command or by Undo or Redo,
+    /// and says nothing otherwise. A preview `running` heard nowhere is heard once a path is chosen
+    /// (it fades in there), and its line says so; one heard keeps its path, and its line. A note an
+    /// I/O Setup edit said (No Output, its path deleted) stays while it holds; once a path is
+    /// chosen again, as by Undo, it gives way to the preview's line, or goes.
     fn follow_audition_path(&mut self, running: bool) {
         let session = self.engine.session();
-        let now = soundcraft_mix::path_setting(session, soundcraft_mix::AUDITION_PATH_KEY).map(str::to_owned);
-        let off = soundcraft_mix::audition_off(session);
-        if self.workspace.audition_seen.as_ref() == Some(&now) {
+        let now = soundcraft_mix::path_setting(session, soundcraft_mix::AUDITION_PATH_KEY);
+        if self.workspace.audition_seen.as_ref().map(Option::as_deref) == Some(now) {
             return;
         }
-        let first = self.workspace.audition_seen.is_none();
-        self.workspace.audition_seen = Some(now);
-        if !off {
-            self.workspace.previewing_unheard = false;
+        let off = soundcraft_mix::audition_off(session);
+        self.workspace.audition_seen = Some(now.map(str::to_owned));
+        if off {
+            return;
         }
-        let note_holds = off && self.workspace.audition_note.as_deref().is_some_and(|note| self.ui.status == note);
-        if !off && self.workspace.audition_note.as_deref().is_some_and(|note| self.ui.status == note) {
-            self.workspace.audition_note = None;
-        }
-        let Some(path) = self.workspace.previewing.clone().filter(|_| running && !first && !note_holds) else { return };
-        let line = previewing_line(&path, self.workspace.previewing_unheard);
-        if self.ui.status != line {
-            self.ui.say(line);
+        let showing_note = self.workspace.audition_note.take().is_some_and(|note| self.ui.status == note);
+        let was_unheard = std::mem::take(&mut self.workspace.previewing_unheard);
+        match self.workspace.previewing.clone().filter(|_| running) {
+            Some(path) if showing_note || (was_unheard && self.ui.status == previewing_line(&path, true)) => {
+                self.ui.say(previewing_line(&path, false));
+            }
+            None if showing_note => self.ui.status.clear(),
+            _ => {}
         }
     }
 

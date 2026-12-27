@@ -504,13 +504,22 @@ fn deleting_the_audition_paths_output_mid_preview_is_said_and_undo_gives_the_lin
     run(&mut h, "setup.audition_path", serde_json::json!({"path": "Phones"}));
     preview(&mut h, "Bass.wav");
     assert_eq!(h.state().ui.status, "Previewing Bass.wav");
+    let said = h.state().ui.announcements;
     run(&mut h, "setup.io", serde_json::json!({"action": "delete_output", "name": "Phones"}));
     h.run_steps(5);
     assert!(sounding(&h), "the preview under way plays on");
-    assert_eq!(h.state().ui.status, "Audition Path set to No Output: its output path was deleted");
+    let note = "Audition Path set to No Output: its output path was deleted";
+    assert_eq!(h.state().ui.status, note);
+    assert_eq!(h.state().ui.announcements, said + 1, "said once");
     run(&mut h, "edit.undo", serde_json::json!({}));
     h.run_steps(5);
     assert_eq!(h.state().ui.status, "Previewing Bass.wav", "the note no longer holds");
+    // With no preview, an undone note goes.
+    click(&mut h, Role::Button, "Stop Preview");
+    run(&mut h, "setup.io", serde_json::json!({"action": "delete_output", "name": "Phones"}));
+    assert_eq!(h.state().ui.status, note);
+    run(&mut h, "edit.undo", serde_json::json!({}));
+    assert_ne!(h.state().ui.status, note);
 }
 
 /// A preview heard nowhere says so while it plays, says it is heard once a path is chosen, and

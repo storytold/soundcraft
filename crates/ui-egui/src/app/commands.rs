@@ -289,7 +289,8 @@ impl SoundApp {
         }
     }
 
-    /// Says what an import or a save that went through could not do.
+    /// Says what an import or a save that went through could not do, and what an I/O Setup edit did
+    /// beyond what was asked (its note, kept for [`Self::follow_audition_path`]).
     pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
         let says =
             matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
