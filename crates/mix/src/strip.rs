@@ -4,7 +4,7 @@ use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
-use super::routing::solo_muted;
+use super::routing::{FolderSolo, solo_muted};
 use super::send_automation::SignalAge;
 use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
@@ -276,12 +276,14 @@ impl ArmedInput {
     }
 }
 
-/// The block being rendered: where it starts, its length, and whether any track is soloed.
+/// The block being rendered: where it starts, its length, whether any track is soloed and which tracks a soloed
+/// folder holds.
 #[derive(Clone, Copy)]
-pub(crate) struct Block {
+pub(crate) struct Block<'a> {
     pub(crate) pos: Samples,
     pub(crate) frames: usize,
     pub(crate) any_solo: bool,
+    pub(crate) folders: &'a FolderSolo,
 }
 
 fn zero_buf(buf: &mut [Vec<f32>], frames: usize) {
@@ -559,8 +561,15 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
-pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
-    let Block { pos, frames, any_solo } = blk;
+pub(crate) fn process_strip(
+    s: &Session,
+    (index, t): (usize, &Track),
+    strip: &mut Strip,
+    busses: &HashMap<BusId, BusBuf>,
+    live: &LiveInput<'_>,
+    blk: Block,
+) {
+    let Block { pos, frames, any_solo, folders } = blk;
     zero_buf(&mut strip.buf, frames);
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
@@ -597,7 +606,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     run_inserts(t, strip, blk, &transport, input_age);
-    let soloed_out = solo_muted(s, t, any_solo);
+    let soloed_out = solo_muted(s, index, t, any_solo, folders);
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         strip.pre.resize_with(strip.buf.len(), Vec::new);

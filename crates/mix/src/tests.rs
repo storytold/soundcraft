@@ -2716,8 +2716,6 @@ fn soloing_a_nested_folder_keeps_descendants_and_a_solo_safe_return_audible() {
     let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
     let return_track = s.track_mut(aux).unwrap();
     return_track.mixer.input = Route::Bus(bus);
-    // An Aux fed by a soloed source is muted unless explicitly Solo Safe.
-    return_track.mixer.solo_safe = true;
     let outer_track = s.track_mut(outer).unwrap();
     outer_track.mixer.solo = true;
     let inner_track = s.track_mut(inner).unwrap();
@@ -2736,6 +2734,12 @@ fn soloing_a_nested_folder_keeps_descendants_and_a_solo_safe_return_audible() {
     s.track_mut(child).unwrap().mixer.mute = true;
     let muted = render_range(&s, Range::new(0, 4800), 512);
     assert!(muted[0][2000].abs() < 1e-6, "manual child mute must remain effective");
+
+    // With nothing soloed feeding it, the return is heard only as a Solo Safe one.
+    s.track_mut(child).unwrap().mixer.sends[0] = None;
+    assert!(solo_mutes(&s, s.track(aux).unwrap()));
+    s.track_mut(aux).unwrap().mixer.solo_safe = true;
+    assert!(!solo_mutes(&s, s.track(aux).unwrap()));
 }
 
 #[test]
@@ -2747,6 +2751,12 @@ fn soloing_a_folder_does_not_make_it_solo_safe() {
     t.mixer.solo = true;
     assert!(!t.mixer.solo_safe);
     assert!(!solo_mutes(&s, s.track(child).unwrap()));
+
+    // With its own solo off, another track's solo mutes the folder like any other track.
+    let other = add_dc_track(&mut s, 0.5, 4800);
+    s.track_mut(folder).unwrap().mixer.solo = false;
+    s.track_mut(other).unwrap().mixer.solo = true;
+    assert!(solo_mutes(&s, s.track(folder).unwrap()));
 }
 
 #[test]
@@ -2760,6 +2770,11 @@ fn an_inactive_solo_does_not_activate_solo_routing() {
 
     assert!(!crate::routing::any_solo(&s));
     assert!(!solo_mutes(&s, s.track(child).unwrap()));
+
+    // With the solo on through another track, the inactive folder keeps nothing in it audible.
+    let other = add_dc_track(&mut s, 0.5, 4800);
+    s.track_mut(other).unwrap().mixer.solo = true;
+    assert!(solo_mutes(&s, s.track(child).unwrap()));
 }
 
 #[test]
