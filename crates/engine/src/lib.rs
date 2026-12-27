@@ -839,6 +839,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// The copy this engine saved last, kept only after [`Engine::keep_saved_copy`].
+    saved_copy: Option<io::SavedCopy>,
     /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
     offered_session: Option<io::LoadedSession>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
@@ -1064,6 +1066,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            saved_copy: None,
             offered_session: None,
             movie: None,
             live_plugins: None,
@@ -1272,6 +1275,12 @@ impl Engine {
         Arc::make_mut(&mut self.doc)
     }
 
+    /// For an engine that runs an export in place of the open one: keeps what Save Session Copy In
+    /// writes, for [`io::follow_saved_copy`].
+    pub fn keep_saved_copy(&mut self) {
+        self.saved_copy = Some(io::SavedCopy::default());
+    }
+
     /// The versions of the session Undo and Redo can bring back.
     pub(crate) fn past_sessions(&mut self) -> impl Iterator<Item = &mut Arc<Session>> {
         let displaced =
@@ -1282,7 +1291,6 @@ impl Engine {
     /// Changes what media is online, in the session and in every version of it Undo, Redo and the
     /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
     /// lose it again.
-    #[cfg(any(unix, windows))]
     pub(crate) fn update_media(&mut self, waiting: impl Fn(&Session) -> bool, mut change: impl FnMut(&mut Session)) {
         let mut update = |doc: &mut Arc<Session>| {
             if !waiting(doc) {
@@ -1704,6 +1712,17 @@ impl Engine {
     /// last saved, which reopening it brings back.
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
         self.kept_doc_arcs().map(Arc::as_ref)
+    }
+
+    /// Whether the open session, or one Undo or Redo can bring back, has an import that plays its
+    /// original from disk and is not saved yet: the autosave's copy may be all that is left of it
+    /// once that file is gone, so the autosave is kept while this holds.
+    pub fn plays_unsaved_original(&self) -> bool {
+        std::iter::once(self.session()).chain(self.kept_docs()).any(|s| {
+            s.sources
+                .iter()
+                .any(|src| src.unsaved && !io::linked(src) && s.pool.get(src.id).is_some_and(|audio| soundcraft_mix::streamed(audio).is_some()))
+        })
     }
 
     /// [`Engine::kept_docs`], to hold on to them while the live one changes.

@@ -29,6 +29,8 @@ mod impulse_library;
 mod insert_sections;
 mod instrument;
 mod key_names;
+#[cfg(any(unix, windows))]
+mod media;
 mod merge_strip;
 mod midi;
 pub(crate) mod midi_clipboard;
@@ -204,6 +206,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(tab::specs());
         v.extend(query::specs());
         v.extend(health::specs());
+        #[cfg(any(unix, windows))]
+        v.extend(media::specs());
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());

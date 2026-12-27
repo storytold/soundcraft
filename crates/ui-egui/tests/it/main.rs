@@ -54,6 +54,7 @@ mod input_quantize;
 mod insert_bypass_gestures;
 mod insert_drag;
 mod insert_instruments;
+mod insert_list;
 mod insert_on_many_tracks;
 mod insert_sections;
 mod instrument_drag;
@@ -77,6 +78,8 @@ mod midi_header_menus;
 mod midi_inputs;
 mod midi_key_names;
 mod midi_note_keys;
+mod midi_output;
+mod midi_output_fallback;
 mod midi_panel;
 mod midi_quantize;
 mod midi_reference;
@@ -169,3 +172,6 @@ mod window_shortcuts;
 mod workspace_preview;
 mod zoom_centre;
 mod zoom_toggle;
+
+#[cfg(any(unix, windows))]
+mod media_relink_dialog;

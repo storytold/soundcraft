@@ -102,6 +102,10 @@ fn a_key_named_from_its_menu_shows_the_name_on_the_key_and_on_its_step_row() {
         _ => false,
     });
     assert!(note_there, "a long name leaves its note whole");
+    h.get_by_role_and_label(Role::Button, "Randomize").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, &format!("Randomize {long} ({c1})")).is_some(), "the menu of the row");
+    press(&mut h, Modifiers::NONE, Key::Escape);
     h.state_mut().run("midi.key_names", json!({"track": "Drums", "names": {"36": null}})).unwrap();
     h.state_mut().run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
     h.run_steps(3);

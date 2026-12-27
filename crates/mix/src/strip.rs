@@ -3,7 +3,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
-use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
+use super::pan::{PanSpec, apply_matrix, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
 use super::routing::active_vca;
@@ -882,21 +882,28 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         }
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
-        let m = if src.fmt == dst_fmt && ns == nd {
-            identity_matrix(ns)
-        } else if ns == 1 && nd == 2 {
-            // A mono bus feeds both sides of a stereo aux.
-            let mut m = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
-            m[0][0] = 1.0;
-            m[0][1] = 1.0;
-            m
+        // A unity mapping writes the whole strip. Adding positive zero
+        // preserves the signed-zero behavior of the matrix accumulator.
+        let duplicate = ns == 1 && nd == 2;
+        if ((src.fmt == dst_fmt && ns == nd) || duplicate) && nd <= MAX_CHANNELS {
+            for (i, output) in strip.buf.iter_mut().enumerate() {
+                let input = src.buf.get(if duplicate { 0 } else { i }).map(Vec::as_slice).unwrap_or_default();
+                let n = frames.min(output.len()).min(input.len());
+                let (head, tail) = output.split_at_mut(n);
+                for (y, x) in head.iter_mut().zip(input) {
+                    *y = 0.0 + *x;
+                }
+                tail.iter_mut().take(frames - n).for_each(|x| *x = 0.0);
+            }
         } else {
+            zero_buf(&mut strip.buf, frames);
             let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
-            build_matrix(src.fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3)
-        };
-        apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
+            let m = build_matrix(src.fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3);
+            apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
+        }
         return input_age;
     }
+    zero_buf(&mut strip.buf, frames);
     // Without an input, it may still play what went in before.
     strip.resting = true;
     strip.fed_age
@@ -1205,7 +1212,10 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, soloed_out, .. } = blk;
-    zero_buf(&mut strip.buf, frames);
+    // Bus readers initialize the entire strip in read_aux_bus.
+    if !crate::routing::reads_bus(t) || crate::plays_live_input(t) {
+        zero_buf(&mut strip.buf, frames);
+    }
     strip.input_level = [0.0; MAX_CHANNELS];
     let hears_input = t.kind == TrackKind::Audio
         && !live.input.is_empty()

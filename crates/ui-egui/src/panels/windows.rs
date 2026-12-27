@@ -30,6 +30,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_audio_health;
     win(ctx, &mut open, "Session Audio Health", vec2(620.0, 360.0), |ui| {
+        #[cfg(any(unix, windows))]
+        egui::ScrollArea::vertical().id_salt("missing_files").max_height(105.0).show(ui, |ui| {
+            let session = app.engine.session();
+            for src in session.sources.iter().filter(|x| x.media_identity.is_none() && !session.pool.contains(x.id)) {
+                ui.horizontal(|ui| {
+                    if ui.button(crate::localization::text("Relink Audio…")).clicked() {
+                        app.dialogs.set(crate::dialogs::Dialog::RelinkAudio {
+                            source: src.id,
+                            name: format!("{} — {}", src.name, src.path),
+                            path: String::new(),
+                            confirmed: false,
+                            error: String::new(),
+                        });
+                    }
+                    ui.label(format!("{} — {}", src.name, src.path));
+                });
+            }
+        });
         let refresh = ui.button(crate::localization::text("Refresh Report")).clicked();
         if app.audio_health_report.is_none() || refresh {
             app.audio_health_report = Some(app.engine.execute("session.audio_health", &json!({})).map_err(|error| error.to_string()));
@@ -582,8 +600,12 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
+    st.insert_slots = app.ui.insert_slots;
     st.show_frame_time = app.ui.show_frame_time;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
+    // window layout.
+    st.midi_sync = app.ui.midi_sync.clone();
     // The record offset calibrates this machine's interface, not a window layout.
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;

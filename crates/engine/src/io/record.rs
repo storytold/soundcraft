@@ -847,6 +847,31 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A take file in a folder that can't be searched any more is still there: it is reported, not
+    /// passed over as missing. One that is gone already is passed over.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_file_that_cannot_be_reached_is_reported_not_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Takes");
+        std::fs::create_dir(&folder).unwrap();
+        let take = folder.join("Vox_01.wav");
+        std::fs::write(&take, b"RIFF").unwrap();
+        let e = Engine::default();
+        assert!(delete_takes(&e, &[folder.join("gone.wav")]).is_empty(), "a file that is gone is not a failure");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Root reaches it all the same: then there is nothing to test here.
+        let reachable = std::fs::metadata(&take).is_ok();
+        let left = if reachable { Vec::new() } else { delete_takes(&e, std::slice::from_ref(&take)) };
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if reachable {
+            return;
+        }
+        assert!(take.exists());
+        assert!(left.len() == 1 && left[0].contains("Vox_01.wav"), "{left:?}");
+    }
+
     fn armed(e: &mut Engine, name: &str, format: &str, input: &str) -> TrackId {
         let id = e.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].as_u64().unwrap();
         e.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
@@ -1983,7 +2008,7 @@ mod record_tests {
         let heard = soundcraft_mix::render_range(e.session(), range, 1_024);
         assert_eq!(save_session(&mut e, &session).unwrap(), 0, "the take is saved where it was recorded");
         let copy = dir.join("Copy/Song.scraft").to_string_lossy().into_owned();
-        super::super::session::save_session_copy(&e, &copy).unwrap();
+        super::super::session::save_session_copy(&mut e, &copy).unwrap();
         for saved in [&session, &copy] {
             let mut back = Engine::default();
             assert_eq!(super::super::session::open_session(&mut back, saved).unwrap(), Vec::<String>::new());

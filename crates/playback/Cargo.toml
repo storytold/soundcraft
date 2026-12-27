@@ -28,9 +28,12 @@ coreaudio-rs = { version = "0.14.2", default-features = false, features = ["core
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 cpal = { workspace = true, features = ["wasm-bindgen"] }
 
-# MIDI devices (ALSA sequencer, CoreMIDI, WinMM). Elsewhere there is no MIDI input (midi.rs).
+# MIDI devices (ALSA sequencer, CoreMIDI, WinMM). Elsewhere there is no MIDI input (midi.rs) or
+# output (sync_output.rs).
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 midir.workspace = true
+# Raises the MIDI output worker's scheduling priority where the host allows it.
+thread-priority = "3.1.1"
 
 # The audio threads ask Windows for real-time priority, so a busy computer doesn't hold them up.
 [target.'cfg(windows)'.dependencies]
@@ -45,6 +48,7 @@ asio = ["cpal/asio"]
 # Tracks set up as a user does, for the test of takes from many inputs.
 soundcraft-engine.workspace = true
 serde_json.workspace = true
+soundcraft-midi.workspace = true
 # The test CLAP plugin (crates/clap-host/tests/fixture), for live-instance tests.
 soundcraft-clap-host.workspace = true
 
