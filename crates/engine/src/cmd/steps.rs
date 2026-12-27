@@ -496,7 +496,9 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
         for (_, n) in notes.iter_mut().filter(|(_, n)| (0..l.span).contains(&n.start) && !unswung.contains(&n.pitch)) {
             let step = l.nearest(n.start);
             let start = l.start_at(step, new);
-            if n.start == start || (n.start != l.start_at(step, 0) && n.start != l.start_at(step, l.swing)) {
+            // Late on a step that is no off-beat, too: the clip was moved by a sixteenth after it got its swing.
+            let late = l.origin + step * l.len + l.swing;
+            if n.start == start || ![l.start_at(step, 0), l.start_at(step, l.swing), late].contains(&n.start) {
                 continue;
             }
             // A note that ends on the grid keeps its end, so it does not run into the next step; any other keeps its length.
@@ -520,9 +522,12 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
         // Where the note's end stayed, what would go past it stops there, still on the note unless it is the release.
         for (c, was) in ctrls.iter_mut().zip(ticks).filter(|(c, was)| c.tick > *was) {
             let CtrlKind::PolyPressure(key) = c.kind else { continue };
-            let note = ends.range((c.channel, key, i64::MIN)..=(c.channel, key, c.tick)).next_back();
+            let last = i64::from(c.value != 0);
+            let begun = ends.range((c.channel, key, i64::MIN)..=(c.channel, key, c.tick));
+            // A shorter note can begin and end while the one the event belongs to goes on.
+            let note = begun.clone().rev().find(|(_, end)| **end - last >= was).or_else(|| begun.clone().next_back());
             if let Some((_, end)) = note {
-                c.tick = c.tick.min(end - i64::from(c.value != 0)).max(was);
+                c.tick = c.tick.min(end - last).max(was);
             }
         }
         ctrls.sort_by_key(|c| c.tick);
