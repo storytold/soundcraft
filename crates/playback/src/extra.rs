@@ -51,7 +51,7 @@ pub fn supported(host: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtraState {
-    /// The system has not answered yet.
+    /// The device has not asked for audio yet.
     Opening,
     Playing,
     /// The device is not there, or no stream starts on it.
@@ -62,7 +62,7 @@ pub enum ExtraState {
     Taken,
     /// It plays, but has fewer outputs than it was given: the last ones are silent.
     Narrow,
-    /// The system has not answered for [`ANSWER_LIMIT`].
+    /// The device has still not asked for audio after [`ANSWER_LIMIT`].
     NotAnswering,
 }
 
@@ -92,7 +92,7 @@ const STATES: [ExtraState; 7] = [
     ExtraState::NotAnswering,
 ];
 
-/// How long a device may take to open before the user is told.
+/// How long a device may take to open and ask for audio before the user is told.
 #[cfg(not(target_arch = "wasm32"))]
 const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -188,11 +188,23 @@ impl Feed {
     }
 
     fn set_state(&self, state: ExtraState) {
-        self.state.store(STATES.iter().position(|s| *s == state).unwrap_or(0) as u8, Ordering::Relaxed);
+        self.state.store(Feed::code(state), Ordering::Relaxed);
+    }
+
+    fn code(state: ExtraState) -> u8 {
+        STATES.iter().position(|s| *s == state).unwrap_or(0) as u8
+    }
+
+    /// The device asked for audio, so an opening one is now `playing`. What an error said first stays.
+    /// On the further device's audio thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn confirm(&self, playing: ExtraState) {
+        // Released after the reader let go of what had waited, so that is not taken for a stop.
+        let _ = self.state.compare_exchange(Feed::code(ExtraState::Opening), Feed::code(playing), Ordering::Release, Ordering::Relaxed);
     }
 
     pub(crate) fn state(&self) -> ExtraState {
-        let state = STATES.get(usize::from(self.state.load(Ordering::Relaxed))).copied().unwrap_or(ExtraState::Opening);
+        let state = STATES.get(usize::from(self.state.load(Ordering::Acquire))).copied().unwrap_or(ExtraState::Opening);
         let waiting = self.written.load(Ordering::Relaxed).saturating_sub(self.kept.load(Ordering::Relaxed)) as usize;
         // Nobody reads it any more, though the device reported nothing.
         let stopped = waiting + self.block.load(Ordering::Relaxed) as usize > FRAMES;
@@ -386,13 +398,14 @@ fn open_one(
     let opened = first_started(
         attempts,
         |config: &cpal::StreamConfig| match format {
-            cpal::SampleFormat::I32 => build::<i32>(&device, *config, feed),
-            cpal::SampleFormat::I16 => build::<i16>(&device, *config, feed),
-            _ => build::<f32>(&device, *config, feed),
+            cpal::SampleFormat::I32 => build::<i32>(&device, *config, feed, playing),
+            cpal::SampleFormat::I16 => build::<i16>(&device, *config, feed, playing),
+            _ => build::<f32>(&device, *config, feed, playing),
         },
         |stream| {
-            // Before it starts, so an error it reports at once is not overwritten.
-            feed.set_state(playing);
+            // Starting only asks: its first callback says it plays. An error of an earlier
+            // attempt does not count for this one.
+            feed.set_state(ExtraState::Opening);
             start_stream(stream)
         },
     );
@@ -402,7 +415,7 @@ fn open_one(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, feed: &Arc<Feed>) -> Result<cpal::Stream, cpal::Error>
+fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, feed: &Arc<Feed>, playing: ExtraState) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
@@ -411,7 +424,7 @@ where
     let mut reader = Reader::new(Arc::clone(feed));
     let mut scratch = vec![0.0f32; 8192 * width];
     let chunk = scratch.len();
-    let lost = Arc::clone(feed);
+    let (asking, lost) = (Arc::clone(feed), Arc::clone(feed));
     device.build_output_stream(
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -423,6 +436,7 @@ where
                     *o = T::from_sample(*x);
                 }
             }
+            asking.confirm(playing);
         },
         move |e: cpal::Error| {
             super::mark_audio_thread();

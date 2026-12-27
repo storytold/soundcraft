@@ -85,8 +85,10 @@ impl Reader {
         let frames = out.len() / width;
         let block = self.feed.block.load(Ordering::Relaxed) as usize;
         if !self.started {
-            // The first call may ask for much more than the ones to come.
+            // The first call may ask for much more than the ones to come. What was written while
+            // the device started is old.
             self.started = true;
+            self.empty();
             out.fill(0.0);
             return;
         }

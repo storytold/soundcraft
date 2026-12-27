@@ -125,6 +125,23 @@ fn a_pause_of_either_side_fades_and_comes_back() {
     assert_eq!(ExtraState::Playing, pair.feed.state());
 }
 
+/// A device plays once it asks for audio, however long that took, and an error it reported first stays.
+#[test]
+fn a_device_plays_once_it_asks_for_audio() {
+    let mut pair = Pair::new(480, 480, 1.0);
+    // The main output fills the feed while the device has yet to ask.
+    for _ in 0..2 * FRAMES / 480 {
+        pair.feed.write(&vec![0.25; 480 * 4], 4);
+    }
+    assert_eq!(ExtraState::Opening, pair.feed.state());
+    pair.reader.fill(&mut [0.0; 960], 2);
+    pair.feed.confirm(ExtraState::Playing);
+    assert_eq!(ExtraState::Playing, pair.feed.state());
+    pair.feed.set_state(ExtraState::Lost);
+    pair.feed.confirm(ExtraState::Playing);
+    assert_eq!(ExtraState::Lost, pair.feed.state());
+}
+
 /// After a pause of the further device alone, short or long, its outputs are back in time at once instead of
 /// staying late by it.
 #[test]
