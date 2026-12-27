@@ -228,6 +228,17 @@ pub struct Vst3Plugin {
     /// controller; the state reader, which already does, hands them over first.
     unsynced: Arc<[AtomicU64]>,
     edits: Arc<EditorEdits>,
+    /// Which parameters a MIDI controller drives (see `Instance::midi_mapped_ids`; same order as
+    /// `ids`). Filled by `prepare`.
+    midi_driven: Vec<bool>,
+    /// Parameters `set_param` has written since the last state load (same order as `ids`).
+    host_set: Vec<bool>,
+    /// A MIDI controller message has gone to the plugin, so its MIDI-driven parameters may no
+    /// longer be at the values we hold.
+    controller_played: bool,
+    /// `pending` holds a value set for a parameter a controller drives: once a block has taken it,
+    /// that counts as a controller message.
+    driven_waiting: bool,
     /// The call order of each parameter's last host write (same order as `ids`; 0 before any), so
     /// a resend of the values keeps its place among the controller points queued meanwhile.
     written: Vec<u64>,
@@ -299,6 +310,10 @@ impl Vst3Plugin {
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             edits: Arc::new(EditorEdits::new(ids.len())),
+            midi_driven: vec![false; ids.len()],
+            host_set: vec![false; ids.len()],
+            controller_played: false,
+            driven_waiting: false,
             written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
@@ -333,7 +348,9 @@ impl Vst3Plugin {
     /// started), runs `setActive(false)` then `setActive(true)`, and resumes processing if it was
     /// on; otherwise the next block starts it. The bus layout and the setup from `prepare` are
     /// kept, and every parameter value is sent again with the next block, because a plugin may
-    /// reset its parameters while activating.
+    /// reset its parameters while activating. Only a MIDI controller's stand-in parameter (one the
+    /// controller drives and that can't be automated) is left out, while it is at its default and the
+    /// host never set it.
     ///
     /// Not realtime-safe: plugins free and allocate memory in `setActive`, and some take locks.
     /// Call it from the control thread while the plugin is not being processed, never from the
@@ -426,6 +443,8 @@ impl Vst3Plugin {
             self.read_value(i);
         }
         self.pending.clear();
+        self.driven_waiting = false;
+        self.host_set.fill(false);
         self.edits.clear();
         // A controller point queued before the load would overwrite the loaded value.
         self.controls.clear();
@@ -442,17 +461,48 @@ impl Vst3Plugin {
     /// its last write, so a controller point that came in after that write still wins at a shared
     /// sample. One the plugin could never report is left out: there is only its reported default,
     /// and sending that would overwrite the plugin's own value.
+    ///
+    /// Not the controller stand-ins still at their default that the host never set. JUCE has a stand-in parameter for every
+    /// controller of every channel and plays each change to one as that message, so re-sending the
+    /// untouched ones would play CC 121 "reset all controllers" and CC 123 "all notes off" at the
+    /// start of the block, after anything the host sends in it.
     fn requeue_all_values(&mut self) {
         self.pending.clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
-            if !self.is_known(i) {
+            if !self.is_known(i) || self.untouched_stand_in(i) {
                 continue;
             }
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_for(i, v))) {
                 let order = self.written.get(i).copied().unwrap_or(0);
                 self.pending.push((id, n, order));
+                self.driven_waiting |= flag(&self.midi_driven, i);
             }
         }
+    }
+
+    /// Whether parameter `i` only stands in for a MIDI controller: one drives it, and it can't be
+    /// automated. A parameter that can is a real one with a controller mapped to it.
+    fn is_stand_in(&self, i: usize) -> bool {
+        flag(&self.midi_driven, i) && self.info.params.get(i).is_some_and(|p| !p.automatable)
+    }
+
+    /// Whether parameter `i` is a stand-in at its default that the host never set. One the plugin
+    /// reports at another value (from a loaded state) is not: its processor may still need it.
+    fn untouched_stand_in(&self, i: usize) -> bool {
+        self.is_stand_in(i)
+            && !flag(&self.host_set, i)
+            && self.info.params.get(i).zip(self.values.get(i)).is_some_and(|(p, now)| now.to_bits() == p.default.to_bits())
+    }
+
+    /// Whether setting parameter `i` to `v` would only play a MIDI controller message for a default
+    /// the plugin already has. Sessions saved while choosing a plugin stored every reported default
+    /// (#2681) set every untouched stand-in to its default this way, CC 121 and CC 123 included.
+    /// Only for a stand-in: a real parameter with a controller mapped to it may have been moved by
+    /// the plugin itself. And only until a controller message has played, or a value set for a
+    /// parameter a controller drives: after that a default is a change, such as a "reset all
+    /// controllers".
+    fn repeats_a_stored_default(&self, i: usize, v: f32) -> bool {
+        self.untouched_stand_in(i) && !self.controller_played && self.values.get(i).is_some_and(|&now| now.to_bits() == v.to_bits())
     }
 
     /// Sets the `i`th parameter from the next block on, when the queue has room for it.
@@ -472,6 +522,10 @@ impl Vst3Plugin {
             if let Some(slot) = self.values.get_mut(i) {
                 *slot = v;
             }
+            if let Some(set) = self.host_set.get_mut(i) {
+                *set = true;
+            }
+            self.driven_waiting |= flag(&self.midi_driven, i);
             if let Some(slot) = self.normalized.get_mut(i) {
                 *slot = normalized;
             }
@@ -509,6 +563,10 @@ impl Vst3Plugin {
     fn push_note(&mut self, e: NoteEvent) {
         push_sorted(&mut self.notes, e);
     }
+}
+
+fn flag(flags: &[bool], i: usize) -> bool {
+    flags.get(i).copied().unwrap_or(false)
 }
 
 /// Same bound as the AU and CLAP hosts: 256 Unicode scalars are still parsed, one more is refused
@@ -649,6 +707,10 @@ impl Plugin for Vst3Plugin {
                 self.max_block = mb;
                 self.tail = self.inst.tail() as usize;
                 self.midi_map = self.inst.midi_mapping();
+                let driven = self.inst.midi_mapped_ids();
+                for (d, id) in self.midi_driven.iter_mut().zip(&self.ids) {
+                    *d = driven.binary_search(id).is_ok();
+                }
             }
             Err(e) => {
                 log::warn!("{}: {e}", self.info.id);
@@ -682,6 +744,10 @@ impl Plugin for Vst3Plugin {
 
     fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
+        let Some(pi) = self.info.params.get(i) else { return ParamAdmission::Rejected };
+        if self.repeats_a_stored_default(i, pi.clamp(value)) {
+            return ParamAdmission::Accepted;
+        }
         let admission = self.set_value(i, value);
         if admission == ParamAdmission::Accepted {
             // An edit from the plugin's window that no block took yet is older than this value.
@@ -765,6 +831,9 @@ impl Plugin for Vst3Plugin {
                 transport: self.transport.as_ref(),
             });
             self.pending.clear();
+            // Not before the block: a session's stored values are set in one go, and the untouched
+            // defaults among them stay unsent also when a stand-in before them did change.
+            self.controller_played |= std::mem::take(&mut self.driven_waiting) || !self.controls.is_empty();
             self.notes.drain(..k);
             self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
             match r {
