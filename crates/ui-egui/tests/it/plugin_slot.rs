@@ -267,6 +267,7 @@ fn a_grid_preset_line_inserts_by_keyboard() {
 
 #[test]
 fn a_browser_handed_an_empty_slot_never_replaces_what_filled_it_meanwhile() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = harness(app(true));
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
     h.run_steps(4);
@@ -294,7 +295,7 @@ fn a_new_session_forgets_both_pickers_slots() {
     h.state_mut().plugin_browser.open_for(Target::Insert(v, 1));
     h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
     h.run_steps(3);
-    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
     h.run_steps(3);
     assert_eq!(h.state().plugin_browser.target, None, "the browser's slot was the old session's");
     assert_eq!(h.state().plugin_slot.slot, None, "and so was the panel's");

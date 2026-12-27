@@ -35,6 +35,14 @@ fn insert(h: &Harness<'_, SoundApp>, track: &str, slot: usize) -> Option<Insert>
     h.state().engine.session().track_by_name(track).and_then(|t| t.mixer.inserts[slot].clone())
 }
 
+/// The notice under a slot that says `why`: an alert. The Mix window's status line says it too.
+fn notice_saying<'h>(h: &'h Harness<'_, SoundApp>, why: &'h str) -> Option<egui_kittest::Node<'h>> {
+    let mut alerts = h.query_all_by_label_contains(why).filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Alert);
+    let first = alerts.next();
+    assert!(alerts.next().is_none(), "one notice says {why:?}");
+    first
+}
+
 /// Insert `letter`'s slot on `track`'s strip.
 fn slot(h: &Harness<'_, SoundApp>, letter: char, track: &str) -> Rect {
     h.get_by_label(&format!("Insert {letter} for {track}")).rect()
@@ -164,7 +172,7 @@ fn stored(app: &SoundApp, t: TrackId) -> Option<Vec<u8>> {
 /// live instance edited from A to B before A is copied back onto it.)
 #[test]
 fn a_copied_state_wins_over_the_live_one_it_replaces() {
-    crate::track_preset_state::common::fixture_dir();
+    crate::track_preset_state::install_clap_fixture();
     let (a, b) = (gain_state(0.5), gain_state(1.5));
     let mut e = soundcraft_engine::Engine::default();
     let mut ids = Vec::new();
@@ -177,7 +185,7 @@ fn a_copied_state_wins_over_the_live_one_it_replaces() {
     let (vox, gtr) = (ids[0], ids[1]);
     let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     let mut app = SoundApp::new(e, Some(player), Services::default());
-    let live = |app: &SoundApp| app.player.as_ref().unwrap().capture_states().into_iter().find(|s| s.0 == gtr).map(|s| s.2);
+    let live = |app: &SoundApp| app.player().unwrap().capture_states().into_iter().find(|s| s.0 == gtr).map(|s| s.2);
     assert_eq!(live(&app), Some(a.clone()));
 
     app.run("mix.insert_transfer", json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "a", "copy": true})).unwrap();
@@ -185,14 +193,14 @@ fn a_copied_state_wins_over_the_live_one_it_replaces() {
     app.capture_plugin_states();
     assert_eq!(stored(&app, gtr), Some(b.clone()), "the replaced instance's A is not stored over the copy");
     // What the app does each frame after a document change: hand the session to the player.
-    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    app.player().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
     assert_eq!(live(&app), Some(b.clone()), "the live instance holds the copied settings");
     app.capture_plugin_states();
     assert_eq!(stored(&app, gtr), Some(b), "saving keeps the copy");
 
     // Undo brings A back to the slot, and to its live instance.
     app.run("edit.undo", json!({})).unwrap();
-    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    app.player().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
     assert_eq!(live(&app), Some(a.clone()));
     app.capture_plugin_states();
     assert_eq!(stored(&app, gtr), Some(a));
@@ -203,7 +211,7 @@ fn a_copied_state_wins_over_the_live_one_it_replaces() {
 /// keeps the old instance and every later read-back from it is dropped as stale.
 #[test]
 fn a_state_stored_again_unchanged_still_reaches_the_player() {
-    crate::track_preset_state::common::fixture_dir();
+    crate::track_preset_state::install_clap_fixture();
     let a = gain_state(0.5);
     let mut e = soundcraft_engine::Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "stereo"})).unwrap();
@@ -219,7 +227,7 @@ fn a_state_stored_again_unchanged_still_reaches_the_player() {
         app,
     );
     h.run_steps(2);
-    let gens = |h: &Harness<'_, SoundApp>| (h.state().engine.state_generation(vox, 0), h.state().player.as_ref().unwrap().state_generation(vox, 0));
+    let gens = |h: &Harness<'_, SoundApp>| (h.state().engine.state_generation(vox, 0), h.state().player().unwrap().state_generation(vox, 0));
     let before = gens(&h);
     h.state_mut().run("mix.insert_state", json!({"track": "Vox", "slot": "a", "state": b64::encode(&a)})).unwrap();
     h.run_steps(2);
@@ -270,9 +278,23 @@ fn a_refused_drop_says_why_under_the_slot() {
     drop(&mut h, to);
     assert_eq!(insert(&h, "Vox", 2), before, "nothing moves");
     assert!(insert(&h, "Gtr", 0).is_some());
-    let notice = h.get_by_label_contains("instrument slot");
+    let notice = notice_saying(&h, "instrument slot").expect("a notice says why");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= to.bottom(), "the reason shows under the slot it was dropped on");
+}
+
+/// The notice is an alert, so the status line, which shows the reason too, isn't a second voice.
+#[test]
+fn a_refused_drop_is_heard_once() {
+    let mut h = mix();
+    put_synth(&mut h, "Gtr", 0);
+    h.run_steps(3);
+    let (from, to) = (slot(&h, 'A', "Gtr"), slot(&h, 'C', "Vox"));
+    drag(&mut h, from, to);
+    drop(&mut h, to);
+    assert!(h.state().ui.status.contains("instrument slot"), "{}", h.state().ui.status);
+    let live = |n: &egui_kittest::Node<'_>| n.accesskit_node().data().live().is_some_and(|live| live != egui::accesskit::Live::Off);
+    assert_eq!(h.query_all_by_label_contains("instrument slot").filter(live).count(), 1);
 }
 
 /// A move or copy that goes through is said to screen readers: the slots it changes may be away
@@ -354,7 +376,7 @@ fn a_change_under_a_drag_moves_nothing() {
     drop(&mut h, to);
     assert_eq!(insert(&h, "Gtr", 1), b, "nothing replaces Gtr's insert");
     assert!(insert(&h, "Vox", 0).is_some_and(|i| i.plugin == "chorus"));
-    assert_eq!(h.get_by_label_contains("changed during the drag").accesskit_node().role(), egui::accesskit::Role::Alert);
+    assert_eq!(notice_saying(&h, "changed during the drag").expect("a notice says why").accesskit_node().role(), egui::accesskit::Role::Alert);
 }
 
 /// A plugin moved with its window kept open (Shift-click) reopens kept on its new slot, and the
@@ -397,7 +419,7 @@ fn a_menu_move_refused_onto_a_hidden_slot_says_why() {
     h.query_all_by_label_contains("Insert F").find(|n| n.accesskit_node().label().is_some_and(|l| !l.contains(" for "))).unwrap().click();
     h.run_steps(3);
     assert_eq!(insert(&h, "Vox", 5), None, "nothing moves");
-    let notice = h.get_by_label_contains("instrument slot");
+    let notice = notice_saying(&h, "instrument slot").expect("a notice says why");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= source.bottom(), "the reason shows under the slot whose menu it is");
 }
