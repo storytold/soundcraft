@@ -93,7 +93,9 @@ impl Tuner {
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_tuner;
     if open {
-        // Here and not in the window, which draws nothing while it is collapsed.
+        // Here and not in the window, which draws nothing while it is collapsed. The input keeps half a second of sound:
+        // a note is missed unless the next look comes in time.
+        ctx.request_repaint_after_secs(EVERY as f32);
         listen(app, ctx.input(|i| i.time));
     }
     super::windows::win(ctx, &mut open, "Tuner", vec2(320.0, 250.0), |ui| body(app, ui));
@@ -120,7 +122,6 @@ fn listen(app: &mut SoundApp, now: f64) {
 }
 
 fn body(app: &mut SoundApp, ui: &mut Ui) {
-    ui.ctx().request_repaint_after_secs(EVERY as f32);
     let a4 = if app.ui.tuner_a4.is_finite() { app.ui.tuner_a4.clamp(400.0, 480.0) } else { 440.0 };
     let reading = app.tuner.reading(a4);
     let (r, said) = ui.allocate_exact_size(vec2(ui.available_width().max(280.0), 190.0), Sense::hover());
