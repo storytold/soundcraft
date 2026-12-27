@@ -1866,8 +1866,7 @@ fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
 fn previewing_a_missing_or_unreadable_file_says_so_and_changes_nothing() {
     let dir = fresh_dir("preview-odd");
     std::fs::write(dir.join("text.wav"), b"not audio").unwrap();
-    let mut e = Engine::default();
-    e.live_audio = true;
+    let mut e = Engine { live_audio: true, ..Engine::default() };
     let (before, revision) = (e.session().clone(), e.revision);
     for path in [dir.join("gone.wav"), dir.clone(), dir.join("text.wav")] {
         match e.execute("file.preview_audio", &json!({"path": path})) {
