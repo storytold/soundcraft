@@ -1290,3 +1290,83 @@ fn a_click_elsewhere_sets_a_swing_typed_in_the_field() {
     pointer(&mut h, elsewhere, Some(false));
     assert!(notes(&h).contains(&(36, 240 + 48)), "{:?}", notes(&h));
 }
+
+fn kick_starts(h: &Harness<'_, SoundApp>) -> Vec<i64> {
+    notes(h).iter().filter(|n| n.0 == 36).map(|n| n.1).collect()
+}
+
+fn kick_cell(h: &mut Harness<'_, SoundApp>, step: u32) {
+    h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step {step}")).click();
+    h.run_steps(3);
+}
+
+fn has_kick_cell(h: &Harness<'_, SoundApp>, step: u32) -> bool {
+    h.query_by_role_and_label(Role::Cell, &format!("{KICK}, step {step}")).is_some()
+}
+
+/// Types `length` into the cursor row's length field.
+fn set_length(h: &mut Harness<'_, SoundApp>, length: &str) {
+    h.get_by_role_and_label(Role::SpinButton, "Steps in the row").click();
+    h.run_steps(3);
+    h.event(egui::Event::Text(length.into()));
+    h.run_steps(2);
+    press(h, Key::Enter);
+}
+
+/// The kick row, with a hit on its first step, three steps long.
+fn three_step_kick() -> Harness<'static, SoundApp> {
+    let mut h = harness();
+    kick_cell(&mut h, 1);
+    set_length(&mut h, "3");
+    h
+}
+
+#[test]
+fn a_row_given_a_length_shows_only_its_steps_and_repeats_them() {
+    let mut h = three_step_kick();
+    assert_eq!(kick_starts(&h), (0..6).map(|i| 3 * i * 240).collect::<Vec<_>>());
+    assert!(has_kick_cell(&h, 3) && !has_kick_cell(&h, 4), "the row has three steps");
+    assert!(h.query_by_role_and_label(Role::Cell, &format!("{SNARE}, step 16")).is_some(), "other rows keep the clip's");
+    kick_cell(&mut h, 2);
+    press(&mut h, Key::End);
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 3")), "End stops at the row's last step");
+    press(&mut h, Key::Enter);
+    assert_eq!(kick_starts(&h).len(), 16, "the key sets the step in every repeat");
+}
+
+#[test]
+fn a_click_in_a_row_of_another_width_sets_that_step() {
+    let mut h = three_step_kick();
+    h.get_by_role_and_label(Role::Button, "1/16 step size").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "1/8").click();
+    h.run_steps(3);
+    assert_eq!(kick_starts(&h), [0, 1440, 2880]);
+    kick_cell(&mut h, 2);
+    assert_eq!(kick_starts(&h), [0, 480, 1440, 1920, 2880, 3360]);
+}
+
+#[test]
+fn plain_row_brings_the_clips_steps_back_and_keeps_the_notes() {
+    let mut h = three_step_kick();
+    let repeated = kick_starts(&h);
+    h.get_by_role_and_label(Role::Button, "1/16 step size").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Plain row").click();
+    h.run_steps(3);
+    assert!(has_kick_cell(&h, 16));
+    assert_eq!(kick_starts(&h), repeated);
+}
+
+#[test]
+fn a_lane_bar_of_a_row_with_its_own_length_changes_every_repeat() {
+    let mut h = three_step_kick();
+    let p = lane_point(&h, 1, 0.5);
+    pointer(&mut h, p, Some(true));
+    pointer(&mut h, p, Some(false));
+    let v = velocities(&h);
+    assert!(v[0].1 != 100 && v.iter().all(|n| n.1 == v[0].1), "{v:?}");
+    assert_eq!(v.len(), 6);
+    undo(&mut h);
+    assert!(velocities(&h).iter().all(|n| n.1 == 100), "one undo step");
+}
