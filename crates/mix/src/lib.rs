@@ -125,7 +125,7 @@ pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 #[cfg(target_os = "linux")]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
-use routing::{active_vca, processing_order, solo_muted_tracks};
+use routing::{FolderSolo, active_vca, processing_order, solo_muted_tracks};
 pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
@@ -235,6 +235,8 @@ pub struct MixEngine {
     /// Snapshot key of the session the strips/order were synced to.
     synced: (usize, usize, usize),
     order: Vec<usize>,
+    /// The tracks a soloed folder holds, worked out again for each block.
+    folder_solo: FolderSolo,
     /// Snapshot key of the session `order` was worked out for. Every edit sent to playback re-syncs
     /// (see [`MixEngine::adopt`]), on the audio thread: one that leaves the session's structure
     /// alone (a fader or a knob) keeps the order it has instead of allocating a new one.
@@ -394,6 +396,7 @@ impl MixEngine {
             moved_to: 0,
             synced: (0, 0, 0),
             order: Vec::new(),
+            folder_solo: FolderSolo::default(),
             ordered: (usize::MAX, usize::MAX, usize::MAX),
             solo_muted: Vec::new(),
             latency: 0,
@@ -774,6 +777,8 @@ impl MixEngine {
     pub fn sync(&mut self, s: &Session) {
         self.start_values = true;
         let mb = self.max_block;
+        // Here, so that soloing a folder later does not allocate while rendering.
+        self.folder_solo.reserve(s.tracks.len());
         let main_ch = main_channels(s);
         if self.external && self.main.len() != main_ch && !self.offered.has_main(main_ch) {
             self.offered.made_here();
@@ -1018,8 +1023,11 @@ impl MixEngine {
         self.begin_block(s, pos, frames);
         stream::next_render_round();
         let start = (!self.monitor_only).then_some(self.moved_to);
+        let mut folders = std::mem::take(&mut self.folder_solo);
+        folders.update(s);
         let blk = Block { pos, start, frames, soloed_out: false };
-        solo_muted_tracks(s, &mut self.solo_muted);
+        solo_muted_tracks(s, &folders, &mut self.solo_muted);
+        self.folder_solo = folders;
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
