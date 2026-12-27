@@ -86,7 +86,8 @@ impl SoundApp {
             if p.output_works()
                 && let Some(silent) = crate::panels::more_outputs::trouble(&p.extra_trouble())
             {
-                self.ui.status = silent;
+                let said = self.after_take_notice(silent);
+                self.ui.say(said);
             }
             return;
         };

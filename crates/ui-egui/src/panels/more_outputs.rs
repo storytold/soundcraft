@@ -9,8 +9,8 @@ use crate::SoundApp;
 /// The hardware outputs of `o`, as the output menus number them.
 fn outputs(o: &ExtraOutput) -> String {
     match o.channels {
-        0 | 1 => crate::localized_format!("Output {n}", n = o.first + 1),
-        _ => crate::localized_format!("Outputs {a}–{b}", a = o.first + 1, b = o.end()),
+        0 | 1 => crate::localized_format!("Output {n}", n = usize::from(o.first) + 1),
+        _ => crate::localized_format!("Outputs {a}–{b}", a = usize::from(o.first) + 1, b = o.end()),
     }
 }
 

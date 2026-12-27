@@ -190,6 +190,26 @@ fn a_device_that_is_turned_down_blocks_no_other() {
     assert!(!extras.have(2, 4..6) && !extras.have(2, 3..7), "no device plays 5 and 6");
 }
 
+/// Outputs of a device that is missing, stopped, not answering or narrower are not available.
+#[test]
+fn outputs_of_a_device_that_cannot_play_are_not_available() {
+    let output = ExtraOutput { device: "A".into(), first: 2, channels: 4 };
+    let extras = Extras::new("WASAPI", &AudioConfig { extra_outputs: vec![output], ..Default::default() }, 2);
+    let feed = Arc::clone(&extras.feeds()[0]);
+    for state in [ExtraState::Opening, ExtraState::Playing] {
+        feed.set_state(state);
+        assert!(extras.have(2, 0..6), "{state:?}");
+    }
+    for state in [ExtraState::Unavailable, ExtraState::Lost, ExtraState::Taken, ExtraState::NotAnswering] {
+        feed.set_state(state);
+        assert!(extras.have(2, 0..2) && !extras.have(2, 2..3) && !extras.have(2, 5..6), "{state:?}");
+    }
+    // It opened two of its four outputs: the last two have none.
+    feed.set_state(ExtraState::Narrow);
+    feed.opened.store(2, Ordering::Relaxed);
+    assert!(extras.have(2, 0..4) && !extras.have(2, 4..5) && !extras.have(2, 3..6));
+}
+
 #[test]
 fn the_main_device_and_the_further_ones_each_get_their_outputs() {
     let feed = Arc::new(Feed::new(3, 1));

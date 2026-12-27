@@ -11,7 +11,7 @@
 use super::devices;
 use super::{Arc, AtomicU32, AtomicU64, AudioConfig, Ordering};
 use soundcraft_mix::MAX_HARDWARE_CHANNELS;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU8, AtomicUsize};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod reader;
@@ -123,6 +123,8 @@ pub(crate) struct Feed {
     gaps: AtomicU64,
     /// What the user was last told of this device ([`ExtraState::silent`]).
     told: AtomicU8,
+    /// How many of its channels the device really opened: all of them until it says otherwise.
+    opened: AtomicUsize,
 }
 
 impl Feed {
@@ -148,7 +150,13 @@ impl Feed {
             state: AtomicU8::new(0),
             gaps: AtomicU64::new(0),
             told: AtomicU8::new(0),
+            opened: AtomicUsize::new(channels),
         }
+    }
+
+    /// Whether the device opened a channel for hardware output `c` (from 0).
+    fn plays(&self, c: usize) -> bool {
+        (self.first..self.first + self.opened.load(Ordering::Relaxed)).contains(&c)
     }
 
     fn frame(&self, at: u64) -> Option<&[AtomicU32]> {
@@ -245,10 +253,12 @@ impl Extras {
         self.playing().map(|(_, f)| Arc::clone(f)).collect()
     }
 
-    /// Whether each hardware output of `outputs` has a device, beside a main one of `main_channels`. Removing one of
-    /// several devices leaves a hole in the numbering.
+    /// Whether each hardware output of `outputs` has a device that can play it, beside a main one of
+    /// `main_channels`. Removing one of several devices leaves a hole in the numbering, and a device
+    /// that is missing, stopped or not answering plays none of its outputs; one with fewer outputs
+    /// than it was given plays only those it opened.
     pub(crate) fn have(&self, main_channels: usize, mut outputs: std::ops::Range<usize>) -> bool {
-        outputs.all(|c| c < main_channels || self.playing().any(|(o, _)| (usize::from(o.first)..o.end()).contains(&c)))
+        outputs.all(|c| c < main_channels || self.lines.iter().any(|(_, f)| self.state(f).silent() < 2 && f.plays(c)))
     }
 
     /// The hardware outputs there are with a main device of `main_channels`.
@@ -367,6 +377,7 @@ fn open_one(
         return Err(ExtraState::Unavailable);
     };
     let playing = if config.channels < output.channels { ExtraState::Narrow } else { ExtraState::Playing };
+    feed.opened.store(usize::from(config.channels).min(usize::from(output.channels)), Ordering::Relaxed);
     config.buffer_size = devices::buffer_size(devices::runnable_buffer(&device, cfg.buffer_size, rate), &buffers);
     let mut attempts = vec![config];
     if config.buffer_size != cpal::BufferSize::Default {
