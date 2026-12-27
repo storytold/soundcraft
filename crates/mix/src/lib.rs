@@ -851,7 +851,7 @@ impl MixEngine {
                     strip.align_pre.reserve(ch);
                     strip.out_extra.reserve(ch);
                 } else {
-                    // PFL lines an aux's pre-fader signal up with its output, in `outbuf`. A strip
+                    // In AFL and PFL an aux's pre-fader signal is lined up with its output, in `outbuf`. A strip
                     // made ahead has the room already.
                     if cx.external && !strip.listen_align.has_room(ch) {
                         cx.offered.made_here();
@@ -1032,8 +1032,9 @@ impl MixEngine {
             self.solo_muted.iter_mut().for_each(|muted| *muted = false);
         }
         self.listen.begin(s, frames, self.device_channels, self.lfe_lowpass_hz);
-        // PFL taps also while its solos fade out after the mode changed.
-        let pre_tap = listening == Some(ListenMode::Pfl) || self.listen.wants_pre();
+        // In AFL and PFL (and while what was listened fades out) the strips keep their pre-fader
+        // signal lined up, so PFL, or a switch to it, finds it ready.
+        let pre_tap = self.listen.wants_pre();
         let blk = Block { pos, start, frames, soloed_out: false, pre_tap };
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);

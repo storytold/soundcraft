@@ -495,7 +495,7 @@ impl Listen {
         let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         let src: &[Vec<f32>] = match mode {
             ListenMode::Afl => &strip.buf,
-            // Filled in every block of PFL mode; a block where it is not has nothing to fade.
+            // Filled in every block of AFL and PFL; a block where it is not has nothing to fade.
             ListenMode::Pfl if strip.pre.len() != strip.buf.len() || strip.pre.first().is_none_or(|c| c.len() < frames) => return,
             // A track's pre-fader signal is lined up already. An aux's is not (its pre-fader sends
             // leave it as it is): it waited in its own line ([`Listen::tap`]) as long as the aux's output does.
