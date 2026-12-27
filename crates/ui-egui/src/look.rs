@@ -323,6 +323,13 @@ fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"id": chosen_look(app), "looks": looks}))
 }
 
+/// `ui.set`: new colours that come without the look they are from are the user's own.
+pub(crate) fn check_state(app: &SoundApp, new: &mut crate::UiState, look_named: bool) {
+    if !look_named && new.custom_look != app.ui.custom_look {
+        new.look_id = None;
+    }
+}
+
 /// An optional string parameter. Present with another JSON type (a number, `null`) is refused: treating it as
 /// omitted would widen what the command touches.
 pub(crate) fn optional_str<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
