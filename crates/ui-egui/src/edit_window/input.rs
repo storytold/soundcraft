@@ -408,7 +408,12 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
             Tool::Grabber => {
                 if let Some(c) = &hit {
                     let mut ids = if mods.shift { s.edit.selected_clips.iter().map(|x| x.0).collect::<Vec<_>>() } else { Vec::new() };
-                    ids.push(c.id.0);
+                    // With its edit group, as a drag of it moves: a drag after the click then keeps the group together.
+                    for id in std::iter::once(c.id).chain(super::drag::group_companions(s, c.id)) {
+                        if !ids.contains(&id.0) {
+                            ids.push(id.0);
+                        }
+                    }
                     let _ = app.run("edit.select", json!({"clips": ids}));
                     if s.edit.edit_mode == EditMode::Spot {
                         match Spot::clips(s, vec![c.id], None, 0) {

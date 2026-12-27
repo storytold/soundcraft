@@ -1916,6 +1916,31 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
     }
 }
 
+/// #1989: a click selected only the clip under it, and a drag of a selected clip moves the selection.
+#[test]
+fn grabber_click_selects_the_edit_group_companion_so_a_drag_after_it_moves_both() {
+    for active in [true, false] {
+        let (mut h, clips, group) = grouped_grabber();
+        let [a, b, ..] = clips;
+        if !active {
+            h.state_mut().run("track.group_toggle", json!({"group": group})).unwrap();
+            h.run_steps(2);
+        }
+        let baseline = clip_starts(&h, clips);
+        let grab = grouped_grab_point(&h);
+        h.hover_at(grab);
+        h.drag_at(grab);
+        h.drop_at(grab);
+        h.run_steps(30);
+        assert_eq!(h.state().engine.session().edit.selected_clips, if active { vec![a, b] } else { vec![a] });
+        quick_drag(&mut h, grab, grab + vec2(60.0, 0.0));
+        let after = clip_starts(&h, clips);
+        let by = after[0] - baseline[0];
+        assert!(by > 0, "the clip moved");
+        assert_eq!(after, std::array::from_fn(|i| baseline[i] + if i == 0 || i == 1 && active { by } else { 0 }));
+    }
+}
+
 fn held_grouped_drag(h: &mut Harness<SoundApp>) -> (Pos2, Samples) {
     let grab = grouped_grab_point(h);
     let to = grab + vec2(60.0, 0.0);
