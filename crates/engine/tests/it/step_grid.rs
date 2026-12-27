@@ -973,18 +973,35 @@ fn swing_takes_the_pressure_of_a_note_along() {
     assert_eq!(ticks(&e), [(early, CtrlKind::PolyPressure(36)), (early + 20, CtrlKind::Cc(1)), (back, CtrlKind::PolyPressure(36))]);
 }
 
-/// Two notes of a key that start together: what was played on the longer one after the other ended goes along.
+/// Two notes of a key that start together or one within the other: what was played on the longer one after the other ended
+/// goes along.
 #[test]
-fn swing_moves_the_pressure_of_the_longer_of_two_notes_that_start_together() {
+fn swing_moves_the_pressure_of_a_note_that_outlasts_another_on_its_key() {
     use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
-    let (mut e, clip) = fixture();
-    let id = soundcraft_model::ClipId(clip);
-    let note = |length| Note { pitch: 36, velocity: 100, release_velocity: 64, channel: 0, start: SIXTEENTH, length };
-    if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
-        sequence.notes = vec![note(SIXTEENTH), note(SIXTEENTH / 2)];
-        sequence.ctrls = vec![CtrlEvent { tick: SIXTEENTH + 130, channel: 0, kind: CtrlKind::PolyPressure(36), value: 90 }];
+    for (long, short, tick) in [((1, 240), (1, 120), 370), ((1, 960), (3, 120), 900)] {
+        let (mut e, clip) = fixture();
+        let id = soundcraft_model::ClipId(clip);
+        let note = |(step, length)| Note { pitch: 36, velocity: 100, release_velocity: 64, channel: 0, start: step * SIXTEENTH, length };
+        if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+            sequence.notes = vec![note(long), note(short)];
+            sequence.ctrls = vec![CtrlEvent { tick, channel: 0, kind: CtrlKind::PolyPressure(36), value: 90 }];
+        }
+        swing(&mut e, clip, 100);
+        let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session().find_clip(id).map(|(_, c)| &c.content) else {
+            panic!("a MIDI clip")
+        };
+        assert_eq!(sequence.ctrls[0].tick, tick + SIXTEENTH / 3);
     }
+}
+
+/// Moved by a sixteenth, the clip has its swung notes on the beat.
+#[test]
+fn swing_still_takes_hold_of_the_notes_of_a_clip_that_was_moved() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 1})).unwrap();
+    let straight = notes(&mut e, clip);
     swing(&mut e, clip, 100);
-    let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session().find_clip(id).map(|(_, c)| &c.content) else { panic!("a MIDI clip") };
-    assert_eq!(sequence.ctrls[0].tick, SIXTEENTH + 130 + SIXTEENTH / 3);
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().start = 6_000;
+    swing(&mut e, clip, 0);
+    assert_eq!(notes(&mut e, clip), straight);
 }
