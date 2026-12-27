@@ -10,6 +10,8 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
     let s = app.engine.session();
     let main = s.outputs.first().map(|path| path.name.clone()).unwrap_or_default();
     let named = soundcraft_mix::audition_path(s).map(|(index, path)| (index, path.name.clone()));
+    // A setting that names no path plays on the main path; Default takes it off.
+    let stored = soundcraft_mix::path_setting(s, soundcraft_mix::AUDITION_PATH_KEY).is_some();
     let paths: Vec<String> = s.outputs.iter().map(|path| path.name.clone()).collect();
     let fits = channels == 0 || named.as_ref().is_none_or(|(index, _)| *index == 0) || !soundcraft_mix::preview_target(s, channels).main;
     let default = crate::localized_format!("Default ({name})", name = main);
@@ -18,7 +20,7 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
         let label = ui.label(crate::localization::text("Audition Path"));
         let selected = named.as_ref().map_or_else(|| default.clone(), |(_, name)| name.clone());
         let combo = egui::ComboBox::from_id_salt("audition_path").selected_text(selected).show_ui(ui, |ui| {
-            if ui.selectable_label(named.is_none(), &default).clicked() && named.is_some() {
+            if ui.selectable_label(named.is_none(), &default).clicked() && stored {
                 chosen = Some(Value::Null);
             }
             for name in &paths {

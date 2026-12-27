@@ -1,7 +1,7 @@
 //! Setup › I/O's Audition Path: the output path previews of files play on (the Workspace
 //! browser's, and any later preview that plays through the player). Unset, it is the main path.
 
-use super::{CommandSpec, always, bad, i64_or, path_settings};
+use super::{CommandSpec, always, bad, path_settings};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_mix::{AUDITION_PATH_KEY, MAX_HARDWARE_CHANNELS, audition_path, output_path_named, path_setting};
@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Audition Path",
         [],
         None,
-        "{path?: output path name, or null for the default (the main path); omitted: read, device_channels?: the device's outputs} — where previews of files play. Returns path (null: default), resolved (the path it plays on), first_channel (0-based), channels and, with device_channels, fits: false when the path is beyond the device, and previews play on the main path instead",
+        "{path?: output path name, or null for the default (the main path); omitted: read, device_channels?: the device's outputs} — where previews of files play. Returns path (null: default), resolved (the path named, or the main path by default), its first_channel (0-based) and channels and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path",
         always,
         run
     )]
@@ -35,8 +35,15 @@ fn run(e: &mut Engine, p: &Value) -> Result<Value> {
             path_settings::store(&mut e.session_mut().edit, AUDITION_PATH_KEY, path.as_deref());
         }
     }
-    let device =
-        p.get("device_channels").map(|_| usize::try_from(i64_or(p, "device_channels", 0).clamp(0, MAX_HARDWARE_CHANNELS as i64)).unwrap_or(0));
+    let device = match p.get("device_channels") {
+        None => None,
+        Some(n) => Some(
+            n.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n <= MAX_HARDWARE_CHANNELS)
+                .ok_or_else(|| bad(id, format!("`device_channels` must be a whole number from 0 to {MAX_HARDWARE_CHANNELS}")))?,
+        ),
+    };
     Ok(state(e.session(), device))
 }
 
@@ -148,6 +155,9 @@ mod tests {
         assert_eq!(e.execute("setup.audition_path", &json!({"device_channels": 2})).unwrap()["fits"], false);
         assert_eq!(e.execute("setup.audition_path", &json!({"device_channels": 4})).unwrap()["fits"], true);
         assert!(e.execute("setup.audition_path", &json!({})).unwrap().get("fits").is_none(), "no device, no answer");
+        for wrong in [json!(-1), json!("4"), json!(2.5), Value::Null] {
+            assert!(e.execute("setup.audition_path", &json!({"device_channels": wrong})).is_err(), "{wrong}");
+        }
     }
 
     #[test]
