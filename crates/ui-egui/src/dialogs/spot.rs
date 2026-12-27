@@ -7,14 +7,16 @@ use soundcraft_engine::cmd::{
     MAX_POSITION,
     folder_block::{Block, clips_in},
 };
-use soundcraft_engine::edit::first_movable;
+use soundcraft_engine::edit::{delta_for_end_at, delta_for_last_end_at, destinations, first_movable};
 use soundcraft_model::{Clip, ClipId, Session, SourceId, TrackId};
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
 #[derive(Debug, Clone)]
 pub enum Target {
-    /// Clips moving together, or copied with `copy`; the fields follow the earliest.
-    Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool },
+    /// Clips moving together, or copied with `copy`; the fields follow the earliest. A drag places the clip `anchor`,
+    /// the one it took, and the others keep their distance from it. A MIDI clip fits the tempo where it lands, so an End
+    /// typed in sets the Start that makes the clip end there at its length by then.
+    Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool, anchor: Option<ClipId> },
     /// The edge of a clip the Trim tool took.
     Trim { clip: ClipId, start: bool },
     /// A block on a closed folder's lane, moving as one, or copied with `copy`. OK is refused if its clips are others,
@@ -50,7 +52,7 @@ impl Spot {
     pub fn clips(s: &Session, clips: Vec<ClipId>, track: Option<TrackId>, delta: Samples) -> Option<Spot> {
         let c = first_movable(s, &clips)?;
         let stamp = stamp_of(s, c);
-        Some(Spot::new(s, Target::Clips { clips, track, copy: false }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
+        Some(Spot::new(s, Target::Clips { clips, track, copy: false, anchor: None }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
     }
 
     /// Whether OK copies the clips instead of moving them.
@@ -62,6 +64,14 @@ impl Spot {
     pub fn copying(mut self, copy: bool) -> Spot {
         if let Target::Clips { copy: c, .. } = &mut self.target {
             *c = copy;
+        }
+        self
+    }
+
+    /// The same clips, placed by the clip `anchor` instead of the earliest.
+    pub fn around(mut self, anchor: Option<ClipId>) -> Spot {
+        if let Target::Clips { anchor: a, .. } = &mut self.target {
+            *a = anchor;
         }
         self
     }
@@ -103,7 +113,30 @@ impl Spot {
         }
     }
 
-    fn set(&mut self, field: usize, v: Samples) {
+    /// Where the earliest clip has to start for the clips to land with it ending at `end`, or a folder block as a whole: a
+    /// MIDI clip fits the tempo where it lands, so that is not `end` less the length it has now. None for other targets, or
+    /// when no clip can move.
+    fn start_for_end(&self, s: &Session, end: Samples) -> Option<Samples> {
+        if let Target::MoveBlock { block, .. } = &self.target {
+            return Some(block.range.start.saturating_add(delta_for_last_end_at(s, &block.clips, end)?));
+        }
+        let Target::Clips { clips, track, anchor, .. } = &self.target else { return None };
+        // Where the tracks of the clips go, as `edit.move_clips` works it out from the first clip it finds.
+        let dest =
+            track.zip(clips.iter().find_map(|c| s.find_clip(*c))).and_then(|(to, (from, _))| destinations(s, clips, from, to)).unwrap_or_default();
+        let by = delta_for_end_at(s, clips, &dest, *anchor, end)?;
+        Some(first_movable(s, clips)?.start.saturating_add(by))
+    }
+
+    pub(crate) fn set(&mut self, s: &Session, field: usize, v: Samples) {
+        if field == 2
+            && let Some(start) = self.start_for_end(s, v)
+        {
+            // The length there is what the End leaves from the Start.
+            self.start = start;
+            self.len = v.saturating_sub(start);
+            return;
+        }
         match (&self.target, field) {
             (Target::Trim { start: true, .. } | Target::TrimBlock { start: true, .. }, _) => {
                 self.len = self.start.saturating_add(self.len).saturating_sub(v);
@@ -126,7 +159,7 @@ impl Spot {
     /// The command OK runs; None when nothing would change.
     pub fn command(&self, s: &Session) -> Option<(String, Value)> {
         Some(match &self.target {
-            Target::Clips { clips, track, copy } => {
+            Target::Clips { clips, track, copy, anchor } => {
                 let first = first_movable(s, clips)?.start;
                 let by = self.start.saturating_sub(first);
                 if by == 0 && track.is_none() {
@@ -135,6 +168,9 @@ impl Spot {
                 let mut p = json!({"clips": clips.iter().map(|c| c.0).collect::<Vec<_>>(), "by": by});
                 if let Some(t) = track {
                     p["track"] = json!(t.0);
+                }
+                if let Some(c) = anchor {
+                    p["anchor"] = json!(c.0);
                 }
                 if *copy {
                     p["copy"] = json!(true);
@@ -191,7 +227,7 @@ fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str)
             && let Ok(v) = s.parse_position(&d.text[i], d.format)
             && (-MAX_POSITION..=MAX_POSITION).contains(&v)
         {
-            d.set(i, v);
+            d.set(s, i, v);
         }
         if std::mem::take(&mut d.fresh) {
             r.request_focus();

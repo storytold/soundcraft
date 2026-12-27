@@ -227,7 +227,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let n = clips.len();
     lanes.sort_by_key(|(i, _)| *i);
     let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group").to_string();
-    let audio_dir_name = format!("{} Audio", crate::io::sanitize_name(&stem));
+    let audio_dir_name = crate::io::with_ending(&crate::io::sanitize_name(&stem), " Audio");
     let audio_dir = p.with_file_name(&audio_dir_name);
     let (mut audio, mut beside) = (BTreeMap::new(), BTreeMap::new());
     let mut out_lanes = Vec::new();

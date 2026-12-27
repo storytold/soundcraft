@@ -19,7 +19,7 @@ pub(crate) mod list_focus;
 mod memory;
 mod plugin_view;
 mod plugins;
-pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset_as};
+pub(crate) use plugins::{preset_dir, preset_file, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name};
 mod step_grid;
 pub(crate) use step_grid::{VELOCITY_GESTURE, has_keyboard as step_grid_has_keyboard};
 mod tracks;
