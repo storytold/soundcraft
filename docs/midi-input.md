@@ -84,8 +84,11 @@ pressed before a punch range (during the pre-roll) and still held when it starts
 from the start of the range.
 One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
 on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
-With **Options › Destructive Record** on, the key is refused: recording goes on, the status bar
-says why, and the take is kept when you stop.
+A finished part of a long take that the session uses (linked into it while the take went on)
+stays on disk, as after Stop, and a file that can't be deleted is named on the status bar. With
+**Options › Destructive Record** on, the key is refused: recording goes on, the status bar says
+why, and the take is kept when you stop. While only playing the key is Stop, and while stopped it
+does nothing.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
@@ -95,10 +98,11 @@ stop goes to the start of the pass; in loop recording, a key heard just before t
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
-WASAPI stays where it was rendered, as before. What the instrument plays live is not delayed by
-this. An audio callback that runs late takes what arrived meanwhile as that much older, so it can
-place it up to its lateness early, but never before what was played ahead of it: the take keeps the
-order things were played in.
+WASAPI stays where it was rendered, as before. The same goes for a host that can't be identified
+(the output device does not say which audio system it belongs to). What the instrument plays live
+is not delayed by this. An audio callback that runs late takes what arrived meanwhile as that much
+older, so it can place it up to its lateness early, but never before what was played ahead of it:
+the take keeps the order things were played in.
 
 While the pass records, each of those tracks shows a record clip that grows with the playhead,
 with the notes played so far drawn in it as the take will hold them; a key still held reaches the
