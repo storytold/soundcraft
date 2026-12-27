@@ -139,9 +139,9 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
     }
-    // An undo or a command during the drag may put another lane, or another track, in its place.
-    if let Some(Gesture::TrimAutomation { track, param, was, .. }) = &app.gesture
-        && s.track(*track).is_none_or(|t| t.lane(param) != was.as_ref())
+    // An undo, a command or another document may put something else in the place of the lane that was pressed.
+    if let Some(Gesture::TrimAutomation { document, .. }) = app.gesture
+        && document != app.document_state()
     {
         app.gesture = None;
         ctx.stop_dragging();

@@ -4050,4 +4050,13 @@ fn trimming_an_empty_lane_starts_from_the_control() {
     assert!(e.undo());
     e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": 0, "end": 100})).unwrap();
     assert_eq!(volume_curve(&e, t), [(0, -5.0), (100, -5.0), (101, -8.0)]);
+    // A range from before the song's start is cut there; one that ends there has nothing to trim.
+    assert!(e.undo());
+    e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": -50, "end": 100})).unwrap();
+    assert_eq!(volume_curve(&e, t), [(0, -5.0), (100, -5.0), (101, -8.0)]);
+    assert!(e.undo());
+    for end in [-10, 0] {
+        assert!(e.execute("automation.trim", &json!({"track": t.0, "param": "volume", "delta": 3.0, "start": -50, "end": end})).is_err());
+    }
+    assert_eq!(volume_curve(&e, t), []);
 }

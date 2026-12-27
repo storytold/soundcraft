@@ -344,8 +344,14 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
         && let Some((param, range)) = &c.trim
     {
         let delta = trim_delta(lane, lane_range(track, param), origin.y - p.y);
-        let was = track.lane(param).cloned();
-        app.gesture = Some(Gesture::TrimAutomation { track: track.id, param: param.clone(), range: *range, was, from: origin.y, delta });
+        app.gesture = Some(Gesture::TrimAutomation {
+            track: track.id,
+            param: param.clone(),
+            range: *range,
+            document: app.document_state(),
+            from: origin.y,
+            delta,
+        });
         ui.ctx().request_repaint();
     } else if resp.drag_started() {
         app.gesture = match eff {

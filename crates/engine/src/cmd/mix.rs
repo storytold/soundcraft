@@ -2479,8 +2479,8 @@ fn trim_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let delta = p.get("delta").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`delta` required"))? as f32;
     let range = match (position_param(e, cmd, p, "start")?, position_param(e, cmd, p, "end")?) {
         (None, None) => None,
-        (Some(a), Some(b)) if a < b => Some(soundcraft_time::Range::new(a.max(0), b.max(1))),
-        _ => return Err(bad(cmd, "pass both `start` and `end`, start first, or neither")),
+        (Some(a), Some(b)) if a.max(0) < b => Some(soundcraft_time::Range::new(a.max(0), b)),
+        _ => return Err(bad(cmd, "pass both `start` and `end`, start first and the end after the song's start, or neither")),
     };
     check_instrument_lane(e, cmd, &tracks, &parsed)?;
     let lanes = resolve_automation_lanes(e.session(), &tracks, &parsed, cmd)?;

@@ -562,8 +562,8 @@ pub enum Gesture {
         track: TrackId,
         param: soundcraft_model::AutoParam,
         range: Option<soundcraft_time::Range>,
-        /// The lane as it was pressed; the drag ends when it becomes another.
-        was: Option<soundcraft_model::AutomationLane>,
+        /// The document and its revision when pressed ([`SoundApp::document_state`]); any change to it ends the drag.
+        document: (u64, u64),
         /// Where the press was, down the window.
         from: f32,
         delta: f32,
