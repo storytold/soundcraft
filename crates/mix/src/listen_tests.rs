@@ -597,3 +597,240 @@ fn switching_between_afl_and_pfl_with_a_solo_held_crossfades_the_taps() {
     let step = joined[BLOCK..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
     assert!(step < 0.36 / 50.0, "a click of {step}");
 }
+
+/// A switch into or out of Solo In Place fades the tracks whose solo mute it changes: back in over
+/// ~8 ms (not before ~3 ms), out over ~3 ms, with no step, and the soloed track stays as it is. A
+/// path taken away while listening goes back to Solo In Place the same way.
+#[test]
+fn a_switch_of_solo_mode_fades_the_tracks_it_mutes_or_brings_back() {
+    let sr = 48_000.0f32;
+    // The first frame from which `c` stays within a hair of `level`, counted from `from`.
+    let settles = |c: &[f32], from: usize, level: f32| from + c[from..].iter().rposition(|x| (x - level).abs() > 1e-4).map_or(0, |i| i + 1);
+    let biggest_step = |c: &[f32]| c.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    for leave in ["sip", "none"] {
+        let mut s = phones_session("sip");
+        let a = dc_track(&mut s, 0.5, -1.0);
+        dc_track(&mut s, 0.25, 1.0);
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let mut eng = device(4);
+        let (sip, _) = render(&mut eng, &s, 0, 2);
+        // In SIP, B (right) is muted.
+        assert!(settled(&sip[1]).abs() < 1e-6);
+        s.edit.solo_mode = "afl".into();
+        let (afl, _) = render(&mut eng, &s, 2 * BLOCK, 4);
+        let back = settles(&afl[1], 0, 0.25 * gains(1.0, PanLaw::Minus3).1);
+        assert!(back as f32 > sr * 0.003 && back as f32 <= sr * 0.008 + 1.0, "{leave}: B back after {back} frames");
+        assert!(biggest_step(&afl[1]) < 0.25 / 100.0, "{leave}: B steps by {}", biggest_step(&afl[1]));
+        if leave == "sip" {
+            s.edit.solo_mode = "sip".into();
+        } else {
+            s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+        }
+        let (out, _) = render(&mut eng, &s, 6 * BLOCK, 4);
+        let gone = settles(&out[1], 0, 0.0);
+        assert!(gone as f32 <= sr * 0.003 + 1.0, "{leave}: B gone after {gone} frames");
+        assert!(biggest_step(&out[1]) < 0.25 / 40.0, "{leave}: B steps by {}", biggest_step(&out[1]));
+        // A, soloed throughout, never moves.
+        let left: Vec<f32> = sip[0].iter().chain(&afl[0]).chain(&out[0]).copied().collect();
+        assert!(left[BLOCK..].iter().all(|x| (x - 0.5).abs() < 1e-6), "{leave}: A dipped");
+    }
+}
+
+/// PFL's mono-to-stereo law stays -3 dB whatever the session's pan law; AFL follows the session's
+/// law, from the very next block after it changes.
+#[test]
+fn pfl_keeps_its_minus_3_db_centre_and_afl_follows_the_pan_law_at_once() {
+    for mode in ["pfl", "afl"] {
+        let mut s = phones_session(mode);
+        let a = dc_track(&mut s, 0.5, 0.0);
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let mut eng = device(4);
+        let (_, before) = render(&mut eng, &s, 0, 4);
+        eng.pan_law = PanLaw::Minus6;
+        let (_, after) = render(&mut eng, &s, 4 * BLOCK, 4);
+        let minus3 = 0.5 * gains(0.0, PanLaw::Minus3).0;
+        assert!(close(settled(&before[2]), minus3), "{mode}");
+        let want = if mode == "pfl" { minus3 } else { 0.5 * gains(0.0, PanLaw::Minus6).0 };
+        // A block after the change, past any fade: the law in force.
+        assert!(close(after[2][BLOCK + 300], want), "{mode}: {} against {want}", after[2][BLOCK + 300]);
+    }
+}
+
+/// Into a mono AFL/PFL path a source is the sum of its stereo pan outputs at unity: a mono track in
+/// the middle comes out 3 dB over one of its sides, one panned hard left at its own level, each
+/// channel of a stereo track at its own level; PFL's middle the same.
+#[test]
+fn a_mono_path_hears_the_sum_of_the_stereo_pan_at_unity() {
+    let side = 0.5 * gains(0.0, PanLaw::Minus3).0;
+    for (mode, pan, want) in [("afl", 0.0, 2.0 * side), ("afl", -1.0, 0.5), ("pfl", -1.0, 2.0 * side)] {
+        let mut s = phones_session(mode);
+        s.outputs[1].format = ChannelFormat::Mono;
+        let a = dc_track(&mut s, 0.5, pan);
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let (_, physical) = render(&mut device(4), &s, 0, 4);
+        assert!(close(settled(&physical[2]), want), "{mode} pan {pan}: {} against {want}", settled(&physical[2]));
+        assert!(physical[3].iter().all(|x| *x == 0.0), "a mono path has one channel");
+    }
+    let mut s = phones_session("afl");
+    s.outputs[1].format = ChannelFormat::Mono;
+    let st = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let src = SourceId(78);
+    s.pool.insert(src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 8192], vec![0.0; 8192]] })));
+    let id = s.new_clip_id();
+    let tr = s.track_mut(st).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "st", src, 0, 0, 8192));
+    tr.mixer.solo = true;
+    let (_, physical) = render(&mut device(4), &s, 0, 4);
+    assert!(close(settled(&physical[2]), 0.5), "a stereo track's left at unity: {}", settled(&physical[2]));
+}
+
+/// A track that plays into nothing (no output, or one to a bus that isn't there, and no send) is
+/// not heard in AFL or PFL, and doesn't take the main mix's place; with a send it is, dry.
+#[test]
+fn a_track_that_feeds_nothing_is_not_listened() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+        s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+        let a = dc_track(&mut s, 0.5, 0.0);
+        let b = dc_track(&mut s, 0.25, 0.0);
+        let (full, _) = render(&mut device(4), &s, 0, 4);
+        s.track_mut(a).unwrap().mixer.output = Route::None;
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let (alone, _) = render(&mut device(4), &s, 0, 4);
+        let plain = full[0].last().unwrap() - 0.5 * gains(0.0, PanLaw::Minus3).0;
+        assert!(close(settled(&alone[0]), plain), "{mode}: the main mix as it is, B only: {}", settled(&alone[0]));
+        s.track_mut(a).unwrap().mixer.output = Route::Bus(soundcraft_model::BusId(999));
+        let (missing, _) = render(&mut device(4), &s, 0, 4);
+        assert!(close(settled(&missing[0]), plain), "{mode}: a bus that isn't there");
+        // Soloed with another track: that one alone.
+        s.track_mut(b).unwrap().mixer.solo = true;
+        let (with_b, _) = render(&mut device(4), &s, 0, 4);
+        assert!(close(settled(&with_b[0]), 0.25 * gains(0.0, PanLaw::Minus3).0), "{mode}: B alone");
+        // With a send it plays into something: heard, dry.
+        let bus = s.add_bus("Fx", ChannelFormat::Stereo);
+        s.track_mut(a).unwrap().mixer.output = Route::None;
+        s.track_mut(a).unwrap().mixer.sends[0] = Some(SendSlot { level_db: 0.0, ..SendSlot::new(Route::Bus(bus)) });
+        s.track_mut(b).unwrap().mixer.solo = false;
+        let (sent, _) = render(&mut device(4), &s, 0, 4);
+        assert!(close(settled(&sent[0]), 0.5 * gains(0.0, PanLaw::Minus3).0), "{mode}: dry with a send: {}", settled(&sent[0]));
+    }
+}
+
+/// A mono AFL path on the main path's second channel: the whole main mix goes, its first channel
+/// silent, and the second carries the listened track only, at the mono sum.
+#[test]
+fn a_mono_path_on_one_main_channel_mutes_the_whole_main_mix() {
+    let mut s = phones_session("afl");
+    s.outputs[1] = OutputPath { name: "Phones".into(), first_channel: 1, format: ChannelFormat::Mono };
+    let a = dc_track(&mut s, 0.5, 0.0);
+    dc_track(&mut s, 0.25, 0.0);
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let (main, physical) = render(&mut device(4), &s, 0, 4);
+    assert!(main.iter().all(|c| settled(c).abs() < 1e-6), "the main mix is muted, both sides");
+    assert!(close(settled(&physical[1]), 2.0 * 0.5 * gains(0.0, PanLaw::Minus3).0), "A only, summed: {}", settled(&physical[1]));
+    assert!(settled(&physical[0]).abs() < 1e-6);
+}
+
+/// A member soloed inside an unsoloed routing folder is heard on its own, before the folder's fader;
+/// a VCA soloed over members in that folder listens to each of them the same way; AFL hears the
+/// VCA's level on a member, PFL doesn't.
+#[test]
+fn members_and_vca_solos_inside_a_routing_folder() {
+    let setup = |mode: &str| {
+        let mut s = phones_session(mode);
+        let bus = s.add_bus("Rf", ChannelFormat::Stereo);
+        let a = dc_track(&mut s, 0.5, 0.0);
+        let b = dc_track(&mut s, 0.25, 0.0);
+        let rf = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        let f = s.track_mut(rf).unwrap();
+        (f.mixer.input, f.mixer.volume_db) = (Route::Bus(bus), -5.9);
+        let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+        for t in [a, b] {
+            let m = s.track_mut(t).unwrap();
+            (m.mixer.output, m.folder, m.mixer.vca) = (Route::Bus(bus), Some(rf), Some(vca.0));
+        }
+        (s, a, vca)
+    };
+    let centre = gains(0.0, PanLaw::Minus3).0;
+    let (mut s, a, _) = setup("afl");
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let (_, member) = render(&mut device(4), &s, 0, 4);
+    assert!(close(settled(&member[2]), 0.5 * centre), "A at its own level, B absent: {}", settled(&member[2]));
+    let (mut s, _, vca) = setup("afl");
+    s.track_mut(vca).unwrap().mixer.solo = true;
+    let (_, both) = render(&mut device(4), &s, 0, 4);
+    assert!(close(settled(&both[2]), 0.75 * centre), "both members, own levels: {}", settled(&both[2]));
+    for (mode, want) in [("afl", 0.5 * centre * db_to_gain(-10.5)), ("pfl", 0.5 * centre)] {
+        let (mut s, a, vca) = setup(mode);
+        s.track_mut(vca).unwrap().mixer.volume_db = -10.5;
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let (_, got) = render(&mut device(4), &s, 0, 4);
+        assert!(close(settled(&got[2]), want), "{mode}: {} against {want}", settled(&got[2]));
+    }
+}
+
+/// On the main path, a master fader scales the main mix but not the listened tracks that take its place.
+#[test]
+fn a_master_fader_does_not_scale_the_listened_tracks_on_the_main_path() {
+    let mut s = phones_session("afl");
+    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+    let a = dc_track(&mut s, 0.5, 0.0);
+    dc_track(&mut s, 0.25, 0.0);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.volume_db = -10.5;
+    let centre = gains(0.0, PanLaw::Minus3).0;
+    let (plain, _) = render(&mut device(4), &s, 0, 4);
+    assert!(close(settled(&plain[0]), 0.75 * centre * db_to_gain(-10.5)), "the main mix is scaled");
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let (soloed, _) = render(&mut device(4), &s, 0, 4);
+    assert!(close(settled(&soloed[0]), 0.5 * centre), "A unscaled: {}", settled(&soloed[0]));
+}
+
+/// Moving the AFL/PFL path while a solo is heard (to other channels, onto the main path, away)
+/// fades the listened track out where it was and in where it goes: no step on any channel.
+#[test]
+fn moving_the_path_while_listening_crosses_over() {
+    let mut s = phones_session("afl");
+    s.outputs.push(OutputPath { name: "Far".into(), first_channel: 4, format: ChannelFormat::Stereo });
+    let tone: Vec<f32> = (0..200_000).map(|i| 0.4 * (i as f32 * 2.0 * std::f32::consts::PI * 50.0 / 48_000.0).sin()).collect();
+    s.pool.insert(SourceId(62), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let id = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(62), 0, 0, 200_000));
+    tr.mixer.solo = true;
+    let mut eng = device(8);
+    let mut out = vec![vec![0.0; BLOCK]; 2];
+    let mut channels = vec![Vec::new(); 8];
+    let mut pos = 0i64;
+    let mut play = |s: &Session, blocks: usize, eng: &mut MixEngine, channels: &mut Vec<Vec<f32>>| {
+        for _ in 0..blocks {
+            eng.render(s, pos, 100, &mut out);
+            pos += 100;
+            for (c, dst) in channels.iter_mut().enumerate() {
+                let src = if c < 2 { &out[c] } else { &eng.hardware_output()[c] };
+                // The main mix sits on channels 1-2.
+                let v: Vec<f32> =
+                    if c < 2 { src[..100].iter().zip(&eng.hardware_output()[c][..100]).map(|(a, b)| a + b).collect() } else { src[..100].to_vec() };
+                dst.extend_from_slice(&v);
+            }
+        }
+    };
+    play(&s, 40, &mut eng, &mut channels);
+    for to in ["Far", "Out 1-2", ""] {
+        s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+        if !to.is_empty() {
+            s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}={to}"));
+        }
+        play(&s, 40, &mut eng, &mut channels);
+    }
+    for (c, samples) in channels.iter().enumerate() {
+        let step = samples[2000..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step < 0.02, "channel {c}: a step of {step}");
+    }
+    // It was heard on each path in turn.
+    let heard = |c: usize, from: usize| channels[c][from..from + 2000].iter().fold(0.0f32, |m, x| m.max(x.abs())) > 0.1;
+    assert!(heard(2, 2000) && heard(4, 6000) && heard(0, 10_000), "heard on Phones, then Far, then the main path");
+}

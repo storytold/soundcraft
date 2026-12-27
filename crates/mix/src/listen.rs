@@ -41,7 +41,7 @@ pub const AFL_LEVEL_KEY: &str = "solo.afl_level_db";
 /// The `edit.values` key of the PFL listen level in dB.
 pub const PFL_LEVEL_KEY: &str = "solo.pfl_level_db";
 /// The range of a listen level, dB. The bottom is silence.
-pub const LISTEN_LEVEL_RANGE_DB: (f32, f32) = (-144.0, 12.0);
+pub const LISTEN_LEVEL_RANGE_DB: (f32, f32) = (-144.0, 6.0);
 
 /// Samples over which a solo switched on or off fades its track, and the main mix crossfades with
 /// the bus on a path that shares its channels.
@@ -147,6 +147,25 @@ fn sums(t: &Track) -> bool {
     t.kind == TrackKind::Folder && matches!(t.mixer.input, super::Route::Bus(_))
 }
 
+/// Where output path `i` puts the bus: whether it is the main path, its first channel and its
+/// format (the main path's is the main mix's).
+fn path_key(s: &Session, i: usize) -> Option<(bool, u16, ChannelFormat)> {
+    let p = s.outputs.get(i)?;
+    Some((i == 0, p.first_channel, if i == 0 { s.main_format() } else { p.format }))
+}
+
+/// Whether `t` plays into nothing: no output (or one to a bus or path the session doesn't have) and
+/// no send. A track that feeds nothing adds nothing to the mix, so AFL and PFL don't hear it.
+fn feeds_nothing(s: &Session, t: &Track) -> bool {
+    let nowhere = match &t.mixer.output {
+        super::Route::None => true,
+        super::Route::Bus(b) => s.bus(*b).is_none(),
+        super::Route::Hardware(name) => !s.outputs.iter().any(|p| p.name.eq_ignore_ascii_case(name)),
+        _ => false,
+    };
+    nowhere && t.mixer.sends.iter().all(Option::is_none)
+}
+
 /// How [`heard_with`] finds tracks: by id, and the folder that sums a bus.
 struct Find<'a, T, F> {
     track: T,
@@ -158,12 +177,12 @@ struct Find<'a, T, F> {
 /// and solos read with `solo`. A track is heard when it, or a folder it is in, is soloed; a MIDI
 /// or Video track and a folder that only holds tracks have no audio to hear. A track whose audio
 /// goes into a heard routing folder is heard there, not again ([`FOLDER_SOLO_HEARS_ITS_OUTPUT`]).
-fn heard_with<'a, T, F>(t: &'a Track, find: &Find<'a, T, F>, solo: &impl Fn(&Track) -> bool) -> bool
+fn heard_with<'a, T, F>(s: &Session, t: &'a Track, find: &Find<'a, T, F>, solo: &impl Fn(&Track) -> bool) -> bool
 where
     T: Fn(TrackId) -> Option<&'a Track>,
     F: Fn(super::BusId) -> Option<&'a Track>,
 {
-    if !audible(t) {
+    if !audible(t) || feeds_nothing(s, t) {
         return false;
     }
     // Soloed, or in a soloed folder, going outwards.
@@ -205,7 +224,7 @@ pub fn listened(s: &Session, t: &Track) -> bool {
         folder_on: |b: super::BusId| s.tracks.iter().find(|f| sums(f) && !f.inactive && f.mixer.input == super::Route::Bus(b)),
         _s: std::marker::PhantomData,
     };
-    heard_with(t, &find, &|x: &Track| super::routing::solo_source(s, x))
+    heard_with(s, t, &find, &|x: &Track| super::routing::solo_source(s, x))
 }
 
 /// The device channels the main mix plays on in a stream of `channels`, as playback places it: from
@@ -252,6 +271,8 @@ pub(crate) struct Listen {
     /// Where the bus played in the last block, and whether that shared the main mix's channels.
     lanes: Option<Range<usize>>,
     overlap: bool,
+    /// Where the bus plays: the main path or not, its first channel and its format.
+    path_key: Option<(bool, u16, ChannelFormat)>,
     /// The mode left AFL/PFL, or the path went, this many frames ago: the mode and path go on
     /// for the taps to fade out and the main mix to come back through the delay lines.
     leaving: Option<usize>,
@@ -333,7 +354,7 @@ impl Listen {
 
     /// Nothing is listened any more: the mode, the path and the main mix's mute start from nothing.
     fn end_listening(&mut self) {
-        (self.leaving, self.mode, self.path, self.lanes, self.overlap) = (None, None, None, None, false);
+        (self.leaving, self.mode, self.path, self.lanes, self.overlap, self.path_key) = (None, None, None, None, false, None);
         (self.mute, self.mute_now, self.hold_value) = (0.0, 0.0, 0.0);
     }
 
@@ -361,10 +382,12 @@ impl Listen {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
+        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i));
         (self.any, self.any_now) = (false, false);
-        if mode.is_none() && self.mode.is_some() {
-            // Back to Solo In Place, or the path is gone: the old mode and path go on while what is
-            // listened fades out and the main mix fades back in ([`Listen::finish`] ends them).
+        if self.mode.is_some() && (mode.is_none() || key != self.path_key) {
+            // Back to Solo In Place, the path gone, or moved to other channels or another width:
+            // the old mode and path go on while what is listened fades out and the main mix fades
+            // back in ([`Listen::finish`] ends them). Then, on a new path, it fades in there.
             self.leaving.get_or_insert(0);
             for c in self.wait.iter_mut().chain(self.now.iter_mut()) {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
@@ -375,6 +398,7 @@ impl Listen {
         self.leaving = None;
         self.mode = mode;
         self.path = mode.and_then(|_| afl_pfl_path_index(s));
+        self.path_key = key;
         if self.path.is_some() {
             self.find_heard(s);
         }
@@ -419,7 +443,7 @@ impl Listen {
             _s: std::marker::PhantomData,
         };
         let solo = |x: &Track| super::routing::solo_source(s, x);
-        heard.extend(s.tracks.iter().filter(|t| heard_with(t, &find, &solo)).map(|t| t.id));
+        heard.extend(s.tracks.iter().filter(|t| heard_with(s, t, &find, &solo)).map(|t| t.id));
         heard.sort_unstable();
     }
 
@@ -518,8 +542,11 @@ impl Listen {
             let Some(dst) = dst.get_mut(..nd) else { continue };
             match mode {
                 ListenMode::Pfl => {
+                    // PFL ignores the track's pan: a mono track sits in the middle, a stereo one
+                    // left and right. Its mono-to-stereo law stays -3 dB whatever pan law the
+                    // session has, while AFL follows the session's law like any route.
                     let stereo = if ns == 1 { [0.0, 0.0] } else { [-1.0, 1.0] };
-                    let m = build_matrix(src_fmt, ns, fmt, nd, &PanSpec { stereo, surround: None }, law);
+                    let m = listen_matrix(src_fmt, ns, fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3);
                     add_faded(src, span, dst, &m, start, target);
                 }
                 ListenMode::Afl => {
@@ -536,7 +563,7 @@ impl Listen {
                                 add_faded(src, at..end, dst, &split.rest, start, target);
                                 add_lfe(src, at..end, lfe, &split.gains, start, target);
                             }
-                            None => add_faded(src, at..end, dst, &build_matrix(src_fmt, ns, fmt, nd, &spec, law), start, target),
+                            None => add_faded(src, at..end, dst, &listen_matrix(src_fmt, ns, fmt, nd, &spec, law), start, target),
                         }
                         at = end;
                     }
@@ -696,6 +723,23 @@ fn mute_by<'a>(channels: impl Iterator<Item = &'a mut Vec<f32>>, env: &[f32], fr
             *x *= 1.0 - m;
         }
     }
+}
+
+/// The routing gains from a listened source into the bus: as any route, except into a mono path,
+/// which takes the sum of the source's stereo pan outputs at unity (a mono track in the middle is
+/// both its -3 dB sides added, one panned hard to a side is heard at its full level).
+fn listen_matrix(src_fmt: ChannelFormat, ns: usize, fmt: ChannelFormat, nd: usize, spec: &PanSpec<'_>, law: PanLaw) -> super::pan::Matrix {
+    if nd != 1 {
+        return build_matrix(src_fmt, ns, fmt, nd, spec, law);
+    }
+    let stereo = build_matrix(src_fmt, ns, ChannelFormat::Stereo, 2, spec, law);
+    let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
+    for (row, from) in m.iter_mut().zip(stereo.iter()).take(ns.min(MAX_CHANNELS)) {
+        if let (Some(d), Some(l), Some(r)) = (row.first_mut(), from.first(), from.get(1)) {
+            *d = l + r;
+        }
+    }
+    m
 }
 
 /// The fade gain at frame `i` of a block that starts at `start` and heads for `target` (0 or 1),

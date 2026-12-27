@@ -190,8 +190,10 @@ fn random_operations_keep_the_listen_invariants() {
             for op in 0..200 {
                 operate(&mut rng, &mut s);
                 let plain_s = unsoloed(&s);
-                let was_listening = listen_mode(&s).is_some();
-                listening_for = if was_listening { listening_for + 1 } else { 0 };
+                // Frames since the mode began to listen: the fades it brings (8 ms at most) are over after 1024.
+                if listen_mode(&s).is_none() {
+                    listening_for = 0;
+                }
                 let quiet = op % 20 == 19;
                 let blocks: Vec<usize> = if quiet { vec![MAX_BLOCK; 3] } else { vec![1 + rng.below(MAX_BLOCK)] };
                 for frames in blocks {
@@ -200,8 +202,11 @@ fn random_operations_keep_the_listen_invariants() {
                     let what = format!("main {on_main} seed {seed} op {op} frames {frames} mode {} path {:?}", s.edit.solo_mode, afl_pfl_path(&s));
                     assert!(!moved, "{what}: the render made or grew a buffer");
                     assert!(got.main.iter().chain(&got.physical).flatten().all(|x| x.is_finite()), "{what}: not finite");
-                    if !on_main && listening_for > 2 {
+                    if !on_main && listening_for >= 1024 {
                         assert_eq!(got.main, plain.main, "{what}: the main mix moved");
+                    }
+                    if listen_mode(&s).is_some() {
+                        listening_for += frames;
                     }
                 }
                 if quiet {

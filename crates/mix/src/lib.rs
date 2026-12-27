@@ -327,7 +327,14 @@ pub struct MixEngine {
     send_buf: Vec<Vec<f32>>,
     /// The AFL/PFL listen bus ([`listen`]).
     listen: listen::Listen,
+    /// The last block listened in AFL or PFL (rather than soloing in place).
+    listened_before: bool,
 }
+
+/// How long a strip takes to fade out, and back in, when its solo mute changes with a switch of
+/// solo mode into or out of Solo In Place.
+const SOLO_MUTE_SECS: f32 = 0.003;
+const SOLO_UNMUTE_SECS: f32 = 0.008;
 
 /// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
 /// a speaker at ear height 60 to 120 degrees to the side counts 1.41 (+1.5 dB), any other 1.
@@ -421,6 +428,7 @@ impl MixEngine {
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
             listen: listen::Listen::default(),
+            listened_before: false,
         }
     }
 
@@ -1035,7 +1043,11 @@ impl MixEngine {
         // In AFL and PFL (and while what was listened fades out) the strips keep their pre-fader
         // signal lined up, so PFL, or a switch to it, finds it ready.
         let pre_tap = self.listen.wants_pre();
-        let blk = Block { pos, start, frames, soloed_out: false, pre_tap };
+        // A switch into or out of Solo In Place: the strips whose solo mute changes with it fade,
+        // muting over ~3 ms and coming back over ~8 ms.
+        let switched = listening.is_some() != std::mem::replace(&mut self.listened_before, listening.is_some());
+        let solo_ramp = switched.then(|| (1.0 / (self.sample_rate * SOLO_MUTE_SECS), 1.0 / (self.sample_rate * SOLO_UNMUTE_SECS)));
+        let blk = Block { pos, start, frames, soloed_out: false, pre_tap, solo_ramp };
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);

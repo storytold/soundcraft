@@ -343,6 +343,9 @@ pub(crate) struct Strip {
     pub(crate) listen_gain: f32,
     /// An aux's alignment of its pre-fader signal on the listen bus (its pre-fader sends go unaligned).
     pub(crate) listen_align: DelayLine,
+    /// How loud the solo leaves the strip (1 heard, 0 muted by it), and the fade it is on.
+    pub(crate) solo_gain: f32,
+    pub(crate) solo_ramp: Option<(f32, f32)>,
     /// The tap `listen_gain` is for, and the one fading out after a switch between AFL and PFL.
     pub(crate) listen_mode: Option<crate::ListenMode>,
     pub(crate) listen_old: Option<(crate::ListenMode, f32)>,
@@ -646,6 +649,8 @@ impl Strip {
             listen_align: DelayLine::default(),
             listen_mode: None,
             listen_old: None,
+            solo_gain: 1.0,
+            solo_ramp: None,
         }
     }
 }
@@ -795,6 +800,9 @@ pub(crate) struct Block {
     pub(crate) start: Option<Samples>,
     pub(crate) frames: usize,
     pub(crate) soloed_out: bool,
+    /// The solo mode switched into or out of Solo In Place with this block: a strip whose solo mute
+    /// changes with it fades, by these steps a frame (muting, un-muting), instead of stepping.
+    pub(crate) solo_ramp: Option<(f32, f32)>,
     /// The strip keeps its pre-fader signal ([`Strip::pre`]) for PFL listening.
     pub(crate) pre_tap: bool,
 }
@@ -1358,7 +1366,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     if strip.live.auditioning() {
         strip.live.hear(loudest(&strip.buf, frames));
     }
-    strip.muted = t.mixer.mute || soloed_out;
+    // The solo's mute: a step, or a fade when a switch of solo mode brought it.
+    let (from, to, step) = solo_gain(strip, soloed_out, blk);
+    let solo_silent = soloed_out && from == 0.0 && to == 0.0;
+    strip.muted = t.mixer.mute || solo_silent;
     if blk.pre_tap || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         // Room for the longest block from the start: this one may be short.
         let room = strip.buf.first().map_or(0, Vec::len);
@@ -1372,6 +1383,47 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let vca = active_vca(s, t);
     apply_fader(t, vca, strip, frames);
     gate_mute_automation(t, vca, strip, frames);
+    if !strip.muted && (from != 1.0 || to != 1.0) {
+        fade_by_solo(strip, (from, to, step), frames);
+    }
+}
+
+/// The gain the solo leaves the strip at, at the start and end of this block (1 heard, 0 muted),
+/// and how far it moves a frame meanwhile. A
+/// change of `soloed_out` steps at once, as the solo always has, unless a switch of solo mode came
+/// with this block ([`Block::solo_ramp`]): then it fades, and goes on fading in the blocks after.
+fn solo_gain(strip: &mut Strip, soloed_out: bool, blk: Block) -> (f32, f32, f32) {
+    let target = if soloed_out { 0.0 } else { 1.0 };
+    let from = strip.solo_gain;
+    if from != target {
+        strip.solo_ramp = match (blk.solo_ramp, strip.solo_ramp) {
+            (Some((mute, unmute)), _) => Some((target, if soloed_out { mute } else { unmute })),
+            (None, Some((heading, step))) if heading == target => Some((target, step)),
+            _ => None,
+        };
+        if strip.solo_ramp.is_none() {
+            strip.solo_gain = target;
+        }
+    }
+    if let Some((heading, step)) = strip.solo_ramp {
+        let moved = step * blk.frames as f32;
+        strip.solo_gain = if heading > from { (from + moved).min(heading) } else { (from - moved).max(heading) };
+        if strip.solo_gain == heading {
+            strip.solo_ramp = None;
+        }
+        return (from, strip.solo_gain, step);
+    }
+    (strip.solo_gain, strip.solo_gain, 0.0)
+}
+
+/// The strip's block times the solo's fade: from `from`, `step` a frame towards `to`, then `to`.
+fn fade_by_solo(strip: &mut Strip, (from, to, step): (f32, f32, f32), frames: usize) {
+    for c in strip.buf.iter_mut() {
+        for (i, x) in c.iter_mut().take(frames).enumerate() {
+            let moved = step * (i + 1) as f32;
+            *x *= if to > from { (from + moved).min(to) } else { (from - moved).max(to) };
+        }
+    }
 }
 
 /// Silences a block the plugin filled with NaN or infinity and takes the plugin out until the
