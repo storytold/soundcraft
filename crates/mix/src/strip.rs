@@ -81,7 +81,9 @@ pub(crate) struct PluginSlot {
     /// The last block went past the plugin (bypassed, inactive or failed), so what it still holds is
     /// old sound. See [`PluginSlot::plays`].
     skipped: bool,
-    /// The strip starts too (`Strip::running`), so the next values the plugin gets are where it starts from.
+    /// The strip starts too (`Strip::running`), so the values the plugin gets in the next processing pass
+    /// ([`apply_params`]) are where it starts from. Finding its latency (`note_insert_latency`) sends
+    /// values too, but reads them on an earlier clock, so it leaves the start to that pass.
     pub(crate) starting: bool,
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
