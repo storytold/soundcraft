@@ -61,8 +61,9 @@ fn main() {
     let log = LOG.lock().unwrap().clone();
     let told = log.iter().filter_map(|l| l.strip_prefix("clap plugin: ")).filter(|l| l.starts_with("track name: ") || l.starts_with("title: "));
     assert_eq!(told.collect::<Vec<_>>(), ["track name: Kick", "title: Kick — Fixture Gain", "track name: Snare", "title: Snare — Fixture Gain"]);
-    // The title is a C string: a NUL in the track's name must not keep it from the plugin.
+    // Both are C strings: a NUL in the track's name must not cut the name or keep the title back.
     ed.set_track_name("To\0m");
+    assert!(logged("track name: Tom"), "the name without the NUL");
     assert!(logged("title: Tom — Fixture Gain"), "the title without the NUL");
     // The fixture "edits" the gain in its GUI; the edit arrives as an output event of the next
     // block and is reported (in SoundCraft units) by idle.

@@ -115,9 +115,10 @@ fn read_name(buf: &[c_char]) -> String {
 }
 
 /// Writes `s` into a fixed-size `char[N]` name buffer as UTF-8, cut on a character boundary to
-/// leave room for the NUL it always ends with.
+/// leave room for the NUL it always ends with. NULs in `s` are left out: the name would end there.
 fn write_name(s: &str, dst: &mut [c_char]) {
     let Some(room) = dst.len().checked_sub(1) else { return };
+    let s = s.replace('\0', "");
     let text = &s[..s.floor_char_boundary(room)];
     for (d, b) in dst.iter_mut().zip(text.bytes().chain(Some(0))) {
         *d = c_char::from_ne_bytes([b]);
