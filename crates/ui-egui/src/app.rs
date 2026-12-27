@@ -260,6 +260,9 @@ impl SoundApp {
         // text only through the running instance.
         app.engine.set_temporary_plugins(false);
         app.set_player(player);
+        // The solo mode it starts in is no news: what changes it is.
+        app.solo_device = crate::panels::io_listen_paths::device_outputs(app.player.as_ref().map(|player| player.device_channels));
+        app.solo_seen = Some(app.solo_now());
         app
     }
 
@@ -396,11 +399,12 @@ impl SoundApp {
         crate::control::expire_gestures(self, ctx);
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
+        // The device the AFL/PFL path fits or not, as the drain's commands find it.
+        let device = crate::panels::io_listen_paths::device_outputs(self.player.as_ref().map(|player| player.device_channels));
+        self.solo_device = device;
         crate::control::drain(self, ctx);
-        // A device with more or fewer outputs, which the AFL/PFL path then fits or not. The silent
-        // clock that plays with no audio device has no channels: no device to judge by.
-        self.solo_device = self.player.as_ref().map(|player| usize::from(player.device_channels)).filter(|channels| *channels > 0);
-        self.follow_solo_mode();
+        // A device with more or fewer outputs, or a session no command opened (a recovery).
+        self.follow_solo_frame(device);
         // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
         // next frame.

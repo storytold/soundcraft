@@ -266,12 +266,19 @@ pub(crate) fn solo_mode_menu(app: &mut SoundApp, id: &str, params: Value) {
 }
 
 /// The solo mode the status line last said (or found when the app started): the mode in effect and,
-/// in AFL or PFL, the path's name and whether it is missing on the open device.
-#[derive(Debug, Default)]
+/// in AFL or PFL, the path (by its place, so a rename is no change) and whether it is missing on the
+/// open device.
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct SoloSeen {
     mode: Option<ListenMode>,
-    path: String,
+    path: Option<usize>,
     lacking: bool,
+}
+
+/// The outputs of the device a player of `channels` plays on, if any: the silent clock that plays
+/// with no audio device has none, and no device to judge the path by.
+pub(crate) fn device_outputs(channels: Option<u16>) -> Option<usize> {
+    channels.map(usize::from).filter(|channels| *channels > 0)
 }
 
 /// The commands whose `cleared` lists the solos a switch into PFL cleared.
@@ -283,37 +290,60 @@ impl SoundApp {
     /// After the command `id` returned `result`: notes the solos a switch into PFL cleared, and says
     /// the solo mode if the command changed it ([`Self::follow_solo_mode`]).
     pub(crate) fn follow_solo_mode_after(&mut self, id: &str, result: &Value) {
+        // (Undo and Redo clear the solos only where PFL stays in effect, which says nothing.)
         if clears_for_pfl(id) && result["cleared"].as_array().is_some_and(|c| !c.is_empty()) {
             self.solos_cleared = true;
         }
-        self.follow_solo_mode();
+        let after_open = std::mem::take(&mut self.solo_after_open);
+        self.follow_solo_mode(after_open);
+    }
+
+    /// Once a frame, on a device of `device` outputs (`None`: none open): what no command changed,
+    /// such as a device with more or fewer outputs, or a session recovered. Said after the line
+    /// already there, which is about the same news (the device, the recovery), not in its place.
+    pub(crate) fn follow_solo_frame(&mut self, device: Option<usize>) {
+        self.solo_device = device;
+        self.follow_solo_mode(true);
+    }
+
+    /// The solo mode in effect now, as [`SoloSeen`] keeps it.
+    pub(crate) fn solo_now(&self) -> SoloSeen {
+        let s = self.engine.session();
+        let mode = soundcraft_mix::listen_mode(s);
+        let path = mode.and_then(|_| soundcraft_mix::afl_pfl_path_index(s));
+        // The main path always plays; another needs its channels on the device.
+        let lacking = path
+            .filter(|i| *i != 0)
+            .and_then(|i| s.outputs.get(i))
+            .zip(self.solo_device)
+            .is_some_and(|(p, channels)| !soundcraft_mix::output_path_fits(p, channels));
+        SoloSeen { mode, path, lacking }
     }
 
     /// Says the solo mode in effect on the status line when it changes, whatever changed it: a menu, a
     /// command from anywhere, Undo or Redo, another session, its AFL/PFL path set or deleted, or a
     /// device with more or fewer outputs, which the path then fits or not. Once per change; nothing
-    /// otherwise, so a newer line stays. After a session opens, the line goes after what that said.
-    /// Allocates only when it changes.
-    pub(crate) fn follow_solo_mode(&mut self) {
-        let after_open = std::mem::take(&mut self.solo_after_open);
+    /// otherwise, so a newer line stays. A device gone says nothing (its own line says so), nor does a
+    /// rename of the path. With `join`, the line goes after the one there (a session opened, a
+    /// device found) rather than in its place. Allocates only when it says something.
+    pub(crate) fn follow_solo_mode(&mut self, join: bool) {
+        let now = self.solo_now();
+        let cleared = std::mem::take(&mut self.solos_cleared);
+        let Some(seen) = &self.solo_seen else {
+            self.solo_seen = Some(now);
+            return;
+        };
+        // A device gone: what the line said last stays the news, until a device the path fits or not.
+        let device_gone = self.solo_device.is_none() && seen.mode == now.mode && seen.path == now.path;
+        if *seen == now || device_gone {
+            return;
+        }
         let s = self.engine.session();
-        let mode = soundcraft_mix::listen_mode(s);
-        let path = mode.and_then(|_| soundcraft_mix::afl_pfl_path_index(s).map(|i| (i, s.outputs.get(i))));
-        let name = path.and_then(|(_, p)| p).map_or("", |p| p.name.as_str());
-        // The main path always plays; another needs its channels on the device.
-        let lacking =
-            path.is_some_and(|(i, p)| i != 0 && p.zip(self.solo_device).is_some_and(|(p, channels)| !soundcraft_mix::output_path_fits(p, channels)));
-        if self.solo_seen.as_ref().is_some_and(|seen| seen.mode == mode && seen.path == name && seen.lacking == lacking) {
-            self.solos_cleared = false;
-            return;
-        }
-        let first = self.solo_seen.is_none();
-        let line = solo_mode_line(mode, name, lacking, std::mem::take(&mut self.solos_cleared));
-        self.solo_seen = Some(SoloSeen { mode, path: name.to_owned(), lacking });
-        if first {
-            return;
-        }
-        let said = if after_open && !self.ui.status.is_empty() { format!("{}. {line}", self.ui.status) } else { line };
+        let name = now.path.and_then(|i| s.outputs.get(i)).map_or("", |p| p.name.as_str());
+        let line = solo_mode_line(now.mode, name, now.lacking, cleared);
+        self.solo_seen = Some(now);
+        let before = self.ui.status.trim_end().trim_end_matches('.');
+        let said = if join && !before.is_empty() { format!("{before}. {line}") } else { line };
         self.ui.say(said);
     }
 }
@@ -381,7 +411,7 @@ mod tests {
         // Said once: a newer line stays, through more commands and frames that change nothing.
         app.ui.say("a newer line".into());
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
-        app.follow_solo_mode();
+        app.follow_solo_frame(Some(2));
         assert_eq!(app.ui.status, "a newer line");
         app.run("options.solo_mode_pfl", json!({})).unwrap();
         assert_eq!(app.ui.status, "Solo Mode: PFL (Phones unavailable: solos aren't heard)");
@@ -435,19 +465,65 @@ mod tests {
     }
 
     /// A device with fewer or more outputs: said once when the path stops fitting, and again when it
-    /// fits; frames in between say nothing.
+    /// fits, after the line about the device; frames in between, and a device gone, say nothing.
     #[test]
     fn a_device_channel_count_change_says_whether_the_path_fits() {
         let mut app = on_device(4);
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
-        app.solo_device = Some(2);
-        app.follow_solo_mode();
-        assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        app.ui.say("Audio output: Small is in use.".into());
+        app.follow_solo_frame(Some(2));
+        assert_eq!(app.ui.status, "Audio output: Small is in use. Solo Mode: AFL (Phones unavailable: solos aren't heard)");
         app.ui.say("a newer line".into());
-        app.follow_solo_mode();
+        app.follow_solo_frame(Some(2));
         assert_eq!(app.ui.status, "a newer line");
-        app.solo_device = Some(8);
-        app.follow_solo_mode();
+        // No device, or the silent clock: nothing to judge by, and nothing said over the device's own line.
+        app.ui.say("Audio output: Small is unavailable.".into());
+        app.follow_solo_frame(device_outputs(Some(0)));
+        app.follow_solo_frame(device_outputs(None));
+        assert_eq!(app.ui.status, "Audio output: Small is unavailable.");
+        app.ui.status.clear();
+        app.follow_solo_frame(device_outputs(Some(8)));
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Phones)");
+    }
+
+    /// What changes the mode outside a command (here the engine itself, as a recovery's session does)
+    /// is said by the host's next frame, after the line already there.
+    #[test]
+    fn a_frame_says_a_change_no_command_made() {
+        let mut app = on_device(4);
+        app.engine.execute("options.solo_mode", &json!({"mode": "afl"})).unwrap();
+        app.ui.say("Recovered Song.".into());
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+        let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+        assert_eq!(app.ui.status, "Recovered Song. Solo Mode: AFL (to Phones)");
+        let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
+        assert_eq!(app.ui.status, "Recovered Song. Solo Mode: AFL (to Phones)", "said once");
+    }
+
+    /// A rename of the path keeps the mode and where it is heard: nothing is said over a newer line.
+    #[test]
+    fn renaming_the_path_says_nothing() {
+        let mut app = on_device(4);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.ui.say("a newer line".into());
+        app.run("setup.io", json!({"action": "rename_output", "name": "Phones", "new_name": "Cans"})).unwrap();
+        assert_eq!(app.ui.status, "a newer line");
+        app.run("setup.afl_pfl_path", json!({"path": "Out 1-2"})).unwrap();
+        app.run("setup.afl_pfl_path", json!({"path": "Cans"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (to Cans)");
+    }
+
+    /// The solo mode in effect when the app starts is no change: the first command that changes it
+    /// says so.
+    #[test]
+    fn the_first_change_after_start_is_said() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2, "format": "stereo"})).unwrap();
+        engine.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        let mut app = SoundApp::new(engine, None, Services::default());
+        assert!(app.ui.status.is_empty());
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
         assert_eq!(app.ui.status, "Solo Mode: AFL (to Phones)");
     }
 
