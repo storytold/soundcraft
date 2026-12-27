@@ -118,7 +118,8 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             let cents = format!("{:+}", n.cents.round() as i32);
             crate::localized_format!("{verdict} · {cents} cents · {hz:.1} Hz", verdict = n.verdict(), cents = cents, hz = n.hz)
         }
-        None if app.recorder.is_none() && app.recorder_failed => text("No audio input").to_owned(),
+        // Without an audio output the input is never opened either.
+        None if app.recorder.is_none() && (app.recorder_failed || app.player.is_none()) => text("No audio input").to_owned(),
         None => text("Play one note").to_owned(),
     };
     dial(ui, r, reading, &line);
@@ -277,6 +278,15 @@ mod tests {
         h.state_mut().ui.tuner_input = 0;
         hear(&mut h, 110.0);
         assert!(h.query_by_label("Play one note").is_some());
+    }
+
+    #[test]
+    fn says_so_when_there_is_no_audio_to_listen_to() {
+        let mut h = window();
+        h.state_mut().recorder = None;
+        h.step();
+        assert!(h.query_by_label("No audio input").is_some());
+        assert!(h.query_by_label("Play one note").is_none());
     }
 
     #[test]
