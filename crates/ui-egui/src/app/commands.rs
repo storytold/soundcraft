@@ -91,6 +91,15 @@ impl SoundApp {
             return;
         }
         let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
+        if self.ui.insert_slots == crate::mix_window::InsertLayout::List {
+            // The lists have every slot: they only have to scroll to it.
+            let one = inserted["track"].as_u64();
+            let many = inserted["inserted"].as_array().into_iter().flatten().filter_map(|t| t["track"].as_u64());
+            for track in one.into_iter().chain(many) {
+                self.extra.insert_reveals.ask(TrackId(track), slot);
+            }
+            return;
+        }
         let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
         let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
         let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
@@ -397,7 +406,31 @@ impl SoundApp {
 
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_following(id, params, true)
+        let revision = self.engine.revision;
+        let result = self.run_following(id, params, true);
+        let result = match result {
+            Ok(result) => {
+                // A control request is told what Cancel Take did, not only that it was queued: with
+                // nothing else waiting for the transport, it is carried out here (a keypress waits for the
+                // frame's transport pass as before). Behind other requests it waits for that pass too, and
+                // the reply says so.
+                if id == "transport.cancel_take" && self.remote_request {
+                    if self.engine.transport_requests == [soundcraft_engine::TransportRequest::CancelTake] {
+                        self.engine.transport_requests.clear();
+                        Ok(self.cancel_take_requested())
+                    } else {
+                        Ok(serde_json::json!({"result": "queued", "reason": "other transport requests were waiting; the cancel runs with them"}))
+                    }
+                } else {
+                    Ok(result)
+                }
+            }
+            err => err,
+        };
+        if revision != self.engine.revision {
+            self.audio_health_report = None;
+        }
+        result
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the

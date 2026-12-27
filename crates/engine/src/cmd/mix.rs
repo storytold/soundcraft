@@ -86,19 +86,25 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| toggle_runtime(e, p, "mix.input_monitor", "input_monitor", |tr, v| tr.mixer.input_monitor = v, |tr| tr.mixer.input_monitor)
         ),
-        cmd!("mix.phase_invert", "Phase Invert", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
-            e,
-            p,
+        cmd!(
             "mix.phase_invert",
-            |s, t, v| {
-                if let Some(tr) = s.track_mut(t) {
-                    tr.mixer.phase_invert = v
-                }
-            },
-            |tr| tr.mixer.phase_invert
-        )),
-        cmd!("mix.trim", "Input Trim", [], None, "{tracks?, db}", has_selection, |e, p| {
-            let tracks = tracks_required(e, "mix.trim", p)?;
+            "Phase Invert",
+            [],
+            None,
+            "{tracks?, value?: bool} — not for Master, VCA or video tracks",
+            has_selection,
+            |e, p| {
+                let tracks = tracks_with_input_trim(e, "mix.phase_invert", p)?;
+                let set = |s: &mut Session, t, v| {
+                    if let Some(tr) = s.track_mut(t) {
+                        tr.mixer.phase_invert = v
+                    }
+                };
+                toggle_tracks(e, p, &tracks, set, |tr| tr.mixer.phase_invert)
+            }
+        ),
+        cmd!("mix.trim", "Input Trim", [], None, "{tracks?, db} — not for Master, VCA or video tracks", has_selection, |e, p| {
+            let tracks = tracks_with_input_trim(e, "mix.trim", p)?;
             let db = (p.get("db").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad("mix.trim", "`db` (number) required"))? as f32)
                 .clamp(-144.0, 24.0);
             let s = e.session_mut();
@@ -470,9 +476,35 @@ fn set_siblings(s: &mut Session, t: TrackId, attr: &str, mut f: impl FnMut(&mut 
 
 fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, bool), get: fn(&soundcraft_model::Track) -> bool) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
+    toggle_tracks(e, p, &tracks, set, get)
+}
+
+/// The tracks a command that sets the trim or the polarity changes. A Master, VCA or
+/// video track has no input they act on, so those are passed over among others, and refused when there is no other.
+fn tracks_with_input_trim(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
+    let mut tracks = tracks_required(e, cmd, p)?;
+    tracks.retain(|t| {
+        e.session().track(*t).is_some_and(|tr| {
+            use soundcraft_model::TrackKind::{Master, Vca, Video};
+            !matches!(tr.kind, Master | Vca | Video)
+        })
+    });
+    if tracks.is_empty() {
+        return Err(bad(cmd, "no input trim or phase invert on this kind of track"));
+    }
+    Ok(tracks)
+}
+
+fn toggle_tracks(
+    e: &mut Engine,
+    p: &Value,
+    tracks: &[TrackId],
+    set: fn(&mut Session, TrackId, bool),
+    get: fn(&soundcraft_model::Track) -> bool,
+) -> Result<Value> {
     let s = e.session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));
-    for t in &tracks {
+    for t in tracks {
         set(s, *t, v);
     }
     Ok(json!({"value": v}))

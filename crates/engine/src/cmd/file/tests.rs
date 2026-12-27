@@ -732,6 +732,28 @@ fn import_surround_creates_a_matching_track() {
     }
 }
 
+/// A file that doesn't name its speakers: its track has a channel for each of the file's, or the import says
+/// that some aren't heard.
+#[test]
+fn no_channel_of_an_imported_file_is_left_out_silently() {
+    for channels in 1..=20 {
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channels] };
+        let unnamed = craft_audio::ChannelLayout::from_mask_and_channels(0, u16::try_from(channels).unwrap());
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default().with_layout(unnamed)).unwrap();
+        let mut e = Engine::default();
+        let r = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
+        let format = e.session().tracks[0].format;
+        if channels <= soundcraft_mix::MAX_CHANNELS {
+            assert_eq!(format.channels(), channels, "{}", format.label());
+            assert!(r["warning"].is_null(), "{r}");
+        } else {
+            let heard = format!("only the first {} ", format.channels());
+            assert!(r["warning"].as_str().is_some_and(|w| w.contains(&channels.to_string()) && w.contains(&heard)), "{r}");
+            assert_eq!(e.messages.last().map(String::as_str), r["warning"].as_str(), "it is shown too");
+        }
+    }
+}
+
 #[test]
 fn an_imported_file_gets_a_track_with_the_speakers_it_names() {
     let imported = |mask: u32, channels: usize| {

@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset but keeps only the device and buffer size, and returns applied: false and record_offset: null, with a note saying so when one was given; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset, and `pending: true` while an output that has not answered yet may still be taken up. Headless checks record_offset but keeps only the device and buffer size, and returns applied: false and record_offset: null, with a note saying so when one was given; buffer_size is null and buffer_default true when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -220,7 +220,8 @@ fn record_offset_param(id: &str, p: &Value) -> Result<()> {
 
 /// Headless `setup.hardware` / `setup.playback_engine`. Playback never reads `engine.device` or
 /// `engine.buffer_size` (only this command does); they are kept so a later call can report the
-/// request. The result says `applied: false` and leaves `buffer_size` null until one was stored.
+/// request. The result says `applied: false` and leaves `buffer_size` null until one was stored;
+/// `buffer_default` is true while none is, so the result has the desktop app's keys.
 /// A `record_offset` is checked as the desktop app checks it, but there is no recorder to place
 /// takes with it, so it is not kept and is reported as null.
 fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
@@ -254,6 +255,7 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "applied": false,
         "device": text(&s.edit, "engine.device"),
         "buffer_size": buffer_size,
+        "buffer_default": buffer_size.is_none(),
         "sample_rate": s.sample_rate.hz(),
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
@@ -934,6 +936,11 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for mut tr in picked {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
+        // The MIDI output lives in the donor's edit flags under its track id, not in the track.
+        let midi_output = soundcraft_model::MidiOutput::of(&other.edit, donor_id);
+        if midi_output.is_some() {
+            soundcraft_model::MidiOutput::store(&mut s.edit, tr.id, midi_output);
+        }
         crate::record_safe::set(s, tr.id, crate::record_safe::is_on(&other, donor_id));
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
@@ -1765,6 +1772,21 @@ mod tests {
     }
 
     #[test]
+    fn headless_says_whether_the_buffer_is_the_device_default_as_the_app_does() {
+        let mut e = Engine::default();
+        for id in ["setup.playback_engine", "setup.hardware"] {
+            let r = e.execute(id, &json!({})).unwrap();
+            assert_eq!(r["buffer_default"], true, "no size stored: {r}");
+        }
+        let r = e.execute("setup.hardware", &json!({"buffer_size": 300})).unwrap();
+        assert_eq!(r["buffer_default"], false, "{r}");
+        let r = e.execute("setup.playback_engine", &json!({"delay_compensation": false})).unwrap();
+        assert_eq!(r["buffer_default"], false, "the stored size stays: {r}");
+        let r = e.execute("setup.playback_engine", &json!({"buffer_size": null})).unwrap();
+        assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&Value::Null, &json!(true)), "{r}");
+    }
+
+    #[test]
     fn headless_checks_the_record_offset_and_says_it_was_not_applied() {
         let mut e = Engine::default();
         for id in ["setup.hardware", "setup.playback_engine"] {
@@ -2109,6 +2131,28 @@ mod tests {
         let src = e.session().source(sample).unwrap();
         assert_eq!(src.name, "hit");
         assert!(e.session().pool.get(sample).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An imported track keeps the donor track's MIDI output; one without an output gets none.
+    #[test]
+    fn import_session_data_brings_the_tracks_midi_output() {
+        use soundcraft_model::MidiOutput;
+        let dir = std::env::temp_dir().join(format!("sc-import-midi-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut donor = Engine::default();
+        donor.execute("track.new", &json!({"count": 1, "name": "Synth", "kind": "midi"})).unwrap();
+        donor.execute("track.new", &json!({"count": 1, "name": "Keys", "kind": "instrument"})).unwrap();
+        donor.execute("track.midi_output", &json!({"tracks": ["Synth"], "output": "MIDI:3:DIN"})).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = crate::demo::demo_engine();
+        let r = e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Synth", "Keys"]})).unwrap();
+        let ids: Vec<TrackId> = r["tracks"].as_array().unwrap().iter().map(|t| TrackId(t.as_u64().unwrap())).collect();
+        let s = e.session();
+        assert_eq!(MidiOutput::of(&s.edit, ids[0]), Some(MidiOutput { device: "DIN", channel: 2 }));
+        assert_eq!(MidiOutput::of(&s.edit, ids[1]), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

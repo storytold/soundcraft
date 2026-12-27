@@ -294,8 +294,17 @@ pub trait Plugin: Send {
         self.reset();
     }
     /// Takes in the edits passed on by [`PluginEditor::pass_on`] when no block is asked for (stopped),
-    /// so a state read then has them. Realtime-safe.
-    fn flush_edits(&mut self) {}
+    /// so a state read then has them. Realtime-safe. True when it had to start the plugin to do so
+    /// (as [`Plugin::start_ahead`] does): the caller counts that as the start for its callback.
+    fn flush_edits(&mut self) -> bool {
+        false
+    }
+    /// While the transport is stopped, on the audio thread: does now what the first `process` after
+    /// a `reset` would do before it plays, so that the block does not have to. True when there was
+    /// something to do.
+    fn start_ahead(&mut self) -> bool {
+        false
+    }
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
