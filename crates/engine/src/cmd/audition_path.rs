@@ -1,10 +1,11 @@
 //! Setup › I/O's Audition Path: the output path previews of files play on (the Workspace
-//! browser's, and any later preview that plays through the player). Unset, it is the main path.
+//! browser's, and any later preview that plays through the player). Unset, it is the main path;
+//! No Output sends previews nowhere.
 
 use super::{CommandSpec, always, bad, path_settings};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_mix::{AUDITION_PATH_KEY, MAX_HARDWARE_CHANNELS, audition_path, output_path_named, path_setting};
+use soundcraft_mix::{AUDITION_NONE, AUDITION_PATH_KEY, MAX_HARDWARE_CHANNELS, audition_off, audition_path, output_path_named, path_setting};
 use soundcraft_model::Session;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -13,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Audition Path",
         [],
         None,
-        "{path?: output path name, or null for the default (the main path; naming it is the same); omitted: read, device_channels?: the device's outputs} — where previews of files play. Returns path (null: default), resolved (the path named, or the main path by default), its first_channel (0-based) and channels and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path",
+        "{path?: output path name, \"none\" (or \"no output\") for No Output, or null for the default (the main path; naming it is the same); omitted: read, device_channels?: the device's outputs} — where previews of files play; with No Output they are not heard. Deleting the chosen path sets No Output. Returns path (null: default, \"none\": No Output), resolved (the path named, or the main path by default; null with No Output), its first_channel (0-based) and channels (0 with No Output) and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path",
         always,
         run
     )]
@@ -24,6 +25,7 @@ fn run(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(asked) = p.get("path") {
         let path = match asked {
             Value::Null => None,
+            Value::String(name) if is_no_output(name) => Some(AUDITION_NONE.to_string()),
             Value::String(name) => {
                 let (index, path) =
                     output_path_named(e.session(), name.trim()).ok_or_else(|| bad(id, format!("no output path `{}`", name.trim())))?;
@@ -49,9 +51,29 @@ fn run(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(state(e.session(), device))
 }
 
+/// Why a preview is not heard with No Output, and where to change it.
+pub(super) const SILENT_PREVIEWS: &str = "the Audition Path is No Output, so previews are not heard: choose an Audition Path in Setup › I/O";
+
+/// What `setup.io` says when deleting the Audition Path's output set No Output.
+pub(super) const DELETED_NOTE: &str = "Audition Path set to No Output: its output path was deleted";
+
+/// Whether `name` asks for No Output, as track routing words it.
+fn is_no_output(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case(AUDITION_NONE) || name.eq_ignore_ascii_case("no output")
+}
+
 /// The setting, the path it names (the main path by default) and, on a device of `device` outputs,
 /// whether previews can play there.
 fn state(s: &Session, device: Option<usize>) -> Value {
+    if audition_off(s) {
+        let mut state = json!({"path": AUDITION_NONE, "resolved": null, "first_channel": null, "channels": 0});
+        if device.is_some() {
+            // Nothing to fit: nothing plays.
+            state["fits"] = json!(true);
+        }
+        return state;
+    }
     let named = audition_path(s);
     let (index, path) = named.or_else(|| s.outputs.first().map(|main| (0, main))).map_or((0, None), |(i, path)| (i, Some(path)));
     let channels = if index == 0 { s.main_format().channels() } else { path.map_or(0, |path| path.format.channels()) };
@@ -137,8 +159,12 @@ mod tests {
         set(&mut e, json!("Phones"));
         io(&mut e, json!({"action": "rename_output", "name": "phones", "new_name": "Cans"}));
         assert_eq!(named(&e), Some("Cans"));
-        io(&mut e, json!({"action": "delete_output", "name": "Cans"}));
-        assert_eq!(named(&e), None, "the main path again");
+        let deleted = e.execute("setup.io", &json!({"action": "delete_output", "name": "Cans"})).unwrap();
+        assert_eq!(named(&e), Some("none"), "No Output: previews of a deleted path aren't heard elsewhere");
+        assert_eq!(deleted["note"], super::DELETED_NOTE, "and the result says so");
+        assert!(e.undo());
+        assert_eq!(named(&e), Some("Cans"), "Undo brings both back");
+        set(&mut e, Value::Null);
         // The main path, renamed by a change of the main format: the default follows it.
         e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
         let read = e.execute("setup.audition_path", &json!({})).unwrap();
@@ -208,5 +234,40 @@ mod tests {
         assert_eq!(named(&e), None);
         assert!(e.undo());
         assert_eq!(named(&e), Some("Phones"), "and the one before it");
+    }
+
+    /// No Output: chosen by "none" or "no output" in any case, read back as such, one undo step,
+    /// and a preview asked for then is sent, but its reply says it isn't heard and why.
+    #[test]
+    fn no_output_is_a_choice_and_a_preview_then_says_it_is_not_heard() {
+        let mut e = with_phones();
+        for asked in ["none", "No Output", "  NONE "] {
+            set(&mut e, json!("Phones"));
+            let r = set(&mut e, json!(asked));
+            assert_eq!((r["path"].as_str(), r["resolved"].clone(), r["channels"].as_u64()), (Some("none"), Value::Null, Some(0)), "{asked}");
+        }
+        assert_eq!(e.execute("setup.audition_path", &json!({"device_channels": 2})).unwrap()["fits"], true);
+        let steps = e.undo_history().len();
+        set(&mut e, json!("no output"));
+        assert_eq!(e.undo_history().len(), steps, "No Output again is no step");
+        assert!(e.undo());
+        assert_eq!(named(&e), Some("Phones"));
+        assert!(e.redo());
+        // Deleting another path leaves No Output and says nothing.
+        let deleted = e.execute("setup.io", &json!({"action": "delete_output", "name": "Phones"})).unwrap();
+        assert!(deleted.get("note").is_none() && named(&e) == Some("none"));
+        let dir = std::env::temp_dir().join(format!("sc-audition-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let tone = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.25; 800]] };
+        std::fs::write(&wav, craft_audio::encode(&tone, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        e.live_audio = true;
+        let r = e.execute("file.preview_audio", &json!({"path": wav})).unwrap();
+        assert_eq!((&r["sent"], &r["audible"], &r["reason"]), (&json!(true), &json!(false), &json!("audition_path_none")));
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("Audition Path")));
+        set(&mut e, Value::Null);
+        let r = e.execute("file.preview_audio", &json!({"path": wav})).unwrap();
+        assert_eq!((&r["audible"], r.get("reason")), (&json!(true), None), "heard on the main path");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

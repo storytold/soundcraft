@@ -107,7 +107,8 @@ pub use instances::{
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use listen_paths::{
-    AUDITION_PATH_KEY, PreviewTarget, audition_path, main_fader_gain, output_path_named, path_fits, path_setting, preview_target,
+    AUDITION_NONE, AUDITION_PATH_KEY, PreviewTarget, audition_off, audition_path, main_fader_gain, output_path_named, path_fits, path_setting,
+    preview_target,
 };
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,

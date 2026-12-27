@@ -389,6 +389,8 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Ok(io_state(e.session()));
     }
+    // Said to the user with the result: what the edit did beyond what was asked.
+    let mut note = None;
     let mut emptied = Vec::new();
     let s = e.session_mut();
     match action {
@@ -459,12 +461,19 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(id, "the main output path cannot be deleted"));
             }
             let path = s.outputs.remove(index);
+            let heard = !soundcraft_mix::audition_off(s);
             // The track outputs and sends on the deleted path are reset to No Output.
             rename_output_routes(s, &path.name, None);
+            if heard && soundcraft_mix::audition_off(s) {
+                note = Some(super::audition_path::DELETED_NOTE);
+            }
         }
         other => return Err(bad(id, format!("unknown action `{other}`"))),
     }
-    let state = io_state(s);
+    let mut state = io_state(s);
+    if let Some(note) = note {
+        state["note"] = json!(note);
+    }
     for (t, slot) in emptied {
         e.replace_send(t, slot);
     }

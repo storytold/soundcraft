@@ -7170,6 +7170,25 @@ fn a_preview_held_while_the_session_plays_at_half_speed_adds_on_its_own_path() {
     assert!(full > 0 && half == 2 * full, "the session's spike lasts {full} frames at full speed, {half} at half");
 }
 
+/// With the Audition Path set to No Output a preview is heard nowhere, and one already playing
+/// stays where it began.
+#[test]
+fn a_preview_with_no_output_is_heard_nowhere() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (shared, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.5, 0.25, 0.0, 0.0]);
+    s.edit.flags.insert(format!("{}={}", soundcraft_mix::AUDITION_PATH_KEY, soundcraft_mix::AUDITION_NONE));
+    publish(&mut side, &tx, s);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.5, 0.25, 0.0, 0.0], "the one under way plays on");
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let mut out = vec![0.0; 4 * 2048];
+    audio.fill(&mut out, 4);
+    let frames = out.as_chunks::<4>().0;
+    assert!(frames.windows(2).all(|w| w[0][0] - w[1][0] < 0.05), "what dies away of it, with no click");
+    assert_eq!(frames[2047], [0.0; 4], "then nothing, anywhere");
+}
+
 #[test]
 fn a_preview_stays_where_it_began_and_the_next_one_takes_the_new_path() {
     use soundcraft_model::ChannelFormat::Stereo;

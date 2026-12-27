@@ -16,6 +16,15 @@ use std::ops::Bound;
 /// path.
 pub const AUDITION_PATH_KEY: &str = "io.audition_path";
 
+/// The Audition Path setting that sends previews nowhere: No Output. No output path can be called
+/// that (`setup.io` refuses the built-in route words as names), so it names none.
+pub const AUDITION_NONE: &str = "none";
+
+/// Whether the Audition Path is No Output: previews are not heard.
+pub fn audition_off(s: &Session) -> bool {
+    path_setting(s, AUDITION_PATH_KEY).is_some_and(|path| path.eq_ignore_ascii_case(AUDITION_NONE))
+}
+
 /// The path name the text setting `key` holds, if any. Allocates nothing.
 pub fn path_setting<'a>(s: &'a Session, key: &str) -> Option<&'a str> {
     s.edit
@@ -36,8 +45,11 @@ pub fn path_fits(path: &OutputPath, channels: usize) -> bool {
     fitted_channels(path, channels).is_some()
 }
 
-/// The Audition Path the session names, when that path exists.
+/// The Audition Path the session names, when that path exists. No Output names none.
 pub fn audition_path(s: &Session) -> Option<(usize, &OutputPath)> {
+    if audition_off(s) {
+        return None;
+    }
     path_setting(s, AUDITION_PATH_KEY).and_then(|name| output_path_named(s, name))
 }
 
@@ -58,6 +70,9 @@ pub struct PreviewTarget {
 impl PreviewTarget {
     /// Left and right on device channels 1 and 2, as the main path on them plays them.
     pub const FRONT: PreviewTarget = PreviewTarget::pair(0, 0, 1, true);
+
+    /// Nowhere: the Audition Path is No Output.
+    pub const SILENT: PreviewTarget = PreviewTarget { first: 0, width: 0, gains: [[0.0; 2]; MAX_CHANNELS], main: false };
 
     /// Left on device channel `first + left` and right on `first + right`; one channel takes
     /// their average when the two are the same.
@@ -103,10 +118,13 @@ impl PreviewTarget {
     }
 }
 
-/// Where previews play on a device of `channels` outputs: on the Audition Path when the session
-/// names one that fits the device, else where the main mix plays, folded to the first two
+/// Where previews play on a device of `channels` outputs: nowhere with No Output, on the Audition
+/// Path when the session names one that fits the device, else where the main mix plays, folded to the first two
 /// channels (one on a mono device) as the main mix is when it doesn't fit.
 pub fn preview_target(s: &Session, channels: usize) -> PreviewTarget {
+    if audition_off(s) {
+        return PreviewTarget::SILENT;
+    }
     if let Some((index, path)) = audition_path(s)
         && index > 0
         && let Some(range) = fitted_channels(path, channels)
@@ -230,6 +248,18 @@ mod tests {
         let mut s = session(&odd);
         name(&mut s, "a=b");
         assert_eq!(audition_path(&s).map(|(i, _)| i), Some(1));
+    }
+
+    /// No Output sends previews nowhere, in any case, also with a path of that name in a session
+    /// file and on any device.
+    #[test]
+    fn no_output_plays_previews_nowhere() {
+        let mut s = session(&[("Out 1-2", 0, ChannelFormat::Stereo), ("None", 2, ChannelFormat::Stereo)]);
+        name(&mut s, "NONE");
+        assert!(audition_off(&s) && audition_path(&s).is_none());
+        for channels in [0, 1, 2, 4, 1024] {
+            assert_eq!(placed(preview_target(&s, channels)), [], "{channels}");
+        }
     }
 
     #[test]

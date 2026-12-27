@@ -692,7 +692,13 @@ fn preview_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     let source = source.downloading(download);
     // A stalled output plays nothing either, until it asks for audio again.
     let heard = e.live_audio && !e.output_stalled;
-    let mut reply = json!({"path": path, "sent": heard});
+    let mut reply = json!({"path": path, "sent": heard, "audible": heard});
+    if heard && soundcraft_mix::audition_off(e.session()) {
+        // Played as asked, on no output: said, not taken for being heard.
+        reply["audible"] = json!(false);
+        reply["reason"] = json!("audition_path_none");
+        reply["message"] = json!(super::audition_path::SILENT_PREVIEWS);
+    }
     if heard {
         e.preview = Some(source);
         // Only the newest is played: the host takes one file for one request.
