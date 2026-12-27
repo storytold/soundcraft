@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
-mod afl_pfl;
+pub(crate) mod afl_pfl;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;

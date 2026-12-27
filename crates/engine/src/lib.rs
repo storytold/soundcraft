@@ -1650,6 +1650,14 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
+    /// Undo or Redo keeps the solo mode in effect: solos the document it restores held outside PFL
+    /// (whose own mode was `restored`) don't come back into PFL, as a switch to PFL clears them.
+    fn keep_pfl_clear(&mut self, restored: Option<soundcraft_mix::ListenMode>) {
+        if cmd::afl_pfl::history_brings_solos_into_pfl(&self.doc, restored) {
+            cmd::afl_pfl::clear_for_pfl(Arc::make_mut(&mut self.doc), restored);
+        }
+    }
+
     /// Restore the previous document while retaining current edit mode, tool, view, Options settings, tracks' MIDI
     /// settings and live input flags.
     pub fn undo(&mut self) -> bool {
@@ -1664,10 +1672,12 @@ impl Engine {
         self.impulse_run = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
+        let restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
+        self.keep_pfl_clear(restored);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
@@ -1687,10 +1697,12 @@ impl Engine {
         self.merge_start = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
+        let restored = soundcraft_mix::listen_mode(&self.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
+        self.keep_pfl_clear(restored);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);

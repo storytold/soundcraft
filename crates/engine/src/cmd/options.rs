@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// what it names. AFL and PFL are heard on the AFL/PFL path, so they need one; switching to PFL
 /// clears every solo first, so a pre-fader signal doesn't come up much louder than the mix.
 /// Momentary needs a held Solo key, so it is refused rather than stored as if it worked.
-fn solo_mode(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn solo_mode(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "options.solo_mode";
     let mode = match str_param(p, "mode") {
         None => None,

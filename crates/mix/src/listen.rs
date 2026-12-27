@@ -151,7 +151,7 @@ fn is_routing_folder(t: &Track) -> bool {
 /// or a folder that holds it without routing it (its members are what it plays) is. A MIDI track
 /// passes no audio and a holding folder plays none of its own, so neither is heard. A track routed
 /// into a listened routing folder is heard there, not again on its own ([`FOLDER_SOLO_HEARS_ITS_OUTPUT`]).
-pub(crate) fn listened(s: &Session, t: &Track) -> bool {
+pub fn listened(s: &Session, t: &Track) -> bool {
     use super::routing::solo_source;
     if t.kind == TrackKind::Midi || (t.kind == TrackKind::Folder && !is_routing_folder(t)) {
         return false;

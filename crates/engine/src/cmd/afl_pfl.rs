@@ -14,10 +14,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "AFL/PFL Path",
             [],
             None,
-            "{path?: output path name | null} — the output path AFL and PFL solos are heard on; null for none, which makes the AFL and PFL solo modes unavailable (an AFL or PFL mode then becomes SIP and keeps the solos). Without `path`, reads. Returns path, mode (the solo mode in effect), afl_level_db, pfl_level_db and, when it sets, cleared (the solos a path bringing PFL into effect cleared first)",
+            "{path?: output path name | null, device_channels?: the open device's outputs} — the output path AFL and PFL solos are heard on; null for none, which makes the AFL and PFL solo modes unavailable (an AFL or PFL mode then becomes SIP and keeps the solos). Without `path`, reads. Returns path, mode (the solo mode in effect), afl_level_db, pfl_level_db, cleared (the solos a path bringing PFL into effect cleared first) and, with device_channels, fits (whether the path has the device channels it needs; the main path always plays)",
             always,
             afl_pfl_path
         ),
+        cmd!(noundo "options.solo_mode_afl", "AFL (After Fader Listen)", [], None, "{xor?: bool} — options.solo_mode with mode afl: solos are heard after their faders on the AFL/PFL path. Needs an AFL/PFL path", has_path, |e, p| switch_mode(e, p, "afl")),
+        cmd!(noundo "options.solo_mode_pfl", "PFL (Pre Fader Listen)", [], None, "{xor?: bool} — options.solo_mode with mode pfl: solos are heard before their faders on the AFL/PFL path, and every solo is cleared first. Needs an AFL/PFL path", has_path, |e, p| switch_mode(e, p, "pfl")),
         cmd!(
             noundo "mix.afl_pfl_level",
             "AFL/PFL Level",
@@ -30,15 +32,55 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The AFL/PFL settings of `s` as the commands report them.
-pub(crate) fn state(s: &Session) -> Value {
+/// The AFL/PFL settings of `s` as the commands report them, with whether the path fits a device of
+/// `device_channels` outputs when that is given (the engine knows no device of its own).
+pub(crate) fn state(s: &Session, device_channels: Option<usize>, cleared: &[u64]) -> Value {
     let level = |mode| f64::from(soundcraft_mix::listen_level_db(s, mode));
-    json!({
-        "path": soundcraft_mix::afl_pfl_path_index(s).and_then(|i| s.outputs.get(i)).map(|p| p.name.clone()),
+    let index = soundcraft_mix::afl_pfl_path_index(s);
+    let mut out = json!({
+        "path": index.and_then(|i| s.outputs.get(i)).map(|p| p.name.clone()),
         "mode": effective_mode(s),
         "afl_level_db": level(ListenMode::Afl),
         "pfl_level_db": level(ListenMode::Pfl),
-    })
+        "cleared": cleared,
+    });
+    if let (Some(channels), Some(i)) = (device_channels, index) {
+        // The main path always plays: on its channels, or folded onto the first ones.
+        let fits = i == 0 || s.outputs.get(i).is_some_and(|p| usize::from(p.first_channel) + p.format.channels() <= channels);
+        out["fits"] = json!(fits);
+    }
+    out
+}
+
+/// Enabled when the session has an AFL/PFL path: the AFL and PFL solo modes are heard there.
+fn has_path(e: &Engine) -> std::result::Result<(), String> {
+    if soundcraft_mix::afl_pfl_path_index(e.session()).is_some() { Ok(()) } else { Err("choose an AFL/PFL Path in Setup › I/O first".into()) }
+}
+
+/// `options.solo_mode` with `mode`.
+fn switch_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {
+    let mut p = if p.is_object() { p.clone() } else { json!({}) };
+    p["mode"] = json!(mode);
+    super::options::solo_mode(e, &p)
+}
+
+/// Clears every solo when PFL came into effect since `before` (the mode in effect then), as a switch
+/// to PFL does: a pre-fader signal mustn't come up much louder than the mix. Returns the tracks it unsoloed.
+pub(crate) fn clear_for_pfl(s: &mut Session, before: Option<ListenMode>) -> Vec<u64> {
+    let mut cleared = Vec::new();
+    if soundcraft_mix::listen_mode(s) == Some(ListenMode::Pfl) && before != Some(ListenMode::Pfl) {
+        for t in s.tracks.iter_mut().filter(|t| t.mixer.solo) {
+            t.mixer.solo = false;
+            cleared.push(t.id.0);
+        }
+    }
+    cleared
+}
+
+/// Whether Undo or Redo, restoring a document whose own mode was `restored`, would bring solos into
+/// PFL that were made outside it: they are cleared then ([`clear_for_pfl`]), as on a switch to PFL.
+pub(crate) fn history_brings_solos_into_pfl(s: &Session, restored: Option<ListenMode>) -> bool {
+    soundcraft_mix::listen_mode(s) == Some(ListenMode::Pfl) && restored != Some(ListenMode::Pfl) && s.tracks.iter().any(|t| t.mixer.solo)
 }
 
 /// The solo mode in effect, as `options.solo_mode` names it: `sip`, `afl` or `pfl`. A stored AFL or
@@ -49,7 +91,8 @@ pub(crate) fn effective_mode(s: &Session) -> &'static str {
 
 fn afl_pfl_path(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.afl_pfl_path";
-    let Some(v) = p.get("path") else { return Ok(state(e.session())) };
+    let channels = p.get("device_channels").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    let Some(v) = p.get("path") else { return Ok(state(e.session(), channels, &[])) };
     let name = match v {
         Value::Null => None,
         Value::String(name) => {
@@ -61,14 +104,10 @@ fn afl_pfl_path(e: &mut Engine, p: &Value) -> Result<Value> {
     let current = soundcraft_mix::afl_pfl_path_index(e.session()).and_then(|i| e.session().outputs.get(i)).map(|o| o.name.clone());
     // Set to what it is, nothing changes: no step to undo, and Redo stays.
     if current == name && soundcraft_mix::afl_pfl_path(e.session()) == name.as_deref() {
-        let mut out = state(e.session());
-        out["cleared"] = json!([]);
-        return Ok(out);
+        return Ok(state(e.session(), channels, &[]));
     }
     let cleared = set_path(e.session_mut(), name.as_deref());
-    let mut out = state(e.session());
-    out["cleared"] = json!(cleared);
-    Ok(out)
+    Ok(state(e.session(), channels, &cleared))
 }
 
 /// Store `name` as the AFL/PFL path, or none. With none, an AFL or PFL solo mode becomes SIP (with its
@@ -80,14 +119,7 @@ fn set_path(s: &mut Session, name: Option<&str>) -> Vec<u64> {
     if name.is_none() && soundcraft_mix::stored_listen_mode(s).is_some() {
         s.edit.solo_mode = if s.edit.solo_mode.contains("xor") { "sip+xor".into() } else { "sip".into() };
     }
-    let mut cleared = Vec::new();
-    if soundcraft_mix::listen_mode(s) == Some(ListenMode::Pfl) && before != Some(ListenMode::Pfl) {
-        for t in s.tracks.iter_mut().filter(|t| t.mixer.solo) {
-            t.mixer.solo = false;
-            cleared.push(t.id.0);
-        }
-    }
-    cleared
+    clear_for_pfl(s, before)
 }
 
 /// The output path `old` was renamed to `new`, or deleted (`None`): the AFL/PFL path follows.
@@ -147,6 +179,10 @@ mod tests {
         e.execute("options.solo_mode", &p).map_err(|err| err.to_string())
     }
 
+    fn effective(e: &Engine) -> &'static str {
+        super::effective_mode(e.session())
+    }
+
     fn solos(e: &Engine) -> Vec<bool> {
         e.session().tracks.iter().map(|t| t.mixer.solo).collect()
     }
@@ -203,16 +239,78 @@ mod tests {
     }
 
     #[test]
-    fn solo_safe_is_refused_while_solos_are_listened() {
+    fn a_track_soloed_in_afl_or_pfl_cannot_be_solo_safe() {
         let mut e = engine();
-        let a = e.session().tracks[0].id.0;
+        let (a, b) = (e.session().tracks[0].id.0, e.session().tracks[1].id.0);
         e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
         mode(&mut e, json!({"mode": "afl"})).unwrap();
+        e.execute("mix.solo", &json!({"track": a, "value": true})).unwrap();
         let err = e.execute("mix.solo_safe", &json!({"track": a, "value": true})).unwrap_err().to_string();
-        assert!(err.contains("Solo In Place"), "{err}");
+        assert!(err.contains("AFL or PFL"), "{err}");
+        assert!(!e.session().tracks[0].mixer.solo_safe);
+        e.execute("mix.solo_safe", &json!({"track": b, "value": true})).unwrap();
+        assert!(e.session().tracks[1].mixer.solo_safe, "an unsoloed track can be");
         mode(&mut e, json!({"mode": "sip"})).unwrap();
         e.execute("mix.solo_safe", &json!({"track": a, "value": true})).unwrap();
-        assert!(e.session().tracks[0].mixer.solo_safe);
+        assert!(e.session().tracks[0].mixer.solo_safe, "in place again");
+    }
+
+    #[test]
+    fn clear_all_solos_clears_listened_solos() {
+        let mut e = engine();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        mode(&mut e, json!({"mode": "afl"})).unwrap();
+        solo_all(&mut e);
+        e.execute("mix.clear_solos", &json!({})).unwrap();
+        assert!(!solos(&e).iter().any(|s| *s));
+        assert!(!e.session().tracks.iter().any(|t| soundcraft_mix::listened(e.session(), t)));
+    }
+
+    #[test]
+    fn undo_brings_back_no_solo_made_outside_pfl() {
+        let mut e = engine();
+        let (a, b) = (e.session().tracks[0].id.0, e.session().tracks[1].id.0);
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        e.execute("mix.solo", &json!({"track": a, "value": true})).unwrap();
+        e.execute("mix.volume", &json!({"track": b, "db": -6})).unwrap();
+        mode(&mut e, json!({"mode": "pfl"})).unwrap();
+        assert!(!solos(&e)[0]);
+        assert!(e.undo(), "the volume");
+        assert_eq!(e.session().edit.solo_mode, "pfl");
+        assert!(!solos(&e)[0], "A, soloed in SIP, doesn't come back in PFL");
+        assert!(e.redo());
+        // A solo made in PFL is undone and redone as any.
+        e.execute("mix.solo", &json!({"track": b, "value": true})).unwrap();
+        e.execute("mix.volume", &json!({"track": a, "db": -3})).unwrap();
+        assert!(e.undo());
+        assert!(solos(&e)[1], "B was soloed in PFL");
+    }
+
+    #[test]
+    fn a_path_made_under_the_stored_name_brings_pfl_in_and_clears_the_solos() {
+        let mut e = engine();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        mode(&mut e, json!({"mode": "pfl"})).unwrap();
+        // Hand-edited: a stored name no path has yet.
+        crate::cmd::more_util::set_text(&mut e.session_mut().edit, soundcraft_mix::AFL_PFL_PATH_KEY, Some("Cue"));
+        solo_all(&mut e);
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 4})).unwrap();
+        assert_eq!(effective(&e), "pfl");
+        assert!(!solos(&e).iter().any(|s| *s), "PFL came in: the solos are cleared");
+    }
+
+    #[test]
+    fn the_path_says_whether_it_fits_the_device_and_the_modes_say_why_they_are_off() {
+        let mut e = engine();
+        let afl = crate::cmd::find_command("options.solo_mode_afl").unwrap();
+        assert!(afl.info(&e).disabled_reason.is_some_and(|r| r.contains("AFL/PFL Path")));
+        let r = e.execute("setup.afl_pfl_path", &json!({"path": "Phones", "device_channels": 2})).unwrap();
+        assert_eq!(r["fits"], false);
+        assert_eq!(e.execute("setup.afl_pfl_path", &json!({"device_channels": 4})).unwrap()["fits"], true);
+        e.execute("setup.afl_pfl_path", &json!({"path": "Out 1-2"})).unwrap();
+        assert_eq!(e.execute("setup.afl_pfl_path", &json!({"device_channels": 1})).unwrap()["fits"], true, "the main path always plays");
+        assert!(afl.info(&e).enabled);
+        assert_eq!(e.execute("options.solo_mode_afl", &json!({})).unwrap()["effective"], "afl");
     }
 
     #[test]

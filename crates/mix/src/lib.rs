@@ -108,7 +108,7 @@ pub use instances::{
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use listen::{
     AFL_LEVEL_KEY, AFL_PFL_PATH_KEY, FADE as LISTEN_FADE, LISTEN_LEVEL_RANGE_DB, ListenMode, PFL_LEVEL_KEY, afl_pfl_path, afl_pfl_path_index,
-    listen_level_db, listen_mode, solo_shades, stored_listen_mode,
+    listen_level_db, listen_mode, listened, solo_shades, stored_listen_mode,
 };
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,

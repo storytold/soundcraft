@@ -32,15 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |tr| tr.mixer.mute
         )),
         cmd!("mix.solo", "Solo", [], Some("Shift+S"), "{tracks?, value?: bool, exclusive?: bool}", has_selection, solo),
-        cmd!(
-            "mix.solo_safe",
-            "Solo Safe",
-            [],
-            None,
-            "{tracks?, value?: bool} — Solo In Place only: refused in AFL and PFL, where a solo mutes nothing",
-            has_selection,
-            solo_safe
-        ),
+        cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool} — refused for a track soloed in AFL or PFL", has_selection, solo_safe),
         cmd!("mix.clear_solos", "Clear All Solos", [], None, "{}", always, |e, _| {
             // With nothing soloed there's nothing to undo: leave the document, and so Redo, alone.
             if !e.session().tracks.iter().any(|t| t.mixer.solo) {
@@ -738,11 +730,13 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"pan": v, "pans": pans}))
 }
 
-/// Solo Safe keeps a track from the mute of other tracks' solos. AFL and PFL solos mute no track,
-/// so it is refused there.
+/// Solo Safe keeps a track from the mute of other tracks' solos. A track listened in AFL or PFL
+/// can't be made Solo Safe; any other track can, for when the mode is SIP again.
 fn solo_safe(e: &mut Engine, p: &Value) -> Result<Value> {
-    if soundcraft_mix::listen_mode(e.session()).is_some() {
-        return Err(bad("mix.solo_safe", "Solo Safe applies to Solo In Place"));
+    let s = e.session();
+    let listened = |t: &TrackId| s.track(*t).is_some_and(|t| soundcraft_mix::listened(s, t));
+    if soundcraft_mix::listen_mode(s).is_some() && tracks_required(e, "mix.solo_safe", p)?.iter().any(listened) {
+        return Err(bad("mix.solo_safe", "a track soloed in AFL or PFL can't be Solo Safe"));
     }
     toggle(
         e,
