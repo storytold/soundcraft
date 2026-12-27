@@ -2071,10 +2071,13 @@ impl SoundApp {
                 }
                 TransportRequest::Stop | TransportRequest::Pause => {
                     self.drop_record_request();
-                    // A move asked for right after the Stop already set the selection, which stays. Play Timeline moves
-                    // only the playhead when the selections are unlinked.
-                    let selection = self.engine.session().edit.selection;
-                    self.selection_cued |= reqs.as_slice().iter().any(|q| match *q {
+                    // A move asked for right after the Stop already set the selection, which stays. Play Timeline (a move
+                    // and its range) leaves an unlinked edit selection alone, so the Stop moves that as always.
+                    let edit = &self.engine.session().edit;
+                    let (selection, linked) = (edit.selection, edit.link_timeline_edit);
+                    let rest = reqs.as_slice();
+                    self.selection_cued |= rest.iter().enumerate().any(|(i, q)| match *q {
+                        TransportRequest::Locate(_) if !linked && matches!(rest.get(i + 1), Some(TransportRequest::PlayRange(_))) => false,
                         TransportRequest::Locate(at) | TransportRequest::Step(at) | TransportRequest::GoToEnd(at) | TransportRequest::Cue(at) => {
                             selection.start == at || selection.contains(at)
                         }
@@ -4229,20 +4232,23 @@ mod tests {
     /// insertion where it stopped.
     #[test]
     fn a_stop_before_play_timeline_still_moves_an_unlinked_insertion() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
-        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
-        app.engine.session_mut().edit.timeline_selection = Range::new(48_000, 96_000);
-        app.run("transport.locate", json!({"at": 192_000})).unwrap();
-        app.run("transport.play", json!({})).unwrap();
-        app.handle_transport(1.0);
-        app.run("transport.stop", json!({})).unwrap();
-        app.run("edit.play_timeline", json!({})).unwrap();
-        app.handle_transport(0.0);
-        assert!(app.is_playing());
-        assert_eq!(app.engine.transport.position, 48_000, "the timeline selection plays");
-        let selection = app.engine.session().edit.selection;
-        assert!(selection.is_empty() && selection.start > 192_000, "the insertion is where the Stop was: {selection:?}");
+        // The insertion elsewhere, and at the very place the timeline selection starts.
+        for from in [192_000, 48_000] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+            app.engine.session_mut().edit.timeline_selection = Range::new(48_000, 96_000);
+            app.run("transport.locate", json!({"at": from})).unwrap();
+            app.run("transport.play", json!({})).unwrap();
+            app.handle_transport(1.0);
+            app.run("transport.stop", json!({})).unwrap();
+            app.run("edit.play_timeline", json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert!(app.is_playing());
+            assert_eq!(app.engine.transport.position, 48_000, "from {from}: the timeline selection plays");
+            let selection = app.engine.session().edit.selection;
+            assert!(selection.is_empty() && selection.start > from, "from {from}: the insertion is where the Stop was: {selection:?}");
+        }
     }
 
     /// Record and Return to Zero handled in one go: the pass Record starts is ended by the
