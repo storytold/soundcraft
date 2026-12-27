@@ -83,7 +83,8 @@ impl SoundApp {
     ///
     /// Until a check answers, the last answer stands, and a path without one counts as there. The latest `ctx`
     /// given, by this call or an earlier one, is repainted (its viewport as read here) when the answer is in; with none
-    /// given yet, the next frame takes the answer in.
+    /// given yet, the next frame takes the answer in. Where no thread can be started for the check, the same answers stand
+    /// until one can; only the browser, which has no threads, checks on this one.
     pub(crate) fn recent_exists(&mut self, ctx: Option<&egui::Context>) -> Vec<bool> {
         // Before the answer is looked for, so an answer sent meanwhile is either repainted for or taken just below. The
         // viewport is read here, on the UI thread: from the worker it would be whichever one is drawing then.
@@ -116,10 +117,18 @@ impl SoundApp {
                 }
             };
             self.recent_checking = Some(rx);
-            // Without a thread to spare (the browser has none) it is checked on this one.
             if std::thread::Builder::new().name("recent-sessions".into()).spawn(work.clone()).is_err() {
-                work();
-                self.take_recent_check(std::time::Duration::ZERO);
+                if cfg!(target_arch = "wasm32") {
+                    // The browser has no threads: it is checked on this one.
+                    work();
+                    self.take_recent_check(std::time::Duration::ZERO);
+                } else {
+                    // No thread to spare, and checking on this one could hold the window. The answers stand, dated now so
+                    // the next try is after [`EXISTS_TTL`], not on every frame.
+                    self.recent_checking = None;
+                    let standing = self.ui.recent_sessions.iter().map(|p| self.recent_answer(p).unwrap_or(true)).collect();
+                    self.recent_checked = Some((now, self.ui.recent_sessions.clone(), standing));
+                }
             } else if self.ui.recent_sessions.iter().any(|p| self.recent_answer(p).is_none()) {
                 self.take_recent_check(FIRST_ANSWER_WAIT);
             }

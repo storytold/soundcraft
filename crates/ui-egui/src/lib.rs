@@ -592,7 +592,8 @@ pub struct SoundApp {
     /// last saved it (see `recent`).
     recent_seen: Option<String>,
     recent_changed: bool,
-    /// When the recent sessions were last checked for existence, which list, and the result.
+    /// When the recent sessions were last checked for existence (or no thread could be started to check), which list, and
+    /// the answers that stand.
     recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
     /// The check still running on its own thread; it sends the list it looked for and the result.
     recent_checking: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<bool>)>>,
