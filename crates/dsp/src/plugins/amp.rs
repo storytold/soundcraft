@@ -81,6 +81,10 @@ const CLOSED: Cabinet = [
     (FilterType::LowPass, 5_500.0, 0.6, 0.0),
 ];
 
+/// The most that goes in, above what a full-scale guitar reaches with Input at its top. The amp's own clipping comes
+/// after the upsampling: a limit met before it would fold overtones back.
+const MOST: f32 = 256.0;
+
 /// Samples the up- and downsampling take together.
 const OVER_LATENCY: usize = 24;
 
@@ -138,6 +142,21 @@ impl Over {
             row
         };
         Self { factor, up: (0..factor).map(phase).collect(), taps: taps.iter().map(|t| (t / sum) as f32).collect() }
+    }
+
+    /// Passes `x` through `stage` at the higher rate, [`OVER_LATENCY`] samples late.
+    fn run(&self, c: &mut Channel, x: f32, mut stage: impl FnMut(&mut Channel, f32) -> f32) -> f32 {
+        c.up.push(x);
+        let mut out = 0.0;
+        for (phase, taps) in self.up.iter().enumerate() {
+            let y = stage(c, dot(c.up.latest(), taps));
+            c.down.push(y);
+            // The first of them stands at `x`'s own time; the others lie between it and the next.
+            if phase == 0 {
+                out = dot(c.down.latest(), &self.taps);
+            }
+        }
+        out
     }
 }
 
@@ -376,12 +395,8 @@ impl Plugin for GuitarAmp {
             let cabinet = self.cabinet;
             for (buf, c) in io.iter_mut().zip(&mut self.channels) {
                 let Some(x) = buf.get_mut(n) else { continue };
-                c.up.push(if x.is_finite() { (*x * input).clamp(-16.0, 16.0) } else { 0.0 });
-                for taps in &self.over.up {
-                    let y = c.clip(dot(c.up.latest(), taps), &set, self.rates);
-                    c.down.push(y);
-                }
-                let y = dot(c.down.latest(), &self.over.taps);
+                let driven = if x.is_finite() { (*x * input).clamp(-MOST, MOST) } else { 0.0 };
+                let y = self.over.run(c, driven, |c, y| c.clip(y, &set, self.rates));
                 let y = c.presence.process_sample(y);
                 // Both always run, so that a switch finds them ready.
                 let [open, closed] = c.cabinets.each_mut().map(|fs| fs.iter_mut().fold(y, |y, f| f.process_sample(y)));
@@ -399,5 +414,24 @@ impl Plugin for GuitarAmp {
     /// The lowest filters ring for a few cycles.
     fn tail_samples(&self) -> usize {
         OVER_LATENCY + (self.sr * 0.1) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A click comes out the same on both sides of the latency the amp reports, at every factor.
+    #[test]
+    fn the_oversampling_takes_the_samples_the_amp_reports() {
+        for sr in [48_000.0, 96_000.0, 192_000.0] {
+            let over = Over::new(sr);
+            let mut c = Channel::new(&over, sr);
+            let out: Vec<f32> = (0..=2 * OVER_LATENCY).map(|n| over.run(&mut c, if n == 0 { 1.0 } else { 0.0 }, |_, y| y)).collect();
+            for d in 1..OVER_LATENCY {
+                let [before, after] = [out[OVER_LATENCY - d], out[OVER_LATENCY + d]];
+                assert!((before - after).abs() < 1e-4, "{sr} Hz, {d} samples off: {before} and {after}");
+            }
+        }
     }
 }

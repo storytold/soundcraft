@@ -18,6 +18,15 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(info) = soundcraft_dsp::plugin_info(&process) {
             for p in info.params {
                 let v = params.entry(p.id.to_string()).or_insert(p.default);
+                if !p.choices.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text(p.name));
+                        for (i, name) in p.choices.iter().enumerate() {
+                            crate::widgets::radio_value(ui, v, i as f32, crate::localization::text(name));
+                        }
+                    });
+                    continue;
+                }
                 let mut wide = f64::from(*v);
                 crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
                     .text(crate::localization::text(p.name))

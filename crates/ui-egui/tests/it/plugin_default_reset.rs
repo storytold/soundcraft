@@ -658,6 +658,19 @@ fn alt_click_on_a_clip_effects_slider_during_an_automation_pass_keeps_the_pass_o
     assert_eq!(undo_steps(&h), steps + 1, "the Alt-click split the automation pass into two undo steps");
 }
 
+/// A parameter with choices shows them by name, and the one picked is what Render gets.
+#[test]
+fn the_audiosuite_window_names_a_parameters_choices() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.audiosuite = Some("guitar_amp".into());
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::RadioButton, "Lead").click();
+    h.run_steps(2);
+    let params: BTreeMap<String, f32> = h.ctx.data(|d| d.get_temp(Id::unique(("as_params", "guitar_amp".to_string())))).unwrap_or_default();
+    let lead = param("guitar_amp", "voice").choices.iter().position(|c| *c == "Lead").unwrap();
+    assert_eq!(params["voice"], lead as f32);
+}
+
 #[test]
 fn fallback_audiosuite_sliders_reset_with_alt_click() {
     for (process, label, id, default) in [

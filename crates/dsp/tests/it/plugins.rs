@@ -813,17 +813,20 @@ fn amp(set: &[(&str, f32)], x: Vec<f32>) -> Vec<f32> {
 #[test]
 fn guitar_amp_folds_no_overtones_back() {
     let bin = SR / 8192.0;
-    // Not a divisor of the sample rate, or what folds back would land on the overtones.
-    let hz = 856.0 * bin;
-    let out = amp(&[("voice", 2.0), ("gain", 10.0), ("cabinet", 0.0)], sine(hz, 0.5, 16_384));
-    let spec = soundcraft_dsp::spectrum::magnitude_db(&out[8192..], 8192);
-    let (mut notes, mut false_notes) = (f32::MIN, f32::MIN);
-    for (i, db) in spec.iter().enumerate().skip(20).filter(|(i, _)| (*i as f32) * bin < 16_000.0) {
-        let off = i % 856;
-        let of = if off.min(856 - off) < 8 { &mut notes } else { &mut false_notes };
-        *of = of.max(*db);
+    // The most distortion, and the least with Input at its top, where what goes in is far over full scale. The notes are
+    // no divisors of the sample rate, or what folds back would land on the overtones.
+    for (voice, gain, input, note, under) in [(2.0, 10.0, 0.0, 856, 35.0), (0.0, 0.0, 36.0, 599, 50.0)] {
+        let set = [("voice", voice), ("gain", gain), ("cabinet", 0.0), ("input", input)];
+        let out = amp(&set, sine(note as f32 * bin, 0.5, 16_384));
+        let spec = soundcraft_dsp::spectrum::magnitude_db(&out[8192..], 8192);
+        let (mut notes, mut false_notes) = (f32::MIN, f32::MIN);
+        for (i, db) in spec.iter().enumerate().skip(20).filter(|(i, _)| (*i as f32) * bin < 16_000.0) {
+            let off = i % note;
+            let of = if off.min(note - off) < 8 { &mut notes } else { &mut false_notes };
+            *of = of.max(*db);
+        }
+        assert!(false_notes < notes - under, "Input {input} dB: {false_notes} dB of false notes under {notes} dB");
     }
-    assert!(false_notes < notes - 35.0, "{false_notes} dB of false notes under {notes} dB");
 }
 
 /// Gain adds distortion more than level, a dark cabinet takes the fizz away, and the knobs do what they say.
