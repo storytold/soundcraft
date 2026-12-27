@@ -1811,6 +1811,12 @@ fn output_index(s: &Session, name: &str) -> Option<usize> {
     s.outputs.iter().position(|path| path.name.eq_ignore_ascii_case(name))
 }
 
+/// Whether the named output path `path` (not the main mix's) has its channels on a device of
+/// `channels` outputs: one that doesn't plays nothing.
+pub fn output_path_fits(path: &soundcraft_model::OutputPath, channels: usize) -> bool {
+    fitted_channels(path, channels).is_some()
+}
+
 /// Physical channels of a named output path (not the main mix's) on a device of `channels`
 /// outputs, or `None` when it does not fit there: then nothing is played on it.
 fn fitted_channels(path: &soundcraft_model::OutputPath, channels: usize) -> Option<std::ops::Range<usize>> {

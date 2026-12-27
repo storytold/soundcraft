@@ -540,3 +540,17 @@ fn with_delay_compensation_off_the_bus_is_not_ahead_of_the_main_mix() {
     assert!(peak_at(&main[0]) > 3000, "the master insert delays the main mix");
     assert_eq!(peak_at(&physical[2]), peak_at(&main[0]));
 }
+
+/// With delay compensation off, a bypassed master insert delays nothing: the bus doesn't wait for it.
+#[test]
+fn with_delay_compensation_off_a_bypassed_master_insert_holds_nothing_back() {
+    let mut s = phones_session("afl");
+    s.edit.delay_compensation = false;
+    let t = impulse_track(&mut s, 3000);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert { bypass: true, ..lookahead() });
+    s.track_mut(t).unwrap().mixer.solo = true;
+    let (main, physical) = render(&mut device(4), &s, 0, 16);
+    assert_eq!(peak_at(&main[0]), 3000, "the bypassed insert delays the main mix by nothing");
+    assert_eq!(peak_at(&physical[2]), 3000);
+}

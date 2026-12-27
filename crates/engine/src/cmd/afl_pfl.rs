@@ -46,7 +46,7 @@ pub(crate) fn state(s: &Session, device_channels: Option<usize>, cleared: &[u64]
     });
     if let (Some(channels), Some(i)) = (device_channels, index) {
         // The main path always plays: on its channels, or folded onto the first ones.
-        let fits = i == 0 || s.outputs.get(i).is_some_and(|p| usize::from(p.first_channel) + p.format.channels() <= channels);
+        let fits = i == 0 || s.outputs.get(i).is_some_and(|p| soundcraft_mix::output_path_fits(p, channels));
         out["fits"] = json!(fits);
     }
     out

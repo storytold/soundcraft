@@ -60,7 +60,8 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let db = soundcraft_mix::listen_level_db(app.engine.session(), mode);
     let mut pos = soundcraft_model::fader_db_to_pos(db);
-    let peak = app.meter_snapshot.listen.iter().fold(0.0f32, |m, x| m.max(*x));
+    // The held peak, as the mixer's meters hold theirs.
+    let peak = app.listen_meter.hold.iter().fold(0.0f32, |m, x| m.max(*x));
     let shown_db = |db: f32| if db <= LISTEN_LEVEL_RANGE_DB.0 { "-∞ dB".to_string() } else { format!("{db:+.1} dB") };
     let mut set: Option<Value> = None;
     let shown = egui::Window::new(crate::localization::text(title))
@@ -92,6 +93,7 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
         && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)))
     {
         open = false;
+        app.ui.listen_level_closed_at = app.uptime;
     }
     ctx.data_mut(|d| d.insert_temp(was_open, open));
     if let Some(p) = set {
@@ -101,15 +103,24 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// A Command-click (Control-click on Windows and Linux) on a Solo button in AFL or PFL: opens the
-/// level window. With Control as well on macOS, or Shift elsewhere, it sets the level to 0 dB instead.
+/// level window, or closes it when it is open. With Control as well on macOS, or Shift elsewhere,
+/// it sets the level to 0 dB instead.
 pub(crate) fn solo_level_click(app: &mut SoundApp, mods: egui::Modifiers) {
     let zero = if mods.mac_cmd { mods.ctrl } else { mods.shift };
     if zero {
         let _ = app.run("mix.afl_pfl_level", json!({"reset": true}));
+    } else if app.ui.show_listen_level {
+        app.ui.show_listen_level = false;
     } else {
-        app.ui.show_listen_level = true;
+        // The press of this click, outside the window, has just closed it: it stays closed.
+        let just_closed = app.uptime - app.ui.listen_level_closed_at < CLOSED_BY_THIS_CLICK_SECS;
+        app.ui.show_listen_level = !just_closed;
     }
 }
+
+/// How long after a press outside closed the level window a click still counts as the one that
+/// closed it.
+const CLOSED_BY_THIS_CLICK_SECS: f64 = 0.5;
 
 /// A Solo Mode menu leaf: switches the mode and says so on the status line, with where AFL and PFL
 /// are heard and the solos a switch to PFL cleared.
@@ -154,6 +165,15 @@ mod tests {
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
         crate::solo_mute::solo_click(&mut app, track, cmd);
         assert!(app.ui.show_listen_level, "the level window opens");
+        crate::solo_mute::solo_click(&mut app, track, cmd);
+        assert!(!app.ui.show_listen_level, "and the next one closes it");
+        // A press outside the open window closed it already: the release of that same click keeps it closed.
+        app.ui.listen_level_closed_at = app.uptime;
+        crate::solo_mute::solo_click(&mut app, track, cmd);
+        assert!(!app.ui.show_listen_level, "not opened again by the click that closed it");
+        app.ui.listen_level_closed_at = app.uptime - 10.0;
+        crate::solo_mute::solo_click(&mut app, track, cmd);
+        assert!(app.ui.show_listen_level, "a later click opens it");
         assert!(!app.engine.session().tracks[0].mixer.solo_safe && !app.engine.session().tracks[0].mixer.solo);
         app.run("mix.afl_pfl_level", json!({"db": -12})).unwrap();
         crate::solo_mute::solo_click(&mut app, track, Modifiers { ctrl: true, ..cmd });
@@ -173,12 +193,15 @@ mod tests {
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
         app.run("mix.afl_pfl_level", json!({"db": -12})).unwrap();
         app.ui.show_listen_level = true;
+        // The window shows the held peak, not the last poll's.
+        app.listen_meter.hold[0] = 0.5;
         let mut harness = Harness::builder()
             .with_context_setup(crate::framework::install_headless)
             .with_size(vec2(900.0, 600.0))
             .build_ui_state(|ui, app: &mut SoundApp| listen_level(app, &ui.ctx().clone()), app);
         harness.run_steps(3);
         let _ = harness.get_by_role(egui::accesskit::Role::Slider);
+        let _ = harness.get_by_label("Peak: -6.0 dB");
         assert!(harness.state().ui.show_listen_level, "open");
         harness.get_by_label("0 dB").click();
         harness.run_steps(2);

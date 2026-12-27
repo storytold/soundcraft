@@ -2041,6 +2041,7 @@ impl SoundApp {
                     self.edit_layout.follow_hold = false;
                     self.meters.clear();
                     self.main_meter = MeterDisplay::default();
+                    self.listen_meter = MeterDisplay::default();
                 }
                 TransportRequest::Play => {
                     if !self.is_playing() {
@@ -2181,6 +2182,8 @@ impl SoundApp {
                 }
             }
             feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
+            let listen = snap.listen;
+            feed_meter(&mut self.listen_meter, [listen[0], listen[1]], &listen, 0.0, dt);
             if ended {
                 self.pass_ended |= self.engine.transport.recording;
                 self.stop_play_unasked();
@@ -2206,6 +2209,7 @@ impl SoundApp {
                 feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
             }
             feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
+            feed_meter(&mut self.listen_meter, [0.0, 0.0], &[], 0.0, dt);
         }
     }
 }
