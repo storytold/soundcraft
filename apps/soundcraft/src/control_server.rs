@@ -109,27 +109,16 @@ pub fn remove_token() {
     if pending && let Ok(done) = TOKEN_STEP_DONE.0.lock() {
         let _ = TOKEN_STEP_DONE.1.wait_timeout_while(done, TOKEN_SETTLE_LIMIT, |done| !*done);
     }
+    discard_token();
+}
+
+/// Give up this run's token file: the path is taken and the file removed while the lock is held, so
+/// a token made once the app is quitting leaves no file and a failed run keeps none either. A run
+/// whose token could not be made thus leaves nothing for a later quit to remove, and a run that
+/// takes that port keeps its own token file.
+fn discard_token() {
     let taken = TOKEN_FILE.lock().map(|mut file| file.take()).unwrap_or_else(|poisoned| poisoned.into_inner().take());
     if let Some(path) = taken {
-        soundcraft_automation::control_token::remove(&path);
-    }
-}
-
-/// Drop this run's claim on its token path without touching the file: a run whose token could not
-/// be made leaves nothing for a later quit to remove, so a run that takes that port keeps its own
-/// token file.
-fn forget_token() {
-    if let Ok(mut file) = TOKEN_FILE.lock() {
-        *file = None;
-    }
-}
-
-/// Remove the token file of this run, under the same lock [`remove_token`] takes: a token made once
-/// the app is quitting is removed here, and a cleanup that already ran finds nothing left to do.
-fn discard_token() {
-    if let Ok(mut file) = TOKEN_FILE.lock()
-        && let Some(path) = file.take()
-    {
         soundcraft_automation::control_token::remove(&path);
     }
 }
@@ -214,12 +203,12 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
         let (token_file, token) = match issued {
             Ok(issued) => issued,
             Err(_) if QUITTING.load(Ordering::SeqCst) => {
-                forget_token();
+                discard_token();
                 log::info!("control server not started: the app quit while its token was made");
                 return;
             }
             Err(e) => {
-                forget_token();
+                discard_token();
                 log::error!("control server not started: cannot make its token: {e}");
                 println!("SOUNDCRAFT_CONTROL_ERROR={}", e.replace(['\r', '\n'], " "));
                 return;
@@ -569,7 +558,7 @@ mod tests {
         if let Ok(mut file) = TOKEN_FILE.lock() {
             *file = Some(token_file.clone());
         }
-        forget_token();
+        discard_token();
         std::fs::write(&token_file, "another run").unwrap();
         remove_token();
         assert!(token_file.exists(), "a run whose token failed leaves another run's token file alone");
