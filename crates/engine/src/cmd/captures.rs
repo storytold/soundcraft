@@ -1,0 +1,753 @@
+//! A folder of captures: `.nam` files for the Captured Amp and impulse responses for the IR Reverb, as they were
+//! downloaded. `mix.capture_list` says what is in it and of what type each is, `mix.capture_type` sets a type by hand,
+//! and `mix.capture_add` puts a pack (a `.zip`) or a single file into the folder.
+//!
+//! A `.nam` file may say that it is a pedal, but not which kind, and an audio file says nothing. So a type is read from
+//! the file and from the names of its folders, and what a person set goes before both. That is kept in [`TYPES_FILE`]
+//! in the folder itself, so it moves with it.
+
+use super::impulse_library::{hidden, is_audio};
+use super::{CommandSpec, always, bad, str_param};
+use crate::{Engine, EngineError, Result, cmd, file_access, io};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use soundcraft_dsp::plugins::captured_amp::MAX_FILE_BYTES;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+const LIST: &str = "mix.capture_list";
+const TYPE: &str = "mix.capture_type";
+const INFO: &str = "mix.capture_info";
+const ADD: &str = "mix.capture_add";
+
+/// The plugins that play captures.
+const AMP: &str = soundcraft_dsp::plugins::captured_amp::INFO.id;
+const RESPONSE: &str = soundcraft_dsp::plugins::convolution::INFO.id;
+
+/// The file in a folder of captures that holds the types set by hand.
+pub const TYPES_FILE: &str = "soundcraft-captures.json";
+const MAX_TYPES_BYTES: usize = 4 << 20;
+/// The longest type a person can name, in characters.
+pub const MAX_TYPE_CHARS: usize = 40;
+
+/// Most files and folders looked at: a folder with more is a disk, not a library.
+const MAX_LOOKED_AT: usize = 20_000;
+/// The most a pack may hold and unpack to: a pack is somebody else's file.
+const MAX_PACK_ENTRIES: usize = 10_000;
+const MAX_PACK_BYTES: u64 = 1 << 30;
+const MAX_AUDIO_BYTES: u64 = 256 << 20;
+
+/// An impulse response shorter than this is taken for a speaker cabinet: a room or an echo lasts longer.
+const CABINET_SECONDS: f64 = 0.6;
+
+/// The types that are known, in the order they are listed. A person may name others.
+pub const TYPES: [&str; 16] = [
+    "Boost",
+    "Overdrive",
+    "Distortion",
+    "Fuzz",
+    "Compressor",
+    "EQ",
+    "Modulation",
+    "Pedal",
+    "Preamp",
+    "Amp",
+    "Amp with Speaker",
+    "Speaker Cabinet",
+    "Delay",
+    "Reverb",
+    "Reverb or Delay",
+    "Other",
+];
+
+/// The words in a pack's name that tell which kind of pedal it holds.
+const PEDAL_WORDS: [(&str, &str); 11] = [
+    ("overdrive", "Overdrive"),
+    ("distortion", "Distortion"),
+    ("fuzz", "Fuzz"),
+    ("boost", "Boost"),
+    ("compressor", "Compressor"),
+    ("equalizer", "EQ"),
+    ("chorus", "Modulation"),
+    ("phaser", "Modulation"),
+    ("flanger", "Modulation"),
+    ("tremolo", "Modulation"),
+    ("vibrato", "Modulation"),
+];
+
+/// The words in the name of a response or its pack that tell what it is of.
+const RESPONSE_WORDS: [(&str, &str); 6] = [
+    ("delay", "Delay"),
+    ("echo", "Delay"),
+    ("reverb", "Reverb"),
+    ("cabinet", "Speaker Cabinet"),
+    ("speaker", "Speaker Cabinet"),
+    ("cab", "Speaker Cabinet"),
+];
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(query "mix.capture_list", "List Captures", [], None, "{folder, filter?: part of the name, pack, gear or type} → {captures: [{name, path, pack (the folders it is in, \"\" at the top), plugin: \"captured_amp\" | \"ir_reverb\" (what plays it), type, type_from: \"file\" | \"name\" | \"set\", gear?, error?: why it can't be played}]}: the .nam files and impulse responses in the folder and the folders in it, by type, pack and name. Load one with mix.load_plugin_preset or mix.impulse_load", always, list),
+        cmd!(query "mix.capture_info", "Show Capture Details", [], None, "{path: a .nam file or an impulse response} → {gear?, made_by?, tone?, sample_rate, rings_seconds?, echo_ms?, repeats?}: what is fixed in a capture, as far as the file tells. `rings_seconds` is how long a response is heard, `echo_ms` the time between its echoes and `repeats` how many are heard, both measured in its sound and only there when the echoes come evenly", always, info),
+        cmd!(
+            noundo
+            "mix.capture_type",
+            "Set Capture Type",
+            [],
+            None,
+            "{folder, path: a capture in it, or a folder in it for all captures there, type: one of Boost, Overdrive, Distortion, Fuzz, Compressor, EQ, Modulation, Pedal, Preamp, Amp, Amp with Speaker, Speaker Cabinet, Delay, Reverb, Other, or a name of your own up to 40 characters; null: go by the file again} → {path, type}. A type set for a capture goes before one set for its folder. Kept in soundcraft-captures.json in the folder. Can't be undone: set it again",
+            always,
+            set_type
+        ),
+        cmd!(
+            noundo
+            "mix.capture_add",
+            "Add Captures",
+            [],
+            None,
+            "{folder, path: a .zip pack, a .nam file or an audio file} → {pack: the new folder, null for a single file, added: [paths], skipped: [{name, reason}]}. A pack is unpacked into a new folder with its name. Only captures are taken out of it. A pack or file that is there already is an error, and nothing is replaced. Can't be undone",
+            always,
+            add
+        ),
+    ]
+}
+
+/// Where a capture's type comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeFrom {
+    /// What the file says or how long it is.
+    File,
+    /// A word in its name or its pack's.
+    Name,
+    /// A person.
+    Set,
+}
+
+/// One file of a library.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Capture {
+    pub path: PathBuf,
+    pub name: String,
+    /// The folders it is in, with `/` between them; empty at the top of the library.
+    pub pack: String,
+    /// The plugin that plays it.
+    pub plugin: &'static str,
+    /// One of [`TYPES`], or what a person called it.
+    pub kind: String,
+    pub kind_from: TypeFrom,
+    /// The make and model the file names.
+    pub gear: Option<String>,
+    /// Why it can't be played, when that is known without loading it.
+    pub error: Option<String>,
+}
+
+impl Capture {
+    /// Whether `words`, in lower case, are in its name, pack, gear or type.
+    pub fn matches(&self, words: &str) -> bool {
+        [&self.name, &self.pack, &self.kind].into_iter().chain(&self.gear).any(|text| text.to_lowercase().contains(words))
+    }
+
+    fn json(&self) -> Value {
+        let from = match self.kind_from {
+            TypeFrom::File => "file",
+            TypeFrom::Name => "name",
+            TypeFrom::Set => "set",
+        };
+        let mut v = json!({
+            "name": self.name,
+            "path": self.path.to_string_lossy(),
+            "pack": self.pack,
+            "plugin": self.plugin,
+            "type": self.kind,
+            "type_from": from,
+        });
+        if let Some(gear) = &self.gear {
+            v["gear"] = json!(gear);
+        }
+        if let Some(error) = &self.error {
+            v["error"] = json!(error);
+        }
+        v
+    }
+}
+
+fn folder_param<'a>(cmd: &str, p: &'a Value) -> Result<&'a Path> {
+    str_param(p, "folder").filter(|f| !f.trim().is_empty()).map(Path::new).ok_or_else(|| bad(cmd, "`folder` required"))
+}
+
+fn check_folder(library: &Path) -> Result<()> {
+    file_access::check_read(library).map_err(EngineError::Io)?;
+    if io::folder_found(library) { Ok(()) } else { Err(EngineError::Io(format!("{}: no such folder", library.display()))) }
+}
+
+fn list(_: &mut Engine, p: &Value) -> Result<Value> {
+    let filter = str_param(p, "filter").unwrap_or_default().trim().to_lowercase();
+    let found = captures(folder_param(LIST, p)?)?;
+    Ok(json!({"captures": found.iter().filter(|c| c.matches(&filter)).map(Capture::json).collect::<Vec<_>>()}))
+}
+
+/// The captures in `library`: by type in the order of [`TYPES`], a person's own types after them, then by pack and name.
+/// Reads every `.nam` file, so a large library is best listed off the window's thread.
+pub fn captures(library: &Path) -> Result<Vec<Capture>> {
+    check_folder(library)?;
+    let set = notes(library)?;
+    let (mut found, mut folders, mut looked_at) = (Vec::new(), vec![library.to_path_buf()], 0);
+    while let Some(folder) = folders.pop() {
+        let (files, inner) = match io::folder_contents(&folder) {
+            Ok(contents) => contents,
+            // The rest of the library is still of use.
+            Err(_) if folder != library => continue,
+            Err(e) => return Err(e),
+        };
+        looked_at += files.len() + inner.len();
+        if looked_at > MAX_LOOKED_AT {
+            return Err(EngineError::Io(format!("{}: more than {MAX_LOOKED_AT} files; choose the folder with the captures", library.display())));
+        }
+        folders.extend(inner.into_iter().filter(|f| !hidden(f)));
+        found.extend(files.into_iter().filter(|f| !hidden(f)).filter_map(|f| capture(library, f, &set)));
+    }
+    found.sort_by_cached_key(|c| {
+        let place = TYPES.iter().position(|t| *t == c.kind).unwrap_or(TYPES.len());
+        (place, c.kind.to_lowercase(), c.pack.to_lowercase(), c.name.to_lowercase(), c.path.clone())
+    });
+    Ok(found)
+}
+
+fn is_nam(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nam"))
+}
+
+/// `path` as it is named in [`TYPES_FILE`]: from the library, with `/` between folders on every system.
+fn key(library: &Path, path: &Path) -> Option<String> {
+    let inside = path.strip_prefix(library).ok()?;
+    let names = inside.components().map(|c| match c {
+        std::path::Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    names.collect::<Option<Vec<_>>>().filter(|names| !names.is_empty()).map(|names| names.join("/"))
+}
+
+fn capture(library: &Path, path: PathBuf, set: &Notes) -> Option<Capture> {
+    let nam = is_nam(&path);
+    if !nam && !is_audio(&path) {
+        return None;
+    }
+    let key = key(library, &path);
+    let pack = key.as_deref().and_then(|k| k.rsplit_once('/')).map_or(String::new(), |(pack, _)| pack.to_string());
+    let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let (mut kind, mut kind_from, gear, mut error) = if nam { amp_type(&path, &pack) } else { response_type(&path, &pack, &name) };
+    if let Some(key) = &key {
+        if let Some(chosen) = nearest(&set.types, key) {
+            (kind, kind_from) = (chosen.clone(), TypeFrom::Set);
+        }
+    } else {
+        // Commands and sessions keep a path as text.
+        error = Some(format!("{name}: its path isn't valid Unicode"));
+    }
+    let plugin = if nam { AMP } else { RESPONSE };
+    Some(Capture { path, name, pack, plugin, kind, kind_from, gear, error })
+}
+
+/// What is set for `key` itself, else for the nearest folder it is in.
+fn nearest<'a>(set: &'a BTreeMap<String, String>, key: &str) -> Option<&'a String> {
+    let mut place = Some(key);
+    while let Some(at) = place {
+        if let Some(found) = set.get(at) {
+            return Some(found);
+        }
+        place = at.rsplit_once('/').map(|(folder, _)| folder);
+    }
+    None
+}
+
+/// What a `.nam` file says about itself. Every value may be of any type: other programs write them.
+#[derive(Deserialize)]
+struct Head {
+    #[serde(default)]
+    metadata: Option<Value>,
+    #[serde(default)]
+    sample_rate: Option<Value>,
+    #[serde(rename = "weights")]
+    _weights: IgnoredAny,
+}
+
+impl Head {
+    /// Reads the file at `path`, or says why it is none.
+    fn read(path: &Path) -> std::result::Result<Self, String> {
+        let data = io::read_file_capped(path, MAX_FILE_BYTES as u64).map_err(|e| e.to_string())?;
+        if data.len() > MAX_FILE_BYTES {
+            return Err(format!("larger than {} MB", MAX_FILE_BYTES >> 20));
+        }
+        serde_json::from_slice(&data).map_err(|_| "not a .nam file, or damaged".to_string())
+    }
+
+    fn said(&self, name: &str) -> Option<String> {
+        let text = self.metadata.as_ref()?.get(name)?.as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    /// The make and model.
+    fn gear(&self) -> Option<String> {
+        match (self.said("gear_make"), self.said("gear_model")) {
+            (Some(make), Some(model)) if make != model => Some(format!("{make} {model}")),
+            (make, model) => make.or(model),
+        }
+    }
+}
+
+/// What is fixed in a capture: how it was recorded, which no knob changes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gear: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    pub sample_rate: u32,
+    /// How long an impulse response is heard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rings_seconds: Option<f64>,
+    /// The time between the echoes of a response that has them, and how many are heard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub echo_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeats: Option<usize>,
+}
+
+/// What the file at `path` tells of how it was recorded. Reads a response whole.
+pub fn details(path: &Path) -> Result<Details> {
+    let refuse = |why: String| EngineError::Io(format!("{}: {why}", path.display()));
+    if is_nam(path) {
+        let head = Head::read(path).map_err(refuse)?;
+        // The format's own rate, for a file that names none.
+        let rate = head.sample_rate.as_ref().and_then(Value::as_f64).unwrap_or(48_000.0);
+        let gear = head.gear();
+        return Ok(Details { gear, made_by: head.said("modeled_by"), tone: head.said("tone_type"), sample_rate: rate as u32, ..Details::default() });
+    }
+    if !is_audio(path) {
+        return Err(refuse("not a .nam file or an audio file".to_string()));
+    }
+    let data = io::read_file_capped(path, MAX_AUDIO_BYTES)?;
+    if data.len() as u64 > MAX_AUDIO_BYTES {
+        return Err(refuse("too large for a capture".to_string()));
+    }
+    let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+    let (_, audio) = craft_audio::decode(&data, ext.as_deref()).map_err(|e| refuse(e.to_string()))?;
+    let peaks = Peaks::of(&audio.channels, audio.sample_rate);
+    let echo = peaks.echo();
+    Ok(Details {
+        sample_rate: audio.sample_rate,
+        rings_seconds: peaks.rings(),
+        echo_ms: echo.map(|(ms, _)| ms),
+        repeats: echo.map(|(_, repeats)| repeats),
+        ..Details::default()
+    })
+}
+
+fn info(_: &mut Engine, p: &Value) -> Result<Value> {
+    let path = str_param(p, "path").ok_or_else(|| bad(INFO, "`path` required"))?;
+    serde_json::to_value(details(Path::new(path))?).map_err(|e| EngineError::Io(e.to_string()))
+}
+
+/// The loudest sample in each step of a response, as a share of the loudest of all, from where the sound starts.
+struct Peaks {
+    steps: Vec<f32>,
+    /// The length of a step in milliseconds.
+    step_ms: f64,
+}
+
+impl Peaks {
+    fn of(channels: &[Vec<f32>], rate: u32) -> Self {
+        let step = (rate as usize / 400).max(1);
+        let long = channels.iter().map(Vec::len).max().unwrap_or(0).div_ceil(step);
+        let mut steps = vec![0.0_f32; long];
+        for channel in channels {
+            for (peak, part) in steps.iter_mut().zip(channel.chunks(step)) {
+                *peak = part.iter().filter(|x| x.is_finite()).fold(*peak, |most, x| most.max(x.abs()));
+            }
+        }
+        let most = steps.iter().copied().fold(0.0, f32::max);
+        if most > 0.0 {
+            steps.iter_mut().for_each(|x| *x /= most);
+        }
+        // Some responses have silence before the sound.
+        let start = steps.iter().position(|x| *x > 0.1).unwrap_or(0);
+        steps.drain(..start);
+        Self { steps, step_ms: step as f64 * 1000.0 / f64::from(rate.max(1)) }
+    }
+
+    /// How many seconds it takes until all that is left is 60 dB below the loudest.
+    fn rings(&self) -> Option<f64> {
+        let last = self.steps.iter().rposition(|x| *x > 0.001)?;
+        Some((last + 1) as f64 * self.step_ms / 1000.0)
+    }
+
+    /// The loudest step around `at`, when it stands out from what comes before it and is no less than `least`.
+    fn stands_out(&self, at: usize, around: usize, least: f32) -> Option<usize> {
+        let from = at.saturating_sub(around);
+        let near = self.steps.get(from..(at + around + 1).min(self.steps.len()))?;
+        let (i, peak) = near.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
+        let at = from + i;
+        let mut before: Vec<f32> = self.steps.get(at.saturating_sub(24)..at.saturating_sub(4))?.to_vec();
+        before.sort_by(f32::total_cmp);
+        let usual = before.get(before.len() / 2).copied().unwrap_or(0.0);
+        (peak >= least && peak > 4.0 * usual).then_some(at)
+    }
+
+    /// The milliseconds between even echoes, and how many there are. A reverb has none: its reflections come at all
+    /// times, so an echo counts only when the next one comes as long after it.
+    fn echo(&self) -> Option<(f64, usize)> {
+        let nearest = (50.0 / self.step_ms) as usize;
+        // (the loudest first, since a room's early reflections may come before the first echo)
+        let mut places: Vec<usize> = (nearest..self.steps.len()).filter(|at| self.steps[*at] > 0.05).collect();
+        places.sort_by(|a, b| self.steps[*b].total_cmp(&self.steps[*a]));
+        let first = places.into_iter().take(200).find(|at| {
+            let around = (at / 25).max(2);
+            self.stands_out(*at, 2, 0.05) == Some(*at) && self.stands_out(at * 2, around, 0.01).is_some()
+        })?;
+        let (mut last, mut repeats) = (first, 1);
+        while let Some(next) = self.stands_out(first * (repeats + 1), (first / 25).max(2) * (repeats + 1).min(4), 0.01).filter(|next| *next > last) {
+            last = next;
+            repeats += 1;
+        }
+        // The last one tells the time between them best.
+        Some((last as f64 * self.step_ms / repeats as f64, repeats))
+    }
+}
+
+type Typed = (String, TypeFrom, Option<String>, Option<String>);
+
+fn amp_type(path: &Path, pack: &str) -> Typed {
+    let head = match Head::read(path) {
+        Ok(head) => head,
+        Err(why) => return ("Other".to_string(), TypeFrom::File, None, Some(why)),
+    };
+    let gear = head.gear();
+    let kind = match head.said("gear_type").as_deref() {
+        // Which kind of pedal it is, only names tell.
+        Some("pedal") => match word_in(&PEDAL_WORDS, [pack, gear.as_deref().unwrap_or_default()]) {
+            Some(kind) => return (kind.to_string(), TypeFrom::Name, gear, None),
+            None => "Pedal",
+        },
+        Some("preamp") => "Preamp",
+        Some("amp" | "pedal_amp") => "Amp",
+        Some("amp_cab" | "amp_pedal_cab") => "Amp with Speaker",
+        _ => "Other",
+    };
+    (kind.to_string(), TypeFrom::File, gear, None)
+}
+
+fn response_type(path: &Path, pack: &str, name: &str) -> Typed {
+    if let Some(kind) = word_in(&RESPONSE_WORDS, [name, pack]) {
+        return (kind.to_string(), TypeFrom::Name, None, None);
+    }
+    match io::probe_file(path) {
+        Ok(info) if info.duration_secs() < CABINET_SECONDS => ("Speaker Cabinet".to_string(), TypeFrom::File, None, None),
+        Ok(_) => ("Reverb or Delay".to_string(), TypeFrom::File, None, None),
+        Err(e) => ("Other".to_string(), TypeFrom::File, None, Some(e.to_string())),
+    }
+}
+
+/// The type of the first of `words` that starts a word in one of `names`, the first name first.
+fn word_in(words: &[(&str, &'static str)], names: [&str; 2]) -> Option<&'static str> {
+    names.iter().find_map(|name| {
+        let name = name.to_lowercase();
+        let parts: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
+        words.iter().find(|(word, _)| parts.iter().any(|part| part.strip_suffix('s').unwrap_or(part) == *word)).map(|(_, kind)| *kind)
+    })
+}
+
+/// What a person set in a library, by [`key`].
+#[derive(Default, Deserialize, Serialize)]
+struct Notes {
+    #[serde(default)]
+    types: BTreeMap<String, String>,
+}
+
+fn notes(library: &Path) -> Result<Notes> {
+    let path = library.join(TYPES_FILE);
+    if !io::is_there(&path)? {
+        return Ok(Notes::default());
+    }
+    let data = io::read_file_capped(&path, MAX_TYPES_BYTES as u64)?;
+    let refuse = |why: &str| EngineError::Io(format!("{}: {why}", path.display()));
+    if data.len() > MAX_TYPES_BYTES {
+        return Err(refuse("too large for a list of capture types"));
+    }
+    serde_json::from_slice(&data).map_err(|e| refuse(&format!("the list of capture types can't be read: {e}")))
+}
+
+/// `text` as a type: a known one in its own spelling, else as it is written.
+fn named_type(text: &str) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > MAX_TYPE_CHARS || text.chars().any(char::is_control) {
+        return Err(bad(TYPE, format!("`type` must be a name of 1 to {MAX_TYPE_CHARS} characters, or null")));
+    }
+    Ok(TYPES.iter().find(|t| t.eq_ignore_ascii_case(text)).map_or(text, |t| *t).to_string())
+}
+
+fn set_type(_: &mut Engine, p: &Value) -> Result<Value> {
+    let kind = match p.get("type") {
+        Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(named_type(text)?),
+        _ => return Err(bad(TYPE, "`type` must be text, or null to go by the file")),
+    };
+    let library = folder_param(TYPE, p)?;
+    let path = str_param(p, "path").ok_or_else(|| bad(TYPE, "`path` required"))?;
+    check_folder(library)?;
+    let key = key(library, Path::new(path)).ok_or_else(|| bad(TYPE, format!("`{path}` is not in `{}`", library.display())))?;
+    if !io::is_there(Path::new(path))? {
+        return Err(EngineError::Io(format!("{path}: no such file or folder")));
+    }
+    let mut notes = notes(library)?;
+    match &kind {
+        Some(kind) => notes.types.insert(key, kind.clone()),
+        None => notes.types.remove(&key),
+    };
+    let text = serde_json::to_vec_pretty(&notes).map_err(|e| EngineError::Io(e.to_string()))?;
+    if text.len() > MAX_TYPES_BYTES {
+        return Err(EngineError::Io("too many capture types".into()));
+    }
+    io::write_file(&library.join(TYPES_FILE).to_string_lossy(), &text)?;
+    Ok(json!({"path": path, "type": kind}))
+}
+
+fn add(_: &mut Engine, p: &Value) -> Result<Value> {
+    let library = folder_param(ADD, p)?;
+    let path = Path::new(str_param(p, "path").ok_or_else(|| bad(ADD, "`path` required"))?);
+    check_folder(library)?;
+    if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
+        return add_pack(library, path);
+    }
+    if !is_nam(path) && !is_audio(path) {
+        return Err(EngineError::Io(format!("{}: not a .zip pack, a .nam file or an audio file", path.display())));
+    }
+    let name = path.file_name().ok_or_else(|| bad(ADD, "`path` names no file"))?;
+    let to = library.join(name);
+    let limit = most(path);
+    let data = io::read_file_capped(path, limit)?;
+    if data.len() as u64 > limit {
+        return Err(EngineError::Io(format!("{}: too large for a capture", path.display())));
+    }
+    io::write_new_file(&to, &data)?;
+    Ok(json!({"pack": null, "added": [to.to_string_lossy()], "skipped": []}))
+}
+
+/// The most bytes a capture at `path` may have.
+fn most(path: &Path) -> u64 {
+    if is_nam(path) { MAX_FILE_BYTES as u64 } else { MAX_AUDIO_BYTES }
+}
+
+/// The pack's own name where a folder can have it.
+fn pack_name(path: &Path) -> std::ffi::OsString {
+    let name = path.file_stem().unwrap_or_default();
+    if file_access::names_no_file(name) { io::sanitize_name(&name.to_string_lossy()).into() } else { name.to_owned() }
+}
+
+/// Unpacks the captures in the pack at `path` into a new folder of `library`, or changes nothing.
+fn add_pack(library: &Path, path: &Path) -> Result<Value> {
+    let refuse = |why: &str| EngineError::Io(format!("{}: {why}", path.display()));
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(io::open_to_read(path)?)).map_err(|e| refuse(&format!("can't be unpacked: {e}")))?;
+    if zip.len() > MAX_PACK_ENTRIES {
+        return Err(refuse("holds too many files for a pack of captures"));
+    }
+    let (mut wanted, mut skipped) = (Vec::new(), Vec::new());
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i).map_err(|e| refuse(&format!("can't be unpacked: {e}")))?;
+        if entry.name_raw().ends_with(b"/") {
+            continue;
+        }
+        // A name that leads out of the pack's folder is no name.
+        let inside = entry.enclosed_name().filter(|name| !name.iter().any(file_access::names_no_file));
+        match inside {
+            None => skipped.push(json!({"name": String::from_utf8_lossy(entry.name_raw()), "reason": "a name that can't be used"})),
+            // Notes and pictures stay in the pack, and so does what macOS adds to one.
+            Some(name) if hidden(&name) || name.starts_with("__MACOSX") || !(is_nam(&name) || is_audio(&name)) => {}
+            Some(name) => wanted.push((i, name)),
+        }
+    }
+    if wanted.is_empty() {
+        return Err(refuse("holds no .nam files or impulse responses"));
+    }
+    // A pack that is all in one folder needs no folder in its folder.
+    let top: BTreeSet<_> = wanted.iter().map(|(_, name)| (name.iter().count() > 1).then(|| name.iter().next().map(ToOwned::to_owned))).collect();
+    let shared = usize::from(top.len() == 1 && !top.contains(&None));
+    let pack = library.join(pack_name(path));
+    let added = io::in_new_folder(&pack, || {
+        let (mut added, mut left) = (Vec::new(), MAX_PACK_BYTES);
+        for (i, name) in &wanted {
+            let to = pack.join(name.iter().skip(shared).collect::<PathBuf>());
+            let shown = name.display();
+            let limit = most(name).min(left);
+            let entry = zip.by_index(*i).map_err(|e| refuse(&format!("{shown} can't be unpacked: {e}")))?;
+            let mut data = Vec::new();
+            // The size a pack states is not to be trusted: what comes out is counted.
+            entry.take(limit + 1).read_to_end(&mut data).map_err(|e| refuse(&format!("{shown} can't be unpacked: {e}")))?;
+            if data.len() as u64 > limit {
+                return Err(refuse(&format!("{shown} is too large for a capture")));
+            }
+            left -= data.len() as u64;
+            io::write_new_file(&to, &data)?;
+            added.push(to.to_string_lossy().into_owned());
+        }
+        Ok(added)
+    })?;
+    Ok(json!({"pack": pack.to_string_lossy(), "added": added, "skipped": skipped}))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::{TYPES_FILE, captures};
+    use crate::Engine;
+    use craft_audio::{AudioBuffer, EncodeOptions};
+    use serde_json::{Value, json};
+    use std::io::Write as _;
+    use std::path::Path;
+
+    fn nam(gear: &str) -> Vec<u8> {
+        json!({"version": "0.5.4", "weights": [0.1, 0.2], "metadata": {"gear_type": gear, "gear_make": 7}}).to_string().into_bytes()
+    }
+
+    fn wav(seconds: f64) -> Vec<u8> {
+        let audio = AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.1; (8_000.0 * seconds) as usize]] };
+        craft_audio::encode(&audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()
+    }
+
+    fn put(library: &Path, name: &str, data: &[u8]) {
+        let path = library.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+
+    fn pack(path: &Path, method: zip::CompressionMethod, files: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, data) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default().compression_method(method)).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn run(cmd: &str, p: Value) -> Result<Value, String> {
+        Engine::default().execute(cmd, &p).map_err(|e| e.to_string())
+    }
+
+    fn kind(library: &Path, name: &str) -> String {
+        captures(library).unwrap().into_iter().find(|c| c.name == name).unwrap().kind
+    }
+
+    #[test]
+    fn a_type_comes_from_the_file_or_its_pack() {
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), "Twin Reverb/Twin.nam", &nam("amp_cab"));
+        put(d.path(), "Big Fuzz/Loud.nam", &nam("pedal"));
+        put(d.path(), "Screamer/Mild.nam", &nam("pedal"));
+        put(d.path(), "Box Delay/Slap.wav", &wav(0.1));
+        put(d.path(), "Loose/Short.wav", &wav(0.1));
+        put(d.path(), "Loose/Long.wav", &wav(2.0));
+        put(d.path(), "Loose/Broken.nam", b"nothing");
+        for (name, expected) in [
+            // (a Reverb in an amp's name is part of its name)
+            ("Twin", "Amp with Speaker"),
+            ("Loud", "Fuzz"),
+            ("Mild", "Pedal"),
+            ("Slap", "Delay"),
+            ("Short", "Speaker Cabinet"),
+            ("Long", "Reverb or Delay"),
+        ] {
+            assert_eq!(kind(d.path(), name), expected, "{name}");
+        }
+        assert!(captures(d.path()).unwrap().iter().all(|c| c.error.is_some() == (c.name == "Broken")));
+    }
+
+    #[test]
+    fn a_type_set_by_hand_goes_before_the_guess_and_its_own_before_its_packs() {
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), "Screamer/A.nam", &nam("pedal"));
+        put(d.path(), "Screamer/B.nam", &nam("pedal"));
+        let set = |path: &str, kind: Value| run("mix.capture_type", json!({"folder": d.path(), "path": d.path().join(path), "type": kind}));
+        set("Screamer", json!("overdrive")).unwrap();
+        set("Screamer/B.nam", json!("Øving")).unwrap();
+        assert_eq!((kind(d.path(), "A"), kind(d.path(), "B")), ("Overdrive".to_string(), "Øving".to_string()));
+        set("Screamer/B.nam", Value::Null).unwrap();
+        assert_eq!(kind(d.path(), "B"), "Overdrive");
+        assert!(set("../elsewhere.nam", json!("Fuzz")).is_err());
+        // A list that can't be read is not written over.
+        put(d.path(), TYPES_FILE, b"{");
+        assert!(set("Screamer", json!("Fuzz")).is_err());
+        assert_eq!(std::fs::read(d.path().join(TYPES_FILE)).unwrap(), b"{");
+    }
+
+    #[test]
+    fn a_pack_is_unpacked_into_a_folder_of_its_own_once() {
+        let (d, from) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (name, method) in [("Stored", zip::CompressionMethod::Stored), ("Deflated", zip::CompressionMethod::Deflated)] {
+            let zip = from.path().join(format!("{name}.zip"));
+            let amp = nam("amp");
+            pack(&zip, method, &[("Top/One.nam", &amp), ("Top/In/Two.nam", &amp), ("Top/Read me.txt", b"hello"), ("__MACOSX/Top/._One.nam", b"x")]);
+            let add = || run("mix.capture_add", json!({"folder": d.path(), "path": zip}));
+            assert_eq!(add().unwrap()["added"].as_array().unwrap().len(), 2);
+            assert_eq!(std::fs::read(d.path().join(name).join("One.nam")).unwrap(), amp);
+            assert!(d.path().join(name).join("In/Two.nam").is_file());
+            assert!(!d.path().join(name).join("Read me.txt").exists());
+            assert!(add().is_err(), "the same pack again");
+        }
+    }
+
+    #[test]
+    fn even_echoes_are_measured_and_a_reverb_has_none() {
+        let d = tempfile::tempdir().unwrap();
+        let rate = 48_000.0;
+        // A burst every 440 ms, each quieter, after a little silence as some packs have.
+        let echoes: Vec<f32> = (0..96_000)
+            .map(|i| {
+                let t = (f64::from(i) / rate - 0.03).max(-1.0);
+                let n = (t / 0.44).floor().max(0.0);
+                let since = t - n * 0.44;
+                if t >= 0.0 && since < 0.01 && n < 4.0 { (0.8 * 0.4_f64.powf(n) * (since * 6_000.0).cos()) as f32 } else { 0.0 }
+            })
+            .collect();
+        // Noise that dies away.
+        let mut seed = 7_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (f64::from(seed >> 8) / f64::from(1 << 23) - 1.0) as f32
+        };
+        let hall: Vec<f32> = (0..96_000).map(|i| noise() * (-3.0 * i as f32 / 48_000.0).exp()).collect();
+        for (name, one) in [("Echo.wav", echoes), ("Hall.wav", hall)] {
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![one] };
+            put(d.path(), name, &craft_audio::encode(&audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap());
+        }
+        let echo = super::details(&d.path().join("Echo.wav")).unwrap();
+        assert!((echo.echo_ms.unwrap() - 440.0).abs() < 8.0, "{echo:?}");
+        assert_eq!(echo.repeats, Some(3));
+        let hall = super::details(&d.path().join("Hall.wav")).unwrap();
+        assert_eq!(hall.echo_ms, None);
+        assert!(hall.rings_seconds.unwrap() > echo.rings_seconds.unwrap());
+    }
+
+    #[test]
+    fn a_hostile_pack_writes_nothing_outside_its_folder_and_a_failed_one_nothing_at_all() {
+        let (d, from) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let library = d.path().join("Captures");
+        std::fs::create_dir(&library).unwrap();
+        let zip = from.path().join("Bad.zip");
+        let add = || run("mix.capture_add", json!({"folder": library, "path": zip}));
+        let amp = nam("amp");
+        pack(&zip, zip::CompressionMethod::Stored, &[("../out.nam", &amp), ("a/../../../out.nam", &amp), ("Good.nam", &amp)]);
+        let done = add().unwrap();
+        assert_eq!((done["added"].as_array().unwrap().len(), done["skipped"].as_array().unwrap().len()), (1, 2));
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+        std::fs::remove_dir_all(library.join("Bad")).unwrap();
+        // Small in the pack, but larger than any capture once it is out.
+        pack(&zip, zip::CompressionMethod::Deflated, &[("Good.nam", &amp), ("Huge.nam", &vec![b' '; super::MAX_FILE_BYTES + 1])]);
+        assert!(add().unwrap_err().contains("too large"));
+        std::fs::write(&zip, b"PK\x03\x04 nothing more").unwrap();
+        add().unwrap_err();
+        assert_eq!(std::fs::read_dir(&library).unwrap().count(), 0);
+    }
+}

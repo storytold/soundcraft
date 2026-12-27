@@ -159,6 +159,7 @@ impl SoundApp {
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
             file_drops: Default::default(),
+            captures: Default::default(),
             impulse_drop_targets: Vec::new(),
             sample_drop_fronts: Vec::new(),
             impulse_drop_fronts: Vec::new(),

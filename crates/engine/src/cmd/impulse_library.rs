@@ -108,11 +108,11 @@ fn responses(library: &Path) -> Result<Vec<Response>> {
 }
 
 /// Hidden files are no responses: macOS leaves a `._Hall.wav` beside each `Hall.wav` on some disks.
-fn hidden(path: &Path) -> bool {
+pub(super) fn hidden(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'))
 }
 
-fn is_audio(path: &Path) -> bool {
+pub(super) fn is_audio(path: &Path) -> bool {
     path.extension().is_some_and(|x| craft_audio::DECODE_EXTENSIONS.iter().any(|known| x.eq_ignore_ascii_case(known)))
 }
 

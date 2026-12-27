@@ -1,0 +1,409 @@
+//! The list of captures in the windows of the Captured Amp and the IR Reverb: a folder of `.nam` files and impulse
+//! responses as they were downloaded, by type, with a search. A click plays one, a pack is added with a button or by
+//! dropping it, and a type that was guessed wrong is set by hand. All of it goes through `mix.capture_list`'s library
+//! and the commands `mix.capture_add`, `mix.capture_type`, `mix.load_plugin_preset` and `mix.impulse_load`.
+
+use super::impulse_window::REVERB;
+use crate::SoundApp;
+use crate::localization::{error_text, text};
+use crate::theme::{Tokens, bold};
+use egui::Ui;
+use serde_json::json;
+use soundcraft_engine::cmd::captures::{Capture, Details, MAX_TYPE_CHARS, TYPES, captures, details};
+use soundcraft_model::TrackId;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// The most captures drawn at once. Search and the Previous and Next buttons reach the others.
+const MOST_SHOWN: usize = 200;
+
+/// The height of the list. A window too low for it grows.
+const LIST_HEIGHT: f32 = 200.0;
+
+type Read = Result<Arc<Vec<Capture>>, String>;
+
+/// A folder as it was last read, and the read that is under way.
+#[derive(Default)]
+struct Library {
+    read: Option<Read>,
+    reading: Option<Arc<OnceLock<Read>>>,
+}
+
+/// What the windows know of the folders of captures, and what is typed in them.
+#[derive(Default)]
+pub(crate) struct Captures {
+    folders: HashMap<String, Library>,
+    search: HashMap<(TrackId, usize), String>,
+    own_type: String,
+    whole_pack: bool,
+    /// The file last loaded into a slot from its list: packs hold files with the same name.
+    loaded: HashMap<(TrackId, usize), PathBuf>,
+    /// What is fixed in the captures that were shown, once it is read; none for a file that can't be.
+    details: HashMap<PathBuf, Arc<OnceLock<Option<Details>>>>,
+}
+
+impl Captures {
+    /// What is in `folder`, or none while it is read for the first time.
+    fn library(&mut self, ctx: &egui::Context, folder: &str) -> Option<Read> {
+        let library = self.folders.entry(folder.to_string()).or_default();
+        if let Some(read) = library.reading.as_ref().and_then(|slot| slot.get()) {
+            library.read = Some(read.clone());
+            library.reading = None;
+        }
+        if library.read.is_none() && library.reading.is_none() {
+            library.start(ctx, folder);
+        }
+        library.read.clone()
+    }
+
+    /// What is fixed in the capture at `path`, or none while it is read: a long response takes a moment.
+    fn details(&mut self, ctx: &egui::Context, path: &Path) -> Option<Details> {
+        if let Some(slot) = self.details.get(path) {
+            return slot.get().cloned().flatten();
+        }
+        let slot = Arc::new(OnceLock::new());
+        self.details.insert(path.to_path_buf(), Arc::clone(&slot));
+        let (path, repaint) = (path.to_path_buf(), ctx.clone());
+        let work = move || {
+            let _ = slot.set(details(&path).ok());
+            repaint.request_repaint();
+        };
+        if std::thread::Builder::new().name("capture-details".into()).spawn(work.clone()).is_err() {
+            work();
+        }
+        None
+    }
+
+    /// Reads every folder again. What was known stays until that is done.
+    fn read_again(&mut self, ctx: &egui::Context) {
+        self.details.clear();
+        for (folder, library) in &mut self.folders {
+            library.start(ctx, folder);
+        }
+    }
+}
+
+impl Library {
+    fn start(&mut self, ctx: &egui::Context, folder: &str) {
+        let slot = Arc::new(OnceLock::new());
+        self.reading = Some(Arc::clone(&slot));
+        let (folder, repaint) = (PathBuf::from(folder), ctx.clone());
+        let work = move || {
+            let _ = slot.set(captures(&folder).map(Arc::new).map_err(|e| e.to_string()));
+            repaint.request_repaint();
+        };
+        // Without a thread to spare it is read on this one.
+        if std::thread::Builder::new().name("captures".into()).spawn(work.clone()).is_err() {
+            work();
+        }
+    }
+}
+
+/// The folder that the window of `plugin` lists.
+fn folder(app: &SoundApp, plugin: &str) -> String {
+    let own = if plugin == REVERB { &app.ui.impulse_folder } else { &app.ui.capture_folder };
+    if own.is_empty() { app.ui.capture_folder.clone() } else { own.clone() }
+}
+
+/// The captures that `plugin` in `slot` can play. Without a folder chooser (the browser, which has no folders to read)
+/// it is there only once a folder is set.
+pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, plugin: &str) {
+    let folder = folder(app, plugin);
+    if app.services.pick_folder.is_none() && folder.is_empty() {
+        return;
+    }
+    ui.push_id(("captures", tid.0, slot), |ui| {
+        folder_row(app, ui, plugin, &folder);
+        let Some(all) = read(app, ui, &folder) else { return };
+        let words = search_words(app, (tid, slot));
+        let shown: Vec<&Capture> = all.iter().filter(|c| c.plugin == plugin && c.matches(&words)).collect();
+        let playing = playing(app, tid, slot, &all);
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            chosen = browse_buttons(ui, &shown, playing);
+            search_field(app, ui, (tid, slot));
+        });
+        if let Some(c) = list(ui, &shown, playing).or(chosen) {
+            load(app, (tid, slot), c);
+        }
+        if let Some(playing) = playing {
+            facts_row(app, ui, playing);
+            type_row(app, ui, &folder, playing);
+        }
+    });
+}
+
+/// What is in `folder`. Without a folder, while it is read for the first time and when it can't be, there is none, and
+/// the window says so.
+fn read(app: &mut SoundApp, ui: &mut Ui, folder: &str) -> Option<Arc<Vec<Capture>>> {
+    if folder.is_empty() {
+        return None;
+    }
+    match app.captures.library(ui.ctx(), folder) {
+        None => {
+            ui.label(text("Reading the folder…"));
+            None
+        }
+        Some(Ok(all)) => Some(all),
+        Some(Err(why)) => {
+            ui.label(egui::RichText::new(error_text(&why)).color(ui.visuals().warn_fg_color));
+            None
+        }
+    }
+}
+
+fn search_words(app: &SoundApp, at: (TrackId, usize)) -> String {
+    app.captures.search.get(&at).map(|words| words.trim().to_lowercase()).unwrap_or_default()
+}
+
+fn folder_row(app: &mut SoundApp, ui: &mut Ui, plugin: &str, folder: &str) {
+    ui.horizontal_wrapped(|ui| {
+        // The IR Reverb's window has a button for its folder already.
+        if plugin != REVERB
+            && let Some(pick) = &app.services.pick_folder
+            && ui.button(text("Captures Folder…")).clicked()
+            && let Some(chosen) = pick(Path::new(folder))
+        {
+            match crate::dialogs::unicode(&chosen) {
+                Ok(chosen) => app.ui.capture_folder = chosen.to_string(),
+                Err(e) => app.ui.say(error_text(&e.to_string())),
+            }
+        }
+        if folder.is_empty() {
+            ui.label(egui::RichText::new(text("Choose a folder for the captures you download")).color(Tokens::current().text_dim));
+            return;
+        }
+        if let Some(pick) = &app.services.pick_open
+            && ui.button(text("Add Captures…")).on_hover_text(text("Puts a downloaded .zip pack or a single file into the folder")).clicked()
+            && let Some(path) = pick("mix.capture_add", &["zip", "nam", "wav", "aif", "aiff", "flac"])
+        {
+            add(app, ui.ctx(), folder, &path);
+        }
+        if ui.button(text("Read Folder Again")).clicked() {
+            app.captures.read_again(ui.ctx());
+        }
+        if plugin != REVERB {
+            let name = Path::new(folder).file_name().map_or_else(|| folder.into(), |name| name.to_string_lossy());
+            ui.add(egui::Label::new(egui::RichText::new(name).color(Tokens::current().text_dim)).truncate()).on_hover_text(folder);
+        }
+    });
+}
+
+/// The capture that `slot` plays, if it is one of `all`.
+fn playing<'a>(app: &SoundApp, tid: TrackId, slot: usize, all: &'a [Capture]) -> Option<&'a Capture> {
+    let session = app.engine.session();
+    let insert = session.track(tid)?.mixer.inserts.get(slot)?.as_ref()?;
+    let of = all.iter().filter(|c| c.plugin == insert.plugin);
+    if insert.plugin == REVERB {
+        let source = session.source(insert.sample?)?;
+        return of.clone().find(|c| c.path == Path::new(&source.path)).or_else(|| of.clone().find(|c| c.name == source.name));
+    }
+    insert.state.as_ref()?;
+    let named = of.filter(|c| c.name == insert.preset);
+    let last = app.captures.loaded.get(&(tid, slot));
+    named.clone().find(|c| last == Some(&c.path)).or_else(|| named.clone().next())
+}
+
+/// Previous and Next, from the one that plays: the capture to go to.
+fn browse_buttons<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>) -> Option<&'a Capture> {
+    let place = playing.and_then(|p| shown.iter().position(|c| c.path == p.path));
+    let playable = |c: &&&'a Capture| c.error.is_none();
+    // From one that isn't in the list, both go to its start.
+    let previous = place.map_or(shown.iter().find(playable), |at| shown[..at].iter().rev().find(playable));
+    let next = shown[place.map_or(0, |at| at + 1)..].iter().find(playable);
+    let mut chosen = None;
+    for (label, to) in [("Previous Capture", previous), ("Next Capture", next)] {
+        if ui.add_enabled(to.is_some(), egui::Button::new(text(label))).clicked() {
+            chosen = to.copied();
+        }
+    }
+    chosen
+}
+
+fn search_field(app: &mut SoundApp, ui: &mut Ui, at: (TrackId, usize)) {
+    let label = ui.label(text("Search"));
+    let search = app.captures.search.entry(at).or_default();
+    ui.add(egui::TextEdit::singleline(search).desired_width(120.0)).labelled_by(label.id);
+}
+
+/// The captures by type and pack: the one that is clicked.
+fn list<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>) -> Option<&'a Capture> {
+    if shown.is_empty() {
+        ui.label(egui::RichText::new(text("No captures found")).color(Tokens::current().text_dim));
+        return None;
+    }
+    let mut chosen = None;
+    egui::ScrollArea::vertical().max_height(LIST_HEIGHT).min_scrolled_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+        let (mut kind, mut pack) = ("", None);
+        for c in shown.iter().take(MOST_SHOWN) {
+            if kind != c.kind {
+                (kind, pack) = (&c.kind, None);
+                ui.label(egui::RichText::new(text(kind)).font(bold(12.0)));
+            }
+            if pack != Some(&c.pack) {
+                pack = Some(&c.pack);
+                if !c.pack.is_empty() {
+                    ui.label(egui::RichText::new(&c.pack).color(Tokens::current().text_dim));
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                let selected = playing.is_some_and(|p| p.path == c.path);
+                let row = ui.add_enabled(c.error.is_none(), egui::Button::selectable(selected, &c.name));
+                let row = match (&c.error, &c.gear) {
+                    (Some(why), _) => row.on_disabled_hover_text(error_text(why)),
+                    (None, Some(gear)) => row.on_hover_text(gear),
+                    (None, None) => row,
+                };
+                if row.gained_focus() {
+                    row.scroll_to_me(None);
+                }
+                if row.clicked() {
+                    chosen = Some(*c);
+                }
+            });
+        }
+        if let Some(more) = shown.len().checked_sub(MOST_SHOWN).filter(|more| *more > 0) {
+            ui.label(crate::localized_format!("{n} more: search to find them", n = more));
+        }
+    });
+    chosen
+}
+
+/// What is fixed in `capture`, in words, what matters most first.
+fn facts(app: &mut SoundApp, ui: &Ui, capture: &Capture) -> Vec<String> {
+    let Some(d) = app.captures.details(ui.ctx(), &capture.path) else { return Vec::new() };
+    let number = |x: f64, digits: usize| {
+        let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
+        format!("{x:.digits$}").replace('.', decimal.encode_utf8(&mut [0; 4]))
+    };
+    let mut facts = Vec::new();
+    if let (Some(ms), Some(repeats)) = (d.echo_ms, d.repeats) {
+        facts.push(crate::localized_format!("Echo {ms} ms, repeats: {n}", ms = number(ms, 0), n = repeats));
+    } else if let Some(seconds) = d.rings_seconds {
+        facts.push(if seconds < 1.0 {
+            crate::localized_format!("Rings {ms} ms", ms = number(seconds * 1000.0, 0))
+        } else {
+            crate::localized_format!("Rings {seconds} s", seconds = number(seconds, 1))
+        });
+    }
+    facts.extend(d.gear);
+    facts.extend(d.tone.map(|tone| crate::localized_format!("Tone: {tone}", tone = tone)));
+    facts.extend(d.made_by.map(|name| crate::localized_format!("Made by {name}", name = name)));
+    facts.push(crate::localized_format!("Recorded at {khz} kHz", khz = number(f64::from(d.sample_rate) / 1000.0, 1)));
+    facts
+}
+
+/// Says what no knob changes in the capture that plays.
+fn facts_row(app: &mut SoundApp, ui: &mut Ui, playing: &Capture) {
+    let facts = facts(app, ui, playing);
+    if !facts.is_empty() {
+        ui.label(crate::localized_format!("Fixed in the capture: {facts}", facts = facts.join(" · ")));
+    }
+}
+
+/// Sets what the capture that plays is of, or its whole pack.
+fn type_row(app: &mut SoundApp, ui: &mut Ui, folder: &str, playing: &Capture) {
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label(text("Type"));
+        let combo = egui::ComboBox::from_id_salt("capture_type").selected_text(text(&playing.kind)).show_ui(ui, |ui| {
+            if ui.selectable_label(false, text("Go by the File")).clicked() {
+                chosen = Some(None);
+            }
+            for kind in TYPES {
+                if ui.selectable_label(playing.kind == kind, text(kind)).clicked() {
+                    chosen = Some(Some(kind.to_string()));
+                }
+            }
+        });
+        combo.response.labelled_by(label.id);
+        let own = ui.label(text("Own type"));
+        let field = egui::TextEdit::singleline(&mut app.captures.own_type).desired_width(90.0).char_limit(MAX_TYPE_CHARS);
+        let field = ui.add(field).labelled_by(own.id);
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let typed = !app.captures.own_type.trim().is_empty();
+        if (ui.add_enabled(typed, egui::Button::new(text("Set Type"))).clicked() || entered) && typed {
+            chosen = Some(Some(std::mem::take(&mut app.captures.own_type)));
+        }
+        if !playing.pack.is_empty() {
+            ui.checkbox(&mut app.captures.whole_pack, text("Whole pack"));
+        }
+    });
+    let whole = app.captures.whole_pack && !playing.pack.is_empty();
+    let path = if whole { playing.path.parent().unwrap_or(&playing.path) } else { &playing.path }.to_string_lossy();
+    if let Some(kind) = chosen
+        && app.run("mix.capture_type", json!({"folder": folder, "path": path, "type": kind})).is_ok()
+    {
+        app.captures.read_again(ui.ctx());
+        let kind = kind.as_deref().map_or_else(|| text("Go by the File"), text);
+        app.ui.say(crate::localized_format!("Type: {kind}", kind = kind));
+    }
+}
+
+fn load(app: &mut SoundApp, at: (TrackId, usize), c: &Capture) {
+    let path = c.path.to_string_lossy();
+    let done = if c.plugin == REVERB {
+        app.run("mix.impulse_load", json!({"track": at.0.0, "slot": at.1, "path": path})).is_ok()
+    } else {
+        super::plugins::load_preset_file(app, at.0, at.1, &path)
+    };
+    if done {
+        app.captures.loaded.insert(at, c.path.clone());
+    }
+}
+
+fn is_zip(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip"))
+}
+
+/// Puts the pack or file at `path` into `folder` and says how that went.
+fn add(app: &mut SoundApp, ctx: &egui::Context, folder: &str, path: &Path) {
+    let path = match crate::dialogs::unicode(path) {
+        Ok(path) => path,
+        Err(e) => return app.ui.say(error_text(&e.to_string())),
+    };
+    let Ok(done) = app.run("mix.capture_add", json!({"folder": folder, "path": path})) else { return };
+    app.captures.read_again(ctx);
+    let count = |of: &str| done[of].as_array().map_or(0, Vec::len);
+    app.ui.say(match count("skipped") {
+        0 => crate::localized_format!("Added captures: {n}", n = count("added")),
+        skipped => crate::localized_format!("Added captures: {n}, skipped: {skipped}", n = count("added"), skipped = skipped),
+    });
+}
+
+/// Whether the effect in `slot` has a use for a file dropped on its window.
+pub(crate) fn takes(app: &SoundApp, tid: TrackId, slot: usize, path: &Path) -> bool {
+    let insert = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
+    insert.is_some_and(|insert| {
+        is_zip(path)
+            || if insert.plugin == REVERB {
+                crate::sampler_window::is_audio_name(path)
+            } else {
+                path.extension().is_some_and(|x| x.eq_ignore_ascii_case("nam"))
+            }
+    })
+}
+
+/// Plays a file dropped on the window of the effect in `slot`, or adds a dropped pack to its folder. A refusal goes to
+/// the status line.
+pub(crate) fn dropped(app: &mut SoundApp, ctx: &egui::Context, tid: TrackId, slot: usize, path: &Path) {
+    let plugin = app.engine.session().track(tid).and_then(|t| Some(t.mixer.inserts.get(slot)?.as_ref()?.plugin.clone())).unwrap_or_default();
+    if is_zip(path) {
+        let folder = folder(app, &plugin);
+        if folder.is_empty() {
+            return app.ui.say(text("Choose a folder for the captures you download").to_string());
+        }
+        return add(app, ctx, &folder, path);
+    }
+    match crate::dialogs::unicode(path) {
+        Ok(path) if plugin == REVERB => {
+            let _ = app.run("mix.impulse_load", json!({"track": tid.0, "slot": slot, "path": path}));
+        }
+        Ok(path) => {
+            super::plugins::load_preset_file(app, tid, slot, path);
+        }
+        Err(e) => app.ui.say(error_text(&e.to_string())),
+    }
+}

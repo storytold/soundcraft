@@ -312,6 +312,46 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_dir()
 }
 
+/// Whether something is at `path`, a link that leads nowhere too.
+pub(crate) fn is_there(path: &Path) -> Result<bool> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    Ok(path.symlink_metadata().is_ok())
+}
+
+/// The regular file at `path`, open for reading.
+pub(crate) fn open_to_read(path: &Path) -> Result<impl std::io::Read + std::io::Seek + use<>> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    open_regular(path)
+}
+
+/// Makes the folder `path` and lets `fill` put files in it. When something is there already nothing is done, and when
+/// `fill` fails the folder is taken away again.
+pub(crate) fn in_new_folder<T>(path: &Path, fill: impl FnOnce() -> Result<T>) -> Result<T> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    // (it fails when the folder is there, so all that is in it later came from `fill`)
+    std::fs::create_dir(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => EngineError::Io(format!("{}: there already", path.display())),
+        _ => EngineError::Io(format!("{}: {e}", path.display())),
+    })?;
+    fill().inspect_err(|_| {
+        if let Err(e) = std::fs::remove_dir_all(path) {
+            log::warn!("{}: {e}", path.display());
+        }
+    })
+}
+
+/// Writes a file that isn't there yet, and makes the folders it is in.
+pub(crate) fn write_new_file(path: &Path, data: &[u8]) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    if path.symlink_metadata().is_ok() {
+        return Err(EngineError::Io(format!("{}: there already", path.display())));
+    }
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| EngineError::Io(format!("{}: {e}", folder.display())))?;
+    }
+    write_file(&path.to_string_lossy(), data)
+}
+
 /// The regular files directly in `folder`, unsorted; none when the folder does not exist (yet).
 /// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
 /// entries, is an error rather than a shorter list.
