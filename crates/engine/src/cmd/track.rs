@@ -214,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|existing bus name|In N[-M] within 1-8|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), create_bus?: bool (default false)}",
+            "{tracks?, input: none|existing bus name|In N[-M] (N >= 1, M >= N)|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), create_bus?: bool (default false)}",
             has_selection,
             |e, p| route(e, p, true)
         ),
