@@ -4,15 +4,22 @@
 //! the `nam-rs` crate; what is here is what a host has to do around it: levels, and a conversion to the sample rate the
 //! file was recorded at and back, since the network only sounds right at that rate.
 //!
+//! The gear's own knobs stand where they stood when it was recorded. Bass, Mid and Treble shape the sound after it, and
+//! change nothing in the middle.
+//!
 //! The file itself is the plugin's state, so a session holds its amps and plays them without the files.
 
+use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, param_plumbing, toggle};
 use crate::util::{Smoother, frames_in, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 use nam_rs::{Model, NamModel};
 
-static PARAMS: [ParamInfo; 3] = [
+static PARAMS: [ParamInfo; 6] = [
     lin("input", "Input", -24.0, 36.0, 0.0, Unit::Db),
+    lin("bass", "Bass", 0.0, 10.0, 5.0, Unit::None),
+    lin("mid", "Mid", 0.0, 10.0, 5.0, Unit::None),
+    lin("treble", "Treble", 0.0, 10.0, 5.0, Unit::None),
     lin("output", "Output", -36.0, 12.0, 0.0, Unit::Db),
     toggle("match_level", "Match Level", true),
 ];
@@ -37,6 +44,9 @@ const MOST_DB: f32 = 30.0;
 
 /// The most that goes in or comes out.
 const MOST: f32 = 64.0;
+
+/// Samples between two steps of the tone filters after their knobs.
+const TONE_STEP: usize = 16;
 
 /// How many samples go through the amp at a time.
 const CHUNK: usize = 256;
@@ -177,6 +187,7 @@ struct Channel {
     due: f64,
     /// The slow drift that is taken off: some networks give a steady offset.
     offset: f32,
+    tone: [Biquad; 3],
 }
 
 impl Channel {
@@ -188,6 +199,7 @@ impl Channel {
             back: Past::new(rates.map_or(1, |r| len(&r.down, r.ratio))),
             due: 0.0,
             offset: 0.0,
+            tone: std::array::from_fn(|_| Biquad::new(Coeffs::IDENTITY)),
         }
     }
 
@@ -196,6 +208,7 @@ impl Channel {
         self.there.buf.fill(0.0);
         self.back.buf.fill(0.0);
         (self.due, self.offset) = (0.0, 0.0);
+        self.tone.iter_mut().for_each(Biquad::reset);
     }
 
     /// Plays `io` through the network. `room` holds the file's samples of one chunk.
@@ -242,6 +255,8 @@ pub struct CapturedAmp {
     room: Vec<f32>,
     input: Smoother,
     output: Smoother,
+    /// Bass, Mid and Treble.
+    knobs: [Smoother; 3],
     /// What the offset follows the signal by for each sample.
     drift: f32,
 }
@@ -264,15 +279,34 @@ impl CapturedAmp {
             room: Vec::new(),
             input: Smoother::new(1.0),
             output: Smoother::new(1.0),
+            knobs: std::array::from_fn(|_| Smoother::new(5.0)),
             drift: 0.0,
         }
     }
 
     fn update(&mut self) {
         let loudness = self.file.as_ref().and_then(|f| f.0.loudness()).filter(|db| db.is_finite());
-        let matched = if self.p.on(2) { loudness.map_or(0.0, |db| (MATCHED_DB - db).clamp(-MOST_DB, MOST_DB)) } else { 0.0 };
+        let matched = if self.p.on(5) { loudness.map_or(0.0, |db| (MATCHED_DB - db).clamp(-MOST_DB, MOST_DB)) } else { 0.0 };
         self.input.set(db_to_gain(self.p.v(0)));
-        self.output.set(db_to_gain(self.p.v(1) + matched));
+        self.output.set(db_to_gain(self.p.v(4) + matched));
+        for (i, k) in self.knobs.iter_mut().enumerate() {
+            k.set(self.p.v(1 + i));
+        }
+    }
+
+    /// Sets the tone filters from their knobs, which stand flat in the middle.
+    fn set_tone(&mut self) {
+        let [bass, mid, treble] = self.knobs.each_ref().map(|k| k.value() - 5.0);
+        let bands = [
+            (FilterType::LowShelf, 120.0, 0.7, 2.4 * bass),
+            (FilterType::Peak, 650.0, 0.7, 2.0 * mid),
+            (FilterType::HighShelf, 2_200.0, 0.7, 2.4 * treble),
+        ];
+        for c in &mut self.channels {
+            for (f, (kind, hz, q, db)) in c.tone.iter_mut().zip(bands) {
+                f.set(kind, hz, q, db, self.sr);
+            }
+        }
     }
 
     /// Makes a network for each channel. Allocates: never called from `process`.
@@ -297,6 +331,7 @@ impl Plugin for CapturedAmp {
         self.drift = 1.0 - (-std::f32::consts::TAU * 5.0 / self.sr).exp();
         self.input.set_time(20.0, self.sr);
         self.output.set_time(20.0, self.sr);
+        self.knobs.iter_mut().for_each(|k| k.set_time(20.0, self.sr));
         self.rebuild();
         self.update();
         self.reset();
@@ -306,6 +341,8 @@ impl Plugin for CapturedAmp {
         self.channels.iter_mut().for_each(Channel::reset);
         self.input.snap();
         self.output.snap();
+        self.knobs.iter_mut().for_each(Smoother::snap);
+        self.set_tone();
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
@@ -313,6 +350,7 @@ impl Plugin for CapturedAmp {
         self.file = Some(file);
         self.rebuild();
         self.update();
+        self.set_tone();
         true
     }
 
@@ -335,12 +373,18 @@ impl Plugin for CapturedAmp {
                 }
             }
             for n in from..to {
+                if (n - from) % TONE_STEP == 0 && self.knobs.iter().any(Smoother::settling) {
+                    self.knobs.iter_mut().for_each(|k| {
+                        k.advance(TONE_STEP.min(to - n));
+                    });
+                    self.set_tone();
+                }
                 let gain = self.output.next();
                 for (buf, c) in io.iter_mut().zip(&mut self.channels) {
                     let Some(x) = buf.get_mut(n) else { continue };
                     let y = if x.is_finite() { x.clamp(-MOST, MOST) } else { 0.0 };
                     c.offset += (y - c.offset) * self.drift;
-                    *x = (y - c.offset) * gain;
+                    *x = c.tone.iter_mut().fold(y - c.offset, |y, f| f.process_sample(y)) * gain;
                 }
             }
             from = to;
@@ -403,6 +447,26 @@ mod tests {
                 let y = run(&mut amp, &x, block);
                 let worst = (30_000..40_000).map(|n| (y[n] - x[n - late]).abs()).fold(0.0, f32::max);
                 assert!(worst < 0.01, "{session} Hz, file {file} Hz, blocks of {block}: off by {worst}");
+            }
+        }
+    }
+
+    /// Each tone knob turns its own part of the sound up and down.
+    #[test]
+    fn the_tone_knobs_turn_their_part_of_the_sound() {
+        let bands = [("bass", 60.0), ("mid", 650.0), ("treble", 6_000.0)];
+        let level = |knob: &str, value: f32, hz: f32| {
+            let mut amp = amp(&wire(48_000.0, 1.0), 48_000.0);
+            assert!(amp.set_param(knob, value));
+            let x: Vec<f32> = (0..24_000).map(|n| (std::f32::consts::TAU * hz * n as f32 / 48_000.0).sin() * 0.1).collect();
+            run(&mut amp, &x, 512)[12_000..].iter().fold(0.0f32, |m, y| m.max(y.abs()))
+        };
+        for (knob, own) in bands {
+            for (_, hz) in bands {
+                let (down, flat, up) = (level(knob, 0.0, hz), level(knob, 5.0, hz), level(knob, 10.0, hz));
+                assert!((flat - 0.1).abs() < 0.001, "{knob} in the middle at {hz} Hz: {flat}");
+                let range = up / down;
+                assert!(if hz == own { range > 6.0 } else { range < 3.0 }, "{knob} at {hz} Hz: {down} to {up}");
             }
         }
     }
