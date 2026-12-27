@@ -7185,7 +7185,7 @@ fn a_preview_with_no_output_is_heard_nowhere() {
     let mut out = vec![0.0; 4 * 2048];
     audio.fill(&mut out, 4);
     let frames = out.as_chunks::<4>().0;
-    assert!(frames.windows(2).all(|w| w[0][0] - w[1][0] < 0.05 && w[0][1] - w[1][1] < 0.05), "what dies away of it, with no click");
+    assert!(frames.windows(2).all(|w| (w[0][0] - w[1][0]).abs() < 0.05 && (w[0][1] - w[1][1]).abs() < 0.05), "what dies away of it, with no click");
     assert_eq!(frames[2047], [0.0; 4], "then nothing, anywhere");
 }
 
@@ -7202,7 +7202,13 @@ fn a_preview_heard_nowhere_is_heard_as_soon_as_a_path_is_chosen() {
     s.edit.flags.retain(|f| !f.starts_with(soundcraft_mix::AUDITION_PATH_KEY));
     s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
     publish(&mut side, &tx, s);
-    assert_eq!(heard_on_four(&mut audio, 64), [0.0, 0.0, 0.5, 0.25]);
+    let mut out = vec![0.0; 4 * 4096];
+    audio.fill(&mut out, 4);
+    let frames = out.as_chunks::<4>().0;
+    assert!(frames.iter().all(|f| f[0] == 0.0 && f[1] == 0.0), "nothing on 1-2");
+    assert!(frames.windows(2).all(|w| (w[1][2] - w[0][2]).abs() < 0.05 && (w[1][3] - w[0][3]).abs() < 0.05), "it fades in, with no click");
+    assert!(frames[0][2] < 0.05, "{:?}: from silence", frames[0]);
+    assert!((frames[2048][2] - 0.5).abs() < 1e-3 && (frames[2048][3] - 0.25).abs() < 1e-3, "{:?}: at its level", frames[2048]);
 }
 
 #[test]

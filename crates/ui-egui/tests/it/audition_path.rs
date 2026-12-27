@@ -77,6 +77,9 @@ fn a_path_beyond_the_device_is_named_unavailable() {
 fn no_output_is_chosen_set_by_deleting_the_path_and_said_when_previewing() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+    // A path a session file calls "None": those words mean No Output, so it isn't listed.
+    let none = soundcraft_model::OutputPath { name: "None".into(), first_channel: 4, format: soundcraft_model::ChannelFormat::Stereo };
+    app.engine.session_mut().outputs.push(none);
     app.run("window.io_setup", json!({})).unwrap();
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
@@ -93,6 +96,7 @@ fn no_output_is_chosen_set_by_deleting_the_path_and_said_when_previewing() {
     let entries: Vec<String> = h.query_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
     let at = |label: &str| entries.iter().position(|e| e == label);
     assert!(at("No Output").is_some() && at("No Output") < at("Default (Out 1-2)"), "No Output first: {entries:?}");
+    assert_eq!(at("None"), None, "{entries:?}");
     h.get_by_role_and_label(Role::Button, "No Output").click();
     h.run_steps(3);
     let off = |h: &Harness<'_, SoundApp>| soundcraft_mix::audition_off(h.state().engine.session());

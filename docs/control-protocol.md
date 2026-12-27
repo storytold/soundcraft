@@ -255,7 +255,8 @@ at the Workspace window's Volume (and, on the main path, the master faders' leve
 transport. `file.preview_stop {}` ends it, and so do playback, Stop and another preview; it is
 refused while the transport runs. The reply is `{path, sent, audible}`. With the Audition Path set to No Output a
 sent preview is not heard: `audible` is false, `reason` is `audition_path_none` and `message` says where to
-choose a path. Without an audio device, as in
+choose a path (`audible` is about the moment it is sent: one heard nowhere fades in on a path chosen while
+it plays, and one under way keeps its path when No Output is chosen). Without an audio device, as in
 `soundcraft-cli run` and a headless MCP session, `sent` is false and `reason` is
 `no_audio_output`; so it is once the device has stopped, until it is reconnected, and while it has
 stopped asking for audio. The file is read after the reply, so a long one holds nothing up (where

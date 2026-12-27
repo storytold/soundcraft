@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Audition Path",
         [],
         None,
-        "{path?: output path name, \"none\" (or \"no output\") for No Output, or null for the default (the main path; naming it is the same); omitted: read, device_channels?: the device's outputs} — where previews of files play; with No Output they are not heard. Deleting the chosen path sets No Output. Returns path (null: default, \"none\": No Output), resolved (the path named, or the main path by default; null with No Output), its first_channel (0-based; null with No Output) and channels (0 with No Output) and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path (true with No Output: nothing to place, and nothing is heard)",
+        "{path?: output path name, \"none\" (or \"no output\") for No Output, or null for the default (the main path; naming it is the same); omitted: read, device_channels?: the device's outputs} — where previews of files play; with No Output they are not heard. A preview under way keeps its path; one heard nowhere plays on a path chosen while it plays. Deleting the chosen path sets No Output. Returns path (null: default, \"none\": No Output), resolved (the path named, or the main path by default; null with No Output), its first_channel (0-based; null with No Output) and channels (0 with No Output) and, with device_channels, fits: false when the path is beyond the device, and previews then play on the main path (true with No Output: nothing to place, and nothing is heard)",
         always,
         run
     )]
@@ -291,6 +291,12 @@ mod tests {
         let steps = e.undo_history().len();
         set(&mut e, json!("none"));
         assert_eq!(e.undo_history().len(), steps, "No Output already, in another case");
+        // A path stored in another case than the path has is a real change: it's stored as spelt.
+        crate::cmd::path_settings::store(&mut e.session_mut().edit, soundcraft_mix::AUDITION_PATH_KEY, Some("phones"));
+        let steps = e.undo_history().len();
+        set(&mut e, json!("Phones"));
+        assert_eq!((named(&e), e.undo_history().len()), (Some("Phones"), steps + 1));
+        set(&mut e, json!("none"));
         io(&mut e, json!({"action": "rename_output", "name": "None", "new_name": "Cans"}));
         assert!(soundcraft_mix::audition_off(e.session()), "{:?}", named(&e));
         let mut e = loaded();

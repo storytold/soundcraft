@@ -11,7 +11,8 @@
 //!
 //! The callback puts the two sides where the session's Audition Path is ([`PreviewTarget`]). A
 //! preview stays where it began: a new path is taken by the next one, so nothing jumps between
-//! speakers while it plays.
+//! speakers while it plays. One heard nowhere (No Output) has nowhere to jump from: it fades in on
+//! a path chosen while it plays.
 
 use soundcraft_dsp::offline::StreamResampler;
 use soundcraft_mix::{PreviewTarget, itu_stereo_fold};
@@ -293,7 +294,8 @@ pub(crate) struct PreviewOut {
     tails: [Tail; TAILS],
     /// The level reached: it glides to the one asked for.
     gain: f32,
-    /// Where the preview under way plays, taken when it began.
+    /// Where the preview under way plays, taken when it began (or, heard nowhere, when a path was
+    /// chosen).
     target: PreviewTarget,
     /// The preview count ([`PreviewRing::begun`]) `target` was taken for.
     seen: u64,
@@ -332,9 +334,10 @@ impl PreviewOut {
             }
         }
         // A preview heard nowhere (No Output) has nowhere to jump from: it takes a path as soon as
-        // one is chosen.
+        // one is chosen, and fades in there, as it is in the middle of its file.
+        let mut fade_in = false;
         if !fresh && self.target.width == 0 && aim.target.width > 0 {
-            fresh = true;
+            fade_in = true;
             self.target = aim.target;
             for tail in &mut self.tails {
                 tail.here = tail.target == self.target;
@@ -344,6 +347,8 @@ impl PreviewOut {
         if fresh {
             // A new preview starts at its own level, wherever the last one was.
             self.gain = gain;
+        } else if fade_in {
+            self.gain = 0.0;
         }
         if read == end && self.last == [0.0; 2] && self.tails.iter().all(Tail::silent) {
             self.gain = gain;
@@ -726,6 +731,30 @@ mod tests {
         }
         assert_eq!(heard[0], 0.0, "from its start");
         assert!(heard.windows(2).all(|w| w[1] > w[0]), "the ramp whole");
+    }
+
+    /// A preview heard nowhere that is cut while four others still die away on four paths takes no
+    /// tail slot from them: none of them is cut short.
+    #[test]
+    fn a_preview_heard_nowhere_takes_no_tail_slot() {
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let silent = Aim { target: PreviewTarget::SILENT, main_gain: 1.0 };
+        let mut frames = Vec::new();
+        for aim in [0, 2, 4, 6]
+            .map(|first| Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0 })
+            .into_iter()
+            .chain([silent, Aim { target: PreviewTarget::pair(8, 0, 1, false), main_gain: 1.0 }])
+        {
+            let turn = ring.begin(48_000, 0.0);
+            ring.push(turn, &level(64, 0.8), 0);
+            let mut buf = vec![0.0f32; 10 * 32];
+            out.mix(&ring, &mut buf, 10, aim);
+            frames.extend(buf.as_chunks::<10>().0.iter().copied());
+        }
+        for pair in [0, 2, 4, 6] {
+            let side: Vec<f32> = frames.iter().map(|f| f[pair]).collect();
+            assert!(side.windows(2).all(|w| w[0] - w[1] < 0.05), "channel {pair} cut short: {side:?}");
+        }
     }
 
     #[test]
