@@ -10,9 +10,8 @@ first-order ambisonics all have four.
 The shared pre-fader renderer returns audio in the format of the track's strip, which is the
 track's own layout but for that one kind of track. Commit gives the new audio track that format
 and checks the returned channel count and frame count before adding the source or hiding the
-original track. Formats wider than the
-renderer’s 16-channel limit are rejected before rendering. The fixed two-second tail uses
-checked arithmetic; overflowing ranges or requests beyond the renderer’s sample limit return
+original track. The renderer carries every declared format, up to 7th-order Ambisonics with 64
+channels. The fixed two-second tail uses checked arithmetic; overflowing ranges or requests beyond the renderer’s sample limit return
 an error. A command committing several tracks rolls back all of them if any selected track
 fails.
 
@@ -43,9 +42,8 @@ The mixer reads pan in steps of 64 samples, so a moved pan curve matches the mix
 within such a step. A moved curve is cut at the start and the end of the timeline and keeps its value
 there. The curves of a VCA Master belong to all of its members and are not moved.
 
-The regression fixtures use distinct bipolar signals on each channel across all 30 declared
-formats within the 16-channel limit, with an insert applied before committing. The four higher
-ambisonic orders are rejected without replacing the source track. Additional cases check
+The regression fixtures use distinct bipolar signals on each channel across all
+declared formats, with an insert applied before committing. Additional cases check
 bus/send routing, undo/redo, session save/reopen and float WAV export, including its output
 speaker mask.
 

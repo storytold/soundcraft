@@ -48,7 +48,7 @@ fn assert_audio_eq(actual: &[Vec<f32>], expected: &[Vec<f32>]) {
 
 #[test]
 fn commit_keeps_every_renderable_exact_format_and_processed_channel_order() {
-    for format in ChannelFormat::ALL.into_iter().filter(|format| format.channels() <= soundcraft_mix::MAX_CHANNELS) {
+    for format in ChannelFormat::ALL {
         let (mut e, track, signal) = fixture(format);
         let committed = commit(&mut e, track);
         assert_eq!(e.session().track(committed).unwrap().format, format, "{}", format.label());
@@ -143,20 +143,6 @@ fn oversized_or_overflowing_commit_rolls_back_all_selected_tracks() {
         assert!(Arc::ptr_eq(&before, &e.session_arc()), "no hidden track, truncated source or partially committed first track");
         assert_eq!(e.is_dirty(), dirty);
         assert!(!e.can_undo(), "failed commit must not add an undo step");
-    }
-}
-
-#[test]
-fn commit_rejects_formats_wider_than_the_renderer_without_replacing_tracks() {
-    for format in ChannelFormat::ALL.into_iter().filter(|format| format.channels() > soundcraft_mix::MAX_CHANNELS) {
-        let (mut e, track, _) = fixture(format);
-        let before = e.session_arc();
-        let result = e.execute("track.commit", &json!({"tracks": [track.0]}));
-        assert!(result.unwrap_err().to_string().contains("at most 16 channels"));
-        assert!(Arc::ptr_eq(&before, &e.session_arc()));
-        assert!(!e.session().track(track).unwrap().inactive);
-        assert!(!e.session().track(track).unwrap().hidden);
-        assert!(!e.can_undo());
     }
 }
 

@@ -4014,6 +4014,28 @@ fn surround_upmix_and_downmix_between_layouts() {
 }
 
 #[test]
+fn every_channel_of_a_higher_order_ambisonics_track_reaches_its_bus() {
+    for order in 1..=7 {
+        let format = ChannelFormat::Ambisonics(order);
+        let (mut s, t) = multichannel_session(format, ChannelFormat::Stereo, 2000);
+        let (direct, sent) = (s.add_bus("Direct", format), s.add_bus("Sent", format));
+        let mixer = &mut s.track_mut(t).unwrap().mixer;
+        mixer.output = Route::Bus(direct);
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(sent));
+        send.level_db = 0.0;
+        mixer.sends[0] = Some(send);
+        for bus in [direct, sent] {
+            let out = render_bus(&s, bus, Range::new(0, 2000), 512);
+            assert_eq!(out.len(), format.channels());
+            for (c, ch) in out.iter().enumerate() {
+                let want = 0.1 * (c + 1) as f32 + (100 % 7) as f32 * 1e-3;
+                assert!((ch[100] - want).abs() < 1e-5, "order {order}, channel {}: {} is not {want}", c + 1, ch[100]);
+            }
+        }
+    }
+}
+
+#[test]
 fn apply_matrix_span_matches_the_plain_per_sample_sum() {
     let src: Vec<Vec<f32>> = (0..3).map(|c| (0..300).map(|i| ((i * 7 + c * 13) % 23) as f32 * 0.037 - 0.4).collect()).collect();
     let short = vec![src[0].clone(), src[1][..150].to_vec(), src[2].clone()];
@@ -4021,7 +4043,7 @@ fn apply_matrix_span_matches_the_plain_per_sample_sum() {
         vec![vec![(0, 0, 0.7)], vec![(0, 0, 0.7), (1, 1, -0.3)], vec![(0, 0, 0.6), (1, 0, 0.45), (1, 1, 1.0)]];
     layouts.push(vec![(0, 0, 0.5), (1, 0, 0.25), (2, 0, 0.125), (2, 1, 0.9)]);
     for taps in &layouts {
-        let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
+        let mut m = pan::Matrix::SILENT;
         for &(s, d, g) in taps {
             m[s][d] = g;
         }

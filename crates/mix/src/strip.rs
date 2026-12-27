@@ -3,7 +3,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
-use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
+use super::pan::{Matrix, PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
 use super::routing::active_vca;
@@ -886,7 +886,7 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
             identity_matrix(ns)
         } else if ns == 1 && nd == 2 {
             // A mono bus feeds both sides of a stereo aux.
-            let mut m = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
+            let mut m = Matrix::SILENT;
             m[0][0] = 1.0;
             m[0][1] = 1.0;
             m
