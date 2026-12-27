@@ -132,15 +132,18 @@ impl PreviewRing {
         c.turn
     }
 
-    /// Audio thread: the cut and how many previews were begun, read together; `None` while a
-    /// preview is being begun, for the few instructions that takes, after a few tries.
-    fn cut_and_count(&self) -> Option<(usize, u64)> {
+    /// Audio thread: the cut, the end of what was written and how many previews were begun, read
+    /// together; `None` while a preview is being begun, for the few instructions that takes, after
+    /// a few tries. A worker writes a new preview only after it was begun, so an end that holds
+    /// any of it comes with its count.
+    fn cut_end_and_count(&self) -> Option<(usize, usize, u64)> {
         for _ in 0..8 {
             let count = self.begun.load(Ordering::SeqCst);
             if count.is_multiple_of(2) {
                 let cut = self.cut.load(Ordering::SeqCst);
+                let end = self.write.load(Ordering::SeqCst);
                 if self.begun.load(Ordering::SeqCst) == count {
-                    return Some((cut, count / 2));
+                    return Some((cut, end, count / 2));
                 }
             }
             std::hint::spin_loop();
@@ -340,12 +343,13 @@ impl PreviewOut {
     /// in this buffer, else where it began. Leaves the buffer alone when there is none.
     pub(crate) fn mix(&mut self, ring: &PreviewRing, out: &mut [f32], channels: usize, aim: Aim) {
         let mut read = ring.read.load(Ordering::Relaxed);
-        // The cut and the count of the same preview. While one is being begun (it holds the lock the
-        // workers write under, so nothing of it is written yet) the one under way plays on, and the
-        // next buffer takes the new one.
-        let snapshot = ring.cut_and_count();
-        // The cut before the end: the end read after it is never behind it.
-        let end = ring.write.load(Ordering::Acquire);
+        // The cut, the end and the count of the same preview. While one is being begun, nothing of
+        // the ring is played this buffer: the one under way is being ended, so it breaks off and
+        // dies away where it played, and the next buffer takes the new one at its cut.
+        let (snapshot, end) = match ring.cut_end_and_count() {
+            Some((cut, end, begun)) => (Some((cut, begun)), end),
+            None => (None, read),
+        };
         let mut fresh = false;
         // (also where all that was written had been played: the last frame still sounds then)
         if let Some((cut, begun)) = snapshot
@@ -851,20 +855,32 @@ mod tests {
         assert!((after[2047] - 0.8).abs() < 1e-3, "{}: it gets there", after[2047]);
     }
 
-    /// A preview begun while the callback reads: until its cut has moved the callback keeps to the
-    /// one under way and its path, and none of the old one is put on the new one's path.
+    /// A preview begun while the callback reads: until its cut has moved, nothing of the ring is
+    /// played, on either path. The one under way, being ended, dies away where it played; a stopped
+    /// one doesn't come back; and the next buffer takes the new one on its own path.
     #[test]
-    fn a_preview_being_begun_never_pairs_its_path_with_the_old_ones_audio() {
+    fn a_preview_being_begun_plays_nothing_of_the_ring_on_either_path() {
         let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
+        // An old preview not heard yet: the callback stands at its cut.
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &level(4096, 0.8), 0);
-        // The old preview hasn't been heard yet: the callback stands at its cut.
         ring.begin_halfway();
         let mut buf = vec![0.0f32; 4 * 64];
         out.mix(&ring, &mut buf, 4, phones);
-        assert!(buf.chunks(4).all(|f| f[2] == 0.0 && f[3] == 0.0), "{:?}: the old preview on the new path", &buf[..8]);
-        assert!(buf.chunks(4).all(|f| f[0] == 0.8 && f[1] == 0.8), "{:?}: it plays on where it is", &buf[..8]);
+        assert!(buf.iter().all(|x| *x == 0.0), "{:?}: the old preview heard while being ended", &buf[..8]);
+        // One heard, then stopped, then another begun: what was heard dies away where it played.
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &level(4096, 0.8), 0);
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, Aim::FRONT);
+        ring.stop();
+        ring.begin_halfway();
+        let mut buf = vec![0.0f32; 4 * 64];
+        out.mix(&ring, &mut buf, 4, phones);
+        let side: Vec<f32> = buf.chunks(4).map(|f| f[0]).collect();
+        assert!(side[0] < 0.8 && side.windows(2).all(|w| w[1] <= w[0]), "{side:?}: the stopped one came back");
+        assert!(buf.chunks(4).all(|f| f[2] == 0.0 && f[3] == 0.0), "nothing on the new path");
     }
 
     #[test]

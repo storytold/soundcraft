@@ -24,7 +24,8 @@ fn run(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.audition_path";
     if let Some(asked) = p.get("path") {
         // Naming the main path when the setting already names it explicitly (as a session file may)
-        // changes nothing that plays.
+        // changes nothing that plays. Default (null) does take such a setting off, and a stale one
+        // naming a path no longer there: that is how either goes away.
         let mut main_named = false;
         let path = match asked {
             Value::Null => None,

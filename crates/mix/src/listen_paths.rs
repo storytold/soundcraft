@@ -58,7 +58,8 @@ pub fn audition_path(s: &Session) -> Option<(usize, &OutputPath)> {
     if audition_off(s) {
         return None;
     }
-    path_setting(s, AUDITION_PATH_KEY).and_then(|name| output_path_named(s, name))
+    // An empty value, as a session file may hold, names no path, also one without a name.
+    path_setting(s, AUDITION_PATH_KEY).filter(|name| !name.trim().is_empty()).and_then(|name| output_path_named(s, name))
 }
 
 /// Where a stereo preview plays: from device channel `first` on, each of `width` channels takes
@@ -254,6 +255,10 @@ mod tests {
                 }
             }
         }
+        // An empty value names no path, also the one without a name.
+        let mut s = session(&odd);
+        name(&mut s, "");
+        assert_eq!(audition_path(&s), None);
         // A name with '=' in it is found whole.
         let mut s = session(&odd);
         name(&mut s, "a=b");
