@@ -117,7 +117,10 @@ impl SoundApp {
         self.autosaved_rev = self.engine.revision;
         // (a plan kept from a Stop that couldn't read a take is autosaved even with nothing else)
         if !self.engine.is_dirty() && self.take_plan.is_none() {
-            self.release_autosave(false);
+            // (an import Redo can bring back may have its autosave's copy as all that is left of it)
+            if !self.engine.plays_unsaved_original() {
+                self.release_autosave(false);
+            }
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
