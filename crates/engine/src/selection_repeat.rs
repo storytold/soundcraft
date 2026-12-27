@@ -182,7 +182,6 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence, first: i64) -> Result<()
             || n.start.checked_add(n.length).is_none()
             || n.pitch > 127
             || !(1..=127).contains(&n.velocity)
-            || n.release_velocity > 127
             || n.channel > 15
     }) || sequence.ctrls.iter().any(|c| {
         c.tick < first

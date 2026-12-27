@@ -107,7 +107,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
     if field(ui, text("Velocity"), DragValue::new(&mut velocity).speed(0.5).range(1..=127)) {
         run(app, cid, "midi.notes_velocity", json!({"add": velocity - i64::from(n.velocity)}));
     }
-    let mut release = n.release_velocity;
+    let mut release = soundcraft_midi::release_velocity(&n);
     if field(ui, text("Release Velocity"), DragValue::new(&mut release).speed(0.5).range(0..=127)) {
         run(app, cid, "midi.notes_set", json!({"release_velocity": release}));
     }

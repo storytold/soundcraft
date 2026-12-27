@@ -23,6 +23,7 @@ pub(super) fn pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, to
     match tool {
         MidiEditorTool::Split => split(app, ui, g, cid, resp),
         MidiEditorTool::Join => join(app, ui, g, cid, resp),
+        MidiEditorTool::Mute => mute(app, ui, g, cid, resp),
         MidiEditorTool::Velocity => velocity(app, ui, g, cid, resp),
         MidiEditorTool::Chord => super::chords::pointer(app, ui, g, cid, resp),
         _ => return false,
@@ -56,6 +57,18 @@ fn next_of(notes: &[soundcraft_midi::Note], i: usize) -> Option<usize> {
     let n = notes.get(i)?;
     let after = |(j, m): &(usize, &soundcraft_midi::Note)| *j != i && (m.pitch, m.channel) == (n.pitch, n.channel) && (m.start, *j) > (n.start, i);
     notes.iter().enumerate().filter(after).min_by_key(|(j, m)| (m.start, *j)).map(|(j, _)| j)
+}
+
+fn mute(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &egui::Response) {
+    if resp.hover_pos().is_some_and(|p| g.hit(p).is_some()) {
+        ui.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let Some((i, _)) = resp.interact_pointer_pos().filter(|_| resp.clicked()).and_then(|p| g.hit(p)) else { return };
+    let on = with_selection(app, i);
+    // The note clicked says which way all of them go.
+    let muted = g.sequence.notes.get(i).is_some_and(|n| !soundcraft_midi::is_muted(n));
+    let done = app.run("midi.notes_mute", json!({"clip": cid.0, "indices": on, "muted": muted}));
+    say_error(app, done);
 }
 
 fn join(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &egui::Response) {

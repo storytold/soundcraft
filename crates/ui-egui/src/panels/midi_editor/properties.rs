@@ -38,7 +38,7 @@ pub(super) fn open(app: &mut SoundApp, g: &Roll<'_>) {
         start,
         pitch: n.pitch,
         velocity: n.velocity,
-        release_velocity: n.release_velocity,
+        release_velocity: soundcraft_midi::release_velocity(n),
         length: n.length,
         channel: n.channel.saturating_add(1),
     };

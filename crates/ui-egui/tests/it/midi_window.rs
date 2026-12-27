@@ -357,3 +357,20 @@ fn select_all_takes_the_notes_of_every_clip_shown() {
     };
     assert_eq!(s.edit.selected_clips.iter().map(|id| first(*id)).collect::<Vec<_>>(), [61, 56, 56]);
 }
+
+#[test]
+fn the_mute_tool_and_its_key_mute_notes_and_let_them_play_again() {
+    let (mut h, clip) = harness();
+    let muted = |h: &Harness<'_, SoundApp>| sequence(h, clip).0.iter().map(soundcraft_midi::is_muted).collect::<Vec<_>>();
+    tool(&mut h, "mute");
+    let at = on_note(&h, 64, 2100.0);
+    click(&mut h, at);
+    assert_eq!(muted(&h), [false, false, true, false]);
+    click(&mut h, at);
+    assert_eq!(muted(&h), [false; 4]);
+    h.state_mut().midi.selected = vec![0, 1];
+    h.hover_at(at);
+    h.key_press_modifiers(Modifiers::SHIFT, egui::Key::M);
+    h.run_steps(3);
+    assert_eq!((muted(&h), h.state().midi.selected.clone()), (vec![true, true, false, false], vec![0, 1]));
+}

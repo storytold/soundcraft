@@ -175,7 +175,8 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                     event.tick = event.tick.saturating_add(base);
                     seq.sysex.push(event);
                 }
-                for n in sequence.notes.iter().filter(|n| n.start.saturating_add(base) < clip_end) {
+                // Nor is a muted note.
+                for n in sequence.notes.iter().filter(|n| n.start.saturating_add(base) < clip_end && !soundcraft_midi::is_muted(n)) {
                     let mut n = *n;
                     n.start = n.start.saturating_add(base);
                     n.length = n.length.min(clip_end - n.start).max(1);

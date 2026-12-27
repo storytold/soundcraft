@@ -186,7 +186,7 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
                 .or(start_add.map(|_| end.saturating_sub(start)))
                 .unwrap_or(n.length),
             velocity: new_velocity.map_or(n.velocity, |x| x.clamp(1, 127) as u8),
-            release_velocity: release.map_or(n.release_velocity, |x| x as u8),
+            release_velocity: release.map_or(n.release_velocity, |x| x as u8 | (n.release_velocity & 0x80)),
             channel: channel.map_or(n.channel, |x| x as u8),
         };
         changed += usize::from(new != *n);

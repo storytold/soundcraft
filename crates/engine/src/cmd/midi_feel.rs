@@ -5,7 +5,7 @@ use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::feel::{GROOVE_STEPS, GROOVES, Groove, Humanize, humanize};
 use soundcraft_midi::harmony::{Key, SCALES};
-use soundcraft_midi::{Note, Sequence};
+use soundcraft_midi::{Note, Sequence, is_muted, set_muted};
 use soundcraft_model::{ClipContent, ClipId, Session};
 use soundcraft_time::TICKS_PER_QUARTER;
 
@@ -34,6 +34,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{clip, pitches: [0-127], start_ticks, length_ticks, velocity?: 100} → {indices}",
             always,
             chord_add
+        ),
+        cmd!(
+            "midi.notes_mute",
+            "Mute Notes",
+            [],
+            None,
+            "{clip, indices: [n], muted?: bool (default: mute them, or let them play when all are muted)} — a muted note stays in its place but isn't played, bounced or exported → {indices, changed, muted}",
+            always,
+            notes_mute
         ),
         cmd!(
             "midi.notes_humanize",
@@ -174,6 +183,15 @@ fn to_scale(e: &mut Engine, p: &Value) -> Result<Value> {
     let scale = scale.ok_or_else(|| bad(ID, "choose a scale first"))?;
     let key = Key { root: root_param(p, ID)?.unwrap_or_else(|| midi_editor_root(e.session())), scale };
     Ok(change(e, id, seq, &on, |notes| notes.iter_mut().for_each(|n| n.pitch = key.snap(n.pitch, 0))))
+}
+
+fn notes_mute(e: &mut Engine, p: &Value) -> Result<Value> {
+    let (id, seq, on) = named(e, p, "midi.notes_mute")?;
+    let all_muted = seq.notes.iter().zip(&on).filter(|(_, on)| **on).all(|(n, _)| is_muted(n));
+    let muted = p.get("muted").and_then(Value::as_bool).unwrap_or(!all_muted);
+    let mut reply = change(e, id, seq, &on, |notes| notes.iter_mut().for_each(|n| set_muted(n, muted)));
+    reply["muted"] = json!(muted);
+    Ok(reply)
 }
 
 fn chord_add(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -342,6 +360,28 @@ mod tests {
         e.execute("midi.editor_scale", &json!({"scale": "none"})).unwrap();
         assert_eq!(midi_editor_held_key(e.session()), None);
         assert!(e.execute("midi.editor_scale", &json!({"scale": "polka"})).is_err());
+    }
+
+    #[test]
+    fn a_muted_note_stays_muted_through_edits_and_is_left_out_of_an_export() {
+        let (mut e, clip) = clip(&[(60, 0), (64, 480)]);
+        let p = json!({"clip": clip, "indices": [0]});
+        assert_eq!(e.execute("midi.notes_mute", &p).unwrap()["muted"], true);
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "ticks": 960})).unwrap();
+        e.execute("midi.notes_set", &json!({"clip": clip, "indices": [1], "release_velocity": 9})).unwrap();
+        let n = notes(&e, clip)[1];
+        assert_eq!((n.pitch, is_muted(&n), soundcraft_midi::release_velocity(&n)), (60, true, 9));
+        let file = soundcraft_midi::read_smf(&crate::io::export_midi(&e, None).unwrap()).unwrap();
+        let out: Vec<u8> = file.tracks.iter().flat_map(|t| t.sequence.notes.iter().map(|n| n.pitch)).collect();
+        assert_eq!(out, [64]);
+        assert_eq!(e.execute("midi.notes_mute", &json!({"clip": clip, "indices": [1]})).unwrap()["muted"], false);
+        assert!(notes(&e, clip).iter().all(|n| !is_muted(n)));
+        // Saved and read back.
+        e.execute("midi.notes_mute", &json!({"clip": clip, "indices": [0, 1]})).unwrap();
+        let text = serde_json::to_string(e.session()).unwrap();
+        let back: Session = serde_json::from_str(&text).unwrap();
+        let ClipContent::Midi { sequence } = &back.find_clip(ClipId(clip)).unwrap().1.content else { panic!("a MIDI clip") };
+        assert!(sequence.notes.iter().all(is_muted));
     }
 
     #[test]

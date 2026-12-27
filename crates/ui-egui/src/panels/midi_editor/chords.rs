@@ -75,7 +75,7 @@ fn look(app: &mut SoundApp, g: &Roll<'_>, tempo: &TempoMap, base: i64) {
         bars.push(BarSpan { start: start - base, end: end - base, beat: tempo.meter_at_tick(start).ticks_per_beat() });
         bar = bar.saturating_add(1);
     }
-    let mut notes: Vec<Note> = g.sequence.notes.iter().filter(|n| n.start < g.len_ticks).copied().collect();
+    let mut notes: Vec<Note> = g.sequence.notes.iter().filter(|n| n.start < g.len_ticks && !soundcraft_midi::is_muted(n)).copied().collect();
     notes.sort_by_key(|n| n.start);
     let chords = chords_in(&notes, &bars);
     app.midi.chords = Found { of: Some(print), chords };

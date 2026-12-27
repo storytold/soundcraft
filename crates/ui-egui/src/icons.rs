@@ -209,6 +209,10 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x, y), p(r, x + 0.54, y + 0.16)), 1.0, c);
             }
         }
+        "mute" => {
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.12, 0.36), p(r, 0.88, 0.64)), 1.0, s, egui::StrokeKind::Inside);
+            painter.line_segment([p(r, 0.24, 0.84), p(r, 0.76, 0.16)], s);
+        }
         "velocity" => {
             for (x, top) in [(0.24, 0.6), (0.5, 0.36), (0.76, 0.16)] {
                 painter.line_segment([p(r, x, 0.86), p(r, x, top)], Stroke::new(s.width * 1.8, c));

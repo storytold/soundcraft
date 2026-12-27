@@ -1204,6 +1204,7 @@ fn tool_icon_and_name(tool: MidiEditorTool) -> (&'static str, &'static str) {
         MidiEditorTool::Erase => ("eraser", crate::localization::text("Erase")),
         MidiEditorTool::Split => ("scissors", crate::localization::text("Split: click a note where it is to be cut")),
         MidiEditorTool::Join => ("glue", crate::localization::text("Join: click a note to join it with the next one of its pitch")),
+        MidiEditorTool::Mute => ("mute", crate::localization::text("Mute: click a note to mute it or let it play again")),
         MidiEditorTool::Chord => ("chord", crate::localization::text("Chord: click to add the chord chosen at the left")),
         MidiEditorTool::Velocity => ("velocity", crate::localization::text("Velocity: drag a note up or down")),
     }
@@ -1650,7 +1651,14 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
             }
         }
         let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
-        g.draw_note(painter, g.note_rect(st, ln, p), fill, Color32::BLACK);
+        // A muted note is an empty outline, struck through.
+        let muted = soundcraft_midi::is_muted(n);
+        let edge = if sel { Color32::WHITE } else { base.gamma_multiply(0.75) };
+        let (fill, edge) = if muted { (fill.gamma_multiply(if sel { 0.35 } else { 0.12 }), edge) } else { (fill, Color32::BLACK) };
+        g.draw_note(painter, g.note_rect(st, ln, p), fill, edge);
+        if muted {
+            painter.line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, edge));
+        }
         if names
             && g.drums.is_none()
             && let Ok(pitch) = u8::try_from(p)
@@ -2220,7 +2228,13 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
-        let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
+        let col = if app.midi.selected.contains(&i) {
+            Color32::WHITE
+        } else if soundcraft_midi::is_muted(n) {
+            base.gamma_multiply(0.35)
+        } else {
+            base
+        };
         lane.line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         lane.circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }

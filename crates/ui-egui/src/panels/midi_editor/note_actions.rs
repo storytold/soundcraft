@@ -33,6 +33,8 @@ enum Action {
     SplitOnGrid,
     Join,
     FixOverlaps,
+    /// Mute the selected notes, or let them play again.
+    Mute,
     Velocity(u8),
     VelocityPercent(i64),
     /// From one velocity on the earliest selected note to another on the latest.
@@ -106,6 +108,7 @@ fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: Action) {
         Action::SplitOnGrid => ("midi.notes_split", json!({"clip": clip, "indices": indices, "grid_ticks": g.grid_ticks})),
         Action::Join => ("midi.notes_join", json!({"clip": clip, "indices": indices})),
         Action::FixOverlaps => ("midi.notes_fix_overlaps", json!({"clip": clip, "indices": indices})),
+        Action::Mute => ("midi.notes_mute", json!({"clip": clip, "indices": indices})),
         Action::Velocity(v) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "velocity": v})),
         Action::VelocityPercent(p) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "velocity_percent": p})),
         Action::VelocityRamp(from, to) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "velocity_ramp": [from, to]})),
@@ -210,7 +213,10 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
             press(i, egui::Key::Plus, plain) || press(i, egui::Key::Equals, plain),
         )
     });
-    let action = if start_earlier {
+    let mute = ui.input(|i| press(i, egui::Key::M, |m| m.shift && !m.command && !m.ctrl && !m.alt));
+    let action = if mute {
+        Action::Mute
+    } else if start_earlier {
         Action::MoveStart(-g.grid_ticks)
     } else if start_later {
         Action::MoveStart(g.grid_ticks)
@@ -288,6 +294,7 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
         item(ui, selected, crate::localization::text("Split on Grid"), "", Action::SplitOnGrid);
         item(ui, selected, crate::localization::text("Join Notes"), "edit.heal", Action::Join);
         item(ui, selected, crate::localization::text("Fix Overlaps"), "", Action::FixOverlaps);
+        item(ui, selected, crate::localization::text("Mute or Unmute Notes (Shift+M)"), "", Action::Mute);
         ui.separator();
         ui.menu_button(crate::localization::text("Time Range"), |ui| {
             let here = Action::Range(RangeAction::Start(paste_tick(g, at.x)));

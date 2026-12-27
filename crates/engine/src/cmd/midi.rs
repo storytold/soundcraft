@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             audition
         ),
-        cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase|split|join|velocity|chord} (without tool: the current one)", always, editor_tool),
+        cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase|split|join|velocity|chord|mute} (without tool: the current one)", always, editor_tool),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|drums|step_grid|fretboard} (without view: the current one)", always, editor_view),
         cmd!(noundo "midi.editor_note_names", "Show Note Names in the MIDI Editor", [], None, "{value?: bool} (toggles when omitted) — the pitch name on each note that has room for it → {value}", always, editor_note_names),
         cmd!(
@@ -157,10 +157,12 @@ pub enum MidiEditorTool {
     Velocity,
     /// Add a chord with a click in empty space.
     Chord,
+    /// Mute the note clicked, or let it play again.
+    Mute,
 }
 
 impl MidiEditorTool {
-    pub const ALL: [MidiEditorTool; 7] = [
+    pub const ALL: [MidiEditorTool; 8] = [
         MidiEditorTool::Select,
         MidiEditorTool::Draw,
         MidiEditorTool::Erase,
@@ -168,6 +170,7 @@ impl MidiEditorTool {
         MidiEditorTool::Join,
         MidiEditorTool::Velocity,
         MidiEditorTool::Chord,
+        MidiEditorTool::Mute,
     ];
 
     /// The id `midi.editor_tool` takes and returns.
@@ -180,6 +183,7 @@ impl MidiEditorTool {
             MidiEditorTool::Join => "join",
             MidiEditorTool::Velocity => "velocity",
             MidiEditorTool::Chord => "chord",
+            MidiEditorTool::Mute => "mute",
         }
     }
 
@@ -231,16 +235,17 @@ fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"tool": MidiEditorTool::current(e.session()).id()}));
     }
     let Some(id) = str_param(p, "tool") else {
-        return Err(bad("midi.editor_tool", "tool must be a string: select, draw, erase, split, join, velocity or chord"));
+        return Err(bad("midi.editor_tool", "tool must be a string: select, draw, erase, split, join, velocity, chord or mute"));
     };
     let tool = MidiEditorTool::from_id(id)
-        .ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw, erase, split, join, velocity or chord"))?;
+        .ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw, erase, split, join, velocity, chord or mute"))?;
     if !tool.works_in(MidiEditorView::current(e.session())) {
         let name = match tool {
             MidiEditorTool::Split => "Split",
             MidiEditorTool::Join => "Join",
             MidiEditorTool::Velocity => "Velocity",
             MidiEditorTool::Chord => "Chord",
+            MidiEditorTool::Mute => "Mute",
             _ => "Erase",
         };
         return Err(bad("midi.editor_tool", format!("the {name} tool does nothing in the Fretboard view: use Select or Draw there")));
@@ -1120,7 +1125,10 @@ fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
             Some((_, last)) if last.channel == n.channel && last.pitch == n.pitch && i128::from(n.start) <= end_of(last) => {
                 if end > end_of(last) {
                     last.length = i64::try_from(end - i128::from(last.start)).map_err(|_| bad(CMD, "the joined note would be too long"))?;
+                    // Muted or not as the earliest one is.
+                    let muted = soundcraft_midi::is_muted(last);
                     last.release_velocity = n.release_velocity;
+                    soundcraft_midi::set_muted(last, muted);
                 }
             }
             _ => joined.push((i, n)),

@@ -154,7 +154,7 @@ pub(crate) fn schedule_notes(
             }
             for n0 in &sequence.notes {
                 // Only the note-on is left out: a drum muted while it sounds still ends.
-                if pass == 2 && silent >> n0.pitch.min(127) & 1 == 1 {
+                if pass == 2 && (silent >> n0.pitch.min(127) & 1 == 1 || soundcraft_midi::is_muted(n0)) {
                     continue;
                 }
                 let mut n = *n0;
