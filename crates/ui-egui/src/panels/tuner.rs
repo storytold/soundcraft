@@ -74,6 +74,10 @@ impl Tuner {
             self.heard = now;
         } else if now - self.heard > KEEP {
             self.readings.clear();
+            // What comes after a pause isn't heard together with what came before it.
+            if new.is_empty() {
+                self.sound.clear();
+            }
         }
     }
 
@@ -88,6 +92,10 @@ impl Tuner {
 
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_tuner;
+    if open {
+        // Here and not in the window, which draws nothing while it is collapsed.
+        listen(app, ctx.input(|i| i.time));
+    }
     super::windows::win(ctx, &mut open, "Tuner", vec2(320.0, 250.0), |ui| body(app, ui));
     app.ui.show_tuner = open;
     if !open {
@@ -96,8 +104,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn body(app: &mut SoundApp, ui: &mut Ui) {
-    let now = ui.input(|i| i.time);
+fn listen(app: &mut SoundApp, now: f64) {
     if let Some(r) = &app.recorder {
         let channel = app.ui.tuner_input.min(r.channels.saturating_sub(1));
         // Another channel, or an input opened anew: nothing heard before belongs to it.
@@ -110,8 +117,10 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     } else {
         app.tuner = Tuner::default();
     }
-    ui.ctx().request_repaint_after_secs(EVERY as f32);
+}
 
+fn body(app: &mut SoundApp, ui: &mut Ui) {
+    ui.ctx().request_repaint_after_secs(EVERY as f32);
     let a4 = if app.ui.tuner_a4.is_finite() { app.ui.tuner_a4.clamp(400.0, 480.0) } else { 440.0 };
     let reading = app.tuner.reading(a4);
     let (r, said) = ui.allocate_exact_size(vec2(ui.available_width().max(280.0), 190.0), Sense::hover());
@@ -294,6 +303,7 @@ mod tests {
         h.state_mut().ui.tuner_a4 = 440.0;
         h.run_steps(15);
         assert!(h.query_by_label("Play one note").is_some());
+        assert!(h.state().tuner.sound.is_empty(), "what comes next isn't heard together with that");
         h.state_mut().ui.tuner_input = 0;
         hear(&mut h, 110.0);
         assert!(h.query_by_label("Play one note").is_some());
@@ -315,6 +325,23 @@ mod tests {
         (h.state_mut().recorder, h.state_mut().recorder_failed) = (None, true);
         h.step();
         assert!(h.query_by_label("No audio input").is_some());
+    }
+
+    /// The input opened again (a reconnected device) while the window is rolled up is the tuner's too.
+    #[test]
+    fn closes_the_input_that_opened_while_it_was_collapsed() {
+        let mut h = window();
+        let id = egui::Id::unique("Tuner").with("collapsing");
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(&h.ctx, id, true);
+        state.set_open(false);
+        state.store(&h.ctx);
+        h.run_steps(10);
+        assert!(h.query_by_label("Play one note").is_none(), "collapsed");
+        h.state_mut().recorder = Some(Recorder::detached("Guitar", RATE, 2));
+        h.run_steps(2);
+        h.state_mut().run("window.tuner", serde_json::json!({})).unwrap();
+        h.step();
+        assert!(h.state().recorder.is_none());
     }
 
     #[test]
