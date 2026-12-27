@@ -604,7 +604,7 @@ impl MixEngine {
     /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
     /// The meter has room for every main format, so a later format change allocates nothing.
     pub fn measure_loudness(&mut self, on: bool) {
-        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_CHANNELS));
+        self.loudness = on.then(|| soundcraft_dsp::meter::LoudnessMeter::new(self.sample_rate, MAX_MAIN_CHANNELS));
         self.weigh_loudness();
         self.main_loudness = Loudness::default();
     }
@@ -622,7 +622,7 @@ impl MixEngine {
     fn weigh_loudness(&mut self) {
         let Some(m) = &mut self.loudness else { return };
         let speakers = self.main_fmt.speakers();
-        for c in 0..MAX_CHANNELS {
+        for c in 0..MAX_MAIN_CHANNELS {
             m.set_channel_weight(c, speakers.get(c).map_or(1.0, |sp| loudness_weight(*sp)));
         }
     }

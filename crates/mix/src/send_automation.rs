@@ -247,6 +247,12 @@ pub(super) fn apply_gated(
             }
             *out += acc;
         }
+        for c in matrix.straight() {
+            let (Some(from), Some(to)) = (src.get(c), dst.get_mut(c)) else { break };
+            if let (Some(from), Some(to)) = (from.get(i), to.get_mut(i)) {
+                *to += from * gain;
+            }
+        }
     }
 }
 
@@ -320,5 +326,17 @@ mod tests {
         let mut destination = vec![vec![0.0; 25]];
         apply_gated(&[vec![0.25; 25]], 0..25, &mut destination, &matrix, 1.0, clock, reader);
         assert_eq!(destination[0], (0..25).map(|frame| if (10..20).contains(&frame) { 0.0 } else { 0.25 }).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_gate_reaches_the_channels_past_the_panned_ones() {
+        let t = track(&[(0, 0.0), (10, 1.0)], true);
+        let clock = Clock::new(0, 0);
+        let reader = Reader::for_send(&t, AutoParam::SendMute, 0, 0).unwrap();
+        let mut out = vec![vec![0.0; 20]; 25];
+        apply_gated(&vec![vec![0.25; 20]; 25], 0..20, &mut out, &crate::pan::identity_matrix(25), 1.0, clock, reader);
+        for (c, channel) in out.iter().enumerate() {
+            assert!(channel[..10].iter().all(|x| *x == 0.25) && channel[10..].iter().all(|x| *x == 0.0), "channel {}: {channel:?}", c + 1);
+        }
     }
 }

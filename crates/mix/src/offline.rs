@@ -389,10 +389,13 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
 /// wide for a main mix.
 fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
     let mut solo = s.clone();
-    // Multichannel tracks render into a main mix of their own format (straight through).
+    // Multichannel tracks render straight through: into a main mix of their own format, or a bus of it when they
+    // are wider than a main mix.
     let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
-    solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: fmt }];
-    let bus = (fmt.channels() > MAX_MAIN_CHANNELS).then(|| {
+    let wide = fmt.channels() > MAX_MAIN_CHANNELS;
+    let main = if wide { ChannelFormat::Stereo } else { fmt };
+    solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: main }];
+    let bus = wide.then(|| {
         // Nothing else plays, so the session's own busses are silent.
         solo.busses.clear();
         solo.add_bus("Out", fmt)

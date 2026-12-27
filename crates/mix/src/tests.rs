@@ -4035,6 +4035,38 @@ fn every_channel_of_a_higher_order_ambisonics_track_reaches_its_bus() {
     }
 }
 
+/// Through a bus into an aux, out of a named output path, and into another order: the channels both ends have go
+/// straight through, and no others appear.
+#[test]
+fn higher_order_ambisonics_keeps_its_channels_through_an_aux_an_output_path_and_another_order() {
+    let level = |c: usize| 0.1 * (c + 1) as f32 + (100 % 7) as f32 * 1e-3;
+    for (from, to) in [(4, 4), (7, 7), (4, 7), (7, 4)] {
+        let (from, to) = (ChannelFormat::Ambisonics(from), ChannelFormat::Ambisonics(to));
+        let (mut s, t) = multichannel_session(from, ChannelFormat::Stereo, 2000);
+        s.outputs.push(soundcraft_model::OutputPath { name: "Dome".into(), first_channel: 2, format: to });
+        let (sent, back) = (s.add_bus("Sent", from), s.add_bus("Back", to));
+        s.track_mut(t).unwrap().mixer.output = Route::Bus(sent);
+        for output in [Route::Bus(back), Route::Hardware("Dome".into())] {
+            let aux = s.add_track(TrackKind::Aux, from, None);
+            let mixer = &mut s.track_mut(aux).unwrap().mixer;
+            mixer.input = Route::Bus(sent);
+            mixer.output = output;
+        }
+        let bus = render_bus(&s, back, Range::new(0, 2000), 512);
+        let mut mix = MixEngine::new(48_000.0, 512);
+        mix.set_hardware_channels(2 + to.channels());
+        mix.render(&s, 0, 512, &mut vec![vec![0.0f32; 512]; 2]);
+        let path = mix.hardware_output().get(2..).unwrap();
+        for (what, out) in [("bus", &bus[..]), ("output path", path)] {
+            assert_eq!(out.len(), to.channels());
+            for (c, ch) in out.iter().enumerate() {
+                let want = if c < from.channels() { level(c) } else { 0.0 };
+                assert!((ch[100] - want).abs() < 1e-5, "{from:?} to {to:?}, {what}, channel {}: {} is not {want}", c + 1, ch[100]);
+            }
+        }
+    }
+}
+
 #[test]
 fn apply_matrix_span_matches_the_plain_per_sample_sum() {
     let src: Vec<Vec<f32>> = (0..3).map(|c| (0..300).map(|i| ((i * 7 + c * 13) % 23) as f32 * 0.037 - 0.4).collect()).collect();
