@@ -1557,31 +1557,44 @@ impl MixEngine {
         strip.lfe.settle(blk.frames);
     }
 
-    /// Routes that wait but have no history yet take the strip's own recent audio from its delay
-    /// lines, which the path plan keeps feeding: an output newly routed or moved to another
-    /// destination, and every route when the plan takes over from the strip delay lines. Without it
-    /// they would play their first frames early and again when the delay is over, or stay silent
-    /// for as long. A send that is new in a live edit has no earlier contribution and waits.
+    /// Routes that wait and lack history take the strip's own recent audio from its delay lines,
+    /// which the path plan keeps feeding: an output newly routed or moved to another destination,
+    /// every route when the plan takes over from the strip delay lines, and a route that kept only
+    /// part of its history (a ring that came over from a smaller plan, or a delay that grew). The
+    /// strip's audio goes in before what the route holds. Without it they would play their first
+    /// frames early and again when the delay is over, or stay silent for as long. A send that is
+    /// new in a live edit has no earlier contribution and waits. What the strip cannot give stays
+    /// silent.
     fn prime_cold_edges(&mut self, t: &Track, strip: &mut Strip, blk: Block, plan: &mut PreparedPathPdc) {
         let channels = strip.buf.len();
         if channels == 0 || strip.align.bufs.len() != channels {
+            // No history to take. The output's gap stays silent.
+            if let Some(edge) = plan.edge(t.id, 0)
+                && plan.cold_delay(edge).is_some()
+            {
+                plan.leave_gap(edge);
+            }
             return;
         }
         let src_fmt = strip_format(t, channels);
         let clock = blk.clock(strip.send_post_age);
-        if let Some(edge) = plan.edge(t.id, 0) {
+        if let Some(edge) = plan.edge(t.id, 0)
+            && let Some(missing) = Self::missing_history(strip, plan, edge, false)
+        {
             let dst_fmt = plan.format(edge);
             let spec = PanSpec { stereo: pan_pair(t, channels, clock.at(0)), surround: t.mixer.surround.as_ref() };
             let front = front_feed(t, channels, dst_fmt);
-            self.prime_edge(strip, plan, edge, Feed { pre_fader: false, src_fmt, dst_fmt, gain: 1.0, front }, &spec);
-        }
-        if !self.path_entering {
-            return;
+            self.prime_edge(strip, plan, edge, Feed { pre_fader: false, src_fmt, dst_fmt, gain: 1.0, front }, &spec, missing);
         }
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
             let Some(edge) = plan.edge(t.id, i + 1) else { continue };
             if snd.mute || (strip.muted && !snd.pre_fader) {
+                continue;
+            }
+            let Some(missing) = Self::missing_history(strip, plan, edge, snd.pre_fader) else { continue };
+            // A send with no history at all is new, unless the plan has just taken over.
+            if missing.have == 0 && !self.path_entering {
                 continue;
             }
             let (gain, _) =
@@ -1590,17 +1603,27 @@ impl MixEngine {
             let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
             let spec = PanSpec { stereo, surround };
             let feed = Feed { pre_fader: snd.pre_fader, src_fmt, dst_fmt: plan.format(edge), gain, front: false };
-            self.prime_edge(strip, plan, edge, feed, &spec);
+            self.prime_edge(strip, plan, edge, feed, &spec, missing);
         }
     }
 
-    fn prime_edge(&self, strip: &mut Strip, plan: &mut PreparedPathPdc, edge: usize, feed: Feed, spec: &PanSpec<'_>) {
+    /// What the strip's delay line can add to a route's history, if anything. A route whose delay
+    /// is longer than the line holds keeps a gap, and plays it silent.
+    fn missing_history(strip: &Strip, plan: &mut PreparedPathPdc, edge: usize, pre_fader: bool) -> Option<Missing> {
+        let (have, wanted) = plan.cold_delay(edge)?;
+        let held = (if pre_fader { &strip.align_pre } else { &strip.align }).held();
+        if held < wanted {
+            plan.leave_gap(edge);
+        }
+        let frames = wanted.min(held).saturating_sub(have);
+        (frames > 0).then_some(Missing { have, frames })
+    }
+
+    fn prime_edge(&self, strip: &mut Strip, plan: &mut PreparedPathPdc, edge: usize, feed: Feed, spec: &PanSpec<'_>, missing: Missing) {
         let Feed { pre_fader, src_fmt, dst_fmt, gain, front } = feed;
-        let Some(wanted) = plan.cold_delay(edge) else { return };
         let line = if pre_fader { &strip.align_pre } else { &strip.align };
         let channels = line.bufs.len();
-        let total = wanted.min(line.held());
-        if total == 0 || channels == 0 || channels != strip.buf.len() || gain <= 0.0 {
+        if channels == 0 || channels != strip.buf.len() || gain <= 0.0 {
             return;
         }
         if strip.outbuf.len() != channels {
@@ -1612,14 +1635,15 @@ impl MixEngine {
             Some(split) => split.rest,
             None => build_matrix(src_fmt, channels, dst_fmt, dst_fmt.channels(), spec, self.pan_law),
         };
-        let mut back = total;
-        while back > 0 {
-            let frames = back.min(self.max_block);
-            line.read_back(&mut strip.outbuf, back, frames);
+        // The newest missing frames go in first, each block before the last.
+        let mut done = 0;
+        while done < missing.frames {
+            let frames = (missing.frames - done).min(self.max_block);
+            line.read_back(&mut strip.outbuf, missing.have + done + frames, frames);
             let dst = plan.scratch(edge, frames, front);
             apply_matrix_span(&strip.outbuf, 0..frames, dst, &m, gain);
             plan.prime(edge, frames);
-            back -= frames;
+            done += frames;
         }
     }
 
@@ -1909,6 +1933,14 @@ struct Feed {
     dst_fmt: ChannelFormat,
     gain: f32,
     front: bool,
+}
+
+/// The history a route lacks that a strip's delay line can give: the frames the route holds, and how
+/// many older ones to add before them.
+#[derive(Clone, Copy)]
+struct Missing {
+    have: usize,
+    frames: usize,
 }
 
 /// Without surround pan, a mono or stereo output feeds only L/R of a speaker layout: the rest stays zero.

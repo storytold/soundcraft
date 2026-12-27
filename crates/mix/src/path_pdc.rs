@@ -161,6 +161,27 @@ impl Ring {
             self.discard_input = false;
         }
     }
+    /// Take the first `frames` of `src` in as the oldest history, before what the ring already
+    /// holds. Only what fits below the capacity is kept, the newest of it.
+    fn prepend(&mut self, src: &[Vec<f32>], frames: usize) {
+        let capacity = self.capacity;
+        let kept = frames.min(capacity - 1 - self.valid);
+        let width = capacity.min(Self::PAGE);
+        // Oldest held frame; the new ones end right before it.
+        let oldest = (self.next + capacity - self.valid) & (capacity - 1);
+        let mut write = (oldest + capacity - kept) & (capacity - 1);
+        let mut at = frames - kept;
+        while at < frames {
+            let w = write % Self::PAGE;
+            let n = (frames - at).min(width - w);
+            for (ch, input) in self.pages[write / Self::PAGE].chunks_exact_mut(width).zip(src) {
+                ch[w..w + n].copy_from_slice(&input[at..at + n]);
+            }
+            at += n;
+            write = (write + n) & (capacity - 1);
+        }
+        self.valid += kept;
+    }
     fn reset(&mut self) {
         // Invalidate history in constant time, but offline/explicit transport resets need real
         // zero preroll, not the edit-safe warm-up pass.
@@ -487,21 +508,31 @@ impl PreparedPathPdc {
         }
     }
 
-    /// How much history a route that waits and has none yet can take from the strip's own delay
-    /// lines: the edge's delay, within what the ring keeps. `None` for an edge that has history
-    /// (or none to read), and for one whose input was dropped on purpose.
-    pub(crate) fn cold_delay(&self, edge: usize) -> Option<usize> {
+    /// What a route that waits is short of: the history its ring holds and the history its delay
+    /// asks for, within what the ring keeps. A route with none yet, or with part of it (a ring that
+    /// came over from a smaller plan, or a delay that grew), can take the rest from the strip's own
+    /// delay lines. `None` for an edge that has all it needs (or no delay), and for one whose input
+    /// was dropped on purpose.
+    pub(crate) fn cold_delay(&self, edge: usize) -> Option<(usize, usize)> {
         let e = &self.edges[edge];
-        (e.ring.valid == 0 && !e.ring.discard_input && e.delay > 0).then(|| e.delay.min(e.ring.capacity - 1))
+        let wanted = e.delay.min(e.ring.capacity - 1);
+        (!e.ring.discard_input && e.ring.valid < wanted).then_some((e.ring.valid, wanted))
+    }
+    /// A route whose history the strip cannot fully give has frames that nothing can fill. They
+    /// stay silent: playing the incoming frames meanwhile would play them again when the delay is
+    /// over.
+    pub(crate) fn leave_gap(&mut self, edge: usize) {
+        self.edges[edge].warm_output = false;
     }
     pub(crate) fn format(&self, edge: usize) -> ChannelFormat {
         self.edges[edge].key.format
     }
-    /// Take the first `frames` of the edge's scratch as the oldest history it holds.
+    /// Take the first `frames` of the edge's scratch as the oldest history it holds, before what
+    /// it has.
     pub(crate) fn prime(&mut self, edge: usize, frames: usize) {
         let e = &mut self.edges[edge];
         let channels = if e.ring.front_only { 2 } else { e.key.format.channels() };
-        e.ring.store(&self.scratch[..channels], 0..frames);
+        e.ring.prepend(&self.scratch[..channels], frames);
     }
 
     pub(crate) fn bus(&self, id: BusId) -> Option<usize> {
@@ -713,6 +744,26 @@ mod tests {
         let (missing, actual) = heard[0].split_at(delay - retained);
         assert!(missing.iter().all(|&x| x == 0.));
         assert_eq!(actual, &input[input.len() - retained..]);
+    }
+
+    #[test]
+    fn older_history_goes_in_before_what_the_ring_holds_across_pages_and_wraps() {
+        for (capacity, held, older) in [(8, 3, 4), (8, 3, 9), (2048, 1500, 400), (4096, 2047, 353), (4096, 1000, 3000)] {
+            // The newest `held` frames of a signal that has run on and wrapped the ring.
+            let signal: Vec<f32> = (1..=capacity * 2 + 77).map(|i| i as f32).collect();
+            let mut ring = Ring::new(1, capacity);
+            let mut sink = vec![vec![0.; signal.len()]];
+            ring.add(0, std::slice::from_ref(&signal), &mut sink, 0..signal.len(), false);
+            ring.valid = held;
+            let end = signal.len();
+            let take = older.min(capacity - 1 - held);
+            ring.prepend(&[signal[end - held - older..end - held].to_vec()], older);
+            assert_eq!(ring.valid, held + take);
+            let delay = held + take;
+            let mut out = vec![vec![0.; delay]];
+            ring.add(delay, &[vec![0.; delay]], &mut out, 0..delay, false);
+            assert_eq!(out[0], signal[end - delay..]);
+        }
     }
 
     #[test]

@@ -750,3 +750,101 @@ fn moving_playback_between_folders_and_main_keeps_every_sample() {
     let wrong = misplaced_after_edits(s, &signal, &[(768, &route(Route::Bus(a))), (1536, &route(Route::Bus(b))), (2304, &route(Route::Main))]);
     assert!(wrong.is_empty(), "{} misplaced samples, starting at {:?}", wrong.len(), wrong.first());
 }
+
+/// A late track whose inserts all ask for 10 ms, and a reference with a changing signal that
+/// plays for `frames`, as long as the delay is.
+fn very_late_session(frames: usize) -> (Session, TrackId, Vec<f32>) {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let late = click(&mut s, "Late", SourceId(902), 0);
+    for slot in &mut s.track_mut(late).unwrap().mixer.inserts {
+        *slot = Some(lookahead(10.0));
+    }
+    let reference = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Reference"));
+    let signal: Vec<f32> = (0..frames).map(|i| 0.125 + (i % 509) as f32 / 4096.).collect();
+    let buffer = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.; frames], signal.clone()] };
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(buffer)));
+    let clip = s.new_clip_id();
+    s.track_mut(reference).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "Reference", SourceId(903), 0, 0, frames as i64));
+    (s, reference, signal)
+}
+
+/// A newly routed output that waits longer than a strip's delay line holds plays what the line has
+/// when the delay is over, and nothing before that: not its first frames now and again later.
+#[test]
+fn a_newly_routed_output_that_waits_longer_than_the_strip_line_holds_does_not_replay() {
+    const EDIT: usize = 8192;
+    let (mut s, reference, signal) = very_late_session(16_384);
+    s.track_mut(reference).unwrap().mixer.output = Route::None;
+    let mut mix = MixEngine::new(48_000., 64);
+    mix.set_path_pdc_controlled();
+    mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+    let mut out = vec![vec![0.; 64]; 2];
+    let mut delay = 0;
+    let mut wrong = Vec::new();
+    for pos in (0..16_384).step_by(64) {
+        if pos == EDIT {
+            s.track_mut(reference).unwrap().mixer.output = Route::Main;
+            mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+            mix.warm_path_pdc_on_edit();
+        }
+        mix.render(&s, pos as i64, 64, &mut out);
+        if pos < EDIT {
+            continue;
+        }
+        delay = mix.latency;
+        assert!(delay > 4096 && delay < 16_384, "{delay}");
+        // The line holds 4,096 frames: the rest of the wait is silent.
+        let silent = EDIT + delay - 4096;
+        for (i, x) in out[1].iter().enumerate() {
+            let n = pos + i;
+            let expected = if n < silent { 0. } else { signal[n - delay] };
+            if (x - expected).abs() > 1e-5 {
+                wrong.push(n);
+            }
+        }
+    }
+    assert!(delay > 0);
+    assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
+}
+
+/// An output that keeps the history of a smaller plan while its delay grows beyond it takes the
+/// missing frames from the strip's delay line, and plays every sample.
+#[test]
+fn an_unchanged_output_whose_delay_outgrows_its_kept_history_plays_every_sample() {
+    let (mut s, _, signal) = late_and_changing_reference();
+    let late = s.tracks[0].id;
+    // 1,027 stereo edges put the uniform history just below the 4,096-frame boundary. Nothing
+    // here is a return, so no output has history beyond it.
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    for _ in 0..128 {
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        for slot in &mut s.track_mut(id).unwrap().mixer.sends[..7] {
+            let mut send = SendSlot::new(Route::Bus(unused));
+            send.mute = true;
+            *slot = Some(send);
+        }
+    }
+    let mut mix = MixEngine::new(48_000., 64);
+    let mut out = vec![vec![0.; 64]; 2];
+    let mut wrong = Vec::new();
+    for pos in (0..FRAMES).step_by(64) {
+        if pos == 3072 {
+            // The plan doubles its room and the delay asks 353 frames more than the ring kept.
+            s.tracks.pop();
+            for slot in &mut s.track_mut(late).unwrap().mixer.inserts[..5] {
+                *slot = Some(lookahead(10.));
+            }
+        }
+        mix.render(&s, pos as i64, 64, &mut out);
+        let delay = if pos < 3072 { 240 } else { 2400 };
+        assert_eq!(mix.latency, delay);
+        for (i, x) in out[1].iter().enumerate() {
+            let expected = (pos + i).checked_sub(delay).map_or(0., |at| signal[at]);
+            if !x.is_finite() || (x - expected).abs() >= 1e-5 {
+                wrong.push(pos + i);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
+}
