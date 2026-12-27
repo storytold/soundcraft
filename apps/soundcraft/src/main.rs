@@ -166,7 +166,8 @@ impl eframe::App for App {
         let app_name = os_window::name_for(os_window::identity());
         let document = (self.0.engine.session().name.as_str(), self.0.engine.is_dirty());
         let title = if self.0.native_menu_bar {
-            let section = if self.0.ui.window == soundcraft_ui_egui::MainWindow::Edit { "Edit" } else { "Mix" };
+            // With Mix in its own window, the main window shows Edit whatever `ui.window` holds.
+            let section = if self.0.ui.window == soundcraft_ui_egui::MainWindow::Edit || self.0.ui.mix_separate { "Edit" } else { "Mix" };
             soundcraft_ui_egui::os_title_with_section(app_name, Some(document), section)
         } else {
             soundcraft_ui_egui::os_title(app_name, Some(document.0))
@@ -197,7 +198,15 @@ impl eframe::App for App {
         #[cfg(windows)]
         watch(self.4.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        #[cfg(target_os = "macos")]
+        let mix_separate = self.0.ui.mix_separate;
         self.0.guarded(|app| app.ui(ui));
+        // The system menu bar syncs in `logic`, before this pass: ask for another pass when the
+        // Mix window was opened or closed here, so the menu's tick follows at once.
+        #[cfg(target_os = "macos")]
+        if self.0.ui.mix_separate != mix_separate {
+            ui.ctx().request_repaint();
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.4 {
             menu.after_ui(&mut self.0);
