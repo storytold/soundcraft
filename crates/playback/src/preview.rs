@@ -294,15 +294,18 @@ impl PreviewOut {
         let end = ring.write.load(Ordering::Acquire);
         // The count after the cut: one that moved with it is never missed.
         let begun = ring.begun.load(Ordering::Acquire);
+        let mut fresh = false;
         // (also where all that was written had been played: the last frame still sounds then)
         if !before(cut, read) {
             read = cut;
             self.release();
-        }
-        let fresh = begun != self.seen;
-        if fresh {
-            self.seen = begun;
-            self.target = aim.target;
+            // A new preview is taken where its cut is passed, never before: what is left of the
+            // last one before the cut plays where that one began.
+            if begun != self.seen {
+                fresh = true;
+                self.seen = begun;
+                self.target = aim.target;
+            }
         }
         let gain = f32::from_bits(ring.gain.load(Ordering::Relaxed)) * if self.target.main { aim.main_gain } else { 1.0 };
         if fresh {
@@ -341,8 +344,12 @@ impl PreviewOut {
         ring.read.store(read, Ordering::Release);
     }
 
-    /// The preview breaks off here: its last frame dies away where it played.
+    /// The preview breaks off here: its last frame dies away where it played. Nothing new breaks
+    /// off when nothing played since: what dies away stays where it is.
     fn release(&mut self) {
+        if self.last == [0.0; 2] {
+            return;
+        }
         for (tail, last) in self.tail.iter_mut().zip(&mut self.last) {
             *tail += std::mem::take(last);
         }
@@ -538,6 +545,28 @@ mod tests {
         let mut session = vec![1.5f32; 64];
         out.mix(&ring, &mut session, 2, Aim::FRONT);
         assert!(session.iter().all(|x| *x == 1.5), "untouched without a preview");
+    }
+
+    /// The next preview's file is opened on a thread of its own, so the callback usually passes
+    /// its cut before any of it is written.
+    #[test]
+    fn a_replaced_preview_dies_away_where_it_played_while_the_next_one_is_still_opening() {
+        let phones = Aim { target: PreviewTarget { left: 2, right: 3, main: false }, main_gain: 1.0 };
+        let (ring, mut out) = (PreviewRing::with_frames(4096), PreviewOut::default());
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &level(4096, 0.8), 0);
+        out.mix(&ring, &mut vec![0.0; 4 * 256], 4, Aim::FRONT);
+        let next = ring.begin(48_000, 0.0);
+        let mut buf = vec![0.0f32; 4 * 256];
+        out.mix(&ring, &mut buf, 4, phones);
+        let frames = buf.as_chunks::<4>().0;
+        assert!(frames[0][0] > 0.7 && frames[0][2] == 0.0, "{:?}: the tail stays on 1-2", frames[0]);
+        assert!(frames.windows(2).all(|w| (w[0][0] - w[1][0]).abs() < 0.05), "no click");
+        ring.push(next, &level(512, 0.5), 0);
+        let mut buf = vec![0.0f32; 4 * 512];
+        out.mix(&ring, &mut buf, 4, Aim::FRONT);
+        let last = buf.as_chunks::<4>().0[511];
+        assert_eq!(last, [0.0, 0.0, 0.5, 0.5], "the next one plays where it began, on 3-4");
     }
 
     #[test]
