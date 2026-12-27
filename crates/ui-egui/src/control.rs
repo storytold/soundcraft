@@ -616,7 +616,11 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
         |id: &str, label: &str| filter.as_deref().is_none_or(|f| id.to_ascii_lowercase().contains(f) || label.to_ascii_lowercase().contains(f));
     if let Some(arr) = list.as_array_mut() {
         for (id, label, path, sc) in crate::menus::UI_COMMANDS.iter().filter(|c| matches(c.0, c.1)) {
-            let params = crate::plugin_windows::params_doc(id).or_else(|| crate::look::params_doc(id)).unwrap_or("{}");
+            let params = if *id == "ui.mono_listen" {
+                "{value?: bool}"
+            } else {
+                crate::plugin_windows::params_doc(id).or_else(|| crate::look::params_doc(id)).unwrap_or("{}")
+            };
             arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": params}));
         }
     }
