@@ -2799,7 +2799,9 @@ fn soloing_a_deep_folder_keeps_its_descendant_audible() {
 #[test]
 fn soloing_the_vca_of_a_folder_keeps_the_tracks_in_it_audible() {
     let (mut s, child) = session_with_dc(0.5, 4800);
-    add_dc_track(&mut s, 0.5, 4800);
+    // Muted, so that only the folder's track can make the sound the render is checked for.
+    let other = add_dc_track(&mut s, 0.5, 4800);
+    s.track_mut(other).unwrap().mixer.mute = true;
     let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Folder"));
     let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("VCA"));
     s.track_mut(child).unwrap().folder = Some(folder);
@@ -2809,4 +2811,9 @@ fn soloing_the_vca_of_a_folder_keeps_the_tracks_in_it_audible() {
     assert_eq!(shaded(&s), [false, true, false, false], "child, other, folder, VCA");
     let out = render_range(&s, Range::new(0, 4800), 512);
     assert!(out[0][2000].abs() > 0.1, "the folder's track should sound");
+
+    // With the folder's track muted, nothing else sounds: the sound above is its own.
+    s.track_mut(child).unwrap().mixer.mute = true;
+    let muted = render_range(&s, Range::new(0, 4800), 512);
+    assert!(muted[0][2000].abs() < 1e-6, "only the folder's track sounds");
 }
