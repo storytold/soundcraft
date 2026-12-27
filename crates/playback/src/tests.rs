@@ -7039,11 +7039,17 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
 
 /// A stopped audio thread on `outputs`, a tone held in the preview ring for it: left 0.5, right 0.25.
 fn previewing(outputs: &[(&str, u16, soundcraft_model::ChannelFormat)]) -> (Arc<Shared>, AudioState, Sender<Cmd>, soundcraft_model::Session) {
-    let mut s = soundcraft_model::Session::default();
-    s.outputs = outputs
-        .iter()
-        .map(|(name, first_channel, format)| soundcraft_model::OutputPath { name: (*name).into(), first_channel: *first_channel, format: *format })
-        .collect();
+    let s = soundcraft_model::Session {
+        outputs: outputs
+            .iter()
+            .map(|(name, first_channel, format)| soundcraft_model::OutputPath {
+                name: (*name).into(),
+                first_channel: *first_channel,
+                format: *format,
+            })
+            .collect(),
+        ..Default::default()
+    };
     let shared = Shared::new();
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
@@ -7055,8 +7061,7 @@ fn previewing(outputs: &[(&str, u16, soundcraft_model::ChannelFormat)]) -> (Arc<
 fn heard_on_four(audio: &mut AudioState, frames: usize) -> [f32; 4] {
     let mut out = vec![0.0; 4 * frames];
     audio.fill(&mut out, 4);
-    let last = out.as_chunks::<4>().0.last().copied().unwrap_or_default();
-    last
+    out.as_chunks::<4>().0.last().copied().unwrap_or_default()
 }
 
 #[test]
