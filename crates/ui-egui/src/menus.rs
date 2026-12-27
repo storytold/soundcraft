@@ -319,6 +319,12 @@ pub fn tree() -> Vec<MenuNode> {
     for line in ["Clip > Audio Editor...", "Clip > Spectral Editor...", "Clip > Unmix to Tracks..."] {
         insert_path(&mut roots, line);
     }
+    // On top, where the menu shows them without being scrolled.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
+        let own = clip.children.len().saturating_sub(3);
+        clip.children.rotate_left(own);
+    }
     insert_path(&mut roots, "Window > MIDI Editor Window");
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
