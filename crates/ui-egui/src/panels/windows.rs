@@ -1646,6 +1646,37 @@ mod active_plugin_tests {
 mod audio_health_tests {
     use super::*;
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn open_audio_health_refreshes_when_media_catalog_is_enabled() {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let id = engine.session().sources[0].id;
+        engine.session_mut().pool.remove(id);
+        engine.session_mut().sources[0].media_identity =
+            Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.run("window.audio_health", json!({"value": true})).unwrap();
+        let ctx = egui::Context::default();
+        let message = |app: &mut SoundApp| {
+            ctx.run_ui(egui::RawInput::default(), |ui| audio_health(app, ui.ctx())).textures_delta.clear();
+            app.audio_health_report.as_ref().unwrap().as_ref().unwrap()["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|issue| issue["code"] == "unavailable_audio")
+                .unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+        app.run("media.configure", json!({"enabled": true, "folders": []})).unwrap();
+        let enabled = message(&mut app);
+        assert!(!enabled.contains("Enable Media Catalog") && enabled.contains("Scan Media Folders"), "{enabled}");
+        app.run("media.configure", json!({"enabled": false, "folders": []})).unwrap();
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+    }
+
     #[test]
     fn window_command_renders_report_and_close_clears_snapshot() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());

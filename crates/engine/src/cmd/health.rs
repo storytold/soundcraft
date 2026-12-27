@@ -17,13 +17,17 @@ struct ClipContext<'a> {
     playlist: &'a soundcraft_model::Playlist,
     active: bool,
     session_sample_rate: u32,
+    catalog_enabled: bool,
 }
 
-fn unavailable_audio_advice(metadata: Option<&soundcraft_model::Source>, session_rate: u32, desktop: bool) -> &'static str {
+fn unavailable_audio_advice(metadata: Option<&soundcraft_model::Source>, session_rate: u32, desktop: bool, catalog_enabled: bool) -> &'static str {
     match metadata {
         None => "Audio is not loaded; this clip will be silent. Reimport the audio and replace this clip.",
+        Some(src) if desktop && src.media_identity.is_some() && !catalog_enabled => {
+            "Audio is not loaded; this clip will be silent. In Preferences, turn on Enable Media Catalog, add the recording folder to Media Folders and apply. Reconnect its drive if needed, then use Scan Media Folders in the Clips panel."
+        }
         Some(src) if desktop && src.media_identity.is_some() => {
-            "Audio is not loaded; this clip will be silent. Reconnect the drive if needed and use Scan Media Folders in the Clips panel, or restore the original file and reopen the session."
+            "Audio is not loaded; this clip will be silent. Check that the recording folder is listed under Media Folders in Preferences, reconnect its drive if needed, then use Scan Media Folders in the Clips panel."
         }
         Some(src) if desktop && session_rate > 0 && src.sample_rate == session_rate && src.frames > 0 && src.channels > 0 => {
             "Audio is not loaded; this clip will be silent. Use Relink Audio in Session Audio Health, or restore the original file and reopen the session."
@@ -52,7 +56,7 @@ fn check_audio_clip(
         add("missing_source", "Source metadata is missing. Reimport the audio and replace this clip.");
     }
     let Some(audio) = audio else {
-        let message = unavailable_audio_advice(metadata, ctx.session_sample_rate, cfg!(any(unix, windows)));
+        let message = unavailable_audio_advice(metadata, ctx.session_sample_rate, cfg!(any(unix, windows)), ctx.catalog_enabled);
         add("unavailable_audio", message);
         return;
     };
@@ -85,6 +89,10 @@ fn check_audio_clip(
 }
 
 fn report(e: &mut Engine, _: &Value) -> Result<Value> {
+    #[cfg(any(unix, windows))]
+    let catalog_enabled = e.media_catalog.enabled;
+    #[cfg(not(any(unix, windows)))]
+    let catalog_enabled = false;
     let s = e.session();
     let sources: BTreeMap<_, _> = s.sources.iter().map(|source| (source.id, source)).collect();
     let mut issues = Vec::new();
@@ -96,7 +104,7 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
     for track in &s.tracks {
         for (index, playlist) in track.playlists.iter().enumerate() {
             let active = index == track.active_playlist;
-            let ctx = ClipContext { track, playlist, active, session_sample_rate: s.sample_rate.hz() };
+            let ctx = ClipContext { track, playlist, active, session_sample_rate: s.sample_rate.hz(), catalog_enabled };
             for clip in &playlist.clips {
                 let ClipContent::Audio { source, offset } = clip.content else { continue };
                 clips += 1;
@@ -169,18 +177,34 @@ mod tests {
         let ordinary = advice(&mut e);
         assert_eq!(ordinary.contains("Relink Audio"), cfg!(any(unix, windows)), "{ordinary}");
         assert!(ordinary.contains("reopen the session"), "{ordinary}");
-        let web_advice = |e: &Engine| unavailable_audio_advice(e.session().sources.first(), e.session().sample_rate.hz(), false);
-        let web = web_advice(&e);
-        assert!(!web.contains("Relink Audio") && web.contains("reopen the session"), "{web}");
+        let web_advice =
+            |e: &Engine, catalog_enabled| unavailable_audio_advice(e.session().sources.first(), e.session().sample_rate.hz(), false, catalog_enabled);
+        let web = web_advice(&e, false);
+        assert!(!web.contains("Relink Audio") && web.contains("reopen the session") && web.contains("reimport"), "{web}");
 
         e.session_mut().sources[0].media_identity =
             Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
         let managed = advice(&mut e);
         assert!(!managed.contains("Relink Audio"), "{managed}");
-        assert_eq!(managed.contains("Scan Media Folders"), cfg!(any(unix, windows)), "{managed}");
-        assert!(managed.contains("reopen the session"), "{managed}");
-        let web = web_advice(&e);
-        assert!(!web.contains("Relink Audio") && !web.contains("Scan Media Folders") && web.contains("reopen the session"), "{web}");
+        #[cfg(any(unix, windows))]
+        {
+            assert!(!e.media_catalog.enabled);
+            assert!(managed.contains("Enable Media Catalog") && managed.contains("add the recording folder"), "{managed}");
+            assert!(managed.contains("Scan Media Folders") && !managed.contains("reopen the session"), "{managed}");
+            e.execute("media.configure", &json!({"enabled": true, "folders": []})).unwrap();
+            let enabled = advice(&mut e);
+            assert!(enabled.contains("recording folder is listed") && enabled.contains("Scan Media Folders"), "{enabled}");
+            assert!(!enabled.contains("Enable Media Catalog") && !enabled.contains("Relink Audio"), "{enabled}");
+        }
+        #[cfg(not(any(unix, windows)))]
+        assert!(managed.contains("reopen the session") && !managed.contains("Scan Media Folders"), "{managed}");
+        // Even a managed source with a catalog-capable host setting must not
+        // advertise the native commands when the desktop capability is absent.
+        for catalog_enabled in [false, true] {
+            let web = web_advice(&e, catalog_enabled);
+            assert!(!web.contains("Relink Audio") && !web.contains("Scan Media Folders") && !web.contains("Enable Media Catalog"), "{web}");
+            assert!(web.contains("reopen the session") && web.contains("reimport"), "{web}");
+        }
 
         e.session_mut().sources[0].media_identity = None;
         e.session_mut().sources[0].frames = 0;
