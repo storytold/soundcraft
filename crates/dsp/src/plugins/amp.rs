@@ -56,6 +56,8 @@ static VOICES: [Voice; 3] = [
 const LOWS_HZ: f32 = 220.0;
 /// The high-pass between two stages.
 const COUPLING_HZ: f32 = 35.0;
+/// Below what a guitar plays, so that only the offset goes.
+const BLOCKING_HZ: f32 = 12.0;
 /// The low-pass after each stage.
 const STAGE_TOP_HZ: f32 = 9_000.0;
 
@@ -206,6 +208,8 @@ struct Channel {
     top: [f32; STAGES],
     tone: [Biquad; 3],
     presence: Biquad,
+    /// The offset the last clip gives a lopsided wave.
+    offset: f32,
     cabinets: [[Biquad; 6]; 2],
 }
 
@@ -220,6 +224,7 @@ impl Channel {
             top: [0.0; STAGES],
             tone: std::array::from_fn(|_| Biquad::new(Coeffs::IDENTITY)),
             presence: Biquad::new(Coeffs::IDENTITY),
+            offset: 0.0,
             cabinets: [cabinet(&OPEN), cabinet(&CLOSED)],
         }
     }
@@ -227,7 +232,7 @@ impl Channel {
     fn reset(&mut self) {
         self.up.buf.fill(0.0);
         self.down.buf.fill(0.0);
-        (self.lows, self.dc, self.top) = (0.0, [0.0; STAGES], [0.0; STAGES]);
+        (self.lows, self.offset, self.dc, self.top) = (0.0, 0.0, [0.0; STAGES], [0.0; STAGES]);
         self.tone.iter_mut().chain([&mut self.presence]).chain(self.cabinets.iter_mut().flatten()).for_each(Biquad::reset);
     }
 
@@ -265,6 +270,8 @@ pub struct GuitarAmp {
     sr: f32,
     over: Over,
     rates: Rates,
+    /// The pole that takes the offset off what comes out, at the plain rate.
+    blocking: f32,
     channels: Vec<Channel>,
     /// The gain of each stage in dB, so that it moves evenly.
     gains: [Smoother; STAGES],
@@ -295,6 +302,7 @@ impl GuitarAmp {
             sr: 48_000.0,
             over: Over::new(48_000.0),
             rates: Rates::default(),
+            blocking: 0.0,
             channels: Vec::new(),
             gains: std::array::from_fn(|_| Smoother::new(0.0)),
             bias: Smoother::new(0.0),
@@ -355,6 +363,7 @@ impl Plugin for GuitarAmp {
         let rate = self.sr * self.over.factor as f32;
         let pole = |hz: f32| (-std::f32::consts::TAU * hz / rate).exp();
         self.rates = Rates { lows: pole(LOWS_HZ), coupling: pole(COUPLING_HZ), top: pole(STAGE_TOP_HZ) };
+        self.blocking = (-std::f32::consts::TAU * BLOCKING_HZ / self.sr).exp();
         self.channels = (0..sane_channels(channels)).map(|_| Channel::new(&self.over, self.sr)).collect();
         let sr = self.sr;
         self.smoothers().for_each(|s| s.set_time(20.0, sr));
@@ -398,6 +407,8 @@ impl Plugin for GuitarAmp {
                 let driven = if x.is_finite() { (*x * input).clamp(-MOST, MOST) } else { 0.0 };
                 let y = self.over.run(c, driven, |c, y| c.clip(y, &set, self.rates));
                 let y = c.presence.process_sample(y);
+                c.offset = flush(y + (c.offset - y) * self.blocking);
+                let y = y - c.offset;
                 // Both always run, so that a switch finds them ready.
                 let [open, closed] = c.cabinets.each_mut().map(|fs| fs.iter_mut().fold(y, |y, f| f.process_sample(y)));
                 let pick = |i: usize| [y, open, closed].get(i).copied().unwrap_or(y);

@@ -671,6 +671,39 @@ fn the_audiosuite_window_names_a_parameters_choices() {
     assert_eq!(params["voice"], lead as f32);
 }
 
+/// The two shelves and the two cuts of the EQ have the same choices.
+#[test]
+fn an_audiosuite_choice_is_in_a_group_named_after_its_parameter() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.audiosuite = Some("eq_7band".into());
+    let h = harness(app);
+    for id in ["low_shelf_type", "high_shelf_type"] {
+        let p = param("eq_7band", id);
+        let group = h.get_by_role_and_label(Role::RadioGroup, p.name);
+        for choice in p.choices {
+            group.get_by_role_and_label(Role::RadioButton, choice);
+        }
+    }
+}
+
+#[test]
+fn an_audiosuite_choice_resets_with_alt_click() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.audiosuite = Some("guitar_amp".into());
+    let mut h = harness(app);
+    let voice = |h: &Harness<'_, SoundApp>| -> f32 {
+        let params: BTreeMap<String, f32> = h.ctx.data(|d| d.get_temp(Id::unique(("as_params", "guitar_amp".to_string())))).unwrap_or_default();
+        params["voice"]
+    };
+    let default = param("guitar_amp", "voice").default;
+    let lead = h.get_by_role_and_label(Role::RadioButton, "Lead").rect().center();
+    h.get_by_role_and_label(Role::RadioButton, "Lead").click();
+    h.run_steps(2);
+    assert_ne!(voice(&h), default);
+    alt_press(&mut h, lead, 0.0);
+    assert_eq!(voice(&h), default);
+}
+
 /// Many choices go on to the next line instead of out of the window.
 #[test]
 fn every_choice_of_an_audiosuite_parameter_is_inside_a_narrow_window() {

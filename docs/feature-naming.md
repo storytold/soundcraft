@@ -57,6 +57,7 @@ The window keeps a second, UI-only list for commands that exist but whose featur
 | Mod Delay III | Mod Delay / `mod_delay` |
 | Sci-Fi | Ring Modulator / `ring_mod` |
 | Eleven Lite / SansAmp PSA-1 | Guitar Amp / `guitar_amp` |
+| (none: our own) | Saturator / `saturator` |
 | Lo-Fi | Bit Crusher / `lofi` |
 | Recti-Fi | Rectifier / `rectifier` |
 

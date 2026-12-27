@@ -829,6 +829,18 @@ fn guitar_amp_folds_no_overtones_back() {
     }
 }
 
+/// The amp clips one side harder than the other. What comes out must still swing around zero, with no cabinet to filter it.
+#[test]
+fn guitar_amp_leaves_no_offset_in_a_held_note() {
+    for voice in [1.0, 2.0] {
+        // 100 Hz, so that a second is a whole number of waves.
+        let out = amp(&[("voice", voice), ("gain", 8.0), ("cabinet", 0.0)], sine(100.0, 0.2, 96_000));
+        let held = &out[48_000..];
+        let mean = held.iter().sum::<f32>() / held.len() as f32;
+        assert!(mean.abs() < 0.002 * rms(held), "voice {voice}: {mean} in {}", rms(held));
+    }
+}
+
 /// Gain adds distortion more than level, a dark cabinet takes the fizz away, and the knobs do what they say.
 #[test]
 fn guitar_amp_controls_do_what_they_say() {

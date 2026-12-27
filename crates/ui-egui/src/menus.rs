@@ -160,6 +160,8 @@ fn mix_view_aliases() -> &'static [(&'static str, &'static str)] {
     })
 }
 
+const SATURATOR: &str = "AudioSuite > Harmonic > Saturator";
+
 /// AudioSuite catalog entries → our processes (functional equivalents, our own plugins).
 pub const AUDIOSUITE: &[(&str, &str)] = &[
     ("AudioSuite > EQ > Channel Strip", "channel_strip"),
@@ -182,6 +184,8 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
     ("AudioSuite > Harmonic > Lo-Fi", "lofi"),
     ("AudioSuite > Harmonic > Recti-Fi", "rectifier"),
     ("AudioSuite > Harmonic > SansAmp PSA-1", "guitar_amp"),
+    // Not in the catalog: our own process.
+    (SATURATOR, "saturator"),
     ("AudioSuite > Other > DC Offset Removal", "dc_offset_removal"),
     ("AudioSuite > Other > Duplicate", "duplicate"),
     ("AudioSuite > Other > Gain", "gain"),
@@ -297,6 +301,7 @@ pub fn tree() -> Vec<MenuNode> {
         }
         insert_path(&mut roots, line);
     }
+    insert_path(&mut roots, SATURATOR);
     insert_path(&mut roots, "Window > Reset Panel Layout");
     insert_path(&mut roots, "Track > Batch Rename Tracks");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
@@ -1858,6 +1863,15 @@ mod tests {
         }
         let tree = tree();
         let offline = tree.iter().find(|node| node.path == "AudioSuite").unwrap();
+        for (_, process) in AUDIOSUITE {
+            let shown =
+                offline.children.iter().flat_map(|c| &c.children).any(|leaf| params_for(&leaf.path, "audiosuite.process")["process"] == *process);
+            assert!(shown, "{process} is in no AudioSuite menu");
+        }
+        let harmonic = offline.children.iter().find(|node| node.path == "AudioSuite > Harmonic").unwrap();
+        for name in ["Guitar Amp", "Saturator"] {
+            assert_eq!(harmonic.children.iter().filter(|node| node.label == name).count(), 1, "{name}");
+        }
         assert_eq!(offline.label, "AudioSuite");
         let dynamics = offline.children.iter().find(|node| node.path == "AudioSuite > Dynamics").unwrap();
         assert_eq!(dynamics.children.iter().filter(|node| node.label == "Compressor/Limiter").count(), 1);

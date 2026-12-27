@@ -19,11 +19,21 @@ pub(super) fn audiosuite_window(app: &mut SoundApp, ctx: &egui::Context) {
             for p in info.params {
                 let v = params.entry(p.id.to_string()).or_insert(p.default);
                 if !p.choices.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(crate::localization::text(p.name));
-                        for (i, name) in p.choices.iter().enumerate() {
-                            crate::widgets::radio_value(ui, v, i as f32, crate::localization::text(name));
+                    let name = crate::localization::text(p.name);
+                    let group = ui.horizontal_wrapped(|ui| {
+                        ui.label(name);
+                        for (i, choice) in p.choices.iter().enumerate() {
+                            let button = crate::widgets::radio_value(ui, v, i as f32, crate::localization::text(choice));
+                            // As on a slider, Alt-click goes back to the default.
+                            if button.clicked() && ui.input(|i| i.modifiers.alt) {
+                                *v = p.default;
+                            }
                         }
+                    });
+                    // Two parameters can have the same choices: the group says which one these are for.
+                    ui.ctx().accesskit_node_builder(group.response.id, |node| {
+                        node.set_role(egui::accesskit::Role::RadioGroup);
+                        node.set_label(name);
                     });
                     continue;
                 }
