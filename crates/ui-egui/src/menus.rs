@@ -1211,7 +1211,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             v
         }
         "window.plugins_separate" => {
-            if app.docking_context.as_ref().map_or(crate::video_window::EMBEDDED_UNTIL_ASKED, egui::Context::embed_viewports) {
+            let on = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.plugins_separate);
+            if on && app.docking_context.as_ref().map_or(crate::video_window::EMBEDDED_UNTIL_ASKED, egui::Context::embed_viewports) {
                 return Some(Err("window.plugins_separate: this build cannot open more than one native window".into()));
             }
             toggle(&mut app.ui.plugins_separate)

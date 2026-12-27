@@ -311,7 +311,7 @@ pub(super) fn contents(app: &mut SoundApp, ui: &mut Ui, view: &Contents<'_>, pop
     // that was in the slot before, is dropped.
     let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin };
     let refusal_id = at_param.refusal_id();
-    let pass = ui.ctx().cumulative_pass_nr();
+    let pass = refusal_pass(ui.ctx());
     let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
         Some((seen, plugin, said)) if seen + 1 >= pass && plugin == ins.plugin => {
             d.insert_temp(refusal_id, (pass, plugin, said.clone()));
@@ -452,7 +452,7 @@ pub(super) fn edit_param(
 ) -> f32 {
     let ParamAt { tid, slot, instrument, plugin } = *at;
     let refusal_id = at.refusal_id();
-    let pass = ui.ctx().cumulative_pass_nr();
+    let pass = refusal_pass(ui.ctx());
     // A typed value is an undo step of its own, apart from a drag before or after it;
     // a drag stays one step, as its frames merge.
     let mut fence = false;
@@ -668,6 +668,12 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32, r
         None => false,
     };
     (if entered { Entry::Value(v) } else { Entry::Scrubbed(v) }, edges)
+}
+
+/// The pass a refusal is stamped with, on the main window's clock: a native plugin window's own begins again when it
+/// opens again.
+fn refusal_pass(ctx: &egui::Context) -> u64 {
+    ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT)
 }
 
 /// Says that the entry in `name`'s field was refused, through the live region.

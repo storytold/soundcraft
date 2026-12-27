@@ -1,6 +1,7 @@
 //! Window › Plugins in Separate Windows: a plugin window is a native window, which works as one inside the main window.
 use std::cell::{Cell, RefCell};
 
+use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, vec2};
 use serde_json::json;
 use soundcraft_model::TrackId;
@@ -9,8 +10,8 @@ use soundcraft_ui_egui::{Services, SoundApp, video_window};
 thread_local! {
     /// The native windows the last frame drew: each one's id, title and the names of its controls.
     static DRAWN: RefCell<Vec<(ViewportId, String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
-    /// The bounds of the controls the last native window drew, by name.
-    static NODES: RefCell<Vec<(String, Rect)>> = const { RefCell::new(Vec::new()) };
+    /// The bounds of the controls the last native window drew, with their roles and names.
+    static NODES: RefCell<Vec<(Role, String, Rect)>> = const { RefCell::new(Vec::new()) };
     /// The next frame's events in the native windows, and whether their close button was pressed.
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static CLOSE: Cell<bool> = const { Cell::new(false) };
@@ -56,6 +57,8 @@ impl Windows {
             for info in raw.viewports.values_mut() {
                 info.outer_rect = PLACE.get();
             }
+            // As from a window system, every window's input lists the others.
+            raw.viewports.insert(ViewportId::ROOT, ViewportInfo { focused: Some(false), ..Default::default() });
             let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
             output.textures_delta.clear();
             see_main_focus(&output);
@@ -67,10 +70,14 @@ impl Windows {
             let nodes = output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
             let bounds = nodes.iter().filter_map(|(_, node)| {
                 let r = node.bounds()?;
-                Some((node.label()?.to_owned(), Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))))
+                Some((
+                    node.role(),
+                    node.label()?.to_owned(),
+                    Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32)),
+                ))
             });
             NODES.set(bounds.collect());
-            let names = nodes.iter().filter_map(|(_, node)| node.label().map(str::to_owned)).collect();
+            let names = nodes.iter().filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned)).collect();
             DRAWN.with_borrow_mut(|drawn| drawn.push((viewport.ids.this, viewport.builder.title.clone().unwrap_or_default(), names)));
         });
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -86,9 +93,12 @@ impl Windows {
 
     fn frames(&mut self, count: usize) {
         for _ in 0..count {
-            DRAWN.take();
+            let mut raw = input(ViewportId::ROOT, false, Vec::new(), false);
+            for (id, ..) in DRAWN.take() {
+                raw.viewports.insert(id, ViewportInfo { focused: Some(true), ..Default::default() });
+            }
             let app = &mut self.app;
-            let mut output = self.ctx.run_ui(input(ViewportId::ROOT, false, Vec::new(), false), |ui| {
+            let mut output = self.ctx.run_ui(raw, |ui| {
                 app.logic(ui.ctx());
                 app.ui(ui);
             });
@@ -224,7 +234,7 @@ fn a_band_held_in_a_native_plugin_window_stays_soloed() {
     w.app.engine.execute("mix.insert", &json!({"track": track, "slot": 5, "plugin": "cleanq"})).unwrap();
     w.app.engine.execute("mix.insert_params", &json!({"track": track, "slot": 5, "params": {"b01_on": 2.0}})).unwrap();
     w.open(5);
-    let at = NODES.with_borrow(|nodes| nodes.iter().find(|(name, _)| name == "Band 1").map(|(_, r)| r.center())).unwrap();
+    let at = NODES.with_borrow(|nodes| nodes.iter().find(|(_, name, _)| name == "Band 1").map(|(.., r)| r.center())).unwrap();
     let modifiers = Modifiers::ALT;
     let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers };
     let soloed = |w: &Windows| w.app.engine.auditions().iter().flatten().count();
@@ -236,4 +246,57 @@ fn a_band_held_in_a_native_plugin_window_stays_soloed() {
     EVENTS.set(vec![button(false)]);
     w.frames(2);
     assert_eq!(soloed(&w), 0, "let go");
+}
+
+/// What a window said about a refused entry belongs to that window: one that opens later on the same slot has not refused it.
+#[test]
+fn a_refused_entry_is_gone_when_the_window_opens_again() {
+    let mut w = Windows::new();
+    let refused = |w: &Windows| w.only().2.iter().any(|n| n.contains("Not a value for this parameter"));
+    w.open(4);
+    // Longer open than the next window will be.
+    w.frames(20);
+    let field = NODES
+        .with_borrow(|nodes| nodes.iter().find(|(role, name, _)| *role == Role::SpinButton && name == "Release").map(|(.., r)| r.center()))
+        .unwrap();
+    let button = |pressed| Event::PointerButton { pos: field, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(field)], vec![button(true)], vec![button(false)]] {
+        EVENTS.set(events);
+        w.frames(2);
+    }
+    w.press(Key::Enter);
+    EVENTS.set(vec![Event::Text("loud".into())]);
+    w.frames(2);
+    w.press(Key::Enter);
+    assert!(refused(&w), "{:?}", w.only());
+    CLOSE.set(true);
+    w.frames(2);
+    w.open(4);
+    assert!(!refused(&w));
+}
+
+/// What is up in the main window takes Escape before a plugin window does.
+#[test]
+fn escape_leaves_a_native_plugin_window_open_under_a_dialog() {
+    let mut w = Windows::new();
+    w.open(4);
+    w.app.ui.show_preferences = true;
+    w.frames(2);
+    w.press(Key::Escape);
+    w.only();
+    w.app.ui.show_preferences = false;
+    w.frames(2);
+    w.press(Key::Escape);
+    assert!(w.app.ui.plugin_windows.is_empty());
+}
+
+/// Where no native windows are possible the setting can't be turned on, but it can be turned off.
+#[test]
+fn separate_plugin_windows_can_be_turned_off_where_none_are_possible() {
+    let mut w = Windows::new();
+    w.ctx.set_embed_viewports(true);
+    w.app.run("window.plugins_separate", json!({"value": false})).unwrap();
+    assert!(!w.app.ui.plugins_separate);
+    assert!(w.app.run("window.plugins_separate", json!({"value": true})).is_err());
+    assert!(!w.app.ui.plugins_separate);
 }

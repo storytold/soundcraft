@@ -69,7 +69,7 @@ impl NativeWindows {
 
     /// Forgets the windows of slots that aren't `open` any more, but for the one about to show `next` instead.
     fn keep(&mut self, open: &[Slot], next: Option<(Slot, Slot)>) {
-        self.open.retain(|w| open.contains(&w.at) || next.is_some_and(|(_, old)| old == w.at));
+        self.open.retain(|w| open.contains(&w.at) || next.is_some_and(|(new, old)| old == w.at && open.contains(&new)));
     }
 
     /// The window of `at`: its own, the one that showed `replaced`, or a new one near `main`, the main window's corner.
@@ -84,11 +84,19 @@ impl NativeWindows {
             return i;
         }
         let seen = self.places.iter().find(|(slot, _)| *slot == at).map(|(_, place)| *place);
-        let start = seen.or_else(|| main.map(|m| m + FIRST + Vec2::splat(STEP * self.open.len() as f32)));
+        let start = seen.or_else(|| main.map(|m| self.free_place(m + FIRST)));
         self.made += 1;
         let id = ViewportId::from_hash_of(("soundcraft.plugin", self.made));
         self.open.push(Native { at, id, start, focused: false, text: false, busy: false, dialog: false, on_screen: false });
         self.open.len() - 1
+    }
+
+    /// `from`, or as many steps on from there as it takes to stand off from every open window.
+    fn free_place(&self, from: Pos2) -> Pos2 {
+        let place = |w: &Native| self.places.iter().find(|(slot, _)| *slot == w.at).map(|(_, place)| *place).or(w.start);
+        let taken = |at: Pos2| self.open.iter().filter_map(place).any(|p| p.distance(at) < STEP);
+        // Each window is in the way of at most two steps.
+        (0..=2 * self.open.len()).map(|n| from + Vec2::splat(STEP * n as f32)).find(|at| !taken(*at)).unwrap_or(from)
     }
 
     fn stands(&mut self, at: Slot, place: Pos2) {
@@ -160,7 +168,9 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
             crate::shortcuts::handle(app, &ctx);
             (app.dialogs.focus_elsewhere, app.dialogs.focus_before) = main_focus;
         }
-        let escape = !was_busy && crate::framework::escape_pressed(&ctx);
+        // What is up in the main window takes Escape first, as it does from a plugin window in there.
+        let covered = held || crate::mix_window::dialog_in_main(app) || !app.plugin_crash_notices.is_empty();
+        let escape = !was_busy && !covered && crate::framework::escape_pressed(&ctx);
         egui::Frame::NONE.fill(ui.visuals().window_fill).inner_margin(MARGIN).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             contents(app, ui, view, popups);
@@ -192,4 +202,42 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
         }
         !(close || escape)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_model::TrackId;
+
+    /// A new window stands off from the open ones, also when one opened earlier has closed.
+    #[test]
+    fn a_new_window_covers_no_open_one() {
+        let mut windows = NativeWindows::default();
+        let slot = |i| (TrackId(1), i);
+        let main = Some(pos2(100.0, 100.0));
+        for i in 0..3 {
+            windows.window(slot(i), None, main);
+        }
+        windows.keep(&[slot(1), slot(2)], None);
+        for i in 3..6 {
+            windows.window(slot(i), None, main);
+        }
+        let starts: Vec<Pos2> = windows.open.iter().filter_map(|w| w.start).collect();
+        assert_eq!(starts.len(), 5);
+        for (i, a) in starts.iter().enumerate() {
+            assert!(starts.iter().skip(i + 1).all(|b| a.distance(*b) > 1.0), "{starts:?}");
+        }
+    }
+
+    /// The window about to show another slot stays only as long as that slot has a window to show.
+    #[test]
+    fn a_swap_to_a_slot_that_is_gone_keeps_no_window() {
+        let mut windows = NativeWindows::default();
+        let (old, new) = ((TrackId(1), 0), (TrackId(1), 1));
+        windows.window(old, None, None);
+        windows.keep(&[new], Some((new, old)));
+        assert_eq!(windows.open.len(), 1);
+        windows.keep(&[], Some((new, old)));
+        assert!(windows.open.is_empty());
+    }
 }
