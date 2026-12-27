@@ -2491,6 +2491,13 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     // A bypassed gain isn't heard, so it stays with its clip.
     let bypassed = crate::clip_effects::bypassed_gains(s);
+    // The volume reaches every clip on the track, so a clip that overlaps a bypassed one can't move to it.
+    for t in &tracks {
+        if let Some(tr) = s.track(*t) {
+            let moving = |c: &soundcraft_model::Clip| c.range().overlaps(&r) && !bypassed.contains(&c.id);
+            crate::clip_effects::refuse_over_bypassed("automation.clip_gain_to_volume", tr, &bypassed, moving)?;
+        }
+    }
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
         let base = tr.mixer.volume_db;

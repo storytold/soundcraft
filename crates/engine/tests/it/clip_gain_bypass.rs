@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use soundcraft_dsp::offline::{SpeedRampChange, SpeedRampMap, SpeedRampSelection};
 use soundcraft_engine::{Engine, edit, io};
 use soundcraft_mix::{clip_gain_bypassed, render_clips};
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, ClipId, FileFormat, Session, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, ClipContent, ClipId, FileFormat, Session, TrackId, TrackKind};
 use soundcraft_time::Range;
 
 const ALL: Range = Range { start: 0, end: 48_000 };
@@ -225,6 +225,40 @@ fn converting_between_clip_gain_and_volume_goes_by_what_is_heard() {
             "{command}: {db} {line:?}"
         );
     }
+}
+
+#[test]
+fn clip_gain_stays_off_the_volume_where_it_would_change_an_overlapping_bypassed_clip() {
+    for (command, params) in
+        [("automation.clip_gain_to_volume", json!({"start": 0, "end": 96_000})), ("edit.automation_coalesce_clip_gain_to_volume", json!({}))]
+    {
+        let (mut e, track, bypassed) = quiet();
+        let ClipContent::Audio { source, .. } = e.session().find_clip(bypassed).unwrap().1.content else { unreachable!() };
+        bypass(&mut e, bypassed);
+        // A second clip with a gain of its own, which plays over the second half of the bypassed one.
+        let active = e.session_mut().new_clip_id();
+        let mut clip = Clip::audio(active, "Over", source, 0, 0, 48_000);
+        (clip.start, clip.gain_db) = (24_000, -6.0);
+        e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        let mut params = params;
+        params["tracks"] = json!([track]);
+        let before = e.session().clone();
+        assert!(e.execute(command, &params).is_err(), "{command}: the bypassed clip would change");
+        assert_eq!(gain(&e, active), (-6.0, vec![]), "{command}: the gain stays");
+        assert_eq!(gain(&e, bypassed), gain_of(&before, bypassed), "{command}: the bypassed gain stays");
+        assert!(e.session().track(track).unwrap().lane(&AutoParam::Volume).is_none(), "{command}: nothing goes to the volume");
+
+        // Moved apart, the gain converts.
+        e.session_mut().find_clip_mut(active).unwrap().start = 48_000;
+        e.execute(command, &params).unwrap();
+        assert_eq!(gain(&e, active).0, 0.0, "{command}: the gain went to the volume");
+        assert_eq!(gain(&e, bypassed), gain_of(&before, bypassed), "{command}: the bypassed gain stays");
+    }
+}
+
+fn gain_of(s: &Session, clip: ClipId) -> (f32, Vec<(i64, f32)>) {
+    let c = s.find_clip(clip).unwrap().1;
+    (c.gain_db, c.gain_env.clone())
 }
 
 #[test]

@@ -54,6 +54,32 @@ pub(crate) fn bypassed_gains(s: &Session) -> BTreeSet<ClipId> {
     s.edit.flags.iter().filter_map(|key| key.strip_prefix(GAIN_BYPASS)?.parse().ok().map(ClipId)).collect()
 }
 
+/// Refuses to move clip gain onto a track's volume when a clip that would move overlaps a clip with a bypassed gain.
+/// The volume is one line for the whole track, so it would change what the bypassed clip sounds like, and switching its
+/// gain on again would not undo that. `moving` says which clips of `tr` would move. Nothing has changed when it refuses.
+pub(crate) fn refuse_over_bypassed(
+    command: &str,
+    tr: &soundcraft_model::Track,
+    bypassed: &BTreeSet<ClipId>,
+    moving: impl Fn(&soundcraft_model::Clip) -> bool,
+) -> crate::Result<()> {
+    if bypassed.is_empty() {
+        return Ok(());
+    }
+    let clips = tr.clips();
+    let over = clips.iter().filter(|c| moving(c)).find_map(|c| clips.iter().find(|b| bypassed.contains(&b.id) && b.range().overlaps(&c.range())));
+    match over {
+        Some(b) => Err(crate::cmd::bad(
+            command,
+            format!(
+                "`{}` has a bypassed clip gain and overlaps a clip whose gain would move to the volume; end the bypass or move the clips apart first",
+                b.name
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 const GAIN_BYPASS: &str = "clip_gain.bypass.";
 
 /// The clip whose Clip Effects the key of a value, or a flag, belongs to.
