@@ -574,13 +574,16 @@ impl PeakFinder {
 /// With `true_peak` on, the ceiling also holds for the signal between the samples, as a converter
 /// or a lossy encoder makes it. Such a peak is known only [`PEAK_TAPS`] / 2 samples later, so the
 /// average is shorter: the gain is down in time without more latency, and stays down over every
-/// sample the peak was worked out from.
+/// sample the peak was worked out from. Switched during playback, the gain goes over from one average
+/// to the other. Sound that is on its way through the lookahead then is limited as when it came in.
 pub struct Maximizer {
     p: Params,
     sr: f32,
     la: usize,
-    /// Length of the moving average: the newest `avg` gains in `smooth`, which holds `la`.
+    /// Length of the moving average for `true_peak`: the newest `avg` gains in `smooth`, which holds `la`.
     avg: usize,
+    /// How far the gain has gone over from the average of all of `smooth` (0) to the shorter one (1).
+    short: f32,
     finder: PeakFinder,
     true_peak: bool,
     delay: Vec<DelayLine>,
@@ -590,7 +593,9 @@ pub struct Maximizer {
     clock: u64,
     smooth: Vec<f32>,
     idx: usize,
+    /// The sums of all of `smooth`, and of its newest `avg`.
     sum: f64,
+    short_sum: f64,
     held: f32,
     rel: f32,
     drive: Smoother,
@@ -611,6 +616,7 @@ impl Maximizer {
             sr: 48_000.0,
             la: 1,
             avg: 1,
+            short: 0.0,
             finder: PeakFinder::new(1),
             true_peak: false,
             delay: Vec::new(),
@@ -621,6 +627,7 @@ impl Maximizer {
             smooth: vec![1.0],
             idx: 0,
             sum: 1.0,
+            short_sum: 1.0,
             held: 1.0,
             rel: 0.0,
             drive: Smoother::new(1.0),
@@ -642,11 +649,6 @@ impl Maximizer {
         if self.true_peak && ceiling != old && old > 0.0 {
             self.move_ceiling(ceiling / old);
         }
-        let avg = if self.true_peak { self.la.saturating_sub(self.finder.taps).max(1) } else { self.la };
-        if avg != self.avg {
-            self.avg = avg;
-            self.sum = self.average_sum();
-        }
     }
 
     /// The ceiling is now `by` times what it was. The final clamp keeps the samples already in the
@@ -656,14 +658,17 @@ impl Maximizer {
         let hold = if self.win_len > 0 { self.win.get(self.win_head).map_or(1.0, |&(_, v)| v.min(1.0)) } else { 1.0 };
         self.held = self.held.min(hold);
         self.smooth.iter_mut().for_each(|v| *v = v.min(hold));
-        self.sum = self.average_sum();
+        self.sum_up();
     }
 
-    /// The sum of the newest `avg` gains.
-    fn average_sum(&self) -> f64 {
+    /// Works the two sums out from `smooth`.
+    fn sum_up(&mut self) {
         let la = self.smooth.len().max(1);
-        let first = wrap(self.idx + la.saturating_sub(self.avg), la);
-        self.smooth.iter().cycle().skip(first).take(self.avg).map(|&v| f64::from(v)).sum()
+        let newest = |n: usize| {
+            let first = wrap(self.idx + la.saturating_sub(n), la);
+            self.smooth.iter().cycle().skip(first).take(n).map(|&v| f64::from(v)).sum()
+        };
+        (self.sum, self.short_sum) = (newest(la), newest(self.avg));
     }
 
     fn window_min(&mut self, req: f32, la: usize) -> f32 {
@@ -708,6 +713,7 @@ impl Plugin for Maximizer {
         self.sr = sane_sr(sample_rate);
         self.la = (ms_to_samples(MAX_LOOKAHEAD_MS, self.sr).round() as usize).max(1);
         self.finder = PeakFinder::new(self.la);
+        self.avg = self.la.saturating_sub(self.finder.taps).max(1);
         self.delay = (0..sane_channels(channels))
             .map(|_| {
                 let mut d = DelayLine::default();
@@ -729,7 +735,8 @@ impl Plugin for Maximizer {
         self.win_len = 0;
         self.clock = 0;
         self.smooth.iter_mut().for_each(|v| *v = 1.0);
-        self.sum = self.avg as f64;
+        (self.sum, self.short_sum) = (self.la as f64, self.avg as f64);
+        self.short = f32::from(u8::from(self.true_peak));
         self.held = 1.0;
         self.idx = 0;
         self.drive.snap();
@@ -741,6 +748,8 @@ impl Plugin for Maximizer {
         let ch = self.delay.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let (la, avg) = (self.la.max(1), self.avg.max(1));
+        // Gone over before the first sound that came in after a switch goes out.
+        let (to_short, over) = (f32::from(u8::from(self.true_peak)), 1.0 / avg as f32);
         let mut min_gain = 1.0f32;
         for n in 0..frames {
             let drive = self.drive.next();
@@ -755,22 +764,28 @@ impl Plugin for Maximizer {
                     peak = peak.max(self.finder.peak(d));
                 }
             }
-            // With `true_peak` on, how far a lower peak is below the ceiling is kept as well, for a
-            // ceiling that comes down while it is on its way (see `move_ceiling`).
-            let req = if peak > ceil || (self.true_peak && peak > 0.0) { ceil / peak } else { 1.0 };
+            // Above 1 for a peak below the ceiling, without end for silence: how far below counts when the
+            // ceiling comes down while the peak is on its way (see `move_ceiling`).
+            let req = ceil / peak;
             let hold = self.window_min(req, la);
             self.held = if hold < self.held { hold } else { hold + (self.held - hold) * self.rel };
-            let leaving = self.smooth.get(wrap(self.idx + la - avg, la)).copied().unwrap_or(1.0);
+            let leaving_short = self.smooth.get(wrap(self.idx + la - avg, la)).copied().unwrap_or(1.0);
             if let Some(s) = self.smooth.get_mut(self.idx) {
-                self.sum += f64::from(self.held) - f64::from(leaving);
+                self.short_sum += f64::from(self.held) - f64::from(leaving_short);
+                self.sum += f64::from(self.held) - f64::from(*s);
                 *s = self.held;
             }
             self.idx = wrap(self.idx + 1, la);
             if self.idx == 0 {
                 // Re-sum once per window to cancel floating-point drift.
-                self.sum = self.average_sum();
+                self.sum_up();
             }
-            let g = ((self.sum / avg as f64) as f32).clamp(0.0, 1.0);
+            if self.short != to_short {
+                self.short = if self.short < to_short { (self.short + over).min(1.0) } else { (self.short - over).max(0.0) };
+            }
+            let (long, short) = ((self.sum / la as f64) as f32, (self.short_sum / avg as f64) as f32);
+            let gone_over = if self.short == 0.0 { long } else { long + (short - long) * self.short };
+            let g = gone_over.clamp(0.0, 1.0);
             min_gain = min_gain.min(g);
             for c in 0..ch {
                 let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get(c)) else { continue };

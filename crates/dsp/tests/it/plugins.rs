@@ -556,6 +556,50 @@ fn maximizer_true_peak_switches_without_a_jump() {
     assert!(step(&out[9_600..]) < 1.1 * step(&steady[9_600..]), "{} against {}", step(&out[9_600..]), step(&steady[9_600..]));
 }
 
+/// Nor when the gain is on its way down for a peak: the output goes on as smoothly as without the switch.
+#[test]
+fn maximizer_true_peak_switches_without_a_jump_while_the_gain_comes_down() {
+    // A quiet level, then a loud one from sample 200 on.
+    let x: Vec<f32> = (0..400).map(|i| if i < 200 { 0.1 } else { 1.0 }).collect();
+    let step = |first: f32, at: Option<usize>| {
+        let mut p = prepared("maximizer");
+        p.set_param("ceiling", -20.0);
+        p.set_param("true_peak", first);
+        p.reset();
+        let (a, b) = x.split_at(at.unwrap_or(200));
+        let mut out = run(p.as_mut(), &[a.to_vec()]).remove(0);
+        if at.is_some() {
+            p.set_param("true_peak", 1.0 - first);
+        }
+        out.extend(run(p.as_mut(), &[b.to_vec()]).remove(0));
+        // The quiet part, whose level is the gain.
+        max_step(&out[100..200 + p.latency()])
+    };
+    let steady = step(0.0, None).max(step(1.0, None));
+    for first in [0.0, 1.0] {
+        for at in (200..272).step_by(6) {
+            let switched = step(first, Some(at));
+            assert!(switched < 2.0 * steady, "from {first} at {at}: {switched} against {steady}");
+        }
+    }
+}
+
+/// Silence, and what was heard before it was switched on, isn't taken for a peak at the ceiling when that comes down.
+#[test]
+fn maximizer_true_peak_leaves_a_quiet_signal_alone_after_silence() {
+    for (first, before) in [(1.0, 0.0), (0.0, 0.0), (0.0, 0.05)] {
+        let mut p = prepared("maximizer");
+        p.set_param("ceiling", 0.0);
+        p.set_param("true_peak", first);
+        p.reset();
+        run(p.as_mut(), &[vec![before; 128]]);
+        p.set_param("true_peak", 1.0);
+        p.set_param("ceiling", -12.0);
+        let out = run(p.as_mut(), &[vec![0.05; 400]]).remove(0);
+        assert!(out[p.latency()..].iter().all(|y| (y - 0.05).abs() < 1e-6), "from {first} after {before}: {:?}", &out[p.latency()..][..4]);
+    }
+}
+
 #[test]
 fn de_esser_reduces_sibilance_only() {
     let mut p = prepared("de_esser");
