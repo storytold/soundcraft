@@ -1361,9 +1361,10 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     if track.kind != TrackKind::Master {
         let solo_label = crate::localized_format!("Solo for {}", track.name);
         let solo = text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, &solo_label);
-        if track.mixer.solo_safe {
+        if crate::solo_mute::shows_solo_safe(app.engine.session(), &track) {
             crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
         }
+        crate::solo_mute::solo_press(app, &solo);
         if solo.clicked() {
             crate::solo_mute::solo_click(app, id, row.input(|i| i.modifiers));
         }

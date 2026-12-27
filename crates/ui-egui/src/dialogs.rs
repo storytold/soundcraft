@@ -98,6 +98,8 @@ pub enum Dialog {
         shown: String,
         plugins: Vec<(TrackId, String)>,
     },
+    // Options › Solo Mode › AFL or PFL with no AFL/PFL path: offers to open I/O Setup to choose one.
+    AflPflPathPrompt,
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop {
         clips: Vec<ClipId>,
@@ -386,6 +388,7 @@ impl Dialogs {
             Dialog::RenamePath { .. } => "rename_path",
             Dialog::ClearClips { .. } => "clear_clips",
             Dialog::Unloop { .. } => "unloop",
+            Dialog::AflPflPathPrompt => "afl_pfl_path_prompt",
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
@@ -436,6 +439,7 @@ impl Dialogs {
                     | Dialog::RenamePath { .. }
                     | Dialog::ClearClips { .. }
                     | Dialog::Unloop { .. }
+                    | Dialog::AflPflPathPrompt
                     | Dialog::DeleteTracks { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::AutoRename { .. }
@@ -1338,6 +1342,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::RenamePath { bus: false, .. } => "Rename Output",
         Dialog::ClearClips { .. } => "Clear",
         Dialog::Unloop { .. } => "Unloop",
+        Dialog::AflPflPathPrompt => "AFL/PFL Path",
         Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
         Dialog::DeleteTracks { .. } => "Delete Tracks",
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
@@ -1620,6 +1625,16 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             action = Some(unloop_action(clips, true));
                         }
                     });
+                }
+                Dialog::AflPflPathPrompt => {
+                    ui.set_max_width(340.0);
+                    ui.label(crate::localization::text("AFL and PFL need an AFL/PFL path. Open I/O Setup to choose one?"));
+                    // OK opens I/O Setup on the AFL/PFL Path row; Cancel leaves the solo mode as it is.
+                    if buttons(ui, "OK", enter) {
+                        app.ui.show_io_setup = true;
+                        app.focus_afl_pfl_path = true;
+                        keep = false;
+                    }
                 }
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {

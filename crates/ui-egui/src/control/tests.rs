@@ -1406,9 +1406,9 @@ fn menu_invoke_refuses_the_object_view_leaf_given_its_id() {
     assert_eq!(v["ok"], true, "a supported leaf still runs: {v}");
 }
 
-/// `ui.menu.invoke` refuses the Solo Mode leaf for Momentary, and AFL and PFL while the session has
-/// no AFL/PFL path, which the engine refuses too, instead of answering that it invoked them; SIP,
-/// Latch and X-OR still run, and AFL and PFL once a path is chosen.
+/// `ui.menu.invoke` refuses the Solo Mode leaf for Momentary, which the engine refuses too, instead
+/// of answering that it invoked it. AFL and PFL with no AFL/PFL path open the prompt that offers I/O
+/// Setup and say so; SIP, Latch and X-OR run, and AFL and PFL once a path is chosen.
 #[test]
 fn menu_invoke_refuses_the_unavailable_solo_modes() {
     let mut app = app();
@@ -1423,8 +1423,10 @@ fn menu_invoke_refuses_the_unavailable_solo_modes() {
     assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
     for leaf in ["AFL (After Fader Listen)", "PFL (Pre Fader Listen)"] {
         let v = invoke(&mut app, leaf);
-        assert_eq!(v["ok"], false, "{leaf}: {v}");
-        assert!(v["error"].as_str().is_some_and(|e| e.contains("AFL/PFL Path")), "{leaf}: {v}");
+        assert_eq!(v["ok"], true, "{leaf}: {v}");
+        assert_eq!(v["result"]["dialog"], "afl_pfl_path_prompt", "{leaf}: offers to open I/O Setup: {v}");
+        assert_eq!(app.engine.session().edit.solo_mode, "sip", "{leaf}: the mode stays");
+        app.dialogs.open = None;
     }
     for leaf in ["X-OR (Cancels Previous Solo)", "Latch", "SIP (Solo In Place)"] {
         let v = invoke(&mut app, leaf);

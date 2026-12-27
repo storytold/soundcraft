@@ -839,6 +839,13 @@ pub struct SoundApp {
     /// The pointer press still going on closed the AFL/PFL level window: the click it ends (a
     /// Command-click on a Solo button) leaves the window closed rather than opening it again.
     pub(crate) listen_level_closed_by_press: bool,
+    /// The AFL/PFL Path row of I/O Setup takes the keyboard focus the next time it is drawn.
+    pub(crate) focus_afl_pfl_path: bool,
+    /// A Command-press on a Solo button the AFL/PFL level window follows, where it opened, and
+    /// whether its fader takes the keyboard focus next.
+    pub(crate) level_press: Option<crate::panels::io_listen_paths::LevelPress>,
+    pub(crate) listen_level_at: Option<egui::Pos2>,
+    pub(crate) focus_listen_level: bool,
     /// Reused meter snapshot, taken from the player at an adaptive rate by `logic`: the highest
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,

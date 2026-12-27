@@ -387,10 +387,6 @@ fn solo_mode_items(app: &mut SoundApp, ui: &mut Ui) {
         let (enabled, checked) = crate::menus::item_state(app, &path, Some(&id));
         let label = crate::localization::text(leaf);
         let item = ui.add_enabled(enabled, egui::Button::selectable(checked, label));
-        let item = match crate::menus::listen_mode_refusal(app, &id) {
-            Some(_) => item.on_disabled_hover_text(crate::localization::text(crate::menus::LISTEN_MODE_HINT)),
-            None => item,
-        };
         if item.clicked() {
             crate::menus::invoke_menu(app, &id, &path);
             ui.close();

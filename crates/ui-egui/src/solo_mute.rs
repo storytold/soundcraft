@@ -39,6 +39,13 @@ pub(crate) fn paint_record_safe(p: &Painter, center: egui::Pos2, radius: f32) {
     p.line_segment([center - d, center + d], stroke);
 }
 
+/// Whether `t`'s Solo button shows its Solo Safe mark: Solo Safe keeps a track from the mute of
+/// other tracks' solos, which AFL and PFL don't have, so there it isn't shown (the flag stays, and
+/// shows again in SIP).
+pub(crate) fn shows_solo_safe(s: &soundcraft_model::Session, t: &soundcraft_model::Track) -> bool {
+    t.mixer.solo_safe && soundcraft_mix::listen_mode(s).is_none()
+}
+
 /// Says "Record Safe" as the accessible description of the Record button `resp`.
 pub(crate) fn describe_record_safe(resp: &Response) {
     let safe = crate::localization::text("Record Safe");
@@ -50,6 +57,15 @@ pub(crate) fn describe_record_safe(resp: &Response) {
 /// other track silent.
 fn all_tracks(app: &SoundApp) -> Vec<u64> {
     app.engine.session().tracks.iter().filter(|t| t.kind != TrackKind::Master).map(|t| t.id.0).collect()
+}
+
+/// The pointer pressed `track`'s Solo button `resp` this frame: in AFL or PFL a press with Command
+/// (Control on Windows and Linux) opens the level window there ([`crate::panels::io_listen_paths::level_press`]).
+pub(crate) fn solo_press(app: &mut SoundApp, resp: &Response) {
+    let (pressed, mods, at) = resp.ctx.input(|i| (i.pointer.primary_pressed(), i.modifiers, i.pointer.interact_pos()));
+    if pressed && mods.command && resp.hovered() && soundcraft_mix::listen_mode(app.engine.session()).is_some() {
+        crate::panels::io_listen_paths::level_press(app, mods, at.unwrap_or(resp.rect.center()));
+    }
 }
 
 /// A click on `track`'s Solo button, with the modifiers held.

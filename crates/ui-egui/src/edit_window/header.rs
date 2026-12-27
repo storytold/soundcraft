@@ -329,8 +329,11 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 HeaderKey::Input => resp.on_hover_text(crate::solo_mute::record_input_hint(video)),
                 HeaderKey::Solo | HeaderKey::Mute => resp,
             };
-            if key == HeaderKey::Solo && m.solo_safe {
+            if key == HeaderKey::Solo && crate::solo_mute::shows_solo_safe(app.engine.session(), track) {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
+            }
+            if key == HeaderKey::Solo {
+                crate::solo_mute::solo_press(app, &resp);
             }
             if resp.clicked() {
                 let mods = ui.input(|i| i.modifiers);

@@ -29,7 +29,12 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
                     }
                 }
             });
-        combo.response.labelled_by(label.id).on_hover_text(crate::localization::text("Where AFL and PFL solos are heard"));
+        let combo = combo.response.labelled_by(label.id).on_hover_text(crate::localization::text("Where AFL and PFL solos are heard"));
+        // Asked for by the AFL/PFL prompt's OK: the row comes into view with the keyboard focus.
+        if std::mem::take(&mut app.focus_afl_pfl_path) {
+            combo.request_focus();
+            combo.scroll_to_me(Some(egui::Align::Center));
+        }
         let unfit = current
             .filter(|&i| i != 0)
             .and_then(|i| app.engine.session().outputs.get(i))
@@ -43,12 +48,89 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
     }
 }
 
+/// A press on a Solo button with Command (Control on Windows and Linux) held, in AFL or PFL, while
+/// the pointer is down and in the frame after it lets go.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LevelPress {
+    /// Where the press began (the pointer's height) and the level then; `None` for a press that
+    /// only closed the window or set 0 dB, and opened nothing to follow.
+    start: Option<(f32, f32)>,
+    /// The pointer moved far enough to be a drag.
+    dragged: bool,
+}
+
+/// Points the pointer moves before a press counts as a drag.
+const DRAG_FROM: f32 = 3.0;
+/// How far the fader moves (0..1 of its travel) for each point the pointer is dragged.
+const DRAG_PER_POINT: f32 = 0.003;
+
+/// A press with Command (Control on Windows and Linux) on a Solo button in AFL or PFL, at `y`: the
+/// level window opens there, and follows the pointer while it is held ([`listen_level`]). With
+/// Control as well on macOS, or Shift elsewhere, it sets the level to 0 dB instead; on a window that
+/// is open, it closes it. The solo itself never changes.
+pub(crate) fn level_press(app: &mut SoundApp, mods: egui::Modifiers, at: egui::Pos2) {
+    let Some(mode) = soundcraft_mix::listen_mode(app.engine.session()) else { return };
+    let zero = if mods.mac_cmd { mods.ctrl } else { mods.shift };
+    if zero {
+        let _ = app.run("mix.afl_pfl_level", json!({"reset": true}));
+        app.level_press = Some(LevelPress { start: None, dragged: false });
+    } else if app.ui.show_listen_level || app.listen_level_closed_by_press {
+        // Open (or closed by this very press, outside it): this press closes it.
+        app.ui.show_listen_level = false;
+        app.level_press = Some(LevelPress { start: None, dragged: false });
+    } else {
+        app.ui.show_listen_level = true;
+        app.listen_level_at = Some(at);
+        let db = soundcraft_mix::listen_level_db(app.engine.session(), mode);
+        app.level_press = Some(LevelPress { start: Some((at.y, db)), dragged: false });
+    }
+}
+
+/// What the pointer does in this frame to a press [`level_press`] began: held, it drags the level
+/// (up is louder); let go after a drag, the window closes; let go without one, it stays open for
+/// the keys, until a click outside or Esc. The press is over in the first frame nothing is held or
+/// let go.
+pub(crate) fn level_follow(app: &mut SoundApp, down: bool, released: bool, at: Option<egui::Pos2>) {
+    let Some(mut press) = app.level_press else { return };
+    if !down && !released {
+        app.level_press = None;
+        return;
+    }
+    if let (Some((y, db)), Some(at)) = (press.start, at) {
+        let dy = y - at.y;
+        press.dragged |= dy.abs() > DRAG_FROM;
+        if press.dragged
+            && down
+            && let Some(mode) = soundcraft_mix::listen_mode(app.engine.session())
+        {
+            let (low, high) = LISTEN_LEVEL_RANGE_DB;
+            let to = soundcraft_model::fader_pos_to_db(soundcraft_model::fader_db_to_pos(db) + dy * DRAG_PER_POINT).clamp(low, high);
+            if (to - soundcraft_mix::listen_level_db(app.engine.session(), mode)).abs() > 0.01 {
+                let _ = app.run("mix.afl_pfl_level", json!({"mode": mode.id(), "db": to}));
+            }
+        }
+    }
+    if released {
+        if press.dragged {
+            app.ui.show_listen_level = false;
+        } else if press.start.is_some() {
+            // Opened by a click: the keys go to its fader.
+            app.focus_listen_level = true;
+        }
+    }
+    app.level_press = Some(press);
+}
+
 /// The level window of the solo mode in effect, "AFL Level" or "PFL Level", while it is open: a
-/// fader on the same dB taper as the mixer's faders, its value, the listen bus's peak, and a 0 dB
-/// button. Esc or a click outside closes it, as with other popups. It closes by itself in SIP.
+/// fader on the same dB taper as the mixer's faders, its value, the listen bus's held peak, and a
+/// 0 dB button. It opens on the press of a Command-click on a Solo button and follows a drag from
+/// there; let go after a drag, it closes, and after a plain click it stays open until a click
+/// outside or Esc, so the keys and a screen reader can set it. It closes by itself in SIP.
 pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
+    let (down, released, at) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released(), i.pointer.interact_pos()));
+    level_follow(app, down, released, at);
     // The press that closed the window is over once nothing is held or let go in this frame.
-    if !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+    if !down && !released {
         app.listen_level_closed_by_press = false;
     }
     let was_open = egui::Id::unique("afl_pfl_level_was_open");
@@ -63,36 +145,51 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
         ListenMode::Pfl => "PFL Level",
     };
     let db = soundcraft_mix::listen_level_db(app.engine.session(), mode);
+    let (low, high) = LISTEN_LEVEL_RANGE_DB;
     let mut pos = soundcraft_model::fader_db_to_pos(db);
     // The held peak, as the mixer's meters hold theirs.
     let peak = app.listen_meter.hold.iter().fold(0.0f32, |m, x| m.max(*x));
-    let shown_db = |db: f32| if db <= LISTEN_LEVEL_RANGE_DB.0 { "-∞ dB".to_string() } else { format!("{db:+.1} dB") };
+    let shown_db = |db: f32| if db <= low { "-∞ dB".to_string() } else { format!("{db:+.1} dB") };
     let mut set: Option<Value> = None;
-    let shown = egui::Window::new(crate::localization::text(title))
+    let opened = !ctx.data(|d| d.get_temp::<bool>(was_open)).unwrap_or(false);
+    let mut window = egui::Window::new(crate::localization::text(title))
         .id(egui::Id::unique(title))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_size(vec2(280.0, 80.0))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let fader = ui.add(egui::Slider::new(&mut pos, 0.0..=1.0).show_value(false));
-                let name = crate::localization::text(title);
-                fader.widget_info(|| egui::WidgetInfo::slider(true, f64::from(soundcraft_model::fader_pos_to_db(pos)), name));
-                ui.label(shown_db(soundcraft_model::fader_pos_to_db(pos)));
-                if fader.changed() {
-                    set = Some(json!({"mode": mode.id(), "db": soundcraft_model::fader_pos_to_db(pos)}));
-                }
-                if ui.button(crate::localization::text("0 dB")).clicked() {
-                    set = Some(json!({"mode": mode.id(), "reset": true}));
-                }
-            });
-            let peak_db = if peak > 0.0 { 20.0 * peak.log10() } else { LISTEN_LEVEL_RANGE_DB.0 };
-            ui.label(crate::localized_format!("Peak: {level}", level = shown_db(peak_db)));
+        .default_size(vec2(280.0, 80.0));
+    if opened && let Some(at) = app.listen_level_at {
+        // Beside the Solo button it opened from.
+        window = window.current_pos(at + vec2(12.0, -40.0));
+    }
+    let focus = std::mem::take(&mut app.focus_listen_level);
+    let shown = window.show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            let fader = ui.add(egui::Slider::new(&mut pos, 0.0..=soundcraft_model::fader_db_to_pos(high)).show_value(false));
+            let name = crate::localization::text(title);
+            fader.widget_info(|| egui::WidgetInfo::slider(true, f64::from(soundcraft_model::fader_pos_to_db(pos)), name));
+            if focus {
+                fader.request_focus();
+            }
+            ui.label(shown_db(soundcraft_model::fader_pos_to_db(pos)));
+            if fader.changed() {
+                set = Some(json!({"mode": mode.id(), "db": soundcraft_model::fader_pos_to_db(pos)}));
+            }
+            if ui.button(crate::localization::text("0 dB")).clicked() {
+                set = Some(json!({"mode": mode.id(), "reset": true}));
+            }
         });
+        let peak_db = if peak > 0.0 { 20.0 * peak.log10() } else { low };
+        ui.label(crate::localized_format!("Peak: {level}", level = shown_db(peak_db)));
+    });
+    if opened {
+        craft_ui::contract::announce(ctx, crate::localization::text(title).to_string(), craft_ui::contract::Politeness::Polite);
+    }
     super::escape::window(ctx, &shown, &mut open);
-    // A click outside closes it, once it has been shown: the click that opened it is not one.
-    if ctx.data(|d| d.get_temp::<bool>(was_open)).unwrap_or(false)
+    // A press outside closes it, once it has been shown and unless it is the press that opened it
+    // (that press is followed above, not a click elsewhere).
+    if !opened
+        && app.level_press.is_none_or(|p| p.start.is_none())
         && let Some(rect) = shown.as_ref().map(|s| s.response.rect)
         && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)))
     {
@@ -103,21 +200,25 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
     if let Some(p) = set {
         let _ = app.run("mix.afl_pfl_level", p);
     }
-    app.ui.show_listen_level = open;
+    app.ui.show_listen_level &= open;
 }
 
-/// A Command-click (Control-click on Windows and Linux) on a Solo button in AFL or PFL: opens the
-/// level window, or closes it when it is open. With Control as well on macOS, or Shift elsewhere,
-/// it sets the level to 0 dB instead.
+/// A Command-click (Control-click on Windows and Linux) on a Solo button in AFL or PFL that no
+/// press began, such as one from the keyboard or a screen reader: opens the level window, or
+/// closes it, or with Control (Shift) as well sets 0 dB. A pointer click was handled on its press
+/// ([`level_press`]), so its click does nothing more.
 pub(crate) fn solo_level_click(app: &mut SoundApp, mods: egui::Modifiers) {
+    if app.level_press.is_some() {
+        return;
+    }
     let zero = if mods.mac_cmd { mods.ctrl } else { mods.shift };
     if zero {
         let _ = app.run("mix.afl_pfl_level", json!({"reset": true}));
     } else if app.ui.show_listen_level {
         app.ui.show_listen_level = false;
-    } else {
-        // The press of this very click, outside the window, has closed it: it stays closed.
-        app.ui.show_listen_level = !app.listen_level_closed_by_press;
+    } else if !app.listen_level_closed_by_press {
+        app.ui.show_listen_level = true;
+        app.focus_listen_level = true;
     }
 }
 
@@ -244,5 +345,98 @@ mod tests {
         assert!(app.ui.status.contains("PFL") && app.ui.status.contains("Phones"), "{}", app.ui.status);
         solo_mode_menu(&mut app, "options.solo_mode", json!({"mode": "sip"}));
         assert!(app.ui.status.contains("SIP"), "{}", app.ui.status);
+    }
+
+    /// A press with Command on a Solo button in AFL opens the level window; dragged up it raises
+    /// the level and let go it closes. A press let go without a drag leaves it open, its fader with
+    /// the keys. With Control as well (Shift on Windows), 0 dB. A press on the open window closes it.
+    /// The solo never changes.
+    #[test]
+    fn a_command_press_on_solo_opens_follows_the_drag_and_closes_on_release() {
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        let solo = |app: &SoundApp| app.engine.session().tracks[0].mixer.solo;
+        let at = egui::pos2(100.0, 200.0);
+        for mods in [Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE }, Modifiers { command: true, ctrl: true, ..Modifiers::NONE }] {
+            app.run("mix.afl_pfl_level", json!({"reset": true})).unwrap();
+            level_press(&mut app, mods, at);
+            assert!(app.ui.show_listen_level, "opens on the press");
+            level_follow(&mut app, true, false, Some(at - vec2(0.0, 60.0)));
+            let raised = soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl);
+            assert!(raised > 0.5 && raised <= 6.0, "dragged up: {raised}");
+            level_follow(&mut app, false, true, Some(at - vec2(0.0, 60.0)));
+            assert!(!app.ui.show_listen_level, "closes on release after a drag");
+            assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl), raised, "and keeps the level");
+            level_follow(&mut app, false, false, None);
+            assert!(app.level_press.is_none() && !solo(&app));
+            // A click: open, and stays open with the keys on its fader.
+            level_press(&mut app, mods, at);
+            level_follow(&mut app, false, true, Some(at));
+            assert!(app.ui.show_listen_level && app.focus_listen_level, "stays open for the keys");
+            // The click's own Solo click does nothing more.
+            let track = app.engine.session().tracks[0].id;
+            crate::solo_mute::solo_click(&mut app, track, mods);
+            assert!(app.ui.show_listen_level && !solo(&app));
+            level_follow(&mut app, false, false, None);
+            // A press on the open window closes it.
+            level_press(&mut app, mods, at);
+            assert!(!app.ui.show_listen_level, "closes");
+            level_follow(&mut app, false, true, Some(at));
+            level_follow(&mut app, false, false, None);
+            assert!(!app.ui.show_listen_level && !solo(&app));
+        }
+        app.run("mix.afl_pfl_level", json!({"db": -12})).unwrap();
+        level_press(&mut app, Modifiers { command: true, mac_cmd: true, ctrl: true, ..Modifiers::NONE }, at);
+        assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl), 0.0, "Command-Control: 0 dB");
+        assert!(!app.ui.show_listen_level, "and nothing opens");
+        level_follow(&mut app, false, true, Some(at));
+        level_follow(&mut app, false, false, None);
+        app.run("mix.afl_pfl_level", json!({"db": -12})).unwrap();
+        level_press(&mut app, Modifiers { command: true, ctrl: true, shift: true, ..Modifiers::NONE }, at);
+        assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl), 0.0, "Control-Shift: 0 dB");
+        assert!(!solo(&app));
+    }
+
+    /// The AFL/PFL prompt's OK opens I/O Setup with the AFL/PFL Path row focused; Cancel leaves SIP.
+    #[test]
+    fn the_prompts_ok_opens_io_setup_on_the_row_and_cancel_leaves_sip() {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        for (button, opens) in [("OK", true), ("Cancel", false)] {
+            let mut app = app();
+            crate::menus::invoke_menu(&mut app, "options.solo_mode_afl", "Options > Solo Mode > AFL (After Fader Listen)");
+            let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(4);
+            h.get_by_role_and_label(Role::Button, button).click();
+            h.run_steps(4);
+            assert_eq!(h.state().ui.show_io_setup, opens, "{button}");
+            assert!(h.state().dialogs.open.is_none() && h.state().engine.session().edit.solo_mode == "sip", "{button}");
+            if opens {
+                assert!(h.get_by_role_and_label(Role::ComboBox, "AFL/PFL Path").is_focused(), "the row has the focus");
+            }
+        }
+    }
+
+    /// Solo Safe means nothing in AFL and PFL, so its mark isn't shown there; the flag stays.
+    #[test]
+    fn the_solo_safe_mark_shows_only_in_place() {
+        let mut app = app();
+        let t = app.engine.session().tracks[0].id;
+        app.run("mix.solo_safe", json!({"track": t.0, "value": true})).unwrap();
+        let shows = |app: &SoundApp| crate::solo_mute::shows_solo_safe(app.engine.session(), &app.engine.session().tracks[0]);
+        assert!(shows(&app));
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        assert!(!shows(&app) && app.engine.session().tracks[0].mixer.solo_safe);
+        app.run("options.solo_mode", json!({"mode": "sip"})).unwrap();
+        assert!(shows(&app));
     }
 }

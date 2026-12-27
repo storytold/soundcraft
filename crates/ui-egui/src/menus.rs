@@ -537,8 +537,6 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let response = ui.add_enabled(enabled, btn);
     let response = if says_not_available_yet(&n.path, id.as_deref()) {
         response.on_disabled_hover_text(crate::localization::text("Not available yet."))
-    } else if id.as_deref().and_then(|id| listen_mode_refusal(app, id)).is_some() {
-        response.on_disabled_hover_text(crate::localization::text(LISTEN_MODE_HINT))
     } else {
         response
     };
@@ -773,16 +771,15 @@ fn unavailable_solo_mode(path: &str) -> bool {
     path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| leaf.starts_with("Momentary"))
 }
 
-/// What hovering the AFL or PFL item says while the session has no AFL/PFL path.
-pub(crate) const LISTEN_MODE_HINT: &str = "Choose an AFL/PFL Path in Setup › I/O first.";
-
-/// Why the AFL or PFL Solo Mode command `id` is off now (the session has no AFL/PFL path), as
-/// the command says it.
-pub(crate) fn listen_mode_refusal(app: &SoundApp, id: &str) -> Option<String> {
-    if !matches!(id, "options.solo_mode_afl" | "options.solo_mode_pfl") {
-        return None;
-    }
-    soundcraft_engine::find_command(id).and_then(|c| c.info(&app.engine).disabled_reason)
+/// Whether picking Solo Mode command `id` with `params` asks for AFL or PFL while the session has no
+/// AFL/PFL path: the window then offers to open I/O Setup instead of switching.
+pub(crate) fn wants_afl_pfl_path(app: &SoundApp, id: &str, params: &Value) -> bool {
+    let listen = match id {
+        "options.solo_mode_afl" | "options.solo_mode_pfl" => true,
+        "options.solo_mode" => matches!(params.get("mode").and_then(Value::as_str), Some("afl" | "pfl")),
+        _ => false,
+    };
+    listen && soundcraft_mix::afl_pfl_path_index(app.engine.session()).is_none()
 }
 
 /// Parameters implied by the menu item a command was reached through.
@@ -977,7 +974,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     }
     let params = params_for(path, id);
     if matches!(id, "options.solo_mode" | "options.solo_mode_afl" | "options.solo_mode_pfl") {
-        crate::panels::io_listen_paths::solo_mode_menu(app, id, params);
+        if wants_afl_pfl_path(app, id, &params) {
+            app.dialogs.set(crate::dialogs::Dialog::AflPflPathPrompt);
+        } else {
+            crate::panels::io_listen_paths::solo_mode_menu(app, id, params);
+        }
         return;
     }
     let _ = crate::dialogs::run_or_ask(app, id, params);
@@ -1551,8 +1552,8 @@ mod tests {
     use crate::{Services, SoundApp};
 
     /// Options › Solo Mode ticks the solo mode and the latch choice in effect, and picking one of
-    /// them leaves the other alone. Momentary isn't available, and AFL and PFL wait for an AFL/PFL
-    /// path, so they are disabled until then and ticked when in effect.
+    /// them leaves the other alone. Momentary isn't available. AFL and PFL are always there; with
+    /// no AFL/PFL path, picking one offers to open I/O Setup and the mode stays.
     #[test]
     fn solo_mode_menu_ticks_the_choices_in_effect_and_keeps_them_apart() {
         const SIP: &str = "Options > Solo Mode > SIP (Solo In Place)";
@@ -1576,11 +1577,12 @@ mod tests {
         let id = |path: &str| command_for_path(path, &ui_aliases()).expect("a command");
         let state = |app: &SoundApp, path: &str| item_state(app, path, Some(&id(path)));
         for path in [AFL, PFL] {
-            assert_eq!(state(&app, path), (false, false), "{path}: disabled without a path");
-            assert!(
-                !says_not_available_yet(path, Some(&id(path))) && listen_mode_refusal(&app, &id(path)).is_some(),
-                "{path}: hovering says what is missing"
-            );
+            assert_eq!(state(&app, path), (true, false), "{path}: enabled, not ticked, without a path");
+            assert!(!says_not_available_yet(path, Some(&id(path))));
+            invoke_menu(&mut app, &id(path), path);
+            assert_eq!(app.dialogs.open_name(), Some("afl_pfl_path_prompt"), "{path}: offers to open I/O Setup");
+            assert_eq!(app.engine.session().edit.solo_mode, "sip", "{path}: the mode stays");
+            app.dialogs.open = None;
         }
         assert!(![SIP, XOR, LATCH].iter().any(|p| says_not_available_yet(p, None)));
         app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();

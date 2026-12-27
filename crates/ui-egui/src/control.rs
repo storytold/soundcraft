@@ -709,15 +709,6 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
-                // AFL or PFL without an AFL/PFL path, by its command or by its menu path.
-                Some(id)
-                    if let Some(why) = crate::menus::listen_mode_refusal(app, &id).or_else(|| {
-                        soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases())
-                            .and_then(|by_path| crate::menus::listen_mode_refusal(app, &by_path))
-                    }) =>
-                {
-                    err(why)
-                }
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
                 Some(id) => {
