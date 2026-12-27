@@ -602,19 +602,18 @@ impl MixEngine {
     /// as each may take a good part of a block. Only those the next block runs: not a bypassed or
     /// inactive insert, nor anything on an inactive track, nor anything on a VCA track (none of its
     /// plugins runs), nor an instrument on a track that renders none (only Instrument and MIDI
-    /// tracks do). True when one started: the caller then leaves out other work that may start a
-    /// plugin ([`MixEngine::flush_edits`]), so a callback starts at most one. No allocation.
-    pub fn start_one_ahead(&mut self, s: &Session) -> bool {
+    /// tracks do). The caller leaves it out when [`MixEngine::flush_edits`] started one in the
+    /// same callback, so a callback starts at most one. No allocation.
+    pub fn start_one_ahead(&mut self, s: &Session) {
         for t in s.tracks.iter().filter(|t| !t.inactive && t.kind != TrackKind::Vca) {
             let Some(strip) = self.strips.get_mut(&t.id) else { continue };
             let inserts = t.mixer.inserts.iter().zip(&mut strip.plugins);
             let playing = inserts.filter(|(ins, _)| ins.as_ref().is_some_and(|i| i.active && !i.bypass)).filter_map(|(_, p)| p.as_mut());
             let instrument = if matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) { strip.instrument.as_mut() } else { None };
             if playing.chain(instrument).any(|p| !p.failed && p.plugin.start_ahead()) {
-                return true;
+                return;
             }
         }
-        false
     }
 
     /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
@@ -933,11 +932,13 @@ impl MixEngine {
     }
 
     /// While nothing is rendered: instruments take in what was edited in their own windows
-    /// ([`Plugin::flush_edits`]).
-    pub fn flush_edits(&mut self) {
+    /// ([`Plugin::flush_edits`]). True when that had to start an instrument.
+    pub fn flush_edits(&mut self) -> bool {
+        let mut started = false;
         for i in self.strips.values_mut().filter_map(|s| s.instrument.as_mut()).filter(|i| !i.failed) {
-            i.plugin.flush_edits();
+            started |= i.plugin.flush_edits();
         }
+        started
     }
 
     /// Hold `a` over the instances it names until the next call. No allocation.

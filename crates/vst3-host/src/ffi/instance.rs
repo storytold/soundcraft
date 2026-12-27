@@ -277,6 +277,11 @@ impl Instance {
         self.active
     }
 
+    /// Whether it is in the processing state ([`Instance::start_processing`]).
+    pub fn is_processing(&self) -> bool {
+        self.processing
+    }
+
     /// Offline (`kOffline`: no realtime pressure, e.g. a bounce) or realtime processing, from the
     /// next [`Instance::configure`] on.
     pub fn set_offline(&mut self, offline: bool) {

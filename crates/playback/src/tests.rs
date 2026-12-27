@@ -3210,6 +3210,80 @@ fn an_instrument_on_a_track_that_renders_none_does_not_start_while_stopped() {
     assert!(!started(TrackKind::Aux), "on an aux track");
 }
 
+/// An instrument with an edit waiting from its window, as a VST3 one is when it was reset: flushing
+/// the edit starts it, as a block would.
+struct Flushing {
+    plugin: Box<dyn Plugin>,
+    ready: bool,
+    flushes: Arc<AtomicU32>,
+    starts: Arc<AtomicU32>,
+}
+
+impl Plugin for Flushing {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.plugin.info()
+    }
+    fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
+        self.plugin.prepare(rate, block, channels);
+    }
+    fn reset(&mut self) {}
+    fn start_ahead(&mut self) -> bool {
+        let starts = !std::mem::replace(&mut self.ready, true);
+        self.starts.fetch_add(u32::from(starts), Ordering::Relaxed);
+        starts
+    }
+    fn flush_edits(&mut self) -> bool {
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        self.start_ahead()
+    }
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.plugin.set_param(id, value)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.plugin.param(id)
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+}
+
+/// While the plugins start one by one, the edits made in an instrument's window still reach it in
+/// every stopped callback (a state read then finds them), and a callback starts at most one plugin,
+/// whether the flush or the start ahead does it.
+#[test]
+fn edits_from_a_window_are_flushed_in_every_stopped_callback_while_plugins_start_ahead() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let (_, mut st, tx) = tone_session();
+    let (flushes, starts) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.fake"));
+    let mut made = Vec::new();
+    for slot in [soundcraft_mix::INSTRUMENT_SLOT, 0, 1, 2] {
+        if slot != soundcraft_mix::INSTRUMENT_SLOT {
+            s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:test.fake"));
+        }
+        let plugin = Box::new(Flushing {
+            plugin: soundcraft_dsp::create("gain").unwrap(),
+            ready: false,
+            flushes: Arc::clone(&flushes),
+            starts: Arc::clone(&starts),
+        });
+        made.push(PreparedInstance { track: t, slot, id: "clap:test.fake".into(), ch: 2, plugin });
+    }
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
+    let mut out = [0.0f32; 256];
+    st.fill(&mut out, 2);
+    let (mut last_flushes, mut last_starts) = (flushes.load(Ordering::Relaxed), starts.load(Ordering::Relaxed));
+    for _ in 0..6 {
+        st.fill(&mut out, 2);
+        let (f, n) = (flushes.load(Ordering::Relaxed), starts.load(Ordering::Relaxed));
+        assert_eq!(f, last_flushes + 1, "the edit is flushed in this callback");
+        assert!(n <= last_starts + 1, "at most one plugin starts in a callback: {last_starts} then {n}");
+        (last_flushes, last_starts) = (f, n);
+    }
+    assert_eq!(last_starts, 4, "they all started in the end");
+}
+
 #[test]
 fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     use soundcraft_model::{ChannelFormat, TrackKind};
