@@ -1205,7 +1205,8 @@ pub(crate) fn place_decoded(
         let saved_since =
             || format!("{name} plays from the original file until the session is saved again: it was still being read during the last save");
         if let Some(why) = original.warning.or_else(|| e.path.is_some().then(saved_since)) {
-            r["warning"] = json!(why);
+            let both = r["warning"].as_str().map_or_else(|| why.clone(), |first| format!("{first}\n{why}"));
+            r["warning"] = json!(both);
             e.message(why);
         }
         return Ok((r, Placed(None)));
@@ -1223,11 +1224,19 @@ pub(crate) fn place_decoded(
     Ok((r, Placed(Some(file))))
 }
 
-/// The format of a new audio track made for a file with `channels` channels.
+/// The format of a new audio track made for a file with `channels` channels. Up to 16 it has as many as the file,
+/// so all of them play. Where several formats have that many, it is the one with the widest bed below its heights:
+/// a file that names its speakers gets their own ([`file_track_format`]). Past 16 no track plays them all.
 pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
     match channels {
-        // 7.1.4 is the only 12-channel layout in the registry.
+        9 => ChannelFormat::Atmos702,
+        10 => ChannelFormat::Atmos712,
+        11 => ChannelFormat::Atmos704,
         12 => ChannelFormat::Atmos714,
+        13 => ChannelFormat::Atmos904,
+        14 => ChannelFormat::Atmos914,
+        15 => ChannelFormat::Atmos906,
+        16 => ChannelFormat::Atmos916,
         _ => ChannelFormat::for_channels(channels),
     }
 }
@@ -1271,12 +1280,16 @@ fn place_import(
         sx.time_reference = time_reference;
     }
     let frames = s.source(src).map_or(0, |x| i64::try_from(x.frames).unwrap_or(0));
+    let mut warning = None;
     let track = match target {
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
             // The clip plays the channels that were decoded, whatever the file's header says.
             let format = if track_format.channels() == channels { track_format } else { new_track_format(channels) };
+            if format.channels() < channels {
+                warning = Some(format!("{name} has {channels} channels, more than a track plays: only the first {} are heard", format.channels()));
+            }
             let t = s.add_track(TrackKind::Audio, format, Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
@@ -1284,7 +1297,12 @@ fn place_import(
     let cid = s.new_clip_id();
     let stem = s.source(src).map(|x| x.name.clone()).unwrap_or_default();
     crate::edit::place_clip(s, track, Clip::audio(cid, stem, src, 0, at, frames));
-    Ok(json!({"track": track, "clip": cid, "source": src, "frames": frames, "channels": channels}))
+    let mut r = json!({"track": track, "clip": cid, "source": src, "frames": frames, "channels": channels});
+    if let Some(why) = warning {
+        r["warning"] = json!(why);
+        e.message(why);
+    }
+    Ok(r)
 }
 
 /// Loads an audio file's bytes into an instrument or MIDI track's Sampler as one undo step ("Load
