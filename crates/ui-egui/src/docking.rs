@@ -609,6 +609,7 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     app.plugin_slot.item_focused &= slot;
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
+    let asked = (app.plugin_manager.reveal, app.plugin_browser.reveal);
     // A plugin window put back by docking reads the marks again, as opening it from the menu does.
     let shown = |p: Panel| layout.contains(&p);
     if shown(Panel::Plugins) && !app.ui.show_plugins {
@@ -642,12 +643,10 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
             app.plugin_slot.reveal
         };
     }
-    if shown(Panel::Plugins) {
-        app.plugin_manager.reveal = false;
-    }
-    if shown(Panel::PluginBrowser) {
-        app.plugin_browser.reveal = false;
-    }
+    // `show` still brings it in front of Mix, unless it was closed or put behind another tab meanwhile.
+    let waits = |p: Panel| if edit || !app.ui.mix_separate { shows(layout, p) } else { elsewhere };
+    app.plugin_manager.reveal = asked.0 && waits(Panel::Plugins);
+    app.plugin_browser.reveal = asked.1 && waits(Panel::PluginBrowser);
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
         app.ui.show_midi_editor = layout.contains(&Panel::Midi);
@@ -694,6 +693,10 @@ pub fn command(app: &mut crate::SoundApp, id: &str, params: &Value) -> Result<Va
     let edit = app.ui.window == crate::MainWindow::Edit || plugin_panel.is_some() && plugin_panels_elsewhere(app, false);
     if !edit && ["panel", "target"].iter().any(|field| matches!(params.get(*field).and_then(Value::as_str), Some("clips" | "midi"))) {
         return Err("Clips and MIDI panels belong to the Edit window".into());
+    }
+    let beside = params.get("target").and_then(Value::as_str);
+    if !edit && matches!(beside, Some("plugins" | "pluginBrowser")) && plugin_panels_elsewhere(app, false) {
+        return Err("The plugin panels are in the main window while Mix floats over it".into());
     }
     let fields = match params {
         Value::Object(fields) => fields.clone(),
@@ -986,8 +989,9 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     // Floating windows stay inside the app window; a drop at an empty window edge makes a dock there, and the top and
     // bottom edges take frames (`DockConfig::default()`).
     let config = DockConfig::default().native_windows(false);
-    let asked = [(Panel::PluginBrowser, app.plugin_browser.reveal), (Panel::Plugins, app.plugin_manager.reveal)];
-    let raise = asked.into_iter().find_map(|(panel, reveal)| reveal.then_some(panel));
+    // One a pass, the browser last, as `sync` reveals them.
+    let asked = [(Panel::Plugins, &mut app.plugin_manager.reveal), (Panel::PluginBrowser, &mut app.plugin_browser.reveal)];
+    let raise = asked.into_iter().find_map(|(panel, reveal)| (workspace.layout().contains(&panel) && std::mem::take(reveal)).then_some(panel));
     let output = ui
         .push_id(area_id(window), |ui| {
             let mut panels = Panels { app: &mut *app, edit };
@@ -998,6 +1002,9 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     app.docks.specs = specs;
     let _ = sync(&mut workspace, app, edit, here);
     publish_visibility(app, &workspace, edit, here);
+    if app.plugin_manager.reveal || app.plugin_browser.reveal {
+        ui.ctx().request_repaint();
+    }
     let actions: Vec<_> = output.actions.into_iter().chain(output.requested).collect();
     let actions = match &fitted {
         Some(fitted) => actions.into_iter().map(|action| keep_saved_size(action, &workspace, fitted)).collect(),
@@ -1120,13 +1127,18 @@ mod tests {
             assert_eq!(dock(&mut app, Edit, json!({"operation": "activate", "panel": "tracks"})), (PanelState::Open, false));
             assert_eq!(dock(&mut app, Mix, activate), (PanelState::Front, true));
         }
+        dock(&mut app, Mix, json!({"operation": "float", "panel": "pluginBrowser", "rect": [40, 80, 800, 400]}));
+        assert!(app.plugin_browser.reveal, "moved before it's drawn, it still has to come to the front");
+        let beside = json!({"operation": "move", "panel": "tracks", "target": "pluginBrowser"});
+        assert!(super::command(&mut app, "ui.dock", &beside).unwrap_err().contains("main window"));
+        dock(&mut app, Edit, json!({"operation": "move", "panel": "pluginBrowser", "target": "tracks"}));
         app.docking_context.as_ref().unwrap().set_embed_viewports(false);
         dock(&mut app, Edit, json!({"operation": "activate", "panel": "tracks"}));
         let own_window = dock(&mut app, Mix, json!({"operation": "activate", "panel": "pluginBrowser"}));
         assert_eq!(own_window, (PanelState::Open, false), "a Mix window of its own has its own panel");
         app.docking_context.as_ref().unwrap().set_embed_viewports(true);
         dock(&mut app, Mix, json!({"operation": "close", "panel": "pluginBrowser"}));
-        assert!(!app.ui.show_plugin_browser);
+        assert!(!app.ui.show_plugin_browser && !app.plugin_browser.reveal);
     }
 
     /// With one main window, the panel follows to the layout on screen instead of staying in the hidden one.

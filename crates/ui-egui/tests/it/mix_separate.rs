@@ -413,3 +413,42 @@ fn a_plugin_panel_takes_each_letter_once_while_mix_floats_over_the_main_window()
         assert_eq!(typed(&mut h, "b"), "axb", "{command}: a press on Mix covers it, and it's there again once Mix is moved aside");
     }
 }
+
+#[test]
+fn plugin_panels_come_in_front_of_mix_when_both_are_asked_for_and_from_a_docked_panel() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let mut h = crate::plugin_browser::harness(crate::plugin_browser::app(true));
+    for (command, params) in [
+        ("window.plugin_browser", json!({"value": true})),
+        ("window.plugins", json!({"value": true})),
+        ("ui.dock", json!({"operation": "moveFloating", "panel": "pluginBrowser", "rect": [540, 100, 800, 300]})),
+        ("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [540, 420, 500, 300]})),
+        ("ui.plugin_slot", json!({"slot": 0})),
+        ("ui.dock", json!({"operation": "move", "panel": "pluginSlot", "target": "tracks", "zone": "tab"})),
+        ("window.mix_separate", json!({"value": true})),
+    ] {
+        h.state_mut().run(command, params).unwrap();
+        h.run_steps(3);
+    }
+    let title = h.get_by_label_contains("  Mix").rect().center_top() + vec2(0.0, 12.0);
+    let covered = |h: &mut Harness<'_, SoundApp>| {
+        h.run_steps(3);
+        let layer = |at| h.ctx.layer_id_at(at);
+        // The docked Insert Plugin panel, at the left, has such a field too.
+        let fields = ["Search plugins and presets", "Search installed plugins"]
+            .map(|field| h.get_all_by_label(field).map(|field| field.rect().center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap());
+        fields.map(|field| layer(field) == layer(title))
+    };
+    let cover = |h: &mut Harness<'_, SoundApp>| {
+        h.drag_at(title);
+        h.drop_at(title);
+        assert_eq!(covered(h), [true, true], "a press on Mix covers them");
+    };
+    cover(&mut h);
+    let app = h.state_mut();
+    (app.plugin_browser.opened(), app.plugin_manager.opened());
+    assert_eq!(covered(&mut h), [false, false]);
+    cover(&mut h);
+    h.get_by_label("Full browser").click();
+    assert!(!covered(&mut h)[0], "asked for by a panel in the main window");
+}
