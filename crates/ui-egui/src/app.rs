@@ -233,6 +233,7 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            stems: None,
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -453,7 +454,7 @@ impl SoundApp {
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev
             || self.engine.state_generation_count() != self.last_gen_count
-            || (self.trim_dirty && self.player.is_some())
+            || (self.trim_dirty && self.player.as_ref().is_some_and(Player::can_accept_session))
         {
             self.update_player_session();
         }

@@ -1716,7 +1716,11 @@ fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Ve
     let before = app.engine.session_arc();
     let Some(track) = before.track(id) else { return false };
     let offset = separate_offset(track, app.position());
-    let db = (db - offset).max(-144.0);
+    let requested_base = db - offset;
+    if requested_base < -144.0 && track.mixer.volume_db > -144.0 {
+        app.ui.say(crate::localization::text("The retained Trim offset prevents reaching that level. Adjust or coalesce Trim first.").into());
+    }
+    let db = requested_base.max(-144.0);
     if db > 12.0 {
         app.ui.say(crate::localization::text("That level is outside the fader range with the current Trim offset. Adjust Trim first.").into());
         return false;

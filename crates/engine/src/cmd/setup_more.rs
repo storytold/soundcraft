@@ -938,6 +938,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         if trim {
             s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, tr.id.0), true);
+            // A new track has no held Trim fader. Leave an existing imported
+            // ride in Read so the next playback cannot silently erase it.
+            if tr.mixer.automation_mode == soundcraft_model::AutomationMode::Write
+                && tr.lane(&super::trim_param()).is_some_and(|lane| !lane.points.is_empty())
+            {
+                tr.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+            }
         }
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
         crate::record_safe::set(s, tr.id, crate::record_safe::is_on(&other, donor_id));
@@ -979,29 +986,6 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for plugin in crate::track_plugins_mut(&mut tr) {
             plugin.sample = plugin.sample.and_then(|sid| map.get(&sid.0).copied());
         }
-        // Busses are matched by name (created when missing); output paths by `import_output_route`.
-        // A donor bus missing here whose name an output path holds is not created (one name, one
-        // route); it is reported in `missing` and becomes no route, as an unavailable path does.
-        let track = tr.name.clone();
-        let remap = |s: &mut Session, r: &Route, missing: &mut Vec<String>| -> Route {
-            match r {
-                Route::Bus(b) => other.bus(*b).map_or(Route::None, |ob| {
-                    if s.bus_by_name(&ob.name).is_none() && s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(&ob.name)) {
-                        missing.push(format!("{track}: bus `{}` has the name of an output path in this session", ob.name));
-                        return Route::None;
-                    }
-                    Route::Bus(s.add_bus(&ob.name, ob.format))
-                }),
-                x => x.clone(),
-            }
-        };
-        tr.mixer.input = remap(s, &tr.mixer.input, &mut missing);
-        let output = remap(s, &tr.mixer.output, &mut missing);
-        tr.mixer.output = import_output_route(s, &other, &track, output, &mut missing);
-        for slot in tr.mixer.sends.iter_mut().flatten() {
-            let target = remap(s, &slot.target, &mut missing);
-            slot.target = import_output_route(s, &other, &track, target, &mut missing);
-        }
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
         s.tracks.insert(pos, tr);
@@ -1012,6 +996,30 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(tr) = s.track_mut(*id) {
             tr.folder = folder.and_then(|f| here.get(&f.0).copied());
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
+        }
+    }
+    let tracks: Vec<_> = links.iter().map(|(donor, ..)| *donor).zip(out.iter().copied()).collect();
+    import_busses(s, &other, &tracks, &mut missing);
+    for &id in &out {
+        let Some((track, output, sends)) = s.track(id).map(|tr| {
+            (
+                tr.name.clone(),
+                tr.mixer.output.clone(),
+                tr.mixer.sends.iter().map(|slot| slot.as_ref().map(|send| send.target.clone())).collect::<Vec<_>>(),
+            )
+        }) else {
+            continue;
+        };
+        let output = import_output_route(s, &other, &track, output, &mut missing);
+        let sends: Vec<Option<Route>> =
+            sends.into_iter().map(|target| target.map(|route| import_output_route(s, &other, &track, route, &mut missing))).collect();
+        if let Some(tr) = s.track_mut(id) {
+            tr.mixer.output = output;
+            for (slot, target) in tr.mixer.sends.iter_mut().zip(sends) {
+                if let (Some(slot), Some(target)) = (slot.as_mut(), target) {
+                    slot.target = target;
+                }
+            }
         }
     }
     import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
@@ -1072,6 +1080,93 @@ fn import_output_route(s: &mut Session, donor: &Session, track: &str, route: Rou
     }
     missing.push(format!("{track}: output path `{name}` is unavailable or different in this session"));
     Route::None
+}
+
+/// Points the routes of imported tracks at the busses of this session. They are matched by name (created when missing),
+/// so that a track and its folder find each other when they are imported one after the other, in either order. A donor
+/// bus missing here whose name an output path holds is not created (one name, one route); it is reported in `missing`
+/// and becomes no route, as an unavailable path does. A folder that sums its tracks gets a bus of its own when a track
+/// here hears the one of that name already, and the folders that hear one bus with it share that. It is called after the
+/// folder as it is named here, when the donor's bus has its name from the folder's, and it is not made with the name of
+/// another of the donor's busses, whose tracks would find it (a bus here with that name is never taken for the folder,
+/// whatever plays into it), nor with the name of an output path.
+/// `tracks` holds each of the donor's tracks with what it is here.
+fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)], missing: &mut Vec<String>) {
+    let output_path = |s: &Session, name: &str| s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name));
+    let ids: Vec<TrackId> = tracks.iter().map(|(donors, _)| *donors).collect();
+    let folders = super::track::summing_folders(donor, &ids);
+    let mut busses: std::collections::BTreeMap<u64, BusId> = Default::default();
+    let mut blocked: std::collections::BTreeSet<u64> = Default::default();
+    for mixer in ids.iter().filter_map(|id| donor.track(*id)).map(|t| &t.mixer) {
+        let sends = mixer.sends.iter().flatten().map(|send| &send.target);
+        for route in [&mixer.input, &mixer.output].into_iter().chain(sends) {
+            if let Route::Bus(b) = route
+                && !folders.iter().any(|(_, own)| own == b)
+                && let Some(bus) = donor.bus(*b)
+            {
+                if s.bus_by_name(&bus.name).is_none() && output_path(s, &bus.name) {
+                    blocked.insert(b.0);
+                } else {
+                    busses.insert(b.0, s.add_bus(&bus.name, bus.format));
+                }
+            }
+        }
+    }
+    for (folder, b) in folders {
+        let here = tracks.iter().find(|(donors, _)| *donors == folder).and_then(|(_, here)| s.track(*here));
+        if let (Some(here), Some(there), Some(bus)) = (here, donor.track(folder), donor.bus(b))
+            && !busses.contains_key(&b.0)
+        {
+            if s.bus_by_name(&bus.name).is_none() && output_path(s, &bus.name) {
+                blocked.insert(b.0);
+                continue;
+            }
+            let heard = |name: &str| {
+                let Some(existing) = s.bus_by_name(name) else { return false };
+                s.tracks.iter().any(|t| {
+                    let Route::Bus(input) = t.mixer.input else { return false };
+                    // Incoming tracks still have the donor's bus ids. Only a bus already mapped here can be heard.
+                    if tracks.iter().any(|(_, id)| *id == t.id) { busses.get(&input.0) == Some(&existing.id) } else { input == existing.id }
+                })
+            };
+            let donors = |name: &str| donor.busses.iter().any(|other| other.id != b && other.name.eq_ignore_ascii_case(name));
+            // A name that another of the donor's busses has is never the folder's: a bus of that name here may be one that
+            // an earlier import or this import made for that route, and nothing tells it from one a local track made.
+            let donor_output = |name: &str| donor.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name));
+            let blocked_output = |name: &str| s.bus_by_name(name).is_none() && output_path(s, name);
+            let taken = |name: &str| heard(name) || donors(name) || blocked_output(name) || (name != bus.name && donor_output(name));
+            // The donor's name as long as it is free or nothing here hears that bus: the folder's tracks find it by that.
+            let mut name = bus.name.clone();
+            if here.name != there.name && super::track::bus_named_after(&name, &there.name) && heard(&name) {
+                name = format!("{} Bus", here.name);
+            }
+            if taken(&name) {
+                let used = |name: &str| s.bus_by_name(name).is_some() || donors(name) || output_path(s, name) || donor_output(name);
+                let count = s.busses.len().saturating_add(donor.busses.len()).saturating_add(s.outputs.len()).saturating_add(donor.outputs.len());
+                name = super::track::unused_bus_name(&name, count, used);
+            }
+            busses.insert(b.0, s.add_bus(&name, bus.format));
+        }
+    }
+    for (_, here) in tracks {
+        let Some(track) = s.track_mut(*here) else { continue };
+        let track_name = track.name.clone();
+        let sends = track.mixer.sends.iter_mut().flatten().map(|send| &mut send.target);
+        for route in [&mut track.mixer.input, &mut track.mixer.output].into_iter().chain(sends) {
+            if let Route::Bus(b) = route {
+                if let Some(mapped) = busses.get(&b.0) {
+                    *route = Route::Bus(*mapped);
+                } else {
+                    if blocked.contains(&b.0)
+                        && let Some(ob) = donor.bus(*b)
+                    {
+                        missing.push(format!("{track_name}: bus `{}` has the name of an output path in this session", ob.name));
+                    }
+                    *route = Route::None;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1718,6 +1813,32 @@ mod tests {
         assert_eq!(e.session().track_by_name("Keys").unwrap().clips().len(), 1);
         assert!(e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Nope"]})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_session_data_preserves_recorded_write_trim_without_arming_it() {
+        use soundcraft_model::AutomationMode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        for name in ["Kick", "Snare"] {
+            donor.execute("mix.automation_mode", &json!({"track":name,"mode":"write"})).unwrap();
+            donor.execute("mix.volume_trim", &json!({"track":name,"enabled":true})).unwrap();
+        }
+        donor.execute("automation.set_point", &json!({"track":"Kick","param":"volume_trim","at":0,"value":3.0})).unwrap();
+        donor.execute("automation.set_point", &json!({"track":"Kick","param":"volume_trim","at":48000,"value":-2.0})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path":path,"tracks":["Kick","Snare"]})).unwrap();
+        let kick = e.session().track_by_name("Kick").unwrap();
+        assert!(soundcraft_model::volume_trim_enabled(e.session(), kick));
+        assert_eq!(kick.mixer.automation_mode, AutomationMode::Read);
+        let trim = kick.lane(&crate::cmd::trim_param()).unwrap();
+        assert_eq!(trim.value_at(0, 0.0), 3.0);
+        assert_eq!(trim.value_at(48000, 0.0), -2.0);
+        let snare = e.session().track_by_name("Snare").unwrap();
+        assert!(soundcraft_model::volume_trim_enabled(e.session(), snare));
+        assert_eq!(snare.mixer.automation_mode, AutomationMode::Write, "an empty Trim ride is safe to leave armed");
     }
 
     #[test]

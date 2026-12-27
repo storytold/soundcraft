@@ -56,7 +56,7 @@ impl SoundApp {
                     .track(*id)
                     .is_some_and(|t| self.volume_trim_active(t) && t.mixer.automation_mode == soundcraft_model::AutomationMode::Write)
             }) {
-                return Err(crate::localization::text("Finish the automation pass before changing this track").into());
+                return Err(crate::localization::text("Stop playback or leave Write mode before copying this track").into());
             }
             return Ok(Vec::new());
         }
@@ -69,6 +69,12 @@ impl SoundApp {
                 .transpose()
                 .map_err(|e| e.to_string())?;
             let param = super::volume_trim_param();
+            // A live write or pending Touch return can own points which are
+            // absent from the current lane but will be restored at Stop.
+            // Check ownership before filtering by currently visible points.
+            if (lane_clear || special_clear) && tracks.iter().any(|id| self.trim_lane_owned(*id)) {
+                return Err(crate::localization::text("Finish the automation pass before changing this track").into());
+            }
             tracks.retain(|id| {
                 self.engine.session().track(*id).and_then(|t| t.lane(&param)).is_some_and(|lane| {
                     clear || lane.points.iter().any(|pt| range.is_none_or(|r| (lane_clear && r.is_empty()) || (r.start <= pt.at && pt.at < r.end)))
@@ -215,6 +221,15 @@ impl SoundApp {
     fn announce_paste(&mut self, v: &Value) {
         if let Some(left) = left_out_automation(v) {
             self.ui.say(left);
+        }
+    }
+
+    /// Say on the status line, and through its live region, how many seams Heal Separation healed
+    /// and how many it skipped.
+    fn announce_heal(&mut self, v: &Value) {
+        if let (Some(healed), Some(skipped)) = (v["healed"].as_u64(), v["skipped"].as_array()) {
+            let count = skipped.len();
+            self.ui.say(crate::localized_format!("Healed: {healed}. Skipped: {count}.", healed = healed, count = count));
         }
     }
 
@@ -374,6 +389,30 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, that Write, Trim or Glide to Current left
+    /// lanes alone: it would otherwise look like it worked, or like nothing happened.
+    fn explain_skipped_lanes(&mut self, result: &Value) {
+        let n = result["skipped"].as_u64().unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        self.ui.status = if n == 1 {
+            crate::localization::text("1 plugin automation lane skipped: the session holds no current value for it").into()
+        } else {
+            crate::localized_format!("{n} plugin automation lanes skipped: the session holds no current value for them", n = n)
+        };
+        self.ui.announce_status();
+    }
+
+    /// After command `id` succeeded, say on the status line what its result alone doesn't show.
+    fn explain_result(&mut self, id: &str, result: &Value) {
+        match id {
+            "automation.write_to_current" | "automation.write_to_all" => self.explain_skipped_lanes(result),
+            c if c.starts_with("edit.automation_trim") || c.starts_with("edit.automation_glide") => self.explain_skipped_lanes(result),
+            _ => {}
+        }
+    }
+
     /// Say on the status line, and through its live region, how many of the tracks have no such send. When all have one,
     /// the line is cleared if it still shows how an earlier copy went; any other message stays.
     fn announce_copy_to_send(&mut self, result: &Value) {
@@ -395,7 +434,8 @@ impl SoundApp {
 
     /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the
     /// autosave of a session it replaced (`replacing`; kept when `keep`), or of one a save made
-    /// unneeded, unless a take Stop couldn't read still waits in its plan.
+    /// unneeded, unless a take Stop couldn't read still waits in its plan, or an import that plays
+    /// its original and that Undo or Redo can bring back is not saved yet.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
         // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
         if matches!(id, "session.save" | "session.save_as") {
@@ -406,7 +446,19 @@ impl SoundApp {
             self.release_autosave(keep);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
             self.recovered_by_command = false;
-            self.release_autosave(false);
+            // (an import Redo can bring back may have its autosave's copy as all that is left of it)
+            if !self.engine.plays_unsaved_original() {
+                self.release_autosave(false);
+            }
+        }
+    }
+
+    /// Says what an import or a save that went through could not do.
+    pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
+        let says =
+            matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
+        if let Some(why) = result["warning"].as_str().filter(|_| says) {
+            self.ui.say(crate::localization::error_text(why));
         }
     }
 
@@ -693,6 +745,7 @@ impl SoundApp {
                     }
                 }
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
+                self.say_warning(id, &v);
                 if id == "app.quit" {
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
@@ -728,6 +781,7 @@ impl SoundApp {
                     "edit.trim_block" => self.announce_block_trim(&v),
                     "mix.insert" => self.show_insert_section(&mut v),
                     "edit.paste" => self.announce_paste(&v),
+                    "edit.heal" => self.announce_heal(&v),
                     "track.playlist_promote" => self.announce_promotion(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
@@ -746,7 +800,7 @@ impl SoundApp {
                     "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
                     "track.split_into_mono" => self.report_split(&v),
                     "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
-                    _ => {}
+                    _ => self.explain_result(id, &v),
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

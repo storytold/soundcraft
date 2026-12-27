@@ -53,6 +53,9 @@ A request that gets no reply in time (90 s with `--control`, 60 s on the agents 
 `timeout`. `timeout: not run` means the request was still waiting for the app: it was dropped, will not run later, and is safe to
 send again. Any other `timeout` means it had started and may still apply, so inspect the session before sending it again.
 
+`file.bounce_stems` renders over many frames behind the bounce progress window and is answered when its last file is written.
+Requests behind it wait. If it is cancelled or fails, the stems already written stay.
+
 ### Signing in
 
 Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
