@@ -2071,6 +2071,8 @@ impl SoundApp {
                 }
                 TransportRequest::Stop | TransportRequest::Pause => {
                     self.drop_record_request();
+                    // A move asked for right after the Stop already set the selection, which stays.
+                    self.selection_cued |= reqs.as_slice().iter().any(TransportRequest::moves_playhead);
                     self.stop_play();
                 }
                 TransportRequest::TogglePlay => {
@@ -4185,6 +4187,33 @@ mod tests {
             let clips = app.engine.session().track(track).unwrap().clips();
             assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(96_000, pressed)], "{request:?}: the take to the press");
             assert!(kept, "{request:?}: its file stays");
+        }
+    }
+
+    /// A Stop and a move handled in one go, as from a control surface: with Insertion Follows Playback on, the
+    /// next Play starts where the move went, not where the Stop was.
+    #[test]
+    fn a_move_right_after_a_stop_is_where_the_next_play_starts() {
+        for follow in [false, true] {
+            for (id, params) in
+                [("transport.rtz", json!({})), ("transport.locate", json!({"at": 48_000})), ("transport.rewind", json!({"seconds": 1.0}))]
+            {
+                let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                app.run("options.insertion_follows_playback", json!({"value": follow})).unwrap();
+                app.run("transport.locate", json!({"at": 192_000})).unwrap();
+                app.run("transport.play", json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                assert!(app.is_playing());
+                app.run("transport.stop", json!({})).unwrap();
+                let at = app.run(id, params).unwrap()["at"].as_i64().unwrap();
+                app.handle_transport(1.0 / 60.0);
+                assert!(!app.is_playing());
+                assert!(at < 192_000, "{id}: {at}");
+                assert_eq!((app.position(), app.engine.session().edit.selection), (at, Range::point(at)), "{id}, follow {follow}");
+                app.run("transport.play", json!({})).unwrap();
+                app.handle_transport(0.0);
+                assert_eq!(app.position(), at, "{id}, follow {follow}: play starts there");
+            }
         }
     }
 
