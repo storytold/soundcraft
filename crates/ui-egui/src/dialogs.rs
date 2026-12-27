@@ -1074,6 +1074,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             | "session.save_template"
             | "file.export_selected_tracks_as_session"
             | "file.export_session_text"
+            | "file.export_midi"
             | "file.export_sibelius"
             | "file.print_score"
             | "file.export_clip_groups"
@@ -1357,6 +1358,14 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+    }
+}
+
+/// Says in the question whether to save that a recording is lost without it, when there is one.
+fn warn_of_unsaved_recording(ui: &mut egui::Ui, e: &Engine) {
+    if e.has_unsaved_recording() {
+        let lost = crate::localization::text("The new recording isn't saved yet. If you don't save, it will be lost.");
+        ui.label(egui::RichText::new(lost).font(bold(13.0)));
     }
 }
 
@@ -1747,6 +1756,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                        warn_of_unsaved_recording(ui, &app.engine);
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
@@ -2884,6 +2894,23 @@ mod tests {
         app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() });
         app.document_replaced();
         assert_eq!(app.dialogs.open_name(), Some("new_session"), "a dialog without session ids stays open");
+    }
+
+    #[test]
+    fn replacing_the_session_discards_a_change_meter_draft() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.ops.time_op = "change meter".into();
+        app.ops.meter_num = 7;
+        app.ops.meter_den = 8;
+        app.ui.show_time_ops = true;
+        app.document_replaced();
+        assert!(!app.ui.show_time_ops, "Apply must not write the old session's meter into the new one");
+        assert_eq!((app.ops.time_op.as_str(), app.ops.meter_num, app.ops.meter_den), ("insert", 4, 4));
+        app.ops.time_op = "cut".into();
+        app.ui.show_time_ops = true;
+        app.document_replaced();
+        assert!(app.ui.show_time_ops, "another Time Operations mode stays open");
+        assert_eq!(app.ops.time_op, "cut");
     }
 
     #[test]

@@ -100,7 +100,7 @@ pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip::elastic_ratio;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick};
-pub use file::bounce_job;
+pub use file::{bounce_job, stems_job};
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;

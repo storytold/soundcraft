@@ -7,6 +7,21 @@ fn p(r: Rect, x: f32, y: f32) -> Pos2 {
     pos2(r.min.x + r.width() * x, r.min.y + r.height() * y)
 }
 
+const PENCIL_TIP: egui::Vec2 = vec2(0.18, 0.82);
+
+/// Keep the toolbar artwork anchored to the sample under the pointer.
+pub(crate) fn pencil_cursor(ctx: &egui::Context, tip: Pos2) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("automation_pencil_cursor")));
+    let size = 24.0;
+    let rect = Rect::from_min_size(tip - PENCIL_TIP * size, vec2(size, size));
+    // The lane may contain either light or dark clips, regardless of theme.
+    for delta in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
+        draw(&painter, rect.translate(delta), "pencil", Color32::BLACK);
+    }
+    draw(&painter, rect, "pencil", Color32::WHITE);
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+}
+
 /// Draw icon `name` inside `r` with colour `c`.
 pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
     let s = Stroke::new((r.width() / 14.0).clamp(1.2, 2.4), c);
@@ -102,7 +117,7 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         }
         "pencil" => {
             painter.line_segment([p(r, 0.25, 0.75), p(r, 0.72, 0.28)], Stroke::new(s.width * 2.2, c));
-            painter.add(Shape::convex_polygon(vec![p(r, 0.18, 0.82), p(r, 0.22, 0.66), p(r, 0.34, 0.78)], c, Stroke::NONE));
+            painter.add(Shape::convex_polygon(vec![p(r, PENCIL_TIP.x, PENCIL_TIP.y), p(r, 0.22, 0.66), p(r, 0.34, 0.78)], c, Stroke::NONE));
         }
         "speaker" => {
             painter.add(Shape::convex_polygon(
