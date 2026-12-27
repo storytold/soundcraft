@@ -1,11 +1,6 @@
 use super::{SoundApp, midi_editor};
 
 impl SoundApp {
-    /// The open document and its revision: the same as long as nothing in it changes.
-    pub(crate) fn document_state(&self) -> (u64, u64) {
-        (self.doc_epoch, self.engine.revision)
-    }
-
     /// The open document was replaced outside [`Self::run`] (Recover, a session the browser read
     /// as bytes). Screenshot requests admitted for the old document must never receive the new
     /// one's pixels, so every replacement path bumps the epoch.

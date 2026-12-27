@@ -39,10 +39,10 @@ use clips::{
     ClipCut, PILL_BG, PILL_HEIGHT, PILL_INSET, PILL_MIN_WIDTH, PILL_PAD, clip_cut, clip_cut_in, clip_cuts, clip_marks, fade_curve_points,
     marks_pill_left, name_pill_width,
 };
-pub use drag::ClipDrag;
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub use drag::{ClipDrag, TrimSource};
 pub use folder_block::BlockDrag;
 pub(crate) use header::arrow;
 #[cfg(test)]

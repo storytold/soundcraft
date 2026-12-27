@@ -562,8 +562,8 @@ pub enum Gesture {
         track: TrackId,
         param: soundcraft_model::AutoParam,
         range: Option<soundcraft_time::Range>,
-        /// The document and its revision when pressed ([`SoundApp::document_state`]); any change to it ends the drag.
-        document: (u64, u64),
+        /// What was pressed: the drag ends when something else is in its place.
+        was: Option<edit_window::TrimSource>,
         /// Where the press was, down the window.
         from: f32,
         delta: f32,

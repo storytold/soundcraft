@@ -9859,20 +9859,20 @@ fn a_fade_handle_over_an_automation_lane_goes_before_the_trim() {
     assert!(fades > 0 && trims > 0, "{fades} fades, {trims} trims");
 }
 
-/// What is under a held trim may be gone after an undo, a command or another document: the trim is dropped, not
-/// written on what is there now.
+/// What is under a held trim may be gone after an undo or in another document: the trim is dropped, not written on what
+/// is there now. A change elsewhere, as when another track writes automation, leaves it alone.
 #[test]
-fn a_change_during_an_automation_trim_drops_it() {
-    type Change = fn(&mut SoundApp, TrackId);
-    let changes: [(&str, Change); 3] = [
-        ("undo", |app, _| assert!(app.engine.undo())),
-        ("a send in the lane's track", |app, t| {
-            let bus = app.engine.session().busses[0].name.clone();
-            app.engine.execute("mix.send", &json!({"track": t.0, "slot": 5, "bus": bus})).unwrap();
+fn an_automation_trim_ends_when_its_lane_changes_and_only_then() {
+    type Change = fn(&mut SoundApp);
+    let changes: [(&str, bool, Change); 3] = [
+        ("undo", true, |app| assert!(app.engine.undo())),
+        ("another document", true, |app| app.document_replaced()),
+        ("automation written on another track", false, |app| {
+            let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+            app.engine.execute("automation.set_point", &json!({"track": snare.0, "param": "volume", "at": 1_000, "value": -9.0})).unwrap();
         }),
-        ("another document", |app, _| app.document_replaced()),
     ];
-    for (what, change) in changes {
+    for (what, drops, change) in changes {
         let (mut h, kick, _) = pencil_over_breakpoints();
         h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
         let tl = timeline(&h);
@@ -9884,15 +9884,37 @@ fn a_change_during_an_automation_trim_drops_it() {
         h.hover_at(at + vec2(0.0, 12.0));
         h.run_steps(2);
         assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })), "{what}");
-        change(h.state_mut(), kick);
+        let revision = h.state().engine.revision;
+        change(h.state_mut());
+        assert!(h.state().engine.revision != revision || what == "another document", "{what}");
         let changed = volume_points(&h, kick);
         h.hover_at(at + vec2(0.0, 14.0));
         h.run_steps(2);
-        assert!(h.state().gesture.is_none(), "{what}: {:?}", h.state().gesture);
+        assert_eq!(h.state().gesture.is_none(), drops, "{what}: {:?}", h.state().gesture);
         h.drop_at(at + vec2(0.0, 14.0));
         h.run_steps(2);
-        assert_eq!(volume_points(&h, kick), changed, "{what}");
+        assert_eq!(volume_points(&h, kick) == changed, drops, "{what}");
     }
+}
+
+/// A send or a plugin without automation has no lane to compare: where the send plays and which plugin it is count too.
+#[test]
+fn another_send_or_plugin_in_the_slot_is_another_thing_to_trim() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.engine.execute("mix.new_bus", &json!({"name": "Other"})).unwrap();
+    let busses: Vec<String> = app.engine.session().busses.iter().take(2).map(|b| b.name.clone()).collect();
+    let mut seen = Vec::new();
+    for (bus, plugin) in busses.iter().zip(["gain", "compressor"]) {
+        app.engine.execute("mix.send", &json!({"track": kick.0, "slot": 5, "bus": bus})).unwrap();
+        app.engine.execute("mix.insert", &json!({"track": kick.0, "slot": 5, "plugin": plugin})).unwrap();
+        let of = |param| super::drag::trim_source(&app, kick, &param).unwrap();
+        seen.push((of(AutoParam::SendLevel(5)), of(AutoParam::Plugin { slot: 5, param: "0".into() }), of(AutoParam::Volume)));
+    }
+    assert_ne!(seen[0].0, seen[1].0);
+    assert_ne!(seen[0].1, seen[1].1);
+    assert_eq!(seen[0].2, seen[1].2);
 }
 
 /// A click there still places the insertion point, and Escape drops a trim.

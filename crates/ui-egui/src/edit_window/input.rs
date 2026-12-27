@@ -348,7 +348,7 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
             track: track.id,
             param: param.clone(),
             range: *range,
-            document: app.document_state(),
+            was: super::drag::trim_source(app, track.id, param),
             from: origin.y,
             delta,
         });

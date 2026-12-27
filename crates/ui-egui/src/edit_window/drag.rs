@@ -3,6 +3,7 @@ use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
 use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
+use soundcraft_model::AutoParam;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -126,6 +127,31 @@ fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, r
     }
 }
 
+/// What an automation trim was begun on: the lane as it is, in its document, and what it drives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrimSource {
+    document: u64,
+    lane: Option<soundcraft_model::AutomationLane>,
+    /// Where the send plays, or the plugin a parameter is of.
+    drives: Option<String>,
+}
+
+/// The [`TrimSource`] of `param` on `track` now, or `None` without the track.
+pub(super) fn trim_source(app: &SoundApp, track: TrackId, param: &AutoParam) -> Option<TrimSource> {
+    let t = app.engine.session().track(track)?;
+    let drives = match param {
+        AutoParam::SendLevel(slot) | AutoParam::SendPan(slot) | AutoParam::SendMute(slot) => {
+            t.mixer.sends.get(usize::from(*slot)).and_then(Option::as_ref).map(|send| format!("{:?}", send.target))
+        }
+        // A slot past the inserts is the instrument's.
+        AutoParam::Plugin { slot, .. } => {
+            t.mixer.inserts.get(usize::from(*slot)).map_or(t.instrument.as_ref(), Option::as_ref).map(|insert| insert.plugin.clone())
+        }
+        AutoParam::Volume | AutoParam::Pan(_) | AutoParam::Mute => None,
+    };
+    Some(TrimSource { document: app.doc_epoch, lane: t.lane(param).cloned(), drives })
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -139,9 +165,10 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             return;
         }
     }
-    // An undo, a command or another document may put something else in the place of the lane that was pressed.
-    if let Some(Gesture::TrimAutomation { document, .. }) = app.gesture
-        && document != app.document_state()
+    // An undo, a command or another document may put something else in the place of the lane that was pressed. Other
+    // tracks change all the time while they write automation.
+    if let Some(Gesture::TrimAutomation { track, param, was, .. }) = &app.gesture
+        && (was.is_none() || trim_source(app, *track, param) != *was)
     {
         app.gesture = None;
         ctx.stop_dragging();
