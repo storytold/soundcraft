@@ -468,6 +468,7 @@ fn cmd_ctrl_click_on_macos_makes_a_plugin_inactive_and_active_again() {
     let pos = at(&h, "Insert B for One");
     press(&mut h, pos, CMD_CTRL);
     h.run_steps(1);
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
     release(&mut h, pos, Modifiers::NONE);
     h.run_steps(3);
     assert_eq!(active(&h), [true; 3]);
@@ -477,11 +478,32 @@ fn cmd_ctrl_click_on_macos_makes_a_plugin_inactive_and_active_again() {
     for (keys_up, after) in [(CMD_CTRL, false), (Modifiers::NONE, true)] {
         press(&mut h, pos, CMD_CTRL);
         h.run_steps(1);
+        queue(&mut h, Event::ModifiersChanged(keys_up));
         release(&mut h, pos, keys_up);
         h.run_steps(3);
         assert_eq!(active(&h), [true, after, true]);
         assert!(!egui::Popup::is_any_open(&h.ctx), "no plugin list");
+        if !after {
+            // The plugin was bypassed before: both are said.
+            let said = value(&h, "Insert B for One");
+            assert!(said.contains("inactive") && said.contains("bypassed"), "{said}");
+        }
     }
+    // A press let go of elsewhere is over: Enter on the dot then opens its list, as ever.
+    press(&mut h, pos, CMD_CTRL);
+    h.run_steps(1);
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+    release(&mut h, egui::pos2(pos.x, 1.0), Modifiers::NONE);
+    h.run_steps(3);
+    h.get_by_label("Replace Insert B for One").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(active(&h), [true; 3]);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the plugin list");
+    assert!(h.state().ui.plugin_windows.is_empty(), "and not the plugin");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
     // Cmd-click alone still bypasses.
     click(&mut h, "Insert A for One", CMD);
     assert_eq!((active(&h), states(&h, 0)[0]), ([true; 3], Some(true)));

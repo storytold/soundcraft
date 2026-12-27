@@ -205,6 +205,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     resp.widget_info(|| {
         let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
         w.current_text_value = ins.as_ref().map(|i| match i {
+            // Made of the two that are translated.
+            i if !i.active && i.bypass => crate::localized_format!("{}, inactive", crate::localized_format!("{}, bypassed", name)),
             i if !i.active => crate::localized_format!("{}, inactive", name),
             i if i.bypass => crate::localized_format!("{}, bypassed", name),
             _ => crate::localized_format!("{}, active", name),
@@ -247,8 +249,10 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     // The click this slot handles, and whether a pointer made it (else Enter on the focused slot or dot).
     let click = if resp.clicked() {
         Some(resp.clicked_by(egui::PointerButton::Primary))
-    } else if dot_clicked && (command || by_press) {
-        dot.as_ref().map(|d| d.clicked_by(egui::PointerButton::Primary))
+    } else if let Some(d) = dot.as_ref().filter(|_| dot_clicked) {
+        // The keys of a press say nothing about Enter: that press may have been let go of elsewhere.
+        let mouse = d.clicked_by(egui::PointerButton::Primary);
+        (command || (mouse && by_press)).then_some(mouse)
     } else {
         None
     };
