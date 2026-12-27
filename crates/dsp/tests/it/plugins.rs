@@ -494,7 +494,7 @@ fn maximizer_true_peak_follows_a_ceiling_that_comes_down() {
     assert!(out[late..].iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-6));
 }
 
-/// A ceiling moved while the gain ramps down to a peak makes no jump: a higher one lets the ramp go on, and a lower
+/// A ceiling moved while the gain ramps down to a peak makes no jump to the new gain: a higher one lets the ramp go on, and a lower
 /// one takes the samples before the peak down only as far along as the ramp is.
 #[test]
 fn maximizer_true_peak_moves_its_ceiling_without_a_jump_while_the_gain_comes_down() {
@@ -516,6 +516,8 @@ fn maximizer_true_peak_moves_its_ceiling_without_a_jump_while_the_gain_comes_dow
             let (then, now) = (gain(200 + wait - 1), gain(200 + wait));
             let full = db_to_gain(last.min(-6.0));
             assert!(then - now < 0.6 * (then - full), "to {last} dB after {wait}: {then} to {now}, of {full}");
+            // A higher ceiling lets go only through the release.
+            assert!(now < then + 0.001, "to {last} dB after {wait}: {then} up to {now}");
         }
     }
 }
