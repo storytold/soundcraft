@@ -9964,4 +9964,33 @@ fn a_pulled_crossfade_keeps_clear_of_other_fades_and_clips() {
     z.start = a.start - a.length + 3000;
     t.playlist_mut().unwrap().clips.insert(0, z);
     assert_eq!(super::drag::crossfade_drag_range(&t, ids, far), Some(Range::new(a.start + 3000, b.end() - 2000)));
+    // One inside the first comes between the two, and Create Fades would not see them as neighbours.
+    let mut inside = a.clone();
+    (inside.id, inside.start, inside.length) = (ClipId(9_999_998), a.start + 10, a.length / 2);
+    t.playlist_mut().unwrap().clips.insert(1, inside);
+    assert_eq!(super::drag::crossfade_drag_range(&t, ids, far), None);
+}
+
+/// A fade over a whole clip leaves a crossfade no room: the edge trims there, and the pointer says so.
+#[test]
+fn a_boundary_with_no_room_for_a_crossfade_trims() {
+    for first in [true, false] {
+        let (mut h, _, a, b, foot) = cut_clip();
+        let c = h.state_mut().engine.session_mut().find_clip_mut(if first { a.id } else { b.id }).unwrap();
+        let whole = soundcraft_model::Fade { len: c.length, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+        if first {
+            c.fade_in = whole
+        } else {
+            c.fade_out = whole
+        }
+        h.hover_at(foot);
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+        h.drag_at(foot);
+        h.hover_at(foot + vec2(30.0, 0.0));
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })), "{:?}", h.state().gesture);
+        h.drop_at(foot);
+        h.step();
+    }
 }

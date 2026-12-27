@@ -81,6 +81,10 @@ pub(super) fn crossfade_drag_range(track: &Track, clips: (ClipId, ClipId), to: S
     let half = to.saturating_sub(boundary).saturating_abs();
     let (mut lo, mut hi) = (a.start.saturating_add(a.fade_in.len.max(1)), b.end().saturating_sub(b.fade_out.len.max(1)));
     for c in track.clips().iter().filter(|c| c.id != a.id && c.id != b.id) {
+        // Create Fades crossfades neighbours in start order: with a clip between the two it would make plain fades.
+        if (c.start, c.id.0) > (a.start, a.id.0) && (c.start, c.id.0) < (b.start, b.id.0) {
+            return None;
+        }
         if c.start < boundary {
             lo = lo.max(c.end());
         } else {

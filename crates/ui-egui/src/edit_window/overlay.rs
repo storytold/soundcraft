@@ -174,6 +174,8 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         && let Some((_, row)) = app.edit_layout.rows.iter().find(|(i, _)| *i == track.0)
         && let Some(lane) = s.track(*track).map(|t| lane_rect(s, t, super::rect(*row), tl))
     {
+        // A track partly scrolled out at the top begins above the timeline, where the rulers are.
+        let painter = painter.with_clip_rect(tl);
         if let Some(r) = crossfade_drag_span(s, *track, *clips, *to) {
             let zone = Rect::from_min_max(pos2(x_of(s, tl, r.start), lane.min.y + 1.0), pos2(x_of(s, tl, r.end), lane.max.y - 1.0));
             painter.rect(zone, 0.0, Color32::from_black_alpha(110), Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);

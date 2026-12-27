@@ -1,6 +1,6 @@
 use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
 use super::clips::fade_control_position;
-use super::drag::{ClipDrag, crossfade_drag_span, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
+use super::drag::{ClipDrag, crossfade_drag_range, crossfade_drag_span, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
 use super::layout::{sample_at, x_of};
 use super::{
@@ -286,11 +286,13 @@ fn crossfade_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(ClipId, Cli
     // The pointer is on one clip of the pair, or just past the boundary on the other.
     let front = hits.hit.as_ref().filter(|c| fits(c))?;
     let clips = inp.track.clips();
-    if edge(front)? {
+    let pair = if edge(front)? {
         clips.iter().find(|c| c.id != front.id && c.end() == front.start && fits(c)).map(|a| (a.id, front.id))
     } else {
         clips.iter().find(|c| c.id != front.id && c.start == front.end() && fits(c)).map(|b| (front.id, b.id))
-    }
+    };
+    // Where other fades or clips leave no room for one, the edge trims.
+    pair.filter(|pair| crossfade_drag_range(inp.track, *pair, soundcraft_time::MAX_POSITION).is_some())
 }
 
 /// What the press grabs on the clip gain line, unless a fade handle, a Smart-tool trim edge or the clip gain
@@ -612,9 +614,9 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         && resp.hovered()
         && app.gesture.is_none()
     {
-        // The least pull tells whether either clip has audio past the boundary.
-        let boundary = track.clips().iter().find(|c| c.id == clips.1).map_or(0, |c| c.start);
-        if crossfade_drag_span(&s, track.id, clips, boundary.saturating_add(1)).is_some() {
+        // The longest pull tells whether either clip has audio past the boundary: on a stretched clip one sample can
+        // round to no change in the file.
+        if crossfade_drag_span(&s, track.id, clips, soundcraft_time::MAX_POSITION).is_some() {
             crate::icons::crossfade_cursor(ui.ctx(), p);
         } else {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
