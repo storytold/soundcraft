@@ -7,7 +7,7 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use serde_json::{Value, json};
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 /// A MIDI clip open in the MIDI Editor with notes of `(pitch, start, length)` in ticks.
 fn editor(notes: &[(u8, i64, i64)]) -> (Harness<'static, SoundApp>, Value) {
@@ -88,16 +88,19 @@ fn with_no_selection_invert_pitches_flips_the_whole_clip() {
 /// selection goes with its note.
 #[test]
 fn from_the_menu_with_the_piano_roll_out_of_sight_the_whole_clip_changes() {
-    for hide in ["the editor", "the piano roll"] {
+    for hide in ["the editor", "the piano roll", "the Edit window"] {
         for (id, label) in [("event.reverse_notes", "Reverse Notes"), ("event.invert_pitches", "Invert Pitches")] {
             // A chord, then a note: both operations reorder the chord's notes in the clip.
             let (mut h, clip) = editor(&[(60, 0, 480), (64, 0, 480), (67, 0, 480), (62, 960, 480)]);
             h.state_mut().midi.selected = vec![0];
             let before = notes(&mut h, &clip);
-            if hide == "the editor" {
-                h.state_mut().ui.show_midi_editor = false;
-            } else {
-                h.state_mut().run("midi.editor_view", json!({"view": "step_grid"})).unwrap();
+            match hide {
+                "the editor" => h.state_mut().ui.show_midi_editor = false,
+                "the piano roll" => {
+                    h.state_mut().run("midi.editor_view", json!({"view": "step_grid"})).unwrap();
+                }
+                // The Mix window in its place leaves the editor open, but not drawn.
+                _ => h.state_mut().ui.window = MainWindow::Mix,
             }
             h.run_steps(2);
             soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), id, &format!("Event > MIDI Operations > {label}"));
