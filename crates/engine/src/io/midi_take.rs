@@ -570,6 +570,42 @@ mod tests {
         }
     }
 
+    /// A take of pedal and bend data only is not in the file because another clip there holds the
+    /// same values.
+    #[test]
+    fn a_controller_only_midi_take_is_not_taken_for_another_clip_with_the_same_values() {
+        let mut e = Engine::default();
+        armed(&mut e, "Keys", "none");
+        let events = |at| [ev(at, 0, 0xB0, 64, 127), ev(at + 1_000, 0, 0xE0, 0, 96)];
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &events(60_000), &["Keys".to_string()], false);
+        let take = add_midi_recording(&mut e, Range::new(96_000, 144_000), &events(108_000), &["Keys".to_string()], false).clips[0];
+        e.execute("clip.clear", &json!({"clips": [take.0]})).unwrap();
+        e.mark_clean();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().find_clip(take).is_some() && e.has_unsaved_recording(), "the file has the other clip, not this take");
+    }
+
+    /// What is left of a take after cuts is still the take: the part Undo brings back counts, though
+    /// the rest of its notes are gone from the session.
+    #[test]
+    fn a_part_of_a_midi_take_that_undo_brings_back_is_unsaved() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0), ev(80_000, 0, 0x90, 64, 100), ev(90_000, 0, 0x80, 64, 0)];
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false);
+        e.execute("edit.separate", &json!({"tracks": [keys.0], "at": 72_000})).unwrap();
+        let clips = |e: &Engine| e.session().track(keys).unwrap().clips().iter().map(|c| c.id.0).collect::<Vec<_>>();
+        let right = clips(&e)[1];
+        e.execute("clip.clear", &json!({"clips": [right]})).unwrap();
+        let left = clips(&e)[0];
+        e.execute("clip.clear", &json!({"clips": [left]})).unwrap();
+        e.mark_clean();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.has_unsaved_recording(), "the first half is back and not in the file");
+    }
+
     #[test]
     fn a_midi_take_cut_before_a_save_and_pasted_after_it_is_unsaved() {
         let mut e = Engine::default();

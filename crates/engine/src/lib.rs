@@ -633,7 +633,7 @@ fn midi_material<'a>(clips: impl Iterator<Item = &'a Clip>) -> std::collections:
         for n in &sequence.notes {
             *out.entry((0, n.channel, n.pitch, i32::from(n.velocity))).or_default() += 1;
         }
-        // Cutting or joining clips can repeat a controller's value: each counts once.
+        // Each controller value counts like a note, so another clip's equal value doesn't stand for it.
         for c in &sequence.ctrls {
             let (kind, number) = match c.kind {
                 CtrlKind::Cc(n) => (1, n),
@@ -642,7 +642,7 @@ fn midi_material<'a>(clips: impl Iterator<Item = &'a Clip>) -> std::collections:
                 CtrlKind::PolyPressure(n) => (4, n),
                 CtrlKind::Program => (5, 0),
             };
-            out.insert((kind, c.channel, number, c.value), 1);
+            *out.entry((kind, c.channel, number, c.value)).or_default() += 1;
         }
         for x in &sequence.sysex {
             *out.entry((6, x.status, 0, i32::try_from(x.data.len()).unwrap_or(i32::MAX))).or_default() += 1;
