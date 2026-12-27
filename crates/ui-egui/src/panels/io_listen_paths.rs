@@ -263,16 +263,33 @@ pub(crate) fn solo_level_click(app: &mut SoundApp, mods: egui::Modifiers) {
 /// are heard and the solos a switch to PFL cleared.
 pub(crate) fn solo_mode_menu(app: &mut SoundApp, id: &str, params: Value) {
     let Ok(r) = app.run(id, params) else { return };
-    let s = app.engine.session();
-    let path = soundcraft_mix::afl_pfl_path_index(s).and_then(|i| s.outputs.get(i)).map(|p| p.name.clone()).unwrap_or_default();
     let cleared = r["cleared"].as_array().is_some_and(|c| !c.is_empty());
-    let said = match (r["effective"].as_str(), cleared) {
-        (Some("pfl"), true) => crate::localized_format!("Solo Mode: PFL (to {path}), solos cleared", path = path),
-        (Some("pfl"), false) => crate::localized_format!("Solo Mode: PFL (to {path})", path = path),
-        (Some("afl"), _) => crate::localized_format!("Solo Mode: AFL (to {path})", path = path),
-        _ => crate::localization::text("Solo Mode: SIP").to_string(),
-    };
+    let device = app.player.as_ref().map(|player| usize::from(player.device_channels));
+    let said = solo_mode_status(app.engine.session(), r["effective"].as_str(), cleared, device);
     app.ui.say(said);
+}
+
+/// The status line for the solo mode in effect: where AFL and PFL are heard, or that the path is
+/// missing on the open device (`device` outputs, when one is open), so solos are heard nowhere.
+fn solo_mode_status(s: &soundcraft_model::Session, effective: Option<&str>, cleared: bool, device: Option<usize>) -> String {
+    let index = soundcraft_mix::afl_pfl_path_index(s);
+    let path = index.and_then(|i| s.outputs.get(i));
+    let name = path.map(|p| p.name.clone()).unwrap_or_default();
+    // The main path always plays; another needs its channels on the device.
+    let lacking = index != Some(0) && path.zip(device).is_some_and(|(p, channels)| !soundcraft_mix::output_path_fits(p, channels));
+    let mode = match effective {
+        Some("pfl") => "PFL",
+        Some("afl") => "AFL",
+        _ => return crate::localization::text("Solo Mode: SIP").to_string(),
+    };
+    match (lacking, mode == "PFL" && cleared) {
+        (true, true) => {
+            crate::localized_format!("Solo Mode: {mode} ({path} unavailable: solos aren't heard), solos cleared", mode = mode, path = name)
+        }
+        (true, false) => crate::localized_format!("Solo Mode: {mode} ({path} unavailable: solos aren't heard)", mode = mode, path = name),
+        (false, true) => crate::localized_format!("Solo Mode: {mode} (to {path}), solos cleared", mode = mode, path = name),
+        (false, false) => crate::localized_format!("Solo Mode: {mode} (to {path})", mode = mode, path = name),
+    }
 }
 
 #[cfg(test)]
@@ -287,6 +304,22 @@ mod tests {
         app.run("track.new", json!({"kind": "audio", "name": "A"})).unwrap();
         app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2, "format": "stereo"})).unwrap();
         app
+    }
+
+    #[test]
+    fn the_status_says_when_the_path_is_missing_on_the_device() {
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        let s = app.engine.session();
+        assert_eq!(solo_mode_status(s, Some("afl"), false, Some(4)), "Solo Mode: AFL (to Phones)");
+        assert_eq!(solo_mode_status(s, Some("afl"), false, None), "Solo Mode: AFL (to Phones)", "no device open: nothing to say");
+        assert_eq!(solo_mode_status(s, Some("afl"), false, Some(2)), "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+        assert_eq!(solo_mode_status(s, Some("pfl"), true, Some(2)), "Solo Mode: PFL (Phones unavailable: solos aren't heard), solos cleared");
+        assert_eq!(solo_mode_status(s, Some("pfl"), true, Some(4)), "Solo Mode: PFL (to Phones), solos cleared");
+        assert_eq!(solo_mode_status(s, Some("sip"), false, Some(2)), "Solo Mode: SIP");
+        // The main path plays on any device.
+        app.run("setup.afl_pfl_path", json!({"path": "Out 1-2"})).unwrap();
+        assert_eq!(solo_mode_status(app.engine.session(), Some("afl"), false, Some(1)), "Solo Mode: AFL (to Out 1-2)");
     }
 
     #[test]

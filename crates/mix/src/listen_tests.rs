@@ -871,3 +871,119 @@ fn the_main_path_moving_under_the_path_crosses_over() {
     assert!(quietest > 0.15, "the bus dips: rms {quietest}");
     assert!(main.last().is_some_and(|x| x.abs() < 1e-6), "the main mix, now on the path's channels, is muted");
 }
+
+/// The first solo heard takes no memory: the listen bus's lookup tables have their room from when
+/// the strips are made, offline and from parts made ahead, also when tracks are added later.
+#[test]
+fn the_first_solo_heard_takes_no_memory() {
+    let mut s = phones_session("afl");
+    let first = dc_track(&mut s, 0.5, 0.0);
+    dc_track(&mut s, 0.25, 0.0);
+    let mut eng = device(4);
+    render(&mut eng, &s, 0, 3);
+    let before = (super::tests::places(&eng), eng.listen.places());
+    s.track_mut(first).unwrap().mixer.solo = true;
+    let (_, physical) = render(&mut eng, &s, 3 * BLOCK, 3);
+    assert!(settled(&physical[2]) > 0.1, "the solo is heard");
+    assert_eq!((super::tests::places(&eng), eng.listen.places()), before, "the first solo grew a buffer");
+
+    // In realtime use, from parts made ahead, with more tracks than the engine started with.
+    let mut s = phones_session("afl");
+    dc_track(&mut s, 0.5, 0.0);
+    let mut more = s.clone();
+    let added: Vec<_> = (0..40).map(|_| dc_track(&mut more, 0.01, 0.0)).collect();
+    let mut eng = device(4);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut out = vec![vec![0.0; BLOCK]; 2];
+    let mut soloed = more.clone();
+    soloed.tracks.iter_mut().for_each(|t| t.mixer.solo = true);
+    let mut listen_places = None;
+    for block in 0..10 {
+        let now = match block {
+            0..4 => &s,
+            4..7 => &more,
+            _ => &soloed,
+        };
+        if [0, 4].contains(&block) {
+            let (parts, next) = maker.parts(now, 48_000.0, BLOCK, &[], &[]).expect("parts");
+            assert!(eng.offer(parts).is_none());
+            maker = next;
+        }
+        if block == 7 {
+            listen_places = Some(eng.listen.places());
+        }
+        eng.render(now, (block * BLOCK) as i64, BLOCK, &mut out);
+        eng.take_offered(&mut offers());
+    }
+    assert_eq!(Some(eng.listen.places()), listen_places, "the first solo grew a lookup table");
+    assert_eq!(eng.listen.heard.len(), added.len() + 1);
+    assert_eq!(eng.parts_made_here(), 0);
+}
+
+/// The metronome is no track: no solo mutes it. While a solo takes the main mix's place on the
+/// main path, or a path shares the main channels, the click sounds as before, and the main mix
+/// under it is the listened track alone.
+#[test]
+fn the_click_is_heard_while_a_solo_replaces_the_main_mix() {
+    let beat = 24_000; // 120 BPM at 48 kHz
+    for path in ["Out 1-2", "Phones"] {
+        let mut s = Session::default();
+        // A mono path on the main mix's right channel: it shares the main channels.
+        s.outputs.push(OutputPath { name: "Phones".into(), first_channel: 1, format: ChannelFormat::Mono });
+        s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}={path}"));
+        s.edit.solo_mode = "afl".into();
+        s.edit.click = true;
+        let solo = dc_track(&mut s, 0.25, 0.0);
+        dc_track(&mut s, 0.125, 0.0);
+        s.track_mut(solo).unwrap().mixer.solo = true;
+        let mut quiet = s.clone();
+        quiet.edit.click = false;
+        let (mut eng, mut plain) = (device(2), device(2));
+        eng.metronome = true;
+        plain.metronome = true;
+        let blocks = 2 * beat / BLOCK + 1;
+        let (main, _) = render(&mut eng, &s, 0, blocks);
+        let (main_q, _) = render(&mut plain, &quiet, 0, blocks);
+        let at = beat;
+        for c in 0..2 {
+            let click: f32 = (at..at + 200).map(|i| (main[c][i] - main_q[c][i]).abs()).fold(0.0, f32::max);
+            assert!(click > 0.1, "{path}: channel {c}: the click is heard while listening, peak {click}");
+            // Between beats: what the listen bus leaves of the main mix, the same with or without the click.
+            let between = at + beat / 2;
+            assert!(close(main[c][between], main_q[c][between]), "{path}: channel {c}: the mix under the click");
+        }
+        // On the main path the listened track alone plays: the other track is muted under the click.
+        if path == "Out 1-2" {
+            let centre = soundcraft_dsp::pan::gains(0.0, PanLaw::Minus3).0;
+            assert!(close(main_q[0][at + beat / 2], 0.25 * centre));
+        }
+    }
+}
+
+/// An aux soloed in PFL while it waits longer than a solo's fade for a slower aux: its pre-fader
+/// line kept running while it was not soloed, so the solo fades in from the audio just before it,
+/// with no step where the line would otherwise first play out what it holds.
+#[test]
+fn an_aux_soloed_in_pfl_behind_a_long_wait_fades_in_without_a_step() {
+    for mode in ["pfl", "afl"] {
+        let mut s = phones_session(mode);
+        let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+        let src = dc_track(&mut s, 0.25, 0.0);
+        s.track_mut(src).unwrap().mixer.output = Route::Bus(bus);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        // A slower aux: the first waits 480 samples for it, longer than the 256 of a fade.
+        let slow = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(slow).unwrap().mixer.inserts[..2].fill(Some(lookahead()));
+        let mut eng = device(4);
+        render(&mut eng, &s, 0, 8);
+        assert!(eng.strips[&aux].align.len > listen::FADE, "the aux waits longer than a fade");
+        s.track_mut(aux).unwrap().mixer.solo = true;
+        let (_, physical) = render(&mut eng, &s, 8 * BLOCK, 8);
+        let path = &physical[2];
+        let step = path.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(settled(path) > 0.1, "{mode}: the aux is heard");
+        assert!(step < 0.01, "{mode}: a step of {step} on the path");
+    }
+}

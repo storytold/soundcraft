@@ -936,6 +936,11 @@ impl MixEngine {
         for (_, bus) in self.busses.extract_if(|id, _| s.bus(*id).is_none()) {
             self.offered.hand_back_bus(bus);
         }
+        // The listen bus's lookup tables, sized with the strips: the first solo heard finds their room.
+        if self.external && !self.listen.tables_fit(s.tracks.len()) {
+            self.offered.made_here();
+        }
+        self.listen.fit_tables(s.tracks.len());
         self.place_auditions();
     }
 
@@ -1376,7 +1381,7 @@ impl MixEngine {
         }
     }
 
-    /// Add the metronome and copy the main mix to `out`.
+    /// Copy the main mix to `out`, let the AFL/PFL bus play, and add the metronome.
     fn write_output(&mut self, s: &Session, blk: Block, out: &mut [Vec<f32>]) {
         let Block { pos, frames, .. } = blk;
         // Loudness: what a bounce of the main mix would report, so after the master fader and
@@ -1388,13 +1393,6 @@ impl MixEngine {
             m.process(&self.main, frames);
             self.main_loudness = Loudness::read(m);
         }
-        // Metronome: summed after the master fader, so it reaches the speakers without passing
-        // through any track, send or insert. Only the playback engine sets `metronome`.
-        // Not while monitoring only (transport stopped): the position does not advance there, so the
-        // start of the same beat would repeat every block as a buzz.
-        if self.metronome && !self.monitor_only && s.edit.click && (!s.edit.flag("click.only_during_record") || self.recording) {
-            click::render(s, pos, frames, &mut self.main);
-        }
         // Output: min(out.len(), main channels) channels; any further output channels are silent.
         for (c, o) in out.iter_mut().enumerate() {
             let src = self.main.get(c);
@@ -1405,13 +1403,23 @@ impl MixEngine {
                 }
             }
         }
-        self.main_meter.measure(&self.main, frames, 0.0);
         let main = listen::main_device_channels(s, self.device_channels);
         // With delay compensation off nothing waits, but the master faders' inserts still delay
         // the main mix: the bus waits as long, so it is not ahead of it.
         let master = if s.edit.delay_compensation { self.master_latency } else { self.master_insert_latency(s) };
         let waits = (self.aux_latency, master);
         self.listen.finish(s, frames, waits, main, out, &mut self.physical);
+        // Metronome: summed after the master fader, so it reaches the speakers without passing
+        // through any track, send or insert, and after the AFL/PFL bus mutes the main mix: it is no
+        // track, so no solo can mute it. Only the playback engine sets `metronome`.
+        // Not while monitoring only (transport stopped): the position does not advance there, so the
+        // start of the same beat would repeat every block as a buzz.
+        if self.metronome && !self.monitor_only && s.edit.click && (!s.edit.flag("click.only_during_record") || self.recording) {
+            let width = out.len().min(self.main.len());
+            click::render(s, pos, frames, out.get_mut(..width).unwrap_or_default());
+            click::render(s, pos, frames, &mut self.main);
+        }
+        self.main_meter.measure(&self.main, frames, 0.0);
     }
 
     /// How long the master faders' working inserts delay the main mix now, whether or not delay

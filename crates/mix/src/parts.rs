@@ -84,6 +84,10 @@ struct Larger {
     main_outputs: Vec<usize>,
     aux_fed_outputs: Vec<usize>,
     overlaps: Overlaps,
+    /// The listen bus's lookup tables.
+    listen_by_id: Vec<(TrackId, usize)>,
+    listen_folders: Vec<(BusId, usize)>,
+    listen_heard: Vec<TrackId>,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -319,6 +323,9 @@ impl MixEngine {
             swap_larger_vec(&mut self.aux_fed_outputs, &mut l.aux_fed_outputs);
             swap_larger_vec(&mut self.overlaps.spans, &mut l.overlaps.spans);
             swap_larger_vec(&mut self.overlaps.member, &mut l.overlaps.member);
+            swap_larger_vec(&mut self.listen.by_id, &mut l.listen_by_id);
+            swap_larger_vec(&mut self.listen.folders, &mut l.listen_folders);
+            swap_larger_vec(&mut self.listen.heard, &mut l.listen_heard);
         }
         self.offered.clip_fx_current = true;
         self.offered.offers.push(parts);
@@ -617,6 +624,9 @@ impl Larger {
             main_outputs: Vec::with_capacity(outputs),
             aux_fed_outputs: Vec::with_capacity(outputs),
             overlaps: Overlaps { spans: Vec::with_capacity(outputs), member: Vec::with_capacity(outputs) },
+            listen_by_id: Vec::with_capacity(tracks),
+            listen_folders: Vec::with_capacity(tracks),
+            listen_heard: Vec::with_capacity(tracks),
         })
     }
 }

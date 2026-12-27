@@ -25,8 +25,9 @@
 //! - **Offline.** A bounce has no device channels: the bus is never in it, and with SIP muting off
 //!   the bounce is the full mix.
 //!
-//! Every buffer is made when the device's channels are set ([`super::MixEngine::set_hardware_channels`]),
-//! off the audio thread; delay lines grow as the strips' do.
+//! The bus's buffers are made when the device's channels are set ([`super::MixEngine::set_hardware_channels`]),
+//! and its lookup tables with the strips (in realtime use from the parts made ahead), all off the audio
+//! thread, so the first solo heard takes no memory. Its delay lines grow as the strips' do.
 
 use super::{
     ChannelFormat, MAX_CHANNELS, PanLaw, PanSpec, Samples, Session, Strip, Track, TrackId, TrackKind, apply_matrix_span, build_matrix, db_to_gain,
@@ -267,10 +268,11 @@ pub(crate) struct Listen {
     /// The session's LFE low-pass corner for this block, Hz (0: off).
     lfe_hz: f32,
     /// This block's lookup tables: every track by id, the routing folders by the bus they sum,
-    /// and the tracks heard, all sorted. They keep their room from block to block.
-    by_id: Vec<(TrackId, usize)>,
-    folders: Vec<(super::BusId, usize)>,
-    heard: Vec<TrackId>,
+    /// and the tracks heard, all sorted. Each has room for every track of the session, made when the
+    /// strips are ([`Listen::fit_tables`]), so the first solo heard takes no memory.
+    pub(crate) by_id: Vec<(TrackId, usize)>,
+    pub(crate) folders: Vec<(super::BusId, usize)>,
+    pub(crate) heard: Vec<TrackId>,
     /// After a reset the lines hold nothing: for that many frames the mute stays where it was.
     hold: Option<usize>,
     hold_value: f32,
@@ -328,6 +330,19 @@ impl Listen {
         filters.iter_mut().for_each(|f| f.prepare(max_block));
         self.lfe_filters = Some(filters);
         self.ready = true;
+    }
+
+    /// Whether the lookup tables have room for `tracks` tracks.
+    pub(crate) fn tables_fit(&self, tracks: usize) -> bool {
+        self.by_id.capacity() >= tracks && self.folders.capacity() >= tracks && self.heard.capacity() >= tracks
+    }
+
+    /// Room in the lookup tables for `tracks` tracks. Allocates only when they have less: in realtime
+    /// use the parts made ahead bring it ([`super::MixEngine::offer`]).
+    pub(crate) fn fit_tables(&mut self, tracks: usize) {
+        self.by_id.reserve(tracks.saturating_sub(self.by_id.len()));
+        self.folders.reserve(tracks.saturating_sub(self.folders.len()));
+        self.heard.reserve(tracks.saturating_sub(self.heard.len()));
     }
 
     /// The rate the level glide is timed by.
@@ -426,7 +441,8 @@ impl Listen {
     }
 
     /// Which tracks are heard in this block ([`heard_with`]), through tables made once for it, so a
-    /// block costs about the session's size, however deep its folders. Allocates only to grow.
+    /// block costs about the session's size, however deep its folders. Allocates nothing once the
+    /// session's strips are made.
     fn find_heard(&mut self, s: &Session) {
         let (by_id, folders, heard) = (&mut self.by_id, &mut self.folders, &mut self.heard);
         heard.clear();
@@ -495,10 +511,10 @@ impl Listen {
             }
         }
         let old = strip.listen_old.take();
-        let tapping = start > 0.0 || target > 0.0 || old.is_some();
-        // An aux's pre-fader signal waits in its own line, fed in every block it is tapped in, in
-        // either mode, so a switch to PFL finds it lined up.
-        if aux && tapping && strip.pre.len() == strip.buf.len() && strip.pre.first().is_some_and(|c| c.len() >= frames) {
+        // An aux's pre-fader signal waits in its own line, fed in every block of AFL and PFL, soloed
+        // or not, as a track's pre-fader alignment is: a solo, or a switch to PFL, finds it lined up
+        // however long the wait.
+        if aux && strip.pre.len() == strip.buf.len() && strip.pre.first().is_some_and(|c| c.len() >= frames) {
             super::fill_from(&mut strip.outbuf, &strip.pre, frames);
             strip.listen_align.set(strip.align.len, strip.outbuf.len());
             strip.listen_align.process(&mut strip.outbuf, frames);
@@ -509,10 +525,6 @@ impl Listen {
             strip.listen_old = (left > 0.0).then_some((was, left));
         }
         if start == 0.0 && target == 0.0 {
-            if old.is_none() {
-                // What it held is no longer the audio just before the next solo.
-                strip.listen_align.clear();
-            }
             return;
         }
         self.add_tap(t, strip, blk, law, mode, (start, target));

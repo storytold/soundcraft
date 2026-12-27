@@ -176,16 +176,10 @@ fn random_operations_keep_the_listen_invariants() {
             b.set_hardware_channels(DEVICE);
             let (mut out_a, mut out_b) = (vec![vec![0.0; MAX_BLOCK]; 2], vec![vec![0.0; MAX_BLOCK]; 2]);
             let (mut pos_a, mut pos_b) = (0i64, 0i64);
-            // Warm up: every track soloed, in both listen modes, so every buffer has its room.
-            for mode in ["afl", "pfl", "sip"] {
-                s.edit.solo_mode = mode.into();
-                s.tracks.iter_mut().for_each(|t| t.mixer.solo = true);
-                for _ in 0..2 {
-                    render(&mut a, &s, &mut pos_a, MAX_BLOCK, &mut out_a);
-                    render(&mut b, &unsoloed(&s), &mut pos_b, MAX_BLOCK, &mut out_b);
-                }
-            }
-            s.tracks.iter_mut().for_each(|t| t.mixer.solo = false);
+            // The first block makes the strips, with no solo: the first solo heard must find every
+            // buffer's room already there.
+            render(&mut a, &s, &mut pos_a, MAX_BLOCK, &mut out_a);
+            render(&mut b, &s, &mut pos_b, MAX_BLOCK, &mut out_b);
             let mut listening_for = 0usize;
             for op in 0..200 {
                 operate(&mut rng, &mut s);

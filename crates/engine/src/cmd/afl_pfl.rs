@@ -110,7 +110,12 @@ fn afl_pfl_path(e: &mut Engine, p: &Value) -> Result<Value> {
 /// stored PFL into effect clears the solos first, as a switch to PFL does. Returns the tracks it unsoloed.
 fn set_path(s: &mut Session, name: Option<&str>) -> Vec<u64> {
     let before = soundcraft_mix::listen_mode(s);
-    super::more_util::set_text(&mut s.edit, AFL_PFL_PATH_KEY, name);
+    // The output path's own name, whole: a shortened one would name no path.
+    let prefix = format!("{AFL_PFL_PATH_KEY}=");
+    s.edit.flags.retain(|f| !f.starts_with(&prefix));
+    if let Some(name) = name.filter(|n| !n.is_empty()) {
+        s.edit.flags.insert(format!("{prefix}{name}"));
+    }
     if name.is_none() && soundcraft_mix::stored_listen_mode(s).is_some() {
         s.edit.solo_mode = if s.edit.solo_mode.contains("xor") { "sip+xor".into() } else { "sip".into() };
     }
@@ -186,6 +191,23 @@ mod tests {
     fn solo_all(e: &mut Engine) {
         let ids: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
         e.execute("mix.solo", &json!({"tracks": ids, "value": true, "exclusive": false})).unwrap();
+    }
+
+    /// An output path's name of any length names the AFL/PFL path whole, through a rename too.
+    #[test]
+    fn a_long_output_name_is_kept_whole() {
+        let mut e = engine();
+        let long = format!("Phones {}", "x".repeat(300));
+        e.execute("setup.io", &json!({"action": "create_output", "name": long, "first_channel": 4, "format": "stereo"})).unwrap();
+        let r = e.execute("setup.afl_pfl_path", &json!({"path": long})).unwrap();
+        assert_eq!(r["path"], json!(long));
+        assert_eq!(soundcraft_mix::afl_pfl_path_index(e.session()), Some(2));
+        mode(&mut e, json!({"mode": "afl"})).unwrap();
+        assert_eq!(effective(&e), "afl");
+        let longer = format!("{long}y");
+        e.execute("setup.io", &json!({"action": "rename_output", "name": long, "new_name": longer})).unwrap();
+        assert_eq!(soundcraft_mix::afl_pfl_path_index(e.session()), Some(2));
+        assert_eq!(effective(&e), "afl");
     }
 
     #[test]
