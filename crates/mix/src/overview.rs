@@ -346,6 +346,25 @@ mod tests {
         assert_eq!(room(&recorded), room(&scanned), "runs, room for their peaks, room for their power");
     }
 
+    /// A take opened with a store that has no overview for it is built and saved, though one
+    /// summed up while it was recorded is kept: the next open finds it saved. Opened without a
+    /// store, it uses the recorded one.
+    #[test]
+    fn a_recorded_take_opened_with_a_store_is_saved_to_it() {
+        let dir = Scratch::new("recorded-saved");
+        let (path, saved) = (dir.0.join("take.wav"), dir.0.join("take.peaks"));
+        let samples: Vec<f32> = (0..48_000 * 10).map(|i| (i % 2_001) as f32 / 1_100.0 - 0.8).collect();
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, samples.len() as u64).unwrap();
+        bytes.extend(samples.iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(&path, bytes).unwrap();
+        samples.chunks(4_800).try_fold(RecordedOverview::new(1).unwrap(), |o, s| o.push(s)).unwrap().keep(&path, 48_000);
+        let first = open(&path, &saved);
+        assert!(!first.overview_loaded(), "a miss in the store is built");
+        assert!(open(&path, &saved).overview_loaded(), "and saved for the next open");
+        assert!(built(&path).overview_loaded(), "the recorded overview is still there for an open without a store");
+        forget_recorded(&[path]);
+    }
+
     /// The take's bytes as its decoder reads them, counted.
     struct Counted(Arc<File>, Arc<AtomicU64>);
 

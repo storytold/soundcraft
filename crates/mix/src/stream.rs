@@ -938,7 +938,9 @@ fn register(
         return Ok(None);
     }
     let kept = scan.keep.and_then(|keep| Kept::new(keep, rate, channels, length));
-    let recorded = || overview::take_recorded(path, scan.recorded?, rate, channels, length);
+    // With a store, a miss builds the overview and hands it over, as before: the one summed up
+    // while recording isn't in a form the store takes, so it is left for a take opened without one.
+    let recorded = || if scan.keep.is_some() { None } else { overview::take_recorded(path, scan.recorded?, rate, channels, length) };
     let loaded = kept.as_ref().and_then(Kept::load).or_else(recorded);
     let overview_loaded = loaded.is_some();
     let (overview, frames) = match loaded {
