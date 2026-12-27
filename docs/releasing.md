@@ -216,11 +216,9 @@ are written with `umask 077` and deleted in `always()`/`finally` steps.
 
 ## Icons
 
-`assets/app-icon/icon.svg` is the canonical icon: a **placeholder** singing nightingale, drawn as
-original SVG in the three-colour icon palette (ink, paper, SoundCraft teal `#14a9c4`); see
-`assets/app-icon/README.md`. `packaging/icons.sh` regenerates the 1024 px PNG, the macOS 512 px
-window icon, the `.icns`, the `.ico` (packed by `cargo xtask ico`) and the hicolor PNGs from it.
-It needs `resvg`, plus `iconutil` on macOS. The outputs are committed, so packaging never needs
+`assets/app-icon/orion-logo.png` is the logo all icons are made from; see `assets/app-icon/README.md`.
+`packaging/icons.py` makes the 1024 px PNG, the macOS 512 px window icon, the `.icns`, the `.ico` (packed by
+`cargo xtask ico`) and the hicolor PNGs. It needs Pillow. The outputs are committed, so packaging never needs
 those tools. `apps/soundcraft/src/main.rs` sets the runtime window/Dock/taskbar icon from them.
 
 ## Checks

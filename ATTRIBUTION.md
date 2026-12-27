@@ -59,13 +59,14 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `assets/relay/relay-256.png` | Logo de RELAY | fourni par le propriétaire d'Orion-Studio (declic29) | Orion-Studio |
 | `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` | Google LLC / Noto Project Authors | Noto Sans SC variable font, subset to the UI glyph set and pinned at weight 400 (generated with fontTools by `docs/i18n/tools/subset_web_font.py`) | SIL Open Font License 1.1 (`assets/fonts/OFL.txt`) |
 | `assets/fonts/OFL.txt` | Noto Project Authors / SIL | SIL Open Font License 1.1 text | OFL-1.1 |
-| `assets/app-icon/icon.svg` | SoundCraft contributors | original (hand-placed SVG paths; placeholder app icon) | MIT OR Apache-2.0 |
+| `assets/app-icon/orion-logo.png` | Logo d'Orion-Studio | fourni par le propriétaire d'Orion-Studio (declic29) | Orion-Studio |
+| `assets/app-icon/icon.svg` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
 | `packaging/macos/dmg/` (all files) | @XusBadia | original (macOS DMG window background and layout, from the app icon; see `packaging/macos/dmg/README.md`) | MIT OR Apache-2.0 |
-| `assets/app-icon/soundcraft-1024.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
-| `assets/app-icon/soundcraft-macos-512.png` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
-| `assets/app-icon/soundcraft.icns` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
-| `assets/app-icon/soundcraft.ico` | SoundCraft contributors | original, rendered from `icon.svg` | MIT OR Apache-2.0 |
-| `assets/app-icon/hicolor/` | SoundCraft contributors | original, rendered from `icon.svg` (16–512 px PNGs and the scalable SVG) | MIT OR Apache-2.0 |
+| `assets/app-icon/soundcraft-1024.png` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
+| `assets/app-icon/soundcraft-macos-512.png` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
+| `assets/app-icon/soundcraft.icns` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
+| `assets/app-icon/soundcraft.ico` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
+| `assets/app-icon/hicolor/` | Orion-Studio | rendered from `orion-logo.png` by `packaging/icons.py` | Orion-Studio |
 | `assets/app-icon/soundcraft-nightly.png` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-nightly-macos-512.png` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |
 | `assets/app-icon/soundcraft-nightly.icns` | SoundCraft contributors | original, rendered from `icon.svg` with the Nightly badge | MIT OR Apache-2.0 |

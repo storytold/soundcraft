@@ -339,7 +339,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
 }
 
 /// The window, Dock, taskbar and Alt-Tab icon. macOS gets Apple's icon grid (transparent margin);
-/// elsewhere the full tile. Regenerate with `packaging/icons.sh`.
+/// elsewhere the full tile. Regenerate with `packaging/icons.py`.
 fn app_icon() -> Option<egui::IconData> {
     let nightly = build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1;
     #[cfg(target_os = "macos")]

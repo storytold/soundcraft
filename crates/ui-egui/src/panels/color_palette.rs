@@ -391,7 +391,7 @@ fn swatches(app: &mut SoundApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 for column in 0..PALETTE_COLUMNS {
                     let Some(color) = palette_color(row, column) else { continue };
-                    let resp = swatch(ui, row, column, color, size, marked == Some(color));
+                    let resp = swatch(ui, swatch_id(row, column), (row, column), color, size, marked == Some(color));
                     if reveal == Some((row, column)) {
                         resp.scroll_to_me(None);
                     }
@@ -440,10 +440,10 @@ fn arrow_target(ui: &Ui, row: usize, column: usize) -> Option<(usize, usize)> {
     })
 }
 
-fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], size: f32, on: bool) -> egui::Response {
+pub(crate) fn swatch(ui: &mut Ui, id: egui::Id, (row, column): (usize, usize), color: [u8; 3], size: f32, on: bool) -> egui::Response {
     let t = Tokens::current();
     let (_, r) = ui.allocate_space(vec2(size, size));
-    let resp = ui.interact(r, swatch_id(row, column), Sense::click());
+    let resp = ui.interact(r, id, Sense::click());
     if resp.gained_focus() {
         // In a narrow window the grid scrolls; keep the swatch Tab reaches in view.
         resp.scroll_to_me(None);

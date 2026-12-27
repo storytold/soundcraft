@@ -237,6 +237,7 @@ impl SoundApp {
             spectral: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             audio_editor: Default::default(),
+            track_color: None,
             #[cfg(not(target_arch = "wasm32"))]
             song_tempo: Default::default(),
             imports: import::Imports::default(),
@@ -658,6 +659,7 @@ impl SoundApp {
         let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
         let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();
         panels::floating(self, &ctx);
+        crate::track_color::show(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);
         video_window::show(self, &ctx);

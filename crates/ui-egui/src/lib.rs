@@ -60,6 +60,7 @@ pub mod spectral;
 mod suite;
 pub mod theme;
 pub mod toolbar;
+mod track_color;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod unmix;
 pub mod updates_ui;
@@ -166,6 +167,8 @@ pub struct UiState {
     pub edit_views: Vec<String>,
     /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
     pub track_tint: f32,
+    /// The user's own colours, offered for tracks beside the palette.
+    pub my_colors: Vec<[u8; 3]>,
     /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
     /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
@@ -376,6 +379,7 @@ impl Default for UiState {
             mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "color".into()],
             edit_views: vec!["color".into()],
             track_tint: 0.5,
+            my_colors: Vec::new(),
             plugin_windows: Vec::new(),
             reusable_plugin_window: None,
             plugin_window_focus: plugin_windows::FocusRequests::default(),
@@ -1125,6 +1129,7 @@ pub struct SoundApp {
     /// The Audio Editor and the clip in it.
     #[cfg(not(target_arch = "wasm32"))]
     pub audio_editor: audio_editor::AudioEditor,
+    pub(crate) track_color: Option<track_color::Picker>,
     #[cfg(not(target_arch = "wasm32"))]
     pub song_tempo: song_tempo::SongTempo,
     /// The Spectral Editor and the clip in it.

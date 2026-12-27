@@ -97,6 +97,9 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             app.end_plugin_turn();
         }
         show(app, ui);
+        if ui.ctx().viewport_id() == id {
+            crate::track_color::show(app, &ui.ctx().clone());
+        }
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
@@ -748,8 +751,18 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     // colour at a glance and the folders round it read across neighbouring strips. With it hidden, a folder's strip
     // keeps a thin bar: it carries its colour more strongly than its members', its comments and name filled with it too.
     if let (true, Some(colours)) = (color, &bands) {
-        color_band(ui, Rect::from_min_size(column.min, vec2(column.width(), COLOR_BAND_H)), colours, true);
-        color_band(ui, Rect::from_min_max(pos2(column.min.x, column.max.y - COLOR_BAND_H), column.max), colours, false);
+        let top = Rect::from_min_size(column.min, vec2(column.width(), COLOR_BAND_H));
+        let foot = Rect::from_min_max(pos2(column.min.x, column.max.y - COLOR_BAND_H), column.max);
+        for (band, at_top) in [(top, true), (foot, false)] {
+            color_band(ui, band, colours, at_top);
+            // By pointer alone: the name plate's menu has it for the keyboard.
+            let resp = ui.interact(band, ui.scope_id().with(("color_band", id.0, at_top)), Sense::CLICK);
+            let resp = resp.on_hover_text(crate::localization::text("Click: track color"));
+            if resp.clicked() {
+                let shown = find::shown(app.engine.session(), &app.mix_find);
+                crate::track_color::clicked(app, ui, id, band, |_, t| shown.contains(&t.id));
+            }
+        }
     } else if track.is_folder() {
         ui.painter().rect_filled(Rect::from_min_size(column.min, vec2(column.width(), FOLDER_BAR_H)), 0.0, rgb(track.color));
     }

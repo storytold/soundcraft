@@ -846,12 +846,14 @@ fn double_clicking_the_color_strip_opens_the_color_palette() {
     click(&mut h, at);
     assert_eq!(h.state().engine.session().edit.selected_tracks, [ids[1]]);
     assert!(!h.state().ui.show_color_palette, "a single click on the strip doesn't open the palette");
+    assert!(h.state().track_color.is_some(), "it opens the wheel");
     h.run_steps(30);
     let at = strip(&h, 2);
     click(&mut h, at);
     click(&mut h, at);
     assert_eq!(h.state().engine.session().edit.selected_tracks, [ids[2]]);
     assert!(h.state().ui.show_color_palette, "a double click on the strip opens the palette");
+    assert!(h.state().track_color.is_none(), "in the wheel's place");
 }
 
 /// #1254: a double click on the strip of one of several selected tracks keeps them all selected,

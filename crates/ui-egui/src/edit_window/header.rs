@@ -54,7 +54,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     crate::plugin_browser::drop_target(app, ui, &bg, crate::plugin_browser::DropTarget::Track(id));
 }
 
-/// The colour strip: a click selects the track as the header does, a double click opens the Color
+/// The colour strip: a click selects the track as the header does and opens its colour wheel, a double click opens the Color
 /// Palette for the selected tracks. A plain click on a track that is already selected keeps the
 /// selection, so double-clicking one of several selected tracks colours them all. Registered after
 /// the header background, so it sits on top of it, and before the strip's own buttons and the
@@ -68,10 +68,12 @@ fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, strip: Rect) {
         if !selected {
             click_track(app, id, mods, in_edit_window);
         }
+        app.track_color = None;
         app.ui.show_color_palette = true;
-    } else if resp.clicked() && !(selected && mods.is_none()) {
-        click_track(app, id, mods, in_edit_window);
+    } else if resp.clicked() {
+        crate::track_color::clicked(app, ui, id, strip, in_edit_window);
     }
+    let resp = resp.on_hover_text(crate::localization::text("Click: track color; double-click: Color Palette"));
     // As with the background, the focus goes back to the name plate.
     let name = ui.scope_id().with(("name", id.0));
     resp.context_menu(|ui| track_context_menu(app, ui, id, name));

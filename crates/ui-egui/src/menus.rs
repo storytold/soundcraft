@@ -56,6 +56,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.video_universe", "Video Universe", "Window > Video Universe", None),
     ("window.automation", "Automation", "Window > Automation", Some("Cmd+4")),
     ("window.color_palette", "Color Palette", "Window > Color Palette", None),
+    ("window.track_color", "Track Color...", "Track > Track Color...", None),
+    ("ui.track_color", "Track Color", "", None),
     ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
@@ -318,6 +320,7 @@ pub fn tree() -> Vec<MenuNode> {
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
     insert_path(&mut roots, "Track > Batch Rename Tracks");
+    insert_path(&mut roots, "Track > Track Color...");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     #[cfg(not(target_arch = "wasm32"))]
     for line in ["Clip > Audio Editor...", "Clip > Spectral Editor...", "Clip > Unmix to Tracks..."] {
@@ -1143,6 +1146,8 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.plugin_slot" => plugin_slot_command,
         "ui.audio_device" => crate::windows::audio_device_command,
         "ui.audio_load" => crate::windows::audio_load_command,
+        "ui.track_color" => crate::track_color::command,
+        "window.track_color" => |app, _| crate::track_color::command(app, &json!({"open": true})),
         "ui.language" => language_command,
         "ui.audiosuite" => crate::suite::command,
         "window.midi_editor_window" => crate::panels::midi_editor::window::command,

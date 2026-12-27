@@ -891,13 +891,9 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
             }
         }
     });
-    ui.menu_button(crate::localization::text("Track Color"), |ui| {
-        for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
-            let (r, resp) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::click());
-            ui.painter().rect_filled(r, 2.0, rgb(*c));
-            if resp.clicked() {
-                let _ = app.run("track.color", json!({"tracks": selection, "color": i}));
-            }
-        }
-    });
+    if ui.button(crate::localization::text("Track Color...")).clicked() {
+        let at = egui::Rect::from_min_size(ui.max_rect().min, egui::Vec2::ZERO);
+        let tracks = selection.iter().copied().map(TrackId).collect();
+        crate::track_color::open(app, ui.ctx(), tracks, at);
+    }
 }
