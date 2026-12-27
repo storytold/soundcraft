@@ -296,9 +296,11 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         for (id, letter, name, active, color) in groups {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click());
             let first = std::mem::take(&mut first);
-            if first && search.on() && search.enter {
-                resp.request_focus();
+            if first && search.on() && (search.enter || search.pick) {
                 resp.scroll_to_me(None);
+                if search.enter {
+                    resp.request_focus();
+                }
             }
             // An active group's row is highlighted the way a selected track's row is; a click
             // (or Space or Enter on the focused row) suspends the group and clears it, and the
