@@ -3985,4 +3985,9 @@ fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {
     for bad in [json!({"track": "Vox", "slot": 0}), json!({"track": "Vox"}), json!({"track": "Vox", "slot": 1, "value": "no"})] {
         assert!(e.execute("mix.insert_active", &bad).is_err(), "{bad}");
     }
+    // Several tracks are refused rather than all but one left out unsaid.
+    e.execute("track.new", &json!({"kind": "audio", "name": "Bass"})).unwrap();
+    assert!(e.execute("mix.insert_active", &json!({"tracks": ["Vox", "Bass"], "slot": 1, "value": true})).is_err());
+    assert!(!held(&e).active);
+    e.execute("mix.insert_active", &json!({"tracks": ["Vox"], "slot": 1, "value": true})).unwrap();
 }
