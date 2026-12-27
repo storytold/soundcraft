@@ -240,6 +240,8 @@ pub struct UiState {
     /// window then always shows Edit.
     pub mix_separate: bool,
     pub show_io_setup: bool,
+    /// The AFL or PFL level window a Command-click on a Solo button opens.
+    pub show_listen_level: bool,
     pub show_shortcuts: bool,
     pub show_clip_effects: bool,
     pub show_beat_detective: bool,
@@ -390,6 +392,7 @@ impl Default for UiState {
             record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
+            show_listen_level: false,
             show_shortcuts: false,
             show_clip_effects: false,
             show_beat_detective: false,

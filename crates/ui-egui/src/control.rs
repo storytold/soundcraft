@@ -709,6 +709,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
+                // AFL and PFL without an AFL/PFL path: the caller is told what is missing.
+                Some(_) if let Some(why) = crate::menus::solo_mode_leaf_refusal(app, path) => err(crate::localization::text(why).to_string()),
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
                 Some(id) => {

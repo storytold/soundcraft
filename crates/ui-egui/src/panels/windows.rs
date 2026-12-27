@@ -23,6 +23,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     configurations(app, ctx);
     playback_engine(app, ctx);
     io_setup(app, ctx);
+    super::io_listen_paths::listen_level(app, ctx);
     shortcuts_window(app, ctx);
     clip_effects(app, ctx);
 }
@@ -1272,6 +1273,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         lfe_lowpass_row(app, ui, main);
         let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
         output_paths(app, ui, channels);
+        super::io_listen_paths::afl_pfl_path_row(app, ui, channels);
     });
     app.ui.show_io_setup = open;
 }

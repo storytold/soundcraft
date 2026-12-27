@@ -2,7 +2,8 @@
 //! window strips and the Output window strips. A plain click toggles the track. Alt (Option on macOS) sets every track to the
 //! state the clicked one is switching to, so Alt-clicking a lit Solo clears every solo. Shift-click
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
-//! (Command on macOS) on Solo toggles the track's Solo Safe. Record Enable and TrackInput take Alt
+//! (Command on macOS) on Solo toggles the track's Solo Safe; in the AFL and PFL solo modes it opens
+//! their level instead, and Ctrl-Shift-click (Command-Control on macOS) sets that level to 0 dB. Record Enable and TrackInput take Alt
 //! the same way, over the tracks that record (a Video track is switched off by it, never on), and
 //! Alt-Shift on a selected track sets the selected ones. Ctrl-click (Command on macOS) on Record Enable
 //! toggles the track's Record Safe, with Alt and Alt-Shift over the same tracks.
@@ -57,6 +58,10 @@ pub(crate) fn solo_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
     let _ = if mods.alt {
         let tracks = all_tracks(app);
         app.run("mix.solo", json!({"tracks": tracks, "value": !soloed, "exclusive": false}))
+    } else if mods.command && soundcraft_mix::listen_mode(app.engine.session()).is_some() {
+        // AFL and PFL have no Solo Safe: the gesture sets their level.
+        crate::panels::io_listen_paths::solo_level_click(app, mods);
+        Ok(json!({}))
     } else if mods.command {
         app.run("mix.solo_safe", json!({"track": track.0}))
     } else if mods.shift {
