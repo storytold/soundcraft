@@ -264,7 +264,8 @@ pub(crate) fn solo_level_click(app: &mut SoundApp, mods: egui::Modifiers) {
 pub(crate) fn solo_mode_menu(app: &mut SoundApp, id: &str, params: Value) {
     let Ok(r) = app.run(id, params) else { return };
     let cleared = r["cleared"].as_array().is_some_and(|c| !c.is_empty());
-    let device = app.player.as_ref().map(|player| usize::from(player.device_channels));
+    // The silent clock that plays with no audio device has no channels: no device to say anything about.
+    let device = app.player.as_ref().map(|player| usize::from(player.device_channels)).filter(|channels| *channels > 0);
     let said = solo_mode_status(app.engine.session(), r["effective"].as_str(), cleared, device);
     app.ui.say(said);
 }

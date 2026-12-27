@@ -987,3 +987,27 @@ fn an_aux_soloed_in_pfl_behind_a_long_wait_fades_in_without_a_step() {
         assert!(step < 0.01, "{mode}: a step of {step} on the path");
     }
 }
+
+/// An aux's pre-fader line holds nothing from an earlier AFL/PFL stretch: after a while in SIP, a
+/// PFL solo behind a long wait hears only what the aux plays now (here nothing: its source is over).
+#[test]
+fn an_aux_line_forgets_what_it_held_while_in_sip() {
+    let mut s = phones_session("pfl");
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let src = dc_track(&mut s, 0.25, 0.0);
+    s.track_mut(src).unwrap().mixer.output = Route::Bus(bus);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let slow = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(slow).unwrap().mixer.inserts[..2].fill(Some(lookahead()));
+    let mut eng = device(4);
+    render(&mut eng, &s, 0, 8);
+    s.edit.solo_mode = "sip".into();
+    // Past the end of the 48 000-sample source.
+    render(&mut eng, &s, 8 * BLOCK, 100);
+    s.edit.solo_mode = "pfl".into();
+    s.track_mut(aux).unwrap().mixer.solo = true;
+    let (_, physical) = render(&mut eng, &s, 108 * BLOCK, 4);
+    let peak = physical[2].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(peak < 1e-6, "the aux's line played out {peak} from before SIP");
+}

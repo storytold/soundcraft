@@ -486,6 +486,9 @@ impl Listen {
         let Some(mode) = self.mode() else {
             strip.listen_gain = 0.0;
             strip.listen_old = None;
+            // As a track's pre-fader alignment does outside AFL and PFL: what an aux's line holds is
+            // no longer the audio just before the next solo.
+            strip.listen_align.clear();
             return;
         };
         let listened = self.leaving.is_none() && !strip.direct_monitor && self.heard.binary_search(&t.id).is_ok();
