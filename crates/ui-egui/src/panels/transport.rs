@@ -35,7 +35,8 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 ] {
                     let size = vec2(34.0, 26.0);
                     if cmd == "transport.play" {
-                        crate::toolbar::play_button(app, ui, size);
+                        let face = crate::toolbar::KeyFace { paint: crate::widgets::key_unfocused, off: crate::widgets::key_fill };
+                        crate::toolbar::play_button(app, ui, size, face);
                         continue;
                     }
                     let resp = crate::widgets::icon_button(ui, size, icon, cmd == "transport.record" && app.engine.transport.recording, cmd);

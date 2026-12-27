@@ -192,7 +192,7 @@ fn a_click_just_beside_a_toolbar_key_still_presses_it() {
     r.button(at, false);
     r.frames(2);
     assert_eq!(countoff(&r), !before, "a click on the key toggles Count Off");
-    // The key is 15 pt high and its label is centred, so this is 2.5 pt above its top edge.
+    // The key is 13 pt high and its label is centred, so this is 3.5 pt above its top edge.
     let near = at - vec2(0.0, 10.0);
     r.button(near, true);
     r.button(near, false);
@@ -200,13 +200,13 @@ fn a_click_just_beside_a_toolbar_key_still_presses_it() {
     assert_eq!(countoff(&r), before, "a click just above the key toggles it too");
 }
 
-/// The tempo field starts right below Tap: a press on its top edge is no beat, so one tap after it sets no tempo.
+/// The tempo field ends right above Tap: a press on its bottom edge is no beat, so one tap after it sets no tempo.
 #[test]
-fn a_press_on_the_top_edge_of_the_tempo_is_not_a_tap() {
+fn a_press_on_the_bottom_edge_of_the_tempo_is_not_a_tap() {
     let mut r = Rig::new();
     let tap = r.drawn("Tap").expect("the Tap key");
-    // Tap is 13 pt high, so this is 1.5 pt below it.
-    for at in [tap + vec2(0.0, 8.0), tap] {
+    // The field is 20 pt high, so this is 1 pt inside it.
+    for at in [r.field(120.0) + vec2(0.0, 9.0), tap] {
         r.button(at, true);
         r.button(at, false);
         r.frames(20);
