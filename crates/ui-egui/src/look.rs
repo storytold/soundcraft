@@ -275,22 +275,20 @@ fn preset_of(look: &CustomLook) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.look == *look)
 }
 
-/// The id of the look in force; `None` for what a reset leaves of a preset while `custom` stands for other colours.
+/// The id of the look in force; `None` for what a reset leaves of a preset, and for a preset's colours from before an update.
 pub(crate) fn chosen_look(app: &SoundApp) -> Option<&'static str> {
     look_choices(app).into_iter().find(|(.., look)| **look == app.ui.custom_look).map(|(id, ..)| id)
 }
 
-/// Colours the user chose: neither a preset nor what a reset of one mode leaves of one.
-fn is_own(look: &CustomLook) -> bool {
-    !PRESETS
-        .iter()
-        .any(|Preset { look: p, .. }| p == look || (look.light.is_empty() && p.dark == look.dark) || (look.dark.is_empty() && p.light == look.light))
+/// The preset the colours in force were taken from, though a reset or an update may have made them differ from it.
+pub(crate) fn taken_from(app: &SoundApp) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| Some(p.id) == app.ui.look_id.as_deref())
 }
 
-/// The colours `custom` stands for: the user's own in force, else the ones a preset last replaced, else what is left of a preset.
+/// The colours `custom` stands for: the user's own in force, else the ones a preset last replaced.
 fn own_look(app: &SoundApp) -> Option<&CustomLook> {
-    let in_force = &app.ui.custom_look;
-    std::iter::once(in_force).chain(&app.ui.kept_look).find(|look| is_own(look)).or_else(|| preset_of(in_force).is_none().then_some(in_force))
+    let in_force = taken_from(app).is_none().then_some(&app.ui.custom_look);
+    in_force.into_iter().chain(&app.ui.kept_look).find(|look| preset_of(look).is_none())
 }
 
 /// The entries of the list as (id, name, colours): the presets, and `custom` second while there are colours for it.
@@ -309,9 +307,11 @@ fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
             let ids: Vec<&str> = look_choices(app).into_iter().map(|(id, ..)| id).collect();
             format!("unknown look `{id}` ({})", ids.join(", "))
         })?;
+        let was_own = taken_from(app).is_none() && preset_of(&app.ui.custom_look).is_none();
         let replaced = std::mem::replace(&mut app.ui.custom_look, look);
+        app.ui.look_id = (id != CUSTOM).then(|| id.to_owned());
         // Only what a preset replaced: kept colours that `custom` put in force again are not kept twice.
-        match (id == CUSTOM, is_own(&replaced)) {
+        match (id == CUSTOM, was_own) {
             (false, true) => app.ui.kept_look = Some(replaced),
             (true, false) => app.ui.kept_look = None,
             _ => {}
@@ -480,6 +480,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
             pinned(&crate::theme::builtin_theme(), mode, token, c)?;
         }
         app.ui.custom_look.set(mode, token, color);
+        app.ui.look_id = None;
     }
     let look = &app.ui.custom_look;
     // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
@@ -571,6 +572,7 @@ fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let look = look_of(&theme);
     let taken = look.dark.len() + look.light.len();
     app.ui.custom_look = look;
+    app.ui.look_id = None;
     Ok(json!({"path": path.display().to_string(), "colors": taken}))
 }
 
@@ -695,11 +697,27 @@ mod tests {
         app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "light"})).unwrap();
         let ours = app.ui.custom_look.clone();
         let both = PRESETS.iter().find(|p| !p.look.dark.is_empty() && !p.look.light.is_empty()).unwrap();
-        app.run("ui.theme.look", json!({"id": both.id})).unwrap();
-        app.run("ui.theme.reset", json!({"mode": "dark"})).unwrap();
-        assert_eq!(app.ui.custom_look.light, both.look.light);
-        assert_eq!(chosen_look(&app), None, "`custom` is the kept colours here, not those in force");
+        for scope in [json!({"mode": "dark"}), json!({"mode": "dark", "section": "edit"})] {
+            app.run("ui.theme.look", json!({"id": both.id})).unwrap();
+            app.run("ui.theme.reset", scope).unwrap();
+            assert_eq!(app.ui.custom_look.light, both.look.light);
+            assert_eq!(chosen_look(&app), None, "`custom` is the kept colours here, not those in force");
+            app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+            app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+            assert_eq!(app.ui.custom_look, ours);
+        }
+    }
+
+    #[test]
+    fn a_look_that_an_update_changed_does_not_replace_your_own_colors() {
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let ours = app.ui.custom_look.clone();
         app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        // As an earlier version saved it, with another colour.
+        app.ui.custom_look.set(Mode::Dark, ColorToken::SurfacePanel, Some(Color32::from_rgb(1, 2, 3)));
+        app.ui = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+        app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
         app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
         assert_eq!(app.ui.custom_look, ours);
     }

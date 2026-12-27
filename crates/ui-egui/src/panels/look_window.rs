@@ -403,7 +403,9 @@ fn look_picker(app: &mut SoundApp, ui: &mut egui::Ui) {
     let choices = crate::look::look_choices(app);
     // Only "Custom" is our word; the others are names.
     let shown = |id: &str, name: &'static str| if id == "custom" { text(name) } else { name };
-    let selected = choices.iter().find(|(id, ..)| Some(*id) == current).map_or(text("Custom"), |&(id, name, _)| shown(id, name));
+    // What a reset left of a look still goes by its name.
+    let left_of = || crate::look::taken_from(app).map_or(text("Custom"), |preset| preset.name);
+    let selected = choices.iter().find(|(id, ..)| Some(*id) == current).map_or_else(left_of, |&(id, name, _)| shown(id, name));
     let mut chosen = None;
     let list = egui::ComboBox::from_label(text("Look")).width(230.0).selected_text(selected).show_ui(ui, |ui| {
         // Room for the longest name beside the colours.
@@ -671,6 +673,11 @@ mod tests {
         assert_eq!(h.state().ui.custom_look, Default::default());
         choose(&mut h, "Custom");
         assert_eq!(h.state().ui.custom_look, ours);
+        choose(&mut h, "Graphite");
+        h.state_mut().run("ui.theme.reset", json!({"mode": "dark"})).unwrap();
+        h.run_steps(3);
+        let says = h.get_by_role_and_label(Role::ComboBox, "Look").value();
+        assert_eq!(says.as_deref(), Some("Graphite"), "your own colors are not the ones in force");
     }
 
     #[test]
