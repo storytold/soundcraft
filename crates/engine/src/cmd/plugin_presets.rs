@@ -1,5 +1,6 @@
 //! Preset files of hosted plugins (`mix.plugin_presets`, `mix.load_plugin_preset`): VST3's `.vstpreset` and Audio
-//! Units' `.aupreset`, and the `.nam` files the Captured Amp plays. A preset file names its plugin, so a list goes by what the files say, not by how folders are named.
+//! Units' `.aupreset`, and the `.nam` files the Captured Amp plays. A preset file names its plugin, so a list goes by
+//! what the files say, not by how folders are named.
 use super::mix::{PluginSlot, linked_plugin_tracks, plugin_mut, plugin_ref, plugin_slot_index, track_plugin_slot};
 use super::plugin_params::pagination;
 use super::{CommandSpec, bad, has_selection, str_param};
