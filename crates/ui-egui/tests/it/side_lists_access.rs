@@ -263,6 +263,44 @@ fn the_groups_search_filters_and_enter_selects_the_groups_tracks() {
     assert!(s.groups.iter().all(|g| g.active), "Enter in the box turns no group off");
 }
 
+/// Down goes to the row right under the box, and brings it into view when the list is scrolled.
+#[test]
+fn down_from_a_list_search_goes_to_the_first_row_in_view() {
+    let mut h = harness();
+    for i in 0..60 {
+        h.state_mut().run("track.new", json!({"kind": "audio", "name": format!("More {i}")})).unwrap();
+    }
+    h.run_steps(3);
+    let list = h.get_by_role_and_label(Role::Button, "Kick").rect();
+    h.hover_at(list.center());
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.run_steps(20);
+    let kick = |h: &Harness<'static, SoundApp>| h.query_by_role_and_label(Role::Button, "Kick").map(|n| n.rect().center().y);
+    assert!(kick(&h).is_none_or(|y| y < list.min.y - 50.0), "scrolled: {:?}", kick(&h));
+    search_box(&h, "Find tracks").focus();
+    h.run_steps(2);
+    // With Shift it is the text field's own.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    h.run_steps(2);
+    assert!(search_box(&h, "Find tracks").is_focused());
+    h.key_press(Key::ArrowDown);
+    h.run_steps(20);
+    assert!(h.get_by_role_and_label(Role::Button, "Kick").is_focused());
+    assert!(kick(&h).is_some_and(|y| y > search_box(&h, "Find tracks").rect().max.y), "in view: {:?}", kick(&h));
+    // The Groups list begins with a row of its own.
+    search_box(&h, "Find groups").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "<ALL>").is_focused());
+}
+
 /// Enter and Escape in one go with a click or Shift+Tab away from the box are its own only ahead of it.
 #[test]
 fn keys_after_leaving_a_list_search_do_nothing_in_it() {

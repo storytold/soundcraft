@@ -67,11 +67,16 @@ pub(super) fn field(ui: &mut Ui, list: List) -> Search {
     let had = ui.memory(|m| m.has_focus(id));
     let field = ui.add_sized(vec2(ui.available_width(), 18.0), edit);
     let field = crate::widgets::named_text_field(field, hint);
+    // Escape takes the keyboard from the box before it is drawn, so whether that key was its own shows in the last pass.
+    // `lost_focus` won't do: it stays true for one pass more.
+    let kept = id.with("had_keyboard");
+    let was_held = ui.data(|d| d.get_temp::<bool>(kept)).unwrap_or(false);
     // A key counts for the box only ahead of a mouse button in the same pass, which may move the keyboard elsewhere.
     let pressed = |k: Key| {
         ui.input(|i| {
             let press = |e: &Event| match e {
-                Event::Key { key, pressed: true, .. } if *key == k => Some(true),
+                // Down with Shift or another key held is the text field's own.
+                Event::Key { key, pressed: true, modifiers, .. } if *key == k => Some(k == Key::Escape || modifiers.is_none()),
                 Event::PointerButton { .. } => Some(false),
                 _ => None,
             };
@@ -80,7 +85,8 @@ pub(super) fn field(ui: &mut Ui, list: List) -> Search {
     };
     let (left, held) = (field.lost_focus(), field.has_focus());
     let mut changed = field.changed();
-    if (left || held) && pressed(Key::Escape) && !filter.is_empty() {
+    ui.data_mut(|d| d.insert_temp(kept, held));
+    if (was_held || held) && pressed(Key::Escape) && !filter.is_empty() {
         filter.clear();
         changed = true;
     }

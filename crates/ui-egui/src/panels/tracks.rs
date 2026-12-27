@@ -121,6 +121,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 if search.enter {
                     resp.request_focus();
                 }
+                if search.enter || search.pick {
+                    resp.scroll_to_me(None);
+                }
                 if search.pick {
                     crate::edit_window::click_track(app, TrackId(id), egui::Modifiers::NONE, |_, t| t.id.0 == id);
                 }
@@ -272,6 +275,10 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             );
             let all = ui.interact(r, ui.scope_id().with("group_all"), Sense::click());
             all.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("<ALL>")));
+            if search.enter {
+                all.request_focus();
+                all.scroll_to_me(None);
+            }
             show_focus(ui.painter(), r, &all);
             if all.double_clicked() {
                 let _ = app.run("edit.select_all", json!({}));
@@ -289,8 +296,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         for (id, letter, name, active, color) in groups {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click());
             let first = std::mem::take(&mut first);
-            if first && search.enter {
+            if first && search.on() && search.enter {
                 resp.request_focus();
+                resp.scroll_to_me(None);
             }
             // An active group's row is highlighted the way a selected track's row is; a click
             // (or Space or Enter on the focused row) suspends the group and clears it, and the
