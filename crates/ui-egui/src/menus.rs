@@ -1496,6 +1496,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             // Also a drive it learned: saved now, as `media.configure` does.
                             app.recent_changed = true;
                         }
+                        // New colours without the look they are from are the user's own.
+                        if p.get("look_id").is_none() && ns.custom_look != app.ui.custom_look {
+                            ns.look_id = None;
+                        }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip

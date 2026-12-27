@@ -204,6 +204,16 @@ fn commit_drafts_where(app: &mut SoundApp, ctx: &egui::Context, which: impl Fn(D
     ok
 }
 
+/// Apply the drafts before a command replaces the look, as the list does before a choice. One that is no colour is dropped.
+pub(crate) fn apply_drafts(app: &mut SoundApp) {
+    for ((mode, path), draft) in std::mem::take(&mut app.extra.look.drafts) {
+        let Some(token) = ColorToken::from_path(path) else { continue };
+        if hex(crate::look::effective(&app.ui.custom_look, mode.mode(), token)) != draft.trim() {
+            let _ = app.run("ui.theme.color", json!({"token": path, "mode": crate::look::mode_id(mode.mode()), "color": draft}));
+        }
+    }
+}
+
 /// General's settings back to their defaults, as the window's Reset did before it had sections, except Theme: it picks
 /// the look on show, so changing it would turn the next press of Reset on the other mode's colours.
 fn reset_general_settings(app: &mut SoundApp) {
@@ -588,6 +598,23 @@ mod tests {
         assert!(!commit_drafts(&mut app, &ctx), "a refused draft stops the footer action");
         assert!(app.extra.look.error.is_some(), "so its refusal must still be on show");
         assert!(app.ui.custom_look.color(Mode::Dark, ColorToken::TextNormal).is_some(), "the accepted draft still applies");
+    }
+
+    #[test]
+    fn a_color_being_typed_stays_with_the_look_it_was_typed_for() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let panel = (DraftMode::Dark, ColorToken::SurfacePanel.path());
+        app.extra.look.drafts.insert(panel, "#123456".into());
+        assert!(app.run("ui.theme.look", json!({"id": "nowhere"})).is_err());
+        assert!(app.extra.look.drafts.contains_key(&panel), "a refused choice leaves the field alone");
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        assert_eq!(crate::look::chosen_look(&app), Some("craft.nord"));
+        assert!(app.extra.look.drafts.is_empty());
+        app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(app.ui.custom_look.color(Mode::Dark, ColorToken::SurfacePanel), Some(egui::Color32::from_rgb(0x12, 0x34, 0x56)));
     }
 
     /// The app with the window open, and the palette held by the caller for the whole test: other tests change the mode.

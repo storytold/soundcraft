@@ -303,6 +303,10 @@ pub(crate) fn look_choices(app: &SoundApp) -> Vec<(&'static str, &'static str, &
 /// `ui.theme.look {id}`: put a look in force; without `id` it reads.
 fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if let Some(id) = optional_str(p, "id")? {
+        // A colour still being typed belongs to the look it was typed for, not to the next one.
+        if look_choices(app).iter().any(|(of, ..)| *of == id) {
+            crate::panels::look_window::apply_drafts(app);
+        }
         let look = look_choices(app).into_iter().find(|(of, ..)| *of == id).map(|(.., look)| look.clone()).ok_or_else(|| {
             let ids: Vec<&str> = look_choices(app).into_iter().map(|(id, ..)| id).collect();
             format!("unknown look `{id}` ({})", ids.join(", "))
@@ -405,7 +409,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
         "ui.theme.look" => concat!(
             "{id?: string} — replace the custom colours with a ready-made look, or with \"custom\", your own colours as they ",
             "were before; without `id` it reads. Reply: {id, looks: [{id, name}]}, where `looks` lists the ids to take",
-            " and `id` is null for what a reset leaves of a look"
+            " and `id` is null for what a reset leaves of a look, and \"soundcraft\" once no custom colour is left"
         ),
         "ui.interface_scale" => "{scale?: 0.75..1.5} — set the interface scale (1 is 100 %); without `scale` it reads. Reply: {scale}",
         "window.ui_customization" => concat!(
@@ -481,7 +485,10 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         }
         if app.ui.custom_look.color(mode, token) != color {
             app.ui.custom_look.set(mode, token, color);
-            app.ui.look_id = None;
+            // What a reset leaves of a look is still that look, as in `reset`.
+            if color.is_some() {
+                app.ui.look_id = None;
+            }
         }
     }
     let look = &app.ui.custom_look;
@@ -712,6 +719,41 @@ mod tests {
             app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
             assert_eq!(app.ui.custom_look, ours);
         }
+    }
+
+    #[test]
+    fn a_look_with_one_color_reset_does_not_replace_your_own_colors() {
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let ours = app.ui.custom_look.clone();
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        app.run("ui.theme.color", json!({"token": "surface.panel", "color": null, "mode": "dark"})).unwrap();
+        assert_eq!(chosen_look(&app), None);
+        app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(app.ui.custom_look, ours);
+    }
+
+    #[test]
+    fn colors_set_with_the_ui_state_are_your_own() {
+        let mut app = app();
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        let nord = app.ui.custom_look.clone();
+        // The same colours again change nothing.
+        app.run("ui.set", json!({"custom_look": nord})).unwrap();
+        assert_eq!(app.ui.look_id.as_deref(), Some("craft.nord"));
+        let mut ours = nord;
+        ours.set(Mode::Dark, ColorToken::SurfacePanel, Some(Color32::from_rgb(1, 2, 3)));
+        app.run("ui.set", json!({"custom_look": ours})).unwrap();
+        app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(app.ui.custom_look, ours);
+        // A whole saved state keeps the look it names.
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        let saved = serde_json::to_value(&app.ui).unwrap();
+        app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        app.run("ui.set", saved).unwrap();
+        assert_eq!(app.ui.look_id.as_deref(), Some("craft.nord"));
     }
 
     #[test]
