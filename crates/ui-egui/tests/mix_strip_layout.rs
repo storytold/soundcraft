@@ -94,7 +94,7 @@ fn stereo_strips_line_up_with_mono_strips() {
 }
 
 #[test]
-fn the_meter_starts_level_with_the_top_of_the_faders_travel() {
+fn the_meter_is_as_tall_as_the_faders_plate() {
     let _palette = PALETTE.lock().unwrap_or_else(|e| e.into_inner());
     let harness = mix(ThemeMode::Dark);
     let numbers: Vec<_> = texts(harness.output(), |t| t.galley.job.sections[0].format.font_id.size == 8.0)
@@ -103,8 +103,9 @@ fn the_meter_starts_level_with_the_top_of_the_faders_travel() {
     let fader_tops: Vec<_> = numbers.iter().filter(|(text, _)| *text == "12").map(|(_, r)| *r).collect();
     assert!(fader_tops.len() >= 6, "found {} fader scales", fader_tops.len());
     for top in fader_tops {
+        // The 0 is at the top of the bar, under the clip light, and the 12 where the cap's middle stops, half a cap down.
         let meter_top = numbers.iter().find(|(text, r)| *text == "0" && r.min.x > top.max.x + 16.0 && r.min.x < top.max.x + 60.0);
-        assert!(meter_top.is_some_and(|(_, r)| (r.center().y - top.center().y).abs() < 0.5), "meter scale beside {top:?}: {meter_top:?}");
+        assert!(meter_top.is_some_and(|(_, r)| (top.center().y - r.center().y - 15.0).abs() < 0.5), "meter scale beside {top:?}: {meter_top:?}");
     }
 }
 

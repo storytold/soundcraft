@@ -394,8 +394,8 @@ fn a_queued_click_is_applied_before_a_following_inspect_and_screenshot() {
     let kick = a.engine.session().track_by_name("Kick").expect("demo has Kick").id;
     assert!(!a.engine.session().track(kick).expect("kick").mixer.mute);
     let row = a.edit_layout.rows[0].1;
-    // Mute is the fourth header key (Record, Input, Solo, Mute) at y=20, 16x16.
-    let pos = egui::pos2(row[0] + 101.0 + 8.0, row[1] + 20.0 + 8.0);
+    // Mute is the fourth header key (Record, Input, Solo, Mute), 21 pt apart from x=20, 17x16 at y=20.
+    let pos = egui::pos2(row[0] + 91.5, row[1] + 28.0);
     let (tx, rx) = channel();
     let (req, click_reply) = ControlRequest::new("ui.click", json!({"x": pos.x, "y": pos.y}));
     tx.send(req).unwrap();
@@ -661,7 +661,7 @@ fn a_timed_out_consumed_press_cancels_without_clicking_and_the_next_click_works(
         warm(&mut a, &ctx);
         let kick = a.engine.session().track_by_name("Kick").unwrap().id;
         let row = a.edit_layout.rows[0].1;
-        let pos = pos2(row[0] + 109.0, row[1] + 28.0);
+        let pos = pos2(row[0] + 91.5, row[1] + 28.0);
         let (req, reply) = ControlRequest::new("ui.click", json!({"x": pos.x, "y": pos.y}));
         assert!(handle(&mut a, &ctx, &req).is_none());
         let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)); // move
@@ -710,7 +710,7 @@ fn a_scripted_click_holds_its_modifiers_until_its_release_and_no_longer() {
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     let row = a.edit_layout.rows[0].1;
-    let pos = pos2(row[0] + 109.0, row[1] + 28.0);
+    let pos = pos2(row[0] + 91.5, row[1] + 28.0);
     let click = json!({"x": pos.x, "y": pos.y, "alt": true});
     let muted = |a: &SoundApp| a.engine.session().tracks.iter().filter(|t| t.mixer.mute).count();
 

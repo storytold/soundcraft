@@ -3,8 +3,8 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
-    PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text, raised_key,
+    rec_toggle, record_safe_button, selector_box_hovering, selector_box_named, shade, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -179,6 +179,25 @@ pub(crate) fn bring_forward(app: &mut SoundApp, window: crate::MainWindow) {
     app.forward = app.ui.mix_separate.then_some(Forward { window, keys, pressed_in });
 }
 
+/// `window.mix_track`: `{track?}` shows the Mix window with that track's strip in view and its fader marked.
+pub(crate) fn show_track(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let s = app.engine.session();
+    let track = p.get("track").and_then(serde_json::Value::as_u64).map(TrackId).or_else(|| s.edit.selected_tracks.first().copied());
+    let track = track.and_then(|id| s.track(id)).ok_or_else(|| crate::localization::text("Select a track first").to_owned())?;
+    if !in_mix(s, track) {
+        return Err(crate::localized_format!("{} has no strip in the Mix window", track.name));
+    }
+    let id = track.id;
+    // A strip the search left out comes back.
+    if !find::shown(s, &app.mix_find).contains(&id) {
+        app.mix_find = MixFind::default();
+    }
+    app.run("window.mix", json!({}))?;
+    app.mix_scroll_into_view = Some(id);
+    app.mix_highlight = Some(id);
+    Ok(json!({"track": id.0}))
+}
+
 /// Gives the keyboard to the window [`bring_forward`] asked for, unless its key is still down. Called in the Mix
 /// window's pass. Who leaves the window with the key down, for another program say, stays where they went.
 fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
@@ -291,6 +310,10 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     // Taken for this frame only: a strip that isn't drawn (hidden track, or one in a closed folder) must not scroll
     // the Mix whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
     let scroll_to = app.mix_scroll_into_view.take();
+    // The fader the Edit window asked for stays marked until something is pressed here.
+    if scroll_to.is_none() && ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(ui.max_rect()) {
+        app.mix_highlight = None;
+    }
     // Strips fill the window's height, but never less than their controls need, so a window too short for them
     // scrolls down to the bottom row rather than cutting it off. How tall a strip's body must be depends on the
     // sections the Mix shows, so it is measured as the strips are drawn and used from the next frame on. The room the
@@ -608,7 +631,6 @@ fn short_label(text: &str) -> &str {
         "SENDS A-E" => "S A-E",
         "SENDS F-J" => "S F-J",
         "INSTRUMENT" => "INST",
-        "COLOR DRIVE" => "DRIVE",
         _ => text,
     }
 }
@@ -735,9 +757,12 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
     let narrow = app.ui.narrow_mix;
-    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow), h), Sense::hover());
+    // The main mix's loudness is beside its fader.
+    let beside = if session.master().is_some_and(|m| m.id == id) { crate::level_panels::BLOCK_W + 4.0 } else { 0.0 };
+    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow) + beside, h), Sense::hover());
     let color = app.ui.mix_views.iter().any(|v| v == "color");
     let mut r = column.shrink2(vec2(0.0, deep_top));
+    r.max.x -= beside;
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
         // which would leave a sliver of the previous strip showing.
@@ -807,6 +832,10 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y = toggle_rows(app, ui, &cx, y);
     let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
     fader_and_meter(app, ui, &cx, y);
+    if beside > 0.0 {
+        let foot = (r.max.y - cx.foot_h()).max(y + MIN_FADER_H);
+        crate::level_panels::beside_master(app, ui, Rect::from_min_max(pos2(r.max.x, r.min.y + STRIP_MARGIN), pos2(column.max.x - 4.0, foot)), y);
+    }
     name_and_readout(app, ui, &cx);
     // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
     let comments = comments_section(app, ui, &cx);
@@ -1409,10 +1438,13 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         move_track_fader(app, id, display_db, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
-    let slot = fader_slot(fr);
-    let mr = Rect::from_min_max(pos2(fr.max.x + 4.0, slot.min.y - 5.0), pos2(x0 + inner_w - 2.0, slot.max.y + if wide_meter { 17.0 } else { 1.0 }));
+    // As tall as the fader's plate.
+    let mr = Rect::from_min_max(pos2(fr.max.x + 4.0, fr.min.y), pos2(x0 + inner_w - 2.0, fr.max.y));
+    if app.mix_highlight == Some(id) {
+        ui.painter().rect_stroke(fr.union(mr).expand(2.0), 3.0, Stroke::new(2.5, t.accent), StrokeKind::Outside);
+    }
     if !narrow && !wide_meter {
-        meter_scale(ui.painter(), mr, mr.min.x - 1.0);
+        meter_scale(ui.painter(), mr, mr.min.x - 1.0, crate::console_skin::ON_PLATE);
     }
     let strip_fmt = if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format };
     let all_chans = strip_fmt.channels().min(soundcraft_mix::MAX_CHANNELS);
@@ -1434,7 +1466,7 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         let _ = app.run("track.clear_clip_indicators", json!({}));
     }
     if md.gr > 0.1 {
-        ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
+        ui.painter().text(pos2(mr.center().x, mr.min.y + 1.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
     }
 }
 

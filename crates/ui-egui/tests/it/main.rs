@@ -61,6 +61,7 @@ mod instrument_drag;
 mod io_setup_names;
 mod key_families;
 mod left_out_automation;
+mod level_panels;
 mod lfe_lowpass;
 mod list_keyboard_focus;
 mod long_menu_scroll;

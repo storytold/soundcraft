@@ -191,6 +191,8 @@ fn loudness_json(l: Option<Loudness>) -> Value {
         "short_term_lufs": measured(v.short_term_lufs),
         "integrated_lufs": measured(v.integrated_lufs),
         "max_momentary_lufs": measured(v.max_momentary_lufs),
+        "max_short_term_lufs": measured(v.max_short_term_lufs),
+        "range_lu": measured(v.max_short_term_lufs).map(|_| v.range_lu),
         "true_peak_db": measured(v.true_peak_db),
         "measured_secs": v.measured_secs,
     })
@@ -213,6 +215,7 @@ fn reset_loudness(app: &mut SoundApp) {
     }
     // Shown at once: the audio thread answers with its next callback.
     app.meter_snapshot.loudness = Loudness::default();
+    (app.main_meter.max, app.main_meter.clip) = (0.0, false);
 }
 
 /// The quietest level the Loudness window's bars show; full scale is 0.
@@ -243,7 +246,9 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
                     ("Momentary", l.momentary_lufs, "LUFS"),
                     ("Short-term", l.short_term_lufs, "LUFS"),
                     ("Integrated", l.integrated_lufs, "LUFS"),
+                    ("Loudness range", if measured(l.max_short_term_lufs).is_some() { l.range_lu } else { soundcraft_dsp::MIN_DB }, "LU"),
                     ("Max momentary", l.max_momentary_lufs, "LUFS"),
+                    ("Max short-term", l.max_short_term_lufs, "LUFS"),
                     ("True peak", l.true_peak_db, "dBTP"),
                 ] {
                     ui.label(egui::RichText::new(crate::localization::text(label)).font(regular(11.0)).color(t.text_dim));
@@ -291,7 +296,7 @@ mod tests {
         };
         assert_eq!(
             loudness_json(Some(l)),
-            json!({"available": true, "momentary_lufs": -23.5, "short_term_lufs": -24.0, "integrated_lufs": -22.25, "max_momentary_lufs": -18.0, "true_peak_db": null, "measured_secs": 12.5})
+            json!({"available": true, "momentary_lufs": -23.5, "short_term_lufs": -24.0, "integrated_lufs": -22.25, "max_momentary_lufs": -18.0, "max_short_term_lufs": null, "range_lu": null, "true_peak_db": null, "measured_secs": 12.5})
         );
         assert_eq!(loudness_json(None)["available"], json!(false));
     }

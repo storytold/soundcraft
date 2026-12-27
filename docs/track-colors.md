@@ -9,7 +9,8 @@ top or the foot of its strip in the Mix window, or with *Track Color…* in the 
 - **Swatches**: those of the Color Palette, and under them *My Colors*: + keeps the color shown, a right-click removes one. They
   are kept with the preferences, for every session.
 
-When the track is one of several selected, all of them are colored. A press elsewhere, or Escape, closes the wheel. A
+When the track is one of several selected, all of them are colored. The window is dragged by its title and stays
+open while you work: a click on another track's color takes that track. The cross in its corner, or Escape, closes it. A
 double-click on the strip in the Edit window opens the Color Palette, which also colors clips, groups and markers.
 
 `crates/ui-egui/src/track_color.rs`; the command is `track.color`.

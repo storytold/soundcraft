@@ -97,6 +97,10 @@ pub struct Loudness {
     pub integrated_lufs: f32,
     /// Highest momentary loudness since the last reset, LUFS.
     pub max_momentary_lufs: f32,
+    /// Highest short-term loudness since the last reset, LUFS.
+    pub max_short_term_lufs: f32,
+    /// Loudness range since the last reset (EBU Tech 3342), LU: 0 until there is something to report.
+    pub range_lu: f32,
     /// Highest true peak since the last reset, dBTP.
     pub true_peak_db: f32,
     /// How much programme the readings cover: the seconds measured since the last reset.
@@ -111,6 +115,8 @@ impl Default for Loudness {
             short_term_lufs: silent,
             integrated_lufs: silent,
             max_momentary_lufs: silent,
+            max_short_term_lufs: silent,
+            range_lu: 0.0,
             true_peak_db: silent,
             measured_secs: 0.0,
         }
@@ -124,6 +130,8 @@ impl Loudness {
             short_term_lufs: m.short_term_lufs(),
             integrated_lufs: m.integrated_lufs(),
             max_momentary_lufs: m.max_momentary_lufs(),
+            max_short_term_lufs: m.max_short_term_lufs(),
+            range_lu: m.loudness_range_lu(),
             true_peak_db: m.true_peak_db(),
             measured_secs: m.measured_secs(),
         }

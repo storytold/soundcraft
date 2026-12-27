@@ -77,6 +77,10 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.config_update", "Update Active Configuration", "Window > Configurations > Update Active Configuration", None),
     ("window.config_auto_update", "Auto-Update Active Configuration", "Window > Configurations > Auto-Update Active Configuration", None),
     ("window.renderer", "Renderer", "Window > Renderer", None),
+    ("window.track_meter", "Track Meter", "Window > Track Meter", None),
+    ("window.main_meter", "Main Meter", "Window > Main Meter", None),
+    ("window.mix_track", "Show Track in Mix", "", None),
+    ("meters.measure", "Loudness Measure", "", None),
     ("window.loudness", "Loudness", "", None),
     ("meters.loudness", "Read Loudness", "", None),
     ("meters.loudness_reset", "Reset Loudness", "", None),
@@ -346,6 +350,8 @@ pub fn tree() -> Vec<MenuNode> {
         clip.children.rotate_left(own);
     }
     insert_path(&mut roots, "Window > MIDI Editor Window");
+    insert_path(&mut roots, "Window > Track Meter");
+    insert_path(&mut roots, "Window > Main Meter");
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
@@ -784,6 +790,8 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("window.edit") => app.ui.window == MainWindow::Edit,
         Some("window.track_list") => app.ui.show_tracks_list,
         Some("window.clip_list_view") | Some("window.clip_list") => app.ui.show_clip_list,
+        Some("window.track_meter") => app.ui.show_track_meter,
+        Some("window.main_meter") => app.ui.show_main_meter,
         Some("window.narrow_mix") => app.ui.narrow_mix,
         Some("window.renderer") => app.extra.show_renderer,
         Some("window.ui_customization") => app.extra.show_ui_customization,
@@ -1263,6 +1271,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             crate::mix_window::bring_forward(app, MainWindow::Mix);
             json!({"window": "mix"})
         }
+        "window.mix_track" => {
+            return Some(crate::mix_window::show_track(app, p));
+        }
+        "window.track_meter" => toggle(&mut app.ui.show_track_meter),
+        "window.main_meter" => toggle(&mut app.ui.show_main_meter),
+        "meters.measure" => return Some(crate::level_panels::command(app, p)),
         "window.mix_fullscreen" => crate::mix_window::place::fullscreen(app, p),
         "window.mix_separate" => {
             let on = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.mix_separate);

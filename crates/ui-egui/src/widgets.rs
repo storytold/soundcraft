@@ -556,10 +556,8 @@ pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
     p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
 }
 
-/// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
-pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
-    // Beside a fader, on its plate.
-    let color = ON_PLATE;
+/// The dB scale of a [`meter`] drawn in `r`, in `color`, its numbers ending at `x`.
+pub fn meter_scale(p: &Painter, r: Rect, x: f32, color: Color32) {
     for (db, y) in meter_marks(meter_bar(r)) {
         p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), color);
         p.hline(x - 2.0..=x, y, Stroke::new(1.0, color.gamma_multiply(0.7)));

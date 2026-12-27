@@ -192,14 +192,16 @@ are not saved, and opening another session ends them. Both bring up the Tracks p
 kept; closing it shows every strip again.
 
 `meters.loudness` reads the loudness of the main mix as it has played since the last reset (after the
-master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs` and
-`max_momentary_lufs` in LUFS, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
+master fader, without the metronome): `momentary_lufs`, `short_term_lufs`, `integrated_lufs`,
+`max_momentary_lufs` and `max_short_term_lufs` in LUFS, `range_lu` (the loudness range, EBU Tech 3342) in LU, `true_peak_db` in dBTP, and `measured_secs`, the seconds of programme the
 readings cover. A value is `null` until it has been measured; `momentary_lufs` and `short_term_lufs` are
 also `null` while the transport is stopped. `available` is `false` when the app has no audio output to
 measure with, and then every value is `null`. `meters.loudness_reset` starts the measurement again and
 answers the cleared reading, so "reset, play the range, read" measures that range.
 `window.loudness {"value"?: bool}` shows or hides the Loudness window, which shows the same readings.
-Hide All Floating Windows (`window.hide_floating`) hides it too.
+Hide All Floating Windows (`window.hide_floating`) hides it too. `meters.measure {"value"?: "momentary" | "short_term" |
+"integrated" | "range"}` picks the one the main meters show. `window.mix_track {"track"?: id}` shows a track's strip in the Mix
+window, its fader marked.
 Without the app there is no playing mix to measure: `file.bounce` reports the `lufs` of the range it
 renders. The two can differ a little: a bounce of a range also renders the tail that plugin latency
 leaves after the range's end, which playback of the range stops before; and for a main of 7.1 or wider

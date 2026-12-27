@@ -157,6 +157,12 @@ pub struct LoudnessMeter {
     tp_pos: Vec<usize>,
     true_peak: f32,
     max_momentary: f32,
+    max_short_term: f32,
+    /// The loudness range as of the last 100 ms.
+    range: f32,
+    /// Short-term loudness, ten times a second, for the loudness range.
+    range_count: Vec<u64>,
+    range_energy: Vec<f64>,
     /// Frames fed since the last reset.
     frames: u64,
 }
@@ -237,6 +243,10 @@ impl LoudnessMeter {
             tp_pos: vec![0; channels],
             true_peak: 0.0,
             max_momentary: MIN_DB,
+            max_short_term: MIN_DB,
+            range: 0.0,
+            range_count: vec![0; HIST_BINS],
+            range_energy: vec![0.0; HIST_BINS],
             frames: 0,
         }
     }
@@ -268,6 +278,10 @@ impl LoudnessMeter {
         self.tp_pos.iter_mut().for_each(|p| *p = 0);
         self.true_peak = 0.0;
         self.max_momentary = MIN_DB;
+        self.max_short_term = MIN_DB;
+        self.range = 0.0;
+        self.range_count.iter_mut().for_each(|v| *v = 0);
+        self.range_energy.iter_mut().for_each(|v| *v = 0.0);
         self.frames = 0;
     }
 
@@ -337,6 +351,19 @@ impl LoudnessMeter {
         }
         self.sub_idx = (self.sub_idx + 1) % SUB_BLOCKS;
         self.sub_filled = (self.sub_filled + 1).min(SUB_BLOCKS);
+        if self.sub_filled == SUB_BLOCKS {
+            let z = self.recent_energy(SUB_BLOCKS);
+            let l = lufs(z);
+            self.max_short_term = self.max_short_term.max(l);
+            if l > HIST_MIN {
+                let bin = (((l - HIST_MIN) / HIST_STEP) as usize).min(HIST_BINS - 1);
+                if let (Some(c), Some(e)) = (self.range_count.get_mut(bin), self.range_energy.get_mut(bin)) {
+                    *c += 1;
+                    *e += z;
+                }
+            }
+            self.range = self.measure_range();
+        }
         if self.sub_filled >= 4 {
             let z = self.recent_energy(4);
             let l = lufs(z);
@@ -378,6 +405,39 @@ impl LoudnessMeter {
     /// Highest momentary loudness seen.
     pub fn max_momentary_lufs(&self) -> f32 {
         self.max_momentary
+    }
+
+    /// Highest short-term loudness seen, over whole windows of 3 s.
+    pub fn max_short_term_lufs(&self) -> f32 {
+        self.max_short_term
+    }
+
+    /// Loudness range (EBU Tech 3342), LU: from the 10th to the 95th percentile of the short-term loudness, less what is under
+    /// -70 LUFS or 20 LU under the mean of the rest. 0 until 3 s have been measured.
+    pub fn loudness_range_lu(&self) -> f32 {
+        self.range
+    }
+
+    fn measure_range(&self) -> f32 {
+        let (n, e) = self.range_count.iter().zip(&self.range_energy).fold((0u64, 0.0f64), |(n, e), (c, s)| (n + c, e + s));
+        if n == 0 {
+            return 0.0;
+        }
+        let gate = lufs(e / n as f64) - 20.0;
+        let center = |bin: usize| HIST_MIN + (bin as f32 + 0.5) * HIST_STEP;
+        let kept = || self.range_count.iter().enumerate().filter(|(bin, c)| **c > 0 && center(*bin) >= gate);
+        let total: u64 = kept().map(|(_, c)| c).sum();
+        let percentile = |share: f64| {
+            let rank = (total.saturating_sub(1) as f64 * share).round() as u64;
+            let mut seen = 0;
+            kept()
+                .find(|(_, c)| {
+                    seen += **c;
+                    seen > rank
+                })
+                .map_or(HIST_MIN, |(bin, _)| center(bin))
+        };
+        percentile(0.95) - percentile(0.10)
     }
 
     /// Gated integrated loudness (absolute gate -70 LUFS, relative gate -10 LU), LUFS.
@@ -444,6 +504,31 @@ mod tests {
         meter.process(&[0.0; 1_500]);
         let held_db = meter.peak_hold_db();
         assert!((held_db - split.peak_hold_db()).abs() < 0.001, "expected -0.3125 dBFS, got {held_db}");
+    }
+
+    /// The first four signals of EBU Tech 3342, 1 kHz on both channels: a range within 1 LU of the one given there.
+    #[test]
+    fn the_loudness_range_is_that_of_the_ebu_test_signals() {
+        for (steps, expected) in
+            [(&[-20.0, -30.0][..], 10.0), (&[-20.0, -15.0], 5.0), (&[-40.0, -20.0], 20.0), (&[-50.0, -35.0, -20.0, -35.0, -50.0], 15.0)]
+        {
+            let mut m = LoudnessMeter::new(48_000.0, 2);
+            let mut n = 0u32;
+            for db in steps {
+                let amp = 10f32.powf(db / 20.0);
+                for _ in 0..200 {
+                    let tone: Vec<f32> = (n..n + 4_800).map(|k| amp * (std::f32::consts::TAU * (k % 48) as f32 / 48.0).sin()).collect();
+                    n += 4_800;
+                    m.process(&[tone.clone(), tone], 4_800);
+                }
+            }
+            let got = m.loudness_range_lu();
+            assert!((got - expected).abs() <= 1.0, "{steps:?}: {got}, not {expected}");
+            let top = steps.iter().copied().fold(f32::MIN, f32::max);
+            assert!((m.max_short_term_lufs() - top).abs() < 0.2, "{steps:?}: highest short-term {}", m.max_short_term_lufs());
+            m.reset();
+            assert_eq!((m.loudness_range_lu(), m.max_short_term_lufs(), m.integrated_lufs()), (0.0, MIN_DB, MIN_DB));
+        }
     }
 
     fn noise(len: usize, seed: u64, amp: f32) -> Vec<f32> {

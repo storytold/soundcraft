@@ -296,7 +296,7 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
     });
 }
 
-/// Record, input, solo and mute keys.
+/// Record, input, solo and mute keys, and the one that finds the track in the Mix window.
 fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let id = track.id;
     let h = head.height();
@@ -312,6 +312,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             (HeaderKey::Input, m.input_monitor, false, "mix.input_monitor", records),
             (HeaderKey::Solo, m.solo, false, "mix.solo", mixes),
             (HeaderKey::Mute, m.mute, implied, "mix.mute", mixes),
+            (HeaderKey::Mix, false, false, "window.mix_track", track.kind != TrackKind::Video),
         ];
         for (i, (key, lit, implied, cmd, shown)) in keys.into_iter().enumerate() {
             if !shown {
@@ -324,12 +325,12 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 (.., true) => KeyLook::Implied,
                 _ => KeyLook::Off,
             };
-            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, look);
+            let resp = header_toggle(ui, at(20.0 + i as f32 * 21.0, 20.0, 17.0, 16.0), id, &track.name, key, look);
             let video = track.kind == TrackKind::Video;
             let resp = match key {
                 HeaderKey::Rec => resp.on_hover_text(crate::solo_mute::record_hint(video, safe)),
                 HeaderKey::Input => resp.on_hover_text(crate::solo_mute::record_input_hint(video)),
-                HeaderKey::Solo | HeaderKey::Mute => resp,
+                HeaderKey::Solo | HeaderKey::Mute | HeaderKey::Mix => resp,
             };
             if key == HeaderKey::Solo && m.solo_safe {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
@@ -339,6 +340,9 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 match key {
                     HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
                     HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
+                    HeaderKey::Mix => {
+                        let _ = app.run(cmd, json!({"track": id.0}));
+                    }
                     HeaderKey::Rec | HeaderKey::Input => crate::solo_mute::record_input_click(app, id, mods, cmd, lit),
                 }
             }
@@ -685,6 +689,8 @@ enum HeaderKey {
     Input,
     Solo,
     Mute,
+    /// Opens the Mix window at the track's strip.
+    Mix,
 }
 
 /// How a header key is drawn: in its colour, in a dark shade of it (a mute that another track's solo
@@ -705,12 +711,13 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
         HeaderKey::Input => ("Input monitoring", t.input),
         HeaderKey::Solo => ("Solo", t.solo),
         HeaderKey::Mute => ("Mute", t.mute),
+        HeaderKey::Mix => ("Show in the Mix window", t.accent),
     };
     let label = crate::localization::text(source_label);
     // Fixed badges, independent of the translated label: in some languages the translated
     // labels for two different buttons would otherwise start with the same letter.
     let badge = match key {
-        HeaderKey::Rec => "",
+        HeaderKey::Rec | HeaderKey::Mix => "",
         HeaderKey::Input => "I",
         HeaderKey::Solo => "S",
         HeaderKey::Mute => "M",
@@ -738,6 +745,8 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
         crate::solo_mute::describe_record_safe(&resp);
     } else if rec {
         ui.painter().circle_filled(r.center(), 4.0, if look == KeyLook::Lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) });
+    } else if key == HeaderKey::Mix {
+        crate::icons::draw(ui.painter(), Rect::from_center_size(r.center(), vec2(13.0, 13.0)), "mixer", ink);
     } else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
     }

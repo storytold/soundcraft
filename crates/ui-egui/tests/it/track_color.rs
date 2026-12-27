@@ -3,7 +3,10 @@
 
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::{Value, json};
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -83,8 +86,31 @@ fn the_wheel_opens_on_the_strip_and_one_drag_is_one_undo_step() {
     h.run_steps(2);
     assert_eq!(colors(&h)[1], OLD, "one step");
     assert_eq!(state(&mut h)["color"], json!(OLD), "and the wheel follows");
-    // A press elsewhere closes it.
+    // Work goes on beside it: a press elsewhere leaves it, and it is dragged away by its title.
     click(&mut h, pos2(900.0, 800.0));
+    assert_eq!(state(&mut h)["open"], true);
+    let before = h.get_by_role_and_label(Role::ColorWell, "Color wheel").rect();
+    let title = before.center_top() - vec2(0.0, 36.0);
+    button(&mut h, title, PointerButton::Primary, true);
+    for k in 1..=5 {
+        h.hover_at(title + vec2(60.0, 40.0) * k as f32);
+        h.run_steps(2);
+    }
+    button(&mut h, title + vec2(300.0, 200.0), PointerButton::Primary, false);
+    let moved = h.get_by_role_and_label(Role::ColorWell, "Color wheel").rect();
+    assert!((moved.min - before.min - vec2(300.0, 200.0)).length() < 2.0, "{before:?} {moved:?}");
+    // Another track's colour: the same window, where it was put.
+    let at = strip(&h, 0);
+    click(&mut h, at);
+    let kick = h.state().engine.session().tracks[0].id.0;
+    assert_eq!(state(&mut h)["tracks"], json!([kick]));
+    assert_eq!(h.get_by_role_and_label(Role::ColorWell, "Color wheel").rect(), moved);
+    // The cross in its corner closes it.
+    let window = moved.expand(400.0);
+    let cross = h.get_all_by_role(Role::Button).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect()));
+    let cross = cross.filter(|(l, r)| l == "Close window" && window.contains(r.center())).map(|(_, r)| r).next().expect("a cross");
+    assert!(cross.center().y < moved.min.y && cross.center().x > moved.max.x, "{cross:?}");
+    click(&mut h, cross.center());
     assert_eq!(state(&mut h)["open"], false);
 }
 

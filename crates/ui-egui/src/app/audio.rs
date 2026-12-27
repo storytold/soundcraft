@@ -960,6 +960,7 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
         if v >= 1.0 {
             d.clip = true;
         }
+        d.max = d.max.max(v);
     }
     d.gr = if gr > d.gr { gr } else { d.gr * fall };
 }

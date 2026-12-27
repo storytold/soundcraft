@@ -40,18 +40,22 @@ fn dock_columns(h: &egui_kittest::Harness<'_, SoundApp>, side: DockEdge) -> Vec<
     h.state().ui.docking.layout().root.as_ref().and_then(|root| columns(root, side)).cloned().unwrap_or_default()
 }
 
+/// The tabs of the end dock.
+const END: [Panel; 3] = [Panel::Clips, Panel::TrackMeter, Panel::MainMeter];
+
 #[test]
 fn default_layouts_put_the_side_lists_in_full_height_dock_columns() {
     let edit = docking::edit_default();
     let session = Node::split(Axis::Y, SplitSize::FixedSecond(MIDI_HEIGHT + 28.0), tabs(Panel::Canvas), tabs(Panel::Midi));
+    let end = Node::dock(DockEdge::End, vec![column(END.to_vec(), 0, CLIPS_WIDTH)]);
     let expected = Node::split(
         Axis::X,
         SplitSize::FixedFirst(TRACKS_WIDTH),
         dock(DockEdge::Start, Panel::Tracks, TRACKS_WIDTH),
-        Node::split(Axis::X, SplitSize::FixedSecond(CLIPS_WIDTH), session, dock(DockEdge::End, Panel::Clips, CLIPS_WIDTH)),
+        Node::split(Axis::X, SplitSize::FixedSecond(CLIPS_WIDTH), session, end),
     );
     assert_eq!(edit.layout().root, Some(expected));
-    assert_eq!((TRACKS_WIDTH, CLIPS_WIDTH, MIDI_HEIGHT), (168.0, 230.0, 320.0));
+    assert_eq!((TRACKS_WIDTH, CLIPS_WIDTH, MIDI_HEIGHT), (168.0, 260.0, 320.0));
     let mix = docking::mix_default();
     assert_eq!(
         mix.layout().root,
@@ -102,7 +106,7 @@ fn a_panel_without_a_recorded_place_reopens_at_its_default_place() {
     }
     h.run_steps(4);
     assert_eq!(dock_columns(&h, DockEdge::Start), [column(vec![Panel::Tracks], 0, TRACKS_WIDTH)]);
-    assert_eq!(dock_columns(&h, DockEdge::End), [column(vec![Panel::Clips], 0, CLIPS_WIDTH)]);
+    assert_eq!(dock_columns(&h, DockEdge::End), [column(vec![Panel::TrackMeter, Panel::MainMeter, Panel::Clips], 2, CLIPS_WIDTH)]);
     let layout = h.state().ui.docking.layout();
     let midi = layout.location(&Panel::Midi).unwrap();
     assert_eq!((midi.anchor, midi.placement), (Some(Panel::Canvas), DockPlacement::Split(DockSide::Bottom)));
@@ -157,7 +161,7 @@ fn a_recorded_place_whose_anchor_is_gone_reopens_at_its_default_place() {
     h.state_mut().run("ui.dock", json!({"operation":"open","panel":"clips"})).unwrap();
     h.state_mut().run("ui.dock", json!({"operation":"open","panel":"midi"})).unwrap();
     h.run_steps(4);
-    assert_eq!(dock_columns(&h, DockEdge::End), [column(vec![Panel::Clips], 0, CLIPS_WIDTH)]);
+    assert_eq!(dock_columns(&h, DockEdge::End), [column(vec![Panel::TrackMeter, Panel::MainMeter, Panel::Clips], 2, CLIPS_WIDTH)]);
     let midi = h.state().ui.docking.layout().location(&Panel::Midi).unwrap();
     assert_eq!((midi.anchor, midi.placement), (Some(Panel::Canvas), DockPlacement::Split(DockSide::Bottom)));
     assert!(h.state().ui.show_clip_list && h.state().ui.show_midi_editor);

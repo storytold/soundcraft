@@ -1,6 +1,6 @@
 # Console Color
 
-Each audio strip of the Mix window has a **Coloration** section: a switch and a Dry/Wet knob, 0 to 100 %, for the light saturation
+Each audio strip of the Mix window has a switch and a Dry/Wet knob (*Analog character* when pointed at), 0 to 100 %, for the light saturation
 of a large analogue console.
 
 - Drag the knob (Ctrl for fine), type the amount under it, or use the arrow keys. A double-click sets 50 %.

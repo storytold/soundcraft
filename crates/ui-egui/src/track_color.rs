@@ -32,7 +32,7 @@ pub(crate) struct Picker {
     was: [u8; 3],
     /// Counts the gestures: what one does is one undo step.
     gesture: u64,
-    /// Opened in this pass: the press that did it doesn't close it.
+    /// Just opened: it goes beside the track.
     new: bool,
 }
 
@@ -58,7 +58,9 @@ fn parse(code: &str) -> Option<[u8; 3]> {
 pub(crate) fn open(app: &mut SoundApp, ctx: &egui::Context, tracks: Vec<TrackId>, beside: Rect) {
     let Some(was) = tracks.first().and_then(|t| app.engine.session().track(*t)).map(|t| t.color) else { return };
     let gesture = app.track_color.as_ref().map_or(0, |p| p.gesture) + 1;
-    app.track_color = Some(Picker { tracks, viewport: ctx.viewport_id(), beside, color: hsv(was), code: None, was, gesture, new: true });
+    // Open already, it stays where it was put, for the next track.
+    let new = app.track_color.as_ref().is_none_or(|p| p.viewport != ctx.viewport_id());
+    app.track_color = Some(Picker { tracks, viewport: ctx.viewport_id(), beside, color: hsv(was), code: None, was, gesture, new });
 }
 
 /// A click on a track's colour: selects the track as its name does, and, without a key held, opens the picker. A track that is
@@ -92,20 +94,24 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if ctx.input(|i| i.pointer.any_pressed()) {
         p.gesture += 1;
     }
-    let at = p.beside.right_top() + vec2(6.0, 0.0);
-    let shown = egui::Window::new("track-color")
+    let mut open = true;
+    let mut window = egui::Window::new(egui::RichText::new(text("Track Color")).font(crate::theme::bold(13.0)))
         .id(egui::Id::unique("track-color"))
-        .title_bar(false)
+        .open(&mut open)
+        .collapsible(false)
         .resizable(false)
-        .movable(false)
-        .order(egui::Order::Foreground)
-        .fixed_pos(at)
-        .constrain_to(ctx.content_rect())
-        .show(ctx, |ui| contents(app, ui, &mut p, &title));
-    let rect = shown.map_or(Rect::NOTHING, |s| s.response.rect);
-    let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !rect.contains(at)));
-    let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-    if p.new || !(outside || escape) {
+        .constrain_to(ctx.content_rect());
+    // It opens beside the track; from there the user drags it by its title.
+    if p.new {
+        window = window.current_pos(p.beside.right_top() + vec2(6.0, 0.0));
+    }
+    let shown = window.show(ctx, |ui| contents(app, ui, &mut p, &title));
+    crate::panels::escape_window(ctx, &shown, &mut open);
+    // The floating windows' Escape is the main window's; the Mix window can have one of its own.
+    if ctx.viewport_id() != egui::ViewportId::ROOT && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        open = false;
+    }
+    if open {
         p.new = false;
         app.track_color = Some(p);
     }
@@ -113,10 +119,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn contents(app: &mut SoundApp, ui: &mut Ui, p: &mut Picker, title: &str) {
     ui.set_width(PALETTE_COLUMNS as f32 * (SWATCH + GAP) - GAP);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(text("Track Color")).strong());
-        ui.add(egui::Label::new(title).truncate());
-    });
+    ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate());
     ui.horizontal(|ui| {
         if wheel(ui, &mut p.color) {
             paint(app, p);

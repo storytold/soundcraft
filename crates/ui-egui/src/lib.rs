@@ -36,6 +36,7 @@ pub mod import;
 pub mod input_quantize;
 pub mod keymap;
 mod knob;
+pub mod level_panels;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -144,6 +145,11 @@ pub struct UiState {
     pub window: MainWindow,
     pub show_tracks_list: bool,
     pub show_clip_list: bool,
+    /// The Track Meter and Main Meter tabs beside Clips.
+    pub show_track_meter: bool,
+    pub show_main_meter: bool,
+    /// The loudness the main meters show.
+    pub loudness_measure: level_panels::Measure,
     pub show_transport: bool,
     pub show_memory_locations: bool,
     pub show_big_counter: bool,
@@ -370,6 +376,9 @@ impl Default for UiState {
             window: MainWindow::Edit,
             show_tracks_list: true,
             show_clip_list: true,
+            show_track_meter: true,
+            show_main_meter: true,
+            loudness_measure: level_panels::Measure::default(),
             show_transport: false,
             show_memory_locations: false,
             show_big_counter: false,
@@ -494,6 +503,8 @@ pub struct MeterDisplay {
     /// Seconds since each channel's peak hold was last set.
     pub hold_age: [f32; soundcraft_mix::MAX_CHANNELS],
     pub clip: bool,
+    /// The highest peak of any channel since the clip lights were cleared.
+    pub max: f32,
     pub gr: f32,
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
@@ -914,6 +925,8 @@ pub struct SoundApp {
     /// it has a row or strip for, and a replaced session drops both.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
+    /// The strip whose fader is marked in the Mix window: the one its button in the Edit window asked for.
+    pub(crate) mix_highlight: Option<TrackId>,
     /// The strips the Mix window is narrowed to.
     pub(crate) mix_find: mix_window::MixFind,
     pub synthetic: Vec<egui::Event>,

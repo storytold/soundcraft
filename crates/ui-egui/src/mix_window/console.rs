@@ -1,9 +1,9 @@
 //! Console Color on a mixer strip: a switch and a Dry/Wet knob for the saturation of an analogue console. Alt reaches all the
 //! tracks, Alt+Shift the selected ones, as on the insert slots.
 
+use super::StripCtx;
 use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::sends::{Readout, editable_readout};
-use super::{StripCtx, section_label};
 use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::Tokens;
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use soundcraft_engine::cmd::console_color::of;
 use soundcraft_model::{Session, TrackId};
 
-const HEIGHT: f32 = 62.0;
+const HEIGHT: f32 = 48.0;
 const KNOB: f32 = 34.0;
 /// The amount it starts with, and goes back to with a double-click, in per cent.
 const START: f32 = 50.0;
@@ -62,18 +62,18 @@ pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32
     let has = of(track);
     let (on, amount) = has.map_or((false, 0.0), |c| (c.on, c.amount));
     let keys = ui.input(|i| i.modifiers);
-    section_label(ui, Rect::from_min_size(pos2(x0, y), vec2(inner_w, 14.0)), "COLOR DRIVE", narrow);
     let middle = x0 + inner_w * 0.5 + if narrow { 9.0 } else { 0.0 };
 
-    let switch = Rect::from_min_size(pos2(x0 + 1.0, y + 15.0), vec2(17.0, 17.0));
+    let switch = Rect::from_min_size(pos2(x0 + 1.0, y + 1.0), vec2(17.0, 17.0));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(switch));
     let name = crate::localized_format!("Console Color for {}", track.name);
-    if icon_button(&mut c, switch.size(), "power", on, &name).clicked() {
+    let resp = icon_button(&mut c, switch.size(), "power", on, &name).on_hover_text(text("Analog character"));
+    if resp.clicked() {
         let tracks = reached(app.engine.session(), id, keys);
         set(app, &tracks, json!({"on": !on}), id);
     }
 
-    let knob = Rect::from_center_size(pos2(middle, y + 15.0 + KNOB * 0.5), vec2(KNOB, KNOB));
+    let knob = Rect::from_center_size(pos2(middle, y + 1.0 + KNOB * 0.5), vec2(KNOB, KNOB));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(knob));
     let mut v = amount / 100.0;
     let resp = amount_knob(&mut c, KNOB, &mut v, START / 100.0, on, &crate::localized_format!("{} color amount", track.name));
@@ -86,8 +86,7 @@ pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32
         let tracks = reached(app.engine.session(), id, keys);
         set(app, &tracks, json!({"amount": v * 100.0}), id);
     }
-    let resp = resp
-        .on_hover_text(text("Console saturation, from Dry (0 %) to Wet (100 %): drag, Ctrl for fine; Alt: all tracks, Alt+Shift: selected tracks"));
+    let resp = resp.on_hover_text(text("Analog character"));
     resp.context_menu(|ui| menu(app, ui, id, on, amount));
 
     if !narrow {
@@ -95,7 +94,7 @@ pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32
             ui.painter().text(pos2(x, knob.max.y), side, text(word), egui::FontId::proportional(9.0), t.text_dim);
         }
     }
-    let shown = Rect::from_center_size(pos2(middle, y + 56.0), vec2(42.0_f32.min(inner_w - 20.0), 13.0));
+    let shown = Rect::from_center_size(pos2(middle, y + 42.0), vec2(42.0_f32.min(inner_w - 20.0), 13.0));
     inset(ui.painter(), shown, t.counter_bg);
     let (_, typed) = editable_readout(
         ui,

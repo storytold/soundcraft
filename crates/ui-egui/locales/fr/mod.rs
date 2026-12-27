@@ -926,6 +926,23 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Ouvre la console dans sa propre fenêtre, à glisser sur un autre moniteur ; la première fois elle y va toute seule"
         }
         "Mix Full Screen" => "Console en plein écran",
+        "Analog character" => "Caractère analogique",
+        "Track Meter" => "VU piste",
+        "Main Meter" => "VU général",
+        "Show Track in Mix" => "Afficher la piste dans le mixage",
+        "Loudness Measure" => "Mesure de loudness",
+        "Loudness measure" => "Mesure de loudness",
+        "Loudness range" => "Plage de loudness",
+        "Max short-term" => "Court terme max",
+        "RESET" => "RESET",
+        "Starts a new analysis: clears the highest values, the integrated loudness and the range" => {
+            "Démarre une nouvelle analyse : remet à zéro les valeurs maximales, la mesure intégrée et la plage de loudness"
+        }
+        "Clears the highest peaks and the clip lights" => "Remet à zéro les crêtes maximales et les témoins d'écrêtage",
+        "Highest peak" => "Crête maximale",
+        "Select an audio track" => "Sélectionnez une piste audio",
+        "{} has no strip in the Mix window" => "{} n'a pas de tranche dans la fenêtre de mixage",
+        "value must be momentary, short_term, integrated or range" => "la valeur doit être momentary, short_term, integrated ou range",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",

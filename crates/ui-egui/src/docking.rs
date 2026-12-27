@@ -31,11 +31,24 @@ pub enum Panel {
     Plugins,
     PluginBrowser,
     PluginSlot,
+    TrackMeter,
+    MainMeter,
 }
 
 impl Panel {
-    pub const ALL: &[Self] =
-        &[Self::Canvas, Self::Tracks, Self::Clips, Self::Midi, Self::Memory, Self::History, Self::Plugins, Self::PluginBrowser, Self::PluginSlot];
+    pub const ALL: &[Self] = &[
+        Self::Canvas,
+        Self::Tracks,
+        Self::Clips,
+        Self::Midi,
+        Self::Memory,
+        Self::History,
+        Self::Plugins,
+        Self::PluginBrowser,
+        Self::PluginSlot,
+        Self::TrackMeter,
+        Self::MainMeter,
+    ];
     fn label(self) -> &'static str {
         match self {
             Self::Canvas => "Session",
@@ -47,14 +60,19 @@ impl Panel {
             Self::Plugins => "Plugin Manager",
             Self::PluginBrowser => "Plugin Browser",
             Self::PluginSlot => "Insert Plugin",
+            Self::TrackMeter => "Track Meter",
+            Self::MainMeter => "Main Meter",
         }
     }
 }
 
+/// The panels only the Edit window has.
+const EDIT_ONLY: [Panel; 4] = [Panel::Clips, Panel::Midi, Panel::TrackMeter, Panel::MainMeter];
+
 /// Width of the Tracks and Groups column in the start dock.
 pub const TRACKS_WIDTH: f32 = 168.0;
 /// Width of the Clips column in the end dock.
-pub const CLIPS_WIDTH: f32 = 230.0;
+pub const CLIPS_WIDTH: f32 = 260.0;
 /// Height of the MIDI editor's body under the session view.
 pub const MIDI_HEIGHT: f32 = 320.0;
 
@@ -143,7 +161,7 @@ fn default_dock(panel: Panel) -> Option<(DockEdge, f32)> {
     match panel {
         Panel::Tracks => Some((DockEdge::Start, TRACKS_WIDTH)),
         // The slot panel opens as a tab beside Clips, in the end dock.
-        Panel::Clips | Panel::PluginSlot => Some((DockEdge::End, CLIPS_WIDTH)),
+        Panel::Clips | Panel::PluginSlot | Panel::TrackMeter | Panel::MainMeter => Some((DockEdge::End, CLIPS_WIDTH)),
         _ => None,
     }
 }
@@ -152,11 +170,14 @@ fn default_dock(panel: Panel) -> Option<(DockEdge, f32)> {
 /// Clips in a full-height end dock, and the MIDI editor under the session view between them.
 pub fn edit_default() -> Workspace {
     let session = Node::split(Axis::Y, SplitSize::FixedSecond(MIDI_HEIGHT + MIDI_TAB_HEIGHT), tabs(Panel::Canvas), tabs(Panel::Midi));
+    // The meters are tabs behind Clips.
+    let end = Group::new(vec![Panel::Clips, Panel::TrackMeter, Panel::MainMeter], 0);
+    let end = Node::dock(DockEdge::End, vec![Column::new(vec![end]).with_width(CLIPS_WIDTH)]);
     let root = Node::split(
         Axis::X,
         SplitSize::FixedFirst(TRACKS_WIDTH),
         dock(DockEdge::Start, Panel::Tracks, TRACKS_WIDTH),
-        Node::split(Axis::X, SplitSize::FixedSecond(CLIPS_WIDTH), session, dock(DockEdge::End, Panel::Clips, CLIPS_WIDTH)),
+        Node::split(Axis::X, SplitSize::FixedSecond(CLIPS_WIDTH), session, end),
     );
     Workspace::new(Layout::new(Some(root), default_floating()))
 }
@@ -234,8 +255,8 @@ pub fn validate(workspace: &Workspace) -> Result<(), String> {
 /// [`validate`] plus the Mix window's rule: Clips and MIDI stay in Edit.
 pub fn validate_mix(workspace: &Workspace) -> Result<(), String> {
     validate(workspace)?;
-    if workspace.layout().contains(&Panel::Clips) || workspace.layout().contains(&Panel::Midi) {
-        return Err("Clips and MIDI panels belong to the Edit window".into());
+    if EDIT_ONLY.iter().any(|panel| workspace.layout().contains(panel)) {
+        return Err("Clips, MIDI and meter panels belong to the Edit window".into());
     }
     Ok(())
 }
@@ -578,6 +599,8 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
     }
     if edit {
         set_visible(workspace, Panel::Clips, app.ui.show_clip_list)?;
+        set_visible(workspace, Panel::TrackMeter, app.ui.show_track_meter)?;
+        set_visible(workspace, Panel::MainMeter, app.ui.show_main_meter)?;
         set_visible(workspace, Panel::Midi, app.ui.show_midi_editor)?;
         // Asked for (Step Sequencer, Bring to Front) while a tab behind another: brought to the front.
         if app.ui.reveal_midi_editor && workspace.layout().panel_state(&Panel::Midi) == PanelState::Open {
@@ -643,6 +666,8 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     }
     if edit {
         app.ui.show_clip_list = layout.contains(&Panel::Clips);
+        app.ui.show_track_meter = layout.contains(&Panel::TrackMeter);
+        app.ui.show_main_meter = layout.contains(&Panel::MainMeter);
         app.ui.show_midi_editor = layout.contains(&Panel::Midi);
         app.ui.reveal_midi_editor = false;
     }
@@ -679,8 +704,12 @@ fn operation(fields: &serde_json::Map<String, Value>) -> Result<DockOperation, S
 /// `ui.dock` and `ui.dock.reset`, applied to the front window's workspace.
 pub fn command(app: &mut crate::SoundApp, id: &str, params: &Value) -> Result<Value, String> {
     let edit = app.ui.window == crate::MainWindow::Edit;
-    if !edit && ["panel", "target"].iter().any(|field| matches!(params.get(*field).and_then(Value::as_str), Some("clips" | "midi"))) {
-        return Err("Clips and MIDI panels belong to the Edit window".into());
+    if !edit
+        && ["panel", "target"]
+            .iter()
+            .any(|field| matches!(params.get(*field).and_then(Value::as_str), Some("clips" | "midi" | "trackMeter" | "mainMeter")))
+    {
+        return Err("Clips, MIDI and meter panels belong to the Edit window".into());
     }
     let fields = match params {
         Value::Object(fields) => fields.clone(),
@@ -899,6 +928,8 @@ impl DockPanels<Panel> for Panels<'_> {
             Panel::Plugins => crate::plugin_manager::show(app, ui),
             Panel::PluginBrowser => crate::plugin_browser::show(app, ui),
             Panel::PluginSlot => crate::plugin_slot::show(app, ui),
+            Panel::TrackMeter => crate::level_panels::track_meter(app, ui),
+            Panel::MainMeter => crate::level_panels::main_meter(app, ui),
         }
     }
 
@@ -1013,6 +1044,8 @@ fn panel_limits(panel: &Panel) -> SizeLimits {
         Panel::Plugins => (vec2(320.0, 240.0), SizeLimits::BOUND),
         Panel::PluginBrowser => (vec2(720.0, 240.0), SizeLimits::BOUND),
         Panel::PluginSlot => (vec2(340.0, 360.0), SizeLimits::BOUND),
+        Panel::TrackMeter => (vec2(110.0, 160.0), 720.0),
+        Panel::MainMeter => (vec2(190.0, 200.0), 720.0),
     };
     SizeLimits::new(min, vec2(max_width, SizeLimits::BOUND))
 }
