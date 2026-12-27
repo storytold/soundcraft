@@ -6,7 +6,7 @@ use crate::widgets::{acts_on_release, icon_button, key, key_fill, key_unfocused,
 use crate::{SoundApp, icons};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::edit::{SHUFFLE_LOCK, SNAP_TO_GRID};
+use soundcraft_engine::edit::{MAGNET, SHUFFLE_LOCK, SNAP_TO_GRID};
 use soundcraft_model::{EditMode, EditState, Session, Tool};
 use soundcraft_time::{FeetFramesValue, GridScale, GridValue, NoteValue, TimeFormat, TimecodeValue, format_length};
 
@@ -417,7 +417,18 @@ fn grid_nudge(app: &mut SoundApp, ui: &mut Ui) {
     if resp.on_hover_text(crate::localization::text("Show grid lines")).clicked() {
         let _ = app.run("view.grid_lines", json!({}));
     }
-    let gr = Rect::from_min_max(pos2(r.min.x + 60.0, r.min.y + 6.0), pos2(r.max.x - 4.0, r.min.y + 26.0));
+    let magnet = Rect::from_min_size(pos2(r.min.x + 57.0, r.min.y + 6.0), vec2(20.0, 20.0));
+    let ed = &app.engine.session().edit;
+    let on = ed.edit_mode.is_grid() || ed.flag(MAGNET);
+    let resp = ui.interact(magnet, ui.scope_id().with("magnet"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, crate::localization::text("Magnet")));
+    key(ui.painter(), magnet, &resp, if on { t.mode_on } else { t.counter_off });
+    icons::draw(ui.painter(), magnet.shrink(3.0), "magnet", if on { t.mode_on_text } else { t.mode_off_text });
+    show_focus(ui.painter(), magnet, &resp);
+    if resp.on_hover_text(crate::localization::text("Magnet: what is dragged near a grid line goes to it; hold Ctrl to let go (J)")).clicked() {
+        let _ = app.run("edit.magnet", json!({}));
+    }
+    let gr = Rect::from_min_max(pos2(r.min.x + 80.0, r.min.y + 6.0), pos2(r.max.x - 4.0, r.min.y + 26.0));
     let grid_label = if clips_markers { GridScale::ClipsMarkers.label().to_string() } else { compact_grid_label(app.engine.session(), grid) };
     if !clips_markers {
         draw_compact_note_icon(ui.painter(), gr, grid, t.counter_text);

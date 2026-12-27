@@ -57,6 +57,7 @@ mod steps;
 mod strip_silence;
 mod surround;
 mod tab;
+pub mod tempo_find;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
@@ -112,11 +113,12 @@ pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_st
 pub use file::bounce_job;
 pub(crate) use impulse_library::Run as ImpulseRun;
 pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
-pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub(crate) use midi::sort_edited_notes;
+pub(crate) use midi::{FREE_KEY as MIDI_EDITOR_FREE, KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO};
 pub use midi::{
-    MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
+    MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_magnet, midi_editor_note_names, midi_reference_tracks,
+    scientific_note_name,
 };
 pub use midi_drums::{Drum, midi_drum_rows};
 pub use midi_feel::{midi_editor_held_key, midi_editor_key, midi_editor_root, midi_has_own_groove};
@@ -251,6 +253,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(unmix::specs());
         v.extend(beats::specs());
         v.extend(warp::specs());
+        v.extend(tempo_find::specs());
         v.extend(audio_edit::specs());
         v.extend(spectral::specs());
         #[cfg(test)]

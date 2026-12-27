@@ -43,7 +43,12 @@ impl BlockDrag {
         self.by = match self.part {
             _ if raw == 0 => 0,
             Part::Body => {
-                let by = if grid { engine::grid_delta(s, &self.block, raw, self.copy) } else { raw };
+                let by = if grid {
+                    engine::grid_delta(s, &self.block, raw, self.copy)
+                } else {
+                    let start = self.block.range.start;
+                    drag_snap_excluding(s, start.saturating_add(raw), flip, &self.block.clips).saturating_sub(start)
+                };
                 by.max(self.block.range.start.saturating_neg())
             }
             Part::Start | Part::End => {

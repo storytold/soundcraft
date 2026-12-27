@@ -1075,6 +1075,12 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         Key::ArrowLeft | Key::ArrowRight if plain && edit_has_keys(app) && !piano_roll_has_pointer(app) => {
             centre_on_selection(app, key == Key::ArrowRight)
         }
+        // The magnet of the editor under the pointer.
+        Key::J if plain && keeps_default("edit.magnet") => {
+            let id = if piano_roll_has_pointer(app) { "midi.editor_magnet" } else { "edit.magnet" };
+            let _ = app.run(id, json!({}));
+            true
+        }
         // Commands Keyboard Focus: single-key editing (Edit window only).
         k if !m.command
             && !m.alt

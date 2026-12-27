@@ -1,5 +1,5 @@
 //! MIDI note editing (MIDI Editor, pencil on MIDI tracks).
-use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, str_param, track_param, tracks_required};
+use super::{CommandSpec, always, bad, bool_or, clip_id, has_tracks, i64_or, range_param, str_param, track_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -84,6 +84,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{track, on: bool, note: 0-127 (required with on: true; without it, on: false releases every auditioned note on the track), velocity?: 1-127 (default 100)}",
             always,
             audition
+        ),
+        cmd!(
+            noundo "midi.editor_magnet",
+            "MIDI Editor Magnet",
+            [],
+            None,
+            "{value?: bool} (toggles when omitted) — with it, notes and controllers dragged in the MIDI Editor go to its grid; without it they move freely",
+            always,
+            editor_magnet
         ),
         cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase|split|join|velocity|chord|mute} (without tool: the current one)", always, editor_tool),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|drums|step_grid|fretboard} (without view: the current one)", always, editor_view),
@@ -228,6 +237,20 @@ pub(crate) const KEPT_BY_UNDO: [&str; 9] = [
     "midi.input_quantize.strength",
     "midi.input_quantize.swing",
 ];
+
+/// Set while notes and controllers move freely in the MIDI Editor instead of to its grid.
+pub(crate) const FREE_KEY: &str = "midi.editor.free";
+
+/// Whether what is dragged in the MIDI Editor goes to its grid.
+pub fn midi_editor_magnet(s: &Session) -> bool {
+    !s.edit.flag(FREE_KEY)
+}
+
+fn editor_magnet(e: &mut Engine, p: &Value) -> Result<Value> {
+    let value = bool_or(p, "value", !midi_editor_magnet(e.session()));
+    e.session_mut().edit.set_flag(FREE_KEY, !value);
+    Ok(json!({"value": value}))
+}
 
 /// Set (or, without `tool`, report) the MIDI Editor's tool.
 fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {

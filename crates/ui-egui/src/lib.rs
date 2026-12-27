@@ -54,6 +54,8 @@ pub mod preferences;
 pub mod relay;
 pub mod shortcuts;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod song_tempo;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod spectral;
 mod suite;
 pub mod theme;
@@ -1123,6 +1125,8 @@ pub struct SoundApp {
     /// The Audio Editor and the clip in it.
     #[cfg(not(target_arch = "wasm32"))]
     pub audio_editor: audio_editor::AudioEditor,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub song_tempo: song_tempo::SongTempo,
     /// The Spectral Editor and the clip in it.
     #[cfg(not(target_arch = "wasm32"))]
     pub spectral: spectral::Spectral,

@@ -229,6 +229,15 @@ pub fn specs() -> Vec<CommandSpec> {
             snap_to_grid
         ),
         cmd!(
+            noundo "edit.magnet",
+            "Magnet",
+            [],
+            Some("J"),
+            "{value?: bool} (toggles when omitted) — clips, their edges and fades, the Edit cursor and selections dragged near a grid line go to it; away from the lines they move freely. Grid mode always goes to the lines: switching the magnet off there chooses Slip",
+            always,
+            magnet
+        ),
+        cmd!(
             noundo "edit.shuffle_lock",
             "Shuffle Lock",
             [],
@@ -288,6 +297,17 @@ fn snap_to_grid(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("edit.snap_to_grid", "Grid mode always snaps"));
     }
     toggle_flag(e, p, ops::SNAP_TO_GRID)
+}
+
+fn magnet(e: &mut Engine, p: &Value) -> Result<Value> {
+    let ed = &mut e.session_mut().edit;
+    let on = ed.edit_mode.is_grid() || ed.flag(ops::MAGNET);
+    let value = bool_or(p, "value", !on);
+    ed.set_flag(ops::MAGNET, value);
+    if !value && ed.edit_mode.is_grid() {
+        ed.edit_mode = EditMode::Slip;
+    }
+    Ok(json!({"value": value, "mode": ed.edit_mode}))
 }
 
 fn shuffle_lock(e: &mut Engine, p: &Value) -> Result<Value> {

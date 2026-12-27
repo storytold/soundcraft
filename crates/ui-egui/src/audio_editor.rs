@@ -472,7 +472,15 @@ impl SoundApp {
 
     fn snapped(&self, clip: &Clip, at: Samples, landed: bool) -> Samples {
         let s = self.engine.session();
-        let at = if self.audio_editor.to_grid { s.snap_to_grid_excluding(at, &[]) } else { at };
+        let mut at = at;
+        if self.audio_editor.to_grid {
+            // Ten points near a line, as the Edit window's magnet.
+            let line = s.snap_to_grid_excluding(at, &[]);
+            if (line - at).abs() as f64 <= 10.0 * self.audio_editor.view.samples_per_point(clip) {
+                return line.clamp(clip.start, clip.end());
+            }
+            at = at.max(0);
+        }
         let inside = at.clamp(clip.start, clip.end());
         if landed && self.audio_editor.to_zero && inside != clip.start && inside != clip.end() {
             return soundcraft_engine::cmd::audio_edit::zero_crossing(s, clip.id, inside);

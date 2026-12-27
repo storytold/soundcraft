@@ -109,6 +109,10 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     #[cfg(not(target_arch = "wasm32"))]
     ("window.audio_editor", "Audio Editor...", "Clip > Audio Editor...", None),
     #[cfg(not(target_arch = "wasm32"))]
+    ("window.song_tempo", "Detect Tempo...", "Event > Detect Tempo...", None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("ui.song_tempo", "Song Tempo", "", None),
+    #[cfg(not(target_arch = "wasm32"))]
     ("ui.audio_editor", "Audio Editor", "", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("window.spectral", "Spectral Editor...", "Clip > Spectral Editor...", None),
@@ -1149,6 +1153,13 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.spectral" => crate::spectral::command,
         #[cfg(not(target_arch = "wasm32"))]
         "ui.audio_editor" => crate::audio_editor::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "ui.song_tempo" => crate::song_tempo::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "window.song_tempo" => |app, _| {
+            app.open_song_tempo(None)?;
+            Ok(json!({"open": true}))
+        },
         #[cfg(not(target_arch = "wasm32"))]
         "window.audio_editor" => |app, _| {
             app.open_audio_editor(None)?;

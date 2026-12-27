@@ -25,6 +25,7 @@ pub mod plugin_activity;
 pub mod plugins;
 pub mod spectral;
 pub mod spectrum;
+pub mod tempo;
 mod util;
 pub mod view;
 pub mod warp;

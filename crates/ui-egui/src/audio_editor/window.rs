@@ -108,6 +108,12 @@ fn keys(app: &mut SoundApp, ui: &Ui, native: bool) {
             app.audio_editor.tool = tool;
         }
     }
+    if take(none, Key::J) {
+        app.audio_editor.to_grid = !app.audio_editor.to_grid;
+    }
+    if take(none, Key::Q) {
+        app.stretch_to_grid();
+    }
     let closer = take(none, Key::Plus) || take(none, Key::Equals);
     if closer || take(none, Key::Minus) {
         zoom(app, if closer { 0.5 } else { 2.0 });
@@ -176,7 +182,14 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, track: TrackId, clip: &Clip) {
         }
     }
     ui.separator();
-    ui.toggle_value(&mut app.audio_editor.to_grid, text("Grid")).on_hover_text(text("Selections and fades go to the grid"));
+    let magnet = "Magnet: selections, fades and attacks dragged near a grid line go to it (J)";
+    if icon_button(ui, size, "magnet", app.audio_editor.to_grid, magnet).clicked() {
+        app.audio_editor.to_grid = !app.audio_editor.to_grid;
+    }
+    crate::panels::midi_editor::grid_menu(app, ui, "The session's grid is not a note value");
+    if ui.button(text("Quantize")).on_hover_text(text("Puts the attacks on the grid as the Quantize section says (Q)")).clicked() {
+        app.stretch_to_grid();
+    }
     ui.toggle_value(&mut app.audio_editor.to_zero, text("Zero"))
         .on_hover_text(text("Selections go to where the sound crosses zero, so cuts don't click"));
     ui.separator();
@@ -247,7 +260,7 @@ fn column(app: &mut SoundApp, ui: &mut Ui) {
     // What the Warp tool is used with comes first then.
     let warping = app.audio_editor.tool == Tool::Warp;
     if warping {
-        section(ui, "Alignment", |ui| timing(app, ui));
+        section(ui, "Quantize", |ui| timing(app, ui));
     }
     section(ui, "Edit the Sound", |ui| {
         match pair(ui, [("Cut", "Takes the selection out; what follows moves up (Ctrl+X)"), ("Copy", "Copies the selection (Ctrl+C)")]) {
@@ -270,11 +283,11 @@ fn column(app: &mut SoundApp, ui: &mut Ui) {
             app.put_sound("clip.audio_insert_silence", json!({"length": length}));
         }
     });
+    if !warping {
+        section(ui, "Quantize", |ui| timing(app, ui));
+    }
     section(ui, "Level", |ui| levels(app, ui));
     section(ui, "Fades", |ui| fades(app, ui));
-    if !warping {
-        section(ui, "Alignment", |ui| timing(app, ui));
-    }
 }
 
 fn levels(app: &mut SoundApp, ui: &mut Ui) {
@@ -328,6 +341,12 @@ fn timing(app: &mut SoundApp, ui: &mut Ui) {
         app.align_sound();
     }
     ui.label(egui::RichText::new(text("Tab goes to the next attack")).small());
+    if wide(ui, "Detect Tempo...", "Finds the tempo of the clip and puts the session on it") {
+        let clip = app.audio_editor.clip;
+        let done = app.open_song_tempo(clip).map(|()| serde_json::Value::Null);
+        app.tell_audio(done);
+        ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+    }
 }
 
 /// How the sound is stretched, by what it is.

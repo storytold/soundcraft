@@ -13,7 +13,26 @@ use super::{
 /// Apply snapping when the current edit mode or Snap to Grid option enables it.
 pub(super) fn snap(s: &Session, at: Samples) -> Samples {
     let on = s.edit.edit_mode.is_grid() || s.edit.flag(ops::SNAP_TO_GRID);
-    if on { s.snap_to_grid(at) } else { at }
+    if on { s.snap_to_grid(at) } else { drawn(s, at, &[]) }
+}
+
+/// How near a grid line the magnet takes hold, in points.
+const PULL: f64 = 10.0;
+
+/// Where the magnet draws `at`: to a grid line that is near on screen, else nowhere.
+pub(super) fn drawn(s: &Session, at: Samples, excluded: &[ClipId]) -> Samples {
+    if !s.edit.flag(ops::MAGNET) {
+        return at;
+    }
+    let line = s.snap_to_grid_excluding(at, excluded);
+    if (line - at).abs() as f64 <= PULL * s.edit.zoom.samples_per_px { line } else { at }
+}
+
+/// How far a drag by `raw` takes `clip` with the magnet: its sync point or start, or its end, goes to a grid line near it.
+pub(super) fn drawn_by(s: &Session, clip: &Clip, raw: Samples, excluded: &[ClipId]) -> Samples {
+    let sync = if (0..clip.length).contains(&clip.sync_point) { clip.sync_point } else { 0 };
+    let pulls = [clip.start + sync, clip.end()].map(|edge| drawn(s, edge + raw, excluded) - edge - raw);
+    raw + pulls.into_iter().filter(|by| *by != 0).min_by_key(|by| by.abs()).unwrap_or(0)
 }
 
 pub(super) fn clip_at(track: &Track, at: Samples) -> Option<&Clip> {
@@ -684,6 +703,15 @@ pub(super) fn new_midi_clip(app: &mut SoundApp, s: &Session, track: TrackId, fro
     }
 }
 
+/// Clip `c`, with the other audio clips of the selection when it is one of them.
+fn alike(s: &Session, c: ClipId) -> Vec<ClipId> {
+    let mut clips = vec![c];
+    if clip_in_selection(s, c) {
+        clips.extend(s.edit.selected_clips.iter().copied().filter(|id| *id != c && crate::dialogs::audio_clip(s, *id).is_some()));
+    }
+    clips
+}
+
 fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     let Some(c) = clip else {
         if ui.button(crate::localization::text("Paste")).clicked() {
@@ -705,12 +733,22 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         return;
     }
     if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Quantize by Stretching")).clicked() {
-        let _ = app.run("clip.warp_to_grid", json!({"clips": [c.0]}));
+        let clips = alike(app.engine.session(), c);
+        let _ = app.run("clip.warp_to_grid", json!({"clips": clips}));
         ui.close();
         return;
     }
     if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Align Beats to Grid")).clicked() {
-        let _ = app.run("clip.align_beats", json!({"clips": [c.0]}));
+        let clips = alike(app.engine.session(), c);
+        let _ = app.run("clip.align_beats", json!({"clips": clips}));
+        ui.close();
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::dialogs::audio_clip(app.engine.session(), c).is_some() && ui.button(crate::localization::text("Detect Tempo...")).clicked() {
+        if let Err(why) = app.open_song_tempo(Some(c)) {
+            app.ui.say(why);
+        }
         ui.close();
         return;
     }

@@ -705,6 +705,8 @@ struct Roll<'a> {
     len_ticks: i64,
     scroll: f32,
     grid_ticks: i64,
+    /// The magnet is off: nothing goes to the grid.
+    free: bool,
     rows: i32,
     /// How far the notes are scrolled to the left, in points.
     left: f32,
@@ -792,7 +794,7 @@ impl<'a> Roll<'a> {
 
     /// `tk` ticks, rounded to the grid.
     fn snap(&self, tk: f32) -> i64 {
-        ((tk / self.grid_ticks as f32).round() as i64) * self.grid_ticks
+        if self.free { tk.round() as i64 } else { ((tk / self.grid_ticks as f32).round() as i64) * self.grid_ticks }
     }
 }
 
@@ -984,7 +986,22 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let (px_per_tick, left) = app.midi.zoom.place(roll.width() - pad, view_len);
     // The roll's ticks count from this clip's start.
     let left = left - pad + (origin as f64 * f64::from(px_per_tick)) as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, left, row_h, origin, drums: drum_rows.as_ref() };
+    let g = Roll {
+        sequence,
+        roll,
+        keys,
+        vel,
+        px_per_tick,
+        len_ticks,
+        scroll,
+        grid_ticks,
+        free: !soundcraft_engine::cmd::midi_editor_magnet(app.engine.session()),
+        rows,
+        left,
+        row_h,
+        origin,
+        drums: drum_rows.as_ref(),
+    };
     let busy = own_window && others::press(app, ui, &g, cid);
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g, (&s.tempo, base_tick), !own_window, soundcraft_engine::cmd::midi_editor_key(&s));
@@ -1322,6 +1339,16 @@ fn toolbar_width(app: &SoundApp) -> f32 {
 /// shares the header. There it is cut off rather than drawn over the tools, for the one frame
 /// before it moves to a row of its own. On its own row (`own_row`) it starts at the left and, if
 /// even that row is too narrow, wraps onto more lines. Returns its left edge and its bottom.
+/// The magnet of the MIDI Editor: notes go to its grid, or move freely. Its width.
+fn magnet_button(app: &mut SoundApp, ui: &mut Ui) -> f32 {
+    let on = soundcraft_engine::cmd::midi_editor_magnet(app.engine.session());
+    let resp = crate::widgets::icon_button(ui, vec2(22.0, 18.0), "magnet", on, "Magnet: notes go to the grid; without it they move freely (J)");
+    if resp.clicked() {
+        let _ = app.run("midi.editor_magnet", json!({}));
+    }
+    resp.rect.width()
+}
+
 fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_row: bool, cid: ClipId, grid_ticks: i64) -> (f32, f32) {
     let right = row.max.x - 6.0;
     let width = toolbar_width(app);
@@ -1364,7 +1391,8 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
         }
     });
     widths.push(actions.response.rect.width());
-    widths.push(grid_menu(app, &mut tb));
+    widths.push(grid_menu(app, &mut tb, NO_NOTE_GRID));
+    widths.push(magnet_button(app, &mut tb));
     // The velocity steps change the selected notes only, so they wait for a selection.
     let has_selection = !app.midi.selected.is_empty();
     let vel_down = crate::localization::text("Vel −10");
@@ -1452,7 +1480,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
 /// dotted. It runs `view.grid`, so the Edit window's grid changes with it. Its name carries the
 /// grid in use, so a screen reader hears the value without opening it. When the session's grid is
 /// not a note value (timecode, say) the editor snaps to sixteenths, and the menu says so.
-fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
+pub(crate) fn grid_menu(app: &mut SoundApp, ui: &mut Ui, other: &str) -> f32 {
     use crate::toolbar::{note_value_id, note_value_name};
     use soundcraft_time::{GridValue, NoteValue};
     let current = match app.engine.session().edit.grid {
@@ -1499,13 +1527,15 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
     });
     let width = resp.response.rect.width();
     if current.is_none() {
-        resp.response.on_hover_text(crate::localization::text("The session's grid is not a note value; the editor snaps to 1/16 notes"));
+        resp.response.on_hover_text(crate::localization::text(other));
     }
     if let Some(value) = pick {
         let _ = app.run("view.grid", json!({"value": value}));
     }
     width
 }
+
+const NO_NOTE_GRID: &str = "The session's grid is not a note value; the editor snaps to 1/16 notes";
 
 /// Ticks in a bar of the editor's grid.
 const BAR: i64 = TICKS_PER_QUARTER * 4;
@@ -1891,7 +1921,7 @@ fn note_pointer(
             None if pencil => {
                 let pitch = g.pitch_at(p.y).clamp(0, 127) as u8;
                 let pitch = held.map_or(pitch, |k| k.snap(pitch, 0));
-                let start = (g.tick_at(p.x) as i64 / grid_ticks) * grid_ticks;
+                let start = if g.free { g.tick_at(p.x) as i64 } else { (g.tick_at(p.x) as i64 / grid_ticks) * grid_ticks };
                 clip_edges::reach(app, cid, g.len_ticks, start, start.max(0).saturating_add(grid_ticks));
                 let _ = app.run(
                     "midi.note_add",

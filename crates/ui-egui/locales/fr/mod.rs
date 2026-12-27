@@ -846,6 +846,47 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Rhythmic: drums" => "Rythmique : batterie",
         "Monophonic: one voice" => "Monophonique : voix",
         "Polyphonic: chords, songs" => "Polyphonique : morceaux",
+        "Magnet" => "Aimant",
+        "Magnet: what is dragged near a grid line goes to it; hold Ctrl to let go (J)" => {
+            "Aimant : ce que vous déplacez près d'une ligne de la grille s'y colle ; Ctrl maintenu le relâche (J)"
+        }
+        "Magnet: notes go to the grid; without it they move freely (J)" => {
+            "Aimant : les notes se collent à la grille ; sans lui elles se déplacent librement (J)"
+        }
+        "Magnet: selections, fades and attacks dragged near a grid line go to it (J)" => {
+            "Aimant : sélections, fondus et attaques déplacés près d'une ligne de la grille s'y collent (J)"
+        }
+        "MIDI Editor Magnet" => "Aimant de l'éditeur MIDI",
+        "The session's grid is not a note value" => "La grille de la session n'est pas une valeur de note",
+        "Puts the attacks on the grid as the Quantize section says (Q)" => {
+            "Met les attaques sur la grille selon les réglages de la section Quantifier (Q)"
+        }
+        "Detect Tempo..." => "Détecter le tempo...",
+        "Detect Tempo" => "Détecter le tempo",
+        "Finds the tempo of the clip and puts the session on it" => "Trouve le tempo du clip et cale la session dessus",
+        "Song Tempo" => "Tempo du morceau",
+        "Set Tempo From Beats" => "Régler le tempo d'après les temps",
+        "Select the audio clip of the song first" => "Sélectionnez d'abord le clip audio du morceau",
+        "Listening to the clip failed" => "L'écoute du clip a échoué",
+        "The clip is still being listened to" => "L'écoute du clip n'est pas terminée",
+        "The session is on this tempo. Play it with the click to hear whether it fits." => {
+            "La session est à ce tempo. Lisez-la avec le clic pour vérifier à l'oreille."
+        }
+        "Listening to the clip..." => "Écoute du clip...",
+        "Put the Session on This Tempo" => "Caler la session sur ce tempo",
+        "Counts twice as fast" => "Compte deux fois plus vite",
+        "Counts half as fast" => "Compte deux fois moins vite",
+        "Steady from start to end" => "Régulier du début à la fin",
+        "Varies from {a} to {b}" => "Varie de {a} à {b}",
+        "Little rhythm was heard: check it with the click" => "Peu de rythme entendu : vérifiez avec le clic",
+        "Beats per Bar" => "Temps par mesure",
+        "First Bar At" => "Première mesure à",
+        "The beat before" => "Le temps précédent",
+        "The beat after" => "Le temps suivant",
+        "One tempo for the whole song" => "Un seul tempo pour tout le morceau",
+        "A tempo for each bar: the grid follows the players" => "Un tempo par mesure : la grille suit les musiciens",
+        "Move the clip: its first bar goes to a bar line" => "Déplacer le clip : sa première mesure va sur un début de mesure",
+        "Move nothing: the bars go to the clip" => "Ne rien déplacer : la grille vient au clip",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",
@@ -4202,6 +4243,11 @@ error_templates! {
     "the clip would be too long to edit" => "le clip serait trop long pour être retouché",
     "there is only silence there" => "il n'y a que du silence à cet endroit",
     "the stretching failed" => "l'étirement a échoué",
+    "no beat was found; a few seconds of rhythm at least are needed" => "aucun temps n'a été trouvé ; il faut au moins quelques secondes de rythme",
+    "the first bar begins too near the session's start for the bars to fit; move the clip instead" => "la première mesure commence trop près du début de la session ; déplacez plutôt le clip",
+    "the tempo must be above 0" => "le tempo doit être supérieur à 0",
+    "`beats` must be two positions or more, in order" => "`beats` doit contenir au moins deux positions, dans l'ordre",
+    "`first` must be one of the beats" => "`first` doit être l'un des temps",
     "that insert is empty" => "cet insert est vide",
     "outboard hardware is recorded, not rendered" => "un appareil externe s'enregistre, il ne peut pas être calculé",
     "too much audio to process in one command" => "trop d'audio à traiter en une seule fois",

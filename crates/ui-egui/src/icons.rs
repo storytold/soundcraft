@@ -209,6 +209,21 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x, y), p(r, x + 0.54, y + 0.16)), 1.0, c);
             }
         }
+        "magnet" => {
+            let thick = Stroke::new(r.width() * 0.17, c);
+            // A horseshoe, open at the bottom, its poles apart from it.
+            let bow = |k: usize| {
+                let a = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
+                p(r, 0.5 + 0.29 * a.cos(), 0.44 + 0.29 * a.sin())
+            };
+            let mut line = vec![p(r, 0.21, 0.64)];
+            line.extend((0..=12).map(bow));
+            line.push(p(r, 0.79, 0.64));
+            painter.add(Shape::line(line, thick));
+            for x in [0.21, 0.79] {
+                painter.line_segment([p(r, x, 0.73), p(r, x, 0.88)], thick);
+            }
+        }
         "warp" => {
             for (x, top) in [(0.2, 0.2), (0.8, 0.2)] {
                 painter.line_segment([p(r, x, top), p(r, x, 0.8)], s);

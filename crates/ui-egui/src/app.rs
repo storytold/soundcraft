@@ -237,6 +237,8 @@ impl SoundApp {
             spectral: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             audio_editor: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            song_tempo: Default::default(),
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
@@ -660,6 +662,8 @@ impl SoundApp {
         preferences::show(self, &ctx);
         video_window::show(self, &ctx);
         ops_windows::show(self, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::song_tempo::show(self, &ctx);
         extra_windows::show(self, &ctx);
         plugin_crash::show(self, &ctx, over_notice);
         recovery::show(self, &ctx);

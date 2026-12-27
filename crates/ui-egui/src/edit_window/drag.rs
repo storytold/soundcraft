@@ -1,6 +1,6 @@
 use super::automation::{automation_id, dragged_value, lane_range, plugin_range};
 use super::gain_line::SLIDE;
-use super::input::{new_midi_clip, snap};
+use super::input::{drawn, drawn_by, new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
 use super::{
     Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
@@ -439,6 +439,10 @@ pub(super) fn drag_snap(s: &Session, at: Samples, flip: bool) -> Samples {
 
 /// Grid snapping that ignores boundaries belonging to clips changed by the gesture.
 pub(super) fn drag_snap_excluding(s: &Session, at: Samples, flip: bool, excluded: &[ClipId]) -> Samples {
+    // Without Grid mode, the key held lets go of the magnet; without that too, it goes to the grid.
+    if !s.edit.edit_mode.is_grid() && s.edit.flag(ops::MAGNET) {
+        return if flip { at } else { drawn(s, at, excluded) };
+    }
     if s.edit.edit_mode.is_grid() != flip { s.snap_to_grid_excluding(at, excluded) } else { at }
 }
 
@@ -578,7 +582,7 @@ fn drag_plan(
 }
 
 /// The plan of a clip drag on `s` as it is now (see [`drag_plan`], which keeps it per frame).
-fn build_plan(s: &Session, clips: &[ClipId], group_companions: bool, (from, to): (TrackId, TrackId), grab_at: Samples) -> DragPlan {
+pub(super) fn build_plan(s: &Session, clips: &[ClipId], group_companions: bool, (from, to): (TrackId, TrackId), grab_at: Samples) -> DragPlan {
     let clips = horizontal_move_clips(s, clips, group_companions, from, to);
     let clips = clips.as_ref();
     let dest = if to == from { Some(Vec::new()) } else { ops::destinations(s, clips, from, to) };
@@ -673,7 +677,7 @@ pub(super) fn move_lane_preview(app: &SoundApp, s: &Session, track: TrackId, vie
 /// How far a Grabber drag by `raw` from track `from` takes the clips, or their copies with
 /// `copy`, in the current Edit mode. Shuffle lands the earliest clip bound for the target track
 /// on a slot there, as `edit.move_clips` does; Grid snaps the grabbed clip.
-fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: bool, copy: bool) -> Samples {
+pub(super) fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: bool, copy: bool) -> Samples {
     let track_changed = plan.dest.as_ref().is_some_and(|dest| ops::lands(dest, from) != from);
     if raw == 0 && !track_changed {
         return 0;
@@ -685,6 +689,11 @@ fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: b
             .iter()
             .find(|g| g.0 == to)
             .map_or(raw, |(_, first, slots)| ops::nearest_slot(slots, first.saturating_add(raw)).saturating_sub(*first))
+    } else if !mode.is_grid()
+        && s.edit.flag(ops::MAGNET)
+        && let Some(c) = &plan.grabbed
+    {
+        if flip { raw } else { drawn_by(s, c, raw, if copy { &[] } else { &plan.moving_ids }) }
     } else if mode.is_grid() != flip
         && let Some(c) = &plan.grabbed
     {

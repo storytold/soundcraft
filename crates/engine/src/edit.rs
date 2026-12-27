@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Edit-state flag: the Edit cursor and selections snap to the grid in Shuffle, Slip and Spot.
 pub const SNAP_TO_GRID: &str = "edit.snap_to_grid";
+/// In Shuffle, Slip and Spot, what is dragged near a grid line goes to it; elsewhere it moves freely.
+pub const MAGNET: &str = "edit.magnet";
 /// Edit-state flag: Shuffle mode can't be chosen.
 pub const SHUFFLE_LOCK: &str = "edit.shuffle_lock";
 /// Edit-state flag: the Grid mode last used was Relative, so choosing Grid again picks it.

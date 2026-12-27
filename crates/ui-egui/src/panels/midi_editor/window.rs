@@ -125,6 +125,9 @@ pub(crate) fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
             app.pointer_down |= ui.ctx().input(|i| i.pointer.any_down());
             app.end_step_at_new_gesture(ui.ctx());
+            if !held && !ui.ctx().text_edit_focused() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::J)) {
+                let _ = app.run("midi.editor_magnet", json!({}));
+            }
             if !held {
                 crate::shortcuts::handle(app, ui.ctx());
             }
@@ -293,7 +296,8 @@ fn settings(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
 }
 
 fn quantize(app: &mut SoundApp, ui: &mut Ui, cid: ClipId) {
-    super::grid_menu(app, ui);
+    super::grid_menu(app, ui, super::NO_NOTE_GRID);
+    super::magnet_button(app, ui);
     slider(ui, text("Strength"), &mut app.midi.settings.strength, 0..=100, " %");
     slider(ui, text("Swing"), &mut app.midi.settings.swing, 0..=100, " %");
     if ui.button(egui::RichText::new(text("Quantize")).strong()).clicked() {

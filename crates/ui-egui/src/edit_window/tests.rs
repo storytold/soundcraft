@@ -1791,6 +1791,40 @@ fn gesture_edge(h: &Harness<SoundApp>, clip: &Clip) -> (Samples, bool) {
     (at, s.snap_to_grid_excluding(at, &[clip.id]) == at)
 }
 
+/// The magnet: near a grid line a clip or its edge goes to it, further away it moves freely, and Command lets it go.
+#[test]
+fn the_magnet_draws_clips_and_edges_near_a_grid_line() {
+    use soundcraft_engine::Engine;
+    let mut e = Engine::default();
+    let track = e.execute("track.new", &json!({"kind": "midi", "name": "Notes"})).unwrap()["tracks"][0].as_u64().map(TrackId).unwrap();
+    let made = e.execute("midi.new_clip", &json!({"track": track.0, "start": 50_000, "end": 150_000})).unwrap();
+    let id = ClipId(made["clip"].as_u64().unwrap());
+    // A line each 24,000 samples; a point is 100 samples, so the magnet reaches 1000.
+    e.execute("view.grid", &json!({"value": "1/4"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    e.session_mut().edit.zoom.samples_per_px = 100.0;
+    let moved = |e: &Engine, raw: Samples, flip: bool| {
+        let s = e.session();
+        let plan = drag::build_plan(s, &[id], false, (track, track), 60_000);
+        drag::move_delta(&plan, s, track, raw, flip, false)
+    };
+    let edge = |e: &Engine, at: Samples, flip: bool| drag::trim_drag_snap(e.session(), id, at, false, flip);
+    assert_eq!((moved(&e, 21_300, false), edge(&e, 168_700, false)), (21_300, 168_700), "off");
+    assert_eq!(e.execute("edit.magnet", &json!({})).unwrap()["value"], true);
+    assert_eq!(moved(&e, 21_300, false), 22_000, "its start goes to 72,000");
+    assert_eq!(moved(&e, 42_500, false), 42_000, "its end goes to 192,000");
+    assert_eq!(moved(&e, 30_000, false), 30_000, "nothing is near");
+    assert_eq!(moved(&e, 21_300, true), 21_300, "held");
+    assert_eq!((edge(&e, 168_700, false), edge(&e, 160_000, false), edge(&e, 168_700, true)), (168_000, 160_000, 168_700));
+    let s = e.session();
+    assert_eq!((input::snap(s, 95_200), input::snap(s, 90_000)), (96_000, 90_000), "the cursor");
+    // Grid mode is a magnet that never lets go: switching it off there is Slip.
+    e.execute("edit.mode", &json!({"mode": "grid"})).unwrap();
+    assert_eq!(moved(&e, 30_000, false) % 24_000, 22_000);
+    assert_eq!(e.execute("edit.magnet", &json!({})).unwrap()["mode"], json!(EditMode::Slip));
+    assert_eq!(moved(&e, 21_300, false), 21_300);
+}
+
 /// #2036, #2037: holding Command during a clip move or trim swaps free placement and grid snapping until it is released.
 #[test]
 fn holding_command_mid_drag_swaps_grid_and_slip_until_released() {

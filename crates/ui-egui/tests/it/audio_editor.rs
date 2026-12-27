@@ -290,3 +290,76 @@ fn an_attack_is_dragged_elsewhere_and_the_others_stay() {
     h.run_steps(3);
     assert!(sound(&h) == before, "the clip plays as it was recorded");
 }
+
+#[test]
+fn the_magnet_takes_a_selection_to_a_near_line_and_q_quantizes() {
+    let (mut h, id) = harness();
+    h.state_mut().run("ui.audio_editor", json!({"grid": true})).unwrap();
+    // A second is hundreds of points wide: 0.01 s is near a line, 0.2 s is not.
+    let (a, b) = (place(&mut h, 1.01, 0.5), place(&mut h, 2.2, 0.5));
+    drag(&mut h, a, b);
+    let chosen = state(&mut h)["selection"].clone();
+    assert!(near(&chosen[0], 1.0) && near(&chosen[1], 2.2), "{chosen}");
+    assert_eq!(chosen[0], json!(RATE), "just on the line");
+    h.key_press(Key::J);
+    h.run_steps(3);
+    drag(&mut h, a, b);
+    assert_ne!(state(&mut h)["selection"][0], json!(RATE), "J lets go");
+    h.key_press(Key::Q);
+    h.run_steps(3);
+    settle(&mut h);
+    assert_eq!(state(&mut h)["points"], json!(7), "each attack after the first has its place on the grid");
+    assert_eq!(clip(&h, id).length, 4 * RATE as i64);
+    assert!(h.query_all_by_role_and_label(Role::Button, "Quantize").count() >= 1);
+}
+
+#[test]
+fn the_song_tempo_window_finds_the_tempo_and_puts_the_session_on_it() {
+    let (mut h, id) = harness();
+    let app = h.state_mut();
+    app.run("ui.audio_editor", json!({"close": true})).unwrap();
+    let s = app.engine.session_mut();
+    // 104 beats a minute from 0.4 s on, the first of four lower and louder.
+    let beat = 60.0 / 104.0 * RATE as f64;
+    let mut sound = vec![0.0_f32; 24 * RATE];
+    for n in 0..38 {
+        let at = (0.4 * RATE as f64 + beat * f64::from(n)) as usize;
+        let (step, loud) = if n % 4 == 0 { (0.008, 0.9) } else { (0.05, 0.4) };
+        for i in 0..7000 {
+            sound[at + i] += (i as f32 * step).sin() * loud * (-(i as f32) / 1500.0).exp();
+        }
+    }
+    let buffer = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![sound] };
+    let source = soundcraft_engine::io::add_source(s, "song.wav", buffer, None, FileFormat::Wav);
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Song"));
+    let song = s.new_clip_id();
+    soundcraft_engine::edit::place_clip(s, track, Clip::audio(song, "Song", source, 0, 0, 24 * RATE as i64));
+    app.run("edit.select", json!({"clips": [song.0]})).unwrap();
+    app.run("window.song_tempo", json!({})).unwrap();
+    let look = |h: &mut Harness<'_, SoundApp>| h.state_mut().run("ui.song_tempo", json!({})).unwrap();
+    for _ in 0..4000 {
+        h.run_steps(1);
+        if look(&mut h)["busy"] == false {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run_steps(3);
+    let found = look(&mut h);
+    assert_eq!((found["bpm"].as_f64(), found["steady"].as_bool()), (Some(104.0), Some(true)), "{found}");
+    let bars = (found["first"].as_f64().unwrap() / RATE as f64 - 0.4) / (240.0 / 104.0);
+    assert!((bars - bars.round()).abs() < 0.01, "{found}");
+    h.get_by_role_and_label(Role::Button, "Put the Session on This Tempo").click();
+    h.run_steps(4);
+    let s = h.state().engine.session();
+    assert_eq!(s.tempo.tempo_at_tick(0), 104.0);
+    let begins = s.find_clip(song).unwrap().1.start as f64 + 0.4 * RATE as f64;
+    let bars = begins / (beat * 4.0);
+    assert!((bars - bars.round()).abs() * beat * 4.0 < 200.0, "the first bar begins at {begins}");
+    // Again without moving: the beats are where the clip is now, so nothing changes.
+    let tempos = s.tempo.tempos().len();
+    h.state_mut().run("ui.song_tempo", json!({"do": "apply"})).unwrap();
+    assert_eq!((h.state().engine.session().tempo.tempos().len(), tempos), (tempos, tempos));
+    assert!((h.state().engine.session().find_clip(song).unwrap().1.start as f64 + 0.4 * RATE as f64 - begins).abs() < 3.0);
+    let _ = id;
+}
