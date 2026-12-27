@@ -282,7 +282,8 @@ fn a_preset_of_knob_values_names_only_the_linked_amp_without_a_file() {
         e.execute("mix.insert", &json!({"track": ids[1], "slot": 0, "plugin": "captured_amp"})).unwrap();
         run(&mut e, "mix.load_plugin_preset", json!({"track": ids[0], "slot": 0, "path": file})).unwrap();
         e.execute("track.group", &json!({"tracks": ids, "attributes": ["insert_a_controls"]})).unwrap();
-        run(&mut e, "mix.insert_params", json!({"track": ids[on], "slot": 0, "params": {"bass": 7.0}, "preset": "Warm"})).unwrap();
+        // Not through `run`, which always names the first track.
+        e.execute("mix.insert_params", &json!({"track": ids[on], "slot": 0, "params": {"bass": 7.0}, "preset": "Warm"})).unwrap();
         let named = ids.map(|id| {
             let insert = e.session().tracks.iter().find(|t| t.id.0 == id).unwrap().mixer.inserts[0].clone().unwrap();
             (insert.preset, insert.params["bass"])
