@@ -1171,7 +1171,7 @@ fn an_open_step_menu_keeps_its_row_when_that_row_goes() {
 fn a_step_menu_hidden_while_open_does_not_come_back_on_its_old_row() {
     for (command, hidden, shown) in [
         ("midi.editor_view", json!({"view": "piano_roll"}), json!({"view": "step_grid"})),
-        ("window.step_grid", json!({"value": false}), json!({"value": true})),
+        ("window.midi_editor", json!({"value": false}), json!({"value": true})),
     ] {
         let mut h = harness();
         let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
@@ -1185,6 +1185,7 @@ fn a_step_menu_hidden_while_open_does_not_come_back_on_its_old_row() {
         }
         assert!(focused_label(&h).is_some_and(|l| l.ends_with("(D2), step 1")), "{:?}", focused_label(&h));
         click_button(&mut h, "Fill");
+        assert_eq!(expanded(&h, "Fill"), Some(true), "{command}");
         h.state_mut().run(command, hidden).unwrap();
         h.step();
         assert!(h.query_by_role_and_label(Role::Button, "Fill").is_none(), "{command} hides the menu");
