@@ -209,10 +209,12 @@ mod tests {
             ("", 4, ChannelFormat::Mono),
         ];
         let flags: [&[&str]; 6] = [&[""], &["a=b"], &["Far"], &["Huge"], &["Gone", "a=b"], &["a=b", "Far"]];
-        for main in [ChannelFormat::Stereo, ChannelFormat::Ambisonics(7), ChannelFormat::Atmos916] {
+        let mains = [(ChannelFormat::Stereo, 0), (ChannelFormat::Ambisonics(7), 0), (ChannelFormat::Atmos916, 0), (ChannelFormat::Stereo, u16::MAX)];
+        for (main, main_first) in mains {
             for names in flags {
                 let mut s = session(&odd);
                 s.outputs[0].format = main;
+                s.outputs[0].first_channel = main_first;
                 for n in names {
                     name(&mut s, n);
                 }

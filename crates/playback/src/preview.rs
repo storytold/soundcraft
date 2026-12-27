@@ -648,8 +648,9 @@ mod tests {
     }
 
     /// A thousand previews started and stopped as fast as they can be asked for, each with the
-    /// path changed, the callback playing in between: no panic, every sample in range, nothing
-    /// left playing after the last Stop, and a preview after that plays whole where it is aimed.
+    /// path changed, the callback playing in between, now and then long enough to hear one: no
+    /// panic, every sample a number in range, nothing left playing after the last Stop, and a
+    /// preview after that plays whole where it is aimed.
     #[test]
     fn a_thousand_fast_starts_and_stops_leave_nothing_behind() {
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
@@ -658,19 +659,34 @@ mod tests {
             Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 0.5 },
             Aim { target: PreviewTarget::pair(5, 0, 0, false), main_gain: 1.0 },
         ];
-        let mut buf = vec![0.0f32; 8 * 64];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (mut started, mut refused, mut heard_some) = (0, 0, 0);
+        let mut buf = vec![0.0f32; 8 * 256];
         for i in 0..1000 {
-            // A refusal while workers still give up is the busy drive's answer, not a failure.
-            let _ = start(&ring, 8_000, 0.0, ramp);
+            // Near the end of the ramp, close to full scale.
+            match start(&ring, 8_000, 0.9, ramp) {
+                Ok(()) => started += 1,
+                // Too many workers still giving up: the busy drive's answer, not a failure.
+                Err(_) => refused += 1,
+            }
+            if i % 20 == 0 {
+                // Now and then until some of it was written, so it is heard, dies away and moves.
+                while ring.write.load(Ordering::Acquire) == ring.cut.load(Ordering::Acquire) && ring.status().is_some() {
+                    assert!(std::time::Instant::now() < deadline, "nothing was ever written");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
             buf.fill(0.0);
             out.mix(&ring, &mut buf, 8, aims[i % 3]);
             assert!(buf.iter().all(|x| x.is_finite() && x.abs() <= 1.0), "{i}");
+            heard_some += usize::from(buf.iter().any(|x| x.abs() > 0.5));
             if i % 2 == 0 {
                 ring.stop();
             }
         }
+        assert_eq!(started + refused, 1000);
+        assert!(started > 0 && heard_some > 0, "{started} started, {heard_some} heard");
         ring.stop();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while ring.workers.load(Ordering::Relaxed) > 0 {
             assert!(std::time::Instant::now() < deadline, "workers left running");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -688,12 +704,17 @@ mod tests {
         while heard.len() < 4_000 {
             assert!(std::time::Instant::now() < deadline, "the last preview never came");
             let ready = ring.write.load(Ordering::Acquire).wrapping_sub(ring.read.load(Ordering::Relaxed)).min(256);
+            if ready == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
             let mut buf = vec![0.0f32; 8 * ready];
             out.mix(&ring, &mut buf, 8, phones);
-            assert!(buf.chunks(8).all(|f| f[0] == 0.0 && f[1] == 0.0), "only where it is aimed");
+            assert!(buf.chunks(8).all(|f| f[0] == 0.0 && f[1] == 0.0 && f[3] == f[2]), "only where it is aimed, the same on both sides");
             heard.extend(buf.chunks(8).map(|f| f[2]));
         }
-        assert!(heard.windows(2).all(|w| w[1] >= w[0]), "the ramp whole, from its start");
+        assert_eq!(heard[0], 0.0, "from its start");
+        assert!(heard.windows(2).all(|w| w[1] > w[0]), "the ramp whole");
     }
 
     #[test]

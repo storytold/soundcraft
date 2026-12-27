@@ -1860,26 +1860,40 @@ fn selected_tracks_as_new_session_drops_the_markers_of_tracks_it_leaves_out() {
     assert!(markers.iter().any(|m| m.name == "Song" && m.track.is_none()), "ruler markers stay");
 }
 
-/// A file that is gone, a folder, or something that isn't audio is refused or fails when opened,
-/// with a reason; nothing is left waiting to play and the session is untouched.
+/// A file that is gone, a folder, or something that isn't audio. Where the file is opened at once
+/// (no audio output, as in the CLI) the command refuses what it can't open, and nothing is left
+/// to play. With an
+/// output, the file is opened on the player's thread: the request goes to the host, and the
+/// decoder refuses it there, naming why. The session is untouched either way.
 #[test]
-fn previewing_a_missing_or_unreadable_file_says_so_and_changes_nothing() {
+fn previewing_a_missing_or_unreadable_file_is_refused_with_a_reason() {
     let dir = fresh_dir("preview-odd");
     std::fs::write(dir.join("text.wav"), b"not audio").unwrap();
-    let mut e = Engine { live_audio: true, ..Engine::default() };
+    let odd = [dir.join("gone.wav"), dir.clone(), dir.join("text.wav")];
+    let mut e = Engine::default();
     let (before, revision) = (e.session().clone(), e.revision);
-    for path in [dir.join("gone.wav"), dir.clone(), dir.join("text.wav")] {
+    for path in &odd {
         match e.execute("file.preview_audio", &json!({"path": path})) {
-            Err(error) => assert!(!error.to_string().is_empty()),
-            Ok(sent) => {
-                // Opened on the player's thread: the decoder says why.
-                assert_eq!(sent["sent"], true, "{path:?}: {sent}");
-                let source = e.take_preview().unwrap();
-                assert!(source.decoder(|| true).is_err(), "{path:?} decodes");
+            Err(error) => {
+                let error = error.to_string();
+                let plain = error.split_once("`: ").map_or(error.as_str(), |(_, why)| why);
+                assert!(!plain.trim().is_empty(), "{path:?}: no reason in {error}");
             }
+            // A file that opens but isn't audio is only found out by its decoder; without an output
+            // nothing is sent to decode it.
+            Ok(reply) => assert_eq!((&reply["sent"], &reply["reason"]), (&json!(false), &json!("no_audio_output")), "{path:?}"),
         }
+        assert!(e.transport_requests.is_empty() && e.take_preview().is_none(), "{path:?}: something left to play");
+    }
+    assert!(e.execute("file.preview_audio", &json!({"path": odd[0]})).is_err(), "a file that is gone is refused at once");
+    let mut e = Engine { live_audio: true, ..Engine::default() };
+    for path in &odd {
+        assert_eq!(e.execute("file.preview_audio", &json!({"path": path})).unwrap()["sent"], true, "{path:?}");
+        assert!(matches!(e.transport_requests.as_slice(), [crate::TransportRequest::Preview { .. }]), "{path:?}: one request");
+        let source = e.take_preview().unwrap();
+        let why = source.decoder(|| true).err().unwrap_or_else(|| panic!("{path:?} decodes"));
+        assert!(!why.trim().is_empty(), "{path:?}: no reason");
         e.transport_requests.clear();
-        assert!(e.take_preview().is_none(), "{path:?}: nothing left waiting");
     }
     assert!(*e.session() == before && e.revision == revision && !e.can_undo());
 }

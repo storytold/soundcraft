@@ -185,8 +185,12 @@ mod tests {
         for wrong in [json!(true), json!(1.5), json!(f64::MAX), json!([]), json!({}), json!(["Phones"]), json!(""), json!("   ")] {
             assert!(e.execute("setup.audition_path", &json!({"path": wrong})).is_err(), "{wrong}");
         }
-        for wrong in [json!(u64::MAX), json!(-0.0), json!(1e300), json!(1025)] {
+        let most = soundcraft_mix::MAX_HARDWARE_CHANNELS;
+        for wrong in [json!(u64::MAX), json!(-0.0), json!(1e300), json!(most + 1)] {
             assert!(e.execute("setup.audition_path", &json!({"device_channels": wrong})).is_err(), "{wrong}");
+        }
+        for edge in [0, most] {
+            assert!(e.execute("setup.audition_path", &json!({"device_channels": edge})).is_ok(), "{edge}");
         }
         for name in ["x".repeat(100_000), "Phones\0".into(), "Pho nes".into(), "Phönes".into()] {
             assert!(e.execute("setup.audition_path", &json!({"path": name})).is_err());
@@ -199,8 +203,10 @@ mod tests {
         }
         assert_eq!(named(&e), Some("Phones"));
         assert!(e.session().edit.flags.iter().filter(|f| f.starts_with("io.audition_path=")).count() == 1, "one setting");
-        assert!(e.undo_history().len() >= steps, "each change a step, as far as Undo keeps them");
+        assert_eq!(e.undo_history().len(), (steps + 10_000).min(e.history_limit), "each change a step, as far as Undo keeps them");
         assert!(e.undo());
         assert_eq!(named(&e), None);
+        assert!(e.undo());
+        assert_eq!(named(&e), Some("Phones"), "and the one before it");
     }
 }
