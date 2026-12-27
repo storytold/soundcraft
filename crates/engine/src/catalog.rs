@@ -65,6 +65,7 @@ const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
     // Historical catalog paths remain valid when their display names change.
     ("Clip > Elastic Properties", "clip.elastic_properties"),
     ("Options > QuickPunch", "options.quickpunch"),
+    ("Options > Activate HEAT", "mix.console_color_all"),
     ("Options > TrackPunch", "options.trackpunch"),
     ("View > Transport > Ableton Link", "view.transport_ableton_link"),
     ("Event > Beat Detective", "event.beat_detective"),
@@ -77,13 +78,7 @@ const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
 /// disabled with a "Not available yet." hover until the behaviour exists, as Preferences does for
 /// settings without a backend. Naming the place does not claim the protocol, plug-in format or
 /// processor behind it.
-pub const PLACEHOLDERS: &[&str] = &[
-    "View > Transport > Ableton Link",
-    "Track > ARA Plugins > Melodyne",
-    "Clip > ARA Plugins > Melodyne",
-    "View > Mix Window Views > HEAT",
-    "Options > Activate HEAT",
-];
+pub const PLACEHOLDERS: &[&str] = &["View > Transport > Ableton Link", "Track > ARA Plugins > Melodyne", "Clip > ARA Plugins > Melodyne"];
 
 /// Whether `path` is a catalog leaf kept as a placeholder for a feature we do not have.
 pub fn is_placeholder(path: &str) -> bool {
@@ -115,7 +110,6 @@ pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
     ("Track > ARA Plugins > ", "no", "window", "opens an installed ARA plug-in's window"),
     ("Clip > ARA Plugins > ", "no", "window", "opens an installed ARA plug-in's window"),
     ("AudioSuite > ", "no", "engine-gap", "offline processing over the crates/dsp plug-ins could be commands"),
-    ("Options > Activate HEAT", "no", "engine-gap", "the processor could be an engine option"),
     ("Setup > Machine Track Arming Profiles...", "no", "os", "external machine control hardware"),
     ("Window > ", "no", "window", "opens or arranges a desktop window"),
     ("Window > Collaboration > ", "no", "os", "online collaboration service"),

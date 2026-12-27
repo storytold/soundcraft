@@ -1623,7 +1623,7 @@ fn with_recent(e: &mut Engine, plugin: &str, mut reply: Value) -> Value {
     reply
 }
 
-fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_slot(e, p, "mix.insert_remove", INSERT_SLOTS)?;
     if let Some(tr) = e.session_mut().track_mut(t) {
         empty_insert_slot(tr, slot);
@@ -1837,7 +1837,7 @@ pub(super) fn finite_number(value: &Value) -> Option<f32> {
     value.as_f64().filter(|number| number.is_finite()).map(|number| number as f32)
 }
 
-fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_plugin_slot(e, p, "mix.insert_param")?;
     let param = param_id("mix.insert_param", p, "param")?;
     let value = p.get("value").ok_or_else(|| bad("mix.insert_param", "`value` must be a finite number or string"))?;

@@ -393,7 +393,15 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     if resp.double_clicked() {
         *value = 0.0;
     }
-    let p = ui.painter();
+    draw_knob(ui.painter(), r, *value * 0.5 + 0.5, 0.5, t.counter_text);
+    show_focus(ui.painter(), r, &resp);
+    resp.on_hover_text(tip)
+}
+
+/// A knob turned to `at`, 0 to 1, lit from `from` to there.
+fn draw_knob(p: &egui::Painter, r: Rect, at: f32, from: f32, lit: Color32) {
+    let t = Tokens::current();
+    let size = r.width();
     let c = r.center();
     let rad = size * 0.42;
     let n = 24;
@@ -407,18 +415,43 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
             })
             .collect()
     };
-    let mid = start + sweep * 0.5;
-    let at = start + sweep * (*value * 0.5 + 0.5);
+    let (mid, at) = (start + sweep * from, start + sweep * at);
     let (a0, a1) = if at < mid { (at, mid) } else { (mid, at) };
     p.add(egui::Shape::line(arc(start, start + sweep), Stroke::new(2.0, t.meter_bg)));
-    p.add(egui::Shape::line(arc(a0, a1), Stroke::new(2.0, t.counter_text)));
+    p.add(egui::Shape::line(arc(a0, a1), Stroke::new(2.0, lit)));
     p.circle_filled(c + vec2(0.0, 1.0), rad, Color32::from_black_alpha(90));
     rounded_vgradient(p, Rect::from_center_size(c, Vec2::splat(2.0 * rad)), 2.0 * rad, shade(t.knob_bg, 0.14), shade(t.knob_bg, -0.2));
     p.circle_stroke(c, rad - 0.75, Stroke::new(1.5, t.knob_ring));
     let d = vec2(at.cos(), at.sin());
     p.line_segment([c + d * rad * 0.15, c + d * (rad - 2.5)], Stroke::new(2.0, t.knob_pointer));
-    show_focus(p, r, &resp);
-    resp.on_hover_text(tip)
+}
+
+/// A knob from nothing to all, 0 to 1. Dragging turns it, Ctrl finely; the arrow keys turn it while it has the focus; a
+/// double-click sets `reset`. Dimmed while what it sets is off.
+pub fn amount_knob(ui: &mut Ui, size: f32, value: &mut f32, reset: f32, on: bool, name: &str) -> Response {
+    let t = Tokens::current();
+    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value * 100.0), name));
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        *value = (*value + (d.x - d.y) * if fine { 0.0005 } else { 0.005 }).clamp(0.0, 1.0);
+    }
+    if resp.has_focus() {
+        let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
+        for (key, by) in [(egui::Key::ArrowUp, 0.01), (egui::Key::ArrowRight, 0.01), (egui::Key::ArrowDown, -0.01), (egui::Key::ArrowLeft, -0.01)] {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                *value = (*value + by).clamp(0.0, 1.0);
+            }
+        }
+    }
+    if resp.double_clicked() {
+        *value = reset;
+    }
+    draw_knob(ui.painter(), r, *value, 0.0, if on { t.solo } else { t.text_dim });
+    show_focus(ui.painter(), r, &resp);
+    resp
 }
 
 /// Format a pan value like a console: "<45", "0", "45>".

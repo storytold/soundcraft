@@ -161,8 +161,11 @@ pub struct UiState {
     pub midi_window: bool,
     pub show_universe: bool,
     pub narrow_mix: bool,
-    /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color.
+    /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color, console.
     pub mix_views: Vec<String>,
+    /// Settings saved before the mixer had Console Color don't have this: it is shown to them once.
+    #[serde(default)]
+    pub console_shown: bool,
     /// Edit window track-header columns: io, inserts_ae, sends_ae, comments, color.
     pub edit_views: Vec<String>,
     /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
@@ -376,7 +379,8 @@ impl Default for UiState {
             midi_window: false,
             show_universe: false,
             narrow_mix: false,
-            mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "color".into()],
+            mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "console".into(), "color".into()],
+            console_shown: true,
             edit_views: vec!["color".into()],
             track_tint: 0.5,
             my_colors: Vec::new(),

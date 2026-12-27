@@ -335,6 +335,9 @@ impl SoundApp {
         // take that far off, and a punch would wait that long for it.
         self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
         self.follow_record_offset();
+        if !std::mem::replace(&mut self.ui.console_shown, true) && !self.ui.mix_views.iter().any(|v| v == "console") {
+            self.ui.mix_views.push("console".into());
+        }
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {

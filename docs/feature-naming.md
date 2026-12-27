@@ -14,7 +14,7 @@ Use short, descriptive names for our own features. Built-in processing menus use
 | Ableton Link | Tempo Sync | existing display flag only, no claim of Link interoperability; disabled placeholder |
 | Pro Tools Search / Pro Tools Projects | Search / Shared Projects | historical catalog paths |
 | Melodyne | No ARA plug-ins | disabled placeholder, shown when no installed plug-in speaks ARA; the installed ones take its place |
-| HEAT / Activate HEAT | Analog Saturation / Activate Analog Saturation | disabled catalog entries |
+| HEAT / Activate HEAT | Analog Saturation / Activate Analog Saturation | Console Color, `docs/console-color.md` |
 | Sibelius export/send | MusicXML | command ids; actual export format unchanged |
 
 The algorithm labels describe the existing behavior. This change does not add a distinct third-party algorithm, synchronization protocol, ARA integration or hosted service.
@@ -34,7 +34,7 @@ Their ids, catalog paths, menu rows and saved values were never renamed, so re-a
 
 ## Disabled placeholders
 
-Four features we do not have keep their five catalog leaves: Tempo Sync (the incumbent's Ableton Link item), No ARA plug-ins (Track and Clip › ARA Plugins › Melodyne) and Analog Saturation (View › Mix Window Views › HEAT and Options › Activate HEAT). They keep the incumbent's place in the menu, and therefore the parity floor, but they are never interactive: the menu draws them disabled with a "Not available yet." hover, `item_state` refuses them whatever their command would allow, and no label claims the protocol, plug-in format or processor behind them. "No ARA plug-ins" says what the item is: a place where plug-ins of that kind would be listed once a host exists. Preferences already has the same rule for settings without a backend.
+Two features we do not have keep their three catalog leaves: Tempo Sync (the incumbent's Ableton Link item) and No ARA plug-ins (Track and Clip › ARA Plugins › Melodyne). They keep the incumbent's place in the menu, and therefore the parity floor, but they are never interactive: the menu draws them disabled with a "Not available yet." hover, `item_state` refuses them whatever their command would allow, and no label claims the protocol, plug-in format or processor behind them. "No ARA plug-ins" says what the item is: a place where plug-ins of that kind would be listed once a host exists. Preferences already has the same rule for settings without a backend.
 
 Adding a placeholder means adding its catalog path to `PLACEHOLDERS` in `crates/engine/src/catalog.rs`; an engine test checks that each one is still a catalog entry with a descriptive label, and a UI test opens each one and checks that it is still in the menu and stays disabled. A placeholder becomes a feature by wiring a command and removing its path from that list.
 

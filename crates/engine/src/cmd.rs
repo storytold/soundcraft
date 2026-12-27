@@ -19,6 +19,7 @@ pub(crate) mod clap;
 mod clip;
 mod clip_list;
 mod clip_more;
+pub mod console_color;
 mod edit;
 mod edit_more;
 mod event;
@@ -253,6 +254,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(unmix::specs());
         v.extend(beats::specs());
         v.extend(warp::specs());
+        v.extend(console_color::specs());
         v.extend(tempo_find::specs());
         v.extend(audio_edit::specs());
         v.extend(spectral::specs());

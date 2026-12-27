@@ -2,6 +2,7 @@
 
 pub mod auto_pan;
 pub mod cleanq;
+pub mod console;
 pub mod convolution;
 pub mod drums;
 pub mod dynamics;
@@ -40,6 +41,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &modulation::PHASER_INFO,
     &modulation::RING_INFO,
     &freq_shifter::FREQ_SHIFTER_INFO,
+    &console::INFO,
     &harmonic::SAT_INFO,
     &harmonic::LOFI_INFO,
     &harmonic::RECT_INFO,
@@ -79,6 +81,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "phaser" => Box::new(modulation::Phaser::new()),
         "ring_mod" => Box::new(modulation::RingMod::new()),
         "freq_shifter" => Box::new(freq_shifter::FreqShifter::new()),
+        "console_color" => Box::new(console::ConsoleColor::new()),
         "saturator" => Box::new(harmonic::Saturator::new()),
         "lofi" => Box::new(harmonic::LoFi::new()),
         "rectifier" => Box::new(harmonic::Rectifier::new()),

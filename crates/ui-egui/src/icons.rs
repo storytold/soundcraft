@@ -209,6 +209,15 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x, y), p(r, x + 0.54, y + 0.16)), 1.0, c);
             }
         }
+        "power" => {
+            let thin = Stroke::new(r.width() * 0.12, c);
+            let ring = (0..=16).map(|k| {
+                let a = std::f32::consts::PI * (-0.32 + 1.64 * k as f32 / 16.0);
+                p(r, 0.5 + 0.34 * a.cos(), 0.55 + 0.34 * a.sin())
+            });
+            painter.add(Shape::line(ring.collect(), thin));
+            painter.line_segment([p(r, 0.5, 0.1), p(r, 0.5, 0.5)], thin);
+        }
         "magnet" => {
             let thick = Stroke::new(r.width() * 0.17, c);
             // A horseshoe, open at the bottom, its poles apart from it.

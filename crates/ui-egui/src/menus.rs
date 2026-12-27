@@ -158,11 +158,23 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
 const RULER_ITEMS: &[(&str, &str)] =
     &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
 
-/// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
+/// The Mix Window Views leaves the Mix window implements. Object and Delay
 /// Compensation are left out: their menu items stay disabled until the behaviour exists.
 /// The insert sections come from [`INSERT_SECTIONS`]; [`mix_view_labels`] lists both.
-const MIX_VIEW_LABELS: &[&str] =
-    &["Sends A-E", "Sends F-J", "I/O", "Track Color", "Comments", "EQ Curve", "Meters and Faders", "All", "Minimal", "Mic Preamps", "Instruments"];
+const MIX_VIEW_LABELS: &[&str] = &[
+    "Sends A-E",
+    "Sends F-J",
+    "I/O",
+    "Track Color",
+    "Comments",
+    "EQ Curve",
+    "Meters and Faders",
+    "All",
+    "Minimal",
+    "Mic Preamps",
+    "Instruments",
+    "HEAT",
+];
 
 fn mix_view_labels() -> impl Iterator<Item = &'static str> {
     INSERT_SECTIONS.iter().map(|s| s.label).chain(MIX_VIEW_LABELS.iter().copied())
@@ -746,6 +758,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,
+        Some("mix.console_color_all") => soundcraft_engine::cmd::console_color::any_on(app.engine.session()),
         Some("options.pre_post_roll") => e.pre_post_roll,
         Some("options.link_timeline_edit") => e.link_timeline_edit,
         Some("options.link_track_edit") => e.link_track_edit,
@@ -813,6 +826,7 @@ fn mix_section_id(label: &str) -> &'static str {
         "Minimal" => "minimal",
         "Mic Preamps" => "mic_preamps",
         "Instruments" => "instruments",
+        "HEAT" => "console",
         _ => "",
     }
 }
@@ -1794,7 +1808,7 @@ mod tests {
         assert!(std::ptr::eq(a, b));
         assert_eq!(
             first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(),
-            11 + INSERT_SECTIONS.len(),
+            12 + INSERT_SECTIONS.len(),
             "every Mix Window View but the unavailable Object view"
         );
     }
@@ -2044,8 +2058,6 @@ mod tests {
             ("View > Transport > Ableton Link", "Tempo Sync"),
             ("Track > ARA Plugins > Melodyne", "No ARA plug-ins"),
             ("Clip > ARA Plugins > Melodyne", "No ARA plug-ins"),
-            ("View > Mix Window Views > HEAT", "Analog Saturation"),
-            ("Options > Activate HEAT", "Activate Analog Saturation"),
         ] {
             assert!(catalog::is_placeholder(path), "{path} is not listed as a placeholder");
             let node = leaf(&tree, path).unwrap_or_else(|| panic!("placeholder missing from the menu: {path}"));

@@ -11,6 +11,7 @@ use serde_json::json;
 use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod console;
 pub(crate) mod drop_notice;
 mod find;
 mod insert_drag;
@@ -603,6 +604,7 @@ fn short_label(text: &str) -> &str {
         "SENDS A-E" => "S A-E",
         "SENDS F-J" => "S F-J",
         "INSTRUMENT" => "INST",
+        "COLOR DRIVE" => "DRIVE",
         _ => text,
     }
 }
@@ -796,6 +798,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y = eq_section(ui, &cx, app.engine.session().sample_rate.hz() as f32, y);
     y = io_section(app, ui, &cx, y);
     y = group_selector(app, ui, &cx, y);
+    y = console::section(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
     let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
