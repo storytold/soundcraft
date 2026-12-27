@@ -55,6 +55,30 @@ fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
     }
 }
 
+/// The status line for a cancelled take (`looped`: of a loop record pass), and what went wrong with
+/// it, if anything: the files `left` on disk and an autosave that still has its plan. In the
+/// language in force.
+fn cancelled_take_report(looped: bool, left: &[String], plan_cleared: bool) -> (String, Option<String>) {
+    let mut status = if looped {
+        crate::localization::text("Loop record cancelled: every take of the pass was discarded")
+    } else {
+        crate::localization::text("Record take cancelled: nothing was kept")
+    }
+    .to_string();
+    let mut problems = Vec::new();
+    if !left.is_empty() {
+        problems.push(crate::localized_format!("could not delete {files}", files = left.join("; ")));
+    }
+    if !plan_cleared {
+        problems.push(crate::localization::text("the autosave could not be updated, so the take may come back after a crash").into());
+    }
+    let problems = (!problems.is_empty()).then(|| problems.join("; "));
+    if let Some(p) = &problems {
+        status = format!("{status} ({p})");
+    }
+    (status, problems)
+}
+
 /// The status line while a file is listened to.
 fn previewing(path: &std::path::Path) -> String {
     crate::localized_format!("Previewing {name}", name = crate::panels::workspace::file_name(path))
@@ -1075,10 +1099,11 @@ impl SoundApp {
     }
 
     /// Cmd+. (Ctrl+. off macOS). While recording it stops and discards the take: its files leave
-    /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
-    /// every pass of it goes. Destructive Record does not allow it. While only playing it is Stop;
-    /// stopped, it changes nothing. Returns what it did, for the reply to a control request
-    /// ([`Self::cancel_take_requested`]).
+    /// the disk (but those the session uses, see [`soundcraft_engine::io::delete_takes`]), no clip
+    /// or playlist is added and nothing reaches the undo history; in Loop Record every pass of it
+    /// goes. Destructive Record does not allow it. While only playing it is Stop; stopped, it
+    /// changes nothing. Returns what it did, in English, for the reply to a control request
+    /// ([`Self::cancel_take_requested`]); the status line is in the interface's language.
     fn cancel_take(&mut self) -> serde_json::Value {
         if !self.engine.transport.recording {
             if self.is_playing() {
@@ -1088,30 +1113,29 @@ impl SoundApp {
             return json!({"result": "nothing", "reason": "no take was recording and the transport was stopped"});
         }
         if self.engine.session().edit.record_mode == "destructive" {
-            let why = crate::localization::text("Cannot cancel the take while Destructive Record is on");
-            self.ui.status = why.into();
-            return json!({"result": "refused", "reason": why});
+            let why = || crate::localization::text("Cannot cancel the take while Destructive Record is on").to_owned();
+            self.ui.status = why();
+            let _english = crate::localization::enter(crate::localization::Language::English);
+            return json!({"result": "refused", "reason": why()});
         }
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
-        let kept = self.discard_recording();
+        let (left, plan_cleared) = self.discard_recording();
         self.stop_play();
-        self.ui.status = if looped {
-            crate::localization::text("Loop record cancelled: every take of the pass was discarded")
-        } else {
-            crate::localization::text("Record take cancelled: nothing was kept")
-        }
-        .to_string();
-        if let Some(p) = &kept {
+        let (status, problems) = cancelled_take_report(looped, &left, plan_cleared);
+        if let Some(p) = &problems {
             log::warn!("cancelled take: {p}");
-            self.ui.status = format!("{} ({p})", self.ui.status);
         }
-        json!({"result": "cancelled", "status": self.ui.status, "problems": kept})
+        self.ui.status = status;
+        let _english = crate::localization::enter(crate::localization::Language::English);
+        let (status, problems) = cancelled_take_report(looped, &left, plan_cleared);
+        json!({"result": "cancelled", "status": status, "problems": problems})
     }
 
     /// [`Self::cancel_take`] for a control request, carried out at once instead of in the frame's
     /// transport pass ([`Self::run`]). The player's Stop resets the instruments, so a note the
     /// editor shows as sounding goes dark, as after a Stop request.
     pub(super) fn cancel_take_requested(&mut self) -> serde_json::Value {
+        let _language = crate::localization::enter(self.ui.language);
         let cuts = self.audition_cuts();
         let reply = self.cancel_take();
         if self.audition_cuts() != cuts {
@@ -1123,9 +1147,11 @@ impl SoundApp {
     }
 
     /// Ends recording without placing anything: the audio input and the MIDI pass stop as for
-    /// [`Self::finish_recording`], then the take's files are deleted and its MIDI dropped. Returns
-    /// the files that could not be deleted, if any.
-    fn discard_recording(&mut self) -> Option<String> {
+    /// [`Self::finish_recording`], then the take's files are deleted (but those the session uses)
+    /// and its MIDI dropped. Returns the files that could not be deleted, with the reason, and
+    /// whether the autosave was written without the take's plan
+    /// ([`Self::clear_plan_from_autosave`]).
+    fn discard_recording(&mut self) -> (Vec<String>, bool) {
         let midi_pass = self.end_capture();
         // The take is thrown away: no tail to wait for, and no punch range left for the next pass.
         self.take_tail = None;
@@ -1155,15 +1181,7 @@ impl SoundApp {
         // Before a file goes: a crash with the plan still on disk would place the cancelled take, or
         // give its plan to the next take that is recorded under the same name.
         let plan_cleared = self.clear_plan_from_autosave();
-        let left = soundcraft_engine::io::delete_takes(&self.engine, &files);
-        let mut problems = Vec::new();
-        if !left.is_empty() {
-            problems.push(crate::localized_format!("could not delete {files}", files = left.join("; ")));
-        }
-        if !plan_cleared {
-            problems.push(crate::localization::text("the autosave could not be updated, so the take may come back after a crash").into());
-        }
-        (!problems.is_empty()).then(|| problems.join("; "))
+        (soundcraft_engine::io::delete_takes(&self.engine, &files), plan_cleared)
     }
 
     /// Writes the autosave without the plan of the take and waits for it (for [`WAITING_TAKE_SAVE_LIMIT`] at most), so the
@@ -5597,7 +5615,7 @@ mod tests {
         assert!(left.iter().all(|l| !l.recording), "the plan went before the take's file did");
         for l in &left {
             let mut r = soundcraft_engine::Engine::default();
-            let _ = soundcraft_engine::autosave::recover(&mut r, l);
+            soundcraft_engine::autosave::recover(&mut r, l).expect("the autosave Cancel left recovers");
             assert!(r.session().tracks.iter().all(|t| t.clips().is_empty()), "no take comes back");
         }
         assert!(!take.exists(), "recovery doesn't make the file again");
@@ -5634,14 +5652,28 @@ mod tests {
         let take = take_file("cancel-reply", 48_000);
         let (mut app, _) = recording_into(&take, None);
         app.remote_request = true;
+        // The reply is English whatever the interface's language.
+        app.ui.language = crate::localization::Language::French;
         app.run("options.destructive_record", json!({"value": true})).unwrap();
         let reply = app.run("transport.cancel_take", json!({})).unwrap();
         assert_eq!(reply["result"], "refused", "{reply}");
-        assert!(reply["reason"].as_str().is_some_and(|r| r.contains("Destructive Record")), "{reply}");
+        assert_eq!(reply["reason"], "Cannot cancel the take while Destructive Record is on", "{reply}");
         assert!(app.engine.transport.recording && take.exists());
         app.run("options.destructive_record", json!({"value": false})).unwrap();
+        // Behind another transport request the cancel waits for the frame, and the reply says so.
+        app.run("transport.play", json!({})).unwrap();
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "queued", "{reply}");
+        assert!(app.engine.transport.recording && take.exists(), "not carried out yet");
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.engine.transport.recording && !take.exists());
+        std::fs::write(&take, b"RIFF").unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.remote_request = true;
+        app.ui.language = crate::localization::Language::French;
         let reply = app.run("transport.cancel_take", json!({})).unwrap();
         assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert_eq!(reply["status"], "Record take cancelled: nothing was kept", "{reply}");
         assert!(reply["problems"].is_null(), "every file went and the autosave was updated: {reply}");
         assert!(!app.engine.transport.recording && !take.exists());
         assert!(app.engine.transport_requests.is_empty(), "carried out, not left queued");
