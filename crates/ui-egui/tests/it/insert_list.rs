@@ -141,7 +141,7 @@ fn two_edit_window_columns_scroll_a_column_at_a_time() {
 /// the last of them: D to H.
 fn edit_with_a_long_chain(tracks: usize, long: usize) -> Harness {
     let mut h = harness("window.edit");
-    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
     for n in 0..tracks {
         let name = format!("T{n}");
         h.state_mut().run("track.new", json!({"name": name})).unwrap();
