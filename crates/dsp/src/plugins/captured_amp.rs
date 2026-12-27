@@ -75,11 +75,6 @@ impl Capture {
         Model::from_nam(&file).map_err(|e| e.to_string())?;
         Ok(Self(file))
     }
-
-    /// Whether the recording has a speaker cabinet in it, when the file says.
-    pub fn has_cabinet(&self) -> Option<bool> {
-        self.0.includes_cab()
-    }
 }
 
 /// The low-pass between two sample rates, read between its input's samples.
