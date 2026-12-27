@@ -942,28 +942,63 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
 }
 
 #[test]
+fn tab_returns_to_recovery_after_work_begins() {
+    let _one = one_at_a_time();
+    for key in [egui::Key::Space, egui::Key::Enter] {
+        let (dir, _, mut h) = launch_with_a_leftover("recovery-tab-return");
+        h.state_mut().run("track.new", json!({"name":"Drums"})).unwrap();
+        h.run_steps(3);
+        assert!(!h.get_by_label("Recover").is_focused());
+        // Follow the real focus chain from the session into the floating window.
+        for _ in 0..400 {
+            h.key_press(egui::Key::Tab);
+            h.run_steps(2);
+            if h.get_by_label("Recover").is_focused() {
+                break;
+            }
+        }
+        assert!(h.get_by_label("Recover").is_focused(), "Tab can return to Recover");
+        assert_eq!(track_names(&h), ["Drums"]);
+        h.key_press(key);
+        h.run_steps(4);
+        assert_eq!(track_names(&h), ["Vocal"], "{key:?} answers the focused question");
+        assert!(h.state().leftovers.is_empty());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn the_delete_confirmation_leaves_session_keys_alone_after_work_begins() {
     let _one = one_at_a_time();
-    let (dir, root, mut h) = launch_with_a_leftover("recovery-confirm");
-    h.get_by_label("Discard").click();
-    h.run_steps(3);
-    h.state_mut().run("track.new", json!({"name":"Drums"})).unwrap();
-    h.run_steps(2);
     for label in ["Delete all recovery versions", "Cancel", "Later"] {
+        let (dir, root, mut h) = launch_with_a_leftover("recovery-confirm");
+        h.get_by_label("Discard").click();
+        h.run_steps(3);
+        // Give the button focus before editing. Starting work must release it.
+        h.get_by_label(label).focus();
+        h.run_steps(2);
+        assert!(h.get_by_label(label).is_focused());
+        h.state_mut().run("track.new", json!({"name":"Drums"})).unwrap();
+        h.run_steps(2);
+        assert!(!h.get_by_label(label).is_focused(), "{label} kept focus");
         for key in [egui::Key::Space, egui::Key::Enter] {
-            h.get_by_label(label).focus();
-            h.run_steps(2);
             h.key_press(key);
             h.run_steps(2);
             assert!(h.query_by_label("Delete all recovery versions").is_some(), "{label} answered on {key:?}");
             assert_eq!(track_names(&h), ["Drums"]);
             assert!(!leftovers(&root).is_empty());
+            if h.state().dialogs.open.is_some() {
+                h.key_press(egui::Key::Escape);
+                h.run_steps(3);
+            }
         }
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        h.get_by_label("Later").click();
+        h.run_steps(3);
+        assert!(h.state().leftovers.is_empty() && !leftovers(&root).is_empty());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    h.get_by_label("Cancel").click();
-    h.run_steps(3);
-    h.get_by_label("Later").click();
-    h.run_steps(3);
-    assert!(h.state().leftovers.is_empty() && !leftovers(&root).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }

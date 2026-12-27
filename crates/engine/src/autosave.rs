@@ -488,7 +488,9 @@ mod history {
                 });
             }
             if Self::version_id(name).is_some() {
-                return Self::version_files(dir, true).is_some();
+                // A new project may also be named session.scraft. If the
+                // document remains, require the original checkpoint checksum.
+                return Self::version_files(dir, true).is_some() && (matches!(dir.join(SESSION).try_exists(), Ok(false)) || checked(dir).is_some());
             }
             name.starts_with(".pending-") && Self::pending(dir).is_some()
         }
@@ -558,6 +560,7 @@ mod history {
                 let name = name.to_str()?;
                 if kind.is_file() {
                     let known = name == marker
+                        || writer.is_none() && name == super::DISCARDED && super::has_discard_marker(&self.dir)
                         || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | LINKS | super::TAKE_FOLDERS | ".DS_Store")
                         || marker == "lock" && matches!(name, "saved" | ".saved.tmp")
                         || self.number != 0
@@ -1535,13 +1538,53 @@ fn unheld(dir: &Path) -> Option<Option<(Leftover, bool)>> {
     Some(Some((left, outdated)))
 }
 
+// A discard can stop after creating its empty marker, before removing
+// the session. A second name for someone else's file is never our marker.
+fn has_discard_marker(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir.join(DISCARDED)) else { return false };
+    if !meta.is_file() || meta.len() != 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::nlink(&meta) == 1
+    }
+    #[cfg(windows)]
+    {
+        use winsafe::{HFILE, co};
+        let Ok(folder) = std::fs::canonicalize(dir) else { return false };
+        let path = folder.join(DISCARDED);
+        let Some(name) = path.to_str() else { return false };
+        let share = co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE;
+        let Ok((file, _)) = HFILE::CreateFile(
+            name,
+            co::GENERIC::default(),
+            Some(share),
+            None,
+            co::DISPOSITION::OPEN_EXISTING,
+            co::FILE_ATTRIBUTE::NORMAL,
+            Some(co::FILE_FLAG::OPEN_REPARSE_POINT),
+            None,
+            None,
+        ) else {
+            return false;
+        };
+        file.GetFileInformationByHandle()
+            .is_ok_and(|info| info.nNumberOfLinks == 1 && info.nFileSize() == 0 && !info.dwFileAttributes.has(co::FILE_ATTRIBUTE::REPARSE_POINT))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
 /// The autosave folder `dir`, which has no session file, is certain to hold no work: only the files
 /// that say which session it was for and where its takes were going, and no audio. Anything else
 /// counts as work, such as the `session.tmp` a crash leaves just before it becomes the session
 /// file, and so does a folder that can't be listed. After a discard, recognize the files
 /// that could still be waiting for removal.
 fn holds_no_work(dir: &Path) -> bool {
-    let discarded = std::fs::symlink_metadata(dir.join(DISCARDED)).is_ok_and(|m| m.is_file() && m.len() == 0);
+    let discarded = has_discard_marker(dir);
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
     for entry in entries {
         let Ok(entry) = entry else { return false };
@@ -5106,6 +5149,68 @@ mod tests {
     }
 
     #[test]
+    fn discard_can_retry_after_marking_a_still_recoverable_session() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        writer.write(e.session(), None, None).unwrap();
+        let dir = writer.dir.clone();
+        drop(writer);
+
+        // Simulate stopping after the marker was created, before removing the session.
+        let marker = dir.join(DISCARDED);
+        fs::write(&marker, b"").unwrap();
+        sweep(root.path());
+        let left = leftovers(root.path()).remove(0);
+        let mut restored = Engine::default();
+        assert!(recover(&mut restored, &left).unwrap().is_empty());
+        assert_eq!(levels(&restored), [0.5]);
+        drop(restored);
+
+        // A marker cannot give permission to delete unrelated data.
+        let other = dir.join("Keep.scraft");
+        fs::write(&other, "keep").unwrap();
+        assert!(discard(&left).is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        fs::remove_file(other).unwrap();
+        discard(&left).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn discard_refuses_foreign_files_in_place_of_its_marker() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        writer.write(Engine::default().session(), None, None).unwrap();
+        let marker = writer.dir.join(DISCARDED);
+        fs::write(&marker, b"").unwrap();
+        writer.discard();
+        let left = leftovers(root.path()).remove(0);
+        fs::write(&marker, "keep").unwrap();
+        assert!(discard(&left).is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+        fs::remove_file(&marker).unwrap();
+        let other = root.path().join("empty");
+        fs::write(&other, b"").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &marker).unwrap();
+            assert!(discard(&left).is_err());
+            fs::remove_file(&marker).unwrap();
+        }
+        #[cfg(any(unix, windows))]
+        {
+            fs::hard_link(&other, &marker).unwrap();
+            assert!(discard(&left).is_err());
+            assert!(marker.is_file() && other.is_file());
+        }
+        assert!(left.dir.join(SESSION).is_file());
+    }
+
+    #[test]
     fn a_deletion_that_was_cut_off_is_finished_at_the_next_start() {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().join("Autosave");
@@ -5123,6 +5228,15 @@ mod tests {
         sweep(&root);
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
         std::fs::remove_file(other).unwrap();
+        let document = dir.join("version-0000000000000001").join(SESSION);
+        let original = std::fs::read(&document).unwrap();
+        let mut project: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        project["name"] = "New project".into();
+        let replacement = serde_json::to_vec(&project).unwrap();
+        std::fs::write(&document, &replacement).unwrap();
+        sweep(&root);
+        assert_eq!(std::fs::read(&document).unwrap(), replacement);
+        std::fs::write(document, original).unwrap();
         assert!(leftovers(&root).is_empty());
         assert!(!dir.exists());
     }

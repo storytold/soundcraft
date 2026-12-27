@@ -18,8 +18,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let confirm = egui::Id::unique(("discard recovery", &left.dir));
     let mut deleting = ctx.data_mut(|d| d.get_temp::<bool>(confirm).unwrap_or_default());
     // The question holds the keyboard while it is the only thing in the way. The mouse still reaches the session behind it,
-    // so a press outside the window sets the question aside until it is answered: from then on Space and Enter are the
-    // session's again, not Recover's, which would replace what is open. An open dialog comes first too.
+    // so an outside press returns focus to the session. Tab can still bring the user back to a specific answer.
     let aside_id = egui::Id::unique("recover_unsaved_work_aside");
     let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Recover Unsaved Work"));
     let mut aside = ctx.data(|d| d.get_temp::<bool>(aside_id).unwrap_or(false));
@@ -56,7 +55,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     for version in left.earlier() {
                         let label = crate::localized_format!("Open version {n} · {age}", n = version.number(), age = saved_age(version.saved));
                         let version_button = ui.add_enabled(!app.engine.transport.recording, egui::Button::new(label));
-                        if answers(ui, &version_button, holds) {
+                        if answers(ui, &version_button) {
                             selected = version;
                             recover = Some(true);
                         }
@@ -66,16 +65,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.separator();
             ui.horizontal(|ui| {
                 if deleting {
-                    if answer_button(ui, "Delete all recovery versions", holds) {
+                    if answer_button(ui, "Delete all recovery versions") {
                         recover = Some(false);
                     }
-                    if answer_button(ui, "Cancel", holds) {
+                    if answer_button(ui, "Cancel") {
                         deleting = false;
                     }
-                } else if answer_button(ui, "Discard", holds) {
+                } else if answer_button(ui, "Discard") {
                     deleting = true;
                 }
-                if answer_button(ui, "Later", holds) {
+                if answer_button(ui, "Later") {
                     open_later = true;
                 }
                 let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
@@ -87,7 +86,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
                     recover_resp.request_focus();
                 }
-                if answers(ui, &recover_resp, holds) {
+                if answers(ui, &recover_resp) {
                     recover = Some(true);
                 }
             });
@@ -161,7 +160,7 @@ fn begun(app: &SoundApp) -> bool {
         || app.has_unsaved_changes()
 }
 
-/// From now on the keyboard is the session's again.
+/// Release focus without preventing an explicit return by Tab.
 fn set_aside(ctx: &egui::Context, aside_id: egui::Id, layer: egui::LayerId) {
     ctx.data_mut(|d| d.insert_temp(aside_id, true));
     if let Some(id) = ctx.memory(|m| m.focused())
@@ -171,16 +170,20 @@ fn set_aside(ctx: &egui::Context, aside_id: egui::Id, layer: egui::LayerId) {
     }
 }
 
-fn answer_button(ui: &mut egui::Ui, label: &'static str, holds: bool) -> bool {
+fn answer_button(ui: &mut egui::Ui, label: &'static str) -> bool {
     let button = ui.button(crate::localization::text(label));
-    answers(ui, &button, holds)
+    answers(ui, &button)
 }
 
 /// Whether `button` was pressed by the pointer, assistive technology or a fresh key: an Enter still held from the last
 /// question doesn't answer this one.
-fn answers(ui: &egui::Ui, button: &egui::Response, holds: bool) -> bool {
+fn answers(ui: &egui::Ui, button: &egui::Response) -> bool {
     let assistive = ui.input(|i| i.has_accesskit_action_request(button.id, egui::accesskit::Action::Click));
-    button.clicked() && (button.clicked_by(egui::PointerButton::Primary) || assistive || (holds && !crate::dialogs::only_key_repeats(ui)))
+    // Focus decides which button receives a fresh key, even after the question stops being modal.
+    button.clicked()
+        && (button.clicked_by(egui::PointerButton::Primary)
+            || assistive
+            || (ui.input(|i| i.raw.hovered_files.is_empty()) && !crate::dialogs::only_key_repeats(ui)))
 }
 
 fn ago(secs: u64) -> String {
