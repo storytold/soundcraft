@@ -893,3 +893,48 @@ fn a_stem_keeps_the_timing_of_a_soloed_out_feeder() {
     let without_plugins = render(&s, Some(alignment));
     assert_eq!(without_plugins, with_plugins, "the reduced render must keep the original join timing and PCM");
 }
+
+/// Removing the sends of an omitted track must not advance the input to a shared
+/// time-dependent return, or the compensated stem's wet samples will change.
+#[test]
+fn a_stem_keeps_the_timing_of_an_omitted_send_at_a_shared_chorus() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let fast = click(&mut s, "Fast", SourceId(902), 0);
+    let slow = click(&mut s, "Slow", SourceId(903), 1);
+    let bus = s.add_bus("Joint", ChannelFormat::Stereo);
+    send(&mut s, fast, bus, -6.0);
+    send(&mut s, slow, bus, -6.0);
+    s.track_mut(slow).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    let aux = node(&mut s, TrackKind::Aux, "Joint return", bus, Route::Main);
+    let ret = &mut s.track_mut(aux).unwrap().mixer;
+    ret.inserts[0] = Some(lookahead(5.0));
+    ret.inserts[1] = Some(Insert::new("chorus"));
+    let range = Range::new(0, FRAMES as i64);
+    let alignment = Alignment::of(&s, range);
+    s.track_mut(fast).unwrap().mixer.solo = true;
+    s.track_mut(aux).unwrap().mixer.solo_safe = true;
+    let render = |s: &Session, alignment: Option<Alignment>| {
+        let mut render = RangeRender::new(s, None, range, 1024);
+        if let Some(alignment) = alignment {
+            render.set_alignment(alignment);
+        }
+        let mut first = None;
+        let mut pcm = vec![Vec::new(); 2];
+        while let Some((chunk, n)) = render.next_block(s) {
+            first.get_or_insert(n);
+            for (out, data) in pcm.iter_mut().zip(chunk) {
+                out.extend_from_slice(&data[..n]);
+            }
+        }
+        (first.unwrap(), pcm)
+    };
+    let reference = render(&s, None);
+    assert_eq!(reference.0, 1024 - 480);
+    let muted = &mut s.track_mut(slow).unwrap().mixer;
+    muted.inserts[0] = None;
+    muted.sends[0] = None;
+    let stem = render(&s, Some(alignment));
+    assert_eq!(stem.0, reference.0, "the original Main arrival must be retained");
+    assert_eq!(stem.1, reference.1, "the shared chorus must see the original input timing");
+}

@@ -60,9 +60,9 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
 pub struct Alignment {
     pub(crate) tracks: usize,
     pub(crate) auxes: usize,
-    // The independent-path solver needs the latency of each omitted strip, not a global wait.
+    // The independent-path solver needs omitted strip latencies and solved join clocks.
     // Shared by the stems and by the measurement and render passes; never made on the audio thread.
-    pub(crate) path: Option<std::sync::Arc<std::collections::HashMap<TrackId, usize>>>,
+    pub(crate) path: Option<std::sync::Arc<super::path_pdc::PathTiming>>,
 }
 
 impl Alignment {
@@ -70,7 +70,7 @@ impl Alignment {
     pub fn of(s: &Session, range: Range) -> Self {
         let mut render = RangeRender::new(s, None, range, 1024);
         render.next_block(s);
-        let path = render.eng.path_pdc.as_ref().filter(|_| render.eng.path_pdc_active).map(|p| std::sync::Arc::new(p.intrinsic_latencies()));
+        let path = render.eng.path_pdc.as_ref().filter(|_| render.eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
         Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency, path }
     }
 
@@ -84,7 +84,7 @@ impl Alignment {
             && t.mixer.inserts.iter().all(Option::is_none)
             && t.mixer.sends.iter().all(Option::is_none)
         {
-            measured.max(path.get(&t.id).copied().unwrap_or(0))
+            measured.max(path.tracks.get(&t.id).copied().unwrap_or(0))
         } else {
             measured
         }

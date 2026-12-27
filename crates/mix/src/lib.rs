@@ -1251,7 +1251,7 @@ impl MixEngine {
                 plan.set_latency(t.id, latency);
             }
         }
-        if !plan.propagate() {
+        if !plan.propagate(self.least.path.as_deref()) {
             return false;
         }
         let mut latency = plan.main;

@@ -210,6 +210,15 @@ struct Node {
     intrinsic: usize,
 }
 
+/// Measured offline timing, including the join clocks after common waits have been moved
+/// before the returns. This is not a set of audio routes: omitted sends remain omitted.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PathTiming {
+    pub(crate) tracks: HashMap<TrackId, usize>,
+    buses: HashMap<BusId, usize>,
+    main: usize,
+}
+
 /// A control-side prepared graph and its callback-owned histories. Not a serialized document.
 pub struct PreparedPathPdc {
     key: usize,
@@ -382,9 +391,13 @@ impl PreparedPathPdc {
     pub(crate) fn matches(&self, key: usize, rate: u32, block: usize) -> bool {
         self.key == key && self.rate == rate && self.block == block
     }
-    /// Snapshot the per-strip measured timing for an offline stem render.
-    pub(crate) fn intrinsic_latencies(&self) -> HashMap<TrackId, usize> {
-        self.nodes.iter().map(|n| (n.track, n.intrinsic)).collect()
+    /// Snapshot the solved timing of the full mix, before any stem drops sends or plugins.
+    pub(crate) fn timing(&self) -> PathTiming {
+        PathTiming {
+            tracks: self.nodes.iter().map(|n| (n.track, n.intrinsic)).collect(),
+            buses: self.buses.iter().map(|(&id, &i)| (id, self.arrivals[i])).collect(),
+            main: self.main,
+        }
     }
 
     pub(crate) fn set_latency(&mut self, id: TrackId, latency: usize) {
@@ -427,9 +440,19 @@ impl PreparedPathPdc {
     }
 
     /// Fixed-size propagation of measured insert latencies through the prepared graph.
-    pub(crate) fn propagate(&mut self) -> bool {
+    pub(crate) fn propagate(&mut self, least: Option<&PathTiming>) -> bool {
         self.bypassed = false;
         self.arrivals.fill(0);
+        // Seed the joins with the full mix's solved times. A remaining return starts
+        // no earlier than in the mix, even when the omitted tracks' sends no longer
+        // appear in the graph. Forward propagation can still move any join later
+        // if an active plugin now has a greater latency.
+        if let Some(least) = least {
+            self.arrivals[0] = least.main;
+            for (&id, &i) in &self.buses {
+                self.arrivals[i] = least.buses.get(&id).copied().unwrap_or(0);
+            }
+        }
         for n in &mut self.nodes {
             let start = n.input.map_or(0, |i| self.arrivals[i]);
             let Some(end) = start.checked_add(n.intrinsic) else { return false };
@@ -660,6 +683,37 @@ mod tests {
     use soundcraft_model::{ChannelFormat, Route, SendSlot, Session, TrackKind};
 
     #[test]
+    fn offline_join_timing_is_a_floor_not_a_limit() {
+        let mut s = Session::default();
+        let bus = s.add_bus("Return", ChannelFormat::Stereo);
+        let slow = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let fast = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        for track in [slow, fast] {
+            s.track_mut(track).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+        }
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let mut full = PreparedPathPdc::prepare(&s, 64).unwrap();
+        full.set_latency(slow, 240);
+        full.set_latency(aux, 240);
+        assert!(full.propagate(None) && full.solve(&s, 0, 0));
+        let timing = full.timing();
+        assert_eq!((full.bus(bus), full.main), (Some(240), 480));
+
+        s.track_mut(slow).unwrap().mixer.sends[0] = None;
+        let mut stem = PreparedPathPdc::prepare(&s, 64).unwrap();
+        stem.set_latency(slow, 240);
+        stem.set_latency(aux, 240);
+        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0));
+        assert_eq!((stem.bus(bus), stem.main), (Some(240), 480));
+        assert!(stem.edge(slow, 1).is_none(), "the absent send is not restored");
+
+        stem.set_latency(fast, 360);
+        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0));
+        assert_eq!((stem.bus(bus), stem.main), (Some(360), 600));
+    }
+
+    #[test]
     fn extra_return_history_respects_the_plan_budget_and_delay_limit() {
         let mut s = Session::default();
         let bus = s.add_bus("Return", ChannelFormat::Stereo);
@@ -686,9 +740,9 @@ mod tests {
             assert!(floats <= FLOAT_BUDGET);
             let late = s.tracks[2].id;
             plan.set_latency(late, 2047);
-            assert!(plan.propagate() && plan.solve(&s, 0, 0));
+            assert!(plan.propagate(None) && plan.solve(&s, 0, 0));
             plan.set_latency(late, 2048);
-            assert!(plan.propagate() && !plan.solve(&s, 0, 0));
+            assert!(plan.propagate(None) && !plan.solve(&s, 0, 0));
             retired = Some(plan);
             for t in &mut s.tracks[..2] {
                 t.mixer.output = Route::Main;
