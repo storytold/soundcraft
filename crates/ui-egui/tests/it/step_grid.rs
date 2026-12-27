@@ -1361,10 +1361,7 @@ fn has_kick_cell(h: &Harness<'_, SoundApp>, step: u32) -> bool {
 
 /// Types `length` into the cursor row's length field.
 fn set_length(h: &mut Harness<'_, SoundApp>, length: &str) {
-    h.get_by_role_and_label(Role::SpinButton, "Steps in the row").click();
-    h.run_steps(3);
-    h.event(egui::Event::Text(length.into()));
-    h.run_steps(2);
+    type_length(h, length);
     press(h, Key::Enter);
 }
 
@@ -1387,6 +1384,70 @@ fn a_row_given_a_length_shows_only_its_steps_and_repeats_them() {
     assert_eq!(focused_label(&h), Some(format!("{KICK}, step 3")), "End stops at the row's last step");
     press(&mut h, Key::Enter);
     assert_eq!(kick_starts(&h).len(), 16, "the key sets the step in every repeat");
+}
+
+fn has_snare_cell(h: &Harness<'_, SoundApp>, step: u32) -> bool {
+    h.query_by_role_and_label(Role::Cell, &format!("{SNARE}, step {step}")).is_some()
+}
+
+fn type_length(h: &mut Harness<'_, SoundApp>, length: &str) {
+    h.get_by_role_and_label(Role::SpinButton, "Steps in the row").click();
+    h.run_steps(3);
+    h.event(egui::Event::Text(length.into()));
+    h.run_steps(2);
+}
+
+#[test]
+fn a_length_typed_for_a_row_is_set_by_a_click_in_the_row_above() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::Cell, &format!("{SNARE}, step 1")).click();
+    h.run_steps(3);
+    type_length(&mut h, "3");
+    kick_cell(&mut h, 1);
+    assert!(has_snare_cell(&h, 3) && !has_snare_cell(&h, 4), "the snare has three steps");
+    assert!(has_kick_cell(&h, 16), "the kick keeps the clip's");
+}
+
+#[test]
+fn escape_gives_up_a_drag_of_the_length_field() {
+    let mut h = harness();
+    kick_cell(&mut h, 1);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Steps in the row").rect().center();
+    pointer(&mut h, from, Some(true));
+    for dx in [-40.0, -80.0] {
+        pointer(&mut h, from + vec2(dx, 0.0), None);
+    }
+    press(&mut h, Key::Escape);
+    pointer(&mut h, from + vec2(-80.0, 0.0), Some(false));
+    assert!(has_kick_cell(&h, 16));
+    assert_eq!(kick_starts(&h), [0]);
+}
+
+#[test]
+fn a_length_typed_before_another_session_opens_is_not_set_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beat.scraft");
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    kick_cell(&mut h, 1);
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    type_length(&mut h, "3");
+    h.state_mut().run("session.open", json!({"path": path})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    press(&mut h, Key::Enter);
+    assert!(has_kick_cell(&h, 16));
+}
+
+#[test]
+fn the_step_size_menu_takes_the_keyboard_and_gives_it_back() {
+    let mut h = three_step_kick();
+    h.get_by_role_and_label(Role::Button, "1/16 step size").focus();
+    h.run_steps(3);
+    press(&mut h, Key::Enter);
+    assert!(h.get_by_role_and_label(Role::RadioButton, "1/4").is_focused(), "the first item");
+    press(&mut h, Key::Escape);
+    assert!(h.query_by_role_and_label(Role::RadioButton, "1/4").is_none(), "Escape closes it");
+    assert!(h.get_by_role_and_label(Role::Button, "1/16 step size").is_focused());
 }
 
 #[test]

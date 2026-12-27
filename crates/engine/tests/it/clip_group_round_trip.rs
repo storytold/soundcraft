@@ -91,8 +91,10 @@ fn a_clip_group_brings_the_step_rows_along() {
     e.execute("midi.step_row", &json!({"clip": keys.0, "pitch": 36, "length": 3})).unwrap();
     export(&mut e, &path, &[keys]);
     let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    // No such key on a keyboard.
-    file["beside"][keys.0.to_string()]["step_rows"]["200.length"] = json!(3.0);
+    // No such key on a keyboard, and one written another way.
+    for setting in ["200.length", "036.length"] {
+        file["beside"][keys.0.to_string()]["step_rows"][setting] = json!(3.0);
+    }
     std::fs::write(&path, file.to_string()).unwrap();
 
     let mut n = Engine::default();

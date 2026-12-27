@@ -716,6 +716,9 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         }
                         part.id = s.new_clip_id();
                         cb.give_effects(s, std::slice::from_ref(source), &[part.id]);
+                        if range.start > pos {
+                            crate::clip_effects::drop_step_rows(s, part.id);
+                        }
                         // Only locked clips can play here, and the new clip lies over them: there is nothing to clear.
                         if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut()) {
                             pl.clips.push(part);

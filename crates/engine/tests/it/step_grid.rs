@@ -1315,6 +1315,46 @@ fn a_clip_too_short_for_a_sixteenth_still_reads_its_rows() {
     row(&mut e, clip, json!({"step_size": "1/32", "length": 1}));
     set(&mut e, clip, 36, 0, true);
     assert_eq!(cells(&read_row(&mut e, clip, 36)), [0]);
+    e.execute("midi.step_randomize", &json!({"clip": clip, "pitches": [36], "density": 0})).unwrap();
+    assert_eq!(cells(&read_row(&mut e, clip, 36)), Vec::<i64>::new());
+}
+
+#[test]
+fn steps_that_a_trimmed_end_hides_are_not_turned_on() {
+    let (mut e, clip) = fixture();
+    row(&mut e, clip, json!({"length": 12}));
+    set(&mut e, clip, 36, 10, true);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    assert!(e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": 9, "on": true})).is_err());
+    e.execute("midi.step_randomize", &json!({"clip": clip, "pitches": [36], "density": 100})).unwrap();
+    trim(&mut e, clip, "end", CLIP_LEN);
+    let expected: Vec<i64> = (0..8).chain([10]).map(|s| s * S).collect();
+    assert_eq!(starts(&mut e, clip, 36), expected);
+}
+
+#[test]
+fn a_length_for_an_ordinary_row_leaves_what_a_trimmed_end_hides() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    set(&mut e, clip, 36, 13, true);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    row(&mut e, clip, json!({"length": 3}));
+    trim(&mut e, clip, "end", CLIP_LEN);
+    assert_eq!(starts(&mut e, clip, 36), [0, 3 * S, 6 * S, 13 * S]);
+}
+
+#[test]
+fn a_piece_that_a_merging_paste_puts_after_a_muted_clip_has_ordinary_rows() {
+    let (mut e, clip) = three_step_row();
+    let track = e.session().tracks.iter().find(|t| !t.clips().is_empty()).unwrap().id.0;
+    e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+    e.execute("edit.copy", &json!({})).unwrap();
+    let muted = e.execute("midi.new_clip", &json!({"track": track, "start": 2 * CLIP_LEN, "length": CLIP_LEN / 2})).unwrap()["clip"].as_u64();
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(muted.unwrap())).unwrap().muted = true;
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [track], "at": 2 * CLIP_LEN})).unwrap();
+    let (piece, start) = *clip_ids(&e).last().unwrap();
+    assert_eq!(start, 2 * CLIP_LEN + CLIP_LEN / 2, "{:?}", clip_ids(&e));
+    assert!(read_row(&mut e, piece, 36)["length"].is_null());
 }
 
 #[test]

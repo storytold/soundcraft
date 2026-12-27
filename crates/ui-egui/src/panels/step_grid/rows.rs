@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::localization::{error_text, text};
 use crate::panels::midi_editor::announce;
 use crate::theme::regular;
-use egui::{Id, Rect, Role, Ui, WidgetInfo};
+use egui::{PopupCloseBehavior, Rect, Role, Ui, WidgetInfo};
 use serde_json::{Value, json};
 
 const SIZES: [&str; 7] = ["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32", "1/32T"];
@@ -30,30 +30,35 @@ fn longest(steps: i64, size: &str) -> i64 {
 
 /// The controls of the row the keyboard cursor is in; `steps` is the clip's length in sixteenths and `set_up` whether
 /// the row has a length of its own. Returns what to change it to, and whether one of them just took the focus.
-pub(super) fn controls(ui: &mut Ui, rect: Rect, clip: u64, pitch: u8, row: &Setup, steps: i64, set_up: bool) -> (Option<Value>, bool) {
+pub(super) fn controls(
+    app: &SoundApp,
+    ui: &mut Ui,
+    rect: Rect,
+    clip: u64,
+    pitch: u8,
+    row: &Setup,
+    steps: i64,
+    set_up: bool,
+) -> (Option<Value>, bool) {
     let mut change = None;
-    let builder = egui::UiBuilder::new().id_salt(("step_row", clip, pitch)).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center));
+    let scope = ("step_row", app.doc_epoch, clip, pitch);
+    let builder = egui::UiBuilder::new().id_salt(scope).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center));
     let mut ui = ui.new_child(builder);
     ui.spacing_mut().item_spacing.x = 3.0;
     ui.spacing_mut().button_padding.x = 4.0;
     ui.style_mut().override_font_id = Some(regular(11.0));
 
     // A drag shows its value but sets the row once, when it ends: on the way to 16 a pass through 3 would lose steps.
-    let pending = Id::unique("step_row_length").with((clip, pitch));
-    let mut length = ui.data(|d| d.get_temp::<i64>(pending)).unwrap_or(row.length);
     let range = 1..=longest(steps, &row.size).max(row.length);
-    let field = ui.add(egui::DragValue::new(&mut length).range(range).speed(0.1).update_while_editing(false));
+    let (field, length) = super::tools::settled_field(&mut ui, scope, row.length, |field| field.range(range).speed(0.1));
     let field = field.accessible_name(text("Steps in the row")).on_hover_text(text("Steps the row plays before it starts over"));
-    if field.dragged() {
-        ui.data_mut(|d| d.insert_temp(pending, length));
-    } else {
-        ui.data_mut(|d| d.remove::<i64>(pending));
-        if (field.drag_stopped() || field.changed()) && length != row.length {
-            change = Some(json!({"length": length}));
-        }
+    if let Some(length) = length {
+        change = Some(json!({"length": length}));
     }
 
-    let size = ui.menu_button(&row.size, |ui| {
+    let size = ui.button(&row.size);
+    let give_back = !crate::framework::dialog_open(app, ui.ctx());
+    crate::widgets::button_menu(&size, give_back, PopupCloseBehavior::CloseOnClick, |ui| {
         for size in SIZES {
             if ui.radio(row.size == size, size).clicked() && row.size != size {
                 change = Some(json!({"step_size": size}));
@@ -64,8 +69,9 @@ pub(super) fn controls(ui: &mut Ui, rect: Rect, clip: u64, pitch: u8, row: &Setu
             change = Some(json!({"reset": true}));
         }
     });
-    size.response.widget_info(|| WidgetInfo::labeled(Role::Button, true, crate::localized_format!("{size} step size", size = row.size)));
-    let focused = field.gained_focus() || size.response.gained_focus();
+    size.widget_info(|| WidgetInfo::labeled(Role::Button, true, crate::localized_format!("{size} step size", size = row.size)));
+    super::tools::describe_menu(&size);
+    let focused = field.gained_focus() || size.gained_focus();
     (change, focused)
 }
 

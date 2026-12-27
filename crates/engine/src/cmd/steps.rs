@@ -77,6 +77,8 @@ struct Layout {
     span: i64,
     /// Where the notes of the steps end: the clip's end, or past it for a row whose notes a shorter end hides.
     reach: i64,
+    /// How many of the steps the clip shows: all but those a shorter end hides.
+    visible: i64,
     /// The clip's swing in percent.
     percent: i64,
     /// Ticks a step on an off-beat sixteenth starts late: `percent` of the most, or 0 in a grid too fine for it.
@@ -309,7 +311,19 @@ fn layout_of(e: &Engine, cmd: &str, id: ClipId, len: i64) -> Result<Layout> {
     let percent = s.edit.values.get(&step_swing_key(id)).map_or(0, |v| (*v as i64).clamp(0, 100));
     // Only steps that the swung sixteenths fit: not triplets, nor steps finer than a thirty-second.
     let swing = if len % SHORTEST_SWUNG == 0 { swing_ticks(percent) } else { 0 };
-    Ok(Layout { label: step_label(len).unwrap_or_default(), len, steps, origin, bar_step, span, reach: span, percent, swing, row: None })
+    Ok(Layout {
+        label: step_label(len).unwrap_or_default(),
+        len,
+        steps,
+        origin,
+        bar_step,
+        span,
+        reach: span,
+        visible: steps,
+        percent,
+        swing,
+        row: None,
+    })
 }
 
 /// Ticks of a step width such as `1/16` or, a triplet, `1/8T`.
@@ -364,7 +378,7 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
         .and_then(Value::as_i64)
         .filter(|v| (0..count).contains(v))
         .ok_or_else(|| bad(CMD, format!("`step` must be 0..{} for this clip and grid", count - 1)))?;
-    if l.row.is_some_and(|n| step.saturating_sub(l.bar_step).rem_euclid(n) >= l.steps) {
+    if l.row.is_some_and(|n| step.saturating_sub(l.bar_step).rem_euclid(n) >= l.visible) {
         return Err(bad(CMD, "the clip ends before this step of the row plays"));
     }
     let on = p.get("on").and_then(Value::as_bool).ok_or_else(|| bad(CMD, "`on` (bool) required"))?;
@@ -413,9 +427,11 @@ fn step_randomize(e: &mut Engine, p: &Value) -> Result<Value> {
     /// The softest velocity it gives: below it a hit is easily lost in a mix.
     const SOFTEST: f64 = 50.0;
     let id = clip_id(p, CMD)?;
-    let l = layout(e, CMD, p, id)?;
     let mut pitches: Vec<u8> = match p.get("pitches") {
-        None | Some(Value::Null) => seq_ref(e, id, CMD)?.notes.iter().filter(|n| l.step_at(n.start).is_some()).map(|n| n.pitch).collect(),
+        None | Some(Value::Null) => {
+            let l = layout(e, CMD, p, id)?;
+            seq_ref(e, id, CMD)?.notes.iter().filter(|n| l.step_at(n.start).is_some()).map(|n| n.pitch).collect()
+        }
         Some(v) => {
             v.as_array().and_then(|a| a.iter().map(midi_byte).collect()).ok_or_else(|| bad(CMD, "`pitches` must be a list of pitches 0..127"))?
         }
@@ -445,7 +461,7 @@ fn step_randomize(e: &mut Engine, p: &Value) -> Result<Value> {
         let mut sum = Counts::default();
         for (pitch, l) in rows {
             // Both values are drawn for every step, so `velocity` does not change which steps come on.
-            let mut cells: Vec<i64> = (0..l.row.map_or(l.steps, |n| n.min(l.steps))).map(|s| l.cell(s)).collect();
+            let mut cells: Vec<i64> = (0..l.row.map_or(l.steps, |n| n.min(l.visible))).map(|s| l.cell(s)).collect();
             cells.sort_unstable();
             let drawn: HashMap<i64, Change> = cells
                 .into_iter()
@@ -573,11 +589,13 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(l) => l,
         None => layout_of(e, CMD, id, SIXTEENTH).or_else(|_| layout_of(e, CMD, id, width))?,
     };
-    // How many of the old steps the clip shows.
-    let visible = old.steps;
+    let visible = old.visible;
     let seq = &seq_ref(e, id, CMD)?.notes;
-    old.reach_hidden(seq.iter(), pitch);
-    new.reach_hidden(seq.iter(), pitch);
+    // What the clip's end hides of an ordinary row is no repeat of the pattern: it stays as it is.
+    if existing {
+        old.reach_hidden(seq.iter(), pitch);
+        new.reach_hidden(seq.iter(), pitch);
+    }
     new.row = Some(length);
     // In a row every note that sounds belongs to a step. In an ordinary row only one that starts on a step is taken up.
     let step_of = |n: &Note| if existing { old.step_at(n.start) } else { old.on_step(n) };

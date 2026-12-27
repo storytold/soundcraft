@@ -244,6 +244,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
         None => rows::Setup { length: g.steps, size: "1/16".into() },
     };
     let mut row_change: Option<(u8, Value)> = None;
+    // A click below moves the cursor. The controls and the lane stay on this row until the next frame: a length typed for
+    // it is entered now, and the page shown is still its own.
+    let shown_row = cursor.pitch;
     // The editor can be narrower than the grid: the header and the rows scroll sideways together.
     egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
         // Step numbers stay put while the rows scroll. The playing step is bold and carries a triangle in the playhead colour.
@@ -276,7 +279,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                 let name = row_name(pitch);
                 ui.painter().text(pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0), Align2::RIGHT_CENTER, &name, regular(12.0), t.text);
                 let setup = Rect::from_min_size(pos2(area.min.x + MARGIN + NAME_WIDTH, y), vec2(SETUP_WIDTH - 8.0, CELL));
-                if pitch == cursor.pitch {
+                if pitch == shown_row {
                     setup_at = Some((pitch, setup));
                 } else {
                     // The other rows say how they are set up; a click brings the controls there.
@@ -359,9 +362,10 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             }
             // After the cells, so Tab goes from the step to its row's controls.
             if let Some((pitch, rect)) = setup_at {
-                let (change, focused) = rows::controls(ui, rect, clip.0, pitch, &setup_of(pitch), g.steps, g.own.contains_key(&pitch));
+                let (change, focused) = rows::controls(app, ui, rect, clip.0, pitch, &setup_of(pitch), g.steps, g.own.contains_key(&pitch));
                 row_change = change.map(|p| (pitch, p));
                 if focused {
+                    ui.scroll_to_rect(rect, None);
                     reveal = Some(rect.with_min_x(area.min.x));
                 }
             }
@@ -376,11 +380,11 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
         }
         // In the same sideways scroll as the grid, so its bars stay under their columns.
-        let own = g.own.contains_key(&cursor.pitch);
-        let cells = g.cells(cursor.pitch);
+        let own = g.own.contains_key(&shown_row);
+        let cells = g.cells(shown_row);
         let lane = Lane {
             clip: clip.0,
-            pitch: cursor.pitch,
+            pitch: shown_row,
             own,
             first_step,
             count: count.min(cells - first_step).max(1),
@@ -493,9 +497,9 @@ struct Lane<'a> {
 pub(crate) const VELOCITY_GESTURE: &str = "step_velocity";
 
 /// Which lane a drag started on: clip, row, page, and the grid's mapping of notes to steps (where step 0 starts, how many
-/// steps there are). A change of any of them ends the drag's memory, so a meter or tempo edit, or a move of the clip, that
+/// steps there are, whether they are the row's own). A change of any of them ends the drag's memory, so a meter or tempo edit, or a move of the clip, that
 /// puts other notes in the columns does not leave the drag writing the notes of the old ones.
-type Gesture = (u64, u8, i64, i64, i64);
+type Gesture = (u64, u8, i64, i64, i64, bool);
 
 /// What a lane drag keeps between frames.
 #[derive(Clone, Default)]
@@ -610,7 +614,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     let last_key = Id::unique("step_grid_lane_last");
     let at = |i: i64| l.first_step + i;
     let mut shown: HashMap<i64, u8> = (0..l.count).filter_map(|i| Some((at(i), *on.get(&(l.pitch, at(i)))?))).collect();
-    let gesture = (l.clip, l.pitch, l.first_step, l.origin, l.steps);
+    let gesture = (l.clip, l.pitch, l.first_step, l.origin, l.steps, l.own);
     // egui presses a widget with any button. The release frame still carries the drag's last position.
     let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
     // A press here is a drag at once: before egui has told a drag from a click, a release that also moved the
