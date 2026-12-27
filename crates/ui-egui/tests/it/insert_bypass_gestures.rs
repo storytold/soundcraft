@@ -504,6 +504,23 @@ fn cmd_ctrl_click_on_macos_makes_a_plugin_inactive_and_active_again() {
     assert!(h.state().ui.plugin_windows.is_empty(), "and not the plugin");
     h.key_press(Key::Escape);
     h.run_steps(3);
+    // So does a plain click on the dot's edge, which is past the slot's.
+    press(&mut h, pos, CMD_CTRL);
+    h.run_steps(1);
+    queue(&mut h, Event::ModifiersChanged(Modifiers::NONE));
+    release(&mut h, egui::pos2(pos.x, 1.0), Modifiers::NONE);
+    h.run_steps(3);
+    let (dot, slot) = (h.get_by_label("Replace Insert B for One").rect(), h.get_by_label("Insert B for One").rect());
+    let edge = egui::pos2((dot.min.x + slot.min.x) / 2.0, pos.y);
+    assert!(dot.contains(edge) && !slot.contains(edge), "{dot:?} against {slot:?}");
+    press(&mut h, edge, Modifiers::NONE);
+    h.run_steps(1);
+    release(&mut h, edge, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(active(&h), [true; 3]);
+    assert!(egui::Popup::is_any_open(&h.ctx), "the plugin list");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
     // Cmd-click alone still bypasses.
     click(&mut h, "Insert A for One", CMD);
     assert_eq!((active(&h), states(&h, 0)[0]), ([true; 3], Some(true)));

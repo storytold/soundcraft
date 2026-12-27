@@ -241,7 +241,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             && r.contains(at)
         {
             ui.data_mut(|d| d.insert_temp(inactive_press, (id, slot)));
-        } else if r.contains(at) {
+        } else if r.contains(at) || dot.as_ref().is_some_and(|d| d.rect.contains(at)) {
+            // The dot reaches a little past the slot.
             ui.data_mut(|d| d.remove::<(TrackId, usize)>(inactive_press));
         }
     }
