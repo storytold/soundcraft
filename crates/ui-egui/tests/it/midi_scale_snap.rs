@@ -1,5 +1,5 @@
 use egui::accesskit::{Role, Toggled};
-use egui::{Event, Id, Key, Modifiers, Pos2, Rect, pos2, vec2};
+use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -65,6 +65,34 @@ fn the_toggle_turns_snapping_on_from_the_keyboard() {
     h.run();
     assert!(midi_editor_scale_snap(h.state().engine.session()));
     assert_eq!(h.get_by_label("Snap to Scale").accesskit_node().toggled(), Some(Toggled::True));
+}
+
+/// The toggle switched with the mouse leaves the keyboard to the roll, also when it had the focus
+/// before the click; switched with Enter it keeps the focus.
+#[test]
+fn the_toggle_clicked_with_the_mouse_leaves_the_arrows_to_the_roll() {
+    for focused in [false, true] {
+        let mut h = harness(Some("C"));
+        let toggle = h.get_by_label("Snap to Scale");
+        let at = toggle.rect().center();
+        if focused {
+            toggle.focus();
+            h.run();
+            h.key_press(Key::Enter);
+            h.run();
+            assert!(h.get_by_label("Snap to Scale").is_focused(), "Enter leaves the focus on the toggle");
+        }
+        let before = midi_editor_scale_snap(h.state().engine.session());
+        h.event(Event::PointerMoved(at));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(2);
+        }
+        assert_ne!(midi_editor_scale_snap(h.state().engine.session()), before, "the click switches snapping");
+        let (before, after) = select_and_press_up(&mut h);
+        assert_ne!(after, before, "Up reaches the roll (toggle focused before the click: {focused})");
+    }
 }
 
 #[test]

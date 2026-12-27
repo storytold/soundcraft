@@ -1480,6 +1480,10 @@ fn snap_toggle(app: &mut SoundApp, ui: &mut Ui, enabled: bool) -> f32 {
     let resp = ui
         .add_enabled(enabled, |ui: &mut Ui| text_toggle(ui, size, name, on, t.mode_on, name))
         .on_disabled_hover_text(crate::localization::text("Choose a scale, or add a session key, to snap to it"));
+    // As with the pickers, the mouse leaves the keyboard to the roll; Enter keeps it on the toggle.
+    if resp.clicked_by(PointerButton::Primary) {
+        resp.surrender_focus();
+    }
     if resp.clicked()
         && let Err(e) = app.run("midi.scale_snap", json!({"on": !on}))
     {
