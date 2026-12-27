@@ -280,7 +280,7 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let mut clips = Vec::new();
         for mut c in midi {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
             clips.push(c);
         }
         let n = clips.len();

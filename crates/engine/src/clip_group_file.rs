@@ -4,6 +4,7 @@
 //! The file is JSON: clips per lane with starts relative to the group, plus the audio they play
 //! as 32-bit float WAVs in a `<name> Audio/` folder next to it.
 
+use crate::clip_effects::{ClipEffects, step_row_prefix, step_swing_key};
 use crate::{Engine, EngineError, Result};
 use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,12 @@ struct Beside {
     effects: BTreeMap<String, f64>,
     #[serde(default)]
     effects_bypassed: bool,
+    /// The Step Sequencer's swing, in percent.
+    #[serde(default)]
+    step_swing: Option<f64>,
+    /// The Step Sequencer's rows with their own length and step width, as `<pitch>.<setting>`.
+    #[serde(default)]
+    step_rows: BTreeMap<String, f64>,
     /// The performance that Restore Performance goes back to.
     #[serde(default)]
     performance: Option<soundcraft_midi::Sequence>,
@@ -90,6 +97,8 @@ impl Beside {
         Beside {
             effects: effects.collect(),
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            step_swing: s.edit.values.get(&step_swing_key(c.id)).copied(),
+            step_rows: ClipEffects::of(s, c.id).step_rows.into_iter().collect(),
             performance: s.midi_originals.get(&c.id.0).cloned(),
             ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
         }
@@ -110,6 +119,15 @@ impl Beside {
         if self.effects_bypassed {
             s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
         }
+        if let Some(swing) = self.step_swing.filter(|v| (0.0..=100.0).contains(v)) {
+            s.edit.values.insert(step_swing_key(clip), swing);
+        }
+        // Only names of row settings; their values are checked where the rows are read.
+        let of_a_row = |setting: &str| {
+            setting.split_once('.').is_some_and(|(pitch, name)| pitch.parse().is_ok_and(|p: u8| p < 128) && matches!(name, "length" | "size"))
+        };
+        let rows = self.step_rows.into_iter().filter(|(setting, _)| of_a_row(setting));
+        s.edit.values.extend(rows.map(|(setting, value)| (format!("{}{setting}", step_row_prefix(clip)), value)));
         if let Some(sequence) = self.performance {
             // From a file, so it gets the same bounds as the notes of a clip.
             let mut held = Clip { content: ClipContent::Midi { sequence }, ..c.clone() };

@@ -1166,6 +1166,39 @@ fn an_open_step_menu_keeps_its_row_when_that_row_goes() {
     assert_eq!(notes(&h).iter().filter(|n| n.0 == 42).map(|n| n.1).collect::<Vec<_>>(), [0, 960, 1920, 2880]);
 }
 
+/// Hidden while open, by another view or by closing the editor, a menu opens again on the row the cursor is in by then.
+#[test]
+fn a_step_menu_hidden_while_open_does_not_come_back_on_its_old_row() {
+    for (command, hidden, shown) in [
+        ("midi.editor_view", json!({"view": "piano_roll"}), json!({"view": "step_grid"})),
+        ("window.midi_editor", json!({"value": false}), json!({"value": true})),
+    ] {
+        let mut h = harness();
+        let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+        let high_tom = |h: &mut Harness<'_, SoundApp>, on: bool| {
+            h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 50, "step": 0, "on": on})).unwrap();
+        };
+        high_tom(&mut h, true);
+        h.run_steps(3);
+        for _ in 0..8 {
+            press(&mut h, Key::ArrowDown);
+        }
+        assert!(focused_label(&h).is_some_and(|l| l.ends_with("(D2), step 1")), "{:?}", focused_label(&h));
+        click_button(&mut h, "Fill");
+        assert_eq!(expanded(&h, "Fill"), Some(true), "{command}");
+        h.state_mut().run(command, hidden).unwrap();
+        h.step();
+        assert!(h.query_by_role_and_label(Role::Button, "Fill").is_none(), "{command} hides the menu");
+        high_tom(&mut h, false);
+        h.state_mut().run(command, shown).unwrap();
+        h.step();
+        assert_eq!(expanded(&h, "Fill"), Some(false), "{command}");
+        click_button(&mut h, "Fill");
+        click_button(&mut h, "Every 4th step");
+        assert!(!notes(&h).is_empty() && notes(&h).iter().all(|n| n.0 != 50), "{command}: {:?}", notes(&h));
+    }
+}
+
 #[test]
 fn randomize_works_on_every_row_shown_and_gives_a_new_pattern_each_time() {
     let mut h = harness();
@@ -1270,6 +1303,28 @@ fn a_swing_typed_for_one_clip_is_not_set_in_the_next() {
     h.state_mut().run("edit.select", json!({"clips": [next]})).unwrap();
     press(&mut h, Key::Enter);
     let grid = h.state_mut().run("midi.step_grid", json!({"clip": next})).unwrap();
+    assert_eq!(grid["swing"], 0);
+}
+
+/// The session opened next can have a clip of the same id.
+#[test]
+fn a_swing_typed_before_another_session_opens_is_not_set_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beat.scraft");
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    h.get_by_role_and_label(Role::SpinButton, "Swing").click();
+    h.run_steps(3);
+    for digit in ["6", "0"] {
+        h.event(egui::Event::Text(digit.into()));
+        h.run_steps(2);
+    }
+    h.state_mut().run("session.open", json!({"path": path})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    press(&mut h, Key::Enter);
+    assert!(h.query_by_role_and_label(Role::SpinButton, "Swing").is_some(), "the clip is shown");
+    let grid = h.state_mut().run("midi.step_grid", json!({"clip": clip.0})).unwrap();
     assert_eq!(grid["swing"], 0);
 }
 
