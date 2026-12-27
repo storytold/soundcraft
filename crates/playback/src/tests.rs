@@ -7036,3 +7036,83 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     let last = last.lock().unwrap();
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
 }
+
+/// A stopped audio thread on `outputs`, a tone held in the preview ring for it: left 0.5, right 0.25.
+fn previewing(outputs: &[(&str, u16, soundcraft_model::ChannelFormat)]) -> (Arc<Shared>, AudioState, Sender<Cmd>, soundcraft_model::Session) {
+    let mut s = soundcraft_model::Session::default();
+    s.outputs = outputs
+        .iter()
+        .map(|(name, first_channel, format)| soundcraft_model::OutputPath { name: (*name).into(), first_channel: *first_channel, format: *format })
+        .collect();
+    let shared = Shared::new();
+    let (tx, rx) = channel();
+    let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    (shared, st, tx, s)
+}
+
+/// What each of a 4-channel device's channels played of the last of `frames` frames.
+fn heard_on_four(audio: &mut AudioState, frames: usize) -> [f32; 4] {
+    let mut out = vec![0.0; 4 * frames];
+    audio.fill(&mut out, 4);
+    let last = out.as_chunks::<4>().0.last().copied().unwrap_or_default();
+    last
+}
+
+#[test]
+fn a_preview_plays_where_the_main_path_is_after_it_moved() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (_, mut audio, _, _) = previewing(&[("Main", 2, Stereo)]);
+    let heard = heard_on_four(&mut audio, 64);
+    assert_eq!(heard, [0.0, 0.0, 0.5, 0.25], "on channels 3-4 with the main mix, not 1-2");
+}
+
+#[test]
+fn a_preview_plays_on_the_audition_path_and_the_main_path_where_it_does_not_fit() {
+    use soundcraft_model::ChannelFormat::{Mono, Stereo};
+    let paths = [("Out 1-2", 0, Stereo), ("Phones", 2, Stereo), ("Talk", 3, Mono), ("Far", 6, Stereo)];
+    for (named, expected) in [("phones", [0.0, 0.0, 0.5, 0.25]), ("Talk", [0.0, 0.0, 0.0, 0.375]), ("Far", [0.5, 0.25, 0.0, 0.0])] {
+        let (shared, _, _, mut s) = previewing(&paths);
+        s.edit.flags.insert(format!("{}={named}", soundcraft_mix::AUDITION_PATH_KEY));
+        let (tx, rx) = channel();
+        drop(tx);
+        let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        assert_eq!(heard_on_four(&mut audio, 64), expected, "{named}");
+    }
+}
+
+#[test]
+fn a_preview_on_the_main_path_follows_the_master_fader_and_one_elsewhere_does_not() {
+    use soundcraft_model::{ChannelFormat::Stereo, TrackKind};
+    let (shared, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    let master = s.add_track(TrackKind::Master, Stereo, None);
+    s.track_mut(master).unwrap().mixer.volume_db = -6.0;
+    publish(&mut side, &tx, s.clone());
+    let [l, ..] = heard_on_four(&mut audio, 4096);
+    let half = soundcraft_dsp::db_to_gain(-6.0) * 0.5;
+    assert!((l - half).abs() < 1e-3, "{l}: the master fader sets its level");
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    publish(&mut side, &tx, s);
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let heard = heard_on_four(&mut audio, 4096);
+    assert!((heard[2] - 0.5).abs() < 1e-3 && heard[0] == 0.0, "{heard:?}: no master fader on another path");
+}
+
+#[test]
+fn a_preview_stays_where_it_began_and_the_next_one_takes_the_new_path() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (shared, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.5, 0.25, 0.0, 0.0]);
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    publish(&mut side, &tx, s);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.5, 0.25, 0.0, 0.0], "no jump while it plays");
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let mut out = vec![0.0; 4 * 1024];
+    audio.fill(&mut out, 4);
+    let frames = out.as_chunks::<4>().0;
+    assert!(frames[0][0] > 0.4 && frames[0][2] == 0.5, "{:?}: the last dies away where it played, the next starts on its path", frames[0]);
+    assert!(frames.windows(2).all(|w| (w[0][0] - w[1][0]).abs() < 0.05), "no click on the old channels");
+    assert_eq!(frames[1023], [0.0, 0.0, 0.5, 0.25]);
+}

@@ -8,12 +8,16 @@
 //!
 //! The level is the callback's to follow, so a change is heard at once. A looped file starts over
 //! in the same ring: the worker decides that only when the end is about to be heard.
+//!
+//! The callback puts the two sides where the session's Audition Path is ([`PreviewTarget`]). A
+//! preview stays where it began: a new path is taken by the next one, so nothing jumps between
+//! speakers while it plays.
 
 use soundcraft_dsp::offline::StreamResampler;
-use soundcraft_mix::itu_stereo_fold;
+use soundcraft_mix::{PreviewTarget, itu_stereo_fold};
 use soundcraft_model::ChannelFormat;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Frames the ring holds: over a second at any usual rate, so a slow disk is bridged.
@@ -62,6 +66,8 @@ pub(crate) struct PreviewRing {
     read: AtomicUsize,
     /// Nothing before this place is heard any more.
     cut: AtomicUsize,
+    /// Counts the previews begun, for the callback to see where one begins.
+    begun: AtomicU64,
     /// The level, as an `f32`.
     gain: AtomicU32,
     looped: AtomicBool,
@@ -86,6 +92,7 @@ impl PreviewRing {
             write: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
             cut: AtomicUsize::new(0),
+            begun: AtomicU64::new(0),
             gain: AtomicU32::new(1.0f32.to_bits()),
             looped: AtomicBool::new(false),
             workers: AtomicUsize::new(0),
@@ -108,6 +115,9 @@ impl PreviewRing {
     fn begin(&self, rate: u32, at: f64) -> u64 {
         let mut c = self.control();
         let start = self.write.load(Ordering::Relaxed);
+        // Counted before the cut moves: a callback that sees the cut sees the count, and puts
+        // nothing of this preview anywhere but where it is to play.
+        self.begun.fetch_add(1, Ordering::Release);
         self.cut.store(start, Ordering::Release);
         *c = Control { turn: c.turn.wrapping_add(1), running: true, starts: VecDeque::from([(start, at)]), rate, ..Control::default() };
         c.turn
@@ -159,6 +169,13 @@ impl PreviewRing {
         }
         self.write.store(write.wrapping_add(n), Ordering::Release);
         Some(n)
+    }
+
+    /// Begins a preview of `sides` as they are, as a worker would write them.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, sides: &[Vec<f32>; 2]) {
+        let turn = self.begin(48_000, 0.0);
+        self.push(turn, sides, 0);
     }
 
     /// Ends the preview under way because the output that plays it is gone, for reason `why`.
@@ -231,6 +248,20 @@ fn before(at: usize, place: usize) -> bool {
     crate::audition::before(at, place)
 }
 
+/// Where the callback would put a preview that begins now, and the level the master faders give
+/// the main path, both from the session it plays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Aim {
+    pub(crate) target: PreviewTarget,
+    pub(crate) main_gain: f32,
+}
+
+impl Aim {
+    /// Device channels 1 and 2 at the level the preview asks for.
+    #[cfg(test)]
+    pub(crate) const FRONT: Aim = Aim { target: PreviewTarget::FRONT, main_gain: 1.0 };
+}
+
 /// The callback's side of the ring.
 pub(crate) struct PreviewOut {
     /// The last frame played.
@@ -239,27 +270,45 @@ pub(crate) struct PreviewOut {
     tail: [f32; 2],
     /// The level reached: it glides to the one asked for.
     gain: f32,
+    /// Where the preview under way plays, taken when it began.
+    target: PreviewTarget,
+    /// Where what dies away of the last one plays.
+    tail_target: PreviewTarget,
+    /// The preview count ([`PreviewRing::begun`]) `target` was taken for.
+    seen: u64,
 }
 
 impl Default for PreviewOut {
     fn default() -> Self {
-        PreviewOut { last: [0.0; 2], tail: [0.0; 2], gain: 1.0 }
+        PreviewOut { last: [0.0; 2], tail: [0.0; 2], gain: 1.0, target: PreviewTarget::FRONT, tail_target: PreviewTarget::FRONT, seen: 0 }
     }
 }
 
 impl PreviewOut {
-    /// Audio thread: adds the preview to a rendered device buffer. Leaves it alone when there is none.
-    pub(crate) fn mix(&mut self, ring: &PreviewRing, out: &mut [f32], channels: usize) {
+    /// Audio thread: adds the preview to a rendered device buffer, where `aim` says when it begins
+    /// in this buffer, else where it began. Leaves the buffer alone when there is none.
+    pub(crate) fn mix(&mut self, ring: &PreviewRing, out: &mut [f32], channels: usize, aim: Aim) {
         let mut read = ring.read.load(Ordering::Relaxed);
         // The cut before the end: the end read after it is never behind it.
         let cut = ring.cut.load(Ordering::Acquire);
         let end = ring.write.load(Ordering::Acquire);
+        // The count after the cut: one that moved with it is never missed.
+        let begun = ring.begun.load(Ordering::Acquire);
         // (also where all that was written had been played: the last frame still sounds then)
         if !before(cut, read) {
             read = cut;
             self.release();
         }
-        let gain = f32::from_bits(ring.gain.load(Ordering::Relaxed));
+        let fresh = begun != self.seen;
+        if fresh {
+            self.seen = begun;
+            self.target = aim.target;
+        }
+        let gain = f32::from_bits(ring.gain.load(Ordering::Relaxed)) * if self.target.main { aim.main_gain } else { 1.0 };
+        if fresh {
+            // A new preview starts at its own level, wherever the last one was.
+            self.gain = gain;
+        }
         if read == end && self.last == [0.0; 2] && self.tail == [0.0; 2] {
             self.gain = gain;
             ring.read.store(read, Ordering::Release);
@@ -279,27 +328,41 @@ impl PreviewOut {
                 sample = sample.map(|x| audible(x * self.gain));
                 self.last = sample;
             }
-            for (s, tail) in sample.iter_mut().zip(&mut self.tail) {
+            for tail in &mut self.tail {
                 *tail = if tail.abs() < 1e-5 { 0.0 } else { *tail * FADE };
-                *s += *tail;
             }
-            match frame {
-                [mono] => *mono = (*mono + 0.5 * (sample[0] + sample[1])).clamp(-1.0, 1.0),
-                [l, r, ..] => {
-                    *l = (*l + sample[0]).clamp(-1.0, 1.0);
-                    *r = (*r + sample[1]).clamp(-1.0, 1.0);
-                }
-                [] => {}
+            if self.tail_target == self.target {
+                put(frame, self.target, [sample[0] + self.tail[0], sample[1] + self.tail[1]]);
+            } else {
+                put(frame, self.tail_target, self.tail);
+                put(frame, self.target, sample);
             }
         }
         ring.read.store(read, Ordering::Release);
     }
 
-    /// The preview breaks off here: its last frame dies away.
+    /// The preview breaks off here: its last frame dies away where it played.
     fn release(&mut self) {
         for (tail, last) in self.tail.iter_mut().zip(&mut self.last) {
             *tail += std::mem::take(last);
         }
+        self.tail_target = self.target;
+    }
+}
+
+/// Adds `sides` to device frame `frame` at `target`: the average of the two on a one-channel
+/// target. A channel the frame lacks gets nothing.
+fn put(frame: &mut [f32], target: PreviewTarget, [l, r]: [f32; 2]) {
+    let mut add = |channel: usize, x: f32| {
+        if let Some(o) = frame.get_mut(channel) {
+            *o = (*o + x).clamp(-1.0, 1.0);
+        }
+    };
+    if target.left == target.right {
+        add(target.left, 0.5 * (l + r));
+    } else {
+        add(target.left, l);
+        add(target.right, r);
     }
 }
 
@@ -444,14 +507,14 @@ mod tests {
         let first = ring.begin(48_000, 0.0);
         assert_eq!(ring.push(first, &level(800, 0.5), 0), Some(800));
         let mut buf = vec![0.0; 200];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf.iter().all(|x| *x == 0.5));
         let second = ring.begin(48_000, 0.0);
         assert_eq!(ring.push(first, &level(8, 0.5), 0), None, "the first preview's worker ends");
         ring.push(second, &level(300, -0.25), 0);
         assert_eq!(ring.status().map(|s| s.position), Some(0.0), "nothing of the second was heard yet");
         let mut buf = vec![0.0; 600];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         // The first dies away without a jump, and nothing else of it is heard.
         assert!((buf[0] - 0.25).abs() < 0.05, "{}", buf[0]);
         assert!((buf[599] + 0.25).abs() < 0.01, "{}", buf[599]);
@@ -465,15 +528,15 @@ mod tests {
         let (ring, mut out) = (PreviewRing::with_frames(4096), PreviewOut::default());
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &level(4096, 0.8), 0);
-        out.mix(&ring, &mut vec![0.0; 256], 2);
+        out.mix(&ring, &mut vec![0.0; 256], 2, Aim::FRONT);
         ring.stop();
         assert_eq!(ring.status(), None);
         let mut buf = vec![0.0f32; 4096];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf[0] > 0.5 && buf.windows(3).all(|w| (w[2] - w[0]).abs() < 0.05), "no click");
         assert_eq!(buf[4095], 0.0);
         let mut session = vec![1.5f32; 64];
-        out.mix(&ring, &mut session, 2);
+        out.mix(&ring, &mut session, 2, Aim::FRONT);
         assert!(session.iter().all(|x| *x == 1.5), "untouched without a preview");
     }
 
@@ -482,11 +545,11 @@ mod tests {
         let (ring, mut out) = (PreviewRing::with_frames(1024), PreviewOut::default());
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &level(100, 0.8), 0);
-        out.mix(&ring, &mut [0.0; 200], 2);
+        out.mix(&ring, &mut [0.0; 200], 2, Aim::FRONT);
         let next = ring.begin(48_000, 0.0);
         ring.push(next, &level(500, 0.0), 0);
         let mut buf = [0.0f32; 1000];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf[0] > 0.5 && buf.windows(3).all(|w| (w[2] - w[0]).abs() < 0.05), "a click: {}", buf[0]);
     }
 
@@ -498,7 +561,7 @@ mod tests {
         flac[21] &= 0xf0;
         flac[22..26].fill(0);
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
         start(&ring, 8_000, 30.0, move |_| {
             let dec = craft_audio::Decoder::open(flac, None, &Default::default()).map_err(|e| e.to_string())?;
             assert!(!dec.length_known());
@@ -515,7 +578,7 @@ mod tests {
         let turn = ring.begin(48_000, 0.0);
         assert_eq!(ring.push(turn, &level(100, 0.1), 0), Some(64));
         assert_eq!(ring.push(turn, &level(100, 0.1), 64), Some(0));
-        out.mix(&ring, &mut [0.0; 32], 1);
+        out.mix(&ring, &mut [0.0; 32], 1, Aim::FRONT);
         assert_eq!(ring.push(turn, &level(100, 0.1), 64), Some(32));
     }
 
@@ -543,10 +606,10 @@ mod tests {
         }
         assert_eq!(ring.status().and_then(|s| s.length), Some(0.5));
         let (mut out, mut buf) = (PreviewOut::default(), vec![0.0f32; 24_000]);
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!((buf[20_000] - 0.354).abs() < 0.01 && buf[20_000] == buf[20_001], "{}", buf[20_000]);
         assert!(buf.iter().all(|x| x.is_finite()));
-        out.mix(&ring, &mut vec![0.0; 24_000], 2);
+        out.mix(&ring, &mut vec![0.0; 24_000], 2, Aim::FRONT);
         while ring.status().is_some() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
@@ -574,7 +637,7 @@ mod tests {
         while heard.len() < frames {
             let ready = ring.write.load(Ordering::Acquire).wrapping_sub(ring.read.load(Ordering::Relaxed)).min(256).min(frames - heard.len());
             let mut buf = vec![0.0; ready * 2];
-            out.mix(ring, &mut buf, 2);
+            out.mix(ring, &mut buf, 2, Aim::FRONT);
             heard.extend(buf.chunks(2).map(|f| f[0]));
             assert!(std::time::Instant::now() < deadline, "only {} frames came", heard.len());
         }
@@ -584,7 +647,7 @@ mod tests {
     #[test]
     fn a_preview_plays_from_where_it_is_asked_to() {
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
         start(&ring, 8_000, 0.5, ramp).unwrap();
         assert_eq!(ring.status().map(|s| s.position), Some(0.5));
         let heard = hear(&ring, &mut out, 2_000);
@@ -597,7 +660,7 @@ mod tests {
     #[test]
     fn a_looped_file_starts_over_without_a_gap_until_it_is_switched_off() {
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
         start(&ring, 8_000, 0.75, ramp).unwrap();
         // Switched on while it plays.
         hear(&ring, &mut out, 100);
@@ -620,13 +683,13 @@ mod tests {
     #[test]
     fn a_new_level_is_reached_without_a_jump() {
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &level(8192, 0.5), 0);
-        out.mix(&ring, &mut [0.0; 128], 2);
+        out.mix(&ring, &mut [0.0; 128], 2, Aim::FRONT);
         ring.set(0.0, false);
         let mut buf = vec![0.0f32; 8192];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf[0] > 0.45 && buf.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).all(|w| w[0] - w[1] < 0.01), "no jump");
         assert!(buf[8191] < 1e-3, "{}", buf[8191]);
     }
@@ -644,12 +707,12 @@ mod tests {
         ring.push(turn, &[vec![f32::INFINITY], vec![f32::NEG_INFINITY]], 0);
         ring.stop();
         let mut buf = vec![0.0f32; 4096];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf.iter().all(|x| x.is_finite()) && buf[4095] == 0.0);
         let turn = ring.begin(48_000, 0.0);
         ring.push(turn, &sides, 0);
         let mut buf = vec![0.0f32; 4096];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf[0] == 1.0 && buf[4095] == 0.0, "{} {}", buf[0], buf[4095]);
     }
 
@@ -705,12 +768,12 @@ mod tests {
     fn a_float_file_over_full_scale_is_whole_when_it_is_turned_down() {
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         ring.set(0.25, false);
-        out.mix(&ring, &mut [0.0; 2], 2);
+        out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
         let turn = ring.begin(48_000, 0.0);
         let sine: Vec<f32> = (0..8192).map(|i| 2.0 * (i as f32 * 0.05).sin()).collect();
         ring.push(turn, &[sine.clone(), sine.clone()], 0);
         let mut buf = vec![0.0f32; 16_384];
-        out.mix(&ring, &mut buf, 2);
+        out.mix(&ring, &mut buf, 2, Aim::FRONT);
         let worst = buf.chunks(2).zip(&sine).map(|(f, x)| (f[0] - 0.25 * x).abs()).fold(0.0, f32::max);
         assert!(worst < 0.001, "off by up to {worst}");
     }

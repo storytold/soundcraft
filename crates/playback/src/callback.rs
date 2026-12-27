@@ -1409,7 +1409,13 @@ impl AudioState {
     /// Fill an interleaved device buffer.
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
         self.fill_session(out, channels);
-        self.preview.mix(&self.shared.preview, out, channels);
+        // Where a preview that begins now plays, and at what level on the main path: from the
+        // session this fill played, so the two always agree.
+        let aim = crate::preview::Aim {
+            target: soundcraft_mix::preview_target(&self.session, channels),
+            main_gain: soundcraft_mix::main_fader_gain(&self.session),
+        };
+        self.preview.mix(&self.shared.preview, out, channels, aim);
     }
 
     /// The session's part of it: silence while nothing plays or is monitored.
