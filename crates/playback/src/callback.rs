@@ -1525,7 +1525,12 @@ impl AudioState {
         let monitoring = midi_live || auditioning || audio_monitoring;
         if !self.playing && !monitoring {
             self.drop_midi();
-            self.mix.flush_edits();
+            // Edits from a plugin's window reach it in every callback, so a state read finds them.
+            // Flushing one may start its instrument (as a block would): then no plugin is started
+            // ahead in this callback as well.
+            if !self.mix.flush_edits() {
+                self.mix.start_one_ahead(&self.session);
+            }
             // Tracks that were hearing their input drop what their delay compensation still
             // holds of it, so monitoring that starts again does not replay it; others keep theirs.
             self.mix.forget_live_input();

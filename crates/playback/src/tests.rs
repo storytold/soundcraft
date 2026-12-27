@@ -3067,6 +3067,224 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
     assert!(compared > 5, "the sweep compares the built-in effects ({compared} pass the fixture through)");
 }
 
+/// A plugin that has to start before its first block after a reset, as a VST3 one does. Counts the
+/// starts that a block had to do, and those done ahead of one.
+struct Starts {
+    plugin: Box<dyn Plugin>,
+    ready: bool,
+    processed: bool,
+    in_block: Arc<AtomicU32>,
+    ahead: Arc<AtomicU32>,
+}
+
+impl Plugin for Starts {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.plugin.info()
+    }
+    fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
+        self.plugin.prepare(rate, block, channels);
+    }
+    /// Keeps it started when it has not processed since.
+    fn reset(&mut self) {
+        self.ready &= !std::mem::take(&mut self.processed);
+    }
+    fn start_ahead(&mut self) -> bool {
+        let starts = !std::mem::replace(&mut self.ready, true);
+        self.ahead.fetch_add(u32::from(starts), Ordering::Relaxed);
+        starts
+    }
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.plugin.set_param(id, value)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.plugin.param(id)
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {
+        if !std::mem::replace(&mut self.ready, true) {
+            self.in_block.fetch_add(1, Ordering::Relaxed);
+        }
+        self.processed = true;
+    }
+}
+
+/// Play resets every plugin. When they all had to start in the first block, that block came too
+/// late in a session with many of them (#4065): they start while stopped, one per callback, so
+/// that no callback has to start them all.
+#[test]
+fn plugins_start_again_while_stopped_and_not_all_in_one_callback() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    const PLUGINS: u32 = 5;
+    let (_, mut st, tx) = tone_session();
+    let in_block = Arc::new(AtomicU32::new(0));
+    let mut s = soundcraft_model::Session::default();
+    s.edit.click = false;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mut made = Vec::new();
+    for slot in 0..PLUGINS as usize {
+        s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:test.fake"));
+        let plugin = Box::new(Starts {
+            plugin: soundcraft_dsp::create("gain").unwrap(),
+            ready: false,
+            processed: false,
+            in_block: Arc::clone(&in_block),
+            ahead: Arc::default(),
+        });
+        made.push(PreparedInstance { track: t, slot, id: "clap:test.fake".into(), ch: 2, plugin });
+    }
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
+    let mut out = vec![0.0f32; 2 * 128];
+    // How many the first pass after `stopped` callbacks at rest has to start itself. As in a real
+    // stop, the plugins are reset when it comes and have played before.
+    let mut left_after = |stopped: u32| {
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        st.fill(&mut out, 2);
+        tx.send(Cmd::Stop).unwrap();
+        for _ in 0..stopped {
+            st.fill(&mut out, 2);
+        }
+        in_block.store(0, Ordering::Relaxed);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        st.fill(&mut out, 2);
+        let left = in_block.load(Ordering::Relaxed);
+        tx.send(Cmd::Stop).unwrap();
+        left
+    };
+    assert_eq!(left_after(0), PLUGINS, "the fixture's plugins play, and start in the block if nothing did it before");
+    let some = left_after(2);
+    assert!(some > 0 && some < PLUGINS, "a short stop starts some of them, not all at once: {some} left");
+    assert_eq!(left_after(PLUGINS), 0);
+}
+/// A plugin that no block runs is not started ahead of one either: starting it can take long.
+#[test]
+fn a_plugin_out_of_the_signal_path_does_not_start_while_stopped() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let started = |change: fn(&mut soundcraft_model::Track)| {
+        let (_, mut st, tx) = tone_session();
+        let ahead = Arc::new(AtomicU32::new(0));
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let track = s.track_mut(t).unwrap();
+        track.mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+        change(track);
+        let plugin = soundcraft_dsp::create("gain").unwrap();
+        let plugin = Box::new(Starts { plugin, ready: false, processed: false, in_block: Arc::default(), ahead: Arc::clone(&ahead) });
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Session(Arc::new(s), vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 2, plugin }], None)).unwrap();
+        for _ in 0..3 {
+            st.fill(&mut [0.0; 256], 2);
+        }
+        ahead.load(Ordering::Relaxed) > 0
+    };
+    assert!(started(|_| {}));
+    assert!(!started(|t| t.mixer.inserts[0].as_mut().unwrap().bypass = true), "bypassed");
+    assert!(!started(|t| t.mixer.inserts[0].as_mut().unwrap().active = false), "inactive");
+    assert!(!started(|t| t.inactive = true), "on an inactive track");
+    assert!(!started(|t| t.kind = TrackKind::Vca), "on a VCA track, which runs no plugin");
+}
+
+/// Only an Instrument or MIDI track renders its instrument, so an instrument that a session file
+/// gives another kind of track is not started ahead either.
+#[test]
+fn an_instrument_on_a_track_that_renders_none_does_not_start_while_stopped() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let started = |kind: TrackKind| {
+        let (_, mut st, tx) = tone_session();
+        let ahead = Arc::new(AtomicU32::new(0));
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(kind, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.fake"));
+        let plugin = soundcraft_dsp::create("gain").unwrap();
+        let plugin = Box::new(Starts { plugin, ready: false, processed: false, in_block: Arc::default(), ahead: Arc::clone(&ahead) });
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Session(Arc::new(s), vec![PreparedInstance { track: t, slot, id: "clap:test.fake".into(), ch: 2, plugin }], None)).unwrap();
+        for _ in 0..3 {
+            st.fill(&mut [0.0; 256], 2);
+        }
+        ahead.load(Ordering::Relaxed) > 0
+    };
+    assert!(started(TrackKind::Instrument));
+    assert!(started(TrackKind::Midi));
+    assert!(!started(TrackKind::Audio), "on an audio track");
+    assert!(!started(TrackKind::Aux), "on an aux track");
+}
+
+/// An instrument with an edit waiting from its window, as a VST3 one is when it was reset: flushing
+/// the edit starts it, as a block would.
+struct Flushing {
+    plugin: Box<dyn Plugin>,
+    ready: bool,
+    flushes: Arc<AtomicU32>,
+    starts: Arc<AtomicU32>,
+}
+
+impl Plugin for Flushing {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.plugin.info()
+    }
+    fn prepare(&mut self, rate: f32, block: usize, channels: usize) {
+        self.plugin.prepare(rate, block, channels);
+    }
+    fn reset(&mut self) {}
+    fn start_ahead(&mut self) -> bool {
+        let starts = !std::mem::replace(&mut self.ready, true);
+        self.starts.fetch_add(u32::from(starts), Ordering::Relaxed);
+        starts
+    }
+    fn flush_edits(&mut self) -> bool {
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        self.start_ahead()
+    }
+    fn set_param(&mut self, id: &str, value: f32) -> bool {
+        self.plugin.set_param(id, value)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.plugin.param(id)
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+}
+
+/// While the plugins start one by one, the edits made in an instrument's window still reach it in
+/// every stopped callback (a state read then finds them), and the start ahead adds none to a
+/// callback in which the flush started a plugin. Here one instrument is flushed, so a callback
+/// starts at most one plugin.
+#[test]
+fn edits_from_a_window_are_flushed_in_every_stopped_callback_while_plugins_start_ahead() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let (_, mut st, tx) = tone_session();
+    let (flushes, starts) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.fake"));
+    let mut made = Vec::new();
+    for slot in [soundcraft_mix::INSTRUMENT_SLOT, 0, 1, 2] {
+        if slot != soundcraft_mix::INSTRUMENT_SLOT {
+            s.track_mut(t).unwrap().mixer.inserts[slot] = Some(Insert::new("clap:test.fake"));
+        }
+        let plugin = Box::new(Flushing {
+            plugin: soundcraft_dsp::create("gain").unwrap(),
+            ready: false,
+            flushes: Arc::clone(&flushes),
+            starts: Arc::clone(&starts),
+        });
+        made.push(PreparedInstance { track: t, slot, id: "clap:test.fake".into(), ch: 2, plugin });
+    }
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
+    let mut out = [0.0f32; 256];
+    st.fill(&mut out, 2);
+    let (mut last_flushes, mut last_starts) = (flushes.load(Ordering::Relaxed), starts.load(Ordering::Relaxed));
+    for _ in 0..6 {
+        st.fill(&mut out, 2);
+        let (f, n) = (flushes.load(Ordering::Relaxed), starts.load(Ordering::Relaxed));
+        assert_eq!(f, last_flushes + 1, "the edit is flushed in this callback");
+        assert!(n <= last_starts + 1, "at most one plugin starts in a callback: {last_starts} then {n}");
+        (last_flushes, last_starts) = (f, n);
+    }
+    assert_eq!(last_starts, 4, "they all started in the end");
+}
+
 #[test]
 fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     use soundcraft_model::{ChannelFormat, TrackKind};
