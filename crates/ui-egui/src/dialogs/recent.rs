@@ -64,10 +64,16 @@ impl SoundApp {
             return;
         }
         self.recent_seen.clone_from(&self.engine.path);
-        if let Some(p) = self.recent_seen.clone()
-            && note(&mut self.ui.recent_sessions, &p)
-        {
+        let Some(p) = self.recent_seen.clone() else { return };
+        if note(&mut self.ui.recent_sessions, &p) {
             self.recent_changed = true;
+        }
+        // It was opened or saved just now, so what an earlier look said of it no longer counts.
+        if let Some((_, list, exists)) = &mut self.recent_checked {
+            list.iter().zip(exists).filter(|(of, _)| **of == p).for_each(|(_, answer)| *answer = None);
+        }
+        if self.recent_checking.is_some() {
+            self.recent_opened_since.push(p);
         }
     }
 
@@ -81,10 +87,11 @@ impl SoundApp {
     /// the app's monotonic clock, not egui's input time, which stands still on the logic-only
     /// ticks of a hidden window, when the macOS menu bar still reads this.
     ///
-    /// Until a check answers, the last answer stands, and a path without one counts as there. The latest `ctx`
-    /// given, by this call or an earlier one, is repainted (its viewport as read here) when the answer is in; with none
-    /// given yet, the next frame takes the answer in. Where no thread can be started for the check, the same answers stand
-    /// until one can; only the browser, which has no threads, checks on this one.
+    /// Until a check answers, the last answer stands, and a path without one counts as there; a session opened or saved
+    /// has none again, not even from a check that was running then. The latest `ctx` given, by this call or an earlier
+    /// one, is repainted (its viewport as read here) when the answer is in; with none given yet, the next frame takes the
+    /// answer in. Where no thread can be started for the check, the same answers stand until one can; only the browser,
+    /// which has no threads, checks on this one.
     pub(crate) fn recent_exists(&mut self, ctx: Option<&egui::Context>) -> Vec<bool> {
         // Before the answer is looked for, so an answer sent meanwhile is either repainted for or taken just below. The
         // viewport is read here, on the UI thread: from the worker it would be whichever one is drawing then.
@@ -117,6 +124,7 @@ impl SoundApp {
                 }
             };
             self.recent_checking = Some(rx);
+            self.recent_opened_since.clear();
             if std::thread::Builder::new().name("recent-sessions".into()).spawn(work.clone()).is_err() {
                 if cfg!(target_arch = "wasm32") {
                     // The browser has no threads: it is checked on this one.
@@ -126,7 +134,7 @@ impl SoundApp {
                     // No thread to spare, and checking on this one could hold the window. The answers stand, dated now so
                     // the next try is after [`EXISTS_TTL`], not on every frame.
                     self.recent_checking = None;
-                    let standing = self.ui.recent_sessions.iter().map(|p| self.recent_answer(p).unwrap_or(true)).collect();
+                    let standing = self.ui.recent_sessions.iter().map(|p| self.recent_answer(p)).collect();
                     self.recent_checked = Some((now, self.ui.recent_sessions.clone(), standing));
                 }
             } else if self.ui.recent_sessions.iter().any(|p| self.recent_answer(p).is_none()) {
@@ -139,7 +147,7 @@ impl SoundApp {
     /// What the last check said of `path`, if it looked for it.
     fn recent_answer(&self, path: &str) -> Option<bool> {
         let (_, list, exists) = self.recent_checked.as_ref()?;
-        exists.get(list.iter().position(|p| p == path)?).copied()
+        exists.get(list.iter().position(|p| p == path)?).copied().flatten()
     }
 
     /// Take in the running check's answer if it comes within `wait`.
@@ -152,7 +160,10 @@ impl SoundApp {
             rx.recv_timeout(wait).map_err(|e| e == RecvTimeoutError::Timeout)
         };
         match answer {
-            Ok((list, exists)) => self.recent_checked = Some((self.clock_now(), list, exists)),
+            Ok((list, exists)) => {
+                let answers = list.iter().zip(exists).map(|(p, there)| (!self.recent_opened_since.contains(p)).then_some(there)).collect();
+                self.recent_checked = Some((self.clock_now(), list, answers));
+            }
             Err(running) if running => return,
             Err(_) => {}
         }
@@ -276,6 +287,37 @@ mod tests {
         assert_eq!(app.recent_exists(None), [false; 3], "and the next check runs as before");
         app.ui.recent_sessions.clear();
         assert!(app.recent_exists(None).is_empty() && app.recent_checking.is_none(), "nothing to look for, no check");
+    }
+
+    /// What was found of a session before it was opened again isn't held against it, whether that answer was already in
+    /// or its check was still running, here across Clear Recent. Later checks count as before.
+    #[test]
+    fn an_answer_from_before_a_session_was_opened_is_not_held_against_it() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let path = "/nowhere/a.scraft".to_string();
+        let open = |app: &mut SoundApp, path: Option<&String>| {
+            app.engine.path = path.cloned();
+            app.note_recent_session();
+        };
+        app.ui.recent_sessions = vec![path.clone()];
+        app.finish_recent_check();
+        assert_eq!(app.recent_exists(None), [false]);
+        open(&mut app, Some(&path));
+        assert_eq!(app.recent_exists(None), [true], "the answer that was in");
+
+        let (answer, running) = std::sync::mpsc::channel();
+        app.recent_checking = Some(running);
+        clear(&mut app);
+        assert!(app.recent_exists(None).is_empty());
+        open(&mut app, None);
+        open(&mut app, Some(&path));
+        answer.send((vec![path.clone()], vec![false])).expect("the check is still waited for");
+        assert_eq!(app.recent_exists(None), [true], "the answer of the check that was running");
+
+        app.advance_test_clock(std::time::Duration::from_secs(60));
+        app.finish_recent_check();
+        assert_eq!(app.recent_exists(None), [false]);
     }
 
     #[test]
