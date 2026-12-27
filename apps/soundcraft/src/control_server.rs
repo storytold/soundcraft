@@ -115,6 +115,25 @@ pub fn remove_token() {
     }
 }
 
+/// Drop this run's claim on its token path without touching the file: a run whose token could not
+/// be made leaves nothing for a later quit to remove, so a run that takes that port keeps its own
+/// token file.
+fn forget_token() {
+    if let Ok(mut file) = TOKEN_FILE.lock() {
+        *file = None;
+    }
+}
+
+/// Remove the token file of this run, under the same lock [`remove_token`] takes: a token made once
+/// the app is quitting is removed here, and a cleanup that already ran finds nothing left to do.
+fn discard_token() {
+    if let Ok(mut file) = TOKEN_FILE.lock()
+        && let Some(path) = file.take()
+    {
+        soundcraft_automation::control_token::remove(&path);
+    }
+}
+
 /// How often the control thread tries to make its token: the owner-only helper (PowerShell on
 /// Windows, `whoami` on macOS) has its own time limit and can miss it on a loaded machine (#3801).
 /// The wait before the second try is [`TOKEN_RETRY_START`], then twice as long before each later one.
@@ -195,16 +214,19 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
         let (token_file, token) = match issued {
             Ok(issued) => issued,
             Err(_) if QUITTING.load(Ordering::SeqCst) => {
+                forget_token();
                 log::info!("control server not started: the app quit while its token was made");
                 return;
             }
             Err(e) => {
+                forget_token();
                 log::error!("control server not started: cannot make its token: {e}");
                 println!("SOUNDCRAFT_CONTROL_ERROR={}", e.replace(['\r', '\n'], " "));
                 return;
             }
         };
         if QUITTING.load(Ordering::SeqCst) {
+            discard_token();
             log::info!("control server not started: the app quit while its token was made");
             return;
         }
@@ -533,6 +555,24 @@ mod tests {
         let waited = Instant::now();
         sleep_unless_quitting(Duration::from_secs(5));
         assert!(waited.elapsed() < Duration::from_secs(1), "the pause before the next attempt ends at once on a quit");
+
+        QUITTING.store(false, Ordering::SeqCst);
+        std::fs::write(&token_file, "abc").unwrap();
+        if let Ok(mut file) = TOKEN_FILE.lock() {
+            *file = Some(token_file.clone());
+        }
+        QUITTING.store(true, Ordering::SeqCst);
+        discard_token();
+        assert!(!token_file.exists(), "a token made as the app quits is removed by the control thread");
+
+        QUITTING.store(false, Ordering::SeqCst);
+        if let Ok(mut file) = TOKEN_FILE.lock() {
+            *file = Some(token_file.clone());
+        }
+        forget_token();
+        std::fs::write(&token_file, "another run").unwrap();
+        remove_token();
+        assert!(token_file.exists(), "a run whose token failed leaves another run's token file alone");
 
         QUITTING.store(false, Ordering::SeqCst);
         std::fs::remove_dir_all(&dir).unwrap();
