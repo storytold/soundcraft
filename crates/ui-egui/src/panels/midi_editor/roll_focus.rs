@@ -57,6 +57,11 @@ impl MidiEditorState {
         edited
     }
 
+    /// The note the roll published at `index`, if it published that one.
+    fn published_note(&self, index: usize) -> Option<&Note> {
+        self.published.1.get(index.checked_sub(self.published.0)?)
+    }
+
     /// Keep the current note the same note after anything else changed the clip's: Undo, the mouse, a command.
     fn follow_notes(&mut self, notes: &[Note]) {
         if self.seen_notes != notes {
@@ -146,6 +151,9 @@ pub(super) fn settle(app: &mut SoundApp, ui: &Ui, clip: ClipId, notes: &[Note]) 
                 (click || input.has_accesskit_action_request(id, Action::Focus)).then_some((i, click))
             })
         });
+        // The request names the note by the place it had in the list published, which an edit since may have re-sorted:
+        // it is for that note or for none, never for the one that took its place.
+        let asked = asked.filter(|&(i, _)| app.midi.published_note(i).is_some_and(|published| notes.get(i) == Some(published)));
         if let Some((i, click)) = asked {
             // Reaching a note leaves a selection it is part of alone; a click selects it.
             if click {
@@ -200,6 +208,7 @@ pub(super) fn key_help(ctx: &egui::Context) -> String {
 /// Publish the notes around the current one as the options of a list, and outline the current one while it has the focus.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, clip: ClipId, base_tick: i64, label: &str) {
     let notes = &g.sequence.notes;
+    app.midi.published.1.clear();
     let Some(current) = app.midi.current_note(notes.len()) else {
         if ui.memory(|m| m.has_focus(roll_id(ui, clip))) {
             outline(ui.painter(), g.roll.shrink(5.0));
@@ -222,6 +231,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, clip: ClipId, 
     let rect_of = |n: &Note| g.note_rect(n.start, n.length, i32::from(n.pitch));
     if published.is_some() {
         let near = nearby(current, notes.len());
+        app.midi.published = (near.start, notes[near.clone()].to_vec());
         let mut selected = vec![false; near.len()];
         for i in app.midi.selected.iter().filter_map(|i| i.checked_sub(near.start)) {
             if let Some(on) = selected.get_mut(i) {
@@ -348,10 +358,13 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
             of.iter().copied().filter(|&i| all.get(i).is_some_and(|n| alike(n, &notes[current]))).collect()
         };
         let place = like(notes, &edited).iter().position(|&i| i == current).unwrap_or(0);
-        if let Err(e) = super::move_notes(app, clip, &edited, ticks, semitones) {
-            announce(app, e);
-            return;
-        }
+        let reply = match super::move_notes(app, clip, &edited, ticks, semitones) {
+            Ok(reply) => reply,
+            Err(e) => {
+                announce(app, e);
+                return;
+            }
+        };
         app.midi.seen_notes = super::clip_notes(app.engine.session(), clip).unwrap_or_default().to_vec();
         if let Some(&at) = like(&app.midi.seen_notes, &app.midi.selected).get(place) {
             app.midi.note_cursor = at;
@@ -364,8 +377,13 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
             })
         };
         if let Some(words) = words {
-            // The notes that changed, not those asked for: a note at the end of its range stays as it was.
-            let moved = missing(&app.midi.seen_notes, notes).len();
+            // The notes that changed, not those asked for: a note at the end of its range stays as it was. The command says
+            // where each one went; values alone can't, as a note can land on the old value of another that moved.
+            let now = &app.midi.seen_notes;
+            let moved = match super::note_map_for(&reply, clip, notes.len(), now.len()) {
+                Some(new_of) => edited.iter().filter(|&&i| matches!(new_of.get(i), Some(Some(to)) if now.get(*to) != notes.get(i))).count(),
+                None => missing(now, notes).len(),
+            };
             let words = if moved > 1 { crate::localized_format!("Notes moved: {n}. {note}", n = moved, note = words) } else { words };
             announce(app, words);
         }

@@ -480,3 +480,32 @@ fn an_announced_count_is_of_the_notes_the_edit_changed() {
     assert_eq!(notes(&h, clip).len(), 1, "the one note the selection had was deleted");
     assert!(announced(&h).ends_with('1'), "one note was deleted, not two: {}", announced(&h));
 }
+
+/// A count of moved notes holds when each one lands where another one was.
+#[test]
+fn notes_moved_onto_the_places_of_others_are_all_counted() {
+    let (mut h, clip) = harness(&[]);
+    for pitch in 60..64 {
+        h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": pitch, "start_ticks": 0, "length_ticks": STEP / 2})).unwrap();
+    }
+    h.state_mut().midi.selected.clear();
+    h.run_steps(2);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::A, Modifiers::COMMAND);
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(notes(&h, clip).iter().map(|n| n.pitch).collect::<Vec<_>>(), [61, 62, 63, 64]);
+    assert!(announced(&h).contains("Notes moved: 4"), "all four moved: {}", announced(&h));
+}
+
+/// A request from assistive technology is for the note it was published for, also when an edit re-sorted the clip since.
+#[test]
+fn a_request_for_a_note_that_has_since_moved_reaches_no_other_note() {
+    let (mut h, clip) = harness(&[60, 64, 67]);
+    focus_roll(&mut h);
+    let second = published(&h)[1].0.clone();
+    // Asked of the list as it was, before the next frame: the second note then goes to the end, and its place holds another.
+    h.get_by_role_and_label(Role::ListBoxOption, &second).focus();
+    h.state_mut().run("midi.notes_move", json!({"clip": clip, "indices": [1], "ticks": 0, "semitones": 12})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().midi.note_cursor, 0, "the request was for the note that moved");
+}

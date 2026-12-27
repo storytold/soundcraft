@@ -38,6 +38,9 @@ pub struct MidiEditorState {
     pub note_cursor: usize,
     /// The edited clip's notes when `note_cursor` was last settled, to follow its note through a change.
     pub(crate) seen_notes: Vec<Note>,
+    /// The notes published to assistive technology the last time the roll was drawn, and the index of the first: a
+    /// request names a note by the place it had in that list.
+    pub(crate) published: (usize, Vec<Note>),
     /// The pitch of the focused note when the roll last scrolled to it.
     pub(crate) revealed: Option<u8>,
     pub drag: Option<NoteDrag>,
@@ -151,6 +154,7 @@ impl MidiEditorState {
             self.clear_note_interaction();
             self.note_cursor = 0;
             self.seen_notes.clear();
+            self.published.1.clear();
             self.reference = None;
             self.menu_at = None;
             self.open_menu = false;
@@ -1951,10 +1955,10 @@ fn delete_pressed(ui: &Ui) -> bool {
 
 /// Move the notes at `indices` and select them where they went: the engine re-sorts the notes, so the selection never
 /// points at other notes and the arrows can keep nudging it.
-fn move_notes(app: &mut SoundApp, cid: ClipId, indices: &[usize], ticks: i64, semitones: i64) -> Result<(), String> {
+fn move_notes(app: &mut SoundApp, cid: ClipId, indices: &[usize], ticks: i64, semitones: i64) -> Result<Value, String> {
     let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": indices, "ticks": ticks, "semitones": semitones}));
     app.midi.selected = moved.as_ref().ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
-    moved.map(|_| ())
+    moved
 }
 
 /// The keys while nothing has the keyboard: select all and the arrows with the pointer over the roll, and Delete.
