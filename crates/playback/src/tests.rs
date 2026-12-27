@@ -350,6 +350,32 @@ fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
     assert!(frames.iter().all(|sample| *sample == 0.0), "a path that does not fit must not play on the wrong port");
 }
 
+/// The AFL/PFL listen bus reaches the meter snapshot the UI and agents read, on its path's channels.
+#[test]
+fn the_listen_bus_is_metered_in_the_snapshot() {
+    use soundcraft_model::{ChannelFormat, OutputPath};
+    let (shared, mut audio, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    audio.set_hardware_channels(4);
+    let mut session = (*audio.session).clone();
+    session.outputs.push(OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    session.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AFL_PFL_PATH_KEY));
+    session.edit.solo_mode = "afl".into();
+    publish(&mut side, &tx, session.clone());
+    let mut frames = [0.0; 4 * 512];
+    let mut ui = MeterSnapshot::default();
+    audio.fill(&mut frames, 4);
+    take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+    assert!(ui.listen.iter().all(|p| *p == 0.0), "nothing soloed, nothing listened");
+    session.track_mut(track).unwrap().mixer.solo = true;
+    publish(&mut side, &tx, session);
+    for _ in 0..4 {
+        audio.fill(&mut frames, 4);
+    }
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert!(ui.listen[0] > 0.005 && ui.listen[1] > 0.005, "{:?}", &ui.listen[..2]);
+}
+
 #[test]
 fn a_rate_change_keeps_named_outputs_in_step_with_the_main_mix() {
     use soundcraft_model::{ChannelFormat, Clip, OutputPath, Route, SourceAudio, SourceId, TrackKind};

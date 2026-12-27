@@ -88,6 +88,9 @@ use stream::{Opened, Output, ReturnedOnDrop, build_output, first_started, first_
 pub struct MeterSnapshot {
     pub tracks: HashMap<TrackId, StripMeter>,
     pub main: StripMeter,
+    /// The highest peak of each channel of the AFL/PFL listen bus, after its level (zero while
+    /// nothing is listened).
+    pub listen: [f32; soundcraft_mix::MAX_CHANNELS],
     /// Loudness of the main mix as of the latest block played: measured after the master fader,
     /// without the metronome, since the last [`Player::reset_loudness`]. Unlike the peaks it is
     /// not started again by a take, and it stays when playback stops.
@@ -129,9 +132,17 @@ impl MeterSnapshot {
         self.fresh = true;
     }
 
+    /// Fold the listen bus's peaks of a block in (max).
+    fn accumulate_listen(&mut self, peaks: &[f32; soundcraft_mix::MAX_CHANNELS]) {
+        for (d, p) in self.listen.iter_mut().zip(peaks) {
+            *d = d.max(*p);
+        }
+    }
+
     /// Start a new accumulation period, keeping every entry and its storage.
     fn reset_levels(&mut self) {
         self.main.reset_levels();
+        self.listen = [0.0; soundcraft_mix::MAX_CHANNELS];
         self.tracks.values_mut().for_each(StripMeter::reset_levels);
         self.fresh = false;
     }
