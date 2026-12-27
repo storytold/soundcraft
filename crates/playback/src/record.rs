@@ -437,7 +437,11 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         std::thread::sleep(Duration::from_millis(10));
     }
     let (mut done, mut problem) = (Vec::new(), None);
+    // The files whose overviews are kept, until `done` is returned: a writer that panics before
+    // that hands nobody their paths, so they are let go of here.
+    let mut unplaced = Unplaced::default();
     for mut t in takes {
+        unplaced.0.append(&mut t.unplaced.0);
         t.write_header();
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
@@ -450,11 +454,27 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         if t.frames > 0
             && let Some(overview) = t.overview
         {
+            unplaced.0.push(t.path.clone());
             overview.keep(&t.path, t.rate);
         }
         problem = problem.or(t.error);
     }
+    // Handed over: the caller places them, or lets go of them ([`Recorder::finish`]).
+    unplaced.0.clear();
     (done, problem)
+}
+
+/// The files of a take writer whose overviews are kept ([`RecordedOverview::keep`]) and not handed
+/// over yet. Dropped with paths in it, as when the writer panics, it lets go of those overviews.
+#[derive(Default)]
+struct Unplaced(Vec<PathBuf>);
+
+impl Drop for Unplaced {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            soundcraft_mix::forget_recorded(&self.0);
+        }
+    }
 }
 
 /// One take's files. After an error it stops writing; the header of its file keeps covering what
@@ -480,6 +500,8 @@ struct TakeWriter {
     /// The waveform overview of `path`, while it can be built. Those of the files in `full` are
     /// kept as each is closed.
     overview: Option<RecordedOverview>,
+    /// The files in `full` whose overviews are kept.
+    unplaced: Unplaced,
 }
 
 /// A new take file at `path`; never one that's there already. Its folder is made if missing only
@@ -495,7 +517,22 @@ impl TakeWriter {
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
         let overview = RecordedOverview::new(inputs.len());
-        let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live, overview };
+        let mut take = TakeWriter {
+            id,
+            inputs,
+            path,
+            file,
+            full: Vec::new(),
+            rate,
+            frames: 0,
+            before: 0,
+            limit,
+            files,
+            error: None,
+            live,
+            overview,
+            unplaced: Unplaced::default(),
+        };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
     }
@@ -542,6 +579,7 @@ impl TakeWriter {
                 let full = std::mem::replace(&mut self.path, next);
                 let overview = std::mem::replace(&mut self.overview, RecordedOverview::new(self.inputs.len()));
                 if let Some(overview) = overview {
+                    self.unplaced.0.push(full.clone());
                     overview.keep(&full, self.rate);
                 }
                 self.full.push(full);
@@ -882,6 +920,31 @@ mod tests {
         drop(r);
         assert!(waveform(&dir.join("Vox_01.wav")).1, "no waveform is kept for a take nobody places");
         assert!(waveform(&dir.join("Vox_01-2.wav")).1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A header that goes wrong in the take's second file, as a bug in the writer does.
+    fn header_that_panics_in_the_second_file(path: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+        assert!(!path.ends_with("Vox_01-2.wav"), "a bug in the take writer");
+        header(path, rate, channels, frames)
+    }
+
+    /// A take writer that panics after a file was kept hands over no paths: the waveform kept for
+    /// that file goes with it.
+    #[test]
+    fn a_writer_that_panics_keeps_no_waveforms() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-panicked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, header: header_that_panics_in_the_second_file, ..ONE_FILE };
+        let take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20)));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        shared.capture(&input, &mut 0);
+        assert!(writer.join().is_err(), "the writer panicked");
+        assert!(waveform(&dir.join("Vox_01.wav")).1, "no waveform is kept for a file nobody is told of");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
