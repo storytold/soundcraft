@@ -1464,7 +1464,7 @@ impl MixEngine {
     /// Send, meter and pan a processed strip into the busses, the main mix and the output paths.
     fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         strip.lfe.mutes.mark(strip.muted);
-        self.listen.tap(s, t, strip, blk, self.pan_law);
+        self.listen.tap(t, strip, blk, self.pan_law);
         self.route_strip_feeds(s, t, strip, blk);
         strip.lfe.settle(blk.frames);
     }

@@ -442,6 +442,20 @@ fn a_soloed_folder_is_heard_once() {
     let (_, both) = render(&mut device(4), &s, 0, 4);
     assert!(close(settled(&both[2]), settled(&folder_only[2])), "not twice: {} {}", settled(&both[2]), settled(&folder_only[2]));
 
+    // A soloed folder that holds a routing folder (not soloed itself) with its member: heard once.
+    let mut s = phones_session("afl");
+    let bus = s.add_bus("Drums", ChannelFormat::Stereo);
+    let member = dc_track(&mut s, 0.5, 0.0);
+    let routing = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+    let holder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+    s.track_mut(routing).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(routing).unwrap().folder = Some(holder);
+    let m = s.track_mut(member).unwrap();
+    (m.mixer.output, m.folder) = (Route::Bus(bus), Some(routing));
+    s.track_mut(holder).unwrap().mixer.solo = true;
+    let (_, nested) = render(&mut device(4), &s, 0, 4);
+    assert!(close(settled(&nested[2]), settled(&folder_only[2])), "nested, not twice: {}", settled(&nested[2]));
+
     // A folder that holds a track without routing it: soloing it listens to the track.
     let mut s = phones_session("afl");
     let member = dc_track(&mut s, 0.5, 0.0);
@@ -455,16 +469,33 @@ fn a_soloed_folder_is_heard_once() {
 /// A MIDI track passes no audio: soloed in AFL on the main path, it neither plays there nor
 /// takes the main mix away. An instrument track's audio is heard.
 #[test]
-fn a_soloed_midi_track_neither_plays_nor_mutes_the_main_mix() {
+fn a_soloed_midi_or_video_track_neither_plays_nor_mutes_the_main_mix() {
     let mut s = phones_session("afl");
     s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
     s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
     dc_track(&mut s, 0.5, 0.0);
-    let midi = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
-    let (full, _) = render(&mut device(4), &s, 0, 4);
-    s.track_mut(midi).unwrap().mixer.solo = true;
-    let (soloed, _) = render(&mut device(4), &s, 0, 4);
-    assert_eq!(soloed, full);
+    let s = s;
+    for kind in [TrackKind::Midi, TrackKind::Video] {
+        let mut s = s.clone();
+        let silent = s.add_track(kind, ChannelFormat::Stereo, None);
+        let (full, _) = render(&mut device(4), &s, 0, 4);
+        s.track_mut(silent).unwrap().mixer.solo = true;
+        let (soloed, _) = render(&mut device(4), &s, 0, 4);
+        assert_eq!(soloed, full, "{kind:?}");
+    }
+}
+
+/// A folder on a hardware input plays that input: soloed, it is heard.
+#[test]
+fn a_soloed_folder_on_an_input_is_heard() {
+    let mut s = phones_session("afl");
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Mono, None);
+    let f = s.track_mut(folder).unwrap();
+    (f.mixer.input, f.mixer.solo) = (Route::Hardware("In 1".into()), true);
+    let mut eng = device(4);
+    eng.input = vec![vec![0.5; BLOCK]];
+    let (_, physical) = render(&mut eng, &s, 0, 4);
+    assert!(settled(&physical[2]) > 0.1, "{}", settled(&physical[2]));
 }
 
 /// With the session's LFE low-pass on, a surround panner's LFE send reaches the path's LFE channel

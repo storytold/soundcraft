@@ -734,8 +734,12 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
 /// can't be made Solo Safe; any other track can, for when the mode is SIP again.
 fn solo_safe(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
-    let listened = |t: &TrackId| s.track(*t).is_some_and(|t| soundcraft_mix::listened(s, t));
-    if soundcraft_mix::listen_mode(s).is_some() && tracks_required(e, "mix.solo_safe", p)?.iter().any(listened) {
+    let tracks = tracks_required(e, "mix.solo_safe", p)?;
+    let safe = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo_safe);
+    let on = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(safe));
+    let soloed = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo);
+    // Taking Solo Safe off stays allowed.
+    if on && soundcraft_mix::listen_mode(s).is_some() && tracks.iter().any(soloed) {
         return Err(bad("mix.solo_safe", "a track soloed in AFL or PFL can't be Solo Safe"));
     }
     toggle(

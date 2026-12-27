@@ -537,8 +537,8 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let response = ui.add_enabled(enabled, btn);
     let response = if says_not_available_yet(&n.path, id.as_deref()) {
         response.on_disabled_hover_text(crate::localization::text("Not available yet."))
-    } else if let Some(why) = id.as_deref().and_then(|id| listen_mode_refusal(app, id)) {
-        response.on_disabled_hover_text(crate::localization::error_text(&why))
+    } else if id.as_deref().and_then(|id| listen_mode_refusal(app, id)).is_some() {
+        response.on_disabled_hover_text(crate::localization::text(LISTEN_MODE_HINT))
     } else {
         response
     };
@@ -772,6 +772,9 @@ const SOLO_MODE_UNAVAILABLE: &str = "solos are heard in place (sip)";
 fn unavailable_solo_mode(path: &str) -> bool {
     path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| leaf.starts_with("Momentary"))
 }
+
+/// What hovering the AFL or PFL item says while the session has no AFL/PFL path.
+pub(crate) const LISTEN_MODE_HINT: &str = "Choose an AFL/PFL Path in Setup › I/O first.";
 
 /// Why the AFL or PFL Solo Mode command `id` is off now (the session has no AFL/PFL path), as
 /// the command says it.

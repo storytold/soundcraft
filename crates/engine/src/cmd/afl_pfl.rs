@@ -250,6 +250,10 @@ mod tests {
         assert!(!e.session().tracks[0].mixer.solo_safe);
         e.execute("mix.solo_safe", &json!({"track": b, "value": true})).unwrap();
         assert!(e.session().tracks[1].mixer.solo_safe, "an unsoloed track can be");
+        // Made Safe in SIP, then soloed in AFL: it can still be taken out of Solo Safe.
+        e.execute("mix.solo", &json!({"track": b, "value": true})).unwrap();
+        e.execute("mix.solo_safe", &json!({"track": b, "value": false})).unwrap();
+        assert!(!e.session().tracks[1].mixer.solo_safe, "taken off while soloed");
         mode(&mut e, json!({"mode": "sip"})).unwrap();
         e.execute("mix.solo_safe", &json!({"track": a, "value": true})).unwrap();
         assert!(e.session().tracks[0].mixer.solo_safe, "in place again");
@@ -294,7 +298,8 @@ mod tests {
         // Hand-edited: a stored name no path has yet.
         crate::cmd::more_util::set_text(&mut e.session_mut().edit, soundcraft_mix::AFL_PFL_PATH_KEY, Some("Cue"));
         solo_all(&mut e);
-        e.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 4})).unwrap();
+        let r = e.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 4})).unwrap();
+        assert_eq!(r["cleared"].as_array().map(Vec::len), Some(2), "{r}");
         assert_eq!(effective(&e), "pfl");
         assert!(!solos(&e).iter().any(|s| *s), "PFL came in: the solos are cleared");
     }

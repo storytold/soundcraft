@@ -344,10 +344,10 @@ fn unroute_bus(s: &mut Session, bid: BusId) -> Vec<(soundcraft_model::TrackId, u
 
 fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     let before = soundcraft_mix::listen_mode(e.session());
-    let out = io_setup_action(e, p)?;
+    let mut out = io_setup_action(e, p)?;
     // A path made or renamed to the name the AFL/PFL path holds can bring a stored PFL into effect.
     if super::afl_pfl::history_brings_solos_into_pfl(e.session(), before) {
-        super::afl_pfl::clear_for_pfl(e.session_mut(), before);
+        out["cleared"] = json!(super::afl_pfl::clear_for_pfl(e.session_mut(), before));
     }
     Ok(out)
 }
@@ -876,10 +876,10 @@ fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u
 
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let before = soundcraft_mix::listen_mode(e.session());
-    let out = import_session_data_here(e, p)?;
+    let mut out = import_session_data_here(e, p)?;
     // An output path brought in under the name the AFL/PFL path holds can bring a stored PFL into effect.
     if super::afl_pfl::history_brings_solos_into_pfl(e.session(), before) {
-        super::afl_pfl::clear_for_pfl(e.session_mut(), before);
+        out["cleared"] = json!(super::afl_pfl::clear_for_pfl(e.session_mut(), before));
     }
     Ok(out)
 }

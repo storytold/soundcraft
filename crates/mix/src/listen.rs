@@ -29,7 +29,7 @@
 //! off the audio thread; delay lines grow as the strips' do.
 
 use super::{
-    ChannelFormat, MAX_CHANNELS, PanLaw, PanSpec, Samples, Session, Strip, Track, TrackKind, apply_matrix_span, build_matrix, db_to_gain,
+    ChannelFormat, MAX_CHANNELS, PanLaw, PanSpec, Samples, Session, Strip, Track, TrackId, TrackKind, apply_matrix_span, build_matrix, db_to_gain,
     main_channels, main_first_channel, pan_pair, pan_segment, strip::Block, strip::DelayLine, strip_format,
 };
 use std::ops::{Bound, Range};
@@ -127,57 +127,85 @@ pub fn solo_shades(s: &Session, t: &Track) -> bool {
     listen_mode(s).is_none() && super::solo_mutes(s, t)
 }
 
-/// Whether a soloed routing folder is heard by its own output (true), which holds the tracks routed
-/// into it, or by those tracks (false). Either way each is heard once: a track routed into a
-/// listened folder is not heard on its own as well.
+/// Whether a soloed folder that sums tracks on a bus (a routing folder) is heard by its own output
+/// (true), which holds those tracks, or by the tracks routed into it (false), its own inserts and
+/// fader left out. Either way each is heard once: a track whose audio goes into a heard folder is
+/// not heard again on its own.
 pub(crate) const FOLDER_SOLO_HEARS_ITS_OUTPUT: bool = true;
 
-/// How many folders deep [`listened`] looks.
+/// How many folders deep a track's folders and its routing are followed.
 const FOLDER_DEPTH: usize = 16;
 
-/// The folder `t` routes its output into: a folder track whose input is the bus `t` outputs to.
-fn routing_folder_of<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
-    let super::Route::Bus(bus) = &t.mixer.output else { return None };
-    s.tracks.iter().find(|f| f.kind == TrackKind::Folder && !f.inactive && f.mixer.input == super::Route::Bus(*bus))
+/// Whether `t` has audio of its own to hear: not a MIDI or Video track, nor a folder that only holds
+/// tracks (one with no input).
+fn audible(t: &Track) -> bool {
+    !matches!(t.kind, TrackKind::Midi | TrackKind::Video) && !(t.kind == TrackKind::Folder && t.mixer.input == super::Route::None)
 }
 
-/// Whether `t` is a folder that sums tracks on a bus (a routing folder), rather than one that only
-/// holds them.
-fn is_routing_folder(t: &Track) -> bool {
+/// Whether `t` is a folder that sums tracks on a bus: a routing folder.
+fn sums(t: &Track) -> bool {
     t.kind == TrackKind::Folder && matches!(t.mixer.input, super::Route::Bus(_))
 }
 
-/// Whether `t` is heard on the listen bus in AFL or PFL: it is soloed ([`super::routing::solo_source`]),
-/// or a folder that holds it without routing it (its members are what it plays) is. A MIDI track
-/// passes no audio and a holding folder plays none of its own, so neither is heard. A track routed
-/// into a listened routing folder is heard there, not again on its own ([`FOLDER_SOLO_HEARS_ITS_OUTPUT`]).
-pub fn listened(s: &Session, t: &Track) -> bool {
-    use super::routing::solo_source;
-    if t.kind == TrackKind::Midi || (t.kind == TrackKind::Folder && !is_routing_folder(t)) {
+/// How [`heard_with`] finds tracks: by id, and the folder that sums a bus.
+struct Find<'a, T, F> {
+    track: T,
+    folder_on: F,
+    _s: std::marker::PhantomData<&'a ()>,
+}
+
+/// Whether `t` is heard on the listen bus in AFL or PFL, its folders and routing found with `find`
+/// and solos read with `solo`. A track is heard when it, or a folder it is in, is soloed; a MIDI
+/// or Video track and a folder that only holds tracks have no audio to hear. A track whose audio
+/// goes into a heard routing folder is heard there, not again ([`FOLDER_SOLO_HEARS_ITS_OUTPUT`]).
+fn heard_with<'a, T, F>(t: &'a Track, find: &Find<'a, T, F>, solo: &impl Fn(&Track) -> bool) -> bool
+where
+    T: Fn(TrackId) -> Option<&'a Track>,
+    F: Fn(super::BusId) -> Option<&'a Track>,
+{
+    if !audible(t) {
         return false;
     }
-    let held_by = |folder: &Track| solo_source(s, folder) && (!is_routing_folder(folder) || !FOLDER_SOLO_HEARS_ITS_OUTPUT);
     // Soloed, or in a soloed folder, going outwards.
-    let mut heard = solo_source(s, t) && (FOLDER_SOLO_HEARS_ITS_OUTPUT || !is_routing_folder(t));
-    let mut up = t.folder;
-    for _ in 0..FOLDER_DEPTH {
-        let Some(f) = up.and_then(|id| s.track(id)) else { break };
-        heard |= held_by(f);
-        up = f.folder;
-    }
-    if !heard {
-        return false;
-    }
-    // Already heard through a listened routing folder it goes into.
-    let mut into = routing_folder_of(s, t);
-    for _ in 0..FOLDER_DEPTH {
-        let Some(f) = into else { break };
-        if FOLDER_SOLO_HEARS_ITS_OUTPUT && solo_source(s, f) {
-            return false;
+    let in_solo = |x: &'a Track| {
+        let mut up = Some(x);
+        for _ in 0..=FOLDER_DEPTH {
+            let Some(f) = up else { return false };
+            if solo(f) {
+                return true;
+            }
+            up = f.folder.and_then(&find.track);
         }
-        into = routing_folder_of(s, f);
+        false
+    };
+    // The folders `x`'s output goes into, one behind the other.
+    let into = |x: &'a Track| {
+        let first = match &x.mixer.output {
+            super::Route::Bus(b) => (find.folder_on)(*b),
+            _ => None,
+        };
+        std::iter::successors(first, |f| match &f.mixer.output {
+            super::Route::Bus(b) => (find.folder_on)(*b),
+            _ => None,
+        })
+        .take(FOLDER_DEPTH)
+    };
+    if FOLDER_SOLO_HEARS_ITS_OUTPUT {
+        in_solo(t) && !into(t).any(|f| audible(f) && in_solo(f))
+    } else {
+        !sums(t) && (in_solo(t) || into(t).any(in_solo))
     }
-    true
+}
+
+/// [`heard_with`] for one track, looking the others up in the session (for commands; the mixer
+/// looks them up in tables it makes once a block).
+pub fn listened(s: &Session, t: &Track) -> bool {
+    let find = Find {
+        track: |id: TrackId| s.track(id),
+        folder_on: |b: super::BusId| s.tracks.iter().find(|f| sums(f) && !f.inactive && f.mixer.input == super::Route::Bus(b)),
+        _s: std::marker::PhantomData,
+    };
+    heard_with(t, &find, &|x: &Track| super::routing::solo_source(s, x))
 }
 
 /// The device channels the main mix plays on in a stream of `channels`, as playback places it: from
@@ -213,6 +241,11 @@ pub(crate) struct Listen {
     lfe_filters: Option<[super::lfe::LfeFeed; 2]>,
     /// The session's LFE low-pass corner for this block, Hz (0: off).
     lfe_hz: f32,
+    /// This block's lookup tables: every track by id, the routing folders by the bus they sum,
+    /// and the tracks heard, all sorted. They keep their room from block to block.
+    by_id: Vec<(TrackId, usize)>,
+    folders: Vec<(super::BusId, usize)>,
+    heard: Vec<TrackId>,
     /// After a reset the lines hold nothing: for that many frames the mute stays where it was.
     hold: Option<usize>,
     hold_value: f32,
@@ -331,18 +364,52 @@ impl Listen {
         self.leaving = None;
         self.mode = mode;
         self.path = mode.and_then(|_| afl_pfl_path_index(s));
+        if self.path.is_some() {
+            self.find_heard(s);
+        }
         let Some(path) = self.path else { return };
         let fmt = if path == 0 { s.main_format() } else { s.outputs.get(path).map_or(ChannelFormat::Stereo, |p| p.format) };
         let channels = if path == 0 { main_channels(s) } else { fmt.channels().clamp(1, MAX_CHANNELS) };
         if (fmt, channels) != (self.fmt, self.channels) {
-            // Another layout: what the lines hold was in the old one.
+            // Another layout: what the lines and the LFE low-passes hold was in the old one.
             self.wait_line.clear();
             self.bus_line.clear();
+            if let Some(filters) = &mut self.lfe_filters {
+                filters.iter_mut().for_each(super::lfe::LfeFeed::reset);
+            }
         }
         (self.fmt, self.channels) = (fmt, channels);
         for c in self.wait.iter_mut().chain(self.now.iter_mut()).take(2 * MAX_CHANNELS) {
             c.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
+    }
+
+    /// Which tracks are heard in this block ([`heard_with`]), through tables made once for it, so a
+    /// block costs about the session's size, however deep its folders. Allocates only to grow.
+    fn find_heard(&mut self, s: &Session) {
+        let (by_id, folders, heard) = (&mut self.by_id, &mut self.folders, &mut self.heard);
+        heard.clear();
+        if !super::routing::any_solo(s) {
+            return;
+        }
+        by_id.clear();
+        by_id.extend(s.tracks.iter().enumerate().map(|(i, t)| (t.id, i)));
+        by_id.sort_unstable();
+        folders.clear();
+        folders.extend(s.tracks.iter().enumerate().filter(|(_, f)| sums(f) && !f.inactive).filter_map(|(i, f)| match f.mixer.input {
+            super::Route::Bus(b) => Some((b, i)),
+            _ => None,
+        }));
+        folders.sort_unstable();
+        let (by_id, folders) = (&*by_id, &*folders);
+        let find = Find {
+            track: |id: TrackId| by_id.binary_search_by_key(&id, |e| e.0).ok().and_then(|k| by_id.get(k)).and_then(|e| s.tracks.get(e.1)),
+            folder_on: |b: super::BusId| folders.binary_search_by_key(&b, |e| e.0).ok().and_then(|k| folders.get(k)).and_then(|e| s.tracks.get(e.1)),
+            _s: std::marker::PhantomData,
+        };
+        let solo = |x: &Track| super::routing::solo_source(s, x);
+        heard.extend(s.tracks.iter().filter(|t| heard_with(t, &find, &solo)).map(|t| t.id));
+        heard.sort_unstable();
     }
 
     /// The mode of the block being rendered, if a track can be listened in it.
@@ -352,12 +419,12 @@ impl Listen {
 
     /// Adds `t`'s strip to the bus when it is listened (or still fading out), after the strip's
     /// alignment. `law` is the session's pan law.
-    pub(crate) fn tap(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw) {
+    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw) {
         let Some(mode) = self.mode() else {
             strip.listen_gain = 0.0;
             return;
         };
-        let listened = self.leaving.is_none() && !strip.direct_monitor && listened(s, t);
+        let listened = self.leaving.is_none() && !strip.direct_monitor && self.heard.binary_search(&t.id).is_ok();
         let target = if listened { 1.0 } else { 0.0 };
         let start = strip.listen_gain;
         let frames = blk.frames;

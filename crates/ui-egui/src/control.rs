@@ -709,7 +709,6 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
-                // AFL and PFL without an AFL/PFL path: the caller is told what is missing.
                 // AFL or PFL without an AFL/PFL path, by its command or by its menu path.
                 Some(id)
                     if let Some(why) = crate::menus::listen_mode_refusal(app, &id).or_else(|| {
