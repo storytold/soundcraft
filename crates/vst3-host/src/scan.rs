@@ -39,6 +39,17 @@ pub fn default_search_paths() -> Vec<PathBuf> {
     default_search_paths_with(Os::current(), |name| std::env::var_os(name), std::env::current_exe().ok())
 }
 
+/// Only the entries of `VST3_PATH`: what the registry scans once a test harness has turned the
+/// system folders off (`set_system_folders(false)`), since tests must not load the machine's
+/// installed plugins, some of which never let the process exit once loaded.
+pub fn env_search_paths() -> Vec<PathBuf> {
+    env_entries(|name| std::env::var_os(name))
+}
+
+fn env_entries(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    var("VST3_PATH").map(|cp| std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()).collect()).unwrap_or_default()
+}
+
 /// [`default_search_paths`] with the environment lookup and executable path injected, so the
 /// Windows common-files fallback, `VST3_PATH` and the application-local folders are testable.
 fn default_search_paths_with(os: Os, var: impl Fn(&str) -> Option<std::ffi::OsString>, executable: Option<PathBuf>) -> Vec<PathBuf> {
@@ -51,9 +62,7 @@ fn default_search_paths_with(os: Os, var: impl Fn(&str) -> Option<std::ffi::OsSt
         var("LOCALAPPDATA").map(PathBuf::from),
         executable,
     );
-    if let Some(cp) = var("VST3_PATH") {
-        v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
-    }
+    v.extend(env_entries(var));
     v
 }
 
@@ -368,6 +377,25 @@ mod tests {
     #[test]
     fn default_paths_are_not_empty() {
         assert!(!default_search_paths().is_empty());
+    }
+
+    /// The system folders come with every scan's roots unless a test harness turns them off;
+    /// no environment variable leaves them out, so a debug app started from a shell that exported
+    /// the old test switch still finds its plugins. `VST3_PATH` counts either way.
+    #[test]
+    fn only_the_harness_switch_leaves_out_the_system_folders() {
+        let extra = std::env::join_paths(["/opt/vst-a", "/opt/vst-b"]).unwrap();
+        let env = |k: &str| match k {
+            "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("1".into()),
+            "HOME" => Some("/home/u".into()),
+            "VST3_PATH" => Some(extra.clone()),
+            _ => None,
+        };
+        let only_path = vec![PathBuf::from("/opt/vst-a"), PathBuf::from("/opt/vst-b")];
+        let system = search_paths(Os::Unix, Some("/home/u".into()), None, None, None, None);
+        assert!(!system.is_empty());
+        assert_eq!(default_search_paths_with(Os::Unix, env, None), [system, only_path.clone()].concat());
+        assert_eq!(env_entries(env), only_path);
     }
 
     #[test]

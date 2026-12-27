@@ -142,6 +142,12 @@ impl GuiSizer {
         *self.target.lock().unwrap_or_else(PoisonError::into_inner) = target;
     }
 
+    /// Stops user resizes from being negotiated, without waiting for a call into the plugin to
+    /// return. The target stays until [`GuiSizer::set_target`] takes it away.
+    pub(super) fn revoke(&self) {
+        self.resizable.store(false, Ordering::Relaxed);
+    }
+
     /// Whether this thread is inside a call into the plugin negotiating a user resize.
     pub(super) fn negotiating_here(&self) -> bool {
         *self.holder() == Some(std::thread::current().id())

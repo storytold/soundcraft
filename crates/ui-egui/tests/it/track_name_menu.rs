@@ -70,6 +70,27 @@ fn activation_harness(window: MainWindow) -> Harness<'static, SoundApp> {
         )
 }
 
+/// The header's background and colour strip take no focus, so what their menu opens hands it to the track's name plate.
+#[test]
+fn renaming_from_the_header_background_or_the_colour_strip_leaves_the_focus_on_the_track() {
+    for strip in [false, true] {
+        let mut h = activation_harness(MainWindow::Edit);
+        h.run_steps(4);
+        let row = h.state().edit_layout.rows[0].1;
+        let name = h.get_all_by_label("Voice A track name").map(|n| n.rect()).find(|r| r.min.y >= row[1] - 1.0).expect("the name plate");
+        // The strip's middle, or between the name plate and the row of keys below it.
+        let at = if strip { pos2(row[0] + 3.0, (row[1] + row[3]) / 2.0) } else { pos2(name.center().x, name.max.y + 1.0) };
+        right_click(&mut h, at);
+        h.get_by_label("Rename...").click();
+        h.run_steps(4);
+        assert!(h.state().dialogs.open.is_some(), "Rename opened (strip: {strip})");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        let focused = h.get_all_by_label("Voice A track name").filter(|n| n.is_focused()).count();
+        assert_eq!(focused, 1, "strip: {strip}");
+    }
+}
+
 fn activation_tracks(app: &SoundApp) -> [TrackId; 2] {
     ["Voice A", "Voice B"].map(|name| app.engine.session().track_by_name(name).unwrap().id)
 }
@@ -146,5 +167,38 @@ fn edit_and_mix_activation_labels_follow_the_context_targets() {
         check_activation(&mut h, &[inactive], Some(inactive), "Make Active", [false, false]);
         check_activation(&mut h, &[active, inactive], Some(inactive), "Make Inactive", [true, true]);
         check_activation(&mut h, &[active], Some(inactive), "Make Active", [false, false]);
+    }
+}
+
+/// Track › Instrument of a MIDI track whose instrument sits in an insert (an older session) names that instrument,
+/// greyed out, and lists no plugin to pick: a pick would replace it with an effect.
+#[test]
+fn track_instrument_menu_names_an_instrument_held_in_an_insert() {
+    let mut engine = soundcraft_engine::Engine::default();
+    let midi = engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+    engine.execute("edit.select", &json!({"tracks": [midi]})).unwrap();
+    let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+    // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+    engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+    let app = SoundApp::new(engine, None, Services::default());
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1400.0, 900.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h.get_by_label("Track").click();
+    h.run_steps(3);
+    h.get_by_label("Instrument").click();
+    h.run_steps(3);
+    assert!(h.query_by_label(instrument.name).is_some_and(|n| n.accesskit_node().is_disabled()), "the instrument's name, greyed out");
+    for pick in ["Plugin Browser…", "Bypass", "no insert", "Built-in"] {
+        assert!(h.query_by_label(pick).is_none(), "{pick}");
     }
 }
