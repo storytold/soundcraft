@@ -397,6 +397,12 @@ impl SoundApp {
         }
     }
 
+    pub(crate) fn settle_spectral_to_save(&mut self, command: &str) {
+        if matches!(command, "session.save" | "session.save_as") {
+            self.settle_spectral();
+        }
+    }
+
     fn tell_spectral(&mut self, done: Result<(), String>) {
         self.spectral.said = done.err();
     }
@@ -581,7 +587,7 @@ fn named_edit(app: &SoundApp, p: &Value) -> Result<Option<Edit>, String> {
 /// `ui.spectral`: `{clip?}` opens a clip (default: the selected one, unless one is open); `{select: [{from, to, low, high} |
 /// {at, hz}], overtones?}` selects; `{edit: erase | keep | gain | repair | layer, gain_db?, from?: auto | time |
 /// frequencies}` edits that; `{undo: true}`, `{redo: true}`, `{apply: true}`, `{close: true}` (edits not applied are
-/// lost). Returns how it stands: `{clip, busy, selection, edits, layers, unapplied, said}`.
+/// lost); `{listen: edited | original | selection | stop}`. Returns how it stands: `{clip, busy, heard, selection, edits, layers, unapplied, said}`.
 pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let told = |key: &str| p.get(key).and_then(Value::as_bool) == Some(true);
     if told("close") {
@@ -611,8 +617,18 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if told("apply") {
         app.apply_spectral()?;
     }
+    match p.get("listen").and_then(Value::as_str) {
+        Some("edited") => app.listen(false)?,
+        Some("original") => app.listen(true)?,
+        Some("selection") => app.listen_to_selection()?,
+        Some("stop") => app.stop_spectral(),
+        Some(_) => return Err("`listen` must be edited, original, selection or stop".into()),
+        None => {}
+    }
+    let heard = app.heard_spectral();
     let Some(doc) = &app.spectral.doc else { return Ok(json!({"clip": null})) };
     Ok(json!({
+        "heard": heard,
         "clip": doc.clip.0,
         "busy": doc.working.is_some(),
         "selection": doc.selection.extent().map(|(from, to)| [from, to]),

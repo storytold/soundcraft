@@ -1306,8 +1306,10 @@ fn real_time_properties_reach_the_instrument() {
 }
 
 #[test]
-fn a_drum_muted_or_not_soloed_in_the_drum_grid_is_not_played() {
-    for (key, word, heard_now) in [("mute", 1u32 << (36 - 32), vec![(38, 100)]), ("solo", 1 << (36 - 32), vec![(36, 100)])] {
+fn a_muted_note_or_a_drum_the_grid_silences_is_not_played() {
+    for (key, word, heard_now) in
+        [("none", 0, vec![(36, 100), (38, 100)]), ("mute", 1u32 << (36 - 32), vec![(38, 100)]), ("solo", 1 << (36 - 32), vec![(36, 100)])]
+    {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
         s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.keys"));
@@ -1315,6 +1317,10 @@ fn a_drum_muted_or_not_soloed_in_the_drum_grid_is_not_played() {
         for pitch in [36, 38] {
             seq.notes.push(soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480 });
         }
+        // A note muted by itself is never played.
+        let mut muted = soundcraft_midi::Note { pitch: 40, ..seq.notes[0] };
+        soundcraft_midi::set_muted(&mut muted, true);
+        seq.notes.push(muted);
         let cid = s.new_clip_id();
         s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 48_000, seq));
         s.edit.values.insert(format!("drum.{}.{key}.1", t.0), f64::from(word));

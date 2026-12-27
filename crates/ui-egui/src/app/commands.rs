@@ -402,9 +402,7 @@ impl SoundApp {
         }
         self.add_timeline_width(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
-        if matches!(id, "session.save" | "session.save_as") {
-            self.settle_spectral();
-        }
+        self.settle_spectral_to_save(id);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open")
             && bounce::refuses_session_switch(self)
         {

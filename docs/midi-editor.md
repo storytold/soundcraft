@@ -22,4 +22,5 @@ zoom. "Dock Below the Tracks" puts it back.
 - **Drum Grid:** a row per drum of the track with its name, mute, solo, velocity and grid (`midi.drum_row`). The pencil adds or
   removes a hit and paints with a drag (`midi.hits_add`). Muted drums are left out of playback and of a bounce.
 
-Not there yet: muting single notes (the note format has no place for it).
+The Mute tool, Shift+M or the right-click menu mutes single notes: they stay in their place, hollow and struck through, and
+are neither played, bounced nor exported. The mark is the unused top bit of the note's release velocity.

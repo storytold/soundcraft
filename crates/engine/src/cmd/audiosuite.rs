@@ -192,7 +192,9 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
 /// it is not in `out` then.
 pub(super) fn replace(e: &mut Engine, (track, id): (TrackId, ClipId), clip: &Clip, by: &str, out: Vec<Vec<f32>>, keeps_gain: bool) {
     let frames = out.first().map_or(0, Vec::len);
-    let new_name = format!("{}-{by}", clip.name);
+    let suffix = format!("-{by}");
+    // Once is enough, however often the clip is processed that way.
+    let new_name = if by == "Spectral" && clip.name.ends_with(&suffix) { clip.name.clone() } else { format!("{}{suffix}", clip.name) };
     let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: out };

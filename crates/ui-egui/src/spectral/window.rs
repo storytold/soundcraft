@@ -6,7 +6,7 @@ use super::{Edit, Tool, pointer};
 use crate::SoundApp;
 use crate::localization::text;
 use crate::theme::{Tokens, mono};
-use crate::widgets::{fine_slider, icon_button};
+use crate::widgets::{FineSlider, icon_button};
 use egui::{Align2, Color32, FontId, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
 use soundcraft_dsp::spectral::{Fill, Selection};
 
@@ -212,7 +212,7 @@ fn slider(ui: &mut Ui, name: &str, tip: &str, value: &mut f64, range: std::ops::
         name.on_hover_text(text(tip));
     }
     ui.spacing_mut().slider_width = 120.0;
-    fine_slider(ui, value, range, "").labelled_by(id).changed()
+    FineSlider::new(value, range).integer().show(ui).labelled_by(id).changed()
 }
 
 fn wide(ui: &mut Ui, label: &str, tip: &str) -> bool {
