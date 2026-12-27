@@ -308,7 +308,7 @@ fn soloed(s: &Session, t: &Track) -> bool {
 }
 
 /// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.
-fn solo_source(s: &Session, t: &Track) -> bool {
+pub(crate) fn solo_source(s: &Session, t: &Track) -> bool {
     !t.inactive && t.kind != TrackKind::Vca && soloed(s, t)
 }
 

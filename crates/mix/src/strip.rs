@@ -339,6 +339,10 @@ pub(crate) struct Strip {
     /// The low-passes of this strip's LFE sends, when the session filters them.
     pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
+    /// How loud the strip is on the AFL/PFL listen bus as the last block left it: fading in or out of a solo.
+    pub(crate) listen_gain: f32,
+    /// An aux's alignment of its pre-fader signal on the listen bus (its pre-fader sends go unaligned).
+    pub(crate) listen_align: DelayLine,
 }
 
 /// Most clip notes a strip keeps track of for their note-offs.
@@ -529,6 +533,7 @@ impl Strip {
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
+        self.listen_align.clear();
         self.send_extra.iter_mut().for_each(DelayLine::clear);
     }
 
@@ -633,6 +638,8 @@ impl Strip {
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
+            listen_gain: 0.0,
+            listen_align: DelayLine::default(),
         }
     }
 }
@@ -782,6 +789,8 @@ pub(crate) struct Block {
     pub(crate) start: Option<Samples>,
     pub(crate) frames: usize,
     pub(crate) soloed_out: bool,
+    /// The strip keeps its pre-fader signal ([`Strip::pre`]) for PFL listening.
+    pub(crate) pre_tap: bool,
 }
 
 impl Block {
@@ -1344,7 +1353,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         strip.live.hear(loudest(&strip.buf, frames));
     }
     strip.muted = t.mixer.mute || soloed_out;
-    if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+    if blk.pre_tap || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         // Room for the longest block from the start: this one may be short.
         let room = strip.buf.first().map_or(0, Vec::len);
         strip.pre.resize_with(strip.buf.len(), || Vec::with_capacity(room));

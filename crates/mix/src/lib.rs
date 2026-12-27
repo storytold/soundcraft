@@ -75,6 +75,7 @@ mod automation;
 mod clips;
 mod instances;
 mod lfe;
+mod listen;
 mod live_midi;
 mod meter;
 mod midi;
@@ -105,6 +106,10 @@ pub use instances::{
     instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
+pub use listen::{
+    AFL_LEVEL_KEY, AFL_PFL_PATH_KEY, FADE as LISTEN_FADE, LISTEN_LEVEL_RANGE_DB, ListenMode, PFL_LEVEL_KEY, afl_pfl_path, afl_pfl_path_index,
+    listen_level_db, listen_mode, solo_shades, stored_listen_mode,
+};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
     MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
@@ -320,6 +325,8 @@ pub struct MixEngine {
     work: Vec<(usize, Strip)>,
     /// What a send with a moving level taps, with that level.
     send_buf: Vec<Vec<f32>>,
+    /// The AFL/PFL listen bus ([`listen`]).
+    listen: listen::Listen,
 }
 
 /// The weight ITU-R BS.1770 gives a speaker's channel in programme loudness: the LFE is left out,
@@ -413,6 +420,7 @@ impl MixEngine {
             start_values: true,
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
+            listen: listen::Listen::default(),
         }
     }
 
@@ -522,6 +530,10 @@ impl MixEngine {
     pub fn set_hardware_channels(&mut self, channels: usize) {
         self.device_channels = channels;
         self.physical.resize_with(channels.min(MAX_HARDWARE_CHANNELS), || vec![0.0; self.max_block]);
+        // Only a device plays the AFL/PFL path: its bus is made with the device's channels.
+        if channels > 0 {
+            self.listen.prepare(self.max_block, self.sample_rate);
+        }
     }
 
     /// Goes on with the device's output channels of `old`, an engine for blocks of the same length, and leaves it its
@@ -529,6 +541,8 @@ impl MixEngine {
     pub fn take_hardware_channels(&mut self, old: &mut MixEngine) {
         std::mem::swap(&mut self.device_channels, &mut old.device_channels);
         std::mem::swap(&mut self.physical, &mut old.physical);
+        std::mem::swap(&mut self.listen, &mut old.listen);
+        self.listen.reset();
         self.clear_hardware_output(self.max_block);
     }
 
@@ -591,6 +605,7 @@ impl MixEngine {
         // play, stop and locate.
         self.meters.values_mut().for_each(StripMeter::reset_levels);
         self.main_meter.reset_levels();
+        self.listen.reset();
     }
 
     /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
@@ -630,6 +645,8 @@ impl MixEngine {
             s.lfe.reset();
             s.listening = false;
         }
+        // The listen bus heard that input too.
+        self.listen.reset();
     }
 
     /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
@@ -832,8 +849,11 @@ impl MixEngine {
                 if !is_aux(t) {
                     strip.align_pre.reserve(ch);
                     strip.out_extra.reserve(ch);
-                    strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+                } else {
+                    // PFL lines an aux's pre-fader signal up with its output, in `outbuf`.
+                    strip.listen_align.reserve(ch);
                 }
+                strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
             }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
@@ -1000,8 +1020,14 @@ impl MixEngine {
         self.begin_block(s, pos, frames);
         stream::next_render_round();
         let start = (!self.monitor_only).then_some(self.moved_to);
-        let blk = Block { pos, start, frames, soloed_out: false };
         solo_muted_tracks(s, &mut self.solo_muted);
+        // AFL and PFL listen to the solos on their path: the main mix plays on, soloed or not.
+        let listening = listen::listen_mode(s);
+        if listening.is_some() {
+            self.solo_muted.iter_mut().for_each(|muted| *muted = false);
+        }
+        self.listen.begin(s, frames, self.device_channels);
+        let blk = Block { pos, start, frames, soloed_out: false, pre_tap: listening == Some(ListenMode::Pfl) };
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
@@ -1218,7 +1244,7 @@ impl MixEngine {
             st.align.set(align, ch);
             st.align.process_around(&mut st.buf, frames, st.heard.clone());
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+            if blk.pre_tap || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(align, ch);
                 st.align_pre.process_around(&mut st.pre, frames, st.heard.clone());
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
@@ -1357,6 +1383,14 @@ impl MixEngine {
             }
         }
         self.main_meter.measure(&self.main, frames, 0.0);
+        let main = listen::main_device_channels(s, self.device_channels);
+        let waits = (self.aux_latency, self.master_latency);
+        self.listen.finish(s, frames, waits, main, out, &mut self.physical);
+    }
+
+    /// The loudest sample of each channel of the AFL/PFL listen bus in the last block, after its level.
+    pub fn listen_peaks(&self) -> [f32; MAX_CHANNELS] {
+        self.listen.peaks()
     }
 
     /// The delay-compensation latency written onto `bus`: the slowest track insert, plus the
@@ -1407,6 +1441,7 @@ impl MixEngine {
     /// Send, meter and pan a processed strip into the busses, the main mix and the output paths.
     fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         strip.lfe.mutes.mark(strip.muted);
+        self.listen.tap(s, t, strip, blk, self.pan_law);
         self.route_strip_feeds(s, t, strip, blk);
         strip.lfe.settle(blk.frames);
     }
@@ -1843,3 +1878,6 @@ mod tests;
 
 #[cfg(test)]
 mod send_age_tests;
+
+#[cfg(test)]
+mod listen_tests;
