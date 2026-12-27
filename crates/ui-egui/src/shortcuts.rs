@@ -263,6 +263,10 @@ fn covered(app: &SoundApp, ctx: &egui::Context) -> bool {
 /// Whether an open dialog holds back every shortcut: one that does not float, Preferences, or Keyboard Shortcuts, where
 /// keys pressed are keys to give, or the progress of a session being opened.
 pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::spectral::window::has_keys(app) {
+        return true;
+    }
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts || app.opening.busy()
 }
 

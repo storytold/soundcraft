@@ -1958,6 +1958,11 @@ impl SoundApp {
 
     /// The Workspace window's level and Loop, for the preview under way and the next.
     fn set_preview_sound(&self, p: &soundcraft_playback::Player) {
+        // The Spectral Editor listens at its own level.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hears_spectral() {
+            return;
+        }
         p.set_preview(crate::panels::workspace::gain(self.ui.workspace_volume), self.ui.workspace_loop);
     }
 

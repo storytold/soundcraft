@@ -106,6 +106,10 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.unmix", "Unmix to Tracks...", "Clip > Unmix to Tracks...", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("ui.unmix", "Unmix to Tracks", "", None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("window.spectral", "Spectral Editor...", "Clip > Spectral Editor...", None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("ui.spectral", "Spectral Editor", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
@@ -1127,6 +1131,13 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.midi_zoom" => crate::panels::midi_editor::zoom::command,
         #[cfg(not(target_arch = "wasm32"))]
         "ui.unmix" => crate::unmix::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "ui.spectral" => crate::spectral::command,
+        #[cfg(not(target_arch = "wasm32"))]
+        "window.spectral" => |app, _| {
+            app.open_spectral(None)?;
+            Ok(json!({"open": true}))
+        },
         #[cfg(not(target_arch = "wasm32"))]
         "window.unmix" => |app, _| {
             app.open_unmix(None);

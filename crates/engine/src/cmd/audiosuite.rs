@@ -190,7 +190,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Puts `out` in the place of `clip` as a new source, its fades and its effects kept. `keeps_gain` keeps its gain too:
 /// it is not in `out` then.
-fn replace(e: &mut Engine, (track, id): (TrackId, ClipId), clip: &Clip, by: &str, out: Vec<Vec<f32>>, keeps_gain: bool) {
+pub(super) fn replace(e: &mut Engine, (track, id): (TrackId, ClipId), clip: &Clip, by: &str, out: Vec<Vec<f32>>, keeps_gain: bool) {
     let frames = out.first().map_or(0, Vec::len);
     let new_name = format!("{}-{by}", clip.name);
     let folder = crate::io::RenderFolder::for_session(e);

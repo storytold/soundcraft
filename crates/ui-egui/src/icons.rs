@@ -209,6 +209,36 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x, y), p(r, x + 0.54, y + 0.16)), 1.0, c);
             }
         }
+        "spectral_box" => {
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.2, 0.28), p(r, 0.8, 0.72)), 0.0, s, egui::StrokeKind::Middle);
+        }
+        "spectral_time" => {
+            for x in [0.34, 0.66] {
+                painter.line_segment([p(r, x, 0.12), p(r, x, 0.88)], s);
+            }
+            painter.rect_filled(Rect::from_min_max(p(r, 0.34, 0.12), p(r, 0.66, 0.88)), 0.0, c.gamma_multiply(0.35));
+        }
+        "spectral_band" => {
+            for y in [0.36, 0.64] {
+                painter.line_segment([p(r, 0.12, y), p(r, 0.88, y)], s);
+            }
+            painter.rect_filled(Rect::from_min_max(p(r, 0.12, 0.36), p(r, 0.88, 0.64)), 0.0, c.gamma_multiply(0.35));
+        }
+        "lasso" => {
+            let line = [(0.42, 0.66), (0.2, 0.56), (0.16, 0.34), (0.4, 0.18), (0.7, 0.2), (0.86, 0.38), (0.74, 0.6), (0.42, 0.66), (0.34, 0.88)];
+            painter.add(Shape::line(line.iter().map(|(x, y)| p(r, *x, *y)).collect(), s));
+        }
+        "brush" => {
+            painter.line_segment([p(r, 0.84, 0.16), p(r, 0.48, 0.52)], Stroke::new(s.width * 1.6, c));
+            painter.circle_filled(p(r, 0.34, 0.68), r.width() * 0.17, c);
+        }
+        "wand" => {
+            painter.line_segment([p(r, 0.16, 0.84), p(r, 0.58, 0.42)], Stroke::new(s.width * 1.6, c));
+            for (x, y) in [(0.72, 0.28), (0.44, 0.18), (0.84, 0.56)] {
+                painter.line_segment([p(r, x - 0.08, y), p(r, x + 0.08, y)], s);
+                painter.line_segment([p(r, x, y - 0.08), p(r, x, y + 0.08)], s);
+            }
+        }
         "mute" => {
             painter.rect_stroke(Rect::from_min_max(p(r, 0.12, 0.36), p(r, 0.88, 0.64)), 1.0, s, egui::StrokeKind::Inside);
             painter.line_segment([p(r, 0.24, 0.84), p(r, 0.76, 0.16)], s);

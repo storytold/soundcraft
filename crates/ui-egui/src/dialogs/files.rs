@@ -14,6 +14,8 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
     {
         return false;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    app.settle_spectral();
     // Refused while another session is being opened: the command says so, there is nothing to ask.
     if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
         return false;

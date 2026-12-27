@@ -23,6 +23,7 @@ mod params;
 pub mod pitch_detect;
 pub mod plugin_activity;
 pub mod plugins;
+pub mod spectral;
 pub mod spectrum;
 mod util;
 pub mod view;

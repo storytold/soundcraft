@@ -51,6 +51,8 @@ pub mod plugin_windows;
 pub mod preferences;
 pub mod relay;
 pub mod shortcuts;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spectral;
 mod suite;
 pub mod theme;
 pub mod toolbar;
@@ -1116,6 +1118,9 @@ pub struct SoundApp {
     /// The clip being unmixed to tracks.
     #[cfg(not(target_arch = "wasm32"))]
     pub unmix: unmix::Unmix,
+    /// The Spectral Editor and the clip in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub spectral: spectral::Spectral,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     /// The session being read in the background, to open next.

@@ -797,6 +797,8 @@ pub struct Engine {
     offered_session: Option<io::LoadedSession>,
     /// The parts of a clip, waiting for their `clip.unmix_place`.
     unmixed: Option<cmd::unmix::UnmixedClip>,
+    /// An edited clip, waiting for its `clip.spectral_place`.
+    spectral: Option<cmd::spectral::SpectralClip>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
     movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
@@ -1019,6 +1021,7 @@ impl Engine {
             imports: Vec::new(),
             offered_session: None,
             unmixed: None,
+            spectral: None,
             movie: None,
             live_plugins: None,
             temporary_plugins: true,
@@ -1119,6 +1122,11 @@ impl Engine {
     /// Hands over the parts of a clip, separated off the UI thread: the next `clip.unmix_place` makes tracks of them.
     pub fn offer_unmixed(&mut self, parts: cmd::unmix::UnmixedClip) {
         self.unmixed = Some(parts);
+    }
+
+    /// Hands over a clip edited in the Spectral Editor: the next `clip.spectral_place` puts it in the session.
+    pub fn offer_spectral(&mut self, clip: cmd::spectral::SpectralClip) {
+        self.spectral = Some(clip);
     }
 
     /// The file the last [`TransportRequest::Preview`] is about, as `file.preview_audio`

@@ -87,20 +87,7 @@ fn place(e: &mut Engine, p: &Value) -> Result<Value> {
         let source = crate::io::add_rendered(s, folder.as_ref(), &name, AudioBuffer { sample_rate: rate, channels });
         let id = s.new_clip_id();
         crate::edit::place_clip(s, new, Clip::audio(id, name, source, 0, range.start, range.len()));
-        // Beneath the one before it, at the level and place in the mix of the clip's track.
-        if let Some(at) = s.track_index(new) {
-            let mut track = s.tracks.remove(at);
-            if let Some(from) = &from {
-                track.folder = from.folder;
-                track.mixer.output = from.mixer.output.clone();
-                track.mixer.volume_db = from.mixer.volume_db;
-                if from.mixer.pan.len() == track.mixer.pan.len() {
-                    track.mixer.pan.clone_from(&from.mixer.pan);
-                }
-            }
-            let at = s.track_index(under).map_or(s.tracks.len(), |i| i + 1);
-            s.tracks.insert(at.min(s.tracks.len()), track);
-        }
+        put_under(s, new, track, under);
         under = new;
         tracks.push(new);
     }
@@ -108,6 +95,23 @@ fn place(e: &mut Engine, p: &Value) -> Result<Value> {
     s.edit.selected_tracks.clone_from(&tracks);
     s.edit.selected_clips.clear();
     Ok(json!({"tracks": tracks, "muted": muted}))
+}
+
+/// Puts the track `new` beneath `under`, at the level and place in the mix of `like`.
+pub(super) fn put_under(s: &mut Session, new: TrackId, like: TrackId, under: TrackId) {
+    let from = s.track(like).cloned();
+    let Some(at) = s.track_index(new) else { return };
+    let mut track = s.tracks.remove(at);
+    if let Some(from) = from {
+        track.folder = from.folder;
+        track.mixer.volume_db = from.mixer.volume_db;
+        if from.mixer.pan.len() == track.mixer.pan.len() {
+            track.mixer.pan = from.mixer.pan;
+        }
+        track.mixer.output = from.mixer.output;
+    }
+    let at = s.track_index(under).map_or(s.tracks.len(), |i| i + 1);
+    s.tracks.insert(at.min(s.tracks.len()), track);
 }
 
 #[cfg(test)]

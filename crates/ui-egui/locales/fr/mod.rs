@@ -668,6 +668,93 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Mute Notes" => "Rendre des notes muettes",
         "Mute or Unmute Notes (Shift+M)" => "Muet : activer ou désactiver (Maj+M)",
         "Mute: click a note to mute it or let it play again" => "Muet : cliquez sur une note pour la rendre muette ou la réactiver",
+        "Rectangle: drag over a time and its frequencies (1)" => "Rectangle : encadrez un moment et ses fréquences (1)",
+        "Time: drag over a time, with all its frequencies (2)" => "Temps : sélectionnez un moment, avec toutes ses fréquences (2)",
+        "Frequencies: drag over frequencies, for the whole clip (3)" => "Fréquences : sélectionnez une bande, sur tout le clip (3)",
+        "Lasso: draw a line around the sound (4)" => "Lasso : entourez le son à main levée (4)",
+        "Brush: paint over the sound (5)" => "Pinceau : peignez sur le son (5)",
+        "Magic wand: click a sound to select all of it (6)" => "Baguette magique : cliquez sur un son pour le sélectionner en entier (6)",
+        "Wait until the edit under way is done" => "Attendez la fin de la retouche en cours",
+        "Select something in the picture first" => "Sélectionnez d'abord une zone dans l'image",
+        "The edit failed" => "La retouche a échoué",
+        "There was nothing to change there" => "Il n'y avait rien à modifier à cet endroit",
+        "Layer {n}" => "Calque {n}",
+        "Apply or discard the edits of the clip in the Spectral Editor first" => {
+            "Appliquez ou abandonnez d'abord les retouches du clip ouvert dans l'éditeur spectral"
+        }
+        "Finish recording first" => "Terminez d'abord l'enregistrement",
+        "No clip is open in the Spectral Editor" => "Aucun clip n'est ouvert dans l'éditeur spectral",
+        "There are no edits to apply" => "Il n'y a aucune retouche à appliquer",
+        "Applied to the clip" => "Appliqué au clip",
+        "Applied to the clip; new tracks for the layers: {n}" => "Appliqué au clip ; nouvelles pistes pour les calques : {n}",
+        "There is no audio output to listen with" => "Aucune sortie audio n'est disponible pour l'écoute",
+        "There is no sound there" => "Il n'y a pas de son à cet endroit",
+        "Spectral Editor" => "Éditeur spectral",
+        "Spectral Editor..." => "Éditeur spectral...",
+        "Apply Spectral Edits" => "Appliquer les retouches spectrales",
+        "Apply the edits to the clip?" => "Appliquer les retouches au clip ?",
+        "Apply and Close" => "Appliquer et fermer",
+        "Close Without Applying" => "Fermer sans appliquer",
+        "Go On Editing" => "Continuer les retouches",
+        "Listen to the selected time, or from the cursor on (Space)" => "Écouter le moment sélectionné, ou depuis le curseur (Espace)",
+        "Play it over and over" => "Lire en boucle",
+        "Selection Alone" => "Sélection seule",
+        "Listens to nothing but what is selected" => "Fait entendre uniquement ce qui est sélectionné",
+        "Before" => "Avant",
+        "Listens to the clip without the edits" => "Fait entendre le clip sans les retouches",
+        "Apply to the Clip" => "Appliquer au clip",
+        "Puts the edited sound in the session, and the layers on new tracks" => {
+            "Place le son retouché dans la session, et les calques sur de nouvelles pistes"
+        }
+        "Overtones" => "Harmoniques",
+        "Selects the overtones of the sound with it" => "Sélectionne aussi les harmoniques du son",
+        "Brush Size" => "Taille du pinceau",
+        "Wand Reach (dB)" => "Tolérance de la baguette (dB)",
+        "How much softer than the place clicked a sound may be to be selected with it" => {
+            "De combien un son peut être plus faible que l'endroit cliqué pour être sélectionné avec lui"
+        }
+        "Shift adds to the selection" => "Maj ajoute à la sélection",
+        "Edit the Selection" => "Retoucher la sélection",
+        "Layers" => "Calques",
+        "Move to a Layer" => "Envoyer vers un calque",
+        "Takes the selection out of the clip; the layer becomes a track of its own" => {
+            "Retire la sélection du clip ; le calque devient une piste à part"
+        }
+        "Erase (Delete)" => "Effacer (Suppr)",
+        "Takes the selection out of the sound" => "Retire la sélection du son",
+        "Repair" => "Réparer",
+        "Fills the selection with what is around it: a click, a cough, a whistle" => {
+            "Comble la sélection avec ce qui l'entoure : un clic, une toux, un sifflement"
+        }
+        "Automatic" => "Automatique",
+        "What is before and after" => "Ce qui précède et ce qui suit",
+        "The frequencies beside it" => "Les fréquences voisines",
+        "Gain (dB)" => "Gain (dB)",
+        "Change the Gain" => "Modifier le gain",
+        "Makes the selection softer or louder" => "Rend la sélection plus faible ou plus forte",
+        "Keep Only the Selection" => "Garder seulement la sélection",
+        "Erases everything else" => "Efface tout le reste",
+        "Listen to the layer" => "Écouter le calque",
+        "Put Back" => "Remettre",
+        "Puts the layer back in the clip" => "Remet le calque dans le clip",
+        "Darkest Level (dB)" => "Niveau le plus sombre (dB)",
+        "Brightest Level (dB)" => "Niveau le plus clair (dB)",
+        "Fit to the Sound" => "Adapter au son",
+        "Sets the brightest level to the loudest sound in view" => "Règle le niveau le plus clair sur le son le plus fort affiché",
+        "Sharpness" => "Netteté",
+        "Of Times" => "Du temps",
+        "Balanced" => "Équilibrée",
+        "Of Frequencies" => "Des fréquences",
+        "Working..." => "Calcul en cours...",
+        "The clip was changed in the session meanwhile." => "Le clip a été modifié dans la session entre-temps.",
+        "Load It Again" => "Le recharger",
+        "Selected: {from} to {to}" => "Sélection : {from} à {to}",
+        "Wheel: move · Ctrl+wheel: zoom in time · Alt+wheel: zoom in frequencies · right drag: move the picture" => {
+            "Molette : se déplacer · Ctrl+molette : zoom temporel · Alt+molette : zoom des fréquences · glisser au clic droit : déplacer l'image"
+        }
+        "Spectrum" => "Spectre",
+        "Drag to move in time; double-click to see the whole clip" => "Glissez pour vous déplacer ; double-cliquez pour voir tout le clip",
+        "Repair With" => "Réparer avec",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",
@@ -4014,6 +4101,9 @@ error_templates! {
     "`{name}` must be {min} to {max}" => "`{name}` doit être compris entre {min} et {max}",
     "view must be a string: piano_roll, drums, step_grid or fretboard" => "la vue doit être un texte : piano_roll, drums, step_grid ou fretboard",
     "unknown view; use piano_roll, drums, step_grid or fretboard" => "vue inconnue ; utilisez piano_roll, drums, step_grid ou fretboard",
+    "`{name}` is too long to edit (at most {secs} s)" => "`{name}` est trop long à retoucher ({secs} s au maximum)",
+    "nothing was edited in the Spectral Editor" => "rien n'a été retouché dans l'éditeur spectral",
+    "the clip was changed meanwhile" => "le clip a été modifié entre-temps",
     "that insert is empty" => "cet insert est vide",
     "outboard hardware is recorded, not rendered" => "un appareil externe s'enregistre, il ne peut pas être calculé",
     "too much audio to process in one command" => "trop d'audio à traiter en une seule fois",

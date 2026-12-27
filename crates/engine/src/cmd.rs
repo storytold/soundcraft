@@ -50,6 +50,7 @@ pub mod relay;
 mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
+pub mod spectral;
 mod steps;
 mod strip_silence;
 mod surround;
@@ -245,6 +246,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(strip_silence::specs());
         v.extend(room_tone::specs());
         v.extend(unmix::specs());
+        v.extend(spectral::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());
         v
