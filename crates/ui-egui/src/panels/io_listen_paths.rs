@@ -266,12 +266,12 @@ pub(crate) fn solo_mode_menu(app: &mut SoundApp, id: &str, params: Value) {
 }
 
 /// The solo mode the status line last said (or found when the app started): the mode in effect and,
-/// in AFL or PFL, the path (by its place, so a rename is no change) and whether it is missing on the
-/// open device.
-#[derive(Debug, Default, PartialEq)]
+/// in AFL or PFL, the path (its place and name) and whether it is missing on the open device.
+#[derive(Debug, Default)]
 pub(crate) struct SoloSeen {
     mode: Option<ListenMode>,
     path: Option<usize>,
+    name: String,
     lacking: bool,
 }
 
@@ -295,56 +295,76 @@ impl SoundApp {
             self.solos_cleared = true;
         }
         let after_open = std::mem::take(&mut self.solo_after_open);
-        self.follow_solo_mode(after_open);
+        // An I/O Setup edit that leaves the path where it was has renamed it: no news.
+        self.follow_solo_mode(after_open, id == "setup.io");
     }
 
-    /// Once a frame, on a device of `device` outputs (`None`: none open): what no command changed,
-    /// such as a device with more or fewer outputs, or a session recovered. Said after the line
-    /// already there, which is about the same news (the device, the recovery), not in its place.
-    pub(crate) fn follow_solo_frame(&mut self, device: Option<usize>) {
-        self.solo_device = device;
-        self.follow_solo_mode(true);
+    /// Once a frame: what no command changed, such as a device with more or fewer outputs, or a
+    /// session recovered. Said after a line said since the last frame (the device's, the
+    /// recovery's), which is about the same news, rather than in its place.
+    pub(crate) fn follow_solo_frame(&mut self) {
+        self.follow_solo_mode(true, false);
+        self.solo_frame_mark = self.ui.announcements;
     }
 
-    /// The solo mode in effect now, as [`SoloSeen`] keeps it.
-    pub(crate) fn solo_now(&self) -> SoloSeen {
+    /// The outputs of the open device, if any.
+    fn solo_device(&self) -> Option<usize> {
+        device_outputs(self.player.as_ref().map(|player| player.device_channels))
+    }
+
+    /// The solo mode in effect now: the mode, the path's place and name, and whether it is missing on
+    /// the open device.
+    fn solo_now(&self) -> (Option<ListenMode>, Option<usize>, &str, bool) {
         let s = self.engine.session();
         let mode = soundcraft_mix::listen_mode(s);
         let path = mode.and_then(|_| soundcraft_mix::afl_pfl_path_index(s));
+        let output = path.and_then(|i| s.outputs.get(i));
         // The main path always plays; another needs its channels on the device.
-        let lacking = path
-            .filter(|i| *i != 0)
-            .and_then(|i| s.outputs.get(i))
-            .zip(self.solo_device)
-            .is_some_and(|(p, channels)| !soundcraft_mix::output_path_fits(p, channels));
-        SoloSeen { mode, path, lacking }
+        let lacking =
+            output.filter(|_| path != Some(0)).zip(self.solo_device()).is_some_and(|(p, channels)| !soundcraft_mix::output_path_fits(p, channels));
+        (mode, path, output.map_or("", |p| p.name.as_str()), lacking)
+    }
+
+    /// Takes the solo mode in effect as said, saying nothing: when the app starts.
+    pub(crate) fn take_solo_mode(&mut self) {
+        let (mode, path, name, lacking) = self.solo_now();
+        self.solo_seen = Some(SoloSeen { mode, path, name: name.to_owned(), lacking });
     }
 
     /// Says the solo mode in effect on the status line when it changes, whatever changed it: a menu, a
     /// command from anywhere, Undo or Redo, another session, its AFL/PFL path set or deleted, or a
     /// device with more or fewer outputs, which the path then fits or not. Once per change; nothing
     /// otherwise, so a newer line stays. A device gone says nothing (its own line says so), nor does a
-    /// rename of the path. With `join`, the line goes after the one there (a session opened, a
-    /// device found) rather than in its place. Allocates only when it says something.
-    pub(crate) fn follow_solo_mode(&mut self, join: bool) {
-        let now = self.solo_now();
+    /// `rename` of the path. With `join`, the line goes after one said since the last frame (a session
+    /// opened, a device found), never after its own or an older one. Allocates only when it changes.
+    pub(crate) fn follow_solo_mode(&mut self, join: bool, rename: bool) {
         let cleared = std::mem::take(&mut self.solos_cleared);
+        let device = self.solo_device();
+        let (mode, path, name, lacking) = self.solo_now();
         let Some(seen) = &self.solo_seen else {
-            self.solo_seen = Some(now);
+            self.take_solo_mode();
             return;
         };
-        // A device gone: what the line said last stays the news, until a device the path fits or not.
-        let device_gone = self.solo_device.is_none() && seen.mode == now.mode && seen.path == now.path;
-        if *seen == now || device_gone {
+        let same_place = seen.mode == mode && seen.path == path;
+        if same_place && seen.lacking == lacking && seen.name == name {
             return;
         }
-        let s = self.engine.session();
-        let name = now.path.and_then(|i| s.outputs.get(i)).map_or("", |p| p.name.as_str());
-        let line = solo_mode_line(now.mode, name, now.lacking, cleared);
-        self.solo_seen = Some(now);
-        let before = self.ui.status.trim_end().trim_end_matches('.');
-        let said = if join && !before.is_empty() { format!("{before}. {line}") } else { line };
+        // A device gone: what the line said last stays the news, until a device the path fits or not.
+        if same_place && device.is_none() {
+            return;
+        }
+        if same_place && seen.lacking == lacking && rename {
+            self.take_solo_mode();
+            return;
+        }
+        let line = solo_mode_line(mode, name, lacking, cleared);
+        self.take_solo_mode();
+        let fresh = self.ui.announcements != self.solo_said_at && self.ui.announcements != self.solo_frame_mark;
+        let before = self.ui.status.trim_end();
+        let before = before.strip_suffix('.').unwrap_or(before);
+        let said = if join && fresh && !before.is_empty() { format!("{before}. {line}") } else { line };
         self.ui.say(said);
+        self.solo_said_at = self.ui.announcements;
     }
 }
 
@@ -393,10 +413,17 @@ mod tests {
         assert_eq!(solo_mode_line(None, "", false, false), "Solo Mode: SIP");
     }
 
+    /// A player on a device of `outputs` outputs (0: the silent clock).
+    fn set_device(app: &mut SoundApp, outputs: u16) {
+        let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.device_channels = outputs;
+        app.player = Some(player);
+    }
+
     /// An app on a device of `outputs` outputs, with "Phones" (channels 3-4) as the AFL/PFL path.
-    fn on_device(outputs: usize) -> SoundApp {
+    fn on_device(outputs: u16) -> SoundApp {
         let mut app = app();
-        app.solo_device = Some(outputs);
+        set_device(&mut app, outputs);
         app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
         app
     }
@@ -411,7 +438,7 @@ mod tests {
         // Said once: a newer line stays, through more commands and frames that change nothing.
         app.ui.say("a newer line".into());
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
-        app.follow_solo_frame(Some(2));
+        app.follow_solo_frame();
         assert_eq!(app.ui.status, "a newer line");
         app.run("options.solo_mode_pfl", json!({})).unwrap();
         assert_eq!(app.ui.status, "Solo Mode: PFL (Phones unavailable: solos aren't heard)");
@@ -465,40 +492,63 @@ mod tests {
     }
 
     /// A device with fewer or more outputs: said once when the path stops fitting, and again when it
-    /// fits, after the line about the device; frames in between, and a device gone, say nothing.
+    /// fits, after a line about the device said since the last frame, and in place of anything older
+    /// or its own; frames in between, and a device gone, say nothing.
     #[test]
     fn a_device_channel_count_change_says_whether_the_path_fits() {
         let mut app = on_device(4);
         app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.follow_solo_frame();
         app.ui.say("Audio output: Small is in use.".into());
-        app.follow_solo_frame(Some(2));
+        set_device(&mut app, 2);
+        app.follow_solo_frame();
         assert_eq!(app.ui.status, "Audio output: Small is in use. Solo Mode: AFL (Phones unavailable: solos aren't heard)");
         app.ui.say("a newer line".into());
-        app.follow_solo_frame(Some(2));
+        app.follow_solo_frame();
         assert_eq!(app.ui.status, "a newer line");
         // No device, or the silent clock: nothing to judge by, and nothing said over the device's own line.
         app.ui.say("Audio output: Small is unavailable.".into());
-        app.follow_solo_frame(device_outputs(Some(0)));
-        app.follow_solo_frame(device_outputs(None));
+        set_device(&mut app, 0);
+        app.follow_solo_frame();
+        app.player = None;
+        app.follow_solo_frame();
         assert_eq!(app.ui.status, "Audio output: Small is unavailable.");
-        app.ui.status.clear();
-        app.follow_solo_frame(device_outputs(Some(8)));
+        // A device found with nothing said about it, under an old line: the line is replaced, not grown.
+        set_device(&mut app, 8);
+        app.follow_solo_frame();
         assert_eq!(app.ui.status, "Solo Mode: AFL (to Phones)");
+        set_device(&mut app, 2);
+        app.follow_solo_frame();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)", "not joined to its own line");
     }
 
-    /// What changes the mode outside a command (here the engine itself, as a recovery's session does)
-    /// is said by the host's next frame, after the line already there.
+    /// A command in the drain judges the path by the device open now, even one opened earlier in the
+    /// same frame.
     #[test]
-    fn a_frame_says_a_change_no_command_made() {
+    fn a_command_judges_the_path_by_the_device_open_now() {
         let mut app = on_device(4);
-        app.engine.execute("options.solo_mode", &json!({"mode": "afl"})).unwrap();
-        app.ui.say("Recovered Song.".into());
-        let ctx = egui::Context::default();
-        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
-        let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
-        assert_eq!(app.ui.status, "Recovered Song. Solo Mode: AFL (to Phones)");
-        let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
-        assert_eq!(app.ui.status, "Recovered Song. Solo Mode: AFL (to Phones)", "said once");
+        set_device(&mut app, 2);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        assert_eq!(app.ui.status, "Solo Mode: AFL (Phones unavailable: solos aren't heard)");
+    }
+
+    /// Another session whose path is another output at the same place: said.
+    #[test]
+    fn another_session_with_another_path_in_the_same_place_is_said() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (a, b) = (scratch.path().join("A.scraft"), scratch.path().join("B.scraft"));
+        let mut app = on_device(8);
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.run("session.save_as", json!({"path": a})).unwrap();
+        app.run("setup.io", json!({"action": "delete_output", "name": "Phones"})).unwrap();
+        app.run("setup.io", json!({"action": "create_output", "name": "Cue", "first_channel": 2, "format": "stereo"})).unwrap();
+        app.run("setup.afl_pfl_path", json!({"path": "Cue"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.run("session.save_as", json!({"path": b})).unwrap();
+        app.run("session.open", json!({"path": a})).unwrap();
+        assert_eq!(app.ui.status, "Opened A. Solo Mode: AFL (to Phones)");
+        app.run("session.open", json!({"path": b})).unwrap();
+        assert_eq!(app.ui.status, "Opened B. Solo Mode: AFL (to Cue)");
     }
 
     /// A rename of the path keeps the mode and where it is heard: nothing is said over a newer line.
