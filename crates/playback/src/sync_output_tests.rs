@@ -1353,3 +1353,26 @@ fn the_note_ends_when_the_audio_stops_coming_before_the_app_sees_the_failure() {
     while sent.recv_timeout(Duration::from_millis(500)).expect("the worker wakes for the new block").1 != [0x90, 60, 100] {}
     drop(output);
 }
+
+/// A locate behind the loop end while the loop plays: the audio goes on from the loop start, and so
+/// does what the MIDI outputs are told, from the first callback after it.
+#[test]
+fn a_locate_behind_the_loop_end_is_presented_at_the_loop_start() {
+    use crate::sync_clock::{DeviceTiming, Publisher, View};
+    let (_, mut state, tx, _) = crate::tests::spike_session(0);
+    let view = View::default();
+    tx.send(crate::Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
+    tx.send(crate::Cmd::Play { from: 0, end: None, looped: Some(soundcraft_time::Range::new(0, 9_600)) }).unwrap();
+    let start = Instant::now();
+    let frames = 256;
+    state.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), 0));
+    state.fill(&mut vec![0.0; 2 * frames], 2);
+    // Ten loop lengths and a bit behind the end: a position that wraps to the middle of the loop.
+    tx.send(crate::Cmd::Locate(100_000)).unwrap();
+    state.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), frames));
+    state.fill(&mut vec![0.0; 2 * frames], 2);
+    let at = start + Duration::from_secs_f64((frames as f64 + 0.5) / 48_000.0);
+    let block = view.lock().unwrap().read(at, true, 0).0.unwrap().current(at);
+    let sample = block.sample_heard_at(at);
+    assert!((0.0..frames as f64).contains(&sample), "presented at {sample}, not at the loop start");
+}
