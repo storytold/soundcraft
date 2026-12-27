@@ -923,7 +923,9 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
 
 /// Whether `path` still names the regular file `file` is open on. On Unix that compares device
 /// and inode, which also catches a folder above `path` replaced by a link; elsewhere it checks
-/// that the pathname is a regular file that is not a link.
+/// that the pathname is a regular file that is not a link and that its length and creation time
+/// equal those of the open file. That is a best effort, not a file identity: a file recreated
+/// under the same name within a few seconds can get the old creation time.
 fn still_the_created_file(file: &File, path: &Path) -> bool {
     let Ok(opened) = file.metadata() else { return false };
     let Ok(named) = std::fs::symlink_metadata(path) else { return false };
@@ -937,7 +939,8 @@ fn still_the_created_file(file: &File, path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        opened.len() == named.len()
+        // Best effort, not a file identity: an unreadable creation time keeps the file.
+        opened.len() == named.len() && matches!((opened.created(), named.created()), (Ok(a), Ok(b)) if a == b)
     }
 }
 
