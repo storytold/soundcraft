@@ -108,6 +108,9 @@ pub struct Key {
 struct WindowFlags {
     configured: AtomicBool,
     closed: AtomicBool,
+    /// The compositor answered the decoration request (its first `configure`). Until then the
+    /// window may not take a buffer.
+    decorated: AtomicBool,
     /// The compositor left the window's title bar to us (client-side decorations): it has none.
     bare: AtomicBool,
 }
@@ -354,8 +357,13 @@ impl Shared {
         window.top.set_max_size(width, height);
         window.surface.commit();
         let until = Instant::now() + CONFIGURE_WAIT;
-        while !window.flags.configured.load(Ordering::Relaxed) {
-            match self.roundtrip(until) {
+        // The window's configure, and the decoration's: xdg-decoration (v1) makes a buffer
+        // attached before the decoration's first configure a protocol error.
+        let ready = |w: &Window| w.flags.configured.load(Ordering::Relaxed) && (w.decoration.is_none() || w.flags.decorated.load(Ordering::Relaxed));
+        while !ready(&window) {
+            // The deadline holds even while the compositor keeps answering everything else.
+            let waited = if Instant::now() < until { self.roundtrip(until) } else { Err(Waited::Late) };
+            match waited {
                 Ok(()) => {}
                 // Only this window failed: the editors already open go on, and this view may
                 // still open on X11.
@@ -370,7 +378,6 @@ impl Shared {
                 }
             }
         }
-        // The decoration's configure comes before the window's: by now we know.
         if needs_title_bar && window.flags.bare.load(Ordering::Relaxed) {
             self.destroy(&window);
             return Err("the Wayland compositor gives the editor window no title bar".into());
@@ -661,10 +668,13 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Arc<WindowFlags>> for Globals {
 
 impl Dispatch<deco::ZxdgToplevelDecorationV1, Arc<WindowFlags>> for Globals {
     fn event(g: &mut Globals, _: &deco::ZxdgToplevelDecorationV1, e: deco::Event, f: &Arc<WindowFlags>, _: &Connection, _: &QueueHandle<Globals>) {
-        // `set_mode` is a request: the compositor may still leave the title bar to us.
-        if let deco::Event::Configure { mode: WEnum::Value(deco::Mode::ClientSide) } = e {
-            f.bare.store(true, Ordering::Relaxed);
-            g.bare = true;
+        // `set_mode` is a request: the compositor may still leave the title bar to us. A change
+        // after the window opened only reaches later editors: the open one keeps its window.
+        if let deco::Event::Configure { mode } = e {
+            let bare = mode == WEnum::Value(deco::Mode::ClientSide);
+            f.bare.store(bare, Ordering::Relaxed);
+            g.bare |= bare;
+            f.decorated.store(true, Ordering::Relaxed);
         }
     }
 }
