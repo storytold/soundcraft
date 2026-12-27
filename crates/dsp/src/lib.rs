@@ -492,11 +492,13 @@ pub trait PluginEditor: Send {
 }
 
 /// The title of a plugin's editor window: the track's name, then the plugin's, so several open
-/// editors of one plugin can be told apart. Just the plugin's name without a track name.
+/// editors of one plugin can be told apart. Just the plugin's name without a track name. NULs in
+/// the track's name are left out: a plugin or system that takes the title as a C string can't have them.
 pub fn editor_title(plugin: &str, track: Option<&str>) -> String {
-    match track.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => format!("{t} — {plugin}"),
-        None => plugin.to_string(),
+    let track = track.unwrap_or_default().replace('\0', "");
+    match track.trim() {
+        "" => plugin.to_string(),
+        t => format!("{t} — {plugin}"),
     }
 }
 
@@ -637,6 +639,14 @@ mod trait_default_tests {
             assert_eq!(p.set_sample(Some(s)), info.id == "sampler", "{}", info.id);
             assert_eq!(p.set_sample(None), info.id == "sampler", "{}", info.id);
         }
+    }
+
+    #[test]
+    fn an_editor_title_names_the_track_without_its_nuls() {
+        assert_eq!(editor_title("Gain", None), "Gain");
+        assert_eq!(editor_title("Gain", Some(" Kick ")), "Kick — Gain");
+        assert_eq!(editor_title("Gain", Some("Ki\0ck\0")), "Kick — Gain");
+        assert_eq!(editor_title("Gain", Some("\0 \0")), "Gain", "nothing is left of the name");
     }
 
     #[test]

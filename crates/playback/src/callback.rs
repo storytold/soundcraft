@@ -2122,6 +2122,8 @@ impl Side {
     }
 
     /// Tells each editor the name of its track: a new editor, and every editor of a renamed track.
+    /// A plugin can keep the name in its state and mark that changed. A new editor's first name comes
+    /// with loading, so that is no change ([`Side::add_editor`]); a rename is.
     pub(crate) fn name_tracks(&mut self, s: &Session) {
         if self.editors.is_empty() {
             return;
@@ -2131,7 +2133,9 @@ impl Side {
             let Some(&name) = names.get(&key.0) else { continue };
             if self.named.get(key).is_none_or(|n| n != name) {
                 e.set_track_name(name);
-                self.named.insert(*key, name.to_string());
+                if self.named.insert(*key, name.to_string()).is_none() {
+                    let _ = e.state_changed();
+                }
             }
         }
     }
