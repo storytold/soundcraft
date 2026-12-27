@@ -91,21 +91,24 @@ struct Held {
 }
 
 /// A menu under `button` that stays open until Escape or a click outside. It keeps the rows it opened on, and `content`
-/// gets them: a row can lose its last step and go, and the next try must not miss it or land on another one.
+/// gets them: a row can lose its last step and go, and the next try must not miss it or land on another one. Once it was
+/// not drawn for a pass, it starts from `now` again.
 fn menu(ui: &Ui, button: &Response, give_back: bool, now: Held, content: impl FnOnce(&mut Ui, u8, &[u8])) {
     let ctx = ui.ctx();
     let id = Popup::default_response_id(button);
     let key = id.with("rows");
-    let mut held = ctx.data(|d| d.get_temp::<Held>(key)).filter(|held| held.clip == now.clip).unwrap_or_else(|| now.clone());
+    let pass = ctx.cumulative_pass_nr();
+    let kept = ctx.data(|d| d.get_temp::<(u64, Held)>(key)).filter(|(drawn, held)| *drawn + 1 >= pass && held.clip == now.clip);
+    let mut held = kept.map_or_else(|| now.clone(), |(_, held)| held);
     held.rows.extend(now.rows);
     held.rows.sort_unstable();
     held.rows.dedup();
     crate::widgets::button_menu(button, give_back, PopupCloseBehavior::CloseOnClickOutside, |ui| content(ui, held.pitch, &held.rows));
     let open = Popup::is_id_open(ctx, id);
     if open {
-        ctx.data_mut(|d| d.insert_temp(key, held));
+        ctx.data_mut(|d| d.insert_temp(key, (pass, held)));
     } else {
-        ctx.data_mut(|d| d.remove::<Held>(key));
+        ctx.data_mut(|d| d.remove::<(u64, Held)>(key));
     }
     ctx.accesskit_node_builder(button.id, |node| {
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
@@ -119,4 +122,47 @@ fn number(ui: &mut Ui, name: &str, value: &mut i64, range: std::ops::RangeInclus
         let label = ui.label(name);
         ui.add(egui::DragValue::new(value).range(range).suffix(suffix)).labelled_by(label.id);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+
+    #[derive(Default)]
+    struct State {
+        hidden: bool,
+        open: bool,
+        pitch: u8,
+        /// The row and rows the open menu worked on in the last pass.
+        got: Option<(u8, Vec<u8>)>,
+    }
+
+    #[test]
+    fn a_menu_opened_again_after_it_was_not_drawn_works_on_the_row_of_then() {
+        let draw = |ui: &mut Ui, s: &mut State| {
+            s.got = None;
+            if s.hidden {
+                return;
+            }
+            let button = ui.button("Fill");
+            if std::mem::take(&mut s.open) {
+                Popup::open_id(ui.ctx(), Popup::default_response_id(&button));
+            }
+            menu(ui, &button, false, Held { clip: 1, pitch: s.pitch, rows: vec![s.pitch] }, |_, pitch, rows| s.got = Some((pitch, rows.to_vec())));
+        };
+        let mut h = Harness::new_ui_state(draw, State { pitch: 36, ..Default::default() });
+        h.state_mut().open = true;
+        h.run_steps(2);
+        assert_eq!(h.state().got, Some((36, vec![36])));
+        // While it stays open it keeps its row, and the rows shown since.
+        h.state_mut().pitch = 38;
+        h.run_steps(2);
+        assert_eq!(h.state().got, Some((36, vec![36, 38])));
+        h.state_mut().hidden = true;
+        h.run_steps(2);
+        *h.state_mut() = State { open: true, pitch: 42, ..Default::default() };
+        h.run_steps(2);
+        assert_eq!(h.state().got, Some((42, vec![42])));
+    }
 }
