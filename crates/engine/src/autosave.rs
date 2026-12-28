@@ -552,14 +552,16 @@ pub struct Leftover {
 pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
-        let lock_path = dir.join(LOCK);
-        let Some(lock) = present(std::fs::OpenOptions::new().write(true).open(&lock_path), &lock_path) else { continue };
+        let Some(lock) = present(std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)), "opening a leftover autosave's lock file") else {
+            continue;
+        };
         if lock.try_lock().is_err() {
             continue;
         }
-        let origin_path = dir.join(ORIGIN);
-        let origin = present(std::fs::read_to_string(&origin_path), &origin_path).filter(|o| !o.is_empty());
-        let origin_saved = origin.as_ref().and_then(|o| present(std::fs::metadata(o).and_then(|m| m.modified()), Path::new(o)));
+        let origin =
+            present(std::fs::read_to_string(dir.join(ORIGIN)), "reading where a leftover autosave's document was saved").filter(|o| !o.is_empty());
+        let origin_saved =
+            origin.as_ref().and_then(|o| present(std::fs::metadata(o).and_then(|m| m.modified()), "reading when the original document was saved"));
         let saved = std::fs::metadata(dir.join(SESSION)).and_then(|m| m.modified());
         let plan = std::fs::metadata(dir.join(RECORDING));
         let recording = plan.as_ref().is_ok_and(|p| p.is_file());
@@ -619,10 +621,10 @@ fn saved_name(file: &Path) -> Option<String> {
     struct Named {
         name: String,
     }
-    if present(std::fs::metadata(file), file)?.len() > crate::io::session_limit() {
+    if present(std::fs::metadata(file), "reading the size of an autosaved session")?.len() > crate::io::session_limit() {
         return None;
     }
-    let read = present(std::fs::File::open(file), file)?.take(crate::io::session_limit());
+    let read = present(std::fs::File::open(file), "opening an autosaved session")?.take(crate::io::session_limit());
     serde_json::from_reader::<_, Named>(std::io::BufReader::new(read)).ok().map(|n| n.name)
 }
 
@@ -761,7 +763,7 @@ fn unfinished_takes(
         .filter(|src| s.pool.get(src.id).is_some())
         .filter_map(|src| {
             let path = crate::io::stored_path(&src.path, links).unwrap_or_else(|_| PathBuf::from(&src.path));
-            present(std::fs::canonicalize(&path), &path)
+            present(std::fs::canonicalize(path), "resolving the path of a source media file")
         })
         .collect();
     let (folders, media) = (take_folders(left), media_folders(e));
@@ -915,8 +917,7 @@ fn find_next_part(part: &Path, previous: &Path, managed: bool, mut exists: impl 
 
 /// The plan of the recording that never finished in `left`.
 fn unfinished_plan(left: &Leftover) -> Option<Recording> {
-    let plan_path = left.dir.join(RECORDING);
-    serde_json::from_str(&present(std::fs::read_to_string(&plan_path), &plan_path)?).ok()
+    serde_json::from_str(&present(std::fs::read_to_string(left.dir.join(RECORDING)), "reading the plan of an unfinished recording")?).ok()
 }
 
 /// The Media Folders `e` has in use that are connected.
@@ -956,7 +957,10 @@ fn named_take_folders(dir: &Path, name: &str, origin: Option<&str>) -> Vec<PathB
 /// The folders the takes of `left`'s recording can be in: where its session would record now, and
 /// everywhere it has recorded into since that recording started.
 fn take_folders(left: &Leftover) -> Vec<PathBuf> {
-    named_take_folders(&left.dir, &left.name, left.origin.as_deref()).into_iter().filter_map(|d| present(std::fs::canonicalize(&d), &d)).collect()
+    named_take_folders(&left.dir, &left.name, left.origin.as_deref())
+        .into_iter()
+        .filter_map(|d| present(std::fs::canonicalize(d), "resolving the path of a take folder"))
+        .collect()
 }
 
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
@@ -971,7 +975,7 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {
         return Err(refuse("not a regular file"));
     }
-    let folder = file.parent().and_then(|d| present(std::fs::canonicalize(d), d));
+    let folder = file.parent().and_then(|d| present(std::fs::canonicalize(d), "resolving the folder of a take"));
     if !folder.is_some_and(|d| folders.contains(&d)) {
         return Err(refuse("not in a folder SoundCraft records into"));
     }
@@ -1053,32 +1057,41 @@ fn is_take_header(head: &[u8], block: u64, header: impl Fn(u64) -> std::io::Resu
     })
 }
 
-fn present<T>(result: std::io::Result<T>, path: &Path) -> Option<T> {
+/// The kind of `err` and, when it has one, the OS error code: what a log line says about a failed
+/// file operation without the path, which can hold a user's name, project or share.
+fn os_error(err: &std::io::Error) -> String {
+    match err.raw_os_error() {
+        Some(code) => format!("{:?} (os error {code})", err.kind()),
+        None => format!("{:?}", err.kind()),
+    }
+}
+
+/// The value of `result`, or None when `operation` failed; a failure other than a missing file is
+/// logged.
+fn present<T>(result: std::io::Result<T>, operation: &str) -> Option<T> {
     match result {
         Ok(v) => Some(v),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
-            log::warn!("autosave: {}: {err}", path.display());
+            log::warn!("autosave: {operation} failed: {}", os_error(&err));
             None
         }
     }
 }
 
 fn remove_file_logged(path: impl AsRef<Path>) {
-    let path = path.as_ref();
     if let Err(err) = std::fs::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("autosave: removing {}: {err}", path.display());
+        log::warn!("autosave: removing an autosave file failed: {}", os_error(&err));
     }
 }
 
 fn remove_dir_logged(path: impl AsRef<Path>) {
-    let path = path.as_ref();
     if let Err(err) = std::fs::remove_dir_all(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("autosave: removing {}: {err}", path.display());
+        log::warn!("autosave: removing an autosave folder failed: {}", os_error(&err));
     }
 }
 
