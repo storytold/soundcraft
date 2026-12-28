@@ -248,6 +248,8 @@ pub fn new_session_view(s: &mut Session) {
 impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
+        // Before the inputs' marker, which makes the flag set non-empty.
+        cmd::upgrade_legacy_counters(&mut session);
         no_input::upgrade_legacy_inputs(&mut session);
         let doc = Arc::new(session);
         Engine {
@@ -324,8 +326,10 @@ impl Engine {
     }
 
     /// Replace the whole document (open / new); clears history. A session saved before "no
-    /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]).
+    /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]). One with no view flags
+    /// at all gets the Counters flag its Transport window showed without it.
     pub fn replace_session(&mut self, mut s: Session) {
+        cmd::upgrade_legacy_counters(&mut s);
         no_input::upgrade_legacy_inputs(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.transport_requests.clear();

@@ -72,6 +72,7 @@ pub use tab::tab_stop_ahead;
 
 /// Section visibility shared by the Transport window and its menus.
 pub use view_more::TransportSection;
+pub(crate) use view_more::upgrade_legacy_counters;
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.

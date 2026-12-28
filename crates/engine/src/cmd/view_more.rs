@@ -6,7 +6,7 @@ use super::{CommandSpec, always, str_param};
 use super::more_util::{exclusive_flag, set_flags, toggle_flag};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::EditState;
+use soundcraft_model::{EditState, Session};
 
 /// A view toggle: `{value?: bool}` sets it, otherwise it flips.
 macro_rules! flag {
@@ -26,6 +26,15 @@ pub enum TransportSection {
 
 // Distinguish an intentionally empty compact layout from a legacy session with no flags.
 const TRANSPORT_CONFIGURED: &str = "transport.visibility_configured";
+
+/// A session whose flag set is empty shows the Counters section without a flag of its own. When one
+/// is loaded the flag is stored, so that the open document and its saved copy agree, and showing a
+/// section and hiding it again leaves the session unmodified.
+pub(crate) fn upgrade_legacy_counters(s: &mut Session) {
+    if s.edit.flags.is_empty() {
+        s.edit.set_flag(TransportSection::Counters.flag(), true);
+    }
+}
 
 impl TransportSection {
     fn flag(self) -> &'static str {
@@ -388,6 +397,31 @@ mod tests {
             assert!(e.is_dirty(), "{id} toggled");
             e.execute(id, &json!({})).unwrap();
             assert!(!e.is_dirty(), "{id} toggled back");
+        }
+    }
+
+    #[test]
+    fn a_loaded_session_with_no_view_flags_stays_unmodified_when_a_section_is_shown_and_hidden() {
+        let mut legacy = Session::default();
+        legacy.edit.flags.clear();
+        let text = legacy.to_json().unwrap();
+        for open in [0, 1] {
+            let session = Session::from_json(&text).unwrap();
+            let mut e = Engine::default();
+            if open == 0 {
+                e.replace_session(session);
+            } else {
+                e = Engine::new(session);
+            }
+            assert!(TransportSection::Counters.visible(&e.session().edit), "the counter the window drew stays visible");
+            assert!(e.session().edit.flag(TransportSection::Counters.flag()), "it is stored in the loaded session");
+            assert!(!e.is_dirty());
+            for id in ["view.transport_midi_controls", "view.transport_output_meters", "view.transport_expanded", "view.transport_counters"] {
+                e.execute(id, &json!({})).unwrap();
+                assert!(e.is_dirty(), "{id} toggled");
+                e.execute(id, &json!({})).unwrap();
+                assert!(!e.is_dirty(), "{id} toggled back");
+            }
         }
     }
 
