@@ -688,8 +688,12 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         let longer = !muted && part.end > h.end();
                         // Notes an earlier trim hid past the clip's end stay silent when it gets longer.
                         let old_end = first_tick_from(&tempo, sr, h.end()).saturating_sub(host_tick);
+                        // The notes that stay, as they were and as they are cut at the old end.
+                        let (mut was, mut now) = (Vec::new(), Vec::new());
                         if longer && let ClipContent::Midi { sequence } = &mut h.content {
+                            was.extend(sequence.notes.iter().filter(|n| n.start < old_end).copied());
                             retain_midi_window(sequence, i64::MIN..old_end);
+                            now.clone_from(&sequence.notes);
                         }
                         if let ClipContent::Midi { sequence } = &mut h.content {
                             sequence.notes.extend(held.iter().filter(|(to, _)| *to == i).map(|(_, note)| {
@@ -702,6 +706,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         if longer {
                             h.trim_end_to(part.end);
                         }
+                        crate::clip_effects::follow_swing(s, hid, (&was, &now), (&[], &[]));
                     }
                     for (range, window) in beside {
                         let from = tempo.samples_to_ticks(range.start, sr);

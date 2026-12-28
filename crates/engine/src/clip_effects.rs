@@ -120,6 +120,33 @@ impl SwingState {
         self.slice(|tick| (tick >= delta).then(|| tick.saturating_sub(delta)), delta)
     }
 
+    /// Drops what is remembered of notes and aftertouch that `notes` and `ctrls`, those of the clip, no longer hold as
+    /// they were remembered: a note drawn later in the place of one must not inherit it.
+    pub(crate) fn retain_present(&mut self, notes: &[Note], ctrls: &[CtrlEvent]) {
+        let mut held: HashMap<(u8, u8, i64, i64), usize> = HashMap::new();
+        for n in notes {
+            *held.entry((n.channel, n.pitch, n.start, n.length)).or_insert(0) += 1;
+        }
+        let mut kept = BTreeSet::new();
+        self.notes.retain(|n| {
+            let Some(left) = held.get_mut(&(n.channel, n.pitch, n.cur_start, n.cur_len)).filter(|left| **left > 0) else { return false };
+            *left -= 1;
+            kept.insert(n.id);
+            true
+        });
+        let mut pressed: HashMap<(u8, u8, i64, i32), usize> = HashMap::new();
+        for c in ctrls {
+            if let CtrlKind::PolyPressure(key) = c.kind {
+                *pressed.entry((c.channel, key, c.tick, c.value)).or_insert(0) += 1;
+            }
+        }
+        self.ctrls.retain(|c| {
+            let Some(left) = pressed.get_mut(&(c.channel, c.key, c.cur_tick, c.value)).filter(|left| **left > 0) else { return false };
+            *left -= 1;
+            kept.contains(&c.note)
+        });
+    }
+
     /// Follows an edit that changed notes and aftertouch in place: `notes` and `ctrls` hold each one as it was and as it
     /// is. A note that now starts elsewhere or sits on another channel was placed by hand, so it leaves the state with its
     /// aftertouch. One that kept its start keeps its entry under the new key, and a new length is the one it keeps.
@@ -336,6 +363,29 @@ pub(crate) fn forget_gone(before: &Session, s: &mut Arc<Session>) {
     let edit = &mut Arc::make_mut(s).edit;
     edit.values.retain(|key, _| owner(key).is_none_or(|clip| !gone.contains(&clip)));
     edit.flags.retain(|key| owner(key).is_none_or(|clip| !gone.contains(&clip)));
+}
+
+/// Drops what Step Swing remembers of the notes and aftertouch that an edit, which found the session as `before`, took
+/// out or changed ([`SwingState::retain_present`]). An edit that keeps a note known through a change of its pitch or
+/// length tells [`follow_swing`] first.
+pub(crate) fn forget_edited_swing(before: &Session, s: &mut Arc<Session>) {
+    let states = s.edit.flags.range(STEP_SWING_STATE.to_string()..).take_while(|key| key.starts_with(STEP_SWING_STATE));
+    let clips: Vec<ClipId> = states.filter_map(|key| owner(key)).collect();
+    for id in clips {
+        let Some(clip) = s.all_clips().find(|c| c.id == id) else { continue };
+        let ClipContent::Midi { sequence } = &clip.content else { continue };
+        // Nothing to look at where the edit left both the clip and its state alone.
+        let as_it_was = before.all_clips().find(|c| c.id == id).is_some_and(|c| c.content == clip.content);
+        if as_it_was && raw_swing_state(before, id) == raw_swing_state(s, id) {
+            continue;
+        }
+        let Some(mut state) = swing_state(s, id) else { continue };
+        let had = (state.notes.len(), state.ctrls.len());
+        state.retain_present(&sequence.notes, &sequence.ctrls);
+        if (state.notes.len(), state.ctrls.len()) != had {
+            set_swing_state(Arc::make_mut(s), id, &state);
+        }
+    }
 }
 
 /// The id for a copy of `clip`, which gets the same Clip Effects.

@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Step Swing",
             [],
             None,
-            "{clip, amount: 0..100} → {swing, moved, note_map}; delays every second sixteenth, counted from the start of the bar the clip begins in, at 100 by a third of a sixteenth (as `swing` in event.quantize); moves the notes that start on those sixteenths and notes previously swung by Step Swing or step_set, and steps set later land there too; works in a clip too short for a step of the grid; a swung note keeps its original end-handling mode (keeping its end when it originally ended on a 1/32 line and its length otherwise) and its aftertouch ownership and timing across swing changes, so swinging back restores both; a swung note stays known through a transpose, a pitch or length edit, a start trim and a copy of part of its clip, and one a hand moves is placed by hand; notes placed elsewhere by hand stay, including one that starts exactly as late as the present swing, and so do notes the clip's end hides and aftertouch no swung note had; refused, with nothing changed, when more notes moved than the clip can remember",
+            "{clip, amount: 0..100} → {swing, moved, note_map}; delays every second sixteenth, counted from the start of the bar the clip begins in, at 100 by a third of a sixteenth (as `swing` in event.quantize); moves the notes that start on those sixteenths and notes previously swung by Step Swing or step_set, and steps set later land there too; works in a clip too short for a step of the grid; a swung note keeps its original end-handling mode (keeping its end when it originally ended on a 1/32 line and its length otherwise) and its aftertouch ownership and timing across swing changes, so swinging back restores both; a swung note stays known through a transpose, a pitch or length edit, a start trim and a copy of part of its clip, and one a hand moves is placed by hand, while one deleted is forgotten, so a note drawn in its place is placed by hand too; notes placed elsewhere by hand stay, including one that starts exactly as late as the present swing, and so do notes the clip's end hides and aftertouch no swung note had; refused, with nothing changed, when more notes moved than the clip can remember",
             always,
             step_swing
         ),
@@ -306,21 +306,7 @@ fn sync_step_swing_state(e: &mut Engine, cmd: &str, id: ClipId, l: &Layout, c: &
     if c.removed > 0
         && let Ok(seq) = seq_ref(e, id, cmd)
     {
-        let mut counts: HashMap<(u8, u8, i64, i64), usize> = HashMap::new();
-        for n in &seq.notes {
-            *counts.entry((n.channel, n.pitch, n.start, n.length)).or_insert(0) += 1;
-        }
-        let mut kept = std::collections::BTreeSet::new();
-        state.notes.retain(|sn| {
-            if let Some(left) = counts.get_mut(&(sn.channel, sn.pitch, sn.cur_start, sn.cur_len)).filter(|v| **v > 0) {
-                *left -= 1;
-                kept.insert(sn.id);
-                true
-            } else {
-                false
-            }
-        });
-        state.ctrls.retain(|sc| kept.contains(&sc.note));
+        state.retain_present(&seq.notes, &seq.ctrls);
     }
     let mut next_id = state.notes.iter().map(|n| n.id).max().unwrap_or(0).saturating_add(1);
     for &(step, n) in &c.added_swung {

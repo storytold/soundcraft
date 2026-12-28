@@ -2154,6 +2154,8 @@ impl Engine {
         }
         // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
         clip_effects::forget_gone(&before, &mut self.doc);
+        // Nor do notes it took out or changed leave a swing history for others to inherit.
+        clip_effects::forget_edited_swing(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
         let takes = Arc::clone(&self.takes);
         self.steps_made += 1;

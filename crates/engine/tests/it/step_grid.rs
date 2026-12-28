@@ -1218,6 +1218,66 @@ fn swung_notes_stay_swung_after_a_transpose_or_a_note_edit() {
     assert_eq!(starts(&mut e, clip, 41), [SIXTEENTH]);
 }
 
+/// Every other command that changes a swung note's pitch or length in place leaves it a swung note as well.
+#[test]
+fn swung_notes_stay_swung_through_the_other_note_commands() {
+    // Each edit, and the pitch and length the first note has once the swing is back at 0.
+    let first = json!([0]);
+    for (command, mut params, pitch, length) in [
+        ("midi.notes_move", json!({"indices": first, "semitones": 1}), 37, SIXTEENTH),
+        ("midi.notes_set", json!({"indices": first, "pitch": 40}), 40, SIXTEENTH),
+        ("midi.notes_set", json!({"indices": first, "length_ticks": 100}), 36, 100),
+        ("event.change_duration", json!({"set": 100}), 36, 100),
+        // The first note starts at 320: each of these cuts it at 400.
+        ("midi.notes_split", json!({"indices": first, "at_ticks": 400}), 36, 80),
+        ("midi.range_delete", json!({"start_ticks": 400, "end_ticks": 420}), 36, 80),
+        ("midi.range_insert", json!({"at_ticks": 400, "length_ticks": 20}), 36, 80),
+    ] {
+        let (mut e, clip) = swung_two();
+        params["clip"] = json!(clip);
+        params["clips"] = json!([clip]);
+        e.execute(command, &params).unwrap();
+        swing(&mut e, clip, 0);
+        assert_eq!(note_list(&mut e, clip).first(), Some(&(pitch, SIXTEENTH, length)), "{command} {params}");
+    }
+}
+
+/// Aftertouch follows its note through steps with the arrow keys, also after one that changed the order of the events.
+#[test]
+fn swung_aftertouch_goes_back_after_steps_of_a_move() {
+    let (mut e, clip) = fixture();
+    put(&mut e, clip, &[(36, 240, 150), (50, 600, 100)], &[(36, 260, 60), (50, 610, 70)]);
+    swing(&mut e, clip, 100);
+    // The note on 50 goes before the one on 36 in time, and then up a key.
+    for (ticks, semitones) in [(-480, 0), (0, 1)] {
+        let index = notes(&mut e, clip).iter().position(|n| n["pitch"] == 50).unwrap();
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [index], "ticks": ticks, "semitones": semitones})).unwrap();
+    }
+    let index = notes(&mut e, clip).iter().position(|n| n["pitch"] == 36).unwrap();
+    e.execute("midi.notes_move", &json!({"clip": clip, "indices": [index], "semitones": 2})).unwrap();
+    swing(&mut e, clip, 0);
+    assert_eq!(starts(&mut e, clip, 38), [SIXTEENTH]);
+    assert!(pressure(&e, clip).contains(&(260, 60)), "{:?}", pressure(&e, clip));
+}
+
+/// A note drawn by hand where a swung one was deleted or moved away has no part in its history: it stays.
+#[test]
+fn a_note_drawn_where_a_swung_one_was_stays() {
+    for (command, mut params) in [
+        ("midi.note_delete", json!({"indices": [0]})),
+        ("midi.notes_move", json!({"indices": [0], "ticks": 1000})),
+        ("event.quantize", json!({"grid": "1/4"})),
+    ] {
+        let (mut e, clip) = swung_two();
+        params["clip"] = json!(clip);
+        params["clips"] = json!([clip]);
+        e.execute(command, &params).unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": SIXTEENTH + 80, "length_ticks": SIXTEENTH - 80})).unwrap();
+        swing(&mut e, clip, 0);
+        assert!(starts(&mut e, clip, 36).contains(&(SIXTEENTH + 80)), "{command}");
+    }
+}
+
 /// A note that a hand edit moved is placed by hand: it stays when the swing is set again.
 #[test]
 fn a_swung_note_moved_by_hand_stays_where_it_was_put() {

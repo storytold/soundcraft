@@ -629,6 +629,12 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     // Copies come without aftertouch: it stays with the notes it was played on.
     let run = run.filter(|_| !copy);
     let mut run = run.filter(|run| run.continues(id, seq, &idx)).or_else(|| (with_pressure && !copy).then(|| NoteSteps::begin(id, seq)));
+    let was = seq.notes.clone();
+    // The aftertouch as it is now, in the order the move leaves it in: a run works it out from its first step.
+    let ctrls_was = match &run {
+        Some(run) => run.pressure(&seq.notes),
+        None => seq.ctrls.clone(),
+    };
     if copy {
         seq.notes.extend_from_slice(&moved);
     } else {
@@ -639,10 +645,9 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let Some(run) = &run {
-        let now: Vec<Note> = run.places.iter().filter_map(|&i| seq.notes.get(i).copied()).collect();
-        seq.ctrls.clone_from(&run.start.ctrls);
-        pressure_follows(&mut seq.ctrls, &run.start.notes, &now, false);
+        seq.ctrls = run.pressure(&seq.notes);
     }
+    let (now, ctrls_now) = (seq.notes.clone(), seq.ctrls.clone());
     let new_of = sort_tracked(seq);
     // Where the moved notes, or their copies, ended up after sorting, so the editor can keep them
     // selected. The copies were appended, so theirs are the places past the notes there before.
@@ -660,6 +665,7 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         run.left = seq.clone();
     }
     e.note_steps = run;
+    crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&ctrls_was, &ctrls_now));
     let map = note_map(id, new_of.iter().take(before).copied().map(Some));
     Ok(json!({"moved": if copy { moved.len() } else { idx.len() }, "indices": indices, "note_map": [map]}))
 }
@@ -680,6 +686,14 @@ pub(crate) struct NoteSteps {
 impl NoteSteps {
     fn begin(clip: ClipId, seq: &Sequence) -> Self {
         NoteSteps { clip, start: seq.clone(), places: (0..seq.notes.len()).collect(), moving: Vec::new(), left: Sequence::default() }
+    }
+
+    /// The aftertouch of the clip when the notes of `start` are where `notes`, the clip's now, has them.
+    fn pressure(&self, notes: &[Note]) -> Vec<soundcraft_midi::CtrlEvent> {
+        let now: Vec<Note> = self.places.iter().filter_map(|&i| notes.get(i).copied()).collect();
+        let mut ctrls = self.start.ctrls.clone();
+        pressure_follows(&mut ctrls, &self.start.notes, &now, false);
+        ctrls
     }
 
     fn continues(&self, clip: ClipId, seq: &Sequence, moving: &[usize]) -> bool {
@@ -1140,6 +1154,8 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut seq = seq_mut_copy(e, id, CMD)?;
     let mut kept = Vec::new();
     let mut pieces = Vec::new();
+    // Each note cut, with the piece that keeps its start.
+    let mut shortened = Vec::new();
     // The pieces cuts made: a note no cut crosses is not one.
     let mut made = 0;
     let mut split = 0;
@@ -1151,6 +1167,7 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
         // In `i128`: a note near the last tick can end past the largest `i64`.
         let end = i128::from(n.start) + i128::from(n.length);
         let mut from = n.start;
+        let first = pieces.len();
         // The next cut strictly after `from`: the given tick, or the next grid line.
         while let Some(cut) = match grid {
             Some(g) => from.div_euclid(g).checked_add(1).and_then(|line| line.checked_mul(g)),
@@ -1174,10 +1191,13 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         // What the cuts left of its length.
         pieces.push((i, Note { start: from, length: n.length.saturating_sub(from.saturating_sub(n.start)), ..*n }));
+        shortened.extend(pieces.get(first).map(|&(_, piece)| (*n, piece)));
     }
     let indices = if split > 0 {
         let indices = replace_notes(&mut seq, kept, pieces);
         *seq_mut(e, id, CMD)? = seq;
+        let (was, now): (Vec<_>, Vec<_>) = shortened.into_iter().unzip();
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
         indices
     } else {
         idx.into_iter().filter(|i| *i < seq.notes.len()).collect()
@@ -1216,8 +1236,11 @@ fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let removed = before - joined.len();
     let indices = if removed > 0 {
+        // The note each joined one begins with, and what it is now.
+        let (was, now): (Vec<_>, Vec<_>) = joined.iter().filter_map(|&(i, n)| Some((*seq.notes.get(i)?, n))).unzip();
         let indices = replace_notes(&mut seq, kept, joined);
         *seq_mut(e, id, CMD)? = seq;
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&was, &now), (&[], &[]));
         indices
     } else {
         idx.into_iter().filter(|i| *i < seq.notes.len()).collect()
