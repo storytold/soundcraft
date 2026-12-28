@@ -2,7 +2,7 @@
 
 use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
 use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vst3::ComWrapper;
@@ -25,6 +25,26 @@ enum Mapping {
     Linear,
 }
 
+/// What has reached one parameter, to tell the untouched default of a MIDI controller's target from
+/// a value someone chose. Plugins list those targets as ordinary parameters, and sending such a
+/// default plays the controller: a CC volume at 0 mutes the instrument (#1445).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Touch {
+    /// `IMidiMapping` reports it as a controller's target, on any channel.
+    pub(crate) mapped: bool,
+    /// The host has sent it a value since the last state load.
+    pub(crate) set: bool,
+    /// A controller message for it has been processed since the last state load.
+    pub(crate) driven: bool,
+}
+
+impl Touch {
+    /// `value` is the `default` of a MIDI controller's target and the host never set it.
+    pub(crate) fn untouched_default(self, value: f32, default: f32) -> bool {
+        self.mapped && !self.set && value == default
+    }
+}
+
 /// A hosted VST3 plugin. Parameter ids are VST3 `ParamID`s as decimal strings ("0", "17", …);
 /// values are plain (display) values with their names and ranges in `info().params`.
 pub struct Vst3Plugin {
@@ -34,6 +54,10 @@ pub struct Vst3Plugin {
     ids: Vec<u32>,
     maps: Vec<Mapping>,
     values: Vec<f32>,
+    /// Same order as `ids`.
+    touch: Vec<Touch>,
+    /// Position of each VST3 id in `ids`.
+    slots: HashMap<u32, usize>,
     /// Normalized values waiting for the next block (coalesced per id; bounded).
     pending: Vec<(u32, f64)>,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
@@ -87,6 +111,8 @@ impl Vst3Plugin {
         let mut p = Vst3Plugin {
             info,
             values: Vec::with_capacity(ids.len()),
+            touch: vec![Touch::default(); ids.len()],
+            slots: ids.iter().enumerate().map(|(i, &id)| (id, i)).collect(),
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             notes: Vec::with_capacity(EVENT_CAP),
@@ -163,6 +189,38 @@ impl Vst3Plugin {
         self.pending.clear();
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
+        }
+        // The loaded state replaces whatever had reached the parameters.
+        self.touch.fill(Touch::default());
+        self.read_midi_targets();
+    }
+
+    /// Asks the controller which parameters MIDI controllers drive (a state or a re-activation may
+    /// change the mapping). Main thread only.
+    fn read_midi_targets(&mut self) {
+        let mapped: HashSet<u32> = self.inst.midi_mapped_param_ids().into_iter().collect();
+        for (t, id) in self.touch.iter_mut().zip(&self.ids) {
+            t.mapped = mapped.contains(id);
+        }
+    }
+
+    /// Queues every value for the next block, so a re-activated plugin matches the session. The
+    /// default of a MIDI controller's target the host never set stays back (see [`Touch`]).
+    fn requeue_values(&mut self) {
+        self.pending.clear();
+        for i in 0..self.ids.len() {
+            if self.pending.len() >= PARAM_QUEUE_CAP {
+                break;
+            }
+            let (Some(pi), Some(&id), Some(&v), Some(t)) = (self.info.params.get(i), self.ids.get(i), self.values.get(i), self.touch.get(i)) else {
+                continue;
+            };
+            if t.untouched_default(v, pi.default) {
+                continue;
+            }
+            if let Some(n) = self.normalized_from_plain(i, v) {
+                self.pending.push((id, n));
+            }
         }
     }
 
@@ -250,13 +308,8 @@ impl Plugin for Vst3Plugin {
                 self.latency = 0;
             }
         }
-        // Re-send every value so a re-activated plugin matches the session.
-        self.pending.clear();
-        for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
-            if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
-                self.pending.push((id, n));
-            }
-        }
+        self.read_midi_targets();
+        self.requeue_values();
     }
 
     fn set_offline(&mut self, offline: bool) {
@@ -277,6 +330,15 @@ impl Plugin for Vst3Plugin {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
         let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
+        // The mixer restores every stored value, defaults included. A MIDI controller's target that
+        // nothing has moved already has its default, and sending it would play the controller. A
+        // value that changes the parameter (also back to the default) always goes through.
+        if self.values.get(i) == Some(&pi.default) && self.touch.get(i).is_some_and(|t| !t.driven && t.untouched_default(v, pi.default)) {
+            return true;
+        }
+        if let Some(t) = self.touch.get_mut(i) {
+            t.set = true;
+        }
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
@@ -351,6 +413,11 @@ impl Plugin for Vst3Plugin {
                 _ => {}
             }
             start += n;
+        }
+        for &(_, id, _) in &self.controls {
+            if let Some(t) = self.slots.get(&id).and_then(|&i| self.touch.get_mut(i)) {
+                t.driven = true;
+            }
         }
         self.controls.clear();
     }

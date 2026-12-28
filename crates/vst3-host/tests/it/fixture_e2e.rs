@@ -15,7 +15,7 @@ fn id_of(name: &str) -> String {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 6, "{found:?}");
+    assert_eq!(found.len(), 7, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -158,6 +158,74 @@ fn synth_plays_notes_at_their_offsets() {
     let mut mono = vec![vec![0.0f32; 64]];
     p.process(&mut mono, 64);
     assert!(mono[0].iter().all(|&x| (x - 1.0).abs() < 1e-6), "the note is still held");
+}
+
+/// One block through "Fixture CC": what its processor plays for (Volume, Expression).
+fn played(p: &mut dyn soundcraft_dsp::Plugin) -> (f32, f32) {
+    let mut io = vec![vec![0.0f32; 32]; 2];
+    p.process(&mut io, 32);
+    (io[0][31], io[1][31])
+}
+
+/// What the mixer and a re-activation do with a session nobody edited: restore the stored defaults.
+fn restore_defaults(p: &mut dyn soundcraft_dsp::Plugin) {
+    for q in p.info().params {
+        assert!(p.set_param(q.id, q.default), "{}", q.id);
+    }
+    p.prepare(48_000.0, 64, 2);
+}
+
+/// #1445: parameters that MIDI controllers drive (on channel 1, or only on channel 2) stay ordinary
+/// parameters, but their untouched defaults never reach the processor.
+#[test]
+fn untouched_defaults_of_midi_targets_are_not_sent_but_chosen_values_are() {
+    let id = id_of("Fixture CC");
+    let info = soundcraft_vst3_host::plugin_info(&id).unwrap();
+    assert_eq!(info.params.iter().map(|p| p.id).collect::<Vec<_>>(), vec!["1", "2"]);
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    assert_eq!(played(p.as_mut()), (1.0, 1.0), "activating sends nothing");
+    restore_defaults(p.as_mut());
+    assert_eq!(played(p.as_mut()), (1.0, 1.0), "nor do the stored defaults");
+    assert!(p.set_param("1", 0.25));
+    assert!(p.set_param("2", 0.5));
+    assert_eq!((p.param("1"), p.param("2")), (Some(0.25), Some(0.5)));
+    assert_eq!(played(p.as_mut()), (0.25, 0.5));
+    p.prepare(48_000.0, 64, 2);
+    assert_eq!(played(p.as_mut()), (0.25, 0.5));
+    assert!(p.set_param("1", 0.0), "back to the default");
+    assert_eq!(played(p.as_mut()), (0.0, 0.5));
+}
+
+#[test]
+fn a_midi_target_moved_by_a_controller_or_a_state_can_be_set_to_its_default() {
+    let id = id_of("Fixture CC");
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    // A message a reset dropped never reached the plugin.
+    p.midi(0, [0xB0, 7, 0]);
+    p.reset();
+    restore_defaults(p.as_mut());
+    assert_eq!(played(p.as_mut()), (1.0, 1.0));
+    p.midi(0, [0xB0, 7, 127]);
+    p.midi(0, [0xB0, 7, 64]);
+    let cc = 64.0 / 127.0;
+    assert!((played(p.as_mut()).0 - cc).abs() < 1e-6);
+    p.prepare(48_000.0, 64, 2);
+    assert!((played(p.as_mut()).0 - cc).abs() < 1e-6, "re-activating keeps the controller's value");
+    assert!(p.set_param("1", 0.0));
+    assert_eq!(played(p.as_mut()), (0.0, 1.0));
+    // A loaded state away from the default: the default is then a real change.
+    let state: Vec<u8> = [0.5f64, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert!(p.load_state(&state));
+    assert_eq!(p.param("2"), Some(0.5));
+    assert!(p.set_param("2", 0.0));
+    assert_eq!(played(p.as_mut()), (0.5, 0.0));
+}
+
+#[test]
+fn editor_edits_of_a_midi_target_are_reported() {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture CC")).unwrap();
+    let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
+    assert_eq!(ed.idle(), vec![("1".to_string(), 0.75)]);
 }
 
 #[test]

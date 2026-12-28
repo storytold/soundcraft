@@ -234,9 +234,8 @@ impl Instance {
 
     /// Every `ParamID` `IMidiMapping` reports on bus 0 across all 16 channels. Plugins can list
     /// MIDI-controller targets as ordinary parameters (Kontakt's CC-mapped ids sit at
-    /// `0x4000_0000`+), but a host must not restore them from session state: re-sending a stored
-    /// default mutes the instrument (#1445). The registry excludes exactly these ids. Main thread
-    /// only.
+    /// `0x4000_0000`+), and sending one its untouched default mutes the instrument (#1445), so
+    /// `Vst3Plugin` holds that default back. Main thread only.
     pub fn midi_mapped_param_ids(&self) -> Vec<u32> {
         let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else { return Vec::new() };
         let mut ids = Vec::new();
