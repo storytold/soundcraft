@@ -328,9 +328,12 @@ impl SoundApp {
         if locked.cut > 0 {
             self.ui.status += crate::localization::text("; a locked clip was cut around the take");
         }
-        // Started from the window: ask whether to place the held takes, once no other dialog is open.
+        // Started from the window: ask whether to place the held takes, once no other dialog is open. A pass that does
+        // not ask also withdraws an earlier pass's question that is still waiting.
         if held && self.engine.over_edit_locked == soundcraft_engine::io::OverEditLocked::Ask {
             self.dialogs.ask_place_takes();
+        } else {
+            self.dialogs.no_place_takes_due();
         }
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {

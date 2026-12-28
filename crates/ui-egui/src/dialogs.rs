@@ -280,6 +280,12 @@ impl Dialogs {
         self.place_takes_due = true;
     }
 
+    /// A record pass ended without a question to ask (it held nothing, or it did not choose to ask): an earlier pass's
+    /// question that is still waiting for another dialog to close is not due any more.
+    pub(crate) fn no_place_takes_due(&mut self) {
+        self.place_takes_due = false;
+    }
+
     /// Open the due Place Take question when no dialog is open. It is dropped when nothing is left to ask about.
     fn open_due_place_takes(&mut self, e: &Engine) {
         if self.open.is_none() && std::mem::take(&mut self.place_takes_due) {
@@ -2401,6 +2407,42 @@ mod tests {
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
         dialog_frame(&ctx, &mut app, vec![]);
         assert_eq!(app.dialogs.open_name(), Some("place_takes"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A question waiting for another dialog is withdrawn by a later pass that does not ask (the control port's
+    /// default, `keep`): when the dialog closes, no question opens about that pass's take.
+    #[test]
+    fn a_later_pass_that_does_not_ask_withdraws_a_waiting_place_take_question() {
+        use soundcraft_engine::io::OverEditLocked;
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let dir = std::env::temp_dir().join(format!("soundcraft-place-withdrawn-{}", std::process::id()));
+        let (e, ids) = held_audio_take(&dir, &[(0, 96_000)], 1, (48_000, 24_000));
+        let track = e.session().tracks[0].id;
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        app.dialogs.open_rename_clip(ids[0], "typed");
+        app.dialogs.ask_place_takes();
+        // A pass that keeps its take off the timeline ends while Rename is open.
+        let later = dir.join("Take_02.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 24_000]] };
+        std::fs::write(&later, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        app.engine.over_edit_locked = OverEditLocked::Keep;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: later, channels: 1 }],
+        });
+        app.engine.transport.recording = true;
+        app.stop_play();
+        assert!(!app.engine.locked_takes.held.is_empty(), "the later take is held");
+        dialog_frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.dialogs.open_name(), Some("rename_clip"));
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        dialog_frame(&ctx, &mut app, vec![]);
+        assert!(app.dialogs.open.is_none(), "no question opens for a pass that did not ask");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
