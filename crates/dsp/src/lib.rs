@@ -319,8 +319,9 @@ pub trait PluginEditor: Send {
     /// GUI shows it. Values are in SoundCraft units.
     fn set_param(&mut self, _id: &str, _value: f32) {}
     /// The value the plugin itself holds for a parameter (SoundCraft units), read on the main
-    /// thread. `None` when it cannot be read. A hosted instrument's parameter that the session
-    /// stores no value for plays this value.
+    /// thread. `None` when it cannot be read; the host then uses what the instance held when it
+    /// was created. A hosted instrument's parameter that the session stores no value for plays
+    /// this value.
     fn param(&mut self, _id: &str) -> Option<f32> {
         None
     }

@@ -27,13 +27,23 @@ pub struct Target {
 
 impl Target {
     pub fn available(&self, session: &Session) -> bool {
+        self.present(session)
+            && match &self.parameter {
+                Parameter::Plugin { plugin, id, .. } => crate::cmd::clap::plugin_info(plugin).and_then(|info| info.param(id)).is_some(),
+                _ => true,
+            }
+    }
+
+    /// The session still has this control, though it may not be usable right now (a plug-in
+    /// that is not installed, or no longer has the parameter).
+    fn present(&self, session: &Session) -> bool {
         session.track(self.track).is_some_and(|track| match self.parameter {
-            Parameter::Plugin { slot, ref plugin, ref id } => {
+            Parameter::Plugin { slot, ref plugin, .. } => {
                 let insert = match slot {
                     Some(i) => track.mixer.inserts.get(i).and_then(Option::as_ref),
                     None => track.instrument.as_ref(),
                 };
-                insert.is_some_and(|ins| ins.plugin == *plugin) && crate::cmd::clap::plugin_info(plugin).and_then(|info| info.param(id)).is_some()
+                insert.is_some_and(|ins| ins.plugin == *plugin)
             }
             Parameter::Volume => true,
             Parameter::Mute | Parameter::Solo => track.kind != TrackKind::Master,
@@ -113,8 +123,17 @@ pub fn configured(session: &Session) -> bool {
     bindings(session).next().is_some()
 }
 
+fn well_formed(binding: &Binding) -> bool {
+    valid_range(binding) && binding.source.valid() && binding.mode.supports(&binding.target.parameter)
+}
+
 pub fn bindings(session: &Session) -> impl Iterator<Item = Binding> {
-    stored(session).map(|(_, binding)| binding).filter(|binding| {
-        valid_range(binding) && binding.source.valid() && binding.mode.supports(&binding.target.parameter) && binding.target.available(session)
-    })
+    stored(session).map(|(_, binding)| binding).filter(|binding| well_formed(binding) && binding.target.available(session))
+}
+
+/// Whether another control owns `source`, so it cannot be assigned to `target`. An assignment
+/// kept for a control the session still has (a plug-in that is not installed) owns it; one whose
+/// control is gone (a deleted track, a retargeted send) or that is invalid does not.
+pub fn owned_by_another(session: &Session, source: &Source, target: &Target) -> bool {
+    stored(session).any(|(_, old)| old.source == *source && old.target != *target && well_formed(&old) && old.target.present(session))
 }

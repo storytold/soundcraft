@@ -1,5 +1,5 @@
 use super::{CommandSpec, always, bad};
-use crate::midi_learn::{Binding, PREFIX, Target, bindings, stored};
+use crate::midi_learn::{Binding, PREFIX, Target, bindings, owned_by_another, stored};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 
@@ -33,8 +33,7 @@ fn bind(e: &mut Engine, p: &Value) -> Result<Value> {
     if !binding.source.valid() {
         return Err(bad(id, "expected a device name of up to 256 bytes without control characters, channel 1–16, and an eligible CC"));
     }
-    // An assignment kept for a target that is unavailable still owns its control.
-    if stored(e.session()).any(|(_, old)| old.source == binding.source && old.target != binding.target) {
+    if owned_by_another(e.session(), &binding.source, &binding.target) {
         return Err(bad(id, "this MIDI control is already assigned"));
     }
     if bindings(e.session()).any(|old| old == binding) {
@@ -108,13 +107,41 @@ mod tests {
     fn midi_learn_binding_does_not_take_the_cc_of_a_retained_assignment() {
         let mut e = crate::demo::demo_engine();
         let t = e.session().track_by_name("Kick").unwrap().id;
-        // The effect is not on the track (yet): the assignment is kept but unavailable.
-        let retained = plugin_assignment(t, Some(0), "gain", "gain", 75);
+        // The effect is on the track but not installed: the assignment is kept but unavailable.
+        let missing = "clap:no.such.plugin";
+        e.session_mut().track_mut(t).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(missing));
+        let retained = plugin_assignment(t, Some(0), missing, "gain", 75);
         e.session_mut().edit.flags.insert(format!("{PREFIX}{retained}"));
         assert_eq!(bindings(e.session()).count(), 0);
         let volume = json!({"source":{"device":"Keys","channel":1,"cc":75},"target":{"track":t,"parameter":"volume"}});
         assert!(e.execute("midi.learn.bind", &volume).is_err());
         assert_eq!(stored(e.session()).count(), 1);
+        // Removing the effect releases the control.
+        e.execute("mix.insert_remove", &json!({"track":t,"slot":0})).unwrap();
+        e.execute("midi.learn.bind", &volume).unwrap();
+        assert_eq!(stored(e.session()).count(), 1);
+    }
+
+    #[test]
+    fn midi_learn_assignments_whose_control_is_gone_give_up_their_cc() {
+        let mut e = crate::demo::demo_engine();
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        e.execute("track.new", &json!({"kind":"audio"})).unwrap();
+        let gone = e.session().tracks.last().unwrap().id;
+        for name in ["First bus", "Second bus"] {
+            e.execute("mix.new_bus", &json!({"name":name})).unwrap();
+        }
+        let send = e.execute("mix.send", &json!({"track":kick,"slot":0,"bus":"First bus"})).unwrap();
+        let bind =
+            |track, parameter: Value, cc: u8| json!({"source":{"device":"Keys","channel":1,"cc":cc},"target":{"track":track,"parameter":parameter}});
+        e.execute("midi.learn.bind", &bind(gone, json!("volume"), 71)).unwrap();
+        e.execute("midi.learn.bind", &bind(kick, json!({"send_pan":{"slot":0,"bus":send["bus"]}}), 74)).unwrap();
+        e.execute("track.delete", &json!({"tracks":[gone]})).unwrap();
+        e.execute("mix.send", &json!({"track":kick,"slot":0,"bus":"Second bus"})).unwrap();
+        for (parameter, cc) in [(json!("volume"), 71), (json!("mute"), 74)] {
+            e.execute("midi.learn.bind", &bind(kick, parameter, cc)).unwrap();
+        }
+        assert_eq!(stored(e.session()).count(), 2);
     }
 
     #[test]

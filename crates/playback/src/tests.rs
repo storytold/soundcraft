@@ -586,6 +586,60 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
     assert!(side.changed_states().is_empty());
 }
 
+/// An editor that logs what the host sets and cannot be read.
+struct Knobs(Arc<Mutex<Vec<(String, f32)>>>);
+
+impl PluginEditor for Knobs {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn set_param(&mut self, id: &str, value: f32) {
+        self.0.lock().unwrap().push((id.to_string(), value));
+    }
+}
+
+#[test]
+fn a_hosted_instruments_editor_follows_the_session_through_undo() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut before = soundcraft_model::Session::default();
+    let t = before.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    before.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.fake"));
+    let mut moved = before.clone();
+    moved.track_mut(t).unwrap().instrument.as_mut().unwrap().params.insert("gain".into(), -6.0);
+    // A live instance: a built-in gain stands in for what was created.
+    let key = (t, soundcraft_mix::INSTRUMENT_SLOT);
+    let held = soundcraft_dsp::create("gain").unwrap().param("gain").unwrap();
+    let sets = Arc::new(Mutex::new(Vec::new()));
+    side.shadow.insert(key, ("clap:test.fake".into(), 2, true));
+    side.params.insert(key, follow::SlotParams::new(soundcraft_dsp::create("gain").unwrap().as_ref()));
+    side.editors.insert(key, Box::new(Knobs(Arc::clone(&sets))));
+    let sent = || std::mem::take(&mut *sets.lock().unwrap());
+
+    side.prepare(&before);
+    assert_eq!(sent(), vec![], "the instrument keeps its own patch");
+    side.prepare(&moved);
+    assert_eq!(sent(), vec![("gain".to_string(), -6.0)]);
+    side.prepare(&before);
+    assert_eq!(sent(), vec![("gain".to_string(), held)], "Undo gives back what the instance held");
+    // What the editor reported is not echoed back once the session stores it, and an edit the
+    // session has not stored yet is not undone by another update.
+    side.params.get_mut(&key).unwrap().reported("gain", -6.0);
+    side.prepare(&before);
+    side.prepare(&moved);
+    assert_eq!(sent(), vec![]);
+    // Without an editor link the value the instance held when created still stands.
+    side.editors.clear();
+    assert_eq!(side.held_param(key, "gain"), Some(held));
+}
+
 #[test]
 fn side_creates_each_missing_instance_once() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

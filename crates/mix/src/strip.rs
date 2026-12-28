@@ -579,6 +579,19 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
 
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
+    if slot.baseline.keys().any(|k| !ins.params.contains_key(k)) {
+        let plugin = &mut slot.plugin;
+        slot.baseline.retain(|k, held| {
+            let kept = ins.params.contains_key(k);
+            if !kept {
+                plugin.set_param(k, *held);
+            }
+            kept
+        });
+        // The values that follow a removed one moved up: `applied` no longer lines up, and a
+        // parameter added in its place could look already sent. Send every value again.
+        slot.applied.fill(f32::NAN);
+    }
     if slot.applied.len() != ins.params.len() {
         slot.applied = vec![f32::NAN; ins.params.len()];
     }
@@ -593,16 +606,6 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
             slot.plugin.set_param(k, val);
             *last = val;
         }
-    }
-    if slot.baseline.keys().any(|k| !ins.params.contains_key(k)) {
-        let plugin = &mut slot.plugin;
-        slot.baseline.retain(|k, held| {
-            let kept = ins.params.contains_key(k);
-            if !kept {
-                plugin.set_param(k, *held);
-            }
-            kept
-        });
     }
 }
 
@@ -703,6 +706,14 @@ mod apply_params_tests {
         let sent = sets.lock().unwrap().len();
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), sent, "sent back once");
+        // One parameter leaves as another arrives with the same value: the new one is still sent.
+        let other = "another";
+        ins.params.insert(id.into(), 1.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        ins.params.clear();
+        ins.params.insert(other.into(), 1.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!(sets.lock().unwrap().contains(&(other.to_string(), 1.0)));
     }
 
     #[test]

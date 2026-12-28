@@ -215,8 +215,8 @@ impl SoundApp {
     }
 
     /// The value a plug-in parameter holds. A hosted plug-in's parameter that nothing has moved
-    /// has no stored value and plays what its patch holds, which its editor link reads; the
-    /// declared default stands in when that is not available.
+    /// has no stored value and plays what its patch holds, which the player reads; the declared
+    /// default stands in when there is no live instance.
     pub(crate) fn plugin_param_value(
         &self,
         track: soundcraft_model::TrackId,
@@ -231,7 +231,7 @@ impl SoundApp {
         if !soundcraft_mix::is_third_party(plugin) {
             return None;
         }
-        self.player.as_ref()?.editor_param(track, slot.unwrap_or(soundcraft_mix::INSTRUMENT_SLOT), id)
+        self.player.as_ref()?.held_param(track, slot.unwrap_or(soundcraft_mix::INSTRUMENT_SLOT), id)
     }
 
     pub(super) fn service_midi_learn(&mut self) -> bool {
@@ -254,18 +254,14 @@ impl SoundApp {
             // Only input captured while Learn waited is learn input: an assigned control moved
             // before Learn started (after `start_midi_learn` drained the feed) still moves the mixer.
             if let Some(target) = self.midi_learn_target.clone().filter(|_| change.learning()) {
-                if existing.is_some_and(|b| b.target != target) {
+                let source = Source { device: device.to_owned(), channel, cc };
+                if midi_learn::owned_by_another(self.engine.session(), &source, &target) {
                     self.ui.status = text("MIDI Learn: this control is already assigned. Turn another control.").to_owned();
                     continue;
                 }
                 self.midi_learn_target = None;
                 self.midi_route_revision = None;
-                let binding = Binding {
-                    range: None,
-                    mode: self.midi_learn_mode,
-                    source: Source { device: device.to_owned(), channel, cc },
-                    target: target.clone(),
-                };
+                let binding = Binding { range: None, mode: self.midi_learn_mode, source, target: target.clone() };
                 if self.run("midi.learn.bind", json!(binding)).is_ok() {
                     bindings.retain(|old| old.target != target && old.source != binding.source);
                     bindings.push(binding);

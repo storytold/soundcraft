@@ -53,6 +53,7 @@ const OLD_SESSIONS: usize = 16;
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
 mod callback;
+mod follow;
 mod stream;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};
@@ -420,9 +421,13 @@ impl Player {
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         side.collect_garbage();
+        let side = &mut *side;
         let mut out = Vec::new();
         for (&(t, slot), e) in side.editors.iter_mut() {
             for (id, v) in e.idle() {
+                if let Some(p) = side.params.get_mut(&(t, slot)) {
+                    p.reported(&id, v);
+                }
                 out.push((t, slot, id, v));
             }
         }
@@ -461,18 +466,18 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
-    /// Shows a parameter change made elsewhere in the plugin's open editor.
+    /// Shows a parameter change made elsewhere in the plugin's open editor. Call it after the
+    /// command that stores the value in the session.
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) {
-        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
-            e.set_param(id, value);
-        }
+        self.side().editor_set_param((track, slot), id, value);
     }
 
-    /// The value the plugin in this slot itself holds for a parameter (`PluginEditor::param`), in
-    /// SoundCraft units. `None` without an editor link or when the plugin does not say. Main
-    /// thread only.
-    pub fn editor_param(&self, track: TrackId, slot: usize, id: &str) -> Option<f32> {
-        self.side().editors.get_mut(&(track, slot))?.param(id)
+    /// The value the plugin in this slot holds for a parameter the session stores none for, in
+    /// SoundCraft units: as its editor link reads it (`PluginEditor::param`), else (no link: an
+    /// Audio Unit, a CLAP plugin without a GUI) what it held when it was created. `None` for a
+    /// slot without a live third-party instance. Main thread only.
+    pub fn held_param(&self, track: TrackId, slot: usize, id: &str) -> Option<f32> {
+        self.side().held_param((track, slot), id)
     }
 
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it

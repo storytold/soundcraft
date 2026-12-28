@@ -3,7 +3,8 @@ use super::{
     PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared, SyncSender, TrackId,
     itu_stereo_fold, main_channels, midi, record, sync_channel,
 };
-use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
+use crate::follow::SlotParams;
+use soundcraft_mix::{INSTRUMENT_SLOT, LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 
 /// How the audio output is doing, for the UI.
@@ -918,6 +919,8 @@ pub(crate) struct Side {
     rate: f32,
     /// Editor handles of the live instances.
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
+    /// Parameter values of the live instances.
+    pub(crate) params: HashMap<(TrackId, usize), SlotParams>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
     /// Instances that refused their stored state: saves keep that state until the plugin's editor
@@ -935,6 +938,7 @@ impl Side {
             shadow: HashMap::new(),
             rate,
             editors: HashMap::new(),
+            params: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashSet::new(),
             garbage,
@@ -973,6 +977,7 @@ impl Side {
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
         self.shadow.remove(&key);
+        self.params.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
@@ -1057,6 +1062,7 @@ impl Side {
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
+                self.params.insert(key, SlotParams::new(plugin.as_ref()));
                 if let Some(e) = plugin.editor() {
                     self.add_editor(key, e);
                 }
@@ -1069,7 +1075,32 @@ impl Side {
                 out.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
             }
         }
+        self.follow(s);
         out
+    }
+
+    /// Brings the editors in step with the values `s` stores (see [`SlotParams::follow`]).
+    fn follow(&mut self, s: &Session) {
+        for (&(track, slot), e) in &mut self.editors {
+            let (Some(params), Some(t)) = (self.params.get_mut(&(track, slot)), s.track(track)) else { continue };
+            let ins = if slot == INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot).and_then(Option::as_ref) };
+            if let Some(ins) = ins {
+                params.follow(&ins.params, e.as_mut());
+            }
+        }
+    }
+
+    pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) {
+        if let Some(e) = self.editors.get_mut(&key) {
+            e.set_param(id, value);
+            if let Some(p) = self.params.get_mut(&key) {
+                p.set_by_host(id, value);
+            }
+        }
+    }
+
+    pub(crate) fn held_param(&mut self, key: (TrackId, usize), id: &str) -> Option<f32> {
+        self.editors.get_mut(&key).and_then(|e| e.param(id)).or_else(|| self.params.get(&key)?.created(id))
     }
 }
 
