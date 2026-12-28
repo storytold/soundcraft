@@ -1662,9 +1662,8 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
             bad("edit.trim_clip", "the Edit group's clips can't all reach the same edge here; pass `exact: true` to trim this clip alone")
         })?
     };
-    let moving: Vec<ClipId> = std::iter::once(id).chain(partners.iter().map(|&(x, ..)| x)).collect();
     let previous = e.session().edit.selection;
-    let follows = selection_is_clips_range(e.session(), &moving);
+    let follows = selection_is_clicked_clips(e.session(), id);
     let mut q = p.clone();
     for (key, at) in [("start", start), ("end", end)] {
         if let (Some(at), Some(o)) = (at, q.as_object_mut()) {
@@ -1680,8 +1679,7 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
         .collect();
     if follows {
         let s = e.session_mut();
-        let mut ranges = s.edit.selected_clips.iter().filter_map(|&x| s.find_clip(x).map(|(_, c)| c.range()));
-        if let Some(r) = ranges.next().filter(|r| ranges.all(|x| x == *r)) {
+        if let Some(r) = clips_span(s, &s.edit.selected_clips) {
             s.edit.selection = r;
             if s.edit.link_timeline_edit && s.edit.timeline_selection == previous {
                 s.edit.timeline_selection = r;
@@ -1692,23 +1690,39 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Whether the edit selection is the clip selection itself: clips that all span the selected
-/// range, all among `moving`, on exactly the selected tracks. A trim of them then moves the
-/// selection with them; a time selection of its own (another range, or other tracks) stays.
-fn selection_is_clips_range(s: &Session, moving: &[ClipId]) -> bool {
+/// The range from the first start to the last end of the clips among `ids` that exist.
+fn clips_span(s: &Session, ids: &[ClipId]) -> Option<soundcraft_time::Range> {
+    ids.iter()
+        .filter_map(|&x| s.find_clip(x).map(|(_, c)| c.range()))
+        .reduce(|a, b| soundcraft_time::Range::new(a.start.min(b.start), a.end.max(b.end)))
+}
+
+/// Whether the edit selection is the one a click on the selected clips made, with clip `id` among
+/// them: the range is the union of the selected clips' ranges, the selected tracks include all
+/// their tracks, and every other selected track is a shown edit group partner of one of them
+/// (a member with no clip in the span, or a shorter one, is in the selection but not aligned). A
+/// trim then moves the selection to the union of the clips' new ranges; a time selection of its
+/// own (another range, or other tracks) stays.
+fn selection_is_clicked_clips(s: &Session, id: ClipId) -> bool {
     let ed = &s.edit;
+    if !ed.selected_clips.contains(&id) {
+        return false;
+    }
     let mut tracks = Vec::new();
     for &x in &ed.selected_clips {
         match s.find_clip(x) {
-            Some((t, c)) if moving.contains(&x) && c.range() == ed.selection => {
+            Some((t, _)) => {
                 if !tracks.contains(&t) {
                     tracks.push(t);
                 }
             }
-            _ => return false,
+            None => return false,
         }
     }
-    !tracks.is_empty() && tracks.len() == ed.selected_tracks.len() && ed.selected_tracks.iter().all(|t| tracks.contains(t))
+    let partners = edit_group_partners(s, &tracks);
+    clips_span(s, &ed.selected_clips) == Some(ed.selection)
+        && tracks.iter().all(|t| ed.selected_tracks.contains(t))
+        && ed.selected_tracks.iter().all(|t| tracks.contains(t) || partners.contains(t))
 }
 
 /// An edit group partner's clip, and whether its start and its end are aligned with the named
@@ -2657,6 +2671,44 @@ mod tests {
         let (mut e, t, ids) = grouped_session();
         e.execute("edit.select", &json!({"tracks": [t[0].0, t[1].0], "start": 0, "end": 30_000})).unwrap();
         e.execute("edit.trim_clip", &json!({"clip": ids[0].0, "end": 20_000})).unwrap();
+        assert_eq!(e.session().edit.selection, range(0, 30_000), "a time selection of its own stays");
+    }
+
+    /// A click on a clip also selects the group's shown members as tracks, whether or not they hold
+    /// a clip in its span or an aligned one: a member with no clip there, or a shorter inner clip.
+    /// The selection (and a linked timeline selection) still follows a trim of the clicked clip, in
+    /// Slip and in Shuffle, to the union of the selected clips' new ranges.
+    #[test]
+    fn a_grouped_trim_moves_the_selection_when_a_member_has_no_aligned_clip() {
+        let range = soundcraft_time::Range::new;
+        for shuffle in [false, true] {
+            for inner in [false, true] {
+                let kick: &[(Samples, Samples, Samples, usize)] = &[(0, 24_000, 0, 60_000), (24_000, 10_000, 24_000, 60_000)];
+                let room: &[(Samples, Samples, Samples, usize)] = if inner { &[(4_000, 16_000, 4_000, 60_000)] } else { &[] };
+                let (mut e, t, ids) = group_of(&[kick, room]);
+                e.execute("edit.mode", &json!({"mode": if shuffle { "shuffle" } else { "slip" }})).unwrap();
+                e.session_mut().edit.link_timeline_edit = true;
+                e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+                let ed = &e.session().edit;
+                assert_eq!(ed.selected_tracks, [t[0], t[1]], "the member is selected as a track (shuffle {shuffle}, inner {inner})");
+                assert_eq!(ed.selected_clips.len(), if inner { 2 } else { 1 });
+                let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "end": 20_000})).unwrap();
+                assert_eq!(r["grouped"], json!([]), "nothing is aligned");
+                let ed = &e.session().edit;
+                assert_eq!(ed.selection, range(0, 20_000), "shuffle {shuffle}, inner {inner}");
+                assert_eq!(ed.timeline_selection, range(0, 20_000), "shuffle {shuffle}, inner {inner}: the linked timeline selection follows");
+                assert_eq!(ed.selected_tracks, [t[0], t[1]]);
+            }
+        }
+        // A start trim follows as well.
+        let (mut e, _, ids) = group_of(&[&[(0, 24_000, 0, 60_000)], &[(8_000, 8_000, 8_000, 60_000)]]);
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 4_000})).unwrap();
+        assert_eq!(e.session().edit.selection, range(4_000, 24_000), "a start trim");
+        // A time selection of its own on the same tracks stays.
+        let (mut e, t, ids) = group_of(&[&[(0, 24_000, 0, 60_000)], &[]]);
+        e.execute("edit.select", &json!({"tracks": [t[0].0, t[1].0], "start": 0, "end": 30_000})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "end": 20_000})).unwrap();
         assert_eq!(e.session().edit.selection, range(0, 30_000), "a time selection of its own stays");
     }
 
