@@ -75,7 +75,7 @@ pub(crate) use session::save_session_copy_to;
 pub(crate) use session::{
     SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked, save_session_warned, still_write_again,
 };
-pub use session::{follow_saved_copy, open_session, save_copy, save_session, save_session_copy};
+pub use session::{follow_saved_copy, open_session, save_copy, save_session, save_session_copy, session_copy_preview};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
@@ -2508,9 +2508,72 @@ fn write_session(
     given: &mut NewFiles,
     left_out: Option<&mut LeftOut>,
 ) -> Result<(Session, usize, PathBuf)> {
-    write_session_at(session, session_file(path), overwrite, given, left_out)
+    write_session_at(session, session_file(path), overwrite, given, left_out, false)
 }
 
+// Browser downloads cannot reuse a file in a native session folder.
+#[cfg(target_arch = "wasm32")]
+fn holds_memory_audio(_: &Path, _: &SourceAudio) -> bool {
+    false
+}
+
+/// A same-folder copy can reuse a saved file, including a 24-bit take, only
+/// while it still decodes to what is playing. Compare bounded blocks and
+/// fall back to writing from the pool on any discrepancy.
+#[cfg(not(target_arch = "wasm32"))]
+fn holds_memory_audio(path: &Path, audio: &SourceAudio) -> bool {
+    if soundcraft_mix::streamed(audio).is_some()
+        || crate::file_access::check_read(path).is_err()
+        || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+    {
+        return false;
+    }
+    let Ok(file) = open_regular(path) else { return false };
+    let ext = path.extension().and_then(OsStr::to_str);
+    let Ok(mut decoder) = craft_audio::Decoder::open(Arc::new(file), ext, &Default::default()) else { return false };
+    let buf = &audio.buffer;
+    if decoder.info().sample_rate != buf.sample_rate || decoder.info().channels != buf.num_channels() {
+        return false;
+    }
+    let mut at = 0usize;
+    loop {
+        let block = match decoder.next_block() {
+            Ok(Some(block)) => block,
+            Ok(None) => return at == buf.frames(),
+            Err(_) => return false,
+        };
+        let end = at.saturating_add(block.frames());
+        if end <= at
+            || end > buf.frames()
+            || block.num_channels() != buf.num_channels()
+            || !buf.channels.iter().zip(&block.channels).all(|(original, part)| {
+                original
+                    .get(at..end)
+                    .is_some_and(|samples| samples.len() == part.len() && samples.iter().zip(part).all(|(a, b)| a.to_bits() == b.to_bits()))
+            })
+        {
+            return false;
+        }
+        at = end;
+    }
+}
+
+/// A copy must never remove a sibling it did not create, even one named
+/// like the temporary file of a normal Save.
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_session_copy(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    for tmp in temp_names(path) {
+        if let Some(mut file) = create_new_file(&tmp)? {
+            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            return replace_with(&tmp, path, written);
+        }
+    }
+    Err(EngineError::Io(format!("{}: no free temporary name", path.display())))
+}
+
+/// [`write_session`] to the already chosen destination, without probing for another extension.
 /// Write to the already chosen destination, without probing for another extension.
 /// An import whose original can no longer be read fails the save, unless `left_out` is given: then
 /// the file saved links to the original, and that is noted there.
@@ -2520,6 +2583,7 @@ fn write_session_at(
     overwrite: bool,
     given: &mut NewFiles,
     mut left_out: Option<&mut LeftOut>,
+    explicit_copy: bool,
 ) -> Result<(Session, usize, PathBuf)> {
     use std::collections::{HashMap, HashSet};
     // Before any audio is written: a session saved outside the write root changes nothing.
@@ -2577,14 +2641,17 @@ fn write_session_at(
                 .into_string()
                 .map_err(|_| EngineError::Io("missing audio file path is not valid Unicode".into()))?;
         }
-        let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && file_found(dir.join(&src.path));
+        let reusable = |path: &Path| {
+            !src.unsaved && if explicit_copy { s.pool.get(src.id).is_some_and(|audio| holds_memory_audio(path, audio)) } else { file_found(path) }
+        };
+        let exists_rel = same_dir && !Path::new(&src.path).is_absolute() && reusable(&dir.join(&src.path));
         let shared = shared_paths.get(i).copied().unwrap_or(false);
-        if exists_rel && !src.unsaved && !shared {
+        if exists_rel && !shared {
             continue;
         }
         let at = Path::new(&src.path);
         let in_folder = at.strip_prefix(&audio_dir).or_else(|_| at.strip_prefix(&full_audio_dir)).ok().and_then(Path::to_str).map(str::to_string);
-        if let Some(f) = in_folder.filter(|_| !src.unsaved && file_found(&src.path)) {
+        if let Some(f) = in_folder.filter(|_| reusable(at)) {
             src.path = format!("Audio Files/{f}");
             continue;
         }
@@ -2722,6 +2789,11 @@ fn write_session_at(
     let tmp = p.with_extension("scraft.tmp");
     if !overwrite && read_file(&p).is_ok_and(|old| old != text.as_bytes()) {
         back_up(&p);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if explicit_copy {
+        publish_session_copy(&p, text.as_bytes())?;
+        return Ok((s, written, p));
     }
     replace_file(&tmp, &p, text.as_bytes())?;
     Ok((s, written, p))

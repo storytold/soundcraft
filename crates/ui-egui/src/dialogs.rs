@@ -1153,6 +1153,21 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
     }
     let file = soundcraft_engine::io::written_file(cmd, path);
     let replaces = soundcraft_engine::io::replaces(&app.engine, cmd, &file);
+    if cmd == "session.save_copy" {
+        let preview = soundcraft_engine::io::session_copy_preview(&app.engine);
+        if preview["ready"] != true {
+            let missing = preview["missing_audio"].as_u64().unwrap_or_default();
+            let invalid = preview["invalid_audio"].as_u64().unwrap_or_default();
+            ui.label(crate::localized_format!("Restore missing or invalid audio before copying (missing: {}, invalid: {}).", missing, invalid));
+            buttons_enabled(ui, "Copy", false, false);
+            return None;
+        }
+        let linked = preview["linked_audio"].as_u64().unwrap_or_default();
+        if linked > 0 {
+            ui.label(crate::localized_format!("Audio sources that will stay linked outside the copy: {}.", linked));
+        }
+        ui.label(crate::localization::text("Video and external plugin assets are not checked."));
+    }
     if replaces {
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
     }
