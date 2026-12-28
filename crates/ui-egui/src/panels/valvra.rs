@@ -60,7 +60,7 @@ fn preamp(app: &mut SoundApp, change: Value) {
 }
 
 /// The controls and menus in the chassis' colours, whatever the theme.
-fn dress(ui: &mut Ui) {
+pub(super) fn dress(ui: &mut Ui) {
     let v = ui.visuals_mut();
     v.override_text_color = Some(INK);
     v.extreme_bg_color = Color32::from_rgb(10, 10, 12);
@@ -112,7 +112,7 @@ fn panel(ui: &Ui, r: Rect, title: &str) -> Rect {
     Rect::from_min_max(r.min + vec2(9.0, 21.0), r.max - vec2(9.0, 7.0))
 }
 
-fn within(ui: &mut Ui, r: Rect) -> Ui {
+pub(super) fn within(ui: &mut Ui, r: Rect) -> Ui {
     ui.new_child(egui::UiBuilder::new().max_rect(r))
 }
 
@@ -301,7 +301,7 @@ fn knob(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, (id, name, tip): (&str, &s
     resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(v), name));
     crate::widgets::say_value(&resp, || shown(p, v));
     let mut x = turned(ui, p, &resp, v);
-    face(ui.painter(), round, travel(p, x));
+    face(ui.painter(), round, travel(p, x), GLOW);
     show_focus(ui.painter(), round, &resp);
     let field = Rect::from_center_size(pos2(r.center().x, r.bottom() - 8.0), vec2(r.width().min(66.0), 16.0));
     let mut typed = f64::from(x) * scale(id);
@@ -363,7 +363,8 @@ fn turned(ui: &Ui, p: &ParamInfo, resp: &egui::Response, v: f32) -> f32 {
     if at == was { v } else { p.clamp(from_travel(p, at.clamp(0.0, 1.0))) }
 }
 
-fn face(p: &egui::Painter, r: Rect, at: f32) {
+/// A knob with its arc lit in `glow`.
+pub(super) fn face(p: &egui::Painter, r: Rect, at: f32, glow: Color32) {
     use std::f32::consts::PI;
     let (from, to) = (PI * 0.75, PI * 2.25);
     let c = r.center();
@@ -372,7 +373,7 @@ fn face(p: &egui::Painter, r: Rect, at: f32) {
     p.add(egui::Shape::line(arc(from, to), Stroke::new(3.0, white(0.10))));
     let now = egui::lerp(from..=to, at.clamp(0.0, 1.0));
     if at > 0.005 {
-        p.add(egui::Shape::line(arc(from, now), Stroke::new(3.0, GLOW)));
+        p.add(egui::Shape::line(arc(from, now), Stroke::new(3.0, glow)));
     }
     let body = Rect::from_center_size(c, egui::Vec2::splat((k - 6.0) * 2.0));
     p.circle_filled(c + vec2(0.0, 2.0), k - 6.0, Color32::from_black_alpha(130));

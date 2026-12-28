@@ -1,7 +1,7 @@
 //! The plug-ins offered in place of the built-in effects: free ones by other authors, each a file of its own that the
 //! CLAP and VST3 hosts load, from the folder [`FOLDER`] beside the app or the system's plug-in folders. They keep their
-//! own licences and are no part of the app: nothing of them is compiled into it. Daft Mug, whose author made it for this
-//! app too, is the exception: it is built in.
+//! own licences and are no part of the app: nothing of them is compiled into it. Two are the exception, built in: Daft Mug, whose
+//! author made it for this app too, and the guitar rig.
 //!
 //! The built-in effects they replace are still there for the sessions that use them, and for what uses them inside the
 //! app (clip effects, the fader's console color): they are only no longer offered ([`built_ins`]).
@@ -18,8 +18,6 @@ pub const FOLDER: &str = "plug-ins";
 pub enum Found {
     /// By its CLAP id, which is the same everywhere.
     Clap(&'static str),
-    /// By its CLAP id, or by its name among the VST3 plug-ins: an installer may put only one of the two.
-    ClapOrVst3(&'static str, &'static str),
     /// It is built in, by its id.
     BuiltIn(&'static str),
 }
@@ -103,10 +101,10 @@ pub const MENUS: &[(&str, &[PackPlugin])] = &[
     (
         "Guitar",
         &[PackPlugin {
-            name: "Soundshed Guitar",
+            name: soundcraft_dsp::plugins::guitar::INFO.name,
             kind: Kind::Effect,
-            found: Found::ClapOrVst3("clap:com.soundshed.guitar", "Soundshed Guitar"),
-            home: "https://guitar.soundshed.com/downloads",
+            found: Found::BuiltIn(soundcraft_dsp::plugins::guitar::ID),
+            home: "https://github.com/webprofusion/soundshed-guitar",
         }],
     ),
 ];
@@ -184,10 +182,6 @@ impl PackPlugin {
         let clap = |id: &str| soundcraft_clap_host::cached().map(|l| l.iter().any(|d| d.id == id).then(|| id.to_owned()));
         let id = match self.found {
             Found::Clap(id) => clap(id),
-            Found::ClapOrVst3(id, name) => match clap(id) {
-                Some(None) => soundcraft_vst3_host::cached().map(|l| l.iter().find(|d| d.name == name).map(|d| d.id.clone())),
-                found => found,
-            },
             Found::BuiltIn(id) => Some(Some(id.to_owned())),
         };
         match id {

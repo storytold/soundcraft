@@ -2823,6 +2823,7 @@ pub fn written_file(command: &str, path: &str) -> PathBuf {
         }
         "mix.pad_save" => preset_file(path, "dmpad"),
         "mix.kit_save" => preset_file(path, "dmkit"),
+        "mix.guitar_save" => preset_file(path, crate::cmd::guitar::EXTENSION),
         "file.export_adm" if !Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) => PathBuf::from(format!("{path}.wav")),
         c if c.starts_with("session.") || c == "file.export_selected_tracks_as_session" => session_file(path),
         _ => PathBuf::from(path),
@@ -2848,6 +2849,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.export_clip_groups"
         | "mix.pad_save"
         | "mix.kit_save"
+        | "mix.guitar_save"
         | "track.save_preset" => file.is_file(),
         _ => false,
     }

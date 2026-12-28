@@ -108,8 +108,8 @@ use automation::{
 };
 pub use automation::{guide_shift, pan_guide, pan_guide_key};
 pub use instances::{
-    INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
-    instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
+    INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, follow_rigs,
+    instance_channels, instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
 };
 pub use key::{KeySource, can_listen, is_kept_param, is_key_param, key_source, makes_a_loop, set_key_source, takes_key, unheard_auxes};
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};

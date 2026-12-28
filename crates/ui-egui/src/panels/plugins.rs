@@ -166,7 +166,7 @@ fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
         bypass: ins.bypass,
         active: ins.active,
         preset: ins.preset.clone(),
-        state: ins.state.clone().filter(|_| soundcraft_mix::pads::has_pads(ins)),
+        state: ins.state.clone().filter(|_| soundcraft_mix::pads::has_pads(ins) || ins.plugin == soundcraft_dsp::plugins::guitar::ID),
         sample: ins.sample,
     }
 }
@@ -270,6 +270,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             Some(soundcraft_dsp::PluginView::Relay) => super::relay_window::WIDTH,
             Some(soundcraft_dsp::PluginView::DaftMug) => super::daft_mug::SIZE.x + 20.0,
             Some(soundcraft_dsp::PluginView::Valvra) => super::valvra::SIZE.x + 20.0,
+            Some(soundcraft_dsp::PluginView::Guitar) => super::guitar::SIZE.x + 20.0,
             Some(_) => 560.0,
             None => 340.0,
         };
@@ -288,6 +289,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         if ins.plugin == soundcraft_dsp::plugins::daft_mug::INFO.id {
             // Every pad on show; a smaller screen scrolls them.
             window = window.default_height((super::daft_mug::SIZE.y + 76.0).min(ctx.content_rect().height() - 60.0));
+        }
+        if info.id == soundcraft_dsp::plugins::guitar::ID {
+            window = window.default_height((super::guitar::SIZE.y + 76.0).min(ctx.content_rect().height() - 60.0));
         }
         if info.id == soundcraft_dsp::plugins::valvra::ID {
             window = window.default_height((super::valvra::SIZE.y + 76.0).min(ctx.content_rect().height() - 60.0));
@@ -478,6 +482,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 Some(soundcraft_dsp::PluginView::DaftMug) if instrument => {
                     super::daft_mug::show(app, ui, tid, &ins);
+                    return;
+                }
+                Some(soundcraft_dsp::PluginView::Guitar) if !instrument => {
+                    super::guitar::show(app, ui, tid, slot, &ins);
                     return;
                 }
                 Some(soundcraft_dsp::PluginView::Valvra) if !instrument => {

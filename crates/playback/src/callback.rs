@@ -2639,6 +2639,7 @@ impl Side {
     }
 
     fn plan(&mut self, s: &Session, gens: &StateGenerations) -> PreparedSlots {
+        soundcraft_mix::follow_rigs(s);
         let rate = s.sample_rate.as_f64() as f32;
         let same_rate = (rate - self.rate).abs() <= 0.5;
         let mut plan = PreparedSlots { rate, keep: HashSet::new(), handles: Vec::new(), instances: Vec::new(), failed: Vec::new() };

@@ -6,6 +6,8 @@ mod es;
 mod fi;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
+#[path = "../locales/fr/guitar.rs"]
+mod fr_guitar;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/zh-Hans/mod.rs"]
@@ -159,6 +161,11 @@ pub fn current_language() -> Language {
 /// Translates a source string using the language selected for the current UI frame.
 pub fn text(source: &str) -> &str {
     current_language().text(source)
+}
+
+/// The name of a guitar effect, of its knobs and of their choices, in the language of the current UI frame.
+pub(crate) fn guitar_text(source: &str) -> &str {
+    if current_language() == Language::French { fr_guitar::translate(source).unwrap_or(source) } else { source }
 }
 
 /// Translates an engine error message for display. Messages are matched against the catalog's

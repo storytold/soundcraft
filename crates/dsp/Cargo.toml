@@ -12,13 +12,14 @@ craft-audio-dsp.workspace = true
 serde.workspace = true
 log.workspace = true
 rustfft.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+soundcraft-guitar.workspace = true
 soundcraft-valvra.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

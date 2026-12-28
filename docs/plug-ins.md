@@ -13,9 +13,10 @@ Plugins, in the insert and instrument menus and in the plug-in panels. They are 
   same parameters and the same sound (nothing of JUCE is in it), and the window `crates/ui-egui/src/panels/daft_mug`. The
   samples are saved with the session. It reads and writes the plug-in's presets and kits (`.dmpad`, `.dmkit`). The
   plug-in's assistant is not in it. A session that used the VST3 still opens with the VST3.
-- **Soundshed Guitar** (<https://github.com/webprofusion/soundshed-guitar>, AGPL-3.0, menu Guitar) is installed with its
-  own installer, from <https://guitar.soundshed.com/downloads>: its window needs files that the installer puts beside the
-  system's. The app finds it as a CLAP or a VST3 plug-in. Its name and logo aren't ours to use for anything else.
+- **Orion Guitar**, in the menu Guitar, is built in: the effects of Soundshed Guitar
+  (<https://github.com/webprofusion/soundshed-guitar>) are compiled from `crates/guitar` (AGPL-3.0; see that crate's README
+  for what this means for a copy of the app that is passed on). Its window is this app's own, and nothing of Soundshed's
+  online services is in it. Its name and logo aren't ours to use, so the rig has another name.
 - **Valvra**, the preamp of each mixer strip, is built in: its models are compiled from `crates/valvra` (GPL-3.0; see that
   crate's README for what this means for a copy of the app that is passed on).
 - **To update:** take `<name>-plugins-windows.zip` (or `-linux.zip`, `-macos-universal.zip`) from the latest release of

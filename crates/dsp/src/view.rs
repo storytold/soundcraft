@@ -21,6 +21,8 @@ pub enum PluginView {
     DaftMug,
     /// Valvra's own window: the preamp of a mixer strip.
     Valvra,
+    /// The guitar rig's own window: its chain of pedals and amplifiers.
+    Guitar,
 }
 
 /// An equalizer's response and its bands.

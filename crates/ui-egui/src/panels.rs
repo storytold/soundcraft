@@ -24,6 +24,7 @@ pub(crate) use plugins::{
 };
 mod step_grid;
 pub(crate) use step_grid::{VELOCITY_GESTURE, has_keyboard as step_grid_has_keyboard};
+mod guitar;
 mod tracks;
 mod transport;
 mod valvra;

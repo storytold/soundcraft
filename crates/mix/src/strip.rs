@@ -696,7 +696,7 @@ impl SlotCtx<'_> {
             return Some(slot);
         } else {
             self.offered.made_here();
-            let state = if third { ins.state_bytes() } else { None };
+            let state = if third || ins.plugin == soundcraft_dsp::plugins::guitar::ID { ins.state_bytes() } else { None };
             let setup = InstanceSetup { sample_rate: self.sr, max_block: self.mb, ch, offline: self.offline };
             match create_ara_instance(&ins.plugin, state.as_deref(), s, track, idx, setup) {
                 Some(p) => Some(p),

@@ -46,6 +46,7 @@ mod folder_block;
 mod frame_time_option;
 mod group_dialog;
 mod groups_list_actions;
+mod guitar_rig;
 mod header_meters;
 mod headphone_mix_menu;
 mod hide_floating;

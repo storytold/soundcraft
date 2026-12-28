@@ -6830,6 +6830,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "soundcraft-guitar",
  "soundcraft-valvra",
 ]
 
@@ -6870,6 +6871,13 @@ dependencies = [
  "thiserror 2.0.21",
  "winsafe",
  "zip",
+]
+
+[[package]]
+name = "soundcraft-guitar"
+version = "0.21.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -15,6 +15,7 @@ use syn::{Attribute, Item, Meta, Token};
 const ALLOWED_CRATE_OVERRIDES: &[(&str, &str)] = &[
     ("crates/au-host/Cargo.toml", "deny"),
     ("crates/clap-host/Cargo.toml", "deny"),
+    ("crates/guitar/Cargo.toml", "deny"),
     ("crates/valvra/Cargo.toml", "deny"),
     ("crates/vst3-host/Cargo.toml", "deny"),
 ];
@@ -24,6 +25,7 @@ const ALLOWED_CRATE_OVERRIDES: &[(&str, &str)] = &[
 const ALLOWED_ITEM_OVERRIDES: &[(&str, &str, &str)] = &[
     ("crates/au-host/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/src/lib.rs", "mod", "ffi"),
+    ("crates/guitar/src/lib.rs", "mod", "ffi"),
     ("crates/valvra/src/lib.rs", "mod", "ffi"),
     ("crates/vst3-host/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/tests/editor_main_thread.rs", "fn", "hand_out_messages"),

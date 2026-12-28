@@ -9,6 +9,7 @@ pub mod drums;
 pub mod dynamics;
 pub mod eq;
 pub mod freq_shifter;
+pub mod guitar;
 pub mod harmonic;
 pub mod modulation;
 pub mod pitch;
@@ -45,6 +46,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &freq_shifter::FREQ_SHIFTER_INFO,
     &console::INFO,
     &valvra::INFO,
+    &guitar::INFO,
     &harmonic::SAT_INFO,
     &harmonic::LOFI_INFO,
     &harmonic::RECT_INFO,
@@ -87,6 +89,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "freq_shifter" => Box::new(freq_shifter::FreqShifter::new()),
         "console_color" => Box::new(console::ConsoleColor::new()),
         "valvra" => Box::new(valvra::Valvra::new()),
+        guitar::ID => Box::new(guitar::Guitar::new()),
         "saturator" => Box::new(harmonic::Saturator::new()),
         "lofi" => Box::new(harmonic::LoFi::new()),
         "rectifier" => Box::new(harmonic::Rectifier::new()),
@@ -117,6 +120,7 @@ pub(crate) fn view(id: &str) -> Option<PluginView> {
         "relay" => PluginView::Relay,
         "daft_mug" => PluginView::DaftMug,
         "valvra" => PluginView::Valvra,
+        guitar::ID => PluginView::Guitar,
         _ => return None,
     })
 }

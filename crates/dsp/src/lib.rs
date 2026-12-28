@@ -428,6 +428,8 @@ pub trait Plugin: Send {
     }
     /// The track an instrument or a preamp plays on, for its window to find it by.
     fn set_track(&mut self, _track: u64) {}
+    /// The insert it plays in, told off the audio thread to the ones whose window or settings find them by it.
+    fn set_place(&mut self, _track: u64, _slot: usize) {}
     /// Effects that play an impulse response (the IR Reverb): the recorded response to
     /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
     /// transforms the response, so it is for the thread that makes and prepares plugins, never for

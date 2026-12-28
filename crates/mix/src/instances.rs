@@ -48,12 +48,29 @@ pub fn param_text_on_this_thread(id: &str) -> bool {
     }
 }
 
+const GUITAR: &str = soundcraft_dsp::plugins::guitar::ID;
+
+/// Has the guitar rigs that play be the ones in `s`, the session's now: their pedals and amplifiers are in the insert's state, and
+/// change without another instance. For the control thread.
+pub fn follow_rigs(s: &Session) {
+    for t in &s.tracks {
+        for (slot, ins) in t.mixer.inserts.iter().enumerate() {
+            if let Some(ins) = ins.as_ref().filter(|i| i.plugin == GUITAR)
+                && let Some(live) = soundcraft_dsp::plugins::guitar::live(t.id.0, slot)
+            {
+                live.follow(ins.state_bytes().as_deref());
+            }
+        }
+    }
+}
+
 /// Whether an insert's instance is made off the audio thread in realtime use: a hosted third-party
 /// plugin, or the IR Reverb, which plans its transforms when it is made and works a response out
 /// when it is given one (far longer than an audio block), and frees all of that when it goes; or the
-/// preamp, whose circuit takes as long to build.
+/// preamp, whose circuit takes as long to build, and the guitar rig, whose amplifiers do.
 pub fn made_outside(ins: &Insert) -> bool {
-    is_third_party(&ins.plugin) || [soundcraft_dsp::plugins::convolution::INFO.id, soundcraft_dsp::plugins::valvra::ID].contains(&ins.plugin.as_str())
+    is_third_party(&ins.plugin)
+        || [soundcraft_dsp::plugins::convolution::INFO.id, soundcraft_dsp::plugins::valvra::ID, GUITAR].contains(&ins.plugin.as_str())
 }
 
 /// A plugin instance a session needs that is made off the audio thread in realtime use: which
@@ -165,6 +182,14 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
             made.plugin.set_param(id, *value);
         }
         made.plugin.prepare(sample_rate, max_block, spec.ch);
+    }
+    if spec.id == GUITAR
+        && let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref())
+    {
+        if let Some(state) = ins.state_bytes() {
+            made.refused_state = !made.plugin.load_state(&state);
+        }
+        made.plugin.set_place(spec.track.0, spec.slot);
     }
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));

@@ -29,6 +29,7 @@ pub mod daft_mug;
 pub(crate) mod event_more;
 mod file;
 pub mod folder_block;
+pub mod guitar;
 mod health;
 pub(crate) mod impulse;
 mod impulse_library;
@@ -265,6 +266,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(beats::specs());
         v.extend(warp::specs());
         v.extend(preamp::specs());
+        v.extend(guitar::specs());
         v.extend(tempo_find::specs());
         v.extend(audio_edit::specs());
         v.extend(spectral::specs());

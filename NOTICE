@@ -451,3 +451,10 @@ Transcription: crates/transcribe/assets/tokens.txt is the multilingual vocabular
 Valvra (crates/valvra/cpp/dsp)
 https://github.com/hwangtab/valvra, revision 10bdcb6db0d0cb8f5dd243dbedce74ea73e61393
 GNU General Public License, version 3: crates/valvra/LICENSE. An app built with it is passed on under that licence.
+
+--------------------------------------------------------------------------------
+The guitar rig (crates/guitar/cpp/core)
+Effects of Soundshed Guitar, https://github.com/webprofusion/soundshed-guitar, revision de4a5994317000d4434b59ad9fa357297ec416cf
+GNU Affero General Public License, version 3: crates/guitar/LICENSE. An app built with it is passed on under that licence, with
+its source. With it, in crates/guitar/cpp/third, each beside its licence: NeuralAmpModelerCore and AudioDSPTools (MIT), JSON for
+Modern C++ (MIT), Signalsmith Linear and Signalsmith Stretch (MIT), StftPitchShift (MIT), Eigen (MPL-2.0).
