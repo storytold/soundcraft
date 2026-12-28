@@ -405,6 +405,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Finish or cancel the bounce first" => "请先完成或取消当前导出",
         "First clip: {name}" => "首个片段：{name}",
         "First clip: {}" => "首个片段：{}",
+        "Fit to Grid" => "适应网格",
         "Flatten" => "展平",
         "Flatten Performance..." => "展平演奏...",
         "Folder Lines" => "文件夹连线",

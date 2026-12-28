@@ -53,12 +53,25 @@ pub enum Dialog {
     // `id: None` creates (Track › Group…); `id: Some` modifies that group (Groups list › Modify Group…).
     Group { id: Option<GroupId>, name: String, edit: bool, mix: bool, members: Vec<(u64, String, bool)> },
     Session { frame_rate: String, bit_depth: String },
-    // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
-    // `filled` is the text the field opened with and the exact length it stands for. `fit` stretches
-    // the clip to a whole number of beats first, so the copies land on the tempo grid.
-    Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples), fit: bool },
+    // Clip › Loop…
+    Loop(LoopFields),
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
     SaveChanges { then: (String, Value) },
+}
+
+/// The Clip Looping dialog's fields. `length` is typed in `format`, measured from `start` (the
+/// first selected clip's). `filled` is the text the field opened with and the exact length it
+/// stands for. `fit` stretches the clip to a whole number of beats first, so the copies land on
+/// the tempo grid.
+#[derive(Debug, Clone)]
+pub struct LoopFields {
+    pub by: LoopBy,
+    pub count: u32,
+    pub length: String,
+    pub format: soundcraft_time::TimeFormat,
+    pub start: Samples,
+    pub filled: (String, Samples),
+    pub fit: bool,
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -112,7 +125,7 @@ impl Dialogs {
             Dialog::Group { id: None, .. } => "group",
             Dialog::Group { id: Some(_), .. } => "modify_group",
             Dialog::Session { .. } => "session",
-            Dialog::Loop { .. } => "clip_looping",
+            Dialog::Loop(_) => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
         })
@@ -282,7 +295,15 @@ impl Dialogs {
                 let format = s.edit.main_counter;
                 let exact = clip.length.saturating_mul(4);
                 let length = soundcraft_time::format_length(clip.start, exact, format, s.sample_rate, &s.tempo, s.frame_rate);
-                Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact), fit: false }
+                Dialog::Loop(LoopFields {
+                    by: LoopBy::Count,
+                    count: 4,
+                    length: length.clone(),
+                    format,
+                    start: clip.start,
+                    filled: (length, exact),
+                    fit: false,
+                })
             }
             _ => match path_dialog(id, &home, &name) {
                 Some(d) => d,
@@ -536,7 +557,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::Group { id: None, .. } => "Create Group",
         Dialog::Group { id: Some(_), .. } => "Modify Group",
         Dialog::Session { .. } => "Session Setup",
-        Dialog::Loop { .. } => "Clip Looping",
+        Dialog::Loop(_) => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
@@ -765,20 +786,21 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth})));
                     }
                 }
-                Dialog::Loop { by, count, length, format, start, filled, fit } => {
+                Dialog::Loop(fields) => {
                     let s = app.engine.session();
                     ui.horizontal(|ui| {
-                        let count_label = ui.radio_value(by, LoopBy::Count, crate::localization::text("Number of Loops"));
-                        ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
+                        let count_label = ui.radio_value(&mut fields.by, LoopBy::Count, crate::localization::text("Number of Loops"));
+                        ui.add_enabled(fields.by == LoopBy::Count, egui::DragValue::new(&mut fields.count).range(1..=1000)).labelled_by(count_label.id);
                     });
                     ui.horizontal(|ui| {
-                        let length_label = ui.radio_value(by, LoopBy::Length, crate::localization::text("Loop Length"));
-                        ui.add_enabled(*by == LoopBy::Length, egui::TextEdit::singleline(length).desired_width(140.0)).labelled_by(length_label.id);
-                        ui.label(crate::localization::text(format.label()));
+                        let length_label = ui.radio_value(&mut fields.by, LoopBy::Length, crate::localization::text("Loop Length"));
+                        ui.add_enabled(fields.by == LoopBy::Length, egui::TextEdit::singleline(&mut fields.length).desired_width(140.0))
+                            .labelled_by(length_label.id);
+                        ui.label(crate::localization::text(fields.format.label()));
                     });
-                    ui.radio_value(by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
-                    ui.checkbox(fit, "Fit to Grid");
-                    let params = loop_params(s, *by, *count, length, *format, *start, filled, *fit);
+                    ui.radio_value(&mut fields.by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
+                    crate::widgets::checkbox(ui, &mut fields.fit, crate::localization::text("Fit to Grid"));
+                    let params = loop_params(s, fields);
                     if buttons_enabled(ui, "OK", enter, params.is_some()) {
                         action = params.map(|p| ("clip.loop".into(), p));
                     }
@@ -973,22 +995,12 @@ fn tempo_change_action(at: Samples, bpm: f64) -> (String, Value) {
 /// read as a duration longer than zero. An untouched length field sends the exact length it was
 /// filled with, which its text can round. `fit` asks the engine to stretch the clip to a whole
 /// number of beats first, so its copies land on the tempo grid.
-// The arguments are the dialog variant's fields, destructured at the call site; bundling them
-// would build a struct the variant already is.
-#[allow(clippy::too_many_arguments)]
-fn loop_params(
-    s: &Session,
-    by: LoopBy,
-    count: u32,
-    length: &str,
-    format: soundcraft_time::TimeFormat,
-    start: Samples,
-    filled: &(String, Samples),
-    fit: bool,
-) -> Option<Value> {
-    let mut params = match by {
+fn loop_params(s: &Session, fields: &LoopFields) -> Option<Value> {
+    let LoopFields { by, count, length, format, start, filled, fit } = fields;
+    let (count, format, start, fit) = (*count, *format, *start, *fit);
+    let mut params = match *by {
         LoopBy::Count => json!({"count": count}),
-        LoopBy::Length if length == filled.0 => json!({"length": filled.1}),
+        LoopBy::Length if *length == filled.0 => json!({"length": filled.1}),
         LoopBy::Length => loop_length(s, length, format, start).filter(|l| *l > 0).map(|l| json!({"length": l}))?,
         LoopBy::Fill => json!({"fill": true}),
     };
@@ -1503,12 +1515,12 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [clip.id.0]})).unwrap();
         assert!(d.open_for_command(&e, "clip.loop"));
         assert_eq!(d.open_name(), Some("clip_looping"));
-        let Some(Dialog::Loop { by, count, length, format, start, filled, fit }) = &d.open else { panic!("{:?}", d.open) };
-        assert_eq!((*by, *count, *start), (LoopBy::Count, 4, clip.start));
-        assert!(!fit, "the dialog opens with Fit to Grid off");
-        assert_eq!(*format, e.session().edit.main_counter);
+        let Some(Dialog::Loop(fields)) = &d.open else { panic!("{:?}", d.open) };
+        assert_eq!((fields.by, fields.count, fields.start), (LoopBy::Count, 4, clip.start));
+        assert!(!fields.fit, "the dialog opens with Fit to Grid off");
+        assert_eq!(fields.format, e.session().edit.main_counter);
         // OK on the untouched field loops exactly four times, whatever its text rounds to.
-        let sent = loop_params(e.session(), LoopBy::Length, *count, length, *format, *start, filled, *fit);
+        let sent = loop_params(e.session(), &LoopFields { by: LoopBy::Length, ..fields.clone() });
         assert_eq!(sent, Some(json!({"length": clip.length * 4})));
     }
 
@@ -1535,7 +1547,9 @@ mod tests {
         let s = e.session();
         let samples = soundcraft_time::TimeFormat::Samples;
         let filled = ("0:01.000".to_string(), 48_001);
-        let send = |by, length: &str, fit: bool| loop_params(s, by, 3, length, samples, 0, &filled, fit);
+        let send = |by, length: &str, fit: bool| {
+            loop_params(s, &LoopFields { by, count: 3, length: length.to_string(), format: samples, start: 0, filled: filled.clone(), fit })
+        };
         assert_eq!(send(LoopBy::Count, "", false), Some(json!({"count": 3})));
         assert_eq!(send(LoopBy::Length, "4800", false), Some(json!({"length": 4800})));
         assert_eq!(send(LoopBy::Length, "0:01.000", false), Some(json!({"length": 48_001})));
