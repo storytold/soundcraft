@@ -75,7 +75,8 @@ When the pass stops, each track that was record-enabled and active when it start
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
 program changes. During the pass, a MIDI or instrument track put in record starts recording at
 that moment, and one taken out of record ends its take there (a key still held then ends
-there). A key already held when a track is put in record is recorded from that moment only
+there). While the audio engine has not yet answered an earlier pass (it may be stalled), a track put in record waits
+for it, the status line says so, and its take starts when the answer comes. A key already held when a track is put in record is recorded from that moment only
 when the track was playing it then (input monitoring on, and its MIDI input took the key from when it was pressed);
 otherwise the track was not sounding it (taking a track out of record ends the notes it plays, and an input that
 does not take a key ends it or never plays it), and it is not recorded. Taking a track out of record and putting it

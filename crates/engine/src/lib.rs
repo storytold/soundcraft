@@ -227,6 +227,9 @@ struct HeldInputs {
     inputs: Vec<(TrackId, Route)>,
     /// Busses kept for those inputs that the history does not have.
     busses: Vec<BusId>,
+    /// The next id the history has, and the one it was raised to so that a kept bus's id is not
+    /// handed out again: the history gets its own back while the document still has the raised one.
+    next_id: Option<(u64, u64)>,
 }
 
 /// Engine state: the document, history, clipboard and transport plumbing.
@@ -508,7 +511,11 @@ impl Engine {
                 let doc = Arc::make_mut(&mut self.doc);
                 doc.busses.push(bus.clone());
                 // Its id must not be handed out again.
-                doc.next_id = doc.next_id.max(id.0.saturating_add(1));
+                let (history, raised) = (doc.next_id, doc.next_id.max(id.0.saturating_add(1)));
+                doc.next_id = raised;
+                // The first value the history had stays, whatever raises it after.
+                let first = self.held_inputs.next_id.map_or(history, |(first, _)| first);
+                self.held_inputs.next_id = Some((first, raised));
                 self.held_inputs.busses.push(id);
             }
         }
@@ -522,6 +529,10 @@ impl Engine {
             return cur;
         }
         let doc = Arc::make_mut(&mut cur);
+        // Not when something raised it since: those ids are in use.
+        if let Some((history, _)) = held.next_id.filter(|&(_, raised)| raised == doc.next_id) {
+            doc.next_id = history;
+        }
         for (id, input) in held.inputs {
             if let Some(t) = doc.track_mut(id) {
                 t.mixer.input = input;

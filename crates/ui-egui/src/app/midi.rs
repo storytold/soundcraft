@@ -104,11 +104,18 @@ impl SoundApp {
     /// Only then does the take follow which tracks play their input, and through which input: the
     /// player plays what it got, not the changes made in between. A track taken out of record and
     /// put back in before the next frame went on sounding its held keys.
+    ///
+    /// While the audio engine still owes the answer to an earlier pass ([`Self::midi_pass_pending`]),
+    /// the feed records nothing of this one: a track put in record then waits (and the status line
+    /// says so) and its take starts when the engine has answered.
     pub(crate) fn follow_midi_record_changes(&mut self, to_player: bool) {
         if !self.engine.transport.recording {
             return;
         }
         self.collect_midi_take();
+        // An earlier pass the audio engine has not answered yet still bounds what the feed records
+        // (`MidiFeed::pass_owed`): a take that starts now would miss what is played meanwhile.
+        let owed = self.midi_pass_pending();
         let looped = self.midi_pass_loop();
         let (pos, lag) = match &self.player {
             Some(p) => (p.position(), p.heard_lag(self.engine.session().sample_rate.hz())),
@@ -165,6 +172,16 @@ impl SoundApp {
             let recording =
                 self.midi_take_inputs.iter().any(|(id, _)| *id == track) || changes.spans.iter().any(|s| s.track == track && s.to.is_none());
             if !recording && !changes.input_ended.contains(&track) {
+                if owed {
+                    // Taken up once the engine has answered: say so, once.
+                    if !std::mem::replace(&mut changes.owed_said, true) {
+                        self.ui.status = crate::localization::text(
+                            "A MIDI track put in record waits for the audio engine to finish the previous record pass: it records from then on",
+                        )
+                        .into();
+                    }
+                    continue;
+                }
                 let (sounding, heard) =
                     changes.sounding.iter().find(|s| s.track == track).map_or((now.entry, Vec::new()), |s| (s.since, s.inputs.clone()));
                 changes.spans.push(MidiTakeSpan { track, input, from: Some(now), to: None, sounding, heard });
@@ -356,6 +373,9 @@ pub(crate) struct MidiTakeChanges {
     /// Where the transport was last moved to during the pass, until the loop goes round: the
     /// player hears nothing before that place until the output latency has passed.
     floor: Option<Samples>,
+    /// Whether the user was told that a track put in record waits for an earlier pass the audio
+    /// engine has not answered yet.
+    owed_said: bool,
     /// The MIDI and instrument tracks that play their input now (in record or input
     /// monitoring), as the player was last given the session.
     sounding: Vec<Sounding>,
@@ -767,6 +787,23 @@ mod tests {
 
     /// Changing a recording MIDI track's input during a pass ends its take there: what was played
     /// on either input after that is not recorded (until it is put in record again).
+    #[test]
+    fn a_track_put_in_record_waits_while_the_engine_owes_an_earlier_pass() {
+        let mut app = recording(&["A", "B"]);
+        arm(&mut app, 0, true);
+        app.run("transport.record", serde_json::json!({})).unwrap();
+        app.handle_transport(0.0);
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        // A pass that was ended and never answered.
+        feed.end_pass();
+        arm(&mut app, 1, true);
+        assert!(app.midi_take_changes.spans.is_empty(), "no take starts while the feed leaves out what is played");
+        assert!(app.ui.status.contains("waits"), "{}", app.ui.status);
+        feed.forgive_passes();
+        app.handle_transport(0.0);
+        assert_eq!(app.midi_take_changes.spans.len(), 1, "it records once the engine has answered");
+    }
+
     #[test]
     fn a_midi_input_changed_during_a_pass_ends_the_take_there() {
         let mut app = recording(&["A"]);

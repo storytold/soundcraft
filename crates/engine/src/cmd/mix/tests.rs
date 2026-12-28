@@ -686,3 +686,27 @@ fn undo_and_redo_during_a_pass_keep_the_recording_audio_tracks_input() {
         assert!(e.session().bus_by_name("Talkback").is_none(), "{case}");
     }
 }
+
+/// Undo and Redo during a pass keep the bus a recording track listens to without leaving its id in
+/// the history: after the pass, undoing the input change takes the session back to the saved one.
+#[test]
+fn undoing_a_bus_input_changed_before_a_pass_leaves_the_session_clean_after_it() {
+    for redo_in_pass in [false, true] {
+        let mut e = Engine::default();
+        let mic = TrackId(e.execute("track.new", &json!({})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.mark_clean();
+        e.execute("track.input", &json!({"tracks": [mic.0], "input": "Talkback"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})).unwrap();
+        e.transport.recording = true;
+        assert!(e.undo());
+        if redo_in_pass {
+            assert!(e.redo());
+        }
+        e.transport.recording = false;
+        if !redo_in_pass {
+            assert!(e.redo());
+        }
+        assert!(e.undo());
+        assert!(!e.is_dirty(), "redone in the pass: {redo_in_pass}");
+    }
+}
