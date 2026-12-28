@@ -244,7 +244,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce Clip Gain to Volume Automation",
             ["Edit", "Automation"],
             None,
-            "{tracks?} — folds all clip gain into volume automation",
+            "{tracks?} — folds clip gain into volume automation; what the volume can't play, over 12 dB, stays as clip gain; refused for a track in Off or Write, which doesn't play its volume automation",
             has_selection,
             coalesce_clip_gain_to_volume
         ),
@@ -521,6 +521,72 @@ fn merge_hosts(s: &Session, track: soundcraft_model::TrackId, pasted: Range, end
     hosts
 }
 
+/// Which clip takes the notes merged into each part of `range`, in order: the clip that starts last of those
+/// that play there, with whether it is muted. Where no clip plays, the unmuted clip before that part gets
+/// longer, or the first one starts earlier. A muted clip never grows, or the notes would be silent: next to
+/// one it is `None`, for a clip of their own.
+fn merge_parts(s: &Session, hosts: &[(ClipId, Samples)], range: Range) -> Vec<(Option<(ClipId, bool)>, Range)> {
+    let clips: Vec<_> = hosts.iter().filter_map(|(id, _)| s.find_clip(*id).map(|(_, c)| (*id, c.range(), c.muted))).collect();
+    let mut cuts: Vec<Samples> = clips.iter().flat_map(|(_, r, _)| [r.start, r.end]).filter(|at| range.contains(*at)).collect();
+    cuts.extend([range.start, range.end]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let plays = |at: Samples| clips.iter().filter(|(_, r, _)| r.contains(at)).max_by_key(|(_, r, _)| r.start).map(|&(id, _, muted)| (id, muted));
+    let mut parts: Vec<(Option<(ClipId, bool)>, Range)> = Vec::new();
+    for (&start, &end) in cuts.iter().zip(cuts.iter().skip(1)) {
+        let beside = match parts.last() {
+            Some((before, _)) => *before,
+            None => clips.first().map(|&(id, _, muted)| (id, muted)),
+        };
+        let owner = plays(start).or(beside.filter(|(_, muted)| !muted));
+        match parts.last_mut() {
+            Some((last, part)) if *last == owner => part.end = end,
+            _ => parts.push((owner, Range::new(start, end))),
+        }
+    }
+    parts
+}
+
+/// Take out of `pasted` the notes that last past their part of the paste while a longer unmuted clip already plays
+/// where they start and takes the next part, as where a short clip lies inside a longer one: there they keep their
+/// length. Returns each with the part whose clip it goes to. `starts` are the first ticks of `parts`.
+fn held_past_parts(
+    s: &Session,
+    parts: &[(Option<(ClipId, bool)>, Range)],
+    starts: &[i64],
+    pasted: &mut soundcraft_midi::Sequence,
+    paste_tick: i64,
+) -> Vec<(usize, soundcraft_midi::Note)> {
+    let clips: Vec<_> = parts
+        .iter()
+        .map(|(owner, _)| {
+            let (id, _) = owner.filter(|(_, muted)| !muted)?;
+            let range = s.find_clip(id)?.1.range();
+            Some(s.tempo.samples_to_ticks(range.start, s.sample_rate)..s.tempo.samples_to_ticks(range.end, s.sample_rate))
+        })
+        .collect();
+    let mut held = Vec::new();
+    pasted.notes.retain(|note| {
+        let from = paste_tick.saturating_add(note.start);
+        let end = from.saturating_add(note.length);
+        let first = starts.partition_point(|start| *start <= from).saturating_sub(1);
+        if !matches!(clips.get(first), Some(Some(_))) {
+            return true;
+        }
+        let goes_on =
+            |next: usize| starts.get(next).is_some_and(|start| *start < end) && matches!(clips.get(next), Some(Some(c)) if c.contains(&from));
+        let mut part = first;
+        while goes_on(part + 1) {
+            part += 1;
+        }
+        if part > first {
+            held.push((part, *note));
+        }
+        part == first
+    });
+    held
+}
+
 /// Add to `host`, which starts at `host_tick`, the events of `pasted` that fall in `window` once
 /// `pasted` starts at `paste_tick`. A note that lasts past the end of `window` is cut there, also when
 /// `host` goes on past it.
@@ -537,7 +603,7 @@ fn merge_events(host: &mut Clip, pasted: &soundcraft_midi::Sequence, paste_tick:
     }));
     sequence.ctrls.extend(pasted.ctrls.iter().filter_map(|c| Some(soundcraft_midi::CtrlEvent { tick: here(c.tick)?, ..*c })));
     sequence.sysex.extend(pasted.sysex.iter().filter_map(|e| Some(soundcraft_midi::SysExEvent { tick: here(e.tick)?, ..e.clone() })));
-    sequence.sort();
+    super::midi::sort_tracked(sequence);
 }
 
 /// The first tick that plays at or after `at`. The nearest tick can play just before it.
@@ -579,13 +645,10 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
             let hosts = merge_hosts(s, *t, Range::new(pos, sample_end), want_end);
             match hosts.first() {
                 Some(&(first, first_start)) => {
-                    // A muted clip takes the notes that fall on it and doesn't grow over others, or those would be
-                    // silent. They get clips of their own.
-                    let mut beside = Vec::new();
-                    let apart = first_start > pos && s.find_clip(first).is_some_and(|(_, h)| h.muted);
-                    if apart {
-                        beside.push((Range::new(pos, first_start), tempo.samples_to_ticks(pos, sr), first_tick_from(&tempo, sr, first_start)));
-                    } else if first_start > pos
+                    let mut pasted = std::mem::take(sequence);
+                    let parts = merge_parts(s, &hosts, Range::new(pos, want_end));
+                    if let Some(&(Some((_, false)), part)) = parts.first()
+                        && part.start < first_start
                         && let Some(h) = s.find_clip_mut(first)
                     {
                         h.trim_start_to(pos);
@@ -598,91 +661,61 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             kept.sysex.iter_mut().for_each(|x| x.tick = x.tick.saturating_add(earlier));
                         }
                     }
-                    let pasted = std::mem::take(sequence);
-                    // The tick where each clip takes over. A note that plays just before a muted one stays out of it.
-                    let mut starts = Vec::with_capacity(hosts.len());
-                    // The end of the muted clip before this one: a note that plays on it stays in it, also when this
-                    // clip starts at or after that end and its nearest tick plays inside the muted one.
-                    let mut muted_end = None;
-                    for &(id, start) in &hosts {
-                        let found = s.find_clip(id).map(|(_, h)| (h.muted, h.end()));
-                        let muted = found.is_some_and(|(muted, _)| muted);
-                        let mut tick = if muted { first_tick_from(&tempo, sr, start) } else { tempo.samples_to_ticks(start, sr) };
-                        if let Some(end) = muted_end.filter(|end| start >= *end) {
-                            tick = tick.max(first_tick_from(&tempo, sr, end));
-                        }
-                        muted_end = found.filter(|(muted, _)| *muted).map(|(_, end)| end);
-                        starts.push(tick.max(starts.last().copied().unwrap_or(tick)));
+                    // The tick where each part takes over. At the edge of a muted clip, or where the clip of the part
+                    // before ends, a note that plays on it stays in it: the nearest tick can play on the other side.
+                    let mut starts: Vec<i64> = Vec::with_capacity(parts.len());
+                    let mut after_muted = false;
+                    let mut before_end = None;
+                    for &(owner, part) in &parts {
+                        let muted = owner.is_some_and(|(_, muted)| muted);
+                        let edge = muted || after_muted || before_end == Some(part.start);
+                        let tick = if edge { first_tick_from(&tempo, sr, part.start) } else { tempo.samples_to_ticks(part.start, sr) };
+                        starts.push(starts.last().map_or(i64::MIN, |before| tick.max(*before)));
+                        after_muted = muted;
+                        before_end = owner.and_then(|(id, _)| s.find_clip(id)).map(|(_, h)| h.end());
                     }
-                    // The muted clip that reaches furthest so far and the furthest end of the unmuted ones: a clip that
-                    // ends inside a muted one, with no unmuted one over it, doesn't grow, and the notes after its end
-                    // that fall only on the muted clip go into that one.
-                    let mut cover: Option<(ClipId, Samples)> = None;
-                    let mut played_end: Option<Samples> = None;
-                    let mut gaps = Vec::new();
-                    for (i, (hid, _)) in hosts.iter().enumerate() {
-                        let next = hosts.get(i + 1).map(|(_, start)| *start);
-                        let Some(h) = s.find_clip_mut(*hid) else { continue };
+                    let held = held_past_parts(s, &parts, &starts, &mut pasted, paste_tick);
+                    let mut beside = Vec::new();
+                    for (i, &(owner, part)) in parts.iter().enumerate() {
+                        let window = starts.get(i).copied().unwrap_or(i64::MAX)..starts.get(i + 1).copied().unwrap_or(i64::MAX);
+                        let Some((hid, muted)) = owner else {
+                            beside.push((part, window));
+                            continue;
+                        };
+                        let Some(h) = s.find_clip_mut(hid) else { continue };
                         let host_tick = tempo.samples_to_ticks(h.start, sr);
-                        let from = starts.get(i).copied().filter(|_| i > 0 || apart).unwrap_or(i64::MIN);
-                        let mut to = starts.get(i + 1).copied().unwrap_or(i64::MAX);
-                        let mut end = want_end.min(next.unwrap_or(Samples::MAX));
-                        if h.muted {
-                            if cover.is_none_or(|(_, far)| h.end() > far) {
-                                cover = Some((*hid, h.end()));
-                            }
-                        } else {
-                            let under = cover.filter(|(_, far)| *far > h.end() && played_end.is_none_or(|played| played <= h.end()));
-                            if let Some((muted_id, far)) = under {
-                                // Its own extent ends here. The muted clip takes the notes after it, up to its own end.
-                                let after = first_tick_from(&tempo, sr, h.end());
-                                let far_tick = first_tick_from(&tempo, sr, far);
-                                gaps.push((muted_id, after..to.min(far_tick)));
-                                let past = want_end.min(next.unwrap_or(Samples::MAX));
-                                if next.is_none_or(|n| n >= far) && past > far {
-                                    beside.push((Range::new(far, past), far_tick, to));
-                                }
-                                to = to.min(after);
-                                end = end.min(h.end());
-                            }
-                            played_end = Some(played_end.map_or(h.end(), |played| played.max(h.end())));
-                        }
-                        if h.muted && end > h.end() {
-                            // A note at or after the muted clip's end is the next clip's: the nearest tick can play inside it.
-                            let after = first_tick_from(&tempo, sr, h.end());
-                            beside.push((Range::new(h.end(), end), after, to));
-                            to = after.min(to);
-                            end = h.end();
-                        }
-                        let longer = end > h.end();
+                        let longer = !muted && part.end > h.end();
                         // Notes an earlier trim hid past the clip's end stay silent when it gets longer.
                         let old_end = first_tick_from(&tempo, sr, h.end()).saturating_sub(host_tick);
                         if longer && let ClipContent::Midi { sequence } = &mut h.content {
                             retain_midi_window(sequence, i64::MIN..old_end);
                         }
-                        merge_events(h, &pasted, paste_tick, host_tick, from..to);
+                        if let ClipContent::Midi { sequence } = &mut h.content {
+                            sequence.notes.extend(held.iter().filter(|(to, _)| *to == i).map(|(_, note)| {
+                                let start = paste_tick.saturating_add(note.start);
+                                let length = note.length.min(window.end.saturating_sub(start));
+                                soundcraft_midi::Note { start: start.saturating_sub(host_tick), length, ..*note }
+                            }));
+                        }
+                        merge_events(h, &pasted, paste_tick, host_tick, window);
                         if longer {
-                            h.trim_end_to(end);
+                            h.trim_end_to(part.end);
                         }
                     }
-                    for (muted_id, window) in gaps {
-                        let Some(h) = s.find_clip_mut(muted_id) else { continue };
-                        let host_tick = tempo.samples_to_ticks(h.start, sr);
-                        merge_events(h, &pasted, paste_tick, host_tick, window);
-                    }
-                    for (range, first, to) in beside {
+                    for (range, window) in beside {
                         let from = tempo.samples_to_ticks(range.start, sr);
                         let mut part = c.clone();
                         part.start = range.start;
                         part.trim_end_to(range.end);
-                        merge_events(&mut part, &pasted, paste_tick, from, first..to);
+                        merge_events(&mut part, &pasted, paste_tick, from, window.clone());
                         let ClipContent::Midi { sequence } = &mut part.content else { continue };
-                        retain_midi_window(sequence, 0..to.saturating_sub(from));
+                        retain_midi_window(sequence, 0..window.end.saturating_sub(from));
                         if sequence.notes.is_empty() && sequence.ctrls.is_empty() && sequence.sysex.is_empty() {
                             continue;
                         }
                         part.id = s.new_clip_id();
-                        // Not `place_clip`: a longer clip under the muted one can play here, and keeps its notes.
+                        cb.give_effects(s, std::slice::from_ref(source), &[part.id]);
+                        // Only locked clips can play here, and the new clip lies over them: there is nothing to clear.
                         if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut()) {
                             pl.clips.push(part);
                         }
@@ -838,7 +871,7 @@ fn marker_lane(e: &mut Engine, dir: i64, extend: bool) -> Result<Value> {
 fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.space_clips";
     let ids = clip_ids_param(e, p);
-    let gap = position_param(e, id, p, "gap")?.unwrap_or(0);
+    let gap = super::sample_amount_param(e, id, p, "gap")?.unwrap_or(0);
     let s2s = match str_param(p, "mode") {
         None | Some("end_to_start") => false,
         Some("start_to_start") => true,
@@ -887,7 +920,7 @@ fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
         // leave the gap between the selected clips in place.
         let others = s.track(t).map(|tr| tr.clips().iter().filter(|x| x.id != id).collect::<Vec<_>>()).unwrap_or_default();
         if next {
-            others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| st - c.end())
+            others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| ops::delta_to_end_at(s, t, c, st))
         } else {
             others.iter().filter(|x| x.end() <= c.start).map(|x| x.end()).max().map(|en| en - c.start)
         }
@@ -973,8 +1006,9 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     if c.time_locked || c.edit_locked {
         return Err(bad(id, "the clip is locked"));
     }
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
-    let Some(src) = render_stretched(s, id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
+    let Some(src) = render_stretched(s, folder.as_ref(), id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
     let ratio = target.len() as f64 / c.length.max(1) as f64;
     let scale = |x: Samples| soundcraft_time::to_samples(x as f64 * ratio);
     let mut nc = c.clone();
@@ -987,6 +1021,7 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     nc.fade_out.len = scale(c.fade_out.len).clamp(0, nc.length);
     nc.sync_point = scale(c.sync_point).clamp(0, nc.length);
     replace_clip(s, t, c.id, nc);
+    super::more_util::audio_rendered(s, &c, target.len());
     s.edit.selected_clips = vec![c.id];
     Ok(json!({"clip": c.id, "source": src, "ratio": ratio}))
 }
@@ -1000,7 +1035,11 @@ fn volume_at(lane: Option<&AutomationLane>, fader: f32, at: Samples) -> f32 {
 
 fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_volume_to_clip_gain", p)?;
+    let all_time = Range::new(Samples::MIN, Samples::MAX);
+    super::mix::refuse_unheard_volume(e.session(), "edit.automation_coalesce_volume_to_clip_gain", &tracks, all_time, |_| 0.0)?;
     let s = e.session_mut();
+    let bypassed = crate::clip_effects::bypassed_gains(s);
+    let mut heard = Vec::new();
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
@@ -1011,6 +1050,15 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         let fader = tr.mixer.volume_db;
         let Some(pl) = tr.playlist_mut() else { continue };
         for c in pl.clips.iter_mut().filter(|c| c.is_audio()) {
+            // The volume has to be heard, so a gain that wasn't makes way for it. With none to move, it stays.
+            if bypassed.contains(&c.id) {
+                if !super::mix::moves_volume(Some(c.range()), lane.as_ref(), fader, 0.0) {
+                    continue;
+                }
+                c.gain_db = 0.0;
+                c.gain_env.clear();
+                heard.push(c.id);
+            }
             let mut offs: Vec<Samples> = vec![0, c.length];
             offs.extend(c.gain_env.iter().map(|x| x.0));
             if let Some(l) = &lane {
@@ -1029,6 +1077,9 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.automation.retain(|l| l.param != AutoParam::Volume);
         tr.mixer.volume_db = 0.0;
     }
+    for clip in heard {
+        crate::clip_effects::bypass_gain(s, clip, false);
+    }
     Ok(json!({"clips": n}))
 }
 
@@ -1037,15 +1088,24 @@ const CROSSFADE_STEPS: Samples = 16;
 
 fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_clip_gain_to_volume", p)?;
+    let all_time = Range::new(Samples::MIN, Samples::MAX);
+    super::mix::require_volume_line_plays(e.session(), "edit.automation_coalesce_clip_gain_to_volume", &tracks, all_time)?;
     let s = e.session_mut();
+    // A bypassed gain isn't heard, so it stays with its clip.
+    let bypassed = crate::clip_effects::bypassed_gains(s);
     let mut n = 0;
     for t in &tracks {
+        let Some(stage) = s.track(*t).map(|tr| super::mix::FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
+        let lifted = crate::clip_effects::lift_bypassed_gains(tr, &bypassed);
+        let mut all: Vec<&mut Clip> = tr.playlist_mut().map(|pl| pl.clips.iter_mut().collect()).unwrap_or_default();
+        let kept = super::mix::share_gain_in_overlaps(&mut all, |c| !bypassed.contains(&c.id), &stage);
         // Every audio clip anchors the lane at its own level, so unity clips outside the
         // boosted ones don't inherit the value the lane holds before/after its end points.
         let audio: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio()).cloned().collect();
         let clips: Vec<Clip> = audio.iter().filter(|c| c.gain_db != 0.0 || !c.gain_env.is_empty()).cloned().collect();
         if clips.is_empty() {
+            crate::clip_effects::put_back_gains(tr, lifted);
             continue;
         }
         let lane = tr.lane(&AutoParam::Volume).cloned();
@@ -1090,6 +1150,8 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
                 n += 1;
             }
         }
+        super::mix::keep_gain_in_overlaps(tr, kept);
+        crate::clip_effects::put_back_gains(tr, lifted);
     }
     Ok(json!({"clips": n}))
 }
@@ -1114,9 +1176,9 @@ fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
     params
 }
 
-/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane.
-fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) {
-    let cur = super::mix::current_value(tr, param);
+/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane
+/// to `cur`, the parameter's current value.
+fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, cur: f32, r: Range, glide: bool) {
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
     let before = l.value_at(r.start - 1, cur);
@@ -1147,36 +1209,43 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
     }
 }
 
-fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+/// Trims or glides the lanes `params` picks on each track.
+fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: impl Fn(&soundcraft_model::Track) -> Vec<AutoParam>) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
+    // A plugin parameter the insert doesn't store has no current value to go to (see
+    // `stored_current`). With no lane left the session isn't touched: no undo step, Redo stays.
+    let (mut lanes, mut skipped) = (Vec::new(), 0);
     for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
-        for param in trim_params(tr, pan_only) {
-            trim_lane(tr, &param, r, glide);
-            lanes += 1;
+        let Some(tr) = e.session().track(*t) else { continue };
+        for param in params(tr) {
+            match super::mix::stored_current(tr, &param) {
+                Some(cur) => lanes.push((*t, cur, param)),
+                None => skipped += 1,
+            }
         }
     }
-    Ok(json!({"lanes": lanes}))
+    if !lanes.is_empty() {
+        let s = e.session_mut();
+        for (t, cur, param) in &lanes {
+            if let Some(tr) = s.track_mut(*t) {
+                trim_lane(tr, param, *cur, r, glide);
+            }
+        }
+    }
+    Ok(json!({"lanes": lanes.len(), "skipped": skipped}))
+}
+
+fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+    trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, pan_only))
 }
 
 /// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
 fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<Value> {
-    let tracks = tracks_required(e, id, p)?;
-    let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
-    for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
-        let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
-        if trim_params(tr, false).contains(&shown) {
-            trim_lane(tr, &shown, r, glide);
-            lanes += 1;
-        }
-    }
-    Ok(json!({"lanes": lanes}))
+    trim_glide_lanes(e, p, glide, id, |tr| {
+        let shown = soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume);
+        trim_params(tr, false).into_iter().filter(|param| *param == shown).collect()
+    })
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {
@@ -1447,7 +1516,7 @@ mod tests {
     #[test]
     fn coalesce_clip_gain_follows_the_curve_of_a_crossfade_between_gain_lines() {
         // The clips overlap from 3000 to 4096. One falls from +6 dB to 0 over it, the other rises from 0 to +6 dB,
-        // so both are at +3 dB halfway and the volume line must not go straight from +6 dB to +6 dB.
+        // so both are at +3 dB halfway. Each keeps its own level at every point.
         let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
         for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
             if c.id == ids[1] {
@@ -1459,9 +1528,12 @@ mod tests {
         }
         e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
         let tr = e.session().track(t).unwrap();
-        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
-        for (at, want) in [(3000, 6.0), (3274, 3.75), (3548, 3.0), (3822, 3.75), (4096, 6.0)] {
-            assert!((level(at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(at));
+        // The volume line and what each clip keeps as its own gain make its level.
+        let level = |c: &Clip, at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db + clip_db(c, at - c.start);
+        for (at, first, second) in [(3000, 6.0, 0.0), (3274, 4.5, 1.5), (3548, 3.0, 3.0), (3822, 1.5, 4.5), (4095, 0.0, 6.0)] {
+            for (c, want) in tr.clips().iter().zip([first, second]) {
+                assert!((level(c, at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(c, at));
+            }
         }
     }
 

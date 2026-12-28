@@ -26,9 +26,15 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   The plugins are real code, and the first scan loads every installed plugin file, `--only` too, with
   your account's permissions: the time limit stops the wait, not what a plugin already did. Run it on
   a computer whose plugins you trust.
-- **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
-  in `CLAP_PATH` or `VST3_PATH`. A relative folder there is made absolute first, so on Linux and macOS
-  one can't be used from a folder whose path has a `:` in it: name it from the root.
+- **The plugin folders you added in SoundCraft are searched**: a run takes the `folders` list of your
+  `plugins.json` (in `SOUNDCRAFT_CONFIG_DIR` if set, else the app's settings folder; a portable app's
+  `SoundCraftData` isn't looked in) and copies it into its own settings before the scan starts.
+  A Nightly build keeps its settings in a profile of its own, which isn't looked in either: for the
+  folders added there, set `SOUNDCRAFT_CONFIG_DIR` to that profile's folder. The
+  plugins you hid and the formats you switched off aren't copied, so every plugin is still checked.
+  `CLAP_PATH` and `VST3_PATH` add folders on top. A relative folder there is made absolute first, so
+  on Linux and macOS one can't be used from a folder whose path has a `:` in it: name it from the
+  root.
 - **Folders and the plugins' own messages are left out of the table**, but it does list what is
   installed. Think before you publish one.
 - **Every run writes the table anew**, one with `--only` too: use another `--out` to keep the last one.

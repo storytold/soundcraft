@@ -330,3 +330,78 @@ fn a_paste_with_a_gap_in_the_clipboard_holds_its_level_up_to_a_trimmed_edge() {
     assert!((c.env_db_at(5) + 12.0).abs() < 0.1, "{:?}", c.gain_env);
     assert!((c.env_db_at(-25) + 3.0).abs() < 0.2, "the hidden curve stays: {:?}", c.gain_env);
 }
+
+/// A cut clip whose track volume went into the clip gain as a whole plays the same level on both sides of a crossfade at the cut.
+#[test]
+fn a_crossfade_after_volume_to_clip_gain_keeps_the_level_of_both_clips() {
+    let (mut e, track, _) = one_clip(vec![(0, 0.0), (1_000, 0.0)], 1_000);
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+    lane.set_point(0, -12.0);
+    lane.set_point(1_000, -12.0);
+    e.execute("edit.separate", &json!({"tracks": [track.0], "at": 500})).unwrap();
+    e.execute("automation.volume_to_clip_gain", &json!({"track": track.0, "start": 0, "end": 1_000})).unwrap();
+    e.execute("edit.fades_create", &json!({"tracks": [track.0], "start": 400, "end": 600})).unwrap();
+    for c in e.session().track(track).unwrap().clips() {
+        let level = [0, c.length / 2, c.length - 1].map(|at| c.env_db_at(at));
+        assert!(level.iter().all(|db| (db + 12.0).abs() < 0.1), "the clip at {} plays {level:?} dB", c.start);
+    }
+}
+
+/// Lane plus clip gain of the clip at `at` (a timeline sample), with a fader at 0 dB.
+fn total_db(e: &Engine, track: soundcraft_model::TrackId, clip: soundcraft_model::ClipId, at: i64) -> f32 {
+    let tr = e.session().track(track).unwrap();
+    let c = e.session().find_clip(clip).unwrap().1;
+    tr.lane(&soundcraft_model::AutoParam::Volume).map_or(0.0, |l| l.value_at(at, 0.0)) + c.gain_db + c.env_db_at(at - c.start)
+}
+
+/// An edge pulled out again past the selection and the gain points the trim hid does not count the volume twice: the
+/// lane keeps it outside the selection, so the clip gain must not hold it there.
+#[test]
+fn a_trimmed_end_pulled_out_past_the_converted_selection_plays_the_volume_once() {
+    // The volume is at -12 dB from 0 on; the clip's flat gain line stops at 600, and a trim cuts the clip to 400.
+    for (lane_points, selection_end) in [(vec![0, 1_000], 600), (vec![0, 1_000], 800), (vec![0, 1_000], 1_000), (vec![0], 600), (vec![0], 1_000)] {
+        let (mut e, track, id) = one_clip(vec![(0, 0.0), (600, 0.0)], 1_000);
+        let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+        for at in &lane_points {
+            lane.set_point(*at, -12.0);
+        }
+        e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 400})).unwrap();
+        e.execute("automation.volume_to_clip_gain", &json!({"track": track.0, "start": 0, "end": selection_end})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 1_000})).unwrap();
+        for at in (0..1_000).step_by(50).chain([599, 600, 799, 800, 999]) {
+            let db = total_db(&e, track, id, at);
+            assert!((db + 12.0).abs() < 0.1, "lane {lane_points:?}, selection to {selection_end}: {db} dB at {at}");
+        }
+    }
+}
+
+/// The same at the start: a selection that starts at the first point the trim hid leaves the volume to the lane before it.
+#[test]
+fn a_trimmed_start_pulled_out_before_the_converted_selection_plays_the_volume_once() {
+    for selection_start in [200, 400, 600] {
+        let mut session = Session::default();
+        let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let audio = soundcraft_engine::io::add_source(
+            &mut session,
+            "a.wav",
+            craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
+            None,
+            soundcraft_model::FileFormat::Wav,
+        );
+        let id = session.new_clip_id();
+        let mut clip = Clip::audio(id, "a", audio, 200, 200, 800);
+        clip.gain_env = vec![(0, 0.0), (800, 0.0)];
+        session.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+        let mut e = Engine::new(session);
+        let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+        lane.set_point(0, -12.0);
+        lane.set_point(1_000, -12.0);
+        e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 600})).unwrap();
+        e.execute("automation.volume_to_clip_gain", &json!({"track": track.0, "start": selection_start, "end": 1_000})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 100})).unwrap();
+        for at in (100..1_000).step_by(50).chain([199, 200, 201, 399, 400, 599, 600]) {
+            let db = total_db(&e, track, id, at);
+            assert!((db + 12.0).abs() < 0.1, "selection from {selection_start}: {db} dB at {at}");
+        }
+    }
+}

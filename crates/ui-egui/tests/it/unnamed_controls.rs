@@ -143,7 +143,8 @@ fn tab_passes_what_only_the_pointer_works() {
     for (role, name) in [
         (Role::Label, "Bars|Beats"),
         (Role::Label, "Min:Secs"),
-        (Role::Label, "Key"),
+        // Its keys are Tab stops of their own, in a group with the ruler's name.
+        (Role::Group, "Key"),
         (Role::ScrollBar, "Scroll the timeline"),
         (Role::ScrollBar, "Scroll the tracks"),
     ] {
@@ -201,7 +202,8 @@ fn a_plugin_setting_says_the_value_drawn_beside_it() {
     }
     let level = info.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).expect("a level");
     set(&mut h, level.id, level.min);
-    assert_eq!(value(&h, Role::Slider, level.name), level.format(level.min), "with its unit");
+    // The decimal separator is the system's: a comma on a Dutch Mac.
+    assert_eq!(value(&h, Role::Slider, level.name).replace(',', "."), level.format(level.min), "with its unit");
 }
 
 #[test]

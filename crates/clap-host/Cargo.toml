@@ -40,6 +40,7 @@ unsafe_code = "deny"
 
 [lints.clippy]
 cognitive_complexity = "deny"
+undocumented_unsafe_blocks = "deny"
 wildcard_imports = "deny"
 dbg_macro = "warn"
 todo = "warn"

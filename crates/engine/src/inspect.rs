@@ -29,6 +29,9 @@ fn clip_json(e: &Engine, c: &Clip) -> Value {
     if !c.gain_env.is_empty() {
         v["gain_envelope"] = json!(c.gain_env);
     }
+    if soundcraft_mix::clip_gain_bypassed(s, c.id) {
+        v["gain_bypassed"] = json!(true);
+    }
     v
 }
 
@@ -39,7 +42,7 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
         .iter()
         .enumerate()
         .filter_map(|(i, x)| {
-            x.as_ref().map(|x| json!({"slot": i, "plugin": x.plugin, "bypass": x.bypass, "params": if full { json!(x.params) } else { Value::Null }}))
+            x.as_ref().map(|x| json!({"slot": i, "plugin": x.plugin, "bypass": x.bypass, "active": x.active, "params": if full { json!(x.params) } else { Value::Null }}))
         })
         .collect();
     let sends: Vec<Value> = t
@@ -73,7 +76,7 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
 pub fn session(e: &Engine, full: bool) -> Value {
     let s = e.session();
     json!({
-        "name": s.name, "path": e.path, "dirty": e.is_dirty(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
+        "name": s.name, "path": e.path, "dirty": e.is_dirty(), "autosave_error": e.recovery.error(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
         "frame_rate": s.frame_rate.label(), "tempo": s.tempo.tempos(), "meter": s.tempo.meters(), "main_format": s.main_format().label(),
         "length_samples": s.content_end(), "comments": s.comments,
         "tracks": s.tracks.iter().map(|t| track_json(e, t, full)).collect::<Vec<_>>(),

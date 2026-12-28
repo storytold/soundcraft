@@ -2,6 +2,7 @@
 
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod automation_behind_delay;
+mod aux_input_routing;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod aux_routing_order;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -14,12 +15,16 @@ mod clip_effects_start;
 mod fidelity;
 mod folder_solo;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod freeze;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod hosted_plugin_automation;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod master_insert_latency;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod midi_clip_start;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod parallel_folder_pdc;
+mod plugin_automation_steps;
 mod plugin_start;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod prefader_sends;
