@@ -1012,8 +1012,12 @@ pub fn numerals(painter: &egui::Painter, text: impl Into<String>, size: f32, col
     let mut job = egui::text::LayoutJob::default();
     for part in text.into().split_inclusive('|') {
         let digits = part.trim_end_matches('|');
-        job.append(digits, 0.0, format.clone());
-        job.append(&part[digits.len()..], 0.0, bar.clone());
+        if !digits.is_empty() {
+            job.append(digits, 0.0, format.clone());
+        }
+        if digits.len() < part.len() {
+            job.append(&part[digits.len()..], 0.0, bar.clone());
+        }
     }
     painter.layout_job(job)
 }

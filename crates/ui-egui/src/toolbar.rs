@@ -957,11 +957,16 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
 /// or click and type.
 fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     let t = Tokens::current();
-    let w = ui.painter().layout_no_wrap(format!("{bpm:.4}"), regular(11.0), t.counter_text).size().x;
+    // Measured with every digit a 4, Inter's widest: the box must not change width as the digits do.
+    let widest = format!("{bpm:.4}").replace(|c: char| c.is_ascii_digit(), "4");
+    let w = ui.painter().layout_no_wrap(widest, regular(11.0), t.counter_text).size().x;
     // Up to the group's edge: craft-ui's bar takes a press just beside a field, which egui alone would give to the field,
     // and a selection often starts right of the last digit.
     let rect = Rect::from_min_max(pos2(right - w - 8.0, y - 10.0), pos2(right + 8.0, y + 10.0));
-    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    // The value fills the box and ends at `right`, under the numbers above it, however narrow its digits are.
+    let layout = egui::Layout::centered_and_justified(egui::Direction::LeftToRight).with_main_align(egui::Align::Max);
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    c.spacing_mut().button_padding.x = 8.0;
     c.style_mut().override_font_id = Some(regular(11.0));
     let v = c.visuals_mut();
     v.override_text_color = Some(t.counter_text);
@@ -972,7 +977,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.counter_border);
     let mut value = bpm;
     let resp = c
-        .add_sized(rect.size(), egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
+        .add(egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
         .accessible_name(crate::localization::text("Tempo (BPM)"));
     let step = "toolbar_tempo";
     if resp.changed() {

@@ -4,13 +4,15 @@
 //! fonts, bundles a small Open Font License subset of Noto Sans SC instead (see `assets/fonts/` and
 //! `ATTRIBUTION.md`). A "bold" family is always defined so the UI can use it.
 
+use craft_ui::fonts::EmbeddedFace;
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::sync::Arc;
 
 /// JetBrains Mono, when the build had a craft-fonts checkout with it (`build.rs`).
-const MONO_FACE: Option<&[u8]> = include!(concat!(env!("OUT_DIR"), "/mono_face.rs"));
-/// (path, ttc index) candidates for the regular and bold system faces behind Inter, by platform: they draw the scripts
-/// it lacks (Hebrew, Arabic).
+static MONO_FACE: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/mono_face.rs"));
+/// (path, ttc index) candidates for the regular and bold system faces behind Inter, by platform, for
+/// characters it lacks. Which ones depends on the face: those of Windows and Linux add Hebrew and Arabic, Helvetica Neue
+/// does not.
 #[cfg(not(target_arch = "wasm32"))]
 const REGULAR: &[(&str, u32)] = &[
     ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
@@ -276,17 +278,18 @@ fn cjk_order(language: &str) -> [&'static str; 3] {
     }
 }
 
-/// Puts `face` first in `family`, which must exist.
+/// Puts `face` first in `family`, which must exist, and nowhere else in it.
 fn lead(fonts: &mut FontDefinitions, family: &FontFamily, name: &str, face: Arc<FontData>) {
     if let Some(chain) = fonts.families.get_mut(family) {
+        chain.retain(|existing| existing != name);
         chain.insert(0, name.to_owned());
         fonts.font_data.insert(name.to_owned(), face);
     }
 }
 
 /// Puts the app's own faces ahead of every other: craft-ui's Inter in the proportional and bold families, and the
-/// monospace face `mono` when the build has it.
-fn lead_with_app_faces(fonts: &mut FontDefinitions, mono: Option<&'static [u8]>) {
+/// monospace face, the first of `mono`, when the build has it.
+fn lead_with_app_faces(fonts: &mut FontDefinitions, mono: &[EmbeddedFace]) {
     let suite = craft_ui::fonts::deflated_default_definitions();
     for (from, to) in
         [(FontFamily::Proportional, FontFamily::Proportional), (FontFamily::Name(craft_ui::fonts::SEMIBOLD.into()), FontFamily::Name("bold".into()))]
@@ -295,8 +298,8 @@ fn lead_with_app_faces(fonts: &mut FontDefinitions, mono: Option<&'static [u8]>)
             lead(fonts, &to, name, face.clone());
         }
     }
-    if let Some(bytes) = mono {
-        lead(fonts, &FontFamily::Monospace, "JetBrains Mono", Arc::new(FontData::from_static(bytes)));
+    if let Some(face) = mono.first() {
+        lead(fonts, &FontFamily::Monospace, face.family, Arc::new(FontData { index: face.index, ..FontData::from_static(face.bytes) }));
     }
 }
 
@@ -431,11 +434,8 @@ mod tests {
     /// without relying on an installed system font. This is the 0.37 font-feature regression test.
     #[test]
     fn bundled_faces_cover_the_ui_glyphs_in_every_family() {
-        let mut defs = FontDefinitions::default();
-        let proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-        defs.families.insert(FontFamily::Name("bold".into()), proportional);
         let ctx = egui::Context::default();
-        ctx.set_fonts(defs);
+        ctx.set_fonts(definitions(false));
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
         output.textures_delta.clear();
         // Status/menu text, transport/meter symbols, file/audio/search icons, music symbols and
@@ -460,15 +460,17 @@ mod tests {
         let mono: &'static [u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
         for system_fonts in [false, true] {
             let mut fonts = definitions(system_fonts);
-            for (family, source) in [
-                (FontFamily::Proportional, FontFamily::Proportional),
-                (FontFamily::Name("bold".into()), FontFamily::Name(craft_ui::fonts::SEMIBOLD.into())),
+            for (family, source, system) in [
+                (FontFamily::Proportional, FontFamily::Proportional, "system-regular"),
+                (FontFamily::Name("bold".into()), FontFamily::Name(craft_ui::fonts::SEMIBOLD.into()), "system-bold"),
             ] {
                 assert_eq!(fonts.families[&family][0], own.families[&source][0], "{family:?}, system fonts {system_fonts}");
                 assert!(before.families[&FontFamily::Proportional].iter().all(|name| fonts.families[&family].contains(name)));
+                // Not every system has the face; one that was loaded stays behind Inter.
+                assert!(!fonts.font_data.contains_key(system) || fonts.families[&family].iter().any(|name| name == system));
             }
             // Stands in for JetBrains Mono, which only a build with craft-fonts has.
-            lead_with_app_faces(&mut fonts, Some(mono));
+            lead_with_app_faces(&mut fonts, &[EmbeddedFace::new("Stand-in", "Regular", &["Latn"], mono)]);
             let chain = &fonts.families[&FontFamily::Monospace];
             let first: &[u8] = (*fonts.font_data[&chain[0]].font).as_ref();
             assert!(first == mono, "monospace starts with {}", chain[0]);
