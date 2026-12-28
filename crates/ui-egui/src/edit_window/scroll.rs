@@ -397,7 +397,8 @@ pub(super) fn centered_scroll(pos: Samples, width_px: f32, samples_per_px: f64) 
 /// - `Page`: delegates to [`follow_update`], banking when the playhead leaves the window.
 /// - `Continuous`: while playing, scrolls continuously so the timeline glides right-to-left past
 ///   the centred playhead; any other move of the view (a pan, the scrollbar, a jump) pauses follow
-///   until playback restarts or the mode is re-selected. A zoom is no pan: the caller reports it
+///   until playback restarts or the mode is re-selected, or until the playhead catches up with the
+///   middle of the window (the caller clears `hold` then). A zoom is no pan: the caller reports it
 ///   by passing the scroll it left as `last_scroll`, and the view is centred again.
 pub(super) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, width_px: f32, samples_per_px: f64) -> (bool, Option<Samples>) {
     match mode {
@@ -442,6 +443,13 @@ pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
     let zoomed = layout.followed_spp.is_some_and(|before| before != spp);
     layout.followed_spp = Some(spp);
     let last_scroll = if zoomed && mode == ScrollFollowMode::Continuous { cur } else { layout.last_scroll };
+    // A Continuous follow paused by a pan resumes when the playhead, left of the window's middle on the
+    // frame before, has caught up with the middle (and is in view): the view then takes over without a jump.
+    // A pan back in time leaves the playhead right of the middle, so it stays paused until the view passes it again.
+    let behind = centered_scroll(pos, tl.width(), spp) < cur;
+    let resumes = mode == ScrollFollowMode::Continuous && !zoomed && visible && layout.followed_behind && !behind;
+    layout.followed_behind = behind;
+    let hold_before = layout.follow_hold && !resumes;
     let (hold, follow_to) = follow_mode_update(
         mode,
         FollowFrame {
@@ -451,7 +459,7 @@ pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
             cur,
             last_scroll,
             last_follow_to: layout.last_follow_to,
-            hold: layout.follow_hold,
+            hold: hold_before,
             pos,
         },
         tl.width(),

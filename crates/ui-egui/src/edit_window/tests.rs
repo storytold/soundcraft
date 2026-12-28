@@ -452,9 +452,60 @@ fn a_pointer_zoom_while_playing_leaves_continuous_scrolling_on() {
     assert!(centred(&h), "the playhead is centred again after the zoom (scroll was {scroll})");
     h.run_steps(3);
     assert!(centred(&h), "and it keeps following");
-    scroll_by(&mut h, 30.0);
+    scroll_by(&mut h, -30.0);
     h.run_steps(2);
     assert!(h.state().edit_layout.follow_hold, "a pan pauses the follow");
+}
+
+/// A pan pauses Continuous scrolling; it takes over again, without a jump, once the playhead has caught up with
+/// the middle of the window from its left. After a pan back in time it stays paused.
+#[test]
+fn continuous_scrolling_resumes_when_the_playhead_catches_up_with_the_middle() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let tl = timeline(&h);
+    let x_of_playhead = |h: &Harness<SoundApp>| x_of(h.state().engine.session(), tl, h.state().position());
+    let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
+    let held = |h: &Harness<SoundApp>| h.state().edit_layout.follow_hold;
+    // The playhead moves with the app clock: freeze it, then one 60 Hz frame at a time.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    let tick = |h: &mut Harness<SoundApp>| {
+        h.state_mut().advance_test_clock(std::time::Duration::from_micros(16_667));
+        h.step();
+    };
+
+    // Panned ahead of the playhead: paused, the playhead left of the middle and in view.
+    scroll_by(&mut h, 50.0);
+    assert!(held(&h), "a pan pauses the follow");
+    assert!(
+        x_of_playhead(&h) < tl.center().x - 10.0 && x_of_playhead(&h) > tl.min.x,
+        "the playhead is left of the middle: {} in {tl:?}",
+        x_of_playhead(&h)
+    );
+    let panned = scroll(&h);
+
+    // It catches up with the middle: the follow takes over, and the view does not jump.
+    let mut steps = 0;
+    while held(&h) && steps < 40 {
+        assert_eq!(scroll(&h), panned, "paused, the view stays");
+        tick(&mut h);
+        steps += 1;
+    }
+    assert!(steps > 1 && !held(&h), "resumed once the playhead reached the middle ({steps} steps)");
+    assert!((x_of_playhead(&h) - tl.center().x).abs() < 2.0, "centred again");
+    assert!(scroll(&h) - panned < 2_000, "no jump: {panned} -> {}", scroll(&h));
+    (0..4).for_each(|_| tick(&mut h));
+    assert!((x_of_playhead(&h) - tl.center().x).abs() < 2.0, "and it keeps following");
+
+    // Panned back in time: the playhead is right of the middle, and the follow stays paused.
+    scroll_by(&mut h, -50.0);
+    assert!(held(&h), "a pan back pauses the follow");
+    let panned = scroll(&h);
+    (0..10).for_each(|_| tick(&mut h));
+    assert!(held(&h) && scroll(&h) == panned, "it stays paused until the view passes the playhead again");
 }
 
 #[test]

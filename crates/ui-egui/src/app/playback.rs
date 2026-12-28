@@ -262,6 +262,7 @@ impl SoundApp {
         self.edit_layout.last_scroll = self.engine.session().edit.zoom.scroll;
         self.edit_layout.last_follow_to = None;
         self.edit_layout.followed_spp = None;
+        self.edit_layout.followed_behind = false;
     }
 
     /// Stop for a reason that is no transport request (playback ran to its end, the audio device
