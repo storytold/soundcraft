@@ -1235,6 +1235,30 @@ fn idle_worker_starts_the_device_when_play_publishes_after_a_long_buffer() {
 }
 
 #[test]
+fn a_stop_the_callback_never_answers_ends_the_playing_block_when_no_port_is_connected() {
+    let view = View::default();
+    let publisher = Publisher::new(view.clone(), Arc::default());
+    let playing = block(Instant::now(), 0., 480., Duration::ZERO);
+    publisher.publish(playing);
+    let stats = Arc::new(Stats::default());
+    let (tx, rx) = channel();
+    let worker = {
+        let view = view.clone();
+        std::thread::spawn(move || drive(view, Arc::new(Session::default()), rx, Default::default(), stats, |_| Ok((FakePort::default(), None))))
+    };
+    let tx = WorkerSender { tx, worker: worker.thread().clone() };
+    tx.send(Update::Wake(Some((playing.pass, true)), true)).unwrap();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while view.lock().unwrap().transport_state() == Some((playing.pass, true)) {
+        assert!(Instant::now() < limit, "the playing block outlived the unanswered Stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(view.lock().unwrap().transport_state(), Some((playing.pass, false)));
+    drop(tx);
+    worker.join().unwrap();
+}
+
+#[test]
 fn a_non_grid_start_published_before_the_worker_reads_wake_does_not_time_out() {
     let mut output = Output::default();
     let view = output.view.clone();
@@ -1299,6 +1323,24 @@ fn parked_worker_handles_control_and_shutdown_without_a_new_audio_block() {
     }
     let shutdown = drop_within(output, Duration::from_millis(100));
     assert!(shutdown < Duration::from_millis(100), "Output::drop took {shutdown:?}");
+}
+
+#[test]
+fn a_port_shared_with_notes_reports_the_beat_clock_offset_and_limit() {
+    let base = Instant::now();
+    let lead = Duration::from_millis(20);
+    for (clock_offset, notes_offset, limited) in [(-4800, 0, true), (0, -4800, false)] {
+        let mut out = Output::default();
+        out.routes[0] = Routes { ports: vec![("DIN".into(), notes_offset)], compensate: true };
+        out.routes[BEAT_CLOCK] = Routes { ports: vec![("DIN".into(), clock_offset)], compensate: true };
+        Publisher::new(out.view.clone(), out.metrics.clone()).observe(DeviceTiming::new(base, Some(lead), 0), 0.01);
+        out.view.lock().unwrap().push(block(base, 0., 480., lead));
+        let status = out.status();
+        let info = &status.ports["DIN"];
+        assert!(info.notes_enabled && info.beat_clock_enabled);
+        assert_eq!(info.requested_offset_samples, clock_offset);
+        assert_eq!(info.advance_limited, limited);
+    }
 }
 
 #[test]

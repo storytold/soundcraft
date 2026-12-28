@@ -26,6 +26,8 @@ struct Retry {
     attempts: u8,
     healthy_since: Option<Instant>,
     last_lookup: Option<Instant>,
+    /// Consecutive lookups that found no endpoint.
+    absent: u8,
 }
 
 impl Retry {
@@ -36,9 +38,15 @@ impl Retry {
         }
         self.last_lookup = Some(now);
         let Some(device) = find() else {
+            // An absent endpoint keeps a fresh reopen budget for when it returns, and is looked
+            // for less often the longer it stays away: 1 s, 2 s, 4 s ... up to the presence interval.
             self.attempts = 0;
+            let wait = Duration::from_secs(1u64 << self.absent.min(5)).min(PRESENCE_INTERVAL);
+            self.absent = self.absent.saturating_add(1);
+            self.next = Some(now + wait);
             return None;
         };
+        self.absent = 0;
         // Once the fast budget is spent, each successful slow lookup may retry opening.
         self.attempts = (self.attempts + 1).min(MAX_ATTEMPTS);
         Some(device)
@@ -49,6 +57,7 @@ impl Retry {
             self.healthy_since = None;
         } else {
             self.next = None;
+            self.absent = 0;
             let since = self.healthy_since.get_or_insert(now);
             if now.saturating_duration_since(*since) >= Duration::from_secs(10) {
                 self.attempts = 0;
@@ -361,6 +370,29 @@ mod tests {
         let later = start + Duration::from_secs(120);
         assert!(retry.lookup(later, || None::<()>).is_none());
         assert_eq!(retry.lookup(later + Duration::from_secs(1), || Some(())), Some(()));
+    }
+
+    #[test]
+    fn an_absent_endpoint_is_looked_up_less_and_less_often_and_keeps_a_fresh_budget() {
+        let mut retry = Retry::default();
+        let start = Instant::now();
+        let mut at = Vec::new();
+        for second in 0..=300 {
+            let now = start + Duration::from_secs(second);
+            if retry.decide(now, true, true, None) == Decision::Probe {
+                at.push(second);
+                assert!(retry.lookup(now, || None::<()>).is_none());
+            }
+        }
+        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.windows(2).all(|g| g[1] >= g[0]), "the gaps only grow: {gaps:?}");
+        assert!(gaps.last().is_some_and(|&gap| gap == PRESENCE_INTERVAL.as_secs()), "{gaps:?}");
+        assert!(at.len() <= 20, "{} lookups in 5 minutes", at.len());
+        // When it returns, the whole reopen budget is there.
+        let back = start + Duration::from_secs(400);
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(retry.lookup(back, || Some(())).is_some());
+        }
     }
 
     #[test]

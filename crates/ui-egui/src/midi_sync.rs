@@ -129,16 +129,16 @@ fn shown(message: &str) -> String {
     message.split(FAILURES).map(crate::localization::error_text).collect::<Vec<_>>().join(FAILURES)
 }
 
-/// What the output warning bar says when the tracks' compensated MIDI output is sent
-/// uncompensated.
+/// What the output warning bar says when the tracks' or Beat Clock's compensated MIDI output is
+/// sent uncompensated.
 pub(crate) const UNTIMED: &str = "MIDI output is not delay-compensated: the audio device reports no output timing.";
 
-/// Whether the tracks' MIDI output is delay-compensated, and whether the preference asks for it
+/// Whether the tracks' MIDI output or Beat Clock is delay-compensated, and whether the preference asks for it
 /// but cannot have it because the audio device reports no output timing. The silent clock that
 /// stands in for a missing audio device has no output latency to wait for. A device that reports
 /// no timing cannot time a compensated route, which would then send nothing; the output goes
-/// uncompensated instead, as with the silent clock, and the status line says so while a track
-/// plays to an external port (`routed`).
+/// uncompensated instead, as with the silent clock, and the warning bar says so while a track
+/// plays to an external port or Beat Clock sends to one (`routed`).
 fn compensation(preference: bool, silent: bool, timing_unknown: bool, routed: bool) -> (bool, bool) {
     let untimed = preference && !silent && timing_unknown && routed;
     (preference && !silent && !timing_unknown, untimed)
@@ -180,7 +180,13 @@ impl SoundApp {
             }
         }
         if let Some(v) = args.get("compensation") {
-            next.compensation = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+            // A patch: the keys it leaves out keep their values.
+            let patch = v.as_object().ok_or("compensation must be an object")?;
+            let mut merged = serde_json::to_value(next.compensation).map_err(|e| e.to_string())?;
+            if let Some(current) = merged.as_object_mut() {
+                current.extend(patch.iter().map(|(key, value)| (key.clone(), value.clone())));
+            }
+            next.compensation = serde_json::from_value(merged).map_err(|e| e.to_string())?;
         }
         // Older clients configure one destination. Retain each other port's calibration.
         if let Some(v) = args.get("destination") {
@@ -216,9 +222,11 @@ impl SoundApp {
         {
             next.bind_configured(available);
         }
-        // A label stays bound while Beat Clock is configured for it or a track plays to it.
+        // A label stays bound while Beat Clock is configured for it or a track plays to it, and so
+        // do the labels beside it for other ports of the same name (`bind_used` saved them).
         let used = self.midi_output_ports_in_use();
-        next.port_ids.retain(|name, _| next.ports.contains_key(name) || used.contains(name));
+        let names: BTreeSet<String> = used.iter().chain(next.ports.keys()).map(|label| port_name(label).to_owned()).collect();
+        next.port_ids.retain(|name, _| next.ports.contains_key(name) || used.contains(name) || names.contains(port_name(name)));
         let limit = soundcraft_playback::max_sync_offset_samples(self.engine.session().sample_rate);
         if next.ports.iter().any(|(name, port)| {
             port.offset_samples.unsigned_abs() > limit as u64
@@ -271,11 +279,22 @@ impl SoundApp {
         users
     }
 
-    /// The tracks' MIDI output would be delay-compensated but goes uncompensated, because the
-    /// audio device reports no output timing (see [`compensation`]).
+    /// Whether Beat Clock is on and has a port to send to.
+    fn beat_clock_routed(&self) -> bool {
+        let config = &self.ui.midi_sync;
+        config.enabled && config.ports.iter().any(|(name, port)| port.enabled && valid_port(name))
+    }
+
+    /// The tracks' MIDI output or Beat Clock would be delay-compensated but goes uncompensated,
+    /// because the audio device reports no output timing (see [`compensation`]).
     pub(crate) fn midi_output_untimed(&self) -> bool {
         let routed = !self.midi_output_users().is_empty();
-        self.player.as_ref().is_some_and(|p| compensation(self.ui.midi_sync.compensation.notes, p.silent, p.output_timing_unknown(), routed).1)
+        let clock = self.beat_clock_routed();
+        let config = &self.ui.midi_sync.compensation;
+        self.player.as_ref().is_some_and(|p| {
+            let unknown = p.output_timing_unknown();
+            compensation(config.notes, p.silent, unknown, routed).1 || compensation(config.beat_clock, p.silent, unknown, clock).1
+        })
     }
 
     /// Whether the port a track plays to is missing: `None` while the port list is not known.
@@ -312,7 +331,10 @@ impl SoundApp {
     pub(crate) fn service_midi_sync(&mut self) {
         let Some(player) = &self.player else { return };
         let ids = &self.ui.midi_sync.port_ids;
-        apply_beat_clock_routes(&self.ui.midi_sync, &mut self.applied_midi_sync, |ports, compensate| {
+        // As for the tracks' notes: the silent clock and a device without output timing send
+        // uncompensated, a compensated route would wait for timing that never comes.
+        let compensate = compensation(self.ui.midi_sync.compensation.beat_clock, player.silent, player.output_timing_unknown(), true).0;
+        apply_beat_clock_routes(&self.ui.midi_sync, compensate, &mut self.applied_midi_sync, |ports, compensate| {
             player.restore_sync_output_ids(ids);
             player.try_set_beat_clock_outputs(ports, compensate)
         });
@@ -385,8 +407,15 @@ impl SoundApp {
     }
 }
 
-fn apply_beat_clock_routes(config: &MidiSync, applied: &mut Option<MidiSync>, enqueue: impl FnOnce(Vec<(String, i64)>, bool) -> bool) {
-    if applied.as_ref() == Some(config) {
+/// Hand the routes to `enqueue` unless `applied` says it has them already, for these settings and
+/// this `compensate`, the preference as the player and its timing state allow it.
+fn apply_beat_clock_routes(
+    config: &MidiSync,
+    compensate: bool,
+    applied: &mut Option<(MidiSync, bool)>,
+    enqueue: impl FnOnce(Vec<(String, i64)>, bool) -> bool,
+) {
+    if applied.as_ref().is_some_and(|(done, flag)| done == config && *flag == compensate) {
         return;
     }
     let outputs = config
@@ -395,7 +424,7 @@ fn apply_beat_clock_routes(config: &MidiSync, applied: &mut Option<MidiSync>, en
         .filter(|(name, p)| config.enabled && p.enabled && valid_port(name))
         .map(|(k, p)| (k.clone(), p.offset_samples.clamp(-10_000_000, 10_000_000)))
         .collect();
-    *applied = enqueue(outputs, config.compensation.beat_clock).then(|| config.clone());
+    *applied = enqueue(outputs, compensate).then(|| (config.clone(), compensate));
 }
 
 #[cfg(test)]
@@ -553,6 +582,17 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_compensation_patch_keeps_the_other_settings() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("ui.midi_output_compensation", json!({"value": false})).unwrap();
+        let got = app.sync_command("setup.midi_beat_clock", &json!({"compensation": {"beat_clock": false}})).unwrap();
+        assert_eq!(got["compensation"], json!({"beat_clock": false, "mtc": true, "notes": false}));
+        assert!(app.sync_command("setup.midi_beat_clock", &json!({"compensation": {"unknown": true}})).is_err());
+        assert!(app.sync_command("setup.midi_beat_clock", &json!({"compensation": true})).is_err());
+        assert_eq!(app.ui.midi_sync.compensation, Compensation { beat_clock: false, mtc: true, notes: false });
+    }
+
+    #[test]
     fn the_compensation_command_takes_only_a_boolean() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         assert!(app.ui.midi_sync.compensation.notes, "compensated by default, as Beat Clock is");
@@ -570,28 +610,39 @@ mod tests {
         }, "port_ids": {"DIN": "device-a", "DIN (2)": "device-b"}});
         app.sync_command("setup.midi_beat_clock", &settings).unwrap();
         let saved: MidiSync = serde_json::from_str(&serde_json::to_string(&app.ui.midi_sync).unwrap()).unwrap();
-        apply_beat_clock_routes(&saved, &mut None, |routes, _| {
+        apply_beat_clock_routes(&saved, true, &mut None, |routes, _| {
             let by_id: BTreeMap<_, _> = routes.into_iter().map(|(label, offset)| (saved.port_ids[&label].as_str(), offset)).collect();
             assert_eq!(by_id, BTreeMap::from([("device-a", 701), ("device-b", 302)]));
             true
         });
         app.sync_command("setup.midi_beat_clock", &json!({"ports":{"DIN":null}})).unwrap();
-        assert_eq!(app.ui.midi_sync.port_ids, BTreeMap::from([("DIN (2)".into(), "device-b".into())]));
+        // "DIN" stays bound beside the clock's "DIN (2)", so that device B never takes its label.
+        assert_eq!(app.ui.midi_sync.port_ids, BTreeMap::from([("DIN".into(), "device-a".into()), ("DIN (2)".into(), "device-b".into())]));
+        app.sync_command("setup.midi_beat_clock", &json!({"ports":{"DIN (2)":null}})).unwrap();
+        assert!(app.ui.midi_sync.port_ids.is_empty());
     }
 
     #[test]
     fn recurring_sync_retries_unchanged_routes_until_the_worker_accepts_them() {
         let mut config = MidiSync { enabled: true, ..MidiSync::default() };
         config.ports.insert("DIN".into(), MidiSyncPort { enabled: true, offset_samples: -20 });
-        let mut applied = Some(MidiSync::default());
+        let mut applied = Some((MidiSync::default(), true));
         for accepted in [false, true] {
-            apply_beat_clock_routes(&config, &mut applied, |ports, _| {
+            apply_beat_clock_routes(&config, true, &mut applied, |ports, _| {
                 assert_eq!(ports, [("DIN".into(), -20)]);
                 accepted
             });
             assert_eq!(applied.is_some(), accepted);
         }
-        apply_beat_clock_routes(&config, &mut applied, |_, _| panic!("accepted routes must be cached"));
+        apply_beat_clock_routes(&config, true, &mut applied, |_, _| panic!("accepted routes must be cached"));
+        // A change of the effective compensation (a silent clock, or timing that was unknown) sends them again.
+        let mut sent = None;
+        apply_beat_clock_routes(&config, false, &mut applied, |_, compensate| {
+            sent = Some(compensate);
+            true
+        });
+        assert_eq!(sent, Some(false));
+        apply_beat_clock_routes(&config, false, &mut applied, |_, _| panic!("accepted routes must be cached"));
     }
 
     #[cfg(target_os = "windows")]
@@ -705,11 +756,22 @@ mod tests {
         let keys = app.run("track.new", json!({"name": "Keys", "kind": "midi"})).unwrap()["tracks"][0].clone();
         app.run("track.midi_output", json!({"tracks": [keys], "output": "MIDI:1:UM-ONE"})).unwrap();
         // The track's port was bound when it opened; "Old" is used by nothing.
-        app.ui.midi_sync.port_ids = BTreeMap::from([("UM-ONE".into(), "device-um".into()), ("Old".into(), "device-old".into())]);
+        // Its same-name twin "UM-ONE (2)" was saved beside it, so that the twin never takes its label.
+        app.ui.midi_sync.port_ids = BTreeMap::from([
+            ("UM-ONE".into(), "device-um".into()),
+            ("UM-ONE (2)".into(), "device-um-twin".into()),
+            ("Old".into(), "device-old".into()),
+        ]);
         let ids = json!({"DIN": "device-din"});
         app.sync_command("setup.midi_beat_clock", &json!({"enabled": true, "ports": {"DIN": {"enabled": true}}, "port_ids": ids})).unwrap();
-        assert_eq!(app.ui.midi_sync.port_ids.keys().collect::<Vec<_>>(), ["DIN", "UM-ONE"]);
+        assert_eq!(app.ui.midi_sync.port_ids.keys().collect::<Vec<_>>(), ["DIN", "UM-ONE", "UM-ONE (2)"]);
+        // A read-only call keeps them too.
+        app.sync_command("setup.midi_beat_clock", &json!({})).unwrap();
+        assert_eq!(app.ui.midi_sync.port_ids.len(), 3);
         app.sync_command("setup.midi_beat_clock", &json!({"ports": {"DIN": null}})).unwrap();
-        assert_eq!(app.ui.midi_sync.port_ids, BTreeMap::from([("UM-ONE".into(), "device-um".into())]));
+        assert_eq!(
+            app.ui.midi_sync.port_ids,
+            BTreeMap::from([("UM-ONE".into(), "device-um".into()), ("UM-ONE (2)".into(), "device-um-twin".into())])
+        );
     }
 }

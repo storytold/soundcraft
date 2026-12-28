@@ -459,6 +459,46 @@ mod tests {
         assert!(cursor.next_pulse.abs_diff(live) <= 1, "{} pulses sent, {live} live", cursor.next_pulse);
     }
 
+    #[test]
+    fn a_timing_gap_longer_than_a_beat_relocates_the_receiver_instead_of_repaying() {
+        let mut song = Session { sample_rate: SampleRate::HZ_48000, ..Session::default() };
+        song.tempo.set_tempo(0, 120.).unwrap();
+        let base = Instant::now();
+        let roll = Presentation {
+            generation: 0,
+            sample_rate: song.sample_rate,
+            system_delay_samples: 0,
+            pass: 1,
+            origin: 0,
+            playing: true,
+            sample: 0.,
+            heard_at: base,
+            samples_per_second: 48_000.,
+            limit: 1e9,
+            looped: None,
+            end: None,
+            lead: Some(Duration::ZERO),
+        };
+        let mut cursor = Cursor::default();
+        let mut sent = Vec::new();
+        let run = |cursor: &mut Cursor, sent: &mut Vec<Vec<u8>>, range: std::ops::Range<u64>| {
+            for us in range.step_by(250) {
+                cursor.update(roll, base + Duration::from_micros(us), &song, &mut |_, m| sent.push(m.to_vec()));
+            }
+        };
+        run(&mut cursor, &mut sent, 0..200_000);
+        cursor.timing_lost();
+        let before = sent.len();
+        run(&mut cursor, &mut sent, 3_200_000..3_210_000);
+        assert!(cursor.repayment.is_none());
+        let after: Vec<_> = sent[before..].iter().filter(|m| m.as_slice() != [CLOCK]).collect();
+        assert_eq!(after.len(), 3, "{after:?}");
+        assert_eq!((after[0].as_slice(), after[2].as_slice()), (&[STOP][..], &[CONTINUE][..]));
+        // The clocks after the relocation follow the live grid, not a burst of owed ones.
+        let clocks = sent[before..].iter().filter(|m| m.as_slice() == [CLOCK]).count();
+        assert!(clocks <= 2, "{clocks} clocks in 10 ms");
+    }
+
     fn messages(cursor: &mut Cursor, at: i64, locate: bool) -> Vec<Vec<u8>> {
         let mut result = Vec::new();
         cursor.advance(true, at, locate, &TempoMap::default(), SampleRate::new(48_000).unwrap(), |m| result.push(m.to_vec()));

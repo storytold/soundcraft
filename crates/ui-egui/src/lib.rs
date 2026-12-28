@@ -841,7 +841,7 @@ pub struct SoundApp {
     /// An old project's Beat Clock routing is still to be imported (once per document).
     sync_migration_pending: bool,
     /// The Beat Clock routing the audio engine's MIDI output last accepted.
-    applied_midi_sync: Option<midi_sync::MidiSync>,
+    applied_midi_sync: Option<(midi_sync::MidiSync, bool)>,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.

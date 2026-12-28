@@ -869,14 +869,17 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
     }
     // MIDI and instrument tracks show their MIDI output below the audio output: under the
-    // stacked routes, with the readouts moved down, or under the compact readouts.
+    // stacked routes, with the readouts moved down, or under the compact readouts. A track too
+    // short for the moved readouts keeps the stacked ones and leaves the MIDI row out (the Mix
+    // window and the Instruments column still offer the selector).
     let midi = track.kind.is_midi();
+    let moved_readouts = row(57.0, 30.0).filter(|_| midi && !compact);
     let midi_row = if !midi {
         None
     } else if compact {
         row(47.0, 15.0)
     } else {
-        row(40.0, 15.0)
+        moved_readouts.and_then(|_| row(40.0, 15.0))
     };
     if let Some(mo) = midi_row {
         let output = crate::mix_window::midi_output_selector(app, track);
@@ -885,7 +888,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let resp = header_selector(&ui, mo, ui.scope_id().with(("midi_out", id.0)), &output.text, color, true, &name);
         crate::mix_window::midi_output_popup(app, &resp.on_hover_text(&output.tooltip), id);
     }
-    let readouts = if midi && !compact { row(57.0, 30.0) } else { stacked_readouts.or(compact_readouts) };
+    let readouts = moved_readouts.or(stacked_readouts).or(compact_readouts);
     if let Some(vr) = readouts.map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);

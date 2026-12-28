@@ -345,8 +345,18 @@ impl Output {
             for (name, offset) in &routes.ports {
                 let t = timing(name, *offset, routes.compensate);
                 let (total, limited) = (t.effective_total_us, t.advance_limited);
+                let (requested, effective) = (t.requested_offset_samples, t.offset_samples);
                 let entry = ports.entry(name.clone()).or_insert(t);
-                entry.advance_limited |= limited;
+                // The Beat Clock dialog reads the offset fields and the limit, so on a port shared
+                // with the tracks' notes or MTC they describe the Beat Clock route alone.
+                if kind == RouteKind::BeatClock {
+                    entry.requested_offset_samples = requested;
+                    entry.offset_samples = effective;
+                    entry.advance_limited = limited;
+                    entry.effective_total_us = total;
+                } else if !entry.beat_clock_enabled {
+                    entry.advance_limited |= limited;
+                }
                 match kind {
                     RouteKind::Notes => {
                         entry.notes_enabled = true;
@@ -929,7 +939,18 @@ fn drive_ports<C: SyncPort>(
         });
         let connected = ports.values().any(|p| p.link.is_some());
         if let Some((previous, deadline, stop)) = transition {
-            if !connected || observed_state != previous {
+            if observed_state != previous {
+                transition = None;
+            } else if !connected {
+                // No port is open to send the Stop to, and the callback may never answer it: the
+                // stale playing block would start a port that opens again. Mark the playback
+                // ended now, unless the callback published since.
+                if stop {
+                    let mut timeline = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if timeline.transport_state() == previous {
+                        timeline.end_playback();
+                    }
+                }
                 transition = None;
             } else if now >= deadline {
                 let mut timeline = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

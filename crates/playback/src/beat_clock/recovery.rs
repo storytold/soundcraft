@@ -39,7 +39,8 @@ impl Repayment {
         } else {
             estimate.saturating_add(i64::from(sample(estimate) < at))
         };
-        if first_owed >= first_live {
+        // A longer stall is not repaid: the receiver is relocated instead (`Cursor::follow`).
+        if first_owed >= first_live || first_live.saturating_sub(first_owed) > i64::from(CLOCKS_PER_QUARTER) {
             return None;
         }
         // The first live pulse can be almost a pulse ahead of the recovery point.

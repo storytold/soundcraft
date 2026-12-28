@@ -109,7 +109,7 @@ available.
   output cannot be timed, so it is sent uncompensated, as with the preference off, and while a
   track plays to an external port a warning bar at the top of the window says "MIDI output is not delay-compensated: the audio device
   reports no output timing." Compensation comes back on its own once the device reports its
-  timing. Compensated MIDI Beat Clock waits for the timing instead, and the bar says so. A device
+  timing. MIDI Beat Clock with its compensation preference on is sent the same way, and the bar says so while it sends to a port. A device
   that stops reporting after it did keeps the last measured latency, and the bar says that.
   Without an audio device (SoundCraft's silent clock), the output is not delayed.
 
