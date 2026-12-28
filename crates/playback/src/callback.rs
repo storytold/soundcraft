@@ -357,7 +357,7 @@ pub(crate) struct AudioState {
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
-    /// For selected MIDI passes only, silent frames played beyond a short post-roll.
+    /// For selected MIDI passes only, monitor-only frames played beyond a short post-roll.
     midi_drain: Option<Samples>,
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events not played yet, of this callback and earlier ones ([`MIDI_WAITING`] at most): frames (session
@@ -1390,19 +1390,12 @@ impl AudioState {
         self.shared.position.store(self.pos, Ordering::Relaxed);
     }
 
-    // Never render music beyond the requested end. Only the MIDI timestamp
-    // advances through this silence, until the performer hears the punch end.
-    fn drain_midi(&mut self, end: Samples, quantum: usize) -> bool {
-        let Some(punch) = self.punch.filter(|p| self.midi_drain.is_some() && p.end < end) else { return false };
+    // MIDI arrives once per callback. Keep monitoring until a callback begins
+    // past the heard punch-out, even if this buffer straddles that boundary.
+    fn draining_midi(&self, end: Samples) -> bool {
+        let (Some(punch), Some(drain)) = (self.punch, self.midi_drain) else { return false };
         let heard_end = punch.end.saturating_add(self.heard_lag(self.session.sample_rate.as_f64(), self.speed()));
-        let left = heard_end.saturating_sub(self.next);
-        if left <= 0 {
-            return false;
-        }
-        let n = quantum.min(left as usize);
-        self.next += n as i64;
-        self.queue_silence(n);
-        true
+        punch.end < end && end < heard_end && self.pos.saturating_add(drain) < heard_end
     }
 
     fn queue_silence(&mut self, n: usize) {
@@ -1417,6 +1410,7 @@ impl AudioState {
     /// device callback takes `demand` frames.
     fn render_next(&mut self, quantum: usize, demand: usize) {
         let mut n = quantum.clamp(1, BLOCK);
+        let mut draining = false;
         if let Some(l) = self.looped
             && self.next >= l.end
         {
@@ -1426,10 +1420,9 @@ impl AudioState {
         if let Some(l) = self.looped {
             n = n.min(usize::try_from((l.end - self.next).max(1)).unwrap_or(BLOCK));
         } else if let Some(e) = self.end {
-            if self.next >= e {
-                if self.drain_midi(e, n) {
-                    return;
-                }
+            if self.next >= e && self.draining_midi(e) {
+                draining = true;
+            } else if self.next >= e {
                 // A record pass is not over yet: the UI ends it. What was played up to here
                 // still belongs to it.
                 if self.playing && self.recording {
@@ -1462,7 +1455,7 @@ impl AudioState {
             }
         }
         self.due_midi(n);
-        self.mix.monitor_only = !self.playing;
+        self.mix.monitor_only = !self.playing || draining;
         self.mix.recording = self.recording;
         self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
         self.mix.punch = self.punch;

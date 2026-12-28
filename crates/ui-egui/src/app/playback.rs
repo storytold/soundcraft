@@ -935,6 +935,16 @@ impl SoundApp {
             tail.frames = None;
             log::warn!("punch take placed short: the input delivered {taken} of the {needed} frames that cover the punch");
         }
+        // The last device packet can push a short take over the streaming
+        // threshold after the initial punch-out estimate.
+        if self.pass_ended
+            && self.play_end.is_some()
+            && self.engine.transport.playing
+            && let (Some(r), Some(plan)) = (&self.recorder, &self.take_plan)
+        {
+            r.stop_capture();
+            tail.defer |= plan.large_capture(r.taken(), self.engine.session().sample_rate.hz());
+        }
         if tail.defer && self.engine.transport.playing {
             if let Some(r) = &self.recorder {
                 r.stop_capture();
@@ -968,6 +978,7 @@ impl SoundApp {
             // Save and edits need the clip now. Stop before placing a deferred
             // take so the engine can stream it without locking a running mixer.
             if t.defer && self.is_playing() {
+                self.selection_cued = true;
                 self.stop_play();
             }
             self.complete_take(t.end);
@@ -1199,7 +1210,7 @@ impl SoundApp {
     /// changes nothing. Returns what it did, in English, for the reply to a control request
     /// ([`Self::cancel_take_requested`]); the status line is in the interface's language.
     fn cancel_take(&mut self) -> serde_json::Value {
-        if !self.engine.transport.recording {
+        if !(self.engine.transport.recording || self.pass_ended && self.take_tail.is_some()) {
             if self.is_playing() {
                 self.stop_play();
                 return json!({"result": "stopped", "reason": "no take was recording; playback stopped"});
@@ -1246,9 +1257,12 @@ impl SoundApp {
     /// whether the autosave was written without the take's plan
     /// ([`Self::clear_plan_from_autosave`]).
     fn discard_recording(&mut self) -> (Vec<String>, bool) {
-        let midi_pass = self.end_capture();
-        // The take is thrown away: no tail to wait for, and no punch range left for the next pass.
-        self.take_tail = None;
+        // Automatic punch-out already ended MIDI capture. Discard the
+        // pending audio without starting a second MIDI handshake.
+        let midi_pass = match self.take_tail.take() {
+            Some(tail) => tail.end.midi_pass,
+            None => self.end_capture(),
+        };
         self.midi_punch = None;
         self.engine.transport.recording = false;
         // Nothing said about an earlier take is about this one.
@@ -1950,7 +1964,7 @@ impl SoundApp {
     /// keeps it.
     fn locate_then_stop(&mut self, at: Samples, loop_only: bool, cue_after: bool) {
         if !loop_only && self.pass_ended && self.play_end.is_some() && !self.engine.transport.recording {
-            self.selection_cued = cue_after;
+            self.selection_cued = true;
             self.stop_play();
             self.locate(at);
             return;
@@ -4680,9 +4694,11 @@ mod tests {
         let mut app = midi_punch_with_post_roll(96_000);
         app.handle_transport(3.5);
         assert!(app.is_playing() && !app.engine.transport.recording);
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
         app.run("transport.rtz", json!({})).unwrap();
         app.handle_transport(0.0);
         assert!(!app.is_playing());
+        assert_eq!(app.engine.session().edit.selection, Range::point(0));
         assert_eq!(app.position(), 0);
         assert_eq!(takes(&app), [(192_000, 384_000, 1)]);
     }
@@ -5492,7 +5508,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    fn check_large_take(name: &str, save: bool) {
+    fn pending_large_take(name: &str) -> (SoundApp, TrackId, std::path::PathBuf, i64) {
         let (mut app, track, path) = app_punched_to_60_000(name);
         let frames = 9_000_000;
         let header = soundcraft_engine::io::take_header(&path, 48_000, 1, frames).unwrap();
@@ -5506,6 +5522,34 @@ mod tests {
         app.handle_transport(0.0);
         assert!(app.is_playing() && !app.engine.transport.recording);
         assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+        (app, track, path, end)
+    }
+
+    #[test]
+    fn cancelling_a_deferred_punch_removes_the_pending_file() {
+        let (mut app, track, path, _) = pending_large_take("cancel-post-roll");
+        app.remote_request = true;
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert!(app.take_tail.is_none() && app.take_plan.is_none());
+        assert!(!path.exists());
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+    }
+
+    #[test]
+    fn settling_a_deferred_punch_for_copy_preserves_the_edit_range() {
+        let (mut app, track, path, _) = pending_large_take("copy-post-roll");
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        let range = Range::new(48_000, 60_000);
+        app.engine.session_mut().edit.selection = range;
+        app.run("edit.copy", json!({"tracks":[track]})).unwrap();
+        assert_eq!(app.engine.session().edit.selection, range);
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn check_large_take(name: &str, save: bool) {
+        let (mut app, track, path, end) = pending_large_take(name);
         let dir = tempfile::tempdir().unwrap();
         if save {
             app.run("session.save_as", json!({"path":dir.path().join("Tail.scsession")})).unwrap();

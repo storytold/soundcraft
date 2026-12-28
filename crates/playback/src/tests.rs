@@ -5913,14 +5913,23 @@ fn short_post_roll_drains_midi_without_moving_the_playhead_past_the_end() {
     st.fill(&mut [0.0; 2400], 2);
     assert!(st.shared.playing.load(Ordering::Relaxed));
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
-    feed.set_clock(26_000);
+    feed.set_clock(18_000);
     feed.receive(0, &[0x90, 60, 100]);
-    st.fill(&mut [0.0; 960], 2);
+    feed.set_clock(26_000);
+    let mut monitored = [0.0; 960];
+    st.fill(&mut monitored, 2);
+    assert!(monitored.iter().any(|x| *x != 0.0), "live MIDI still sounds during the drain");
+    assert!(st.shared.playing.load(Ordering::Relaxed));
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
+    feed.set_clock(29_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(36_000);
+    st.fill(&mut monitored, 2);
     assert!(!st.shared.playing.load(Ordering::Relaxed));
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 49_080);
     let mut events = Vec::new();
     feed.take_recorded(&mut events);
-    assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [48_720]);
+    assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [48_336, 48_864]);
 }
 
 #[test]
