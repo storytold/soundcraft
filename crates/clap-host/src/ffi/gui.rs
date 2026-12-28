@@ -239,11 +239,7 @@ impl GuiLink {
             if self.host.gui_closed.load(Ordering::Relaxed) == GUI_DESTROYED {
                 return false;
             }
-            g.visible = match vt.show {
-                // SAFETY: as above.
-                Some(show) => unsafe { show(g.plugin) },
-                None => true,
-            };
+            g.visible = GuiLink::show(g, vt);
             // A request from inside `show` is met; kept, it would hide and show the editor at every idle.
             self.host.gui_show.store(false, Ordering::Relaxed);
         }
@@ -251,6 +247,18 @@ impl GuiLink {
             w.raise();
         }
         true
+    }
+
+    /// Calls `show` on a created GUI. Whether the editor is on screen now: as the plugin says for a
+    /// floating one. An embedded one is in our window, which is open, so a "no" is only logged:
+    /// every plugin made with nih-plug answers that, also when its editor shows (#4230). Main thread only.
+    fn show(g: &GuiInner, vt: clap_plugin_gui) -> bool {
+        // SAFETY: live plugin with a created GUI, parented if it is embedded.
+        let shown = vt.show.is_none_or(|show| unsafe { show(g.plugin) });
+        if !shown && g.window.is_some() {
+            log::warn!("clap: the plugin says it could not show its editor in the host window; leaving it open");
+        }
+        shown || g.window.is_some()
     }
 
     /// Embeds the editor in a host window of ours (plugins that offer no floating editor).
@@ -292,15 +300,7 @@ impl GuiLink {
             return Err("the editor could not attach to its window".into());
         }
         g.window = Some(win);
-        let shown = match vt.show {
-            // SAFETY: live plugin with a created, parented GUI.
-            Some(f) => unsafe { f(g.plugin) },
-            None => true,
-        };
-        if !shown {
-            GuiLink::destroy(g);
-            return Err("the plugin could not show its editor".into());
-        }
+        GuiLink::show(g, vt);
         self.host.gui_show.store(false, Ordering::Relaxed); // asked for from inside `show`
         // The window follows `can_resize`: a sizing border, with user resizes negotiated through
         // `adjust_size` and `set_size`.
@@ -824,5 +824,83 @@ mod tests {
         assert!(!link.busy(), "the next pass takes it");
         sizer.user_resized(600.0, 450.0, |_, _| {});
         assert_eq!(ADJUSTS.load(Ordering::Relaxed), 1, "a resize still reaches it");
+    }
+
+    unsafe extern "C" fn only_embedded(_p: *const clap_plugin, _api: *const c_char, floating: bool) -> bool {
+        !floating
+    }
+
+    unsafe extern "C" fn only_floating(_p: *const clap_plugin, _api: *const c_char, floating: bool) -> bool {
+        floating
+    }
+
+    unsafe extern "C" fn created(_p: *const clap_plugin, _api: *const c_char, _floating: bool) -> bool {
+        true
+    }
+
+    unsafe extern "C" fn takes_parent(_p: *const clap_plugin, _window: *const clap_window) -> bool {
+        true
+    }
+
+    unsafe extern "C" fn says_no(_p: *const clap_plugin) -> bool {
+        false
+    }
+
+    unsafe extern "C" fn says_yes(_p: *const clap_plugin) -> bool {
+        true
+    }
+
+    unsafe extern "C" fn destroyed(_p: *const clap_plugin) {}
+
+    /// Like the editor of a plugin made with nih-plug, whose `show` always says no (#4230).
+    static NEVER_SHOWN: clap_plugin_gui = clap_plugin_gui {
+        is_api_supported: Some(only_embedded),
+        create: Some(created),
+        destroy: Some(destroyed),
+        adjust_size: None,
+        set_size: None,
+        set_parent: Some(takes_parent),
+        show: Some(says_no),
+        hide: Some(says_yes),
+        ..GUI
+    };
+    static NEVER_SHOWN_FLOATING: clap_plugin_gui = clap_plugin_gui { is_api_supported: Some(only_floating), ..NEVER_SHOWN };
+
+    /// An embedded editor is in our window, whatever its `show` answers. A floating one is only on screen when it says so.
+    #[test]
+    fn an_embedded_editor_that_says_it_was_not_shown_stays_open() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let link = |gui: &'static clap_plugin_gui| {
+                    let link = GuiLink::default();
+                    let mut g = link.lock();
+                    g.plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+                    g.gui = gui;
+                    g.alive = true;
+                    drop(g);
+                    link
+                };
+                let floating = link(&NEVER_SHOWN_FLOATING);
+                assert!(floating.open("Floating").is_err());
+                assert!(!floating.is_open());
+                // The host window needs a screen, which a Linux machine may not have.
+                if cfg!(unix) && std::env::var_os("DISPLAY").is_none() {
+                    return;
+                }
+                let embedded = link(&NEVER_SHOWN);
+                embedded.open("Embedded").expect("open");
+                assert!(embedded.is_open());
+                embedded.host.gui_hide.store(true, Ordering::Relaxed);
+                embedded.idle();
+                assert!(!embedded.is_open(), "hidden, as the plugin asked");
+                embedded.open("Embedded").expect("shown again");
+                assert!(embedded.is_open());
+                embedded.close();
+                assert!(!embedded.is_open());
+            })
+            .expect("spawn")
+            .join()
+            .expect("test thread");
     }
 }
