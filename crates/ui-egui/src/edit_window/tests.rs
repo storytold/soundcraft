@@ -1916,7 +1916,67 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
     }
 }
 
-/// #1989: a click selects the clip under it, and a drag after that left the group behind.
+/// Four MIDI tracks A–D, each with one clip at 40_000..72_000, in Edit groups A–B and B–C, with
+/// the Grabber. Returns the harness, the tracks and their clips.
+fn overlapping_grabber() -> (Harness<'static, SoundApp>, [TrackId; 4], [ClipId; 4]) {
+    use soundcraft_model::ChannelFormat;
+    let mut session = Session::default();
+    let tracks = ["A", "B", "C", "D"].map(|name| session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(name)));
+    let clips = tracks.map(|t| {
+        let id = session.new_clip_id();
+        session.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(
+            id,
+            "Notes",
+            40_000,
+            32_000,
+            soundcraft_midi::Sequence::default(),
+        ));
+        id
+    });
+    let mut engine = soundcraft_engine::Engine::new(session);
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+    for pair in [[tracks[0], tracks[1]], [tracks[1], tracks[2]]] {
+        engine.execute("track.group", &json!({"tracks": pair.map(|t| t.0), "edit": true, "mix": false})).unwrap();
+    }
+    (harness_with(engine), tracks, clips)
+}
+
+/// Groups A–B and B–C: a click on A's clip selects A and B; a Shift-click on D's clip keeps that
+/// selection as it is and adds D, without B's other group bringing in C, so a Cut leaves C alone.
+/// A Shift-click on C's clip is a click on C: it adds C and its partner B.
+#[test]
+fn shift_click_with_overlapping_edit_groups_adds_only_the_clicked_clips_group() {
+    let at = |h: &Harness<SoundApp>, i: usize| pos2(x_of(h.state().engine.session(), timeline(h), 56_000), row(h, i).center().y);
+    let picked = |h: &Harness<SoundApp>| {
+        let ed = &h.state().engine.session().edit;
+        let mut clips = ed.selected_clips.clone();
+        clips.sort();
+        (clips, ed.selected_tracks.clone())
+    };
+    let (mut h, t, c) = overlapping_grabber();
+    let p = at(&h, 0);
+    click(&mut h, p);
+    assert_eq!(picked(&h), (vec![c[0], c[1]], vec![t[0], t[1]]), "a click on A");
+    let p = at(&h, 3);
+    click_with(&mut h, p, egui::Modifiers::SHIFT);
+    assert_eq!(picked(&h), (vec![c[0], c[1], c[3]], vec![t[0], t[1], t[3]]), "B, added by A's group, does not bring in C");
+    h.state_mut().run("edit.cut", json!({})).unwrap();
+    let s = h.state().engine.session();
+    assert_eq!(c.map(|id| s.find_clip(id).is_some()), [false, false, true, false], "the Cut leaves C alone");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+
+    let (mut h, t, c) = overlapping_grabber();
+    let p = at(&h, 0);
+    click(&mut h, p);
+    let p = at(&h, 2);
+    click_with(&mut h, p, egui::Modifiers::SHIFT);
+    assert_eq!(picked(&h), (vec![c[0], c[1], c[2]], vec![t[0], t[1], t[2]]), "a Shift-click on C adds C and B");
+}
+
+/// #1989: a drag after a click left the group behind. The click selects the clip under it, and with
+/// the group active the members' clips in its span too; the drag then moves them together.
 #[test]
 fn a_grabber_drag_after_a_click_moves_the_edit_group_companion_too() {
     for active in [true, false] {
@@ -1931,7 +1991,8 @@ fn a_grabber_drag_after_a_click_moves_the_edit_group_companion_too() {
         h.drag_at(grab);
         h.drop_at(grab);
         h.run_steps(30);
-        assert_eq!(h.state().engine.session().edit.selected_clips, [clips[0]], "the click selects what is under it, for Delete too");
+        let picked = if active { vec![clips[0], clips[1], clips[4]] } else { vec![clips[0]] };
+        assert_eq!(h.state().engine.session().edit.selected_clips, picked, "the click selects what is under it, and the group's clips in its span");
         quick_drag(&mut h, grab, grab + vec2(60.0, 0.0));
         let after = clip_starts(&h, clips);
         let by = after[0] - baseline[0];
@@ -8505,6 +8566,41 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     assert_eq!(h.state().dialogs.open_name(), Some("delete_tracks"));
     assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
     assert_eq!(h.state().engine.session().tracks.len(), tracks);
+}
+
+/// Delete in a clip's right-click menu removes that clip, whether it was selected before or not. Another Edit group
+/// member's longer clip under it, which isn't selected, stays whole.
+#[test]
+fn deleting_a_grouped_clip_from_its_menu_leaves_the_other_members_clip_whole() {
+    for selected in [true, false] {
+        let mut s = Session::default();
+        let tracks = ["Boom", "Room"].map(|n| s.add_track(TrackKind::Midi, soundcraft_model::ChannelFormat::Mono, Some(n)));
+        for (t, start, len) in [(tracks[0], 40_000, 32_000), (tracks[1], 0, 200_000)] {
+            let clip = Clip::midi(s.new_clip_id(), "Notes", start, len, soundcraft_midi::Sequence::default());
+            s.track_mut(t).and_then(Track::playlist_mut).unwrap().clips.push(clip);
+        }
+        let boom = s.track(tracks[0]).unwrap().clips()[0].id;
+        let mut engine = soundcraft_engine::Engine::new(s);
+        engine.execute("track.group", &json!({"tracks": [tracks[0].0, tracks[1].0], "edit": true, "mix": false})).unwrap();
+        engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+        if selected {
+            engine.execute("edit.select", &json!({"clips": [boom.0]})).unwrap();
+            assert_eq!(engine.session().edit.selected_clips, [boom], "Room's clip is not selected with it");
+        }
+        let mut h = harness_with(engine);
+        let at = pos2(x_of(h.state().engine.session(), timeline(&h), 56_000), row(&h, 0).center().y);
+        h.hover_at(at);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        let left = tracks.map(|t| h.state().engine.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>());
+        assert_eq!(left, [vec![], vec![(0, 200_000)]], "selected before: {selected}");
+    }
 }
 
 /// The held clip drag's copy flag.

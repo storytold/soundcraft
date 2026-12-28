@@ -946,20 +946,20 @@ fn clear_message(s: &Session, clips: &[ClipId], sources: &[SourceId]) -> Option<
     let listed: std::collections::BTreeSet<ClipId> = clips.iter().copied().collect();
     let names: Vec<&str> = s.tracks.iter().flat_map(|t| t.clips()).filter(|c| listed.contains(&c.id)).map(|c| c.name.as_str()).collect();
     let files: Vec<_> = sources.iter().filter_map(|id| s.source(*id)).collect();
-    let count = |n: usize, what: &str| {
-        if n == 1 { crate::localized_format!("1 {what}", what = what) } else { crate::localized_format!("{n} {what}s", n = n, what = what) }
+    // Whole phrases per noun and number: a language cannot make its plurals by appending a suffix.
+    let clip_count = |n: usize| {
+        if n == 1 { crate::localization::text("1 clip").to_owned() } else { crate::localized_format!("{n} clips", n = n) }
+    };
+    let file_count = |n: usize| {
+        if n == 1 { crate::localization::text("1 file").to_owned() } else { crate::localized_format!("{n} files", n = n) }
     };
     let what = match (names.as_slice(), files.as_slice()) {
         ([], []) => return None,
         ([name], []) => crate::localized_format!("the clip \"{name}\"", name = name),
         ([], [f]) => crate::localized_format!("the file \"{name}\"", name = f.name),
-        (c, []) => count(c.len(), crate::localization::text("clip")),
-        ([], f) => count(f.len(), crate::localization::text("file")),
-        (c, f) => crate::localized_format!(
-            "{clips} and {files}",
-            clips = count(c.len(), crate::localization::text("clip")),
-            files = count(f.len(), crate::localization::text("file"))
-        ),
+        (c, []) => clip_count(c.len()),
+        ([], f) => file_count(f.len()),
+        (c, f) => crate::localized_format!("{clips} and {files}", clips = clip_count(c.len()), files = file_count(f.len())),
     };
     let mut text = crate::localized_format!("Remove {what} from the session?", what = what);
     let used: Vec<(&str, usize)> =

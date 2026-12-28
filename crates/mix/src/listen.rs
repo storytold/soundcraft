@@ -547,7 +547,7 @@ impl Listen {
 
     /// Adds `t`'s strip to the bus when it is listened (or still fading out), after the strip's
     /// alignment. `law` is the session's pan law.
-    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw) {
+    pub(crate) fn tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, planned: Option<usize>) {
         let Some(mode) = self.mode() else {
             strip.listen_gain = 0.0;
             strip.listen_old = None;
@@ -594,10 +594,29 @@ impl Listen {
         // An aux's pre-fader signal waits in its own line, fed in every block of AFL and PFL, soloed
         // or not, as a track's pre-fader alignment is: a solo, or a switch to PFL, finds it lined up
         // however long the wait.
+        let room = |b: &[Vec<f32>]| b.len() == strip.buf.len() && b.first().is_some_and(|c| c.capacity() >= frames);
+        // Under the path plan, how long the strip waits for the main mix on the bus (its own lines don't).
+        let planned = planned.filter(|_| room(&strip.listen_buf) && room(&strip.outbuf));
+        strip.listen_wait = planned;
         if aux && strip.pre.len() == strip.buf.len() && strip.pre.first().is_some_and(|c| c.len() >= frames) {
             super::fill_from(&mut strip.outbuf, &strip.pre, frames);
-            strip.listen_align.set(strip.align.len, strip.outbuf.len());
+            strip.listen_align.set(planned.unwrap_or(strip.align.len), strip.outbuf.len());
             strip.listen_align.process(&mut strip.outbuf, frames);
+        }
+        if let Some(wait) = planned {
+            let (ch, heard) = (strip.buf.len(), strip.heard.clone());
+            super::fill_from(&mut strip.listen_buf, &strip.buf, frames);
+            strip.listen_post.set(wait, ch);
+            strip.listen_post.process_around(&mut strip.listen_buf, frames, heard.clone());
+            if !aux && strip.pre.len() == ch && strip.pre.first().is_some_and(|c| c.len() >= frames) {
+                super::fill_from(&mut strip.outbuf, &strip.pre, frames);
+                strip.listen_pre.set(wait, ch);
+                strip.listen_pre.process_around(&mut strip.outbuf, frames, heard);
+            }
+        } else {
+            // Not lined up by them in this block: what they hold is no longer the audio just before.
+            strip.listen_post.clear();
+            strip.listen_pre.clear();
         }
         if let Some((was, gain)) = old {
             self.add_tap(t, strip, blk, law, was, (gain, 0.0));
@@ -615,13 +634,15 @@ impl Listen {
     fn add_tap(&mut self, t: &Track, strip: &mut Strip, blk: Block, law: PanLaw, mode: ListenMode, (start, target): (f32, f32)) {
         let frames = blk.frames;
         let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+        let planned = strip.listen_wait;
         let src: &[Vec<f32>] = match mode {
+            ListenMode::Afl if planned.is_some() => &strip.listen_buf,
             ListenMode::Afl => &strip.buf,
             // Filled in every block of AFL and PFL; a block where it is not has nothing to fade.
             ListenMode::Pfl if strip.pre.len() != strip.buf.len() || strip.pre.first().is_none_or(|c| c.len() < frames) => return,
             // A track's pre-fader signal is lined up already. An aux's is not (its pre-fader sends
             // leave it as it is): it waited in its own line ([`Listen::tap`]) as long as the aux's output does.
-            ListenMode::Pfl if aux => &strip.outbuf,
+            ListenMode::Pfl if aux || planned.is_some() => &strip.outbuf,
             ListenMode::Pfl => &strip.pre,
         };
         let ns = src.len().min(MAX_CHANNELS);
@@ -630,7 +651,7 @@ impl Listen {
         let whole = strip.heard_whole_block();
         // A block a punch edge splits: its input frames were heard without a wait.
         let heard = if whole { 0..0 } else { strip.heard.start.min(frames)..strip.heard.end.min(frames) };
-        let lined_up = blk.clock(strip.send_post_age);
+        let lined_up = blk.clock(planned.map_or(strip.send_post_age, |w| strip.send_post_age.delayed(w)));
         let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len));
         for (span, live) in [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)] {
             if span.is_empty() {

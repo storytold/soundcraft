@@ -343,6 +343,14 @@ pub(crate) struct Strip {
     pub(crate) listen_gain: f32,
     /// An aux's alignment of its pre-fader signal on the listen bus (its pre-fader sends go unaligned).
     pub(crate) listen_align: DelayLine,
+    /// Under the path plan ([`crate::path_pdc`]) the strip's own lines don't wait for the main mix: these do,
+    /// for the listen bus. Its post-fader signal waits in `listen_post` (into `listen_buf`) and a track's
+    /// pre-fader one in `listen_pre` (into `outbuf`), fed in every block of AFL and PFL; `listen_wait` is
+    /// how long in this block (`None`: the strip's own alignment lines it up).
+    pub(crate) listen_post: DelayLine,
+    pub(crate) listen_pre: DelayLine,
+    pub(crate) listen_buf: Vec<Vec<f32>>,
+    pub(crate) listen_wait: Option<usize>,
     /// How loud the solo leaves the strip (1 heard, 0 muted by it), and the fade it is on.
     pub(crate) solo_gain: f32,
     pub(crate) solo_ramp: Option<(f32, f32)>,
@@ -515,6 +523,26 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.held = 0;
     }
+    /// How many of the latest input frames the line still holds.
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+    /// Copy `frames` of the input that came `back` frames before the newest, oldest first, into `dst`
+    /// (each channel is cleared first). Stays within what the line holds and what `dst` has room for.
+    pub(crate) fn read_back(&self, dst: &mut [Vec<f32>], back: usize, frames: usize) {
+        for (ring, out) in self.bufs.iter().zip(dst) {
+            out.clear();
+            let cap = ring.len();
+            if cap == 0 || back > self.held.min(cap) || frames > back {
+                out.resize(frames, 0.0);
+                continue;
+            }
+            let start = (self.idx % cap + cap - back) % cap;
+            let first = frames.min(cap - start);
+            out.extend_from_slice(ring.get(start..start + first).unwrap_or(&[]));
+            out.extend_from_slice(ring.get(..frames - first).unwrap_or(&[]));
+        }
+    }
 
     /// Replaces what the line holds with what `past` writes: the `len` samples before this block,
     /// into silent buffers.
@@ -592,6 +620,8 @@ impl Strip {
         self.align_pre.clear();
         self.out_extra.clear();
         self.listen_align.clear();
+        self.listen_post.clear();
+        self.listen_pre.clear();
         self.send_extra.iter_mut().for_each(DelayLine::clear);
     }
 
@@ -602,11 +632,11 @@ impl Strip {
         self.clipbuf = vec![vec![0.0; mb]; ch];
         self.steps = super::param_steps::room(ch);
         self.scratch.resize(self.scratch.len().max(mb), 0.0);
-        for copies in [&mut self.pre, &mut self.outbuf] {
+        for copies in [&mut self.pre, &mut self.outbuf, &mut self.listen_buf] {
             copies.clear();
             copies.resize_with(ch, || Vec::with_capacity(mb));
         }
-        for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra, &mut self.listen_align] {
+        for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra, &mut self.listen_align, &mut self.listen_post, &mut self.listen_pre] {
             line.reserve(ch);
         }
     }
@@ -654,6 +684,9 @@ impl Strip {
         self.align_pre.move_to(&mut room.align_pre);
         self.out_extra.move_to(&mut room.out_extra);
         self.listen_align.move_to(&mut room.listen_align);
+        self.listen_post.move_to(&mut room.listen_post);
+        self.listen_pre.move_to(&mut room.listen_pre);
+        std::mem::swap(&mut self.listen_buf, &mut room.listen_buf);
         self.lfe.move_to(&mut room.lfe);
     }
 
@@ -699,6 +732,10 @@ impl Strip {
             failures: PluginFailures::default(),
             listen_gain: 0.0,
             listen_align: DelayLine::default(),
+            listen_post: DelayLine::default(),
+            listen_pre: DelayLine::default(),
+            listen_buf: Vec::new(),
+            listen_wait: None,
             listen_mode: None,
             listen_old: None,
             solo_gain: 1.0,
@@ -728,8 +765,8 @@ impl Strip {
     /// The [`place`] of the strip's own render buffers. Not the LFE feeds, and not what plugins
     /// and clip effects keep inside.
     pub(crate) fn places(&self) -> Vec<(usize, usize)> {
-        let lines = [&self.align, &self.align_pre, &self.out_extra, &self.listen_align].map(|d| &d.bufs);
-        let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf, &self.steps].into_iter().chain(lines);
+        let lines = [&self.align, &self.align_pre, &self.out_extra, &self.listen_align, &self.listen_post, &self.listen_pre].map(|d| &d.bufs);
+        let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf, &self.listen_buf, &self.steps].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
         let mut out = vec![place(&self.scratch), place(&self.held), place(&self.plugins)];
         out.extend(planar.flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))));
@@ -1513,6 +1550,31 @@ pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, blk: B
         strip.listen_align.set(strip.align.len, strip.buf.len());
         strip.listen_align.refill(|bufs, n| super::freeze::play(audio, from(n.saturating_add(late)), n, bufs));
     }
+}
+
+/// A strip that starts playing its frozen audio while the mix runs under the path plan, listened in
+/// AFL or PFL: its listen lines wait `wait` now (longer by the latency its plugins had) and are filled
+/// from the render, post-fader for AFL and as it is for PFL, as [`refill_alignment`] fills its own.
+pub(crate) fn refill_listen(s: &Session, t: &Track, strip: &mut Strip, blk: Block, wait: usize) {
+    let Some(audio) = &strip.frozen else { return };
+    let late = strip.bus_latency;
+    let ch = strip.buf.len();
+    let from = |n: usize| blk.pos.saturating_sub_unsigned(n as u64);
+    let (muted, vca) = (strip.muted, active_vca(s, t));
+    strip.listen_post.set(wait, ch);
+    strip.listen_post.refill(|bufs, n| {
+        if muted {
+            return;
+        }
+        super::freeze::play(audio, from(n.saturating_add(late)), n, bufs);
+        let (faders, trim) = fader_levels(t, vca);
+        let clock = Block { pos: from(n), ..blk }.clock(strip.frozen_age.delayed(late));
+        apply_gain(&[faders[0], trim, faders[1]], clock, n, crate::FADER_MAX_DB, bufs);
+        gate_mute_automation(t, vca, clock, n, bufs);
+    });
+    let pre = if reads_bus(t) { &mut strip.listen_align } else { &mut strip.listen_pre };
+    pre.set(wait, ch);
+    pre.refill(|bufs, n| super::freeze::play(audio, from(n.saturating_add(late)), n, bufs));
 }
 
 /// The end of [`process_strip`], the same for a frozen track: pre-fader copy, mute and fader.

@@ -976,7 +976,9 @@ fn an_aux_soloed_in_pfl_behind_a_long_wait_fades_in_without_a_step() {
         // A slower aux: the first waits 480 samples for it, longer than the 256 of a fade.
         let slow = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
         s.track_mut(slow).unwrap().mixer.inserts[..2].fill(Some(lookahead()));
+        // The legacy alignment (the path plan, where it applies, delays the fast aux's input instead).
         let mut eng = device(4);
+        eng.set_path_pdc_controlled();
         render(&mut eng, &s, 0, 8);
         assert!(eng.strips[&aux].align.len > listen::FADE, "the aux waits longer than a fade");
         s.track_mut(aux).unwrap().mixer.solo = true;
@@ -1464,4 +1466,55 @@ fn changes_while_stopped_are_in_place_from_the_first_sample() {
     s.edit.solo_mode = "sip".into();
     render(&mut eng, &s, 5 * BLOCK, 4);
     assert!(eng.listen_peaks().iter().all(|p| *p == 0.0), "{:?}", &eng.listen_peaks()[..2]);
+}
+
+/// Under the path plan (delays per route), the listen bus still lines up with the main mix: a track
+/// behind its own latent insert, a latent aux return and a latent master fader, in AFL and PFL, on a
+/// path of its own and on the main path; and with the legacy alignment the same.
+#[test]
+fn the_listen_bus_lines_up_with_the_main_mix_under_the_path_plan() {
+    for legacy in [false, true] {
+        for mode in ["afl", "pfl"] {
+            for on_main in [false, true] {
+                let mut s = phones_session(mode);
+                if on_main {
+                    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+                    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+                }
+                let bus = s.add_bus("Fx", ChannelFormat::Stereo);
+                let a = impulse_track(&mut s, 3000);
+                let late = impulse_track(&mut s, 9000);
+                s.track_mut(late).unwrap().mixer.inserts[0] = Some(lookahead());
+                let fed = impulse_track(&mut s, 6000);
+                s.track_mut(fed).unwrap().mixer.output = Route::Bus(bus);
+                let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+                let x = s.track_mut(aux).unwrap();
+                (x.mixer.input, x.mixer.inserts[0]) = (Route::Bus(bus), Some(lookahead()));
+                let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+                s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+                let mut eng = device(4);
+                if legacy {
+                    eng.set_path_pdc_controlled();
+                }
+                // Where each impulse lands on the main mix with no solo.
+                let (plain, _) = render(&mut eng, &s, 0, 32);
+                assert_eq!(eng.path_pdc_active, !legacy, "the renderer under test");
+                let at = |c: &[f32], from: usize, to: usize| peak_at(&c[from..to]) + from;
+                let want_a = at(&plain[0], 0, 6000);
+                let want_aux = at(&plain[0], 6000, 9000);
+                for (solo, want, what) in [(a, want_a, "track"), (aux, want_aux, "aux")] {
+                    let mut soloed = s.clone();
+                    soloed.track_mut(solo).unwrap().mixer.solo = true;
+                    let mut eng = device(4);
+                    if legacy {
+                        eng.set_path_pdc_controlled();
+                    }
+                    let (main, physical) = render(&mut eng, &soloed, 0, 32);
+                    let path = if on_main { &main[0] } else { &physical[2] };
+                    let (from, to) = if what == "track" { (0, 6000) } else { (6000, 9000) };
+                    assert_eq!(at(path, from, to), want, "legacy {legacy} {mode} main {on_main}: the {what} on the bus against the main mix");
+                }
+            }
+        }
+    }
 }
