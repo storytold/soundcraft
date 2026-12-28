@@ -1009,7 +1009,7 @@ fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     // Not to the left, where the Click key is, nor up to the tempo field: a press there is no tap.
     let hit = Rect::from_min_max(rect.min, rect.max + vec2(NEAR, NEAR));
     let button = keys::button(ui.scope_id().with("tap_tempo"), crate::localization::text("Tap Tempo"));
-    let resp = button.tooltip(crate::localization::text("Click on the beat to set the tempo")).show_at(ui, hit).response;
+    let resp = keys::show_unpainted(ui, button.tooltip(crate::localization::text("Click on the beat to set the tempo")), hit).response;
     face(ui.painter(), rect, &resp, off_fill(&t, resp.hovered()));
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::localization::text("Tap"), bold(10.0), t.text);
     // Keyboard users see which control Enter will activate, as on the other toolbar keys.

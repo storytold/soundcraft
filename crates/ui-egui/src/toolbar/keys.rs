@@ -130,10 +130,23 @@ fn key(ui: &mut Ui, size: Vec2, on: bool, tip: &str, paint: impl FnOnce(&Painter
     resp
 }
 
+/// Shows `button` at `hit` while clearing any shapes craft-ui paints for it on this layer (such as its focus ring or
+/// hover fill over an enlarged hit area), because the toolbar paints the key face and focus ring itself.
+pub(super) fn show_unpainted(ui: &mut Ui, button: IconButton<'_>, hit: Rect) -> ButtonOutput {
+    let layer = ui.painter().layer_id();
+    let from = ui.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+    let resp = button.show_at(ui, hit);
+    let to = ui.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+    for i in from..to {
+        ui.painter().set(egui::layers::ShapeIdx(i), egui::Shape::Noop);
+    }
+    resp
+}
+
 /// The green key of a readout, showing its name in `size` points at `r`. `button` is its craft-ui button, which takes the
 /// presses in `hit`.
 pub(crate) fn readout_key(ui: &mut Ui, button: IconButton<'_>, hit: Rect, r: Rect, name: &str, size: f32, on: bool) -> ButtonOutput {
-    let resp = button.selected(on).show_at(ui, hit);
+    let resp = show_unpainted(ui, button.selected(on), hit);
     let t = Tokens::current();
     let (fill, ink) = if on { (t.mode_on, t.mode_on_text) } else { (t.counter_off, t.mode_off_text) };
     solid_face(ui.painter(), r, &resp, fill);
