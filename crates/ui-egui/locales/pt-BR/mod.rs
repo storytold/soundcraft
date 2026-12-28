@@ -1646,7 +1646,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "invert" => "Inverter",
         "{sr} Hz{note}" => "{sr} Hz{note}",
         "Autosave failed: {e}" => "Falha ao salvar automaticamente: {e}",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
         "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
             "Não foi possível reproduzir: “{name}” não está em execução. Use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
