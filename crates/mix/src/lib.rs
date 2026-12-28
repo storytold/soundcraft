@@ -1460,9 +1460,11 @@ impl MixEngine {
     /// Fill `on_main`: for each track that plays on the main mix, how many frames after its live
     /// input (heard without a wait) that reaches the main mix's sum. By its output or an audible
     /// send (see [`audible_routes`]) at once; only without such a way, through a bus to a live
-    /// aux, after the auxes' alignment, one per aux on the way, the earliest of those. A way
-    /// through an aux returns a different (wet) signal later, so it never moves the dry copy. Passes
-    /// until nothing changes, at most one per track; no allocation.
+    /// aux, the earliest of those. Each aux on the way adds the aux's alignment with the other
+    /// auxes for what it plays after its fader (its output and post-fader sends), but only its own
+    /// latency for a pre-fader send, which is tapped before the alignment. A way through an aux
+    /// returns a different (wet) signal later, so it never moves the dry copy. Passes until
+    /// nothing changes, at most one per track; no allocation.
     fn find_on_main(&mut self, s: &Session) {
         let main_like = |r: &Route| match r {
             Route::Main => true,

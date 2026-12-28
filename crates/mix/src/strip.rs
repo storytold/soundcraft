@@ -285,8 +285,9 @@ pub(crate) struct Strip {
     /// `kept_wait`).
     pub(crate) on_main: Option<usize>,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
-    /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
-    /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
+    /// the track stops hearing it ([`listens`]), the lines are emptied, the written-ahead ones too
+    /// ([`Strip::forget_all_delay`]). A block that ended on its clips leaves this false, so the
+    /// clip audio in the lines plays out.
     pub(crate) listening: bool,
     /// The frames of the last block that were this track's live input. A punch edge inside the
     /// block makes it part of the block: those frames play without a wait, the rest lines up
@@ -673,7 +674,8 @@ impl Strip {
     }
 
     /// [`Strip::forget_delay`], and what the lines of a track that may hear its input hold too:
-    /// rendering stops, or the track leaves the blocks. Costs what they hold.
+    /// the track stops hearing its input, rendering stops, or the track leaves the blocks. Costs
+    /// what they hold.
     pub(crate) fn forget_all_delay(&mut self) {
         self.forget_delay();
         self.out_kept.clear();
