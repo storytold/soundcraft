@@ -146,6 +146,18 @@ impl SoundApp {
         }
     }
 
+    /// `logic` runs before `ui` handles Escape, so it has to see the key before a queued CC is bound.
+    pub(super) fn note_midi_learn_escape(&mut self, ctx: &egui::Context) {
+        self.midi_learn_escape = ctx.input(|i| {
+            // A logic-only tick gets no new input: an Escape still there is from an earlier pass.
+            Some(i.time) != self.ui_input_time
+                && i.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers, .. }
+                        if modifiers.matches_logically(egui::Modifiers::NONE))
+                })
+        });
+    }
+
     pub(super) fn service_midi_learn(&mut self) -> bool {
         self.sync_midi_routes();
         let Some(feed) = self.midi_inputs.as_ref().map(|inputs| Arc::clone(inputs.feed())) else { return false };
@@ -165,7 +177,7 @@ impl SoundApp {
             let existing = bindings.iter().find(|b| b.source.cc == cc && b.source.channel == channel && b.source.device == device);
             // Only input captured while Learn waited is learn input: an assigned control moved
             // before Learn started (after `start_midi_learn` drained the feed) still moves the mixer.
-            if let Some(target) = self.midi_learn_target.filter(|_| change.learning()) {
+            if let Some(target) = self.midi_learn_target.filter(|_| change.learning() && !self.midi_learn_escape) {
                 if existing.is_some_and(|b| b.target != target) {
                     self.ui.status = text("MIDI Learn: this control is already assigned. Turn another control.").to_owned();
                     continue;
@@ -477,6 +489,47 @@ mod tests {
         assert!(app.midi_learn_target.is_none());
         feed.receive(port, &[0xb0, 75, 10]);
         assert!(feed.control_changes().next().is_none());
+    }
+
+    #[test]
+    fn escape_cancels_midi_learn_before_a_cc_queued_for_the_same_pass() {
+        let (mut app, feed, id, port) = controller();
+        let target = Target { track: id, parameter: Parameter::Pan(0) };
+        let original = app.engine.session().track(id).unwrap().mixer.volume_db;
+        let ctx = egui::Context::default();
+        let escape = || {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        };
+        let pass = |app: &mut SoundApp, raw| {
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            });
+            out.textures_delta.clear();
+        };
+        pass(&mut app, egui::RawInput::default());
+        app.start_midi_learn(target).unwrap();
+        feed.receive(port, &[0xb0, 21, 30]);
+        feed.receive(port, &[0xb0, 71, 20]);
+        pass(&mut app, escape());
+        assert!(app.midi_learn_target.is_none());
+        assert!(!midi_learn::bindings(app.engine.session()).any(|b| b.target == target));
+        assert_ne!(app.engine.session().track(id).unwrap().mixer.volume_db, original, "the assigned move reached the mixer");
+
+        // An Escape left in the last pass's input does not cancel a Learn started on a logic-only tick.
+        pass(&mut app, escape());
+        app.start_midi_learn(target).unwrap();
+        feed.receive(port, &[0xb0, 21, 40]);
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+        assert!(midi_learn::bindings(app.engine.session()).any(|b| b.target == target && b.source.cc == 21));
     }
 
     #[test]

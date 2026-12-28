@@ -300,6 +300,10 @@ pub struct SoundApp {
     touched_pans: std::collections::HashSet<(TrackId, usize)>,
     midi_learn_mode: soundcraft_engine::midi_learn::ControlMode,
     midi_learn_target: Option<soundcraft_engine::midi_learn::Target>,
+    /// This pass carries the Escape that `ui` cancels MIDI Learn with, so nothing is bound.
+    midi_learn_escape: bool,
+    /// Input time of the last pass `ui` got: a logic-only tick still holds that pass's input.
+    ui_input_time: Option<f64>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
     /// MIDI played during the current record pass.

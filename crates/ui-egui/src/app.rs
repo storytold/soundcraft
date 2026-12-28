@@ -46,6 +46,8 @@ impl SoundApp {
             midi_inputs: None,
             midi_learn_mode: Default::default(),
             midi_learn_target: None,
+            midi_learn_escape: false,
+            ui_input_time: None,
             midi_route_revision: None,
             midi_moves: Vec::new(),
             touched_pans: Default::default(),
@@ -226,6 +228,7 @@ impl SoundApp {
                 move || ctx.request_repaint()
             });
         }
+        self.note_midi_learn_escape(ctx);
         if self.service_midi_learn() {
             ctx.request_repaint();
         }
@@ -279,6 +282,7 @@ impl SoundApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let _language = crate::localization::enter(self.ui.language);
         let ctx = ui.ctx().clone();
+        self.ui_input_time = Some(ctx.input(|i| i.time));
         // egui just processed the scripted key events. A scripted release while the host still
         // physically holds the key would report it up; put the host-only state back before any
         // shortcut or widget reads it.
