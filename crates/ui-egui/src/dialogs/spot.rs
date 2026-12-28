@@ -50,8 +50,8 @@ impl Spot {
     pub fn clips(s: &Session, clips: Vec<ClipId>, track: Option<TrackId>, delta: Samples) -> Option<Spot> {
         let c = first_movable(s, &clips)?;
         let stamp = stamp_of(s, c);
-        // A sync point outside the clip doesn't count, as in Grid mode.
-        let sync = if (0..c.length).contains(&c.sync_point) { c.sync_point } else { 0 };
+        // A sync point past the clip's end doesn't count; one at the end does, as Identify Sync Point allows it.
+        let sync = if (0..=c.length).contains(&c.sync_point) { c.sync_point } else { 0 };
         Some(Spot::new(s, Target::Clips { clips, track, copy: false }, c.start.saturating_add(delta), c.length, sync, stamp))
     }
 
