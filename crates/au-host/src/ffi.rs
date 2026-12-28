@@ -1824,8 +1824,10 @@ mod window {
             }
         }
 
-        /// Takes the view out of the window and releases view, factory and window. Callers drain
-        /// an autorelease pool around it, before the unit is disposed.
+        /// Clears the window's delegate first (so closing the window here does not set the delegate's
+        /// closed flag; this must stay before `w.close()`), takes the view out of the window and
+        /// releases view, factory, window and delegate. Callers drain an autorelease pool around it,
+        /// before the unit is disposed.
         pub fn close(self) {
             let Some((w, v)) = self.get() else { return self.leak() };
             w.setDelegate(None);
