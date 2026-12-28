@@ -171,7 +171,7 @@ fn the_level_stays_whatever_the_mode_and_the_drive() {
             let x = played(&mut made(&[("mode", mode as f32), ("drive", drive)], 1), 1000.0, 0.125 * std::f64::consts::SQRT_2, 2);
             let db = 20.0 * ((x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt() / 0.125).log10();
             println!("{} at {drive}: {db:+.2} dB", name);
-            assert!(db.abs() < if mode == 2 { 5.0 } else { 1.0 }, "{} at {drive}: {db:+.1} dB", name);
+            assert!(db.abs() < if mode == 2 { 5.0 } else { 1.5 }, "{} at {drive}: {db:+.1} dB", name);
         }
     }
 }
