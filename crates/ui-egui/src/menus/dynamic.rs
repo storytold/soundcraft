@@ -139,8 +139,8 @@ pub fn run(app: &mut SoundApp, action: &Action) {
 /// Which plugin scans the native menu bar started and that have not finished yet.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MenuScans {
-    clap: bool,
-    vst3: bool,
+    pub(crate) clap: bool,
+    pub(crate) vst3: bool,
 }
 
 /// Once per frame: forgets a scan once it stops running (its list cached, or none if it failed,
