@@ -83,8 +83,10 @@ impl Pedalboard {
             if let Some(was) = self.chosen_for.as_ref().and_then(|was| was.effect.clone())
                 && now.effect.as_ref() != Some(&was)
             {
-                if let Some((moved, ins)) = inserts.iter().find(|(_, ins)| effect_of(ins) == was) {
-                    self.choosing = Some(Choose::Replace(*moved));
+                let mut same = inserts.iter().filter(|(_, ins)| effect_of(ins) == was);
+                if let Some((moved, ins)) = same.next() {
+                    // (of two that are alike, nothing tells which one moved)
+                    self.choosing = same.next().is_none().then_some(Choose::Replace(*moved));
                     now.effect = Some(effect_of(ins));
                 } else if now.effect.as_ref().is_none_or(|(plugin, ..)| *plugin != was.0) {
                     // (another preset or capture in the same plugin, as after Undo, is still that effect)
@@ -501,8 +503,7 @@ fn buttons(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, name: &st
         let change = ui.button(text("Change"));
         named(ui, &change, &format!("{}: {name}", text("Change")));
         if change.clicked() {
-            app.pedalboard.choosing = Some(Choose::Replace(slot));
-            app.pedalboard.chosen_for = None;
+            open_list(app, tid, Choose::Replace(slot));
         }
         let open = ui.button(text("Open"));
         named(ui, &open, &format!("{}: {name}", text("Open")));
@@ -562,13 +563,24 @@ fn knobs(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Inser
     }
 }
 
+/// Opens the list of captures for `what` on the board of `track`, as it is now: a command may change either before the
+/// board is drawn again.
+fn open_list(app: &mut SoundApp, track: TrackId, what: Choose) {
+    let effect = match what {
+        Choose::Add => None,
+        Choose::Replace(slot) => app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()).map(effect_of),
+    };
+    app.pedalboard.choosing = Some(what);
+    app.pedalboard.chosen_for = Some(ChosenFor { document: app.doc_epoch, track, effect });
+}
+
 fn add_buttons(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, inserts: &[(usize, Insert)]) {
     // After the last one: a free slot between two effects would put it in the middle of the sound.
     let next = inserts.last().map_or(0, |(slot, _)| slot + 1);
     let room = next < soundcraft_model::INSERT_SLOTS;
     let full = text("No free insert after the last effect");
     if ui.add_enabled(room, egui::Button::new(text("+ Add Capture"))).on_disabled_hover_text(full).clicked() {
-        app.pedalboard.choosing = Some(Choose::Add);
+        open_list(app, tid, Choose::Add);
     }
     if ui.add_enabled(room, egui::Button::new(text("+ Other Effect…"))).on_disabled_hover_text(full).clicked() {
         crate::plugin_slot::SlotPanel::open_for_here(app, ui.ctx(), tid, next);
@@ -598,17 +610,17 @@ fn chooser(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, inserts: &[(usize, Ins
             app.pedalboard.choosing = None;
         }
     });
-    let slot = replaced.as_ref().map(|(slot, _)| *slot);
-    if let Some(capture) = captures::choose(app, ui, tid, slot) {
+    let replaced_slot = replaced.as_ref().map(|(slot, _)| *slot);
+    if let Some(capture) = captures::choose(app, ui, tid, replaced_slot) {
         let mut params = json!({"track": tid.0, "path": capture.path.to_string_lossy(), "type": capture.kind});
-        if let Some(slot) = slot {
+        if let Some(slot) = replaced_slot {
             params["slot"] = json!(slot);
         }
         if let Ok(done) = app.run("mix.capture_insert", params) {
             if let Some(slot) = done["slot"].as_u64() {
                 captures::note_loaded(app, (tid, slot as usize), &capture.path.to_string_lossy());
                 // What was put in is the one to replace next.
-                app.pedalboard.chosen_for = None;
+                open_list(app, tid, replaced_slot.map_or(Choose::Add, Choose::Replace));
             }
             app.ui.say(crate::localized_format!("Added {name}", name = capture.name));
             // Adding goes on for a whole chain; a replacement can be tried against the next one.

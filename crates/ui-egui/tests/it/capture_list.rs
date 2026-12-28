@@ -163,6 +163,19 @@ fn a_change_follows_its_effect_and_ends_on_another_track() {
     h.run_steps(2);
     assert!(h.query_by_label("Loud").is_none(), "the list is closed");
     assert_eq!(on(&h, bass), before);
+    // Two that are alike: when one of them moves, nothing tells which it was.
+    h.state_mut().run("edit.select", json!({"tracks": [kick.0]})).unwrap();
+    for slot in [4, 5] {
+        h.state_mut().run("mix.insert", json!({"track": kick.0, "slot": slot, "plugin": "gain"})).unwrap();
+    }
+    h.run_steps(3);
+    let change = format!("Change: {gain}");
+    h.query_all_by_label(&change).next().unwrap().click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Loud").is_some());
+    h.state_mut().run("mix.insert_move", json!({"track": kick.0, "from": 4, "to": 7})).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_label("Loud").is_none(), "the list is closed");
 }
 
 /// A box dragged past the others takes its place among them, in one step. Escape, or a drop away from the board, moves
