@@ -6071,29 +6071,43 @@ fn trim_track_copies_preserve_both_recorded_rides_on_play() {
 
 #[test]
 fn trim_indirect_range_writers_respect_lane_ownership() {
-    let (mut app, id, sec) = kick_ride("write");
-    let other = app.engine.session().track_by_name("Lead").unwrap().id;
-    app.set_volume_trim(id, true);
-    app.adjust_volume_trim(id, 3.0);
-    app.run("transport.locate", json!({"at":0})).unwrap();
-    app.run("transport.play", json!({})).unwrap();
-    play_frames(&mut app, 5);
-    assert!(app.trim_lane_owned(id));
-    let param = crate::app::volume_trim_param();
-    let curve =
-        |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().map(|pt| (pt.at, pt.value)).collect::<Vec<_>>();
-    app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, sec);
-    app.run("track.view", json!({"track":id.0,"view":"plugin:255:trim"})).unwrap();
-    let before = curve(&app);
-    for command in ["automation.write_to_all", "automation.write_to_current"] {
-        assert!(app.run(command, json!({"tracks":[id.0]})).is_err(), "{command}");
+    for command in [
+        "automation.write_to_all",
+        "automation.write_to_current",
+        "edit.automation_trim_to_all",
+        "edit.automation_trim_to_current",
+        "edit.automation_glide_to_all",
+        "edit.automation_glide_to_current",
+    ] {
+        let (mut app, id, sec) = kick_ride("write");
+        let other = app.engine.session().track_by_name("Lead").unwrap().id;
+        app.set_volume_trim(id, true);
+        app.adjust_volume_trim(id, 3.0);
+        app.run("transport.locate", json!({"at":0})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 8);
+        assert!(app.trim_lane_owned(id));
+        let param = crate::app::volume_trim_param();
+        let curve = |app: &SoundApp| {
+            app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().map(|pt| (pt.at, pt.value)).collect::<Vec<_>>()
+        };
+        let value = |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&param).unwrap().value_at(3 * sec / 20, 0.0);
+        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(sec / 10, sec / 5);
+        app.run("track.view", json!({"track":id.0,"view":"plugin:255:trim"})).unwrap();
+        let before = curve(&app);
+        assert_eq!(value(&app), 3.0);
+        let result = app.run(command, json!({"tracks":[id.0]}));
+        assert!(result.is_err_and(|e| e.contains("Finish the automation pass")), "{command}");
         assert_eq!(curve(&app), before, "{command} must not edit the owned lane");
         app.run(command, json!({"tracks":[other.0]})).unwrap();
+        if command.ends_with("_current") {
+            app.run("track.view", json!({"track":id.0,"view":"volume"})).unwrap();
+            app.run(command, json!({"tracks":[id.0]})).unwrap();
+            assert_eq!(curve(&app), before, "{command}: the unrelated displayed lane must remain editable");
+        }
+        stop_pass(&mut app);
+        assert_eq!(value(&app), 3.0, "{command}: the ride survives Stop");
     }
-    app.run("track.view", json!({"track":id.0,"view":"volume"})).unwrap();
-    app.run("automation.write_to_current", json!({"tracks":[id.0]})).unwrap();
-    assert_eq!(curve(&app), before, "writing the displayed base lane does not change Trim");
-    stop_pass(&mut app);
 }
 
 #[test]
@@ -6838,6 +6852,7 @@ fn trim_clear_special_refuses_a_range_with_only_pending_return_points() {
         for i in 0..40 {
             app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":i*sec/40,"value":2.0})).unwrap();
         }
+        app.run("transport.locate", json!({"at":0})).unwrap();
         app.run("transport.play", json!({})).unwrap();
         play_frames(&mut app, 3);
         app.pointer_down = true;
@@ -6865,8 +6880,15 @@ fn trim_clear_special_refuses_a_range_with_only_pending_return_points() {
         app.engine.session_mut().edit.selection = soundcraft_time::Range::new(at, at + 1);
         let params =
             if cmd == "automation.clear" { json!({"track":id.0,"param":"volume_trim","start":at,"end":at+1}) } else { json!({"tracks":[id.0]}) };
-        assert!(app.run(cmd, params).is_err(), "{cmd}");
+        assert!(app.run(cmd, params.clone()).is_err_and(|e| e.contains("Finish the automation pass")), "{cmd}");
         stop_pass(&mut app);
+        assert!(app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().any(|pt| pt.at == at), "{cmd}: pending point restored");
+        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(at, at + 1);
+        app.run(cmd, params).unwrap();
+        assert!(
+            !app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().any(|pt| pt.at == at),
+            "{cmd}: clearing after Stop succeeds"
+        );
     }
 }
 

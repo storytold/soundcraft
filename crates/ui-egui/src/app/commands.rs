@@ -26,6 +26,19 @@ fn clears_trim_special(id: &str) -> bool {
     matches!(id, "edit.clear_all_automation" | "edit.clear_plugin_automation")
 }
 
+/// These range commands can reach Trim via the shown lane or all existing lanes.
+fn indirect_trim_writer(id: &str) -> bool {
+    matches!(
+        id,
+        "automation.write_to_current"
+            | "automation.write_to_all"
+            | "edit.automation_trim_to_current"
+            | "edit.automation_trim_to_all"
+            | "edit.automation_glide_to_current"
+            | "edit.automation_glide_to_all"
+    )
+}
+
 impl SoundApp {
     pub(super) fn reset_trim_offset(&mut self, id: TrackId) {
         if let Some(db) = self.volume_trim.get_mut(&id) {
@@ -43,7 +56,7 @@ impl SoundApp {
         let special_clear = clears_trim_special(id);
         let copying = self.is_playing() && matches!(id, "track.split_into_mono" | "track.duplicate" | "track.commit" | "track.bounce");
         let writer = soundcraft_engine::cmd::edits_trim_lane(id, params);
-        let indirect_writer = matches!(id, "automation.write_to_current" | "automation.write_to_all");
+        let indirect_writer = indirect_trim_writer(id);
         if !writer
             && !indirect_writer
             && !matches!(id, "mix.volume_trim" | "mix.automation_mode")
@@ -113,7 +126,7 @@ impl SoundApp {
 
     fn refresh_trim_after_command(&mut self, id: &str, params: &Value, targets: Vec<TrackId>) {
         if soundcraft_engine::cmd::edits_trim_lane(id, params)
-            || matches!(id, "automation.write_to_current" | "automation.write_to_all")
+            || indirect_trim_writer(id)
             || matches!(id, "automation.clear" | "track.clear_trim_automation" | "track.coalesce_trim")
             || clears_trim_special(id)
         {

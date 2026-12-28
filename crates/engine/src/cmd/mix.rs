@@ -2350,9 +2350,15 @@ pub fn edits_trim_lane(cmd: &str, p: &Value) -> bool {
 /// Whether the indirect range writer writes the reserved Trim lane on this
 /// track, using the same stored-view parser and existing-lane selection as the writer.
 pub fn writes_current_trim(cmd: &str, track: &soundcraft_model::Track) -> bool {
+    let trim = super::trim_param();
+    let shown = || soundcraft_model::parse_auto_param(&track.view).is_some_and(|param| param == trim);
+    // Trim/Glide only touch enabled existing lanes (unlike Write).
+    let enabled = || track.lane(&trim).is_some_and(|lane| lane.enabled);
     match cmd {
-        "automation.write_to_all" => track.lane(&super::trim_param()).is_some(),
-        "automation.write_to_current" => soundcraft_model::parse_auto_param(&track.view).is_some_and(|param| param == super::trim_param()),
+        "automation.write_to_all" => track.lane(&trim).is_some(),
+        "automation.write_to_current" => shown(),
+        "edit.automation_trim_to_all" | "edit.automation_glide_to_all" => enabled(),
+        "edit.automation_trim_to_current" | "edit.automation_glide_to_current" => enabled() && shown(),
         _ => false,
     }
 }
