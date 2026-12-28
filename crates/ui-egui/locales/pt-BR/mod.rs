@@ -306,6 +306,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Title" => "Título",
         "Track Color" => "Cor da faixa",
         "Track Height" => "Altura da faixa",
+        "Track height" => "Altura da faixa",
+        "Track height for {name}" => "Altura da faixa {name}",
         "Track options" => "Opções da faixa",
         "Track tint in the Edit window" => "Tonalidade das faixas na janela Edit",
         "Tracks" => "Faixas",

@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Height",
             [],
             None,
-            "{tracks?, height: micro|mini|small|medium|large|jumbo|extreme | points}",
+            "{tracks?, height: micro|mini|small|medium|large|jumbo|extreme | points, fit?: bool}",
             has_selection,
             height
         ),
@@ -1996,9 +1996,12 @@ fn default_track_color(s: &Session, track: TrackId) -> [u8; 3] {
 
 fn height(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.height", p)?;
-    let h = match p.get("height").and_then(Value::as_f64) {
-        Some(points) => TrackHeight::from_points(points as f32),
-        None => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
+    let fit = p.get("fit").and_then(Value::as_bool).unwrap_or(false);
+    let h = match (fit, p.get("height").and_then(Value::as_f64)) {
+        (true, Some(points)) if points.is_finite() => TrackHeight::Fit(points.clamp(16.0, f64::from(u16::MAX)).round() as u16),
+        (true, _) => return Err(bad("track.height", "fit requires a finite height in points")),
+        (false, Some(points)) => TrackHeight::from_points(points as f32),
+        (false, None) => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
     };
     e.zoom_fit.release(&tracks);
     // Ending a fit alone is a view change: no undo step when no stored height changes.
@@ -3216,6 +3219,11 @@ mod tests {
         assert_eq!(e.undo_history().len(), steps);
         e.execute("track.height_down", &json!({"tracks": ["Kick"]})).unwrap();
         assert_eq!(height(&e, "Kick"), Some(TrackHeight::Jumbo));
+        e.execute("track.height", &json!({"tracks": ["Kick"], "height": 631, "fit": true})).unwrap();
+        assert_eq!(height(&e, "Kick"), Some(TrackHeight::Fit(631)));
+        assert!(e.execute("track.height", &json!({"tracks": ["Kick"], "height": "large", "fit": true})).is_err());
+        e.execute("track.height_down", &json!({"tracks": ["Kick"]})).unwrap();
+        assert_eq!(height(&e, "Kick"), Some(TrackHeight::Extreme));
     }
 
     #[test]
