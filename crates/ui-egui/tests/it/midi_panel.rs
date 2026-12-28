@@ -261,16 +261,22 @@ fn drawn_midi_cursor(ctx: &egui::Context, app: &mut SoundApp, body: Rect) -> Opt
         app.ui(ui);
     });
     output.textures_delta.clear();
-    midi_cursor(&output.shapes, body.top() + 22.0)
+    midi_cursor(&output.shapes, body, body.top() + 22.0)
 }
 
-/// The x of the edit cursor among `shapes`: the vertical insertion line from the roll's top at `top`.
-fn midi_cursor(shapes: &[egui::epaint::ClippedShape], top: f32) -> Option<f32> {
+/// The x of the edit cursor among `shapes`: the vertical insertion line inside `body` that starts
+/// at `top` or lower. The roll starts lower when the toolbar's row wraps, so a caller that cannot
+/// tell how far passes the header's end.
+fn midi_cursor(shapes: &[egui::epaint::ClippedShape], body: Rect, top: f32) -> Option<f32> {
     let cursors: Vec<_> = shapes
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
-                if stroke.color == soundcraft_ui_egui::theme::Tokens::current().insertion && points[0].y == top && points[0].x == points[1].x =>
+                if stroke.color == soundcraft_ui_egui::theme::Tokens::current().insertion
+                    && points[0].y >= top
+                    && points[0].y < body.bottom()
+                    && body.x_range().contains(points[0].x)
+                    && points[0].x == points[1].x =>
             {
                 Some(points[0].x)
             }
@@ -291,6 +297,7 @@ fn a_fractional_clip_click_and_its_cursor_share_the_same_position() {
     app.run("edit.mode", json!({"mode":"slip", "snap_to_grid":false})).unwrap();
     let mut h = harness(app);
     let body = panel(&h.ctx);
+    // The roll's top: the header, and the toolbar's row or rows when they wrap under it.
     let top = body.top() + roll_top(&h);
     let left = body.left() + 48.0;
     let width = body.width() - 52.0;
@@ -300,16 +307,16 @@ fn a_fractional_clip_click_and_its_cursor_share_the_same_position() {
             h.step();
         }
         h.step();
-        (h.state().engine.session().edit.selection.start, midi_cursor(&h.output().shapes, top).unwrap())
+        (h.state().engine.session().edit.selection.start, midi_cursor(&h.output().shapes, body, top).unwrap())
     };
-    let point = pos2(left + width * 0.25, top + 38.0);
+    let point = pos2(left + width * 0.25, body.center().y);
     let (sample, cursor) = click(&mut h, point);
     assert!((sample - 1026).abs() <= 1, "quarter-width click selected sample {sample}");
     assert!((cursor - point.x).abs() <= width / 100.0 + 0.02, "cursor {cursor} should be near click {}", point.x);
 
     h.state_mut().run("event.tempo", json!({"at":1050, "bpm":60.0})).unwrap();
     h.run_steps(3);
-    let point = pos2(left + width * 0.9, top + 38.0);
+    let point = pos2(left + width * 0.9, body.center().y);
     let (sample, cursor) = click(&mut h, point);
     assert!((sample - 1054).abs() <= 1, "click after the tempo change selected sample {sample}");
     assert!((cursor - point.x).abs() <= width / 80.0 + 0.02, "cursor after the tempo change should be near the click");
