@@ -772,7 +772,7 @@ fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = match (&hp.indices, p.get("clip").and_then(Value::as_u64)) {
         (Some(_), Some(clip)) if p.get("clips").is_none_or(Value::is_null) => vec![ClipId(clip)],
         (Some(_), _) => return Err(bad(HUMANIZE, "`indices` needs a single `clip`")),
-        (None, _) => clip_ids_param(e, p),
+        (None, _) => clip_ids_param(e, HUMANIZE, p)?,
     };
     // Humanize copies first: only clips whose notes change are written, so a pass that changes
     // nothing (amounts too small to move a note, say) leaves the undo history alone.
