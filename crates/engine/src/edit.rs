@@ -2789,7 +2789,8 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         // A clip that lies inside the other is no neighbour. One that ends with it can be, which the fades tell: both
         // span the overlap, give or take the rounding of another sample rate.
         let overlap = a.end() - b.start;
-        let neighbours = a.start < b.start && (a.end() < b.end() || a.end() == b.end() && a.fade_out.len.min(b.fade_in.len) + 2 >= overlap);
+        let shorter = a.fade_out.len.min(b.fade_in.len);
+        let neighbours = a.start < b.start && (a.end() < b.end() || a.end() == b.end() && shorter > 0 && shorter + 2 >= overlap);
         let crossed = overlap > 0 && neighbours && range.start <= b.start && range.end >= a.end();
         if butted || crossed {
             // `b` keeps starting after `a`: clips with the same start have no order between them, and
