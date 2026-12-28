@@ -376,6 +376,7 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
         keep_stopped_send_levels(app, id, slot, &before);
     }
     app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
+    app.fader_gesture_in_mix = super::pass_is_separate(app);
 }
 
 /// The levels the curves of the linked sends play, for those that a move takes on from there: not one that was set while

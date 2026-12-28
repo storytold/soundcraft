@@ -1916,7 +1916,67 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
     }
 }
 
-/// #1989: a click selects the clip under it, and a drag after that left the group behind.
+/// Four MIDI tracks A–D, each with one clip at 40_000..72_000, in Edit groups A–B and B–C, with
+/// the Grabber. Returns the harness, the tracks and their clips.
+fn overlapping_grabber() -> (Harness<'static, SoundApp>, [TrackId; 4], [ClipId; 4]) {
+    use soundcraft_model::ChannelFormat;
+    let mut session = Session::default();
+    let tracks = ["A", "B", "C", "D"].map(|name| session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(name)));
+    let clips = tracks.map(|t| {
+        let id = session.new_clip_id();
+        session.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(
+            id,
+            "Notes",
+            40_000,
+            32_000,
+            soundcraft_midi::Sequence::default(),
+        ));
+        id
+    });
+    let mut engine = soundcraft_engine::Engine::new(session);
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+    for pair in [[tracks[0], tracks[1]], [tracks[1], tracks[2]]] {
+        engine.execute("track.group", &json!({"tracks": pair.map(|t| t.0), "edit": true, "mix": false})).unwrap();
+    }
+    (harness_with(engine), tracks, clips)
+}
+
+/// Groups A–B and B–C: a click on A's clip selects A and B; a Shift-click on D's clip keeps that
+/// selection as it is and adds D, without B's other group bringing in C, so a Cut leaves C alone.
+/// A Shift-click on C's clip is a click on C: it adds C and its partner B.
+#[test]
+fn shift_click_with_overlapping_edit_groups_adds_only_the_clicked_clips_group() {
+    let at = |h: &Harness<SoundApp>, i: usize| pos2(x_of(h.state().engine.session(), timeline(h), 56_000), row(h, i).center().y);
+    let picked = |h: &Harness<SoundApp>| {
+        let ed = &h.state().engine.session().edit;
+        let mut clips = ed.selected_clips.clone();
+        clips.sort();
+        (clips, ed.selected_tracks.clone())
+    };
+    let (mut h, t, c) = overlapping_grabber();
+    let p = at(&h, 0);
+    click(&mut h, p);
+    assert_eq!(picked(&h), (vec![c[0], c[1]], vec![t[0], t[1]]), "a click on A");
+    let p = at(&h, 3);
+    click_with(&mut h, p, egui::Modifiers::SHIFT);
+    assert_eq!(picked(&h), (vec![c[0], c[1], c[3]], vec![t[0], t[1], t[3]]), "B, added by A's group, does not bring in C");
+    h.state_mut().run("edit.cut", json!({})).unwrap();
+    let s = h.state().engine.session();
+    assert_eq!(c.map(|id| s.find_clip(id).is_some()), [false, false, true, false], "the Cut leaves C alone");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+
+    let (mut h, t, c) = overlapping_grabber();
+    let p = at(&h, 0);
+    click(&mut h, p);
+    let p = at(&h, 2);
+    click_with(&mut h, p, egui::Modifiers::SHIFT);
+    assert_eq!(picked(&h), (vec![c[0], c[1], c[2]], vec![t[0], t[1], t[2]]), "a Shift-click on C adds C and B");
+}
+
+/// #1989: a drag after a click left the group behind. The click selects the clip under it, and with
+/// the group active the members' clips in its span too; the drag then moves them together.
 #[test]
 fn a_grabber_drag_after_a_click_moves_the_edit_group_companion_too() {
     for active in [true, false] {
@@ -1931,7 +1991,8 @@ fn a_grabber_drag_after_a_click_moves_the_edit_group_companion_too() {
         h.drag_at(grab);
         h.drop_at(grab);
         h.run_steps(30);
-        assert_eq!(h.state().engine.session().edit.selected_clips, [clips[0]], "the click selects what is under it, for Delete too");
+        let picked = if active { vec![clips[0], clips[1], clips[4]] } else { vec![clips[0]] };
+        assert_eq!(h.state().engine.session().edit.selected_clips, picked, "the click selects what is under it, and the group's clips in its span");
         quick_drag(&mut h, grab, grab + vec2(60.0, 0.0));
         let after = clip_starts(&h, clips);
         let by = after[0] - baseline[0];
@@ -8507,6 +8568,41 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     assert_eq!(h.state().engine.session().tracks.len(), tracks);
 }
 
+/// Delete in a clip's right-click menu removes that clip, whether it was selected before or not. Another Edit group
+/// member's longer clip under it, which isn't selected, stays whole.
+#[test]
+fn deleting_a_grouped_clip_from_its_menu_leaves_the_other_members_clip_whole() {
+    for selected in [true, false] {
+        let mut s = Session::default();
+        let tracks = ["Boom", "Room"].map(|n| s.add_track(TrackKind::Midi, soundcraft_model::ChannelFormat::Mono, Some(n)));
+        for (t, start, len) in [(tracks[0], 40_000, 32_000), (tracks[1], 0, 200_000)] {
+            let clip = Clip::midi(s.new_clip_id(), "Notes", start, len, soundcraft_midi::Sequence::default());
+            s.track_mut(t).and_then(Track::playlist_mut).unwrap().clips.push(clip);
+        }
+        let boom = s.track(tracks[0]).unwrap().clips()[0].id;
+        let mut engine = soundcraft_engine::Engine::new(s);
+        engine.execute("track.group", &json!({"tracks": [tracks[0].0, tracks[1].0], "edit": true, "mix": false})).unwrap();
+        engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+        if selected {
+            engine.execute("edit.select", &json!({"clips": [boom.0]})).unwrap();
+            assert_eq!(engine.session().edit.selected_clips, [boom], "Room's clip is not selected with it");
+        }
+        let mut h = harness_with(engine);
+        let at = pos2(x_of(h.state().engine.session(), timeline(&h), 56_000), row(&h, 0).center().y);
+        h.hover_at(at);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        let left = tracks.map(|t| h.state().engine.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>());
+        assert_eq!(left, [vec![], vec![(0, 200_000)]], "selected before: {selected}");
+    }
+}
+
 /// The held clip drag's copy flag.
 fn drag_copies(h: &Harness<SoundApp>) -> bool {
     let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
@@ -9791,6 +9887,315 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// A key ruler with an F# minor change 200 px and a D major change 400 px into the view.
+fn harness_with_keys() -> (Harness<'static, SoundApp>, [i64; 2]) {
+    let mut h = harness_with_ruler("key", &[("edit.mode", json!({"mode": "slip"}))]);
+    let at = [200.0, 400.0].map(|dx| sample_at(h.state().engine.session(), timeline(&h), ruler_point(&h, dx).x));
+    for (at, key) in at.iter().zip(["F# minor", "D major"]) {
+        h.state_mut().run("event.add_key_change", json!({"at": at, "key": key})).unwrap();
+    }
+    h.run_steps(30);
+    (h, at)
+}
+
+fn keys(h: &Harness<SoundApp>) -> Vec<(i64, String)> {
+    h.state().engine.session().key_signatures.clone()
+}
+
+/// The control of the key named `key` on the key ruler.
+fn key_control<'a>(h: &'a Harness<'static, SoundApp>, key: &'a str) -> egui_kittest::Node<'a> {
+    h.get_by(move |n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with(&format!("{key} starts at"))))
+}
+
+#[test]
+fn dragging_a_key_change_moves_it_and_escape_or_undo_ends_the_drag() {
+    let (mut h, [first, second]) = harness_with_keys();
+    let before = keys(&h);
+    let (from, to) = (ruler_point(&h, 210.0), ruler_point(&h, 310.0));
+    let moved = first + sample_at(h.state().engine.session(), timeline(&h), to.x) - sample_at(h.state().engine.session(), timeline(&h), from.x);
+
+    for end in ["edit.undo", "escape"] {
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.step();
+        if end == "escape" {
+            h.key_press(egui::Key::Escape);
+        } else {
+            // The step taken back is one of its own, so the keys stay as they were.
+            h.state_mut().run("markers.add", json!({"name": "Undone", "at": 5})).unwrap();
+            h.state_mut().run(end, json!({})).unwrap();
+        }
+        h.step();
+        h.drop_at(to);
+        h.run_steps(30);
+        assert_eq!(keys(&h), before, "{end} ends the drag");
+    }
+
+    drag(&mut h, from, to);
+    assert_eq!(keys(&h), [(moved, "F# minor".to_owned()), (second, "D major".to_owned())]);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(keys(&h), before, "a drag is one undo step");
+}
+
+#[test]
+fn a_double_click_edits_the_key_under_it_or_adds_one_on_the_grid() {
+    let (mut h, [first, _]) = harness_with_keys();
+    h.state_mut().run("edit.mode", json!({"mode": "grid"})).unwrap();
+    let empty = ruler_point(&h, 310.0);
+    let snapped = super::input::snap(h.state().engine.session(), sample_at(h.state().engine.session(), timeline(&h), empty.x));
+    // The key a session starts in is on the ruler too, and stays there once there are changes.
+    let start = ruler_point(&h, 10.0);
+    for (p, at, key) in [(ruler_point(&h, 210.0), first, "F# minor"), (empty, snapped, "F# minor"), (start, 0, "C major")] {
+        h.run_steps(60);
+        click(&mut h, p);
+        assert!(h.state().dialogs.open.is_none(), "one click opens nothing");
+        click(&mut h, p);
+        let Some(Dialog::KeyChange { at: opened, key: filled, .. }) = &h.state().dialogs.open else { panic!("no Key Change dialog for {key}") };
+        assert_eq!((*opened, filled.to_string().as_str()), (at, key));
+        h.state_mut().dialogs.open = None;
+    }
+}
+
+/// The menu is for the key the button came up on, also when the pointer is over another one by the end of the frame.
+#[test]
+fn a_right_click_opens_the_menu_of_the_key_it_was_released_on() {
+    let (mut h, [first, second]) = harness_with_keys();
+    let (on, past) = (ruler_point(&h, 210.0), ruler_point(&h, 410.0));
+    let button = |pressed| egui::Event::PointerButton { pos: on, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+    h.hover_at(on);
+    h.run_steps(2);
+    h.event(button(true));
+    h.run_steps(1);
+    h.input_mut().events.extend([button(false), egui::Event::PointerMoved(past)]);
+    h.run_steps(3);
+    h.get_by_label("Delete").click();
+    h.run_steps(3);
+    assert_eq!(keys(&h), [(second, "D major".to_owned())], "the key at {first} goes");
+}
+
+/// The dialog's key and position belong to the session it was opened in.
+#[test]
+fn another_session_closes_the_key_change_dialog() {
+    let (mut h, [first, _]) = harness_with_keys();
+    let app = h.state_mut();
+    app.dialogs.open_key_change(&app.engine, first);
+    h.run_steps(2);
+    h.state_mut().run("session.new", json!({"replace": true})).unwrap();
+    h.run_steps(3);
+    assert!(!matches!(h.state().dialogs.open, Some(Dialog::KeyChange { .. })));
+}
+
+#[test]
+fn alt_click_deletes_a_key_change_but_not_the_key_the_session_starts_in() {
+    let (mut h, [_, second]) = harness_with_keys();
+    let (change, start) = (ruler_point(&h, 210.0), ruler_point(&h, 10.0));
+    click_with(&mut h, change, egui::Modifiers::ALT);
+    assert_eq!(keys(&h), [(second, "D major".to_owned())]);
+    h.run_steps(60);
+    let undo = h.state().engine.can_undo();
+    click_with(&mut h, start, egui::Modifiers::ALT);
+    assert_eq!((keys(&h).len(), h.state().engine.can_undo()), (1, undo));
+    key_control(&h, "C major");
+}
+
+#[test]
+fn the_keyboard_edits_moves_and_deletes_a_key_change() {
+    let (mut h, [first, second]) = harness_with_keys();
+    key_control(&h, "F# minor").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::KeyChange { at, .. }) if at == first), "Enter edits the key");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(key_control(&h, "F# minor").is_focused(), "closing the dialog gives the focus back");
+
+    let to = (first + second) / 2;
+    h.state_mut().run("edit.select", json!({"start": to})).unwrap();
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    h.run_steps(3);
+    h.get_by_label("Move to Insertion Point").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(keys(&h)[0], (to, "F# minor".to_owned()));
+    assert!(key_control(&h, "F# minor").is_focused(), "the focus goes with the moved change");
+
+    let clips = h.state().engine.session().all_clips().count();
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(keys(&h), [(second, "D major".to_owned())]);
+    assert_eq!(h.state().engine.session().all_clips().count(), clips, "Delete on a key leaves the clips alone");
+    assert!(key_control(&h, "D major").is_focused(), "the focus goes to the neighbour");
+}
+
+/// The key in force is on the ruler wherever the view is.
+#[test]
+fn the_key_in_force_shows_with_the_start_scrolled_away() {
+    let mut h = harness_with_ruler("key", &[]);
+    let far = sample_at(h.state().engine.session(), timeline(&h), ruler_point(&h, 300.0).x);
+    h.state_mut().run("view.scroll", json!({"to": far})).unwrap();
+    h.run_steps(5);
+    key_control(&h, "C major");
+    h.state_mut().run("event.add_key_change", json!({"at": 1000, "key": "F# minor"})).unwrap();
+    h.run_steps(5);
+    key_control(&h, "F# minor");
+    // Its name stands for a change out of sight, so dragging the name moves nothing.
+    let before = keys(&h);
+    let (from, to) = (ruler_point(&h, 10.0), ruler_point(&h, 200.0));
+    drag(&mut h, from, to);
+    assert_eq!(keys(&h), before);
+}
+
+/// Shift+Tab from the first key goes back to the session view, not to the bare ruler: Space plays there.
+#[test]
+fn tab_stops_only_at_the_keys_of_the_key_ruler() {
+    let (mut h, _) = harness_with_keys();
+    key_control(&h, "C major").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+    h.run_steps(3);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.state().engine.transport.playing);
+}
+
+/// A key change lands where the button came up, also when the pointer moved on in the same input. One that another
+/// change replaced while it was held stays.
+#[test]
+fn a_dragged_key_change_lands_at_the_release_and_only_if_it_is_still_there() {
+    for replaced in [false, true] {
+        let (mut h, [first, _]) = harness_with_keys();
+        let (from, to, past) = (ruler_point(&h, 210.0), ruler_point(&h, 310.0), ruler_point(&h, 380.0));
+        let at = |h: &Harness<SoundApp>, x: f32| sample_at(h.state().engine.session(), timeline(h), x);
+        let landed = first + at(&h, to.x) - at(&h, from.x);
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.step();
+        if replaced {
+            h.state_mut().run("event.key_change_edit", json!({"at": first, "key": "E major"})).unwrap();
+            h.step();
+        }
+        for event in [
+            egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerMoved(past),
+        ] {
+            h.event(event);
+        }
+        h.run_steps(5);
+        let expected = if replaced { (first, "E major".to_owned()) } else { (landed, "F# minor".to_owned()) };
+        assert_eq!(keys(&h)[0], expected);
+    }
+}
+
+/// Moving a change out of view by keyboard leaves the focus on a key that is still shown.
+#[test]
+fn moving_a_key_change_out_of_view_keeps_the_focus_on_the_ruler() {
+    let (mut h, _) = harness_with_keys();
+    key_control(&h, "F# minor").focus();
+    h.run_steps(2);
+    let far = sample_at(h.state().engine.session(), timeline(&h), timeline(&h).max.x) * 2;
+    h.state_mut().engine.session_mut().edit.selection = soundcraft_time::Range::new(far, far);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    h.run_steps(3);
+    h.get_by_label("Move to Insertion Point").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(keys(&h)[1], (far, "F# minor".to_owned()));
+    assert!(key_control(&h, "D major").is_focused());
+}
+
+/// A session file may list its key changes in any order.
+#[test]
+fn key_changes_out_of_order_are_shown_and_read_in_time_order() {
+    let (mut h, [first, second]) = harness_with_keys();
+    h.state_mut().engine.session_mut().key_signatures.reverse();
+    h.run_steps(5);
+    assert_eq!(super::key_at(h.state().engine.session(), second).to_string(), "D major");
+    assert_eq!(super::key_at(h.state().engine.session(), first).to_string(), "F# minor");
+    key_control(&h, "F# minor");
+    assert!(h.query_by(|n| n.label().is_some_and(|l| l.starts_with("C major starts at"))).is_some());
+}
+
+/// The dialog of a change that was moved away meanwhile does not add another.
+#[test]
+fn the_dialog_of_a_key_change_that_is_gone_adds_none() {
+    let (mut h, [first, second]) = harness_with_keys();
+    let app = h.state_mut();
+    app.dialogs.open_key_change(&app.engine, first);
+    h.run_steps(3);
+    let to = (first + second) / 2;
+    h.state_mut().run("event.key_change_edit", json!({"at": first, "to": to})).unwrap();
+    let before = keys(&h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(keys(&h), before);
+}
+
+/// Far from the start only the key in force shows. Deleting it by keyboard goes on with the key that takes its place, so
+/// a second Delete takes that one and not the selected clips.
+#[test]
+fn a_second_delete_far_from_the_start_takes_the_next_key_and_no_clips() {
+    let (mut h, [first, _]) = harness_with_keys();
+    let far = sample_at(h.state().engine.session(), timeline(&h), ruler_point(&h, 600.0).x);
+    h.state_mut().run("view.scroll", json!({"to": far})).unwrap();
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.run_steps(5);
+    let clips = h.state().engine.session().all_clips().count();
+    key_control(&h, "D major").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(keys(&h), [(first, "F# minor".to_owned())]);
+    let focused = key_control(&h, "F# minor").is_focused();
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    let left = h.state().engine.session().all_clips().count();
+    assert!(focused && left == clips && keys(&h).is_empty(), "focus on F# minor: {focused}; clips {clips} -> {left}; keys {:?}", keys(&h));
+}
+
+/// A session file can hold two changes at one place. Far from the start, deleting the one shown leaves the other there,
+/// with the focus, so a second Delete takes that one and not the selected clips.
+#[test]
+fn a_second_delete_where_a_file_holds_two_keys_takes_the_other_and_no_clips() {
+    let (mut h, [first, _]) = harness_with_keys();
+    h.state_mut().engine.session_mut().key_signatures = vec![(first, "F# minor".to_owned()), (first, "D major".to_owned())];
+    let far = sample_at(h.state().engine.session(), timeline(&h), ruler_point(&h, 600.0).x);
+    h.state_mut().run("view.scroll", json!({"to": far})).unwrap();
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.run_steps(5);
+    let clips = h.state().engine.session().all_clips().count();
+    key_control(&h, "D major").focus();
+    h.run_steps(2);
+    for left in [1, 0] {
+        h.key_press(egui::Key::Delete);
+        h.run_steps(3);
+        assert_eq!((keys(&h).len(), h.state().engine.session().all_clips().count()), (left, clips));
+    }
+}
+
+/// A focused key that goes away (here removed by a script) hands its focus to the nearest key in view, so the next
+/// Delete takes that key and not the selected clips.
+#[test]
+fn a_focused_key_that_goes_away_hands_its_focus_on() {
+    let (mut h, [first, second]) = harness_with_keys();
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.run_steps(3);
+    let clips = h.state().engine.session().all_clips().count();
+    key_control(&h, "D major").focus();
+    h.run_steps(3);
+    h.state_mut().run("event.key_change_remove", json!({"at": second})).unwrap();
+    h.run_steps(5);
+    assert!(key_control(&h, "F# minor").is_focused(), "the focus goes to the nearest key");
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().all_clips().count(), clips, "Delete leaves the clips alone");
+    assert!(keys(&h).iter().all(|(at, _)| *at != first), "it took the key that had the focus");
 }
 
 /// The empty session's hint is announced when it comes up, once, and again when the session is empty again.
