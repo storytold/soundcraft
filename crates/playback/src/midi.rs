@@ -782,23 +782,22 @@ impl MidiInputs {
     /// Stops listening to the ports switched off, and to all of them while `reconnecting`. The
     /// connections are closed by the next scan, which may have to wait for the system's MIDI.
     fn shut_off(&mut self) {
-        // The ports past the last index share its bit, so one of those is heard until it is closed.
+        // The ports past the last index share its bit, so one of those is heard (and reported open) until it is closed.
         // One without an index has never been connected: the indices are few, and not for devices that aren't there.
         let off = |name: &String| self.feed.ports().index(name).filter(|p| lost_bit(*p) < 63).map_or(0, midi_port_bit);
         let shut = if self.reconnecting { u64::MAX } else { self.disabled.iter().map(off).fold(0, |all, bit| all | bit) };
         self.feed.shut_off(shut);
         for p in &mut self.ports {
             p.enabled = !self.disabled.contains(&p.name);
-            // Without an index of its own it can't be shut off, but what it holds has no release coming either.
             let port = self.feed.ports().index(&p.name).unwrap_or(u8::MAX);
-            let heard = self.feed.heard.load(Ordering::Acquire) & midi_port_bit(port) != 0;
-            if p.open && !p.enabled && lost_bit(port) == 63 && heard {
-                self.feed.port_lost(port);
-            }
+            // Without an index of its own it can't be shut off: its connection delivers until the scan closes it, so
+            // it stays open until then. No loss is marked before that (it would cut the notes of every device, and
+            // of this one if it is switched on again); the close marks it, as for any connection.
+            let shared = lost_bit(port) == 63;
             // Switched on again before its connection was closed, it is heard as before.
             // The service may have begun closing it since the scan `live` is from.
             let closed = self.feed.closed.load(Ordering::Acquire) & midi_port_bit(port) != 0;
-            p.open = p.enabled && !self.reconnecting && !closed && self.live.contains(&p.name);
+            p.open = (p.enabled || shared) && !self.reconnecting && !closed && self.live.contains(&p.name);
         }
     }
 
@@ -1568,6 +1567,31 @@ mod tests {
         assert_ne!(feed.take_lost() & midi_port_bit(keys), 0);
         m.rescan();
         assert_eq!(feed.take_lost(), 0, "once");
+    }
+
+    /// A port without an index of its own can't be shut off before its connection is closed: it stays open until then,
+    /// and switching it off marks no loss, which would cut the notes of every device.
+    #[test]
+    fn a_port_without_an_index_is_open_and_no_loss_until_it_is_closed() {
+        let mut m = MidiInputs::with_port_names(Vec::new(), Vec::new());
+        for n in 0..soundcraft_mix::MAX_MIDI_PORTS {
+            m.feed().ports().assign(&format!("Slot {n}"));
+        }
+        assert!(m.feed().ports().index("Late").is_none());
+        m.ports = vec![MidiPort { name: "Late".to_string(), enabled: true, open: true }];
+        m.live = vec!["Late".to_string()];
+        m.feed().receive(u8::MAX, &[0x90, 60, 100]);
+        m.feed().take_lost();
+        m.disabled.push("Late".to_string());
+        m.shut_off();
+        assert_eq!(m.feed().take_lost(), 0, "nothing is lost until the connection is closed");
+        assert!(!m.ports()[0].enabled && m.ports()[0].open, "it still delivers");
+        m.feed().receive(u8::MAX, &[0x90, 61, 100]);
+        assert_eq!(m.feed().activity().0, 2, "and is heard");
+        m.disabled.clear();
+        m.shut_off();
+        assert_eq!(m.feed().take_lost(), 0);
+        assert!(m.ports()[0].enabled && m.ports()[0].open);
     }
 
     /// Switched on again while its connection is being closed, a port doesn't count as open: that connection sends nothing
