@@ -494,6 +494,30 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Say that a Merge Markers left copied track markers out, on the status line and to screen
+    /// readers, and take that warning back when a later paste skips none. It is its own function so
+    /// the command dispatcher stays within its complexity budget.
+    fn report_merge_marker_skips(&mut self, v: &Value) {
+        let skipped = v["skipped"].as_u64().unwrap_or(0);
+        if skipped > 0 {
+            let warning = if skipped == 1 {
+                crate::localized_format!("1 copied track marker was skipped: its track is gone")
+            } else {
+                crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
+            };
+            self.ui.status = warning.clone();
+            self.ui.announcement = warning.clone();
+            self.ui.announcements += 1;
+            self.ui.merge_markers_warning = warning;
+        } else {
+            // A later paste that skips nothing takes back its own warning, not another message.
+            if self.ui.status == self.ui.merge_markers_warning {
+                self.ui.status.clear();
+            }
+            self.ui.merge_markers_warning.clear();
+        }
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -639,24 +663,7 @@ impl SoundApp {
                     }
                 }
                 if id == "edit.paste_merge_markers" {
-                    let skipped = v["skipped"].as_u64().unwrap_or(0);
-                    if skipped > 0 {
-                        let warning = if skipped == 1 {
-                            crate::localized_format!("1 copied track marker was skipped: its track is gone")
-                        } else {
-                            crate::localized_format!("{n} copied track markers were skipped: their tracks are gone", n = skipped)
-                        };
-                        self.ui.status = warning.clone();
-                        self.ui.announcement = warning.clone();
-                        self.ui.announcements += 1;
-                        self.ui.merge_markers_warning = warning;
-                    } else {
-                        // A later paste that skips nothing takes back its own warning, not another message.
-                        if self.ui.status == self.ui.merge_markers_warning {
-                            self.ui.status.clear();
-                        }
-                        self.ui.merge_markers_warning.clear();
-                    }
+                    self.report_merge_marker_skips(&v);
                 }
                 midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
