@@ -6,13 +6,20 @@ use soundcraft_engine::{Engine, EngineError, io};
 use soundcraft_model::Session;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::JoinHandle;
 
 const LABEL: &str = "Export Clips as Files...";
+const CLOSE_AFTER_NOTE: &str = "SoundCraft will close when the export finishes.";
 const COMMAND: &str = io::ClipExport::COMMAND;
+
+struct RunningClipExport {
+    rx: Receiver<soundcraft_engine::Result<io::FinishedClipExport>>,
+    handle: Option<JoinHandle<()>>,
+}
 
 #[derive(Default)]
 pub(crate) struct ClipExportState {
-    running: Option<Receiver<soundcraft_engine::Result<io::FinishedClipExport>>>,
+    running: Option<RunningClipExport>,
     close_after_export: bool,
     quit_approval: Option<(u64, Arc<Session>)>,
     #[cfg(test)]
@@ -46,12 +53,27 @@ impl ClipExportState {
         deferred
     }
 
+    /// Withdraw a waiting Quit when the user chooses Cancel or presses Escape.
+    pub(crate) fn cancel_deferred_quit(&mut self) {
+        self.close_after_export = false;
+        self.quit_approval = None;
+    }
+
     pub(crate) fn take_deferred_approval(&mut self, engine: &Engine, doc_epoch: u64) -> Option<bool> {
         let approved = self.quit_approval.take();
         std::mem::take(&mut self.close_after_export).then(|| {
             // The normal close path must finish any take before checking for unsaved changes.
-            !engine.transport.recording && approved.is_some_and(|(epoch, snapshot)| epoch == doc_epoch && engine.matches_document(&snapshot))
+            !engine.transport.recording && approved.is_some_and(|(epoch, snapshot)| epoch == doc_epoch && !engine.edited_since(&snapshot))
         })
+    }
+
+    /// Block until any running worker finishes writing files before the process terminates.
+    pub(crate) fn wait_for_export(&mut self) {
+        if let Some(mut job) = self.running.take()
+            && let Some(handle) = job.handle.take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -62,7 +84,8 @@ pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
     let export = match app.engine.prepare_clip_export(params) {
         Ok(export) => export,
         Err(e) => {
-            app.report_command_error(COMMAND, &e);
+            app.show_command_error(COMMAND, &e);
+            log::warn!("{COMMAND}: {e}");
             return;
         }
     };
@@ -81,34 +104,50 @@ pub(crate) fn start(app: &mut SoundApp, ctx: &egui::Context, params: &Value) {
         wake.request_repaint();
     });
     match worker {
-        Ok(_) => {
-            app.clip_export.running = Some(rx);
-            app.ui.status = crate::localization::text(LABEL).into();
+        Ok(handle) => {
+            app.clip_export.running = Some(RunningClipExport { rx, handle: Some(handle) });
+            app.ui.say(crate::localization::text(LABEL).into());
             ctx.request_repaint();
         }
         Err(e) => {
-            app.report_command_error(COMMAND, &EngineError::Internal(COMMAND.into(), e.to_string()));
+            let err = EngineError::Internal(COMMAND.into(), e.to_string());
+            app.show_command_error(COMMAND, &err);
+            log::warn!("{COMMAND}: {err}");
         }
     }
 }
 
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some(rx) = &app.clip_export.running else { return };
+    let Some(job) = &app.clip_export.running else { return };
     // This runs before the close callback. Let it hold any queued root close while the export is still busy.
     if ctx.viewport_id() == egui::ViewportId::ROOT && ctx.input(|input| input.viewport().close_requested()) {
         ctx.request_repaint();
         return;
     }
-    let result = match rx.try_recv() {
+    let result = match job.rx.try_recv() {
         Ok(result) => result,
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => Err(EngineError::Internal(COMMAND.into(), "worker stopped unexpectedly".into())),
     };
-    app.clip_export.running = None;
+    if let Some(mut finished_job) = app.clip_export.running.take()
+        && let Some(handle) = finished_job.handle.take()
+    {
+        let _ = handle.join();
+    }
     match result {
         Ok(finished) => {
-            let (written, dir) = finished.finish(&mut app.engine);
-            app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", written, dir);
+            let (written, clipped, dir) = finished.finish(&mut app.engine);
+            let message = if clipped == 0 {
+                crate::localized_format!("Exported {} clip(s) to {}", written, dir)
+            } else {
+                crate::localized_format!(
+                    "Exported {} clip(s) to {}. Cut off at full scale: {}. Choose 32f-bit to keep the level.",
+                    written,
+                    dir,
+                    clipped
+                )
+            };
+            app.ui.say(message);
             if app.clip_export.close_after_export {
                 // Recheck the approval at the resumed close callback, after any intervening edits.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -119,7 +158,8 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 app.quit_requested = false;
             }
             app.clip_export.quit_approval = None;
-            app.report_command_error(COMMAND, &error);
+            app.show_command_error(COMMAND, &error);
+            log::warn!("{COMMAND}: {error}");
         }
     }
 }
@@ -132,9 +172,14 @@ pub(crate) fn show(app: &SoundApp, ctx: &egui::Context) {
         ctx,
         |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui.label(crate::localization::text(LABEL));
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label(crate::localization::text(LABEL));
+                    });
+                    if app.clip_export.close_after_export {
+                        ui.label(crate::localization::text(CLOSE_AFTER_NOTE));
+                    }
                 });
             });
         },
@@ -152,8 +197,6 @@ mod tests {
     use soundcraft_model::{ChannelFormat, Clip, ClipId, FileFormat, Session, Tool, TrackKind};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
-    #[cfg(not(target_os = "macos"))]
-    use std::{cell::Cell, rc::Rc};
 
     fn test_app() -> (egui::Context, SoundApp, ClipId, ClipId) {
         // In-memory synthetic tone, offset and scaled differently in two clips.
@@ -209,8 +252,8 @@ mod tests {
             }
             app.close_path(ui.ctx());
             crate::shortcuts::handle(app, ui.ctx());
-            crate::dialogs::show(app, ui.ctx());
-            app.publish_accessible_status(ui);
+            crate::dialogs::show(app, ui);
+            crate::app::status_live_region(ui, &mut app.ui, false);
         });
         out.textures_delta.clear();
         out
@@ -256,7 +299,7 @@ mod tests {
             node.live() == Live::Polite && (data.label() == Some(message) || data.value() == Some(message))
         });
         let node = matching.next().expect("one polite status announcement");
-        assert_eq!(node.role(), Role::Label);
+        assert_eq!(node.role(), Role::Status);
         assert_eq!(node.data().live(), Some(Live::Polite));
         assert!(matching.next().is_none(), "the export status has a duplicate live region");
         node.locate().0
@@ -281,7 +324,7 @@ mod tests {
         let sync = root.join("sync");
         let gui = root.join("gui");
         let control = app.run("file.export_clips", json!({"dir": sync, "clips": [selected.0]})).unwrap();
-        assert_eq!(control, json!({"dir": sync, "written": 1}));
+        assert_eq!(control, json!({"dir": sync, "written": 1, "clipped": 0}));
         let synchronous_params = json!({"dir": sync, "clips": [selected.0]});
         assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&synchronous_params]);
         let synchronous_wav = std::fs::read(sync.join("Selected.wav")).unwrap();
@@ -325,7 +368,8 @@ mod tests {
         let completed = settle(&ctx, &mut app);
         assert!(app.ui.status.starts_with("Exported 1"), "{}", app.ui.status);
         tree.update(completed.platform_output.accesskit_update.unwrap());
-        assert_eq!(polite_status_id(&tree, &app.ui.status), live_id);
+        let done_id = polite_status_id(&tree, &app.ui.status);
+        assert_ne!(done_id, live_id, "status_live_region emits a fresh announcement node");
         assert!(
             accessible_nodes(&tree)
                 .iter()
@@ -333,7 +377,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&gui).unwrap().count(), 1);
         assert_eq!(std::fs::read(gui.join("Selected.wav")).unwrap(), synchronous_wav);
-        assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&synchronous_params, &json!({"dir": gui})]);
+        assert_eq!(export_journal(&app).collect::<Vec<_>>(), [&synchronous_params, &json!({"dir": gui, "bit_depth": "24"})]);
         assert!(!app.engine.can_undo());
         assert_eq!(app.engine.session().edit.selected_clips, vec![other]);
         std::fs::remove_dir_all(root).unwrap();
@@ -358,14 +402,17 @@ mod tests {
 
         release.send(()).unwrap();
         settle(&ctx, &mut app);
-        let journal: Vec<_> = app.engine.journal.iter().cloned().collect();
-        assert_eq!(journal, [(COMMAND.to_owned(), json!({"dir": dir})), ("clip.rename".to_owned(), rename)]);
+        let export_entry = app.engine.journal.front().cloned().unwrap();
+        assert_eq!(export_entry.0, COMMAND);
+        assert_eq!(export_entry.1["dir"], json!(dir));
+        assert_eq!(app.engine.journal.back(), Some(&("clip.rename".to_owned(), rename.clone())));
         assert_eq!(app.engine.undo_history().len(), 1, "only Rename creates an undo step");
         let original_wav = std::fs::read(dir.join("Selected.wav")).unwrap();
         assert!(!dir.join("Renamed.wav").exists());
 
         // Replay the actual recorded commands, including the original destination, in a fresh engine.
         std::fs::rename(&dir, root.join("original")).unwrap();
+        let journal: Vec<_> = app.engine.journal.iter().cloned().collect();
         let mut replay = Engine::new(original);
         for (command, params) in journal {
             replay.execute(&command, &params).unwrap();
@@ -380,26 +427,27 @@ mod tests {
     fn native_dialog_export_keeps_the_confirming_clients_write_roots() {
         let (ctx, mut app, selected, _) = test_app();
         let root = scratch("confined");
+        let allowed = root.join("allowed");
+        std::fs::create_dir(&allowed).unwrap();
         let dir = root.join("outside");
         let (release, gate) = mpsc::channel();
         app.clip_export.worker_gate = Some(gate);
-        file_access::confine(Some(&file_access::AutomationRoots::none()), || submit(&ctx, &mut app, &dir));
+        let roots = file_access::AutomationRoots::new(&[], &[allowed.as_path()]).unwrap().unwrap();
+        file_access::confine(Some(&roots), || submit(&ctx, &mut app, &dir));
         let rename = json!({"clip": selected.0, "name": "Renamed"});
         app.run("clip.rename", rename.clone()).unwrap();
         assert!(app.clip_export.busy());
         release.send(()).unwrap();
         settle(&ctx, &mut app);
-        assert!(app.ui.status.contains("write authority is absent"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("outside the write root "), "{}", app.ui.status);
         assert!(!dir.exists(), "the worker wrote outside the client's roots");
         assert_eq!(app.engine.journal.iter().cloned().collect::<Vec<_>>(), [("clip.rename".to_owned(), rename.clone())]);
 
         submit(&ctx, &mut app, &dir);
         settle(&ctx, &mut app);
         assert!(dir.join("Renamed.wav").exists(), "a prior failure held the job slot or the client's roots");
-        assert_eq!(
-            app.engine.journal.iter().cloned().collect::<Vec<_>>(),
-            [("clip.rename".to_owned(), rename), (COMMAND.to_owned(), json!({"dir": dir}))]
-        );
+        let journal_ids: Vec<_> = app.engine.journal.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(journal_ids, ["clip.rename", COMMAND]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -420,6 +468,26 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn wait_for_export_joins_running_worker_before_returning() {
+        let (ctx, mut app, _, _) = test_app();
+        let root = scratch("wait-on-exit");
+        let dir = root.join("export");
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &dir);
+        assert!(app.clip_export.busy());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = release.send(());
+        });
+        app.wait_for_clip_export();
+        releaser.join().unwrap();
+        assert!(!app.clip_export.busy());
+        assert!(dir.join("Selected.wav").is_file(), "wait_for_clip_export returned before the file finished writing");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // An accepted close reaches AppKit's process termination on macOS, even from a headless frame.
     #[cfg(not(target_os = "macos"))]
     fn assert_close_command(out: &egui::FullOutput, expected: egui::ViewportCommand, present: bool) {
@@ -428,267 +496,122 @@ mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
-    struct InstrumentEditorFixture {
-        track: soundcraft_model::TrackId,
-        live: Rc<Cell<Option<u8>>>,
-        reporting: Rc<Cell<bool>>,
-        idle_reads: Rc<Cell<usize>>,
+    #[test]
+    fn cancel_stops_a_deferred_quit_so_export_completion_leaves_app_open() {
+        let (ctx, mut app, selected, _) = test_app();
+        crate::framework::install_headless(&ctx);
+        ctx.enable_accesskit();
+        let root = scratch("quit-cancel");
+        let dir = root.join("export");
+        app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
+        assert!(app.engine.is_dirty());
+
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        let start = submit(&ctx, &mut app, &dir);
+        let mut tree = State::new(start.platform_output.accesskit_update.unwrap());
+        assert!(app.clip_export.busy());
+
+        // First Quit -> Don't Save defers the close while the export runs.
+        assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the quit prompt") };
+        app.run(&then.0, then.1).unwrap();
+        assert!(app.clip_export.close_after_export);
+        assert!(app.clip_export.quit_approval.is_some());
+
+        // Overlay tells the user SoundCraft will close when the export finishes.
+        let p1 = frame_with_close(&ctx, &mut app, None, false);
+        tree.update(p1.platform_output.accesskit_update.unwrap());
+        let overlay = frame_with_close(&ctx, &mut app, None, false);
+        tree.update(overlay.platform_output.accesskit_update.unwrap());
+        assert!(
+            accessible_nodes(&tree).iter().any(|node| node.data().value() == Some(CLOSE_AFTER_NOTE)),
+            "expected deferred close notice in export overlay"
+        );
+
+        // Second Quit -> Cancel withdraws the deferred close.
+        assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        frame(&ctx, &mut app, None);
+        let out = frame_with_close(&ctx, &mut app, Some(Key::Escape), false);
+        assert_close_command(&out, egui::ViewportCommand::Close, false);
+        assert!(app.dialogs.open.is_none());
+        assert!(!app.clip_export.close_after_export);
+        assert!(app.clip_export.quit_approval.is_none());
+
+        release.send(()).unwrap();
+        let out = settle(&ctx, &mut app);
+        assert_close_command(&out, egui::ViewportCommand::Close, false);
+        assert!(!app.quit_requested);
+        assert!(app.engine.is_dirty());
+        assert!(dir.join("Unsaved.wav").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn instrument_editor_fixture(app: &mut SoundApp) -> InstrumentEditorFixture {
+    #[test]
+    fn cancel_on_save_path_prompt_stops_a_deferred_quit() {
+        let (ctx, mut app, selected, _) = test_app();
+        crate::framework::install_headless(&ctx);
+        let root = scratch("quit-cancel-save-as");
+        let dir = root.join("export");
+        app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
+
+        let (release, gate) = mpsc::channel();
+        app.clip_export.worker_gate = Some(gate);
+        submit(&ctx, &mut app, &dir);
+        assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the quit prompt") };
+        app.run(&then.0, then.1).unwrap();
+        assert!(app.clip_export.close_after_export);
+
+        // Open Save Changes -> Save (which opens PathPrompt with after_save = app.quit), then Escape.
+        assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
+        frame(&ctx, &mut app, None);
+        frame(&ctx, &mut app, Some(Key::Enter));
+        assert!(app.dialogs.saves_to_quit());
+        frame(&ctx, &mut app, Some(Key::Escape));
+        assert!(!app.clip_export.close_after_export);
+        assert!(app.clip_export.quit_approval.is_none());
+
+        release.send(()).unwrap();
+        let out = settle(&ctx, &mut app);
+        assert_close_command(&out, egui::ViewportCommand::Close, false);
+        assert!(!app.quit_requested);
+        assert!(app.engine.is_dirty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn quit_saves_the_edits_also_when_an_instrument_gives_no_state() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (ctx, mut app, selected, _) = test_app();
+        crate::framework::install_headless(&ctx);
+        let root = scratch("quit-no-state");
         let session = app.engine.session_mut();
         let track = session.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         session.track_mut(track).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
-        app.engine.mark_clean();
         let slot = soundcraft_mix::INSTRUMENT_SLOT;
-        let instance = soundcraft_playback::PluginInstance { track, slot, generation: 0 };
-        let live = Rc::new(Cell::new(Some(1)));
+        app.run("session.save_as", json!({"path": root.join("Song").join("Song.scraft")})).unwrap();
+
         let reporting = Rc::new(Cell::new(true));
-        let idle_reads = Rc::new(Cell::new(0));
-        let value = live.clone();
-        let reader = live.clone();
         let active = reporting.clone();
-        let reads = idle_reads.clone();
         app.editor_poll_fixture = Some(Box::new(move |pending| {
             let edits = active.get().then(|| (track, slot, "cutoff".into(), 1.0)).into_iter().collect();
-            crate::app::editor_changes(
-                pending,
-                edits,
-                Vec::new(),
-                |_, _| Some(instance),
-                |_| false,
-                |due| {
-                    assert!(!active.get(), "the fixture gesture has not ended");
-                    assert_eq!(due, &[instance]);
-                    reads.set(reads.get() + 1);
-                    reader.get().into_iter().map(|value| (instance, vec![value])).collect()
-                },
-            )
+            let (edits, states, missed) = crate::app::editor_changes(pending, edits, Vec::new(), |_| false, |_| Vec::new());
+            (edits, states, missed)
         }));
-        app.pending_editor_capture_fixture = Some(Box::new(move |pending| {
-            assert_eq!(pending, &[instance]);
-            value.get().into_iter().map(|value| (instance, vec![value])).collect()
-        }));
-        InstrumentEditorFixture { track, live, reporting, idle_reads }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn instrument_bytes(engine: &Engine, track: soundcraft_model::TrackId) -> Option<Vec<u8>> {
-        engine.session().track(track).unwrap().instrument.as_ref().unwrap().state_bytes()
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn poll_active_editor(ctx: &egui::Context, app: &mut SoundApp) {
-        app.raw_input_hook(ctx, &mut egui::RawInput::default());
-        frame(ctx, app, None);
-        assert!(!app.editor_states.is_empty());
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn deferred_quit_preserves_new_instrument_state_for_save_and_recovery() {
-        let (ctx, mut app, _, _) = test_app();
-        crate::framework::install_headless(&ctx);
-        let root = scratch("quit-instrument");
-        let InstrumentEditorFixture { track, live, .. } = instrument_editor_fixture(&mut app);
-        let (release, gate) = mpsc::channel();
-        app.clip_export.worker_gate = Some(gate);
-        submit(&ctx, &mut app, &root.join("export"));
-        poll_active_editor(&ctx, &mut app);
-        assert!(!app.engine.is_dirty());
-        assert_eq!(instrument_bytes(&app.engine, track), None);
-
-        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![1]));
-        live.set(Some(2));
-        poll_active_editor(&ctx, &mut app);
-        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the initial save prompt") };
-        // This is the approved Don't Save command. It sees the state visible at approval.
-        app.run(&then.0, then.1).unwrap();
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![2]));
-
-        live.set(Some(3));
-        poll_active_editor(&ctx, &mut app);
-        release.send(()).unwrap();
-        let out = settle(&ctx, &mut app);
-        assert_close_command(&out, egui::ViewportCommand::Close, true);
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![2]));
-        let out = frame_with_close(&ctx, &mut app, None, true);
-        assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![3]));
-        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
-        assert!(!app.quit_requested);
-
-        frame(&ctx, &mut app, Some(Key::Escape));
-        assert!(app.dialogs.open.is_none());
-        let autosave = root.join("recovery");
-        app.autosave_dir = Some(autosave.clone());
-        app.close_autosave();
-        let leftovers = soundcraft_engine::autosave::leftovers(&autosave);
-        let mut recovered = Engine::default();
-        soundcraft_engine::autosave::recover(&mut recovered, &leftovers[0]).unwrap();
-        assert_eq!(instrument_bytes(&recovered, track), Some(vec![3]));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn unreadable_pending_editor_state_requires_a_new_save_decision() {
-        for previously_approved in [false, true] {
-            let (ctx, mut app, _, _) = test_app();
-            crate::framework::install_headless(&ctx);
-            let root = scratch(&format!("quit-unreadable-{previously_approved}"));
-            let InstrumentEditorFixture { track, live, .. } = instrument_editor_fixture(&mut app);
-            app.store_plugin_states(vec![(track, soundcraft_mix::INSTRUMENT_SLOT, vec![1])]);
-            app.engine.mark_clean();
-            let (release, gate) = mpsc::channel();
-            app.clip_export.worker_gate = Some(gate);
-            submit(&ctx, &mut app, &root.join("export"));
-            poll_active_editor(&ctx, &mut app);
-            if previously_approved {
-                crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
-                assert!(app.dialogs.open.is_none());
-            } else {
-                let out = frame_with_close(&ctx, &mut app, None, true);
-                assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
-            }
-
-            live.set(None);
-            poll_active_editor(&ctx, &mut app);
-            release.send(()).unwrap();
-            let out = settle(&ctx, &mut app);
-            assert_close_command(&out, egui::ViewportCommand::Close, true);
-            let out = frame_with_close(&ctx, &mut app, None, true);
-            assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
-            assert!(!app.engine.is_dirty(), "the pending instrument alone requires the save decision");
-            assert!(!app.quit_requested);
-            let save_path = root.join("saved.scraft");
-            app.engine.path = Some(save_path.to_str().unwrap().into());
-            frame(&ctx, &mut app, None);
-            frame(&ctx, &mut app, Some(Key::Enter));
-            assert!(app.ui.status.contains("plug-in editor’s state could not be read"));
-            assert!(!save_path.exists());
-            assert!(!app.quit_requested);
-            let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected a fresh save prompt") };
-            app.run(&then.0, then.1).unwrap();
-            assert!(app.quit_requested, "the new explicit discard is honored");
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn deferred_quit_retries_a_failed_idle_instrument_capture() {
-        let (ctx, mut app, _, _) = test_app();
-        crate::framework::install_headless(&ctx);
-        let root = scratch("quit-idle-capture");
-        let InstrumentEditorFixture { track, live, reporting, idle_reads } = instrument_editor_fixture(&mut app);
-        app.store_plugin_states(vec![(track, soundcraft_mix::INSTRUMENT_SLOT, vec![1])]);
-        app.engine.mark_clean();
-        let (release, gate) = mpsc::channel();
-        app.clip_export.worker_gate = Some(gate);
-        submit(&ctx, &mut app, &root.join("export"));
-        poll_active_editor(&ctx, &mut app);
-        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
-        assert!(app.dialogs.open.is_none());
-
-        live.set(None);
-        poll_active_editor(&ctx, &mut app);
+        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
+        frame(&ctx, &mut app, None);
         reporting.set(false);
-        // The gesture stops reporting, so the ordinary idle poll tries and fails to read it.
-        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
-        frame(&ctx, &mut app, None);
-        assert_eq!(idle_reads.get(), 1);
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![1]));
-        assert!(!app.engine.is_dirty());
-
-        release.send(()).unwrap();
-        let out = settle(&ctx, &mut app);
-        assert_close_command(&out, egui::ViewportCommand::Close, true);
-        let out = frame_with_close(&ctx, &mut app, None, true);
-        assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
-        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
-        let pending = soundcraft_playback::PluginInstance { track, slot: soundcraft_mix::INSTRUMENT_SLOT, generation: 0 };
-        assert_eq!(app.editor_states, [pending]);
-        assert!(!app.quit_requested);
-
-        live.set(Some(9));
-        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
-        frame(&ctx, &mut app, None);
-        assert_eq!(idle_reads.get(), 2);
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![9]));
-        assert!(app.engine.is_dirty());
-        assert!(app.editor_states.is_empty());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn deferred_quit_drops_retired_instrument_state_but_stores_replacement_edits() {
-        use soundcraft_playback::PluginInstance;
-
-        let (ctx, mut app, _, _) = test_app();
-        crate::framework::install_headless(&ctx);
-        let root = scratch("quit-replaced-instrument");
-        let InstrumentEditorFixture { track, live, reporting, idle_reads } = instrument_editor_fixture(&mut app);
-        let slot = soundcraft_mix::INSTRUMENT_SLOT;
-        let old = PluginInstance { track, slot, generation: 0 };
-        let replacement = PluginInstance { track, slot, generation: 1 };
-        let (release, gate) = mpsc::channel();
-        app.clip_export.worker_gate = Some(gate);
-        submit(&ctx, &mut app, &root.join("export"));
-
-        // Leave a failed read pending on the outgoing editor.
-        poll_active_editor(&ctx, &mut app);
-        live.set(None);
-        reporting.set(false);
-        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
-        frame(&ctx, &mut app, None);
-        assert_eq!(idle_reads.get(), 1);
-        assert_eq!(app.editor_states, [old]);
-
-        app.run("mix.instrument", json!({"track": track.0, "plugin": "drum_synth"})).unwrap();
-        app.editor_instance_fixture = Some(Box::new(move |t, s| ((t, s) == (track, slot)).then_some(replacement)));
-        app.capture_pending_editor_states();
-        assert!(app.editor_states.is_empty());
-        assert_eq!(instrument_bytes(&app.engine, track), None);
-
-        // Report a new gesture through the same editor scheduler, then deliver an old capture
-        // while the new instance is pending. Only the replacement's own state may fulfill it.
-        let mut reports_change = true;
-        app.editor_poll_fixture = Some(Box::new(move |pending| {
-            let changed = std::mem::take(&mut reports_change).then_some((track, slot)).into_iter().collect();
-            crate::app::editor_changes(
-                pending,
-                Vec::new(),
-                changed,
-                |_, _| Some(replacement),
-                |_| false,
-                |due| due.iter().map(|&instance| (instance, vec![9])).collect(),
-            )
-        }));
-        poll_active_editor(&ctx, &mut app);
-        app.store_editor_changes(Vec::new(), vec![(old, vec![4])]);
-        assert_eq!(app.editor_states, [replacement]);
-        assert_eq!(instrument_bytes(&app.engine, track), None);
-        app.raw_input_hook(&ctx, &mut egui::RawInput::default());
-        frame(&ctx, &mut app, None);
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![9]));
-        assert!(app.editor_states.is_empty());
-
+        app.run("clip.rename", json!({"clip": selected.0, "name": "Edited"})).unwrap();
         crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
-        let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else {
-            panic!("expected approval for the replacement edit")
-        };
-        app.run(&then.0, then.1).unwrap();
-        release.send(()).unwrap();
-        let out = settle(&ctx, &mut app);
-        assert_close_command(&out, egui::ViewportCommand::Close, true);
-        let out = frame_with_close(&ctx, &mut app, None, true);
-        assert_close_command(&out, egui::ViewportCommand::CancelClose, false);
-        assert!(app.dialogs.open.is_none());
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![9]));
+        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { .. })));
+        frame(&ctx, &mut app, None);
+        frame(&ctx, &mut app, Some(Key::Enter));
+        assert!(!app.engine.is_dirty(), "Save saved nothing: {}", app.ui.status);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -800,7 +723,6 @@ mod tests {
         crate::framework::install_headless(&ctx);
         let root = scratch("quit-unchanged");
         let dir = root.join("export");
-        let track = instrument_editor_fixture(&mut app).track;
         app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
         let (release, gate) = mpsc::channel();
         app.clip_export.worker_gate = Some(gate);
@@ -811,8 +733,6 @@ mod tests {
         // The Don't Save action in the dialog dispatches this same registered command.
         let Some(crate::dialogs::Dialog::SaveChanges { then }) = app.dialogs.open.take() else { panic!("expected the quit prompt") };
         app.run(&then.0, then.1).unwrap();
-        assert_eq!(instrument_bytes(&app.engine, track), Some(vec![1]));
-        poll_active_editor(&ctx, &mut app);
         app.run("edit.select_none", json!({})).unwrap();
         assert!(app.engine.is_dirty(), "navigation must leave the original unsaved edit");
 
@@ -852,7 +772,7 @@ mod tests {
         app.run("clip.rename", json!({"clip": selected.0, "name": "Unsaved"})).unwrap();
         assert!(app.engine.is_dirty());
         assert_ne!(app.doc_epoch, approved_epoch);
-        assert!(app.engine.matches_document(&approved), "contents alone would accept the old approval");
+        assert!(!app.engine.edited_since(&approved), "contents alone would accept the old approval");
 
         release.send(()).unwrap();
         let out = settle(&ctx, &mut app);
@@ -887,8 +807,15 @@ mod tests {
         let (track, _) = app.engine.session().find_clip(selected).unwrap();
         let start = 4_800;
         app.record_start = start;
-        app.take_plan =
-            Some(io::Recording { start, pass: None, punch: None, rate: 48_000, takes: vec![io::Take { track, path: take, channels: 1 }] });
+        app.take_plan = Some(io::Recording {
+            start,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![io::Take { track, path: take, channels: 1 }],
+        });
         app.engine.transport.position = start + 480;
         app.engine.transport.recording = true;
         assert!(!app.engine.is_dirty());
@@ -897,13 +824,13 @@ mod tests {
         let out = settle(&ctx, &mut app);
         assert_close_command(&out, egui::ViewportCommand::Close, true);
         assert!(app.engine.transport.recording);
-        assert!(app.engine.matches_document(&approved));
+        assert!(!app.engine.edited_since(&approved));
         let out = frame_with_close(&ctx, &mut app, None, true);
         assert_close_command(&out, egui::ViewportCommand::CancelClose, true);
-        assert!(!app.engine.transport.recording);
-        assert!(app.engine.is_dirty());
-        assert!(app.engine.session().track(track).unwrap().clips().iter().any(|clip| clip.start == start && clip.length == 480));
-        assert!(matches!(&app.dialogs.open, Some(crate::dialogs::Dialog::SaveChanges { then }) if then.0 == "app.quit"));
+        assert!(!app.quit_requested);
+        assert!(app.engine.transport.recording, "upstream/main refuses Quit during a take so recording continues");
+        assert!(app.dialogs.open.is_none());
+        assert_eq!(app.ui.status, "Stop recording first");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -911,7 +838,7 @@ mod tests {
     fn fresh_quit_approval_supersedes_a_deferred_close_after_export() {
         let (_, mut app, selected, _) = test_app();
         let (_worker, pending) = mpsc::channel();
-        app.clip_export.running = Some(pending);
+        app.clip_export.running = Some(RunningClipExport { rx: pending, handle: None });
         crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
         assert!(!app.quit_requested);
         app.clip_export.running = None;

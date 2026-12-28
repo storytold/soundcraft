@@ -31,7 +31,9 @@ English source name the menu draws through the catalog.
   translation keeps the same placeholders (a test enforces that).
 - `localization::error_text(message)` matches an engine error against the catalog's error templates
   and carries the embedded values over, so a low-level library error stays in English rather than
-  turning into a half-translated sentence.
+  turning into a half-translated sentence. Only a wrapped message (`{why}`) is translated too and
+  only a fraction (`{ratio}`, `{secs}`) takes the language's decimal separator; names and paths stay
+  as written.
 - A catalog module exposes `pub(super) fn translate(source: &str) -> Option<&'static str>` and, if
   it translates engine errors, `pub(super) const ERROR_TEMPLATES`.
 
