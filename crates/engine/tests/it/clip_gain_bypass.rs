@@ -289,6 +289,26 @@ fn a_muted_clips_gain_on_the_volume_leaves_a_bypassed_clip_under_it_alone() {
 }
 
 #[test]
+fn a_clip_without_gain_over_a_bypassed_one_does_not_stop_the_conversion() {
+    for (command, params) in
+        [("automation.clip_gain_to_volume", json!({"start": 0, "end": 96_000})), ("edit.automation_coalesce_clip_gain_to_volume", json!({}))]
+    {
+        let (mut e, track, bypassed) = quiet();
+        let ClipContent::Audio { source, .. } = e.session().find_clip(bypassed).unwrap().1.content else { unreachable!() };
+        bypass(&mut e, bypassed);
+        let over = e.session_mut().new_clip_id();
+        let mut clip = Clip::audio(over, "Over", source, 0, 0, 48_000);
+        clip.start = 24_000;
+        e.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        let mut params = params;
+        params["tracks"] = json!([track]);
+        e.execute(command, &params).unwrap_or_else(|err| panic!("{command}: nothing would move: {err:?}"));
+        let lane = e.session().track(track).unwrap().lane(&AutoParam::Volume);
+        assert!(lane.is_none_or(|l| l.points.iter().all(|p| p.value == 0.0)), "{command}: the level stays");
+    }
+}
+
+#[test]
 fn a_volume_with_nothing_to_move_leaves_the_bypassed_gain() {
     for command in ["automation.volume_to_clip_gain", "edit.automation_coalesce_volume_to_clip_gain"] {
         for end in [10_000, 48_000] {
