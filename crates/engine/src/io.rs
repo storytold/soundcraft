@@ -1736,7 +1736,8 @@ mod bounce_publication_tests {
     }
 
     /// A copy kept for the very file under the name still guards it, as one an older version makes while it writes the
-    /// file just put there. One kept for another file is removed.
+    /// file just put there. One kept for another file is removed, but not while a save holds the file under the name:
+    /// that save may be putting its own copy there.
     #[test]
     fn only_a_copy_kept_for_another_file_is_discarded() {
         use std::os::unix::fs::MetadataExt as _;
@@ -1749,6 +1750,11 @@ mod bounce_publication_tests {
             discard_saving_copy(&path).unwrap();
             assert_eq!(saving_backup(&path).exists(), kept);
         }
+        let save = std::fs::File::open(&path).unwrap();
+        save.try_lock().unwrap();
+        std::fs::write(saving_backup(&path), encode_saving_copy(now.dev(), now.ino().wrapping_add(1), b"old", b"new")).unwrap();
+        discard_saving_copy(&path).unwrap();
+        assert!(saving_backup(&path).exists());
     }
 
     /// An export that writes other files first learns beforehand what the in-place writer refuses:
@@ -3850,9 +3856,11 @@ fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&Held>
 ///
 /// The copy sets the mode first and the list last. So all goes by way of a file without a name, which
 /// is made private in between: `file` stays private until it has the whole list, and the caller gives
-/// it the mode after that. The copy also hands on the group, so that file is made in `old`'s folder,
-/// where it starts with the group a new file there gets; made elsewhere, it would give `file` the group
-/// of that other folder. Its name is removed before anything is copied to it, or nothing is.
+/// it the mode after that. The copy also hands on the group, so on APFS and Mac OS Extended that file is
+/// made in `old`'s folder, where it starts with the group a new file there gets. Elsewhere macOS may keep
+/// attributes in a second file it finds by the first one's name, as it does on FAT and exFAT, and that
+/// file has no name by then: it is made in the system's temporary folder, and gives `file` the group of
+/// that folder. Its name is removed before anything is copied to it, or nothing is.
 #[cfg(target_os = "macos")]
 fn take_on(file: &std::fs::File, old: &Path, held: &std::fs::Metadata) -> std::io::Result<()> {
     use rustix::fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr};
@@ -3876,8 +3884,14 @@ fn take_on(file: &std::fs::File, old: &Path, held: &std::fs::Metadata) -> std::i
         to.set_len(0)?;
         (&mut &*to).rewind()
     };
-    // Not `tempfile_in`, which says nothing when it can't remove the name.
-    let (nameless, name) = tempfile::NamedTempFile::new_in(folder)?.into_parts();
+    let volume = rustix::fs::fstatfs(&old)?.f_fstypename.map(|c| c.to_ne_bytes()[0]);
+    let scratch = if volume.starts_with(b"apfs\0") || volume.starts_with(b"hfs\0") {
+        tempfile::NamedTempFile::new_in(folder)?
+    } else {
+        tempfile::NamedTempFile::new()?
+    };
+    // Not `tempfile_in` or `tempfile`, which say nothing when they can't remove the name.
+    let (nameless, name) = scratch.into_parts();
     name.close()?;
     copy(&old, &nameless)?;
     nameless.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -3925,8 +3939,10 @@ fn access_rules(file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
 
 /// No safe call reads an access list on macOS. Changing it moves the file's time of last change,
 /// which stands for it here, so a change to anything else about the file counts too. A volume that
-/// keeps whole seconds (Mac OS Extended) doesn't show a change made in the second the file was opened
-/// in. On a network volume that time says nothing: the server may still move it for a file just written.
+/// keeps whole seconds (Mac OS Extended) gives two changes made in one second the same time, so where
+/// the file was last changed in the second that is now running, that second is waited out before the
+/// time is taken: a later change then moves it. On a network volume that time says nothing: the server
+/// may still move it for a file just written.
 #[cfg(target_os = "macos")]
 fn access_rules(file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
     use std::os::unix::fs::MetadataExt as _;
@@ -3934,7 +3950,12 @@ fn access_rules(file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
     if rustix::fs::statfs(file)?.f_flags & 0x1000 == 0 {
         return Ok(Vec::new());
     }
-    let now = std::fs::symlink_metadata(file)?;
+    let mut now = std::fs::symlink_metadata(file)?;
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    if now.ctime_nsec() == 0 && u64::try_from(now.ctime()) == Ok(clock.as_secs()) {
+        std::thread::sleep(std::time::Duration::from_secs(1) - std::time::Duration::from_nanos(clock.subsec_nanos().into()));
+        now = std::fs::symlink_metadata(file)?;
+    }
     Ok(vec![Some(format!("{}.{}", now.ctime(), now.ctime_nsec()).into_bytes())])
 }
 
@@ -4225,10 +4246,21 @@ pub fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
 }
 
 /// Removes a copy [`write_in_place`] left beside `file` once that file has been replaced by another
-/// or is gone, so the copy is never written over the new one.
+/// or is gone, so the copy is never written over the new one. `file` is locked meanwhile, as a save
+/// in place locks it, so no such save puts its own copy under the name between the look and the
+/// removal. The copy stays while another holds that lock, and where `file` can't be opened to take it.
 #[cfg(unix)]
 fn discard_saving_copy(file: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let _lock = match std::fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(file) {
+        Ok(target) => match target.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            // Where the file system has no locks, the copy is settled anyway, as a save goes ahead.
+            Ok(()) | Err(std::fs::TryLockError::Error(_)) => Some(FileLock { file: target }),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Ok(()),
+    };
     let backup = saving_backup(file);
     match std::fs::symlink_metadata(&backup) {
         Ok(m) if m.is_file() && m.nlink() <= 1 => {
