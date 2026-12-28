@@ -2107,6 +2107,9 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     // Past one insert after the other. Empty slots on the way stay empty: a plugin is not moved into one it had not.
     let used = |k: &usize| e.session().track(t).is_some_and(|tr| tr.mixer.inserts.get(*k).is_some_and(Option::is_some));
+    if !used(&from) {
+        return Err(bad("mix.insert_move", "no insert in the `from` slot"));
+    }
     let mut stops: Vec<usize> = (from.min(to)..=from.max(to)).filter(|k| *k == from || *k == to || used(k)).collect();
     if from > to {
         stops.reverse();

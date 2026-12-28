@@ -2689,6 +2689,8 @@ fn an_insert_moved_with_shift_goes_past_the_others() {
     e.execute("edit.undo", &json!({})).unwrap();
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(order(&e), before, "each move is one step");
+    e.execute("mix.insert_move", &json!({"track": t, "from": "c", "to": "a", "shift": true})).unwrap_err();
+    assert_eq!(order(&e), before, "an empty slot moves nothing");
 }
 
 /// Nothing is taken out of a slot that is empty: a curve a script wrote for it stays.
