@@ -57,8 +57,7 @@ impl Captures {
     /// was read for the one before is dropped, since the other may not be allowed to read it.
     pub(super) fn follow(&mut self, ctx: &egui::Context) {
         use egui::Event as E;
-        // A script of the person's own reads for the person.
-        let agent = file_access::current().filter(|roots| !roots.is_local());
+        let agent = agent();
         let acts = |e: &E| {
             matches!(
                 e,
@@ -69,8 +68,13 @@ impl Captures {
                     | E::AccessKitActionRequest(_)
             )
         };
-        let same = self.reader.as_ref().map(Arc::as_ptr) == agent.as_ref().map(Arc::as_ptr);
-        if !same && (agent.is_some() || ctx.input(|i| i.events.iter().any(acts))) {
+        if agent.is_some() || ctx.input(|i| i.events.iter().any(acts)) {
+            self.read_for(agent);
+        }
+    }
+
+    fn read_for(&mut self, agent: Roots) {
+        if self.reader.as_ref().map(Arc::as_ptr) != agent.as_ref().map(Arc::as_ptr) {
             self.reader = agent;
             self.folders.clear();
             self.details.clear();
@@ -123,11 +127,17 @@ fn in_background(name: &str, roots: &Roots, work: impl FnOnce() + Clone + Send +
     }
 }
 
-/// Tells the amps in inserts apart. Taken from places all over the file, since a window asks for it in every frame.
-fn fingerprint(state: &[u8]) -> u64 {
+/// The folders of the agent who acts now, if it is one. A script of the person's own reads for the person.
+fn agent() -> Roots {
+    file_access::current().filter(|roots| !roots.is_local())
+}
+
+/// Tells the amps in inserts apart, by name and file. Taken from places all over the file, since a window asks for it in
+/// every frame.
+fn fingerprint(name: &str, state: &[u8]) -> u64 {
     const PIECES: usize = 256;
     let mut hasher = DefaultHasher::new();
-    state.len().hash(&mut hasher);
+    (name, state.len()).hash(&mut hasher);
     for piece in state.chunks((state.len() / PIECES).max(64)) {
         hasher.write(piece.get(..64).unwrap_or(piece));
     }
@@ -292,12 +302,12 @@ fn playing<'a>(app: &SoundApp, tid: TrackId, slot: usize, all: &'a [Capture]) ->
         // with the same name is another response.
         return of.clone().find(|c| c.path == file).or_else(|| only(of.filter(|c| !file.is_absolute() && c.name == source.name)));
     }
-    match app.captures.loaded.get(&fingerprint(insert.state.as_ref()?.as_ref())) {
+    match app.captures.loaded.get(&fingerprint(&insert.preset, insert.state.as_ref()?.as_ref())) {
         // Packs may hold the same file: the one loaded here goes first.
-        Some(files) => {
-            let (_, file) = files.iter().find(|(at, _)| *at == (tid, slot)).or(files.last())?;
-            of.clone().find(|c| c.path == *file)
-        }
+        Some(files) => match files.iter().find(|(at, _)| *at == (tid, slot)) {
+            Some((_, file)) => of.clone().find(|c| c.path == *file),
+            None => only(of.filter(|c| files.iter().any(|(_, file)| c.path == *file))),
+        },
         None => only(of.filter(|c| c.name == insert.preset)),
     }
 }
@@ -521,8 +531,8 @@ fn load(app: &mut SoundApp, at: (TrackId, usize), c: &Capture) {
 
 /// Remembers that the amp in `slot` came from `file`, however it was loaded.
 pub(super) fn note_loaded(app: &mut SoundApp, (tid, slot): (TrackId, usize), file: &str) {
-    let state = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()?.state.as_ref());
-    if let Some(amp) = state.map(|state| fingerprint(state.as_ref())) {
+    let insert = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
+    if let Some(amp) = insert.and_then(|insert| Some(fingerprint(&insert.preset, insert.state.as_ref()?.as_ref()))) {
         let files = app.captures.loaded.entry(amp).or_default();
         files.retain(|(at, _)| *at != (tid, slot));
         files.push(((tid, slot), file.into()));
@@ -548,6 +558,8 @@ fn add(app: &mut SoundApp, ctx: &egui::Context, folder: &str, path: &Path) {
     if app.captures.adding.is_some() {
         return app.ui.say(text("Other captures are still being added: try again when that is done").to_string());
     }
+    // (a dropped file is no press or key, but says who is here as well)
+    app.captures.read_for(agent());
     let slot = Arc::new(OnceLock::new());
     app.captures.adding = Some(Arc::clone(&slot));
     let (folder, path, repaint) = (PathBuf::from(folder), PathBuf::from(path), ctx.clone());

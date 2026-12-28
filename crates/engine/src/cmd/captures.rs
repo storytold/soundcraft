@@ -295,16 +295,20 @@ pub fn library(library: &Path) -> Result<Library> {
 /// Four mono files can be the parts of one true-stereo response, as [`super::impulse_library`] finds them. One of them
 /// alone is not what the pack holds, so none can be played.
 fn refuse_stereo_sets(found: &mut [Capture]) {
-    let mut sets: BTreeMap<(PathBuf, String), BTreeMap<[char; 2], usize>> = BTreeMap::new();
+    let mut sets: BTreeMap<(PathBuf, String), BTreeMap<[char; 2], Vec<usize>>> = BTreeMap::new();
     for (i, c) in found.iter().enumerate().filter(|(_, c)| c.plugin == RESPONSE) {
         if let Some((name, part)) = stereo_part(&c.name) {
             let folder = c.path.parent().unwrap_or(&c.path).to_path_buf();
-            sets.entry((folder, name.to_string())).or_default().entry(part).or_insert(i);
+            sets.entry((folder, name.to_string())).or_default().entry(part).or_default().push(i);
         }
     }
-    for parts in sets.into_values().filter(|parts| parts.len() == 4) {
-        if parts.values().all(|i| found.get(*i).is_some_and(|c| io::probe_file(&c.path).is_ok_and(|info| info.channels == 1))) {
-            for i in parts.into_values() {
+    for mut parts in sets.into_values().filter(|parts| parts.len() == 4) {
+        // (a part may be there twice, as a WAV and as a FLAC)
+        for files in parts.values_mut() {
+            files.retain(|i| found.get(*i).is_some_and(|c| io::probe_file(&c.path).is_ok_and(|info| info.channels == 1)));
+        }
+        if parts.values().all(|files| !files.is_empty()) {
+            for i in parts.into_values().flatten() {
                 if let Some(c) = found.get_mut(i) {
                     c.error =
                         Some(format!("{}: one of four mono files that make one true-stereo response, which the IR Reverb doesn't play yet", c.name));
@@ -979,15 +983,19 @@ mod tests {
             put(d.path(), &format!("Mono/Hall {part}.wav"), &wav(0.1));
             put(d.path(), &format!("Stereo/Room {part}.wav"), &stereo);
         }
+        // A part that is there twice is still a part.
+        put(d.path(), "Mono/Hall-LL.wav", &wav(0.1));
+        put(d.path(), "Mono/Hall_LL.wav", &stereo);
         let found = captures(d.path()).unwrap();
-        assert_eq!(found.len(), 8);
-        assert!(found.iter().all(|c| c.error.is_some() == (c.pack == "Mono")), "{found:?}");
+        assert_eq!(found.len(), 10);
+        assert!(found.iter().all(|c| c.error.is_some() == (c.pack == "Mono" && c.name != "Hall_LL")), "{found:?}");
     }
 
     #[test]
     fn a_pack_is_unpacked_into_a_folder_of_its_own_once() {
         let (d, from) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        for (name, method) in [("Stored", zip::CompressionMethod::Stored), ("Deflated", zip::CompressionMethod::Deflated)] {
+        let long = "L".repeat(250);
+        for (name, method) in [(long.as_str(), zip::CompressionMethod::Stored), ("Deflated", zip::CompressionMethod::Deflated)] {
             let zip = from.path().join(format!("{name}.zip"));
             let amp = nam("amp");
             pack(&zip, method, &[("Top/One.nam", &amp), ("Top/In/Two.nam", &amp), ("Top/Read me.txt", b"hello"), ("__MACOSX/Top/._One.nam", b"x")]);
@@ -1010,7 +1018,8 @@ mod tests {
         assert!(add().unwrap_err().contains("there already"));
         assert_eq!(std::fs::read(d.path().join("One.nam")).unwrap(), nam("amp"));
         run("mix.capture_type", json!({"folder": d.path(), "path": d.path().join("One.nam"), "type": "Boost"})).unwrap();
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2, "the file and the list of types");
+        let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 2, "the file and the list of types: {left:?}");
     }
 
     #[test]

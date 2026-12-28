@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, Samples};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -352,15 +352,13 @@ pub(crate) fn in_new_folder<T>(path: &Path, fill: impl FnOnce(&Path) -> Result<T
     })
 }
 
-/// A free, hidden name beside `path` for what gets that name once it is complete.
+/// A free, hidden name beside `path` for what goes there once it is complete. Short, since `path` may have as long a
+/// name as there can be.
 fn unfinished(path: &Path) -> PathBuf {
     static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     loop {
         let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut name = OsString::from(".");
-        name.push(path.file_name().unwrap_or_default());
-        name.push(format!(".{}-{number}.partial", std::process::id()));
-        let made = path.with_file_name(name);
+        let made = path.with_file_name(format!(".{}-{number}.partial", std::process::id()));
         // (a crash may have left one)
         if made.symlink_metadata().is_err() {
             return made;
@@ -381,8 +379,13 @@ pub(crate) fn publish_new_file(path: &Path, data: &[u8]) -> Result<()> {
     // Unlike a rename, a link never takes the place of a file.
     let done = write_synced(&made, data).map_err(refuse).and_then(|()| match std::fs::hard_link(&made, path) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            log::debug!("{}: {e}; written in place", path.display());
-            write_new_file(path, data)
+            // Some external drives have no links. There an empty file takes the place first, and only that is replaced.
+            log::debug!("{}: {e}", path.display());
+            write_new_file(path, &[])?;
+            std::fs::rename(&made, path).map_err(|e| {
+                remove_written(path);
+                refuse(e)
+            })
         }
         linked => linked.map_err(refuse),
     });
