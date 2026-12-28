@@ -145,9 +145,9 @@ pub fn fixed_keys(id: &str) -> String {
     }
     if let Some(window) = crate::menus::window_command_of(id) {
         return crate::localized_format!(
-            "{command} only stands for the window of {window}: give the keys to that command.",
+            "{command} opens a window: give the keys to `{window}`, which opens it.",
             command = label_of(id),
-            window = label_of(window)
+            window = window
         );
     }
     if needs_value(id) {
@@ -375,7 +375,8 @@ impl Rebinds {
             if was.get(id) == Some(chords) && (!chords.is_empty() || self.0.contains_key(id)) {
                 continue;
             }
-            let chords: Vec<String> = chords.iter().filter_map(|c| Binding::parse(c).ok()).map(|b| registry_chord(&b.trigger.chord, mac)).collect();
+            let chords: Vec<String> =
+                chords.iter().filter_map(|c| Binding::parse(c).ok()?.trigger.chord()).map(|chord| registry_chord(&chord, mac)).collect();
             if chords.is_empty() && default_of(id).is_none() {
                 self.0.remove(id);
             } else {
@@ -787,7 +788,8 @@ mod tests {
                 let Some(default) = default.filter(|d| !crate::shortcuts::shortcut_label(d, mac).is_empty()) else { continue };
                 let bindings = shared.bindings(&id.into());
                 let [binding] = bindings.as_slice() else { panic!("{id}: {default} is {bindings:?}") };
-                assert!(same_chord(&registry_chord(&binding.trigger.chord, mac), default), "{id}: {default} came back as {binding}");
+                let chord = binding.trigger.chord().unwrap();
+                assert!(same_chord(&registry_chord(&chord, mac), default), "{id}: {default} came back as {binding}");
             }
         }
     }
@@ -843,6 +845,7 @@ mod tests {
             ("event.midi_ops_window", "window.midi_ops"),
             ("event.midi_rtp", "window.rtp"),
             ("event.beat_detective", "window.beat_detective"),
+            ("engine.history", "window.undo_history"),
         ];
         for (id, window) in twins {
             assert_eq!(crate::menus::window_command_of(id), Some(window), "{id}");
@@ -856,9 +859,13 @@ mod tests {
             assert!(fixed_keys(id).contains("available yet"), "{id}");
         }
         assert_eq!(r, Rebinds::default());
-        // No command the dialog offers is the twin of a menu item that opens a window.
-        for (id, ..) in commands().filter(|c| takes_keys(c.0)) {
-            assert_eq!(crate::menus::window_command_of(id), None, "{id}");
+        // Any other command that takes keys is the one its menu item runs.
+        let items = crate::menus::ui_aliases();
+        for command in soundcraft_engine::command_specs().iter().filter(|c| takes_keys(c.id) && !c.menu.is_empty()) {
+            let item = [command.menu, &[command.label]].concat().join(" > ");
+            let runs = crate::menus::command_for_path(&item, &items);
+            // Its own keys import from a session; the menu item of that name imports an AAF.
+            assert!(runs.as_deref() == Some(command.id) || command.id == "file.import_session_data", "{item} runs {runs:?}, not {}", command.id);
         }
     }
 

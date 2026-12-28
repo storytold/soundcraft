@@ -165,7 +165,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — moves each clip so its end meets the start of the next clip",
             has_selection,
-            |e, p| snap(e, p, true)
+            |e, p| snap(e, "edit.snap_next", p, true)
         ),
         cmd!(
             "edit.snap_previous",
@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — moves each clip so its start meets the end of the previous clip",
             has_selection,
-            |e, p| snap(e, p, false)
+            |e, p| snap(e, "edit.snap_previous", p, false)
         ),
         cmd!(
             "edit.copy_to_target_playlist",
@@ -244,7 +244,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce Clip Gain to Volume Automation",
             ["Edit", "Automation"],
             None,
-            "{tracks?} — folds all clip gain into volume automation",
+            "{tracks?} — folds clip gain into volume automation; what the volume can't play, over 12 dB, stays as clip gain; refused for a track in Off or Write, which doesn't play its volume automation",
             has_selection,
             coalesce_clip_gain_to_volume
         ),
@@ -447,7 +447,7 @@ fn fx_prefix(c: ClipId) -> String {
 }
 
 fn clip_effects(e: &mut Engine, p: &Value, copy: bool, remove: bool, id: &str) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let first = *ids.first().ok_or_else(|| bad(id, "select a clip"))?;
     if copy {
         let pre = fx_prefix(first);
@@ -473,7 +473,7 @@ fn clip_effects(e: &mut Engine, p: &Value, copy: bool, remove: bool, id: &str) -
 }
 
 fn paste_clip_effects(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "edit.paste_clip_effects", p)?;
     if ids.is_empty() {
         return Err(bad("edit.paste_clip_effects", "select a clip"));
     }
@@ -870,8 +870,8 @@ fn marker_lane(e: &mut Engine, dir: i64, extend: bool) -> Result<Value> {
 
 fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.space_clips";
-    let ids = clip_ids_param(e, p);
-    let gap = position_param(e, id, p, "gap")?.unwrap_or(0);
+    let ids = clip_ids_param(e, id, p)?;
+    let gap = super::sample_amount_param(e, id, p, "gap")?.unwrap_or(0);
     let s2s = match str_param(p, "mode") {
         None | Some("end_to_start") => false,
         Some("start_to_start") => true,
@@ -905,8 +905,8 @@ fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": moved, "gap": gap}))
 }
 
-fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+fn snap(e: &mut Engine, cmd: &str, p: &Value, next: bool) -> Result<Value> {
+    let ids = clip_ids_param(e, cmd, p)?;
     let s = e.session_mut();
     let mut order: Vec<(ClipId, Samples)> = ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, c.start))).collect();
     // Snap the clip nearest the destination first so neighbours stay put.
@@ -920,7 +920,7 @@ fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
         // leave the gap between the selected clips in place.
         let others = s.track(t).map(|tr| tr.clips().iter().filter(|x| x.id != id).collect::<Vec<_>>()).unwrap_or_default();
         if next {
-            others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| st - c.end())
+            others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| ops::delta_to_end_at(s, t, c, st))
         } else {
             others.iter().filter(|x| x.end() <= c.start).map(|x| x.end()).max().map(|en| en - c.start)
         }
@@ -999,15 +999,16 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     if target.is_empty() || target.start < 0 {
         return Err(bad(id, "make a timeline selection first"));
     }
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let Some((t, c)) = ids.iter().find_map(|cid| e.session().find_clip(*cid).filter(|(_, c)| c.is_audio()).map(|(t, c)| (t, c.clone()))) else {
         return Err(bad(id, "select an audio clip"));
     };
     if c.time_locked || c.edit_locked {
         return Err(bad(id, "the clip is locked"));
     }
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
-    let Some(src) = render_stretched(s, id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
+    let Some(src) = render_stretched(s, folder.as_ref(), id, &c, target.len())? else { return Err(bad(id, "the clip's audio is not loaded")) };
     let ratio = target.len() as f64 / c.length.max(1) as f64;
     let scale = |x: Samples| soundcraft_time::to_samples(x as f64 * ratio);
     let mut nc = c.clone();
@@ -1020,6 +1021,7 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     nc.fade_out.len = scale(c.fade_out.len).clamp(0, nc.length);
     nc.sync_point = scale(c.sync_point).clamp(0, nc.length);
     replace_clip(s, t, c.id, nc);
+    super::more_util::audio_rendered(s, &c, target.len());
     s.edit.selected_clips = vec![c.id];
     Ok(json!({"clip": c.id, "source": src, "ratio": ratio}))
 }
@@ -1033,7 +1035,11 @@ fn volume_at(lane: Option<&AutomationLane>, fader: f32, at: Samples) -> f32 {
 
 fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_volume_to_clip_gain", p)?;
+    let all_time = Range::new(Samples::MIN, Samples::MAX);
+    super::mix::refuse_unheard_volume(e.session(), "edit.automation_coalesce_volume_to_clip_gain", &tracks, all_time, |_| 0.0)?;
     let s = e.session_mut();
+    let bypassed = crate::clip_effects::bypassed_gains(s);
+    let mut heard = Vec::new();
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
@@ -1044,6 +1050,15 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         let fader = tr.mixer.volume_db;
         let Some(pl) = tr.playlist_mut() else { continue };
         for c in pl.clips.iter_mut().filter(|c| c.is_audio()) {
+            // The volume has to be heard, so a gain that wasn't makes way for it. With none to move, it stays.
+            if bypassed.contains(&c.id) {
+                if !super::mix::moves_volume(Some(c.range()), lane.as_ref(), fader, 0.0) {
+                    continue;
+                }
+                c.gain_db = 0.0;
+                c.gain_env.clear();
+                heard.push(c.id);
+            }
             let mut offs: Vec<Samples> = vec![0, c.length];
             offs.extend(c.gain_env.iter().map(|x| x.0));
             if let Some(l) = &lane {
@@ -1062,6 +1077,9 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         tr.automation.retain(|l| l.param != AutoParam::Volume);
         tr.mixer.volume_db = 0.0;
     }
+    for clip in heard {
+        crate::clip_effects::bypass_gain(s, clip, false);
+    }
     Ok(json!({"clips": n}))
 }
 
@@ -1070,18 +1088,24 @@ const CROSSFADE_STEPS: Samples = 16;
 
 fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_clip_gain_to_volume", p)?;
+    let all_time = Range::new(Samples::MIN, Samples::MAX);
+    super::mix::require_volume_line_plays(e.session(), "edit.automation_coalesce_clip_gain_to_volume", &tracks, all_time)?;
     let s = e.session_mut();
+    // A bypassed gain isn't heard, so it stays with its clip.
+    let bypassed = crate::clip_effects::bypassed_gains(s);
     let mut n = 0;
     for t in &tracks {
         let Some(stage) = s.track(*t).map(|tr| super::mix::FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
+        let lifted = crate::clip_effects::lift_bypassed_gains(tr, &bypassed);
         let mut all: Vec<&mut Clip> = tr.playlist_mut().map(|pl| pl.clips.iter_mut().collect()).unwrap_or_default();
-        let kept = super::mix::share_gain_in_overlaps(&mut all, Range::new(Samples::MIN, Samples::MAX), &stage);
+        let kept = super::mix::share_gain_in_overlaps(&mut all, |c| !bypassed.contains(&c.id), &stage);
         // Every audio clip anchors the lane at its own level, so unity clips outside the
         // boosted ones don't inherit the value the lane holds before/after its end points.
         let audio: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio()).cloned().collect();
         let clips: Vec<Clip> = audio.iter().filter(|c| c.gain_db != 0.0 || !c.gain_env.is_empty()).cloned().collect();
         if clips.is_empty() {
+            crate::clip_effects::put_back_gains(tr, lifted);
             continue;
         }
         let lane = tr.lane(&AutoParam::Volume).cloned();
@@ -1127,6 +1151,7 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
         super::mix::keep_gain_in_overlaps(tr, kept);
+        crate::clip_effects::put_back_gains(tr, lifted);
     }
     Ok(json!({"clips": n}))
 }
@@ -1151,9 +1176,9 @@ fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
     params
 }
 
-/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane.
-fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) {
-    let cur = super::mix::current_value(tr, param);
+/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane
+/// to `cur`, the parameter's current value.
+fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, cur: f32, r: Range, glide: bool) {
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
     let before = l.value_at(r.start - 1, cur);
@@ -1184,36 +1209,43 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
     }
 }
 
-fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+/// Trims or glides the lanes `params` picks on each track.
+fn trim_glide_lanes(e: &mut Engine, p: &Value, glide: bool, id: &str, params: impl Fn(&soundcraft_model::Track) -> Vec<AutoParam>) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
+    // A plugin parameter the insert doesn't store has no current value to go to (see
+    // `stored_current`). With no lane left the session isn't touched: no undo step, Redo stays.
+    let (mut lanes, mut skipped) = (Vec::new(), 0);
     for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
-        for param in trim_params(tr, pan_only) {
-            trim_lane(tr, &param, r, glide);
-            lanes += 1;
+        let Some(tr) = e.session().track(*t) else { continue };
+        for param in params(tr) {
+            match super::mix::stored_current(tr, &param) {
+                Some(cur) => lanes.push((*t, cur, param)),
+                None => skipped += 1,
+            }
         }
     }
-    Ok(json!({"lanes": lanes}))
+    if !lanes.is_empty() {
+        let s = e.session_mut();
+        for (t, cur, param) in &lanes {
+            if let Some(tr) = s.track_mut(*t) {
+                trim_lane(tr, param, *cur, r, glide);
+            }
+        }
+    }
+    Ok(json!({"lanes": lanes.len(), "skipped": skipped}))
+}
+
+fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
+    trim_glide_lanes(e, p, glide, id, |tr| trim_params(tr, pan_only))
 }
 
 /// [`trim_glide`] for the one parameter each track shows, as Write to Current picks it.
 fn trim_glide_shown(e: &mut Engine, p: &Value, glide: bool, id: &str) -> Result<Value> {
-    let tracks = tracks_required(e, id, p)?;
-    let r = nonempty_range(e, p, id)?;
-    let s = e.session_mut();
-    let mut lanes = 0;
-    for t in &tracks {
-        let Some(tr) = s.track_mut(*t) else { continue };
-        let shown = AutoParam::parse(&tr.view).unwrap_or(AutoParam::Volume);
-        if trim_params(tr, false).contains(&shown) {
-            trim_lane(tr, &shown, r, glide);
-            lanes += 1;
-        }
-    }
-    Ok(json!({"lanes": lanes}))
+    trim_glide_lanes(e, p, glide, id, |tr| {
+        let shown = soundcraft_model::parse_auto_param(&tr.view).unwrap_or(AutoParam::Volume);
+        trim_params(tr, false).into_iter().filter(|param| *param == shown).collect()
+    })
 }
 
 fn has_marker_clipboard(e: &Engine) -> std::result::Result<(), String> {

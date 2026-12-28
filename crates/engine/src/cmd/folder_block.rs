@@ -115,7 +115,7 @@ pub fn trimmed(s: &Session, block: &Block, start: bool, to: Samples) -> std::res
     let reach: Vec<ClipId> = clips_in(s, block).iter().filter(|(_, c)| edge(c) == from).map(|(_, c)| c.id).collect();
     let trim = |to: Samples| -> std::result::Result<Vec<Clip>, &'static str> {
         let (a, b) = if start { (Some(to), None) } else { (None, Some(to)) };
-        reach.iter().map(|id| ops::trimmed_with(s, *id, a, b, false, &reach).ok_or(LOCKED)).collect()
+        reach.iter().map(|id| ops::trimmed_with(s, *id, a, b, false, &reach).map(|(c, _)| c).ok_or(LOCKED)).collect()
     };
     let nearest = trim(to)?.iter().map(edge).min_by_key(|at| at.abs_diff(from)).unwrap_or(from);
     trim(nearest)
@@ -178,6 +178,7 @@ fn trim_block(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(to) = to else { continue };
         for c in trimmed(&s, &block, is_start, to).map_err(|why| bad(CMD, why))? {
             let Some((track, _)) = s.find_clip(c.id).filter(|(_, old)| old.range() != c.range()) else { continue };
+            ops::trim_kept_performance(&mut s, c.id, c.start);
             let Some(playlist) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { continue };
             // As worked out above: a second trim would stop at the first of two clips stacked on one track.
             if let Some(old) = playlist.clip_mut(c.id) {
