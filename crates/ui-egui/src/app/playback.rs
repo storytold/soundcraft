@@ -375,6 +375,10 @@ impl SoundApp {
     /// Start a record pass, into `asked` when the Record was asked with another selection than
     /// the edit selection now (a Return to Zero after it moved that), else the edit selection.
     pub(crate) fn start_recording(&mut self, asked: Option<Range>) {
+        // A pass already waits to be armed: it is the one this Record starts.
+        if self.record_arming.is_some() {
+            return;
+        }
         // The input cannot arm the next takes while it still takes in the last punch's tail.
         self.settle_take_tail();
         // A take Stop couldn't read keeps its plan for recovery (`finish_recording`): a new pass
@@ -2269,7 +2273,8 @@ impl SoundApp {
                     self.sim = None;
                     self.play_end = None;
                     // The old capture belongs to the replaced document, never to the new one.
-                    self.record_arming = None;
+                    // A pass from stop that waits has begun its MIDI pass: that goes too.
+                    self.cancel_arming();
                     self.recorder = None;
                     self.recorder_failed = false;
                     self.punch = None;
@@ -6747,6 +6752,52 @@ mod tests {
             app.stop_play();
             assert!(!app.engine.session().track(track).unwrap().clips().is_empty(), "held from the start: {held_from_start}");
         }
+    }
+
+    /// A pass from stop that waits to be armed has begun its MIDI pass at the Record press: a key
+    /// played during the wait is in the take, at its start, once the input is armed.
+    #[test]
+    fn a_key_played_while_a_pass_from_stop_waits_to_be_armed_is_recorded() {
+        let (mut app, track) = app_with_a_keyboard();
+        app.recorder = Some(recorder_held_up());
+        app.start_recording(None);
+        assert!(app.record_arming.is_some() && !app.engine.transport.recording, "the pass waits: {}", app.ui.status);
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        feed.receive(0, &[0x90, 60, 100]);
+        let_the_engine_run();
+        if let Some(r) = &app.recorder {
+            r.input_callback_for_test();
+        }
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "armed: {}", app.ui.status);
+        let_the_engine_run();
+        app.stop_play();
+        let s = app.engine.session();
+        let clips = s.track(track).unwrap().clips();
+        assert_eq!(clips.len(), 1, "{}", app.ui.status);
+        assert_eq!(clips[0].start, 48_000);
+        let soundcraft_model::ClipContent::Midi { sequence, .. } = &clips[0].content else { panic!("a MIDI clip") };
+        assert_eq!(sequence.notes.iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), [(60, 0)]);
+    }
+
+    /// A new session given while a pass from stop waits to be armed ends its MIDI pass too: a key
+    /// played afterwards is recorded into nothing.
+    #[test]
+    fn a_new_session_ends_the_midi_pass_of_a_pass_waiting_to_be_armed() {
+        let (mut app, _) = app_with_a_keyboard();
+        app.recorder = Some(recorder_held_up());
+        app.start_recording(None);
+        assert!(app.record_arming.is_some(), "the pass waits: {}", app.ui.status);
+        // As a command that replaces the document does it: no Stop first.
+        app.engine.execute("session.new", &json!({"replace": true})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_none());
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        feed.receive(0, &[0x90, 60, 100]);
+        let_the_engine_run();
+        let mut recorded = Vec::new();
+        feed.take_recorded(&mut recorded);
+        assert!(recorded.is_empty(), "nothing records: {recorded:?}");
     }
 
     /// A Record that is refused because the input can't be opened records nothing.
