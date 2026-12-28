@@ -141,3 +141,33 @@ fn transport_view_menus_and_global_view_share_checked_actions() {
     assert!(!h.state().is_playing());
     assert!(!h.state().engine.transport.recording);
 }
+
+#[test]
+fn a_right_click_on_a_transport_button_does_not_open_the_section_menu() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("window.transport", json!({})).unwrap();
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1200.0, 850.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(5);
+
+    for button in ["transport.play", "transport.record"] {
+        let at = h.get_by_label(button).rect().center();
+        click(&mut h, at, PointerButton::Secondary);
+        assert!(h.query_by_role_and_label(Role::CheckBox, "Counters").is_none(), "right-click on {button}");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+    }
+
+    // The same window still offers the menu from its background.
+    background_menu(&mut h);
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Counters").is_some());
+}

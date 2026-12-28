@@ -55,14 +55,20 @@ impl TransportSection {
         let edit = &engine.session().edit;
         let visible = self.visible(edit);
         let on = params.get("value").and_then(Value::as_bool).unwrap_or(!visible);
-        if on != visible {
+        // An explicit value is stored even when the implicit counter already shows it, so that
+        // another flag turned on later doesn't hide it.
+        if on != visible || on != edit.flag(self.flag()) {
             let implicit_counters = edit.flags.is_empty() && self != Self::Counters;
             let edit = &mut engine.session_mut().edit;
             if implicit_counters {
                 edit.set_flag(Self::Counters.flag(), true);
             }
             edit.set_flag(self.flag(), on);
-            edit.set_flag(TRANSPORT_CONFIGURED, true);
+            // Only an empty set reads as a legacy session. Marking any other would leave the
+            // session modified after a section is shown and hidden again.
+            if edit.flags.is_empty() {
+                edit.set_flag(TRANSPORT_CONFIGURED, true);
+            }
         }
         Ok(json!({"flag": self.flag(), "value": on}))
     }
@@ -305,7 +311,10 @@ mod tests {
         assert!(TransportSection::Counters.visible(&e.session().edit));
         let shown = e.execute("view.transport_counters", &json!({"value": true})).unwrap();
         assert_eq!(shown["value"], true);
-        assert!(e.session().edit.flags.is_empty(), "setting the already visible counter is a no-op");
+        assert!(e.session().edit.flag(TransportSection::Counters.flag()), "an explicit value is stored");
+        e.execute("view.clip_rating", &json!({"value": true})).unwrap();
+        assert!(TransportSection::Counters.visible(&e.session().edit), "an unrelated flag must not hide the chosen counter");
+        e.execute("view.clip_rating", &json!({"value": false})).unwrap();
         let hidden = e.execute("view.transport_counters", &json!({})).unwrap();
         assert_eq!(hidden["value"], false);
         assert!(!TransportSection::Counters.visible(&e.session().edit));
@@ -367,6 +376,17 @@ mod tests {
         e.execute("view.transport_midi_controls", &json!({})).unwrap();
         assert!(!TransportSection::MidiControls.visible(&e.session().edit));
         assert!(!TransportSection::Counters.visible(&e.session().edit));
+    }
+
+    #[test]
+    fn toggling_a_transport_section_and_back_leaves_the_session_unmodified() {
+        let mut e = Engine::default();
+        for id in ["view.transport_counters", "view.transport_midi_controls", "view.transport_output_meters", "view.transport_expanded"] {
+            e.execute(id, &json!({})).unwrap();
+            assert!(e.is_dirty(), "{id} toggled");
+            e.execute(id, &json!({})).unwrap();
+            assert!(!e.is_dirty(), "{id} toggled back");
+        }
     }
 
     #[test]
