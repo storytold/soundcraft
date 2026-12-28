@@ -115,7 +115,7 @@ pub use live_midi::{
     MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{Late, Loudness, StripMeter};
-pub use midi::{delayed_tick, midi_offset, rtp_delay};
+pub use midi::{ClipEvent, chase_events, clip_events, delayed_tick, midi_offset, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
     Alignment, MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range,
@@ -130,8 +130,8 @@ pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 #[cfg(target_os = "linux")]
 pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
-use routing::{active_vca, processing_order, solo_muted_tracks};
-pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
+use routing::{FolderSolo, active_vca, processing_order, solo_muted_tracks};
+pub use routing::{hears_audio_input, midi_output_muted, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, Scan, can_stream, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -240,6 +240,8 @@ pub struct MixEngine {
     /// Snapshot key of the session the strips/order were synced to.
     synced: (usize, usize, usize),
     order: Vec<usize>,
+    /// The tracks a soloed folder holds, worked out again for each block.
+    folder_solo: FolderSolo,
     /// Snapshot key of the session `order` was worked out for. Every edit sent to playback re-syncs
     /// (see [`MixEngine::adopt`]), on the audio thread: one that leaves the session's structure
     /// alone (a fader or a knob) keeps the order it has instead of allocating a new one.
@@ -367,6 +369,15 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
 }
 
+/// Gives the strip's instrument main-thread time. True when it was restarted in it.
+fn idle_restarts(strip: &mut Strip) -> bool {
+    strip.instrument.as_mut().is_some_and(|inst| {
+        let restarts = inst.plugin.restarts();
+        inst.plugin.idle();
+        inst.plugin.restarts() != restarts
+    })
+}
+
 impl MixEngine {
     pub fn new(sample_rate: f32, max_block: usize) -> Self {
         let max_block = max_block.clamp(16, 16_384);
@@ -390,6 +401,7 @@ impl MixEngine {
             moved_to: 0,
             synced: (0, 0, 0),
             order: Vec::new(),
+            folder_solo: FolderSolo::default(),
             ordered: (usize::MAX, usize::MAX, usize::MAX),
             solo_muted: Vec::new(),
             latency: 0,
@@ -601,6 +613,27 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
+    /// While stopped: lets one hosted plugin that isn't processing start ([`Plugin::start_ahead`]), whether
+    /// a reset stopped it or it hasn't played yet,
+    /// so that the first block of the next pass does not have to start them all. One per call,
+    /// as each may take a good part of a block. Only those the next block runs: not a bypassed or
+    /// inactive insert, nor anything on an inactive track, nor anything on a VCA track (none of its
+    /// plugins runs), nor an instrument on a track that renders none (only Instrument and MIDI
+    /// tracks do). The caller leaves it out when [`MixEngine::flush_edits`] started one in the
+    /// same callback: this adds at most one start to a callback, on top of the instruments whose
+    /// pending edits the flush starts (each as in a block). No allocation.
+    pub fn start_one_ahead(&mut self, s: &Session) {
+        for t in s.tracks.iter().filter(|t| !t.inactive && t.kind != TrackKind::Vca) {
+            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let inserts = t.mixer.inserts.iter().zip(&mut strip.plugins);
+            let playing = inserts.filter(|(ins, _)| ins.as_ref().is_some_and(|i| i.active && !i.bypass)).filter_map(|(_, p)| p.as_mut());
+            let instrument = if matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) { strip.instrument.as_mut() } else { None };
+            if playing.chain(instrument).any(|p| !p.failed && p.plugin.start_ahead()) {
+                return;
+            }
+        }
+    }
+
     /// Measure the loudness of the main mix while rendering ([`MixEngine::main_loudness`]), or stop
     /// measuring. Starts from nothing measured. Allocates: call it outside the realtime thread.
     /// The meter has room for every main format, so a later format change allocates nothing.
@@ -661,7 +694,9 @@ impl MixEngine {
     /// (see [`strip::warm_up_instrument`]), waits until `settle` has passed, once for all of them,
     /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
     /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
-    /// so silence alone doesn't cover it. Offline only: it allocates and sleeps.
+    /// so silence alone doesn't cover it. What they processed before that doesn't warm them up either
+    /// (Ample Guitar VC), so they run on silence once more after the wait. Offline only: it allocates
+    /// and sleeps.
     ///
     /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
     /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
@@ -689,10 +724,14 @@ impl MixEngine {
             std::thread::sleep(settle);
             waiting.retain(|id| {
                 let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
-                let Some(inst) = &mut strip.instrument else { return false };
-                let restarts = inst.plugin.restarts();
-                inst.plugin.idle();
-                inst.plugin.restarts() != restarts && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
+                let mut restarted = idle_restarts(strip);
+                let warm = strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+                // It may only ask for a restart now that it has loaded.
+                if warm && idle_restarts(strip) {
+                    restarted = true;
+                    strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+                }
+                warm && restarted
             });
         }
         let mut changed = false;
@@ -764,6 +803,8 @@ impl MixEngine {
     pub fn sync(&mut self, s: &Session) {
         self.start_values = true;
         let mb = self.max_block;
+        // Here, so that soloing a folder later does not allocate while rendering.
+        self.folder_solo.reserve(s.tracks.len());
         let main_ch = main_channels(s);
         if self.external && self.main.len() != main_ch && !self.offered.has_main(main_ch) {
             self.offered.made_here();
@@ -917,11 +958,13 @@ impl MixEngine {
     }
 
     /// While nothing is rendered: instruments take in what was edited in their own windows
-    /// ([`Plugin::flush_edits`]).
-    pub fn flush_edits(&mut self) {
+    /// ([`Plugin::flush_edits`]). True when that had to start an instrument.
+    pub fn flush_edits(&mut self) -> bool {
+        let mut started = false;
         for i in self.strips.values_mut().filter_map(|s| s.instrument.as_mut()).filter(|i| !i.failed) {
-            i.plugin.flush_edits();
+            started |= i.plugin.flush_edits();
         }
+        started
     }
 
     /// Hold `a` over the instances it names until the next call. No allocation.
@@ -1008,8 +1051,11 @@ impl MixEngine {
         self.begin_block(s, pos, frames);
         stream::next_render_round();
         let start = (!self.monitor_only).then_some(self.moved_to);
+        let mut folders = std::mem::take(&mut self.folder_solo);
+        folders.update(s);
         let blk = Block { pos, start, frames, soloed_out: false };
-        solo_muted_tracks(s, &mut self.solo_muted);
+        solo_muted_tracks(s, &folders, &mut self.solo_muted);
+        self.folder_solo = folders;
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);

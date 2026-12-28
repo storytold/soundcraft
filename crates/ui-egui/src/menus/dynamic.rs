@@ -402,6 +402,7 @@ mod tests {
         assert!(enabled);
         assert!(matches!(entries.as_slice(), [Entry::Item { enabled: false, action: None, .. }]), "only a disabled note");
         app.ui.recent_sessions = vec!["/nowhere/Song.scraft".into()];
+        app.finish_recent_check();
         let [Contents { entries, .. }, _] = submenus(&mut app);
         assert!(
             entries
@@ -421,6 +422,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
         let enabled = |app: &mut SoundApp| {
+            app.finish_recent_check();
             let [Contents { entries, .. }, _] = submenus(app);
             entries.iter().any(|e| matches!(e, Entry::Item { action: Some(Action::OpenRecent(_)), enabled: true, .. }))
         };
