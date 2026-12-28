@@ -5874,6 +5874,35 @@ fn wait_for_note_keeps_what_arrives_between_the_record_and_start_commands() {
     assert_eq!(got, [(0x90, 60, 48_000), (0x90, 64, 48_000 + 240), (0x80, 60, 48_000 + 288)], "5 ms and 6 ms after the first key");
 }
 
+/// The key that starts the pass is played live like any other: it sounds until it is let go,
+/// also once the pass has started.
+#[test]
+fn the_key_that_starts_the_pass_keeps_sounding() {
+    for start in [false, true] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        let mut out = vec![0.0f32; 2048];
+        // The audio thread has the feed.
+        st.fill(&mut out, 2);
+        let mut ports = [0u64; 16];
+        ports[0] = u64::MAX;
+        feed.wait_for_event(ports, 1 << (0x9 & 7));
+        feed.set_clock(1_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        assert!(heard(&mut st, 4), "the key sounds while the transport is stopped");
+        feed.set_clock(21_000);
+        if start {
+            let at = feed.waited_event().unwrap();
+            feed.begin_pass_on_event(at);
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+            feed.stop_waiting();
+        }
+        st.fill(&mut out, 2);
+        // Still down 20 ms to 100 ms later.
+        assert!(heard(&mut st, 4), "the key is still down, pass started: {start}");
+    }
+}
+
 /// With an output latency, the first live events after a pass that a note started land after
 /// what was held for it, also when the callback that reads them runs late. The playhead starts
 /// the output latency further on, so what the player hears lines up with the note, and the live

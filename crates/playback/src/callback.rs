@@ -797,7 +797,9 @@ impl AudioState {
                     self.playing = true;
                     self.drop_waiting();
                     self.rendered_since_reset = false;
-                    self.mix.reset();
+                    // Not a reset: the key that started the pass is still down, and it goes on
+                    // sounding as it did while the transport waited.
+                    self.mix.start_at(self.pos);
                     self.pass_started = true;
                     self.write_held(from, at);
                 }
