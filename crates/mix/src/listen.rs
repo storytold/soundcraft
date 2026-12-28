@@ -552,8 +552,10 @@ impl Listen {
             strip.listen_gain = 0.0;
             strip.listen_old = None;
             // As a track's pre-fader alignment does outside AFL and PFL: what an aux's line holds is
-            // no longer the audio just before the next solo.
+            // no longer the audio just before the next solo. Nor what its listen lines do.
             strip.listen_align.clear();
+            strip.listen_post.clear();
+            strip.listen_pre.clear();
             return;
         };
         // The interface monitors it: it has no software signal, so nothing goes on the bus, not even a fade
@@ -605,12 +607,20 @@ impl Listen {
         }
         if let Some(wait) = planned {
             let (ch, heard) = (strip.buf.len(), strip.heard.clone());
-            super::fill_from(&mut strip.listen_buf, &strip.buf, frames);
+            // Short of history (back in AFL/PFL, or the path plan just took over, or a longer wait): the
+            // strip's own lines hold what it played, undelayed, and fill the rest.
             strip.listen_post.set(wait, ch);
+            if strip.listen_post.held() < wait {
+                super::strip::prime_from(&mut strip.listen_post, &strip.align, frames, &mut strip.listen_buf);
+            }
+            super::fill_from(&mut strip.listen_buf, &strip.buf, frames);
             strip.listen_post.process_around(&mut strip.listen_buf, frames, heard.clone());
             if !aux && strip.pre.len() == ch && strip.pre.first().is_some_and(|c| c.len() >= frames) {
-                super::fill_from(&mut strip.outbuf, &strip.pre, frames);
                 strip.listen_pre.set(wait, ch);
+                if strip.listen_pre.held() < wait {
+                    super::strip::prime_from(&mut strip.listen_pre, &strip.align_pre, frames, &mut strip.outbuf);
+                }
+                super::fill_from(&mut strip.outbuf, &strip.pre, frames);
                 strip.listen_pre.process_around(&mut strip.outbuf, frames, heard);
             }
         } else {
@@ -651,7 +661,8 @@ impl Listen {
         let whole = strip.heard_whole_block();
         // A block a punch edge splits: its input frames were heard without a wait.
         let heard = if whole { 0..0 } else { strip.heard.start.min(frames)..strip.heard.end.min(frames) };
-        let lined_up = blk.clock(planned.map_or(strip.send_post_age, |w| strip.send_post_age.delayed(w)));
+        // A whole block of monitored input plays without the wait.
+        let lined_up = blk.clock(planned.filter(|_| !whole).map_or(strip.send_post_age, |w| strip.send_post_age.delayed(w)));
         let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len));
         for (span, live) in [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)] {
             if span.is_empty() {

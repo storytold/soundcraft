@@ -1518,3 +1518,79 @@ fn the_listen_bus_lines_up_with_the_main_mix_under_the_path_plan() {
         }
     }
 }
+
+/// Under the path plan the listen lines keep no audio from before: back in AFL/PFL after a while in
+/// SIP, a solo hears only what plays now (here nothing: its source is over).
+#[test]
+fn under_the_path_plan_the_listen_lines_forget_a_stretch_in_sip() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        let src = dc_track(&mut s, 0.25, 0.0);
+        let slow = impulse_track(&mut s, 0);
+        s.track_mut(slow).unwrap().mixer.inserts[0] = Some(lookahead());
+        let mut eng = device(4);
+        render(&mut eng, &s, 0, 8);
+        assert!(eng.path_pdc_active);
+        s.edit.solo_mode = "sip".into();
+        render(&mut eng, &s, 8 * BLOCK, 100);
+        s.edit.solo_mode = mode.into();
+        s.track_mut(src).unwrap().mixer.solo = true;
+        let (_, physical) = render(&mut eng, &s, 108 * BLOCK, 4);
+        let peak = physical[2].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak < 1e-6, "{mode}: {peak} from before SIP");
+    }
+}
+
+/// Behind a long wait under the path plan, a solo fades in from the audio just before, with no
+/// silence and no step: into AFL with the solo held, and in PFL (which a switch enters with no solo)
+/// soloed once there.
+#[test]
+fn under_the_path_plan_a_solo_behind_a_long_wait_fades_in_without_a_step() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session("sip");
+        let src = dc_track(&mut s, 0.25, 0.0);
+        let slow = impulse_track(&mut s, 0);
+        s.track_mut(slow).unwrap().mixer.inserts[..4].fill(Some(lookahead()));
+        let mut eng = device(4);
+        render(&mut eng, &s, 0, 8);
+        s.edit.solo_mode = mode.into();
+        if mode == "pfl" {
+            render(&mut eng, &s, 8 * BLOCK, 4);
+        }
+        s.track_mut(src).unwrap().mixer.solo = true;
+        let (_, p) = render(&mut eng, &s, 12 * BLOCK, 6);
+        assert!(eng.strips[&src].listen_post.len > listen::FADE, "{mode}: a wait longer than a fade");
+        let step = p[2].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step < 0.01, "{mode}: a step of {step}");
+        assert!(settled(&p[2]) > 0.1, "{mode}: heard");
+    }
+}
+
+/// The path plan taking over, or giving way to the legacy alignment, while a solo is heard: the
+/// listen bus goes on with no gap and no doubling, in AFL and PFL.
+#[test]
+fn the_listen_bus_goes_on_when_the_path_plan_comes_or_goes() {
+    let level = 0.25 * gains(0.0, PanLaw::Minus3).0;
+    for mode in ["afl", "pfl"] {
+        for entering in [true, false] {
+            let mut s = phones_session(mode);
+            let src = dc_track(&mut s, 0.25, 0.0);
+            let slow = impulse_track(&mut s, 0);
+            s.track_mut(slow).unwrap().mixer.inserts[0] = Some(lookahead());
+            s.track_mut(src).unwrap().mixer.solo = true;
+            let mut eng = device(4);
+            eng.set_path_pdc_controlled();
+            if !entering {
+                eng.replace_path_pdc(PreparedPathPdc::prepare(&s, BLOCK));
+            }
+            let (_, p1) = render(&mut eng, &s, 0, 8);
+            assert_eq!(eng.path_pdc_active, !entering);
+            let _ = eng.replace_path_pdc(if entering { PreparedPathPdc::prepare(&s, BLOCK) } else { None });
+            let (_, p2) = render(&mut eng, &s, 8 * BLOCK, 8);
+            assert_eq!(eng.path_pdc_active, entering);
+            let path: Vec<f32> = p1[2].iter().chain(&p2[2]).copied().collect();
+            let (lo, hi) = path[4 * BLOCK..].iter().fold((f32::MAX, 0.0f32), |(l, h), x| (l.min(x.abs()), h.max(x.abs())));
+            assert!(lo > level - 1e-3 && hi < level + 1e-3, "{mode} entering {entering}: {lo}..{hi} against {level}");
+        }
+    }
+}

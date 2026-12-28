@@ -1552,6 +1552,33 @@ pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, blk: B
     }
 }
 
+/// Fills `line`, `len` long as [`DelayLine::set`] left it, with the last `len` frames `from` took in
+/// before this block (it has taken this block's `frames` already), oldest first, through `tmp` (a
+/// block's room on as many channels). What `from` no longer holds is silence. Allocates nothing.
+pub(crate) fn prime_from(line: &mut DelayLine, from: &DelayLine, frames: usize, tmp: &mut [Vec<f32>]) {
+    let len = line.len;
+    for ring in &mut line.bufs {
+        ring.iter_mut().take(len).for_each(|x| *x = 0.0);
+    }
+    let chunk = tmp.first().map_or(0, Vec::capacity);
+    if chunk == 0 || line.bufs.len() != tmp.len() {
+        (line.idx, line.held) = (len, len);
+        return;
+    }
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(chunk);
+        from.read_back(tmp, len + frames - done, n);
+        for (ring, part) in line.bufs.iter_mut().zip(tmp.iter()) {
+            if let (Some(dst), Some(src)) = (ring.get_mut(done..done + n), part.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+        }
+        done += n;
+    }
+    (line.idx, line.held) = (len, len);
+}
+
 /// A strip that starts playing its frozen audio while the mix runs under the path plan, listened in
 /// AFL or PFL: its listen lines wait `wait` now (longer by the latency its plugins had) and are filled
 /// from the render, post-fader for AFL and as it is for PFL, as [`refill_alignment`] fills its own.

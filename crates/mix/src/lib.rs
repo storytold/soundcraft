@@ -1836,7 +1836,8 @@ impl MixEngine {
                 strip.align.set(0, strip.buf.len());
                 strip.align.process_around(&mut strip.buf, blk.frames, strip.heard.clone());
                 strip.out_extra.len = 0;
-                if !is_aux(t) && t.mixer.sends.iter().flatten().any(|send| send.pre_fader) {
+                // Fed for AFL/PFL too: the listen bus and a fallback to the legacy alignment find its history.
+                if !is_aux(t) && (blk.pre_tap || t.mixer.sends.iter().flatten().any(|send| send.pre_fader)) {
                     strip.align_pre.set(0, strip.pre.len());
                     strip.align_pre.process_around(&mut strip.pre, blk.frames, strip.heard.clone());
                 } else if !reads_bus(t) {
@@ -1847,7 +1848,8 @@ impl MixEngine {
         }
         strip.lfe.mutes.mark(strip.muted);
         // Under the path plan the listen bus waits for the main mix strip by strip: as long as the main
-        // mix is ready after this strip's output.
+        // mix is ready after this strip's output. (A strip that reaches no output the device plays can be
+        // later than the main mix; it then waits nothing.)
         let wait = plan.as_deref().and_then(|p| Some(p.main.saturating_sub(p.arrival(t.id)?)));
         if let Some(wait) = wait.filter(|_| rejoined && blk.pre_tap) {
             strip::refill_listen(s, t, strip, blk, wait);
