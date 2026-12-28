@@ -400,6 +400,38 @@ fn sporadic_asio_callbacks_after_usb_loss_report_clock_failure_once() {
     assert!(!slow(&mut seen, 94_464, STALL * 5, true), "allow the next start a full window");
 }
 
+/// The first lost-stream error decides whether the loss is a reset, as on the input.
+#[test]
+fn the_first_lost_stream_error_decides_whether_it_was_a_reset() {
+    let away_then_invalidated = Fault::default();
+    away_then_invalidated.lost(false);
+    away_then_invalidated.lost(true);
+    assert_eq!(away_then_invalidated.trouble(None), Some(OutputTrouble::Gone));
+    assert_eq!(away_then_invalidated.trouble(None), None);
+
+    let invalidated_then_away = Fault::default();
+    invalidated_then_away.lost(true);
+    invalidated_then_away.lost(false);
+    assert_eq!(invalidated_then_away.trouble(None), Some(OutputTrouble::Reset));
+}
+
+/// After the idle recovery gave up, the slow stream stays open: each Play on it is stopped again,
+/// and a device lost later is still told.
+#[test]
+fn a_stall_or_slow_clock_is_reported_again_for_each_play() {
+    for clock in [OutputTrouble::Stalled, OutputTrouble::ClockTooSlow] {
+        let fault = Fault::default();
+        assert_eq!((fault.trouble(Some(clock)), fault.trouble(Some(clock))), (Some(clock), None), "{clock:?} once");
+        fault.playing_again();
+        assert_eq!(fault.trouble(Some(clock)), Some(clock), "a second Play on the same stream");
+        assert_eq!(fault.trouble(Some(clock)), None);
+        fault.gone.store(true, Ordering::Release);
+        assert_eq!(fault.trouble(None), Some(OutputTrouble::Gone), "after {clock:?}");
+        fault.playing_again();
+        assert_eq!(fault.trouble(Some(clock)), None, "a lost device is told once, not as {clock:?}");
+    }
+}
+
 #[test]
 fn an_invalidated_stream_on_a_present_device_is_reported_once_as_a_reset() {
     let fault = Fault::default();

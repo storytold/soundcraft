@@ -173,8 +173,11 @@ pub enum OutputTrouble {
 pub enum IdleRecovery {
     /// Nothing was due.
     None,
-    /// The stream was rebuilt; audio flows again.
+    /// The device was away and is back: the stream was opened again and audio flows.
     Reopened,
+    /// The stream was open but ran slow: it was closed and opened again, and audio flows. The
+    /// device was never away.
+    ReopenedSlow,
     /// The device is not back yet; another attempt follows in a few seconds.
     Waiting,
     /// The stream stayed slow after the reopens allowed in a row; it is left to the user.
@@ -603,6 +606,8 @@ impl Player {
     /// Start playback at `from`, stopping at `end`, or looping `looped`.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         self.shared.position.store(from, Ordering::Relaxed);
+        // A stream still stalled or slow from an earlier Play is reported again, and stopped.
+        self.fault.playing_again();
         self.shared.playing.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Play { from, end, looped });
     }

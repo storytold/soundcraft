@@ -16,6 +16,8 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use audio::PendingReopen;
+
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -43,6 +45,7 @@ impl SoundApp {
             recorder_failed: false,
             auto_reopened: None,
             reopen_pending: None,
+            clock_stop: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),

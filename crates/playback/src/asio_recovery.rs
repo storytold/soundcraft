@@ -206,6 +206,8 @@ pub(crate) mod native {
                     SlowStream::LeftToUser => return IdleRecovery::None,
                 }
             }
+            // An open stream ran slow; with none open, the device was away.
+            let was_open = self._stream.is_some();
             release_input();
             drop(self._stream.take());
             recovery.slow.store(false, Ordering::Relaxed);
@@ -226,7 +228,7 @@ pub(crate) mod native {
                     *self.watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     *self.asio_watch.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     log::info!("Reopened idle ASIO stream on {} after sustained slow callbacks", self.device_name);
-                    IdleRecovery::Reopened
+                    if was_open { IdleRecovery::ReopenedSlow } else { IdleRecovery::Reopened }
                 }
                 Err(e) => {
                     log::warn!("Cannot yet reopen idle ASIO stream on {}: {e}", self.device_name);

@@ -1,5 +1,7 @@
+#[cfg(all(windows, feature = "asio"))]
+use super::Ordering;
 use super::callback::{Fault, guarded_block};
-use super::{Arc, AudioConfig, Cmd, Ordering, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -108,9 +110,7 @@ where
             // a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
             if devices::stream_lost(&e) {
-                // Set before `gone`, so a reader that sees `gone` also sees whether it was a reset.
-                gone.reset.store(devices::stream_reset(&e), Ordering::Relaxed);
-                gone.gone.store(true, Ordering::Release);
+                gone.lost(devices::stream_reset(&e));
             }
             log::warn!("audio stream error: {e}");
         },

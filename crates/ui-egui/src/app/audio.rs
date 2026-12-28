@@ -71,12 +71,14 @@ impl SoundApp {
     /// soon (`reopen_after_reset`), and an idle ASIO output whose clock ran too slow is rebuilt
     /// (`Player::recover_idle_asio`), with the status line saying what happened.
     pub(super) fn watch_output(&mut self) {
-        if let Some(cause) = self.reopen_pending.take() {
+        if let Some(pending) = self.reopen_pending.take() {
             self.reopen_devices();
             let silent = self.player.as_ref().is_none_or(|p| p.silent);
-            self.ui.status = reset_reopen_status(&cause, silent);
+            self.ui.status = reset_reopen_status(&pending, silent);
             return;
         }
+        // What a clock failure stopped last frame: said again if the idle recovery answers it now.
+        let clock_stop = self.clock_stop.take();
         if let Some(p) = &mut self.player {
             let outcome = p.recover_idle_asio(
                 self.engine.transport.playing,
@@ -89,7 +91,7 @@ impl SoundApp {
             );
             // Without this the status line keeps the last advice (to reconnect by hand) after the
             // device came back on its own, and says nothing while it is away.
-            if let Some(status) = idle_recovery_status(outcome, &p.device_name) {
+            if let Some(status) = idle_recovery_status(outcome, &p.device_name, clock_stop) {
                 self.ui.status = status;
             }
         }
@@ -125,7 +127,7 @@ impl SoundApp {
             OutputTrouble::Reset => {
                 let cause = format!("“{}” {}", name, crate::localization::text("asked to be reopened"));
                 let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
-                let then = self.reopen_after_reset(&cause);
+                let then = self.reopen_after_reset(&cause, ResetSide::Output);
                 self.ui.status = output_status(recording, playing, &cause, then);
                 return;
             }
@@ -135,9 +137,12 @@ impl SoundApp {
             self.stop_play();
         }
         if trouble == OutputTrouble::ClockTooSlow {
-            // The input shares the failed driver: it reopens with Reconnect, not on its own.
+            // The input shares the failed driver: it is released, and opens again once the idle
+            // recovery has reopened the output, or with Reconnect.
             self.recorder = None;
             self.recorder_failed = true;
+            // The idle recovery may answer in the next frame: its status keeps this stop in it.
+            self.clock_stop = Some((recording, playing));
         }
         self.ui.status = output_status(recording, playing, &cause, then);
     }
@@ -152,8 +157,9 @@ impl SoundApp {
     /// keep the app reopening it. A user's open (Apply, Reconnect) ends that guard: ASIO4ALL asks
     /// for a reset about 500 ms after an Apply, and a second Apply soon after would otherwise need
     /// a Reconnect by hand.
-    fn reopen_after_reset(&mut self, cause: &str) -> &'static str {
-        if self.is_playing() || self.engine.transport.recording {
+    fn reopen_after_reset(&mut self, cause: &str, side: ResetSide) -> &'static str {
+        let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
+        if self.is_playing() || recording {
             self.stop_play();
         }
         // The input of a resetting device is gone too; it opens again with the reopened output.
@@ -165,7 +171,7 @@ impl SoundApp {
         let now = std::time::Instant::now();
         if may_reopen(self.auto_reopened, now) {
             self.auto_reopened = Some(now);
-            self.reopen_pending = Some(cause.to_string());
+            self.reopen_pending = Some(PendingReopen { cause: cause.to_string(), side, recording, playing });
             crate::localization::text("SoundCraft reopens it in a moment.")
         } else {
             crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.")
@@ -188,7 +194,7 @@ impl SoundApp {
         };
         // Stop first in every case: stopping finishes the take with the recorder still open.
         let then = match &trouble {
-            Trouble::Reset(what) => self.reopen_after_reset(what),
+            Trouble::Reset(what) => self.reopen_after_reset(what, ResetSide::Input),
             Trouble::Device(_) => {
                 if recording {
                     self.stop_play();
@@ -235,6 +241,7 @@ impl SoundApp {
         self.capture_plugin_states();
         // The device opened here replaces one a device reset would have reopened.
         self.reopen_pending = None;
+        self.clock_stop = None;
         self.recorder = None;
         self.recorder_failed = false;
         // Drop the old player, with both its streams, before the device opens again: an ASIO
@@ -275,31 +282,59 @@ fn output_status(recording: bool, playing: bool, cause: &str, then: &str) -> Str
     }
 }
 
-/// The status line after the automatic reopen that followed a device reset (`cause`). A reopen
-/// that could not start an output stream falls back to the silent clock, which has no recovery of
-/// its own: the user must reconnect.
-fn reset_reopen_status(cause: &str, silent: bool) -> String {
-    let then = if silent {
-        crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.")
-    } else {
-        crate::localization::text("SoundCraft reopened it.")
+/// Which side of the device asked to be reopened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResetSide {
+    Output,
+    Input,
+}
+
+/// A reopen after a device reset, waiting for the next frame: what to say once it is done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingReopen {
+    /// The device's own words, for example “X” asked to be reopened.
+    cause: String,
+    /// Which side asked.
+    side: ResetSide,
+    /// What the transport was doing when the reset stopped it.
+    recording: bool,
+    playing: bool,
+}
+
+/// The status line after the automatic reopen that followed a device reset. It keeps what the
+/// reset stopped (a take kept, a playback) and which side asked. A reopen that could not start an
+/// output stream falls back to the silent clock, which has no recovery of its own: the user must
+/// reconnect. An input is not opened by the reopen: it opens with the next record or monitor.
+fn reset_reopen_status(pending: &PendingReopen, silent: bool) -> String {
+    let PendingReopen { cause, side, recording, playing } = pending;
+    let then = match (silent, side) {
+        (true, _) => crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
+        (false, ResetSide::Output) => crate::localization::text("SoundCraft reopened it."),
+        (false, ResetSide::Input) => crate::localization::text("SoundCraft reopened the device. The input opens again when you record or monitor."),
     };
-    output_status(false, false, cause, then)
+    match side {
+        ResetSide::Output => output_status(*recording, *playing, cause, then),
+        ResetSide::Input => input_status(*recording, cause, then),
+    }
 }
 
 /// The status line for an idle ASIO recovery attempt on device `name`, if it did anything.
-fn idle_recovery_status(outcome: soundcraft_playback::IdleRecovery, name: &str) -> Option<String> {
+/// `stopped` is what a clock failure stopped just before (recording, playing): a slow stream that
+/// was reopened, or given up, keeps saying so, as the stop's own status line did.
+fn idle_recovery_status(outcome: soundcraft_playback::IdleRecovery, name: &str, stopped: Option<(bool, bool)>) -> Option<String> {
     use soundcraft_playback::IdleRecovery;
-    let (cause, then) = match outcome {
+    let slow = crate::localization::text("stopped providing audio at its configured rate");
+    let (cause, then, stopped) = match outcome {
         IdleRecovery::None => return None,
-        IdleRecovery::Reopened => (crate::localization::text("is available again"), crate::localization::text("SoundCraft reopened it.")),
-        IdleRecovery::Waiting => (crate::localization::text("is unavailable"), crate::localization::text("SoundCraft reopens it when it is back.")),
-        IdleRecovery::GaveUp => (
-            crate::localization::text("stopped providing audio at its configured rate"),
-            crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
-        ),
+        IdleRecovery::Reopened => (crate::localization::text("is available again"), crate::localization::text("SoundCraft reopened it."), None),
+        IdleRecovery::ReopenedSlow => (slow, crate::localization::text("SoundCraft reopened it."), stopped),
+        IdleRecovery::Waiting => {
+            (crate::localization::text("is unavailable"), crate::localization::text("SoundCraft reopens it when it is back."), None)
+        }
+        IdleRecovery::GaveUp => (slow, crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."), stopped),
     };
-    Some(output_status(false, false, &format!("“{name}” {cause}"), then))
+    let (recording, playing) = stopped.unwrap_or((false, false));
+    Some(output_status(recording, playing, &format!("“{name}” {cause}"), then))
 }
 
 /// The status line for an input problem `what`, with what to do about it (`then`).
@@ -347,20 +382,43 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 
 #[cfg(test)]
 mod reset_tests {
-    use super::{AUTO_REOPEN_GAP, idle_recovery_status, input_status, may_reopen, output_status, reset_reopen_status};
+    use super::{AUTO_REOPEN_GAP, PendingReopen, ResetSide, idle_recovery_status, input_status, may_reopen, output_status, reset_reopen_status};
     use soundcraft_playback::IdleRecovery;
     use std::time::{Duration, Instant};
+
+    fn pending(side: ResetSide, recording: bool, playing: bool) -> PendingReopen {
+        PendingReopen { cause: "“Model Mixer ASIO” asked to be reopened".into(), side, recording, playing }
+    }
 
     #[test]
     fn a_reset_reopen_that_found_no_output_says_to_reconnect() {
         // The reopen falls back to the silent clock when no output stream starts: then nothing
         // plays, and the status line says to reconnect instead of "SoundCraft reopened it.".
-        let cause = "“Model Mixer ASIO” asked to be reopened";
-        assert_eq!(reset_reopen_status(cause, false), "Audio output: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it.");
+        let idle = pending(ResetSide::Output, false, false);
+        assert_eq!(reset_reopen_status(&idle, false), "Audio output: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it.");
         assert_eq!(
-            reset_reopen_status(cause, true),
+            reset_reopen_status(&idle, true),
             "Audio output: “Model Mixer ASIO” asked to be reopened. Use Reconnect audio device in Setup › Playback Engine."
         );
+    }
+
+    #[test]
+    fn a_reset_reopen_keeps_what_it_stopped_and_which_side_asked() {
+        assert_eq!(
+            reset_reopen_status(&pending(ResetSide::Output, true, true), false),
+            "Recording stopped: “Model Mixer ASIO” asked to be reopened. The take is kept up to there. SoundCraft reopened it."
+        );
+        assert_eq!(
+            reset_reopen_status(&pending(ResetSide::Output, false, true), false),
+            "Playback stopped: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it."
+        );
+        // An input's reset is not an output problem, and the reopen leaves the input to open with
+        // the next record or monitor.
+        let input = reset_reopen_status(&pending(ResetSide::Input, false, false), false);
+        assert!(input.starts_with("Audio input: “Model Mixer ASIO” asked to be reopened."), "{input}");
+        assert!(!input.contains("SoundCraft reopened it."), "{input}");
+        let take = reset_reopen_status(&pending(ResetSide::Input, true, true), false);
+        assert!(take.starts_with("Recording stopped: “Model Mixer ASIO” asked to be reopened. The take is kept up to there."), "{take}");
     }
 
     #[test]
@@ -368,22 +426,40 @@ mod reset_tests {
         // A device that goes away while idle (a Model 12 switched to its USB storage mode, or
         // unplugged) and comes back is reopened by SoundCraft on its own: the status line says
         // whether it is back instead of keeping the advice to reconnect.
-        assert_eq!(idle_recovery_status(IdleRecovery::None, "Model Mixer ASIO"), None, "a quiet frame keeps the status");
+        assert_eq!(idle_recovery_status(IdleRecovery::None, "Model Mixer ASIO", None), None, "a quiet frame keeps the status");
         assert_eq!(
-            idle_recovery_status(IdleRecovery::Waiting, "Model Mixer ASIO").as_deref(),
+            idle_recovery_status(IdleRecovery::Waiting, "Model Mixer ASIO", None).as_deref(),
             Some("Audio output: “Model Mixer ASIO” is unavailable. SoundCraft reopens it when it is back.")
         );
         assert_eq!(
-            idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO").as_deref(),
+            idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO", None).as_deref(),
             Some("Audio output: “Model Mixer ASIO” is available again. SoundCraft reopened it.")
         );
         // A driver still slow after the reopens allowed in a row is left to the user.
         assert_eq!(
-            idle_recovery_status(IdleRecovery::GaveUp, "Model Mixer ASIO").as_deref(),
+            idle_recovery_status(IdleRecovery::GaveUp, "Model Mixer ASIO", None).as_deref(),
             Some(
                 "Audio output: “Model Mixer ASIO” stopped providing audio at its configured rate. Use Reconnect audio device in Setup › Playback Engine."
             )
         );
+    }
+
+    #[test]
+    fn an_idle_reopen_of_a_slow_stream_does_not_say_the_device_was_away() {
+        // The stream was open the whole time: no “available again”, and a take a clock failure
+        // stopped is still said to be kept.
+        let quiet = idle_recovery_status(IdleRecovery::ReopenedSlow, "Model Mixer ASIO", None).unwrap();
+        assert_eq!(quiet, "Audio output: “Model Mixer ASIO” stopped providing audio at its configured rate. SoundCraft reopened it.");
+        let take = idle_recovery_status(IdleRecovery::ReopenedSlow, "Model Mixer ASIO", Some((true, true))).unwrap();
+        assert_eq!(
+            take,
+            "Recording stopped: “Model Mixer ASIO” stopped providing audio at its configured rate. The take is kept up to there. SoundCraft reopened it."
+        );
+        let given_up = idle_recovery_status(IdleRecovery::GaveUp, "Model Mixer ASIO", Some((false, true))).unwrap();
+        assert!(given_up.starts_with("Playback stopped: “Model Mixer ASIO” stopped providing audio at its configured rate."), "{given_up}");
+        // A device that was away is not a stop of the transport.
+        let back = idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO", Some((true, true))).unwrap();
+        assert!(back.starts_with("Audio output: “Model Mixer ASIO” is available again."), "{back}");
     }
 
     #[test]
@@ -403,7 +479,7 @@ mod reset_tests {
     /// next frame.
     fn app_after_an_automatic_reopen() -> super::SoundApp {
         let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
-        assert_eq!(app.reopen_after_reset(CAUSE), REOPENS);
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output), REOPENS);
         app.watch_output();
         assert!(app.reopen_pending.is_none(), "the pending reopen is done");
         app
@@ -418,7 +494,7 @@ mod reset_tests {
     #[test]
     fn a_driver_that_resets_again_on_its_own_is_left_to_the_user() {
         let mut app = app_after_an_automatic_reopen();
-        assert_eq!(app.reopen_after_reset(CAUSE), LEFT_TO_USER);
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output), LEFT_TO_USER);
         assert!(app.reopen_pending.is_none(), "no second automatic reopen within the gap");
         close(&mut app);
     }
@@ -429,22 +505,22 @@ mod reset_tests {
         // that reset is reopened automatically even within `AUTO_REOPEN_GAP` of an automatic one.
         let mut app = app_after_an_automatic_reopen();
         app.apply_audio_config(app.ui.audio.clone()).unwrap();
-        assert_eq!(app.reopen_after_reset(CAUSE), REOPENS, "after Apply");
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output), REOPENS, "after Apply");
         app.watch_output();
 
         app.reconnect_audio();
-        assert_eq!(app.reopen_after_reset(CAUSE), REOPENS, "after Reconnect");
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output), REOPENS, "after Reconnect");
         app.watch_output();
 
         let mut cfg = app.ui.audio.clone();
         cfg.output = Some("Elsewhere".into());
         app.apply_audio_config(cfg).unwrap();
-        assert_eq!(app.reopen_after_reset(CAUSE), REOPENS, "after a device change");
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output), REOPENS, "after a device change");
         app.watch_output();
 
         // The automatic reopens themselves still count: the driver resetting on its own now is
         // left to the user.
-        assert_eq!(app.reopen_after_reset(CAUSE), LEFT_TO_USER);
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output), LEFT_TO_USER);
         close(&mut app);
     }
 

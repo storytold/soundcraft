@@ -23,23 +23,46 @@ pub(crate) struct Fault {
     /// Frames an ASIO output has asked for so far, to tell a clock that stopped keeping time.
     #[cfg(all(windows, feature = "asio"))]
     pub(crate) asio_frames: std::sync::atomic::AtomicU64,
-    /// The UI has been told.
+    /// The UI has been told of a bug or a lost device.
     reported: AtomicBool,
+    /// The UI has been told of a stall or a slow clock since the transport last started
+    /// ([`Fault::playing_again`]). Apart from `reported`, so a second Play on a stream that is
+    /// still stalled or slow is stopped again, and a device lost later is still told.
+    clock_reported: AtomicBool,
     /// The UI has been told of a reset. Apart from `reported`, so a reset that follows a stall or a
     /// slow clock already reported is still told once: the UI reopens the device on a reset.
     reset_reported: AtomicBool,
 }
 
 impl Fault {
-    /// What stopped the output, once; a reset once more after any other trouble.
-    /// `clock` is what the watch on the device's callbacks found, if anything.
+    /// The stream was lost; `reset` when it asked to be rebuilt on a present device. The first
+    /// lost-stream error classifies the loss, as on the input (`record.rs`): a device that went
+    /// away and then reports an invalidated stream stays a lost device, not a reset to reopen.
+    pub(crate) fn lost(&self, reset: bool) {
+        if !self.gone.load(Ordering::Acquire) {
+            // Set before `gone`, so a reader that sees `gone` also sees whether it was a reset.
+            self.reset.store(reset, Ordering::Relaxed);
+            self.gone.store(true, Ordering::Release);
+        }
+    }
+
+    /// A new Play starts: a stall or a slow clock is told again if it is still there. A bug, a
+    /// lost device and a reset stay told once.
+    pub(crate) fn playing_again(&self) {
+        self.clock_reported.store(false, Ordering::Relaxed);
+    }
+
+    /// What stopped the output, once; a reset once more after any other trouble, and a stall or
+    /// slow clock once for each Play. `clock` is what the watch on the device's callbacks found,
+    /// if anything.
     pub(crate) fn trouble(&self, clock: Option<OutputTrouble>) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
         } else if self.gone.load(Ordering::Acquire) {
             if self.reset.load(Ordering::Relaxed) { OutputTrouble::Reset } else { OutputTrouble::Gone }
         } else {
-            clock?
+            let clock = clock?;
+            return (!self.clock_reported.swap(true, Ordering::Relaxed)).then_some(clock);
         };
         if trouble == OutputTrouble::Reset {
             self.reported.store(true, Ordering::Relaxed);
