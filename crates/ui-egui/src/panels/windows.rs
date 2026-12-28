@@ -46,7 +46,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
                             error: String::new(),
                         });
                     }
-                    ui.caption(format!("{} — {}", src.name, src.path));
+                    ui.add(egui::Label::new(format!("{} — {}", src.name, src.path)).selectable(true));
                 });
             }
         });

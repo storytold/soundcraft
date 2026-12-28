@@ -53,6 +53,29 @@ fn harness(mut app: SoundApp) -> Harness<'static, SoundApp> {
     )
 }
 
+#[test]
+fn sensitivity_steps_in_hundredths_and_enter_returns_space_to_the_transport() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ops.beat_sensitivity = 0.5;
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::SpinButton, "Sensitivity").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(2);
+    assert!((h.state().ops.beat_sensitivity - 0.51).abs() < 0.001);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run_steps(1);
+    h.event(Event::Text("0.65".into()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert!((h.state().ops.beat_sensitivity - 0.65).abs() < 0.001);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    assert!(h.state().is_playing(), "Space after entering Sensitivity starts playback");
+}
+
 fn capture_with_keyboard(h: &mut Harness<'_, SoundApp>) {
     h.get_by_role_and_label(Role::Button, "Capture Selection").focus();
     h.step();

@@ -54,7 +54,14 @@ impl<T: Numeric> Widget for Number<'_, T> {
             return ui.allocate_response(size, egui::Sense::hover());
         }
         let (id, rect) = ui.allocate_space(size);
-        let mut response = field.id(id).show_at(ui, rect).edit.response;
+        let edit = field.id(id).show_at(ui, rect).edit;
+        // The text part owns a child focus ID. Return Space to playback after
+        // a scrub or Enter, without disturbing a new Tab target or an arrow edit.
+        let scrubbed = edit.events.ended().is_some() && ui.input(|i| i.pointer.primary_released());
+        if (edit.submitted || scrubbed) && craft_ui::runtime::focus::has(ui.ctx(), id) {
+            ui.memory_mut(egui::Memory::stop_text_input);
+        }
+        let mut response = edit.response;
         if let Some(n) = shown
             && n.is_finite()
             && n != old.to_f64()
@@ -78,6 +85,11 @@ pub fn slider<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, 
         let slider = craft_ui::value_drag::Slider::new(Bind::bound(&mut thumb), bounds);
         let slider = if T::INTEGRAL { slider.step(1.0) } else { slider };
         let mut track = slider.track_press(craft_ui::value_drag::TrackPress::OnPress).label(label.to_owned()).id(id).show_at(ui, rect);
+        // A keyboard step keeps focus for the next arrow. A pointer edit does not.
+        let released = track.response.drag_stopped() || track.response.clicked() || track.events.ended().is_some();
+        if released && ui.input(|i| i.pointer.primary_released()) {
+            track.response.surrender_focus();
+        }
         if track.events.landed().is_some() {
             let next = T::from_f64(if T::INTEGRAL { thumb.round() } else { thumb });
             if *value != next {

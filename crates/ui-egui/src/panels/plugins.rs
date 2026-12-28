@@ -126,7 +126,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let shown = window.show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let mut kept = role == Role::Kept;
-                let toggle = crate::widgets::checkbox(ui, &mut kept, crate::localization::text("Keep this window"));
+                // With a plug-in control focused, Space is still the session's.
+                // Use the host controls here so they see the events remaining
+                // after shortcut dispatch. Open popups keep their own keys.
+                let toggle = ui.checkbox(&mut kept, crate::localization::text("Keep this window"));
                 // Every plugin window has this toggle: its name also says which window it is.
                 let name = format!("{}, {place}", crate::localization::text("Keep this window"));
                 toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, kept, &name));
@@ -160,7 +163,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
                     // The transport owns Space even with Bypass focused.
                     // Only an unclaimed chord (such as Alt+Space) presses it.
-                    let bypass = ui.action(label);
+                    let bypass = ui.button(label);
                     bypass.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), ins.bypass, label));
                     if bypass.clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
@@ -185,7 +188,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     let open = app.player().is_some_and(|p| p.editor_open(tid, slot));
                     let available = app.player().is_some_and(|p| p.has_editor(tid, slot));
                     let label = crate::localization::text(if open { "Close Plugin Editor" } else { "Open Plugin Editor" });
-                    let resp = ui.add_enabled(available, crate::controls::Action::new(label));
+                    let resp = ui.add_enabled(available, egui::Button::new(label));
                     let resp = if available {
                         resp
                     } else {
@@ -275,10 +278,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             let mut idx = x.round().max(0.0) as usize;
                             let selected = p.choices.get(idx).copied().unwrap_or("?");
                             let selected_text = if localize_params { crate::localization::text(selected) } else { selected };
-                            let r = crate::controls::Picker::new(("pc", tid.0, slot, p.id)).selected_text(selected_text).show_ui(ui, |ui| {
+                            let r = egui::ComboBox::from_id_salt(("pc", tid.0, slot, p.id)).selected_text(selected_text).show_ui(ui, |ui| {
                                 for (i, c) in p.choices.iter().enumerate() {
                                     let choice_text = if localize_params { crate::localization::text(c) } else { c };
-                                    ui.choose(&mut idx, i, choice_text);
+                                    ui.selectable_value(&mut idx, i, choice_text);
                                 }
                             });
                             x = idx as f32;
@@ -829,7 +832,7 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
     };
     let name = if extension == "nam" { "Load Amp File…" } else { "Load Preset File…" };
     let can_pick = app.services.pick_open.is_some();
-    let load = ui.add_enabled(can_pick, crate::controls::Action::new(crate::localization::text(name)));
+    let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text(name)));
     let load = if can_pick {
         load
     } else {

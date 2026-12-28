@@ -444,7 +444,9 @@ impl Picker {
                                     0
                                 }
                             });
-                            if step == 0 { None } else { rows.get(i.saturating_add_signed(step).min(rows.len() - 1)) }
+                            // Tab and assistive focus can enter a row without the
+                            // arrow filter. Install it before the next key arrives.
+                            if step != 0 || rows[i].0.gained_focus() { rows.get(i.saturating_add_signed(step).min(rows.len() - 1)) } else { None }
                         } else {
                             None
                         };
@@ -502,6 +504,10 @@ fn picker_moves_focus_and_activates_the_focused_choice() {
     assert_eq!(down.0, Some(2), "{down:?}");
     let up = frame(Some(egui::Key::ArrowUp), false);
     assert_eq!(up.0, Some(1), "{up:?}");
+    let tab = frame(Some(egui::Key::Tab), false);
+    assert_eq!(tab.0, Some(2), "{tab:?}");
+    let up = frame(Some(egui::Key::ArrowUp), false);
+    assert_eq!(up.0, Some(1), "after Tab: {up:?}");
     frame(Some(egui::Key::ArrowUp), false);
     let activated = frame(Some(egui::Key::Enter), false);
     assert_eq!(activated.1, 0, "{activated:?}");

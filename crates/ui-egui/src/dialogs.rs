@@ -1228,13 +1228,15 @@ fn strip_silence_form(
     ui.horizontal(|ui| {
         let mut mode = None;
         let mut rename = false;
-        if ui.action(crate::localization::text("Extract")).clicked() {
+        // These actions share the session's keyboard. The host has removed
+        // transport Space and held Enter from the events its buttons see.
+        if ui.button(crate::localization::text("Extract")).clicked() {
             mode = Some("extract");
         }
-        if ui.action(crate::localization::text("Rename…")).clicked() {
+        if ui.button(crate::localization::text("Rename…")).clicked() {
             rename = true;
         }
-        if ui.action(crate::localization::text("Separate")).clicked() {
+        if ui.button(crate::localization::text("Separate")).clicked() {
             mode = Some("separate");
         }
         // Enter on a focused Extract or Separate clicks that button, so Enter presses Strip only when neither was clicked.
@@ -2474,7 +2476,8 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
         });
     ui.rule();
     ui.horizontal(|ui| {
-        let cancel = ui.action(crate::localization::text("Cancel"));
+        let cancel = crate::localization::text("Cancel");
+        let cancel = if matches!(keys, ConfirmKeys::Session) { ui.button(cancel) } else { ui.action(cancel) };
         if focus == Some(DialogFocus::Cancel) {
             cancel.request_focus();
         }
