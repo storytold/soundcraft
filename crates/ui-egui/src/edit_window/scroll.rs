@@ -149,14 +149,24 @@ pub(crate) fn undo_pinched_press(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-/// Runs the commands of agents. A pinch that takes back the press that goes on keeps what they selected.
+/// Runs the commands of agents. A pinch that takes back the press that goes on keeps what they selected, and not what the
+/// press did: the tracks and the range count each for itself. A new range lets go of the clips.
 pub(crate) fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     let before = app.edit_layout.selected_before.is_some().then(|| selected(app.engine.session()));
     crate::control::drain(app, ctx);
     let Some(before) = before else { return };
     let now = selected(app.engine.session());
-    if let Some((kept, _)) = app.edit_layout.selected_before.as_mut().filter(|_| now != before) {
+    let Some((kept, _)) = app.edit_layout.selected_before.as_mut().filter(|_| now != before) else { return };
+    if kept.len() != now.len() || before.len() != now.len() {
         *kept = now;
+        return;
+    }
+    for ((kept, before), now) in kept.iter_mut().zip(&before).zip(&now) {
+        for keys in [&["tracks"][..], &["start", "end", "clips", "sources"]] {
+            if keys.iter().any(|key| before.get(key) != now.get(key)) {
+                keys.iter().filter_map(|key| Some((key, now.get(key)?))).for_each(|(key, value)| kept[*key] = value.clone());
+            }
+        }
     }
 }
 

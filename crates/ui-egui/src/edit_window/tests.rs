@@ -2253,19 +2253,25 @@ fn a_pinch_keeps_what_an_agent_selects_while_it_goes_on() {
     use egui::TouchPhase::{End, Move, Start};
     let select = json!({"start": 100, "end": 200});
     // How many inputs of the pinch come before the frame of the command, which brings the others.
-    for apart in 1..4 {
-        let (mut h, at, _) = drag_for("a clip");
+    for (what, apart) in [("a clip", 1), ("a selection", 1), ("a selection", 2), ("a selection", 3)] {
+        let (mut h, at, _) = drag_for(what);
+        let tracks = |h: &Harness<SoundApp>| h.state().engine.session().edit.selected_tracks.clone();
+        let last = h.state().engine.session().tracks.last().unwrap().id.0;
+        h.state_mut().engine.execute("edit.select", &json!({"tracks": [last], "exact": true})).unwrap();
+        let before = tracks(&h);
         let wide = samples_per_px(&h);
         let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
         let mut pinch =
             [finger(false, 1, Start, at), second(Start, 60.0), second(Move, 140.0), second(End, 140.0), finger(false, 1, End, at)].concat();
         let together = pinch.split_off(apart).concat();
         feed(&mut h, pinch);
+        assert_eq!(tracks(&h) != before, (what, apart) == ("a selection", 1), "{what}, {apart}: the press selects its track");
         send(&mut h, &select);
         feed(&mut h, vec![together]);
-        assert!(samples_per_px(&h) < wide, "{apart}: it zooms in");
+        assert!(samples_per_px(&h) < wide, "{what}, {apart}: it zooms in");
+        assert_eq!(tracks(&h), before, "{what}, {apart}");
         let selection = &h.state().engine.session().edit.selection;
-        assert_eq!((selection.start, selection.end), (100, 200), "{apart}");
+        assert_eq!((selection.start, selection.end), (100, 200), "{what}, {apart}");
     }
 }
 
