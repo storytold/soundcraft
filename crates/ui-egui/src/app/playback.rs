@@ -6,6 +6,9 @@ use crate::{TakeEnd, TakeTail};
 /// How long Stop and Record wait for the autosave to write the plan of a take waiting to be placed.
 const WAITING_TAKE_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long reading the files for a record pass may take with what is played meanwhile still in the pass.
+const SHORT_READ: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// What Stop's notice about a take it couldn't read back starts with.
 pub(super) fn take_unread() -> &'static str {
     crate::localization::text("A take couldn't be read from its Media Folder.")
@@ -520,10 +523,21 @@ impl SoundApp {
 
     /// Read what plays where a record pass from stop starts. A take is placed where the transport
     /// starts, so the input is armed right after this and not before; a pass that is refused reads nothing.
+    /// After a read longer than [`SHORT_READ`] the MIDI take begins again: what was played while the files
+    /// were read would all go to the start of the take.
     fn read_for_recording(&mut self, asked: Option<Range>) {
         if !self.is_playing() {
             let pass = self.pass_from_stop(asked);
+            let began = web_time::Instant::now();
             self.cue_disk(pass.from, pass.looped);
+            if began.elapsed() > SHORT_READ {
+                // The new start goes in before the queue is emptied, or a callback in between could still
+                // write what was played during the read into the take.
+                if let Some(m) = &self.midi_inputs {
+                    m.feed().begin_pass_from(pass.from);
+                }
+                self.begin_midi_take(Some(pass.from));
+            }
         }
     }
 
@@ -6750,6 +6764,60 @@ mod tests {
         assert_eq!(clips[0].start, 48_000);
         let soundcraft_model::ClipContent::Midi { sequence, .. } = &clips[0].content else { panic!("a MIDI clip") };
         assert_eq!(sequence.notes.iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), [(60, 0), (62, 0)]);
+    }
+
+    /// Reading the files that play where a pass starts can take long. What is played meanwhile is not
+    /// in the take, or it would all sound at its start; a key pressed right after is.
+    #[test]
+    fn a_key_pressed_during_a_long_read_is_not_in_the_take() {
+        let (mut app, track) = app_with_a_keyboard();
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("long.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480_000]] };
+        std::fs::write(&long, craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        app.run("file.import_audio", json!({"path": long, "link": true})).unwrap();
+        // Only the instrument track records.
+        let ids: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).filter(|id| *id != track).collect();
+        app.run("mix.record_arm", json!({"tracks": ids, "value": false})).unwrap();
+        app.run("edit.select", json!({"start": 48_000, "end": 48_000})).unwrap();
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        let (keys, window) = (std::sync::Arc::clone(&feed), std::thread::current().id());
+        // Set once Record is pressed: opening the file reads it too.
+        let pressed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let record = std::sync::Arc::clone(&pressed);
+        let audio = soundcraft_mix::open_streamed_mono(
+            &long,
+            48_000,
+            480_000,
+            move |_, n| {
+                if std::thread::current().id() != window {
+                    return Err("only this thread reads".into());
+                }
+                if record.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    keys.receive(0, &[0x90, 60, 100]);
+                    keys.receive(0, &[0x80, 60, 0]);
+                    keys.receive(0, &[0x90, 61, 100]);
+                    std::thread::sleep(super::SHORT_READ * 2);
+                }
+                Ok(vec![0.0; n])
+            },
+            None,
+        )
+        .unwrap();
+        let s = app.engine.session_mut();
+        let source = s.sources[0].id;
+        s.pool.insert(source, audio);
+        pressed.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.start_recording(None);
+        assert!(!pressed.load(std::sync::atomic::Ordering::Relaxed), "the file is read before playback starts");
+        feed.receive(0, &[0x90, 62, 100]);
+        let_the_engine_run();
+        app.stop_play();
+        let s = app.engine.session();
+        let clips = s.track(track).unwrap().clips();
+        assert_eq!(clips.len(), 1, "{}", app.ui.status);
+        let soundcraft_model::ClipContent::Midi { sequence, .. } = &clips[0].content else { panic!("a MIDI clip") };
+        assert_eq!(sequence.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [62]);
     }
 
     /// Stop before the audio engine has started the transport: a key held meanwhile makes no
