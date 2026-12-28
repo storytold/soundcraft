@@ -1010,7 +1010,8 @@ fn attack_start(ch: &[Vec<f32>], frame: usize, n: usize, sr: f32) -> (usize, f64
 }
 
 /// Strip Silence: ranges `(start, end)` (end exclusive) of material whose peak across channels
-/// exceeds `threshold_db`. Silent gaps shorter than `min_len` samples do not split a region.
+/// exceeds `threshold_db`. Silent runs shorter than `min_len` samples are kept, including at the
+/// start and end of the input.
 /// Each region is padded by `pad_before`/`pad_after` (clamped to the buffer) and overlapping
 /// regions are merged.
 pub fn non_silent_ranges(ch: &[Vec<f32>], threshold_db: f32, min_len: usize, pad_before: usize, pad_after: usize) -> Vec<(usize, usize)> {
@@ -1050,7 +1051,7 @@ impl SilenceScan {
                     self.raw.push((s, self.last_loud.saturating_add(1)));
                     self.start = Some(i);
                 }
-                None => self.start = Some(i),
+                None => self.start = Some(if i < self.min_len { 0 } else { i }),
                 _ => {}
             }
             self.last_loud = i;
@@ -1066,7 +1067,10 @@ impl SilenceScan {
     /// The regions found, padded and merged (see [`non_silent_ranges`]).
     pub fn finish(mut self, pad_before: u64, pad_after: u64) -> Vec<(u64, u64)> {
         if let Some(s) = self.start {
-            self.raw.push((s, self.last_loud.saturating_add(1)));
+            let end = self.last_loud.saturating_add(1);
+            self.raw.push((s, if self.len - end < self.min_len { self.len } else { end }));
+        } else if self.len > 0 && self.len < self.min_len {
+            self.raw.push((0, self.len));
         }
         let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.raw.len());
         for (s, e) in self.raw {

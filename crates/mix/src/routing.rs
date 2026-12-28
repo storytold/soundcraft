@@ -459,7 +459,11 @@ pub(crate) fn any_solo(s: &Session) -> bool {
 /// track. A VCA passes no audio, so the solo never mutes it: its fader still drives the members that sound. A folder
 /// may still be heard for what is in it ([`solo_muted_tracks`]).
 fn muted_by_itself(s: &Session, i: usize, t: &Track, any_solo: bool, folders: &FolderSolo) -> bool {
-    any_solo && t.kind != TrackKind::Vca && !t.mixer.solo_safe && !soloed(s, i, t, folders) && !receives_solo(s, t, folders)
+    any_solo
+        && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder)
+        && !t.mixer.solo_safe
+        && !soloed(s, i, t, folders)
+        && !receives_solo(s, t, folders)
 }
 
 /// Whether the solo mutes each track, in session order, into `muted`. A folder is heard when anything that
@@ -475,7 +479,12 @@ pub(crate) fn solo_muted_tracks(s: &Session, folders: &FolderSolo, muted: &mut V
         opened = false;
         for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Folder) {
             let is_muted = |i: usize| muted.get(i).copied().unwrap_or(false);
-            if is_muted(i) && s.tracks.iter().enumerate().any(|(j, o)| !o.inactive && o.kind != TrackKind::Vca && !is_muted(j) && feeds(o, t)) {
+            if is_muted(i)
+                && s.tracks
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| !o.inactive && !matches!(o.kind, TrackKind::Vca | TrackKind::BasicFolder) && !is_muted(j) && feeds(o, t))
+            {
                 if let Some(m) = muted.get_mut(i) {
                     *m = false;
                 }
@@ -502,10 +511,12 @@ fn muted_with_feeders(s: &Session, i: usize, t: &Track, any_solo: bool, folders:
         return true;
     }
     seen.push(t.id);
-    !s.tracks
-        .iter()
-        .enumerate()
-        .any(|(j, o)| !o.inactive && o.kind != TrackKind::Vca && feeds(o, t) && !muted_with_feeders(s, j, o, any_solo, folders, seen))
+    !s.tracks.iter().enumerate().any(|(j, o)| {
+        !o.inactive
+            && !matches!(o.kind, TrackKind::Vca | TrackKind::BasicFolder)
+            && feeds(o, t)
+            && !muted_with_feeders(s, j, o, any_solo, folders, seen)
+    })
 }
 
 /// Whether `t`'s external MIDI output is silent at `at`. On a MIDI track that is its Mute, the
