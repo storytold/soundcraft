@@ -1,7 +1,7 @@
 //! The one-value dialogs drawn by craft-ui's shared parameter dialog: Repeat (and the other `Dialog::Number` forms),
-//! Tempo Change, Fades and Elastic Properties. Each is a dialog named by its title whose controls are named by their
-//! visible labels and reached by Tab; Enter runs the dialog's command with the shown value, Escape closes it without
-//! running anything.
+//! Tempo Change, Key Change, Fades and Elastic Properties. Each is a dialog named by its title whose controls are named
+//! by their visible labels and reached by Tab; Enter runs the dialog's command with the shown value, Escape closes it
+//! without running anything.
 
 use egui::accesskit::{Live, Role, Toggled};
 use egui::{Event, Key, Modifiers, vec2};
@@ -105,8 +105,15 @@ fn tempo_change_opens_on_its_value_and_keeps_it_within_the_engine_limits() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.event(Event::Text("5000".into()));
     h.run_steps(2);
+    let before = h.state().engine.session().tempo.tempo_at_tick(0);
     press(&mut h, Key::Enter);
-    // The field clamps what it is given, so the dialog never sends a tempo the engine refuses.
+    // The field clamps what it is given and the Enter that clamped it shows the range alert, so the dialog stays open
+    // and sends nothing yet.
+    assert!(h.state().dialogs.open_name().is_some(), "the Enter that clamped the tempo keeps the dialog open");
+    assert_eq!(h.state().engine.session().tempo.tempo_at_tick(0), before, "nothing is sent while the alert shows");
+    // The next Enter sends the clamped value, so the dialog never sends a tempo the engine refuses.
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter on the clamped value closes the dialog");
     let bpm = h.state().engine.session().tempo.tempo_at_tick(0);
     assert!(bpm <= 1000.0 && bpm > 120.0, "the typed tempo is kept within the limit: {bpm}");
 }
@@ -276,9 +283,7 @@ fn repeat_runs_the_whole_count_its_field_shows_after_a_typed_fraction() {
             app.run("edit.select_all", serde_json::json!({})).unwrap();
             menus::invoke_menu(app, "edit.repeat", "Edit > Repeat...");
         });
-        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        h.event(Event::Text(typed.into()));
-        h.run_steps(2);
+        type_over(&mut h, typed);
         // Tab away so the field commits what was typed, then accept with OK.
         press(&mut h, Key::Tab);
         let shown = h.get_by_role_and_label(Role::SpinButton, "Value").accesskit_node().value().unwrap_or_default();
@@ -296,11 +301,61 @@ fn repeat_runs_the_whole_count_its_field_shows_after_a_typed_fraction() {
 #[test]
 fn shift_keeps_a_typed_fraction_of_a_second() {
     let mut h = harness(|app| menus::invoke_menu(app, "edit.shift", "Edit > Shift..."));
-    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.event(Event::Text("0.25".into()));
-    h.run_steps(2);
+    type_over(&mut h, "0.25");
     press(&mut h, Key::Tab);
     assert!(matches!(h.state().dialogs.open, Some(Dialog::Number { value, .. }) if (value - 0.25).abs() < 1e-9), "Shift keeps 0.25 s");
+}
+
+/// The menu item asks for the key instead of adding one, starts from the key in force at the insertion point, and
+/// respells a note the other scale writes differently.
+#[test]
+fn add_key_change_asks_for_the_key_and_adds_it_at_the_insertion_point() {
+    let mut h = harness(|app| {
+        app.run("event.add_key_change", serde_json::json!({"key": "Db major", "at": 0})).unwrap();
+        app.run("edit.select", serde_json::json!({"start": 96_000})).unwrap();
+        menus::invoke_menu(app, "event.add_key_change", "Event > Add Key Change...");
+    });
+    assert_eq!(h.state().engine.session().key_signatures.len(), 1, "nothing is added before OK");
+    let names = names_under(&h, "Key Change");
+    assert!(names.iter().any(|(role, name)| *role == Role::ComboBox && name.starts_with("Key")), "{names:?}");
+    h.get_by_role_and_label(Role::RadioButton, "Minor").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let expected = [(0, "Db major".to_owned()), (96_000, "C# minor".to_owned())];
+    assert_eq!(h.state().engine.session().key_signatures, expected);
+}
+
+/// The menu item adds even where a change sits at the insertion point: undoing that change while the dialog is open
+/// does not turn OK into a refused edit, and a file's several changes there are all replaced.
+#[test]
+fn add_key_change_at_an_occupied_position_still_adds() {
+    let mut h = harness(|app| {
+        app.run("event.add_key_change", serde_json::json!({"key": "Db major", "at": 96_000})).unwrap();
+        app.run("edit.select", serde_json::json!({"start": 96_000})).unwrap();
+        menus::invoke_menu(app, "event.add_key_change", "Event > Add Key Change...");
+    });
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::KeyChange { edits: false, .. })), "the menu opens an Add");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.session().key_signatures.is_empty());
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().key_signatures, [(96_000, "Db major".to_owned())]);
+
+    h.state_mut().engine.session_mut().key_signatures = vec![(96_000, "A major".to_owned()), (96_000, "E major".to_owned())];
+    let app = h.state_mut();
+    app.run("edit.select", serde_json::json!({"start": 96_000})).unwrap();
+    menus::invoke_menu(app, "event.add_key_change", "Event > Add Key Change...");
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "Minor").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    let keys = &h.state().engine.session().key_signatures;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(keys[0].1.ends_with("minor"), "{keys:?}");
 }
 
 /// Opens Elastic Properties from its menu item for the first clips of the demo's `tracks`, once `before` has run on them.
@@ -324,9 +379,9 @@ fn length(app: &SoundApp, id: ClipId) -> i64 {
     app.engine.session().find_clip(id).unwrap().1.length
 }
 
-/// The number shown in the Stretch ratio field; none while it is blank.
+/// The number shown in the Stretch ratio field; none while it is blank. Its decimal separator is the system's.
 fn shown_ratio(h: &AppHarness) -> Option<f64> {
-    h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").accesskit_node().value().and_then(|v| v.parse().ok())
+    h.get_by_role_and_label(Role::SpinButton, "Stretch ratio").accesskit_node().value().and_then(|v| v.replace(',', ".").parse().ok())
 }
 
 /// Whether a screen reader hears a status message with `text` in it.
@@ -335,9 +390,12 @@ fn heard(h: &AppHarness, text: &str) -> bool {
         .any(|n| n.accesskit_node().live() == Live::Polite && n.accesskit_node().label().is_some_and(|l| l.contains(text)))
 }
 
+/// Types `text` over what the focused field holds. A decimal point in it is typed as the decimal mark of the
+/// computer's region, the only one the fields take.
 fn type_over(h: &mut AppHarness, text: &str) {
+    let mark = craft_ui::runtime::env::Env::of_root(&h.ctx).units().reader(None).decimal_separator();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.event(Event::Text(text.into()));
+    h.event(Event::Text(text.replace('.', &mark.to_string())));
     h.run_steps(2);
 }
 
@@ -497,7 +555,7 @@ fn elastic_properties_stays_open_when_the_longer_clips_would_cover_each_other() 
 fn elastic_properties_takes_the_reason_for_a_refused_ratio_with_it_however_it_closes() {
     let ways: [(&str, fn(&mut SoundApp)); 3] = [
         ("Undo", |app| drop(app.run("edit.undo", json!({})).unwrap())),
-        ("a new session", |app| drop(app.run("session.new", json!({})).unwrap())),
+        ("a new session", |app| drop(app.run("session.new", json!({"replace": true})).unwrap())),
         ("another dialog", |app| menus::invoke_menu(app, "clip.rename", "Clip > Rename...")),
     ];
     for (name, close) in ways {

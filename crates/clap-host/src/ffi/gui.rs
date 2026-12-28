@@ -351,9 +351,9 @@ impl GuiLink {
         if let Some(s) = g.sizer.take() {
             s.set_target(None, false);
         }
-        // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
-        // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
         if g.created
+            // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
+            // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
             && let Some(f) = unsafe { g.gui.as_ref() }.and_then(|v| v.destroy)
         {
             // SAFETY: the plugin exists and has a created GUI; destroyed exactly once.
@@ -408,6 +408,19 @@ impl GuiLink {
         }
     }
 
+    /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
+    /// keeps the message queue busy (#1447). Main thread only.
+    pub fn service_window(&self) {
+        let g = self.lock();
+        if g.alive
+            && g.created
+            && !g.closing
+            && let Some(w) = &g.window
+        {
+            w.service();
+        }
+    }
+
     /// Main-thread housekeeping: runs a requested `on_main_thread`, restarts a plugin that asked
     /// for it (its new latency counts from there), follows the plugin's
     /// show/hide/closed requests, and returns the parameter edits reported since the last call.
@@ -434,11 +447,6 @@ impl GuiLink {
         if g.closing {
             GuiLink::close_gui(&mut g);
         } else if g.created {
-            // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
-            // the transport keeps the queue busy (#1447)
-            if let Some(w) = &g.window {
-                w.service();
-            }
             let resize = self.host.gui_resize.swap(0, Ordering::Relaxed);
             // An editor whose window the user closed is freed below: it is not told a size any more.
             if resize != 0

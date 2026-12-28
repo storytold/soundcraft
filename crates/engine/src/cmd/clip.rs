@@ -10,20 +10,32 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("clip.edit_lock", "Edit Lock/Unlock", ["Clip"], Some("Cmd+L"), "{clips?}", has_selection, |e, p| flag(
             e,
+            "clip.edit_lock",
             p,
             |c| c.edit_locked,
             |c, v| c.edit_locked = v
         )),
         cmd!("clip.time_lock", "Time Lock/Unlock", ["Clip"], Some("Ctrl+Alt+L"), "{clips?}", has_selection, |e, p| flag(
             e,
+            "clip.time_lock",
             p,
             |c| c.time_locked,
             |c, v| c.time_locked = v
         )),
-        cmd!("clip.send_to_back", "Send to Back", ["Clip"], Some("Alt+Shift+B"), "{clips?}", has_selection, |e, p| layer(e, p, false)),
-        cmd!("clip.bring_to_front", "Bring to Front", ["Clip"], Some("Alt+Shift+F"), "{clips?}", has_selection, |e, p| layer(e, p, true)),
+        cmd!("clip.send_to_back", "Send to Back", ["Clip"], Some("Alt+Shift+B"), "{clips?}", has_selection, |e, p| layer(
+            e,
+            "clip.send_to_back",
+            p,
+            false
+        )),
+        cmd!("clip.bring_to_front", "Bring to Front", ["Clip"], Some("Alt+Shift+F"), "{clips?}", has_selection, |e, p| layer(
+            e,
+            "clip.bring_to_front",
+            p,
+            true
+        )),
         cmd!("clip.rating", "Rating", ["Clip", "Rating"], Some("Cmd+Alt+0-5"), "{clips?, rating: 0..5}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "clip.rating", p)?;
             let r = i64_or(p, "rating", 0).clamp(0, 5) as u8;
             let s = e.session_mut();
             for id in &ids {
@@ -34,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"rating": r}))
         }),
         cmd!("clip.group", "Group", ["Clip"], Some("Cmd+Alt+G"), "{clips?}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "clip.group", p)?;
             if ids.len() < 2 {
                 return Err(bad("clip.group", "select two or more clips"));
             }
@@ -48,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"group": g}))
         }),
         cmd!("clip.ungroup", "Ungroup", ["Clip"], Some("Cmd+Alt+U"), "{clips?}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "clip.ungroup", p)?;
             let s = e.session_mut();
             for id in &ids {
                 if let Some(c) = s.find_clip_mut(*id) {
@@ -96,32 +108,43 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             gain_point_remove
         ),
-        cmd!("clip.gain_nudge_up", "Nudge Clip Gain Up", [], Some("Ctrl+Shift+Up"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, 1.0)),
-        cmd!("clip.gain_nudge_down", "Nudge Clip Gain Down", [], Some("Ctrl+Shift+Down"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, -1.0)),
+        cmd!("clip.gain_nudge_up", "Nudge Clip Gain Up", [], Some("Ctrl+Shift+Up"), "{clips?}", has_selection, |e, p| nudge_gain(
+            e,
+            "clip.gain_nudge_up",
+            p,
+            1.0
+        )),
+        cmd!("clip.gain_nudge_down", "Nudge Clip Gain Down", [], Some("Ctrl+Shift+Down"), "{clips?}", has_selection, |e, p| nudge_gain(
+            e,
+            "clip.gain_nudge_down",
+            p,
+            -1.0
+        )),
         cmd!("clip.gain_render", "Render", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "clip.gain_render", p)?;
             let mut n = 0;
-            for id in ids {
-                if crate::io::render_clip_gain(e, "clip.gain_render", id, false)? {
+            for id in &ids {
+                if crate::io::render_clip_gain(e, "clip.gain_render", *id, false)? {
                     n += 1
                 }
             }
+            if n == 0 && ids.iter().any(|id| soundcraft_mix::clip_gain_bypassed(e.session(), *id)) {
+                return Err(bad("clip.gain_render", "the clip gain is bypassed, so there is nothing to render"));
+            }
             Ok(json!({"rendered": n}))
         }),
-        cmd!("clip.gain_bypass", "Bypass", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
-            let s = e.session_mut();
-            for id in &ids {
-                if let Some(c) = s.find_clip_mut(*id) {
-                    c.gain_db = 0.0;
-                    c.gain_env.clear()
-                }
-            }
-            Ok(json!({}))
-        }),
+        cmd!(
+            "clip.gain_bypass",
+            "Bypass",
+            ["Clip", "Clip Gain"],
+            None,
+            "{clips?, value?} — bypass the clips' gain but keep it, or make it count again; value is true or false, left out to toggle",
+            has_selection,
+            gain_bypass
+        ),
         cmd!("clip.identify_sync_point", "Identify Sync Point", ["Clip"], Some("Cmd+,"), "{clip?, at?}", has_selection, |e, p| {
             let at = position_param(e, "clip.identify_sync_point", p, "at")?.unwrap_or(e.session().edit.selection.start);
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "clip.identify_sync_point", p)?;
             let s = e.session_mut();
             for id in &ids {
                 if let Some(c) = s.find_clip_mut(*id) {
@@ -133,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("clip.remove_sync_point", "Remove Sync Point", ["Clip"], None, "{clips?}", has_sync_point, remove_sync_point),
         cmd!("clip.quantize_to_grid", "Quantize to Grid", ["Clip"], Some("Cmd+0"), "{clips?}", has_selection, quantize_to_grid),
         cmd!("clip.color", "Clip Color", [], None, "{clips?, color: [r,g,b] | null}", has_selection, |e, p| {
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "clip.color", p)?;
             let col = p.get("color").and_then(Value::as_array).map(|a| {
                 let g = |i: usize| a.get(i).and_then(Value::as_u64).unwrap_or(0).min(255) as u8;
                 [g(0), g(1), g(2)]
@@ -161,7 +184,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Audio File",
             [],
             None,
-            "{source: id, track?: id|name (default: a new track), at?: position}",
+            "{source: id, track?: id|name of an audio track with at least the file's channels (default: a new track), at?: position}",
             always,
             |e, p| {
                 let src = p
@@ -176,10 +199,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     .source(src)
                     .map(|x| (x.name.clone(), i64::try_from(x.frames).unwrap_or(0), usize::from(x.channels)))
                     .ok_or_else(|| bad("clip.place_source", "no such audio file"))?;
+                if let Some(why) = track.and_then(|t| crate::edit::source_refusal(e.session(), src, t)) {
+                    return Err(bad("clip.place_source", why));
+                }
                 let s = e.session_mut();
                 let t = match track {
-                    Some(t) if s.track(t).is_some_and(|x| x.kind == soundcraft_model::TrackKind::Audio) => t,
-                    Some(_) => return Err(bad("clip.place_source", "audio files go on audio tracks")),
+                    Some(t) => t,
                     None => {
                         let t = s.add_track(soundcraft_model::TrackKind::Audio, crate::io::new_track_format(chans), Some(&name));
                         crate::no_input::assign_first_input(s, t)
@@ -198,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("clip.capture", "Capture...", ["Clip"], Some("Cmd+R"), "{name?}", has_range, |e, p| {
             // Captures the selection as a new whole-file-referencing clip in the clip list (we keep it on the track).
             let name = str_param(p, "name").unwrap_or("Captured").to_string();
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "clip.capture", p)?;
             let s = e.session_mut();
             for id in &ids {
                 if let Some(c) = s.find_clip_mut(*id) {
@@ -213,9 +238,10 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Warp clips. On Elastic tracks the material is rendered with a pitch-preserving time stretch
 /// (the original source is remembered in `edit.values` so Remove Warp restores it).
 fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.elastic_properties", p)?;
     let ratio = f64_or(p, "ratio", 1.0).clamp(0.05, 20.0);
     refuse_covered_clips(e.session(), &ids, ratio)?;
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut rendered = 0;
     let mut skipped = 0;
@@ -226,10 +252,8 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         let key = |k: &str| format!("elastic.{}.{k}", id.0);
         let orig = warp_original(s, *id);
         let mut base = c.clone();
-        if let Some((src, off, len)) = orig {
-            base.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
-            base.length = len.max(1);
-            base.stretch = 1.0;
+        if let Some(orig) = orig {
+            orig.put_back(&mut base);
         }
         if elastic.is_none() || !base.is_audio() {
             if let Some(cm) = s.find_clip_mut(*id) {
@@ -238,7 +262,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let out_len = soundcraft_time::to_samples(base.length as f64 * ratio).max(1);
-        let Some(src) = super::more_util::render_stretched(s, "clip.elastic_properties", &base, out_len)? else {
+        let Some(src) = super::more_util::render_stretched(s, folder.as_ref(), "clip.elastic_properties", &base, out_len)? else {
             skipped += 1;
             continue;
         };
@@ -248,6 +272,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             s.edit.values.insert(key("src"), source.0 as f64);
             s.edit.values.insert(key("off"), offset as f64);
             s.edit.values.insert(key("len"), base.length as f64);
+            s.edit.values.insert(key("stretch"), base.stretch);
         }
         s.edit.values.insert(key("ratio"), ratio);
         let mut nc = base;
@@ -274,7 +299,7 @@ fn refuse_covered_clips(s: &soundcraft_model::Session, ids: &[ClipId], ratio: f6
     }
     let stretch = |id: &ClipId| {
         let (track, c) = s.find_clip(*id)?;
-        let (source, len) = warp_original(s, *id).map_or((c.source(), c.length), |(src, _, len)| (Some(src), len.max(1)));
+        let (source, len) = warp_original(s, *id).map_or((c.source(), c.length), |orig| (Some(orig.source), orig.length));
         let elastic = s.track(track)?.elastic.as_deref().is_some_and(|a| a != "varispeed");
         let rendered = elastic && source.is_some_and(|src| s.pool.get(src).is_some());
         let len = if rendered { soundcraft_time::to_samples(len as f64 * ratio).max(1) } else { c.length };
@@ -294,45 +319,73 @@ fn refuse_covered_clips(s: &soundcraft_model::Session, ids: &[ClipId], ratio: f6
 }
 
 fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.remove_warp", p)?;
     let s = e.session_mut();
     let mut n = 0;
     for id in &ids {
         let key = |k: &str| format!("elastic.{}.{k}", id.0);
         let orig = warp_original(s, *id);
+        // Without a rendered warp there is only the speed that Elastic Properties sets on a track without Elastic Audio.
+        // The stretch of a conformed clip belongs to its length: the clip would lose audio without it.
+        let conformed = s.edit.values.contains_key(&format!("clip.bpm.{}", id.0));
+        let speed_only = !conformed && s.find_clip(*id).is_some_and(|(t, _)| !renders_warps(s, t));
         if let Some(c) = s.find_clip_mut(*id) {
-            c.stretch = 1.0;
-            if let Some((src, off, len)) = orig {
-                c.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
-                c.length = len.max(1);
+            if let Some(orig) = orig {
+                orig.put_back(c);
                 c.clamp_fades();
                 n += 1;
+            } else if speed_only {
+                c.stretch = 1.0;
             }
         }
-        for k in ["src", "off", "len", "ratio"] {
+        for k in ["src", "off", "len", "stretch", "ratio"] {
             s.edit.values.remove(&key(k));
         }
     }
     Ok(json!({"restored": n}))
 }
 
+/// Whether warping a clip on track `t` renders its audio. Otherwise only the clip's speed changes.
+fn renders_warps(s: &soundcraft_model::Session, t: soundcraft_model::TrackId) -> bool {
+    s.track(t).and_then(|x| x.elastic.as_deref()).is_some_and(|a| a != "varispeed")
+}
+
+/// What a clip played before its first warp.
+#[derive(Clone, Copy)]
+pub(super) struct WarpOriginal {
+    pub(super) source: soundcraft_model::SourceId,
+    offset: Samples,
+    length: Samples,
+    /// How much Conform to Tempo had stretched the clip by then: `length` holds `length / stretch` samples of the file.
+    stretch: f64,
+}
+
+impl WarpOriginal {
+    fn put_back(self, c: &mut soundcraft_model::Clip) {
+        c.content = soundcraft_model::ClipContent::Audio { source: self.source, offset: self.offset };
+        c.length = self.length;
+        c.stretch = self.stretch;
+    }
+}
+
 /// The audio a warped clip was rendered from, while that file is still in the session.
-pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
+pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<WarpOriginal> {
     let v = |k: &str| s.edit.values.get(&format!("elastic.{}.{k}", id.0)).copied();
-    let src = soundcraft_model::SourceId(v("src")? as u64);
-    s.source(src)?;
-    Some((src, v("off")? as i64, v("len")? as i64))
+    let source = soundcraft_model::SourceId(v("src")? as u64);
+    s.source(source)?;
+    // Sessions saved before the stretch was recorded don't have it.
+    let stretch = v("stretch").filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.0);
+    Some(WarpOriginal { source, offset: v("off")? as i64, length: (v("len")? as i64).max(1), stretch })
 }
 
 /// The ratio `clip.elastic_properties` would be given to leave clip `id` as fast as it is, within the range the command
 /// takes. As long too, unless a warped clip was trimmed, split or fitted since: the command renders all of the audio
-/// before the warp. Neither is certain for a clip conformed to the tempo before its first warp: the warp doesn't record
-/// that stretch, and Conform to Tempo goes on from the length it had then. None when it isn't an audio clip.
+/// before the warp. Neither is certain for a clip conformed to the tempo both before and after its first warp: Conform to
+/// Tempo goes on from the length it recorded the first time. None when it isn't an audio clip.
 pub fn elastic_ratio(s: &soundcraft_model::Session, id: ClipId) -> Option<f64> {
     let (t, c) = s.find_clip(id).filter(|(_, c)| c.is_audio())?;
     let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
-    let renders = s.track(t).and_then(|x| x.elastic.as_deref()).is_some_and(|a| a != "varispeed");
-    let ratio = if !renders {
+    let ratio = if !renders_warps(s, t) {
         stretch
     } else if warp_original(s, id).is_some() {
         // Counted from the audio before the warp; Conform to Tempo may have stretched the warped clip since.
@@ -344,8 +397,8 @@ pub fn elastic_ratio(s: &soundcraft_model::Session, id: ClipId) -> Option<f64> {
     Some(ratio.clamp(0.05, 20.0))
 }
 
-fn flag(e: &mut Engine, p: &Value, get: fn(&soundcraft_model::Clip) -> bool, set: fn(&mut soundcraft_model::Clip, bool)) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+fn flag(e: &mut Engine, cmd: &str, p: &Value, get: fn(&soundcraft_model::Clip) -> bool, set: fn(&mut soundcraft_model::Clip, bool)) -> Result<Value> {
+    let ids = clip_ids_param(e, cmd, p)?;
     let s = e.session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !ids.iter().all(|id| s.find_clip(*id).is_some_and(|(_, c)| get(c))));
     for id in &ids {
@@ -356,8 +409,8 @@ fn flag(e: &mut Engine, p: &Value, get: fn(&soundcraft_model::Clip) -> bool, set
     Ok(json!({"value": v, "clips": ids.len()}))
 }
 
-fn layer(e: &mut Engine, p: &Value, front: bool) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+fn layer(e: &mut Engine, cmd: &str, p: &Value, front: bool) -> Result<Value> {
+    let ids = clip_ids_param(e, cmd, p)?;
     let s = e.session_mut();
     for t in &mut s.tracks {
         if let Some(pl) = t.playlist_mut() {
@@ -378,9 +431,9 @@ fn layer(e: &mut Engine, p: &Value, front: bool) -> Result<Value> {
 const MAX_LOOPS: i64 = 1000;
 
 fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.loop", p)?;
     let count = i64_or(p, "count", 4).clamp(1, MAX_LOOPS);
-    let total = position_param(e, "clip.loop", p, "length")?;
+    let total = super::sample_amount_param(e, "clip.loop", p, "length")?;
     let fill = p.get("fill").and_then(Value::as_bool).unwrap_or(false);
     let s = e.session_mut();
     let session_end = s.content_end();
@@ -443,7 +496,7 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad("clip.rename", "`name` required"))?.to_string();
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.rename", p)?;
     let s = e.session_mut();
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
@@ -454,7 +507,7 @@ fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn gain(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.gain", p)?;
     let abs = p.get("db").and_then(Value::as_f64);
     let delta = p.get("delta_db").and_then(Value::as_f64);
     if abs.is_none() && delta.is_none() {
@@ -464,16 +517,49 @@ fn gain(e: &mut Engine, p: &Value) -> Result<Value> {
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
             let v = abs.unwrap_or(f64::from(c.gain_db) + delta.unwrap_or(0.0));
-            c.gain_db = if v.is_finite() { (v as f32).clamp(-144.0, 36.0) } else { c.gain_db };
+            c.gain_db = if v.is_finite() { (v as f32).clamp(-144.0, super::mix::CLIP_GAIN_SET_MAX_DB) } else { c.gain_db };
         }
     }
     Ok(json!({"clips": ids.len()}))
 }
 
-/// The audio clips `p` names (or the selected ones) that span session position `at`, ends included.
-fn audio_clips_at(e: &Engine, p: &Value, at: Samples) -> Vec<ClipId> {
+/// The clips among `ids` with a clip gain to bypass, or one that is bypassed.
+fn with_gain(s: &soundcraft_model::Session, ids: Vec<ClipId>) -> Vec<ClipId> {
+    let has_gain = |c: &soundcraft_model::Clip| c.is_audio() && (c.gain_db != 0.0 || !c.gain_env.is_empty());
+    ids.into_iter().filter(|id| soundcraft_mix::clip_gain_bypassed(s, *id) || s.find_clip(*id).is_some_and(|(_, c)| has_gain(c))).collect()
+}
+
+/// Whether the clip gain of the selected clips is bypassed: all of it, where some have none.
+pub fn selected_gain_is_bypassed(e: &Engine) -> bool {
     let s = e.session();
-    clip_ids_param(e, p).into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| c.is_audio() && at >= c.start && at <= c.end())).collect()
+    let clips = with_gain(s, e.target_clips());
+    !clips.is_empty() && clips.iter().all(|id| soundcraft_mix::clip_gain_bypassed(s, *id))
+}
+
+fn gain_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
+    // Toggles only when `value` is left out: any other non-boolean is an error that changes nothing.
+    let value = match p.get("value") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad("clip.gain_bypass", "value must be true or false, or left out to toggle"))?),
+    };
+    let s = e.session();
+    let ids = with_gain(s, clip_ids_param(e, "clip.gain_bypass", p)?);
+    if ids.is_empty() {
+        return Err(bad("clip.gain_bypass", "the clip has no clip gain"));
+    }
+    let on = value.unwrap_or_else(|| !ids.iter().all(|id| soundcraft_mix::clip_gain_bypassed(s, *id)));
+    let s = e.session_mut();
+    for id in &ids {
+        crate::clip_effects::bypass_gain(s, *id, on);
+    }
+    Ok(json!({"bypass": on, "clips": ids.len()}))
+}
+
+/// The audio clips `p` names (or the selected ones) that span session position `at`, ends included.
+fn audio_clips_at(e: &Engine, cmd: &str, p: &Value, at: Samples) -> Result<Vec<ClipId>> {
+    let s = e.session();
+    let ids = clip_ids_param(e, cmd, p)?;
+    Ok(ids.into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| c.is_audio() && at >= c.start && at <= c.end())).collect())
 }
 
 /// Put a breakpoint at `at` (from the clip start) in an envelope kept in time order, replacing one already there.
@@ -509,7 +595,7 @@ fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let db = (db as f32).clamp(-144.0, 36.0);
     let from = position_param(e, CMD, p, "from")?;
     let anchor = p.get("anchor").and_then(Value::as_bool).unwrap_or(true);
-    let mut ids = audio_clips_at(e, p, at);
+    let mut ids = audio_clips_at(e, CMD, p, at)?;
     if ids.is_empty() {
         return Err(bad(CMD, "no audio clip at `at`"));
     }
@@ -543,7 +629,7 @@ fn gain_point_remove(e: &mut Engine, p: &Value) -> Result<Value> {
     let at = position_param(e, CMD, p, "at")?.ok_or_else(|| bad(CMD, "`at` required"))?;
     let s = e.session();
     let has_point = |c: &soundcraft_model::Clip| c.gain_env.iter().any(|&(o, _)| o == at.saturating_sub(c.start));
-    let ids: Vec<ClipId> = clip_ids_param(e, p).into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| has_point(c))).collect();
+    let ids: Vec<ClipId> = clip_ids_param(e, CMD, p)?.into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| has_point(c))).collect();
     if ids.is_empty() {
         return Err(bad(CMD, "no clip gain breakpoint at `at`"));
     }
@@ -560,15 +646,15 @@ fn gain_point_remove(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": ids.len()}))
 }
 
-fn nudge_gain(e: &mut Engine, p: &Value, db: f64) -> Result<Value> {
-    let clips = clip_ids_param(e, p);
+fn nudge_gain(e: &mut Engine, cmd: &str, p: &Value, db: f64) -> Result<Value> {
+    let clips = clip_ids_param(e, cmd, p)?;
     gain(e, &json!({"clips": clips, "delta_db": db}))
 }
 
 /// Sync point 0 is "none" (edit_window only draws one when > 0).
 fn has_sync_point(e: &Engine) -> std::result::Result<(), String> {
     let s = e.session();
-    if clip_ids_param(e, &json!({})).iter().any(|id| s.find_clip(*id).is_some_and(|(_, c)| c.sync_point != 0)) {
+    if e.target_clips().iter().any(|id| s.find_clip(*id).is_some_and(|(_, c)| c.sync_point != 0)) {
         Ok(())
     } else {
         Err("no selected clip has a sync point".into())
@@ -578,7 +664,8 @@ fn has_sync_point(e: &Engine) -> std::result::Result<(), String> {
 fn remove_sync_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     // Only clips that have a point are touched, so a call that changes nothing leaves no undo step.
-    let ids: Vec<ClipId> = clip_ids_param(e, p).into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| c.sync_point != 0)).collect();
+    let ids: Vec<ClipId> =
+        clip_ids_param(e, "clip.remove_sync_point", p)?.into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| c.sync_point != 0)).collect();
     if !ids.is_empty() {
         let s = e.session_mut();
         for id in &ids {
@@ -591,7 +678,7 @@ fn remove_sync_point(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn quantize_to_grid(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.quantize_to_grid", p)?;
     let s = e.session();
     let moves: Vec<(soundcraft_model::ClipId, i64)> =
         ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, crate::edit::grid_delta(s, c, 0, false, &ids)))).collect();
@@ -778,6 +865,103 @@ mod tests {
             // On the Elastic Audio track the stretch is in the rendered audio.
             assert_eq!(shape(&e).1, if algorithm == "none" { stretch } else { 1.0 }, "{algorithm} after {before:?}: {ratio}");
         }
+    }
+
+    /// A clip conformed from 60 to the session's 120 BPM, half its length, with its tone in the second half only.
+    fn conformed_clip() -> (crate::Engine, TrackId, ClipId) {
+        let (mut e, t, cid) = elastic_clip(20_000, 10_000, 20_000);
+        e.execute("clip.conform_to_tempo", &json!({"clips": [cid], "source_bpm": 60.0})).unwrap();
+        (e, t, cid)
+    }
+
+    /// The loudest sample in the first and in the second half of the clip.
+    fn half_peaks(e: &crate::Engine, t: TrackId, cid: ClipId) -> [f32; 2] {
+        let range = e.session().find_clip(cid).unwrap().1.range();
+        let mid = range.start + range.len() / 2;
+        let peak = |a, b| {
+            soundcraft_mix::render_clips(e.session(), t, soundcraft_time::Range::new(a, b)).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()))
+        };
+        // Clear of the middle, where the stretched tone may start a little early.
+        [peak(range.start, mid - range.len() / 10), peak(mid + range.len() / 10, range.end)]
+    }
+
+    /// Every warp of a conformed clip plays all of what the clip played, not only the first one, and Remove Warp gives it
+    /// back conformed.
+    #[test]
+    fn a_conformed_clip_keeps_all_its_audio_when_warped_again() {
+        let (mut e, t, cid) = conformed_clip();
+        let whole = |e: &crate::Engine, what: &str| {
+            let [first, second] = half_peaks(e, t, cid);
+            assert!(first < 0.05 && second > 0.3, "{what}: {first} then {second}");
+        };
+        let before = e.session().find_clip(cid).unwrap().1.clone();
+        whole(&e, "conformed");
+        for ratio in [1.0, 1.5, 1.5, 0.8, 1.0] {
+            e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": ratio})).unwrap();
+            let length = e.session().find_clip(cid).unwrap().1.length;
+            assert_eq!(length, soundcraft_time::to_samples(before.length as f64 * ratio), "ratio {ratio}");
+            assert_eq!(super::elastic_ratio(e.session(), cid), Some(ratio));
+            whole(&e, &format!("ratio {ratio}"));
+        }
+        e.execute("clip.remove_warp", &json!({"clips": [cid]})).unwrap();
+        let after = e.session().find_clip(cid).unwrap().1.clone();
+        assert_eq!((&after.content, after.length, after.stretch), (&before.content, before.length, before.stretch));
+        assert!(!e.session().edit.values.keys().any(|k| k.starts_with(&format!("elastic.{}.", cid.0))));
+    }
+
+    /// Without the recorded stretch, as saved by older versions, a warped clip is taken as before.
+    #[test]
+    fn a_warped_clip_without_a_recorded_stretch_warps_and_unwarps_as_before() {
+        for saved in [None, Some(0.0), Some(f64::NAN)] {
+            let (mut e, _, cid) = conformed_clip();
+            e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": 1.5})).unwrap();
+            let key = format!("elastic.{}.stretch", cid.0);
+            e.session_mut().edit.values.remove(&key).unwrap();
+            e.session_mut().edit.values.extend(saved.map(|x| (key, x)));
+            e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": 2.0})).unwrap();
+            assert_eq!(e.session().find_clip(cid).unwrap().1.length, 20_000);
+            e.execute("clip.remove_warp", &json!({"clips": [cid]})).unwrap();
+            let c = e.session().find_clip(cid).unwrap().1;
+            assert_eq!((c.length, c.stretch), (10_000, 1.0), "{saved:?}");
+        }
+    }
+
+    /// Remove Warp has nothing to take from a clip that is only conformed, nor from one whose warp is gone already.
+    #[test]
+    fn remove_warp_leaves_a_clip_without_a_warp_as_it_plays() {
+        for warped in [false, true] {
+            let (mut e, t, cid) = conformed_clip();
+            let before = e.session().find_clip(cid).unwrap().1.clone();
+            // The second piece of a split has no tempo recorded for it.
+            let pieces = if warped {
+                e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": 1.5})).unwrap();
+                e.execute("clip.remove_warp", &json!({"clips": [cid]})).unwrap();
+                vec![before]
+            } else {
+                assert_eq!(crate::edit::separate_at(e.session_mut(), t, before.start + before.length / 4), 1);
+                e.session().track(t).unwrap().clips().to_vec()
+            };
+            let ids: Vec<_> = pieces.iter().map(|c| c.id).collect();
+            let out = e.execute("clip.remove_warp", &json!({"clips": ids})).unwrap();
+            assert_eq!(out["restored"], 0);
+            for c in &pieces {
+                let after = e.session().find_clip(c.id).unwrap().1;
+                assert_eq!((&after.content, after.length, after.stretch), (&c.content, c.length, c.stretch), "warped before: {warped}");
+            }
+            let [first, second] = half_peaks(&e, t, pieces.last().unwrap().id);
+            assert!(second > 0.3, "warped before: {warped}, {first} then {second}");
+        }
+    }
+
+    /// On a track without Elastic Audio, Elastic Properties changes only the speed, and Remove Warp takes that back.
+    #[test]
+    fn remove_warp_takes_back_the_speed_of_a_clip_without_elastic_audio() {
+        let (mut e, t, cid) = elastic_clip(20_000, 10_000, 20_000);
+        e.session_mut().track_mut(t).unwrap().elastic = None;
+        e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": 1.5})).unwrap();
+        assert_eq!(e.session().find_clip(cid).unwrap().1.stretch, 1.5);
+        e.execute("clip.remove_warp", &json!({"clips": [cid]})).unwrap();
+        assert_eq!(e.session().find_clip(cid).unwrap().1.stretch, 1.0);
     }
 
     #[test]

@@ -16,10 +16,11 @@ pub(crate) mod escape;
 mod history;
 pub(crate) mod keyboard_shortcuts;
 pub(crate) mod list_focus;
+mod list_search;
 mod memory;
 mod plugin_view;
 mod plugins;
-pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset_as};
+pub(crate) use plugins::{preset_dir, preset_file, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name};
 mod step_grid;
 pub(crate) use step_grid::{VELOCITY_GESTURE, has_keyboard as step_grid_has_keyboard};
 mod tracks;
@@ -27,24 +28,29 @@ mod transport;
 
 use about::{about, session_info};
 pub use clips::clip_list;
+pub(crate) use clips::switch_clip_list_kind;
 pub use color_palette::PaletteTarget;
 pub(crate) use color_palette::{retarget as palette_retarget, target_color as palette_target_color};
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
-pub(crate) use midi_editor::fret_has_keyboard;
+pub(crate) use midi_editor::{fret_has_keyboard, roll_has_keyboard};
 pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
+pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 
 pub mod extra_windows;
 pub mod impulse_window;
 pub(crate) mod look_window;
 pub mod midi_editor;
+pub(crate) mod more_outputs;
 pub mod sampler_window;
 pub mod score_editor;
+pub mod tuner;
 pub mod video_window;
 pub mod windows;
+pub mod workspace;
 
 fn panel_header(ui: &mut Ui, title: &str) {
     panel_header_before(ui, title, f32::INFINITY);

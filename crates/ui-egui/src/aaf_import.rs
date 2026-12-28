@@ -161,11 +161,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 state.report = Some(v);
                 state.open = false;
                 let offline = offline(state.report.as_ref()).len();
-                app.ui.status = if offline > 0 {
+                app.ui.say(if offline > 0 {
                     crate::localized_format!("AAF imported, with {n} recording(s) offline.", n = offline)
                 } else {
                     "AAF imported as new editable tracks. Save the session to collect copied media.".into()
-                };
+                });
             }
             Err(e) => state.error = Some(e),
         }
@@ -237,15 +237,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui.group(|ui| {
                         ui.label(RichText::new("Timecode Mapping").strong());
-                        ui.radio_value(&mut state.absolute,true,"Maintain absolute timecode");
-                        ui.radio_value(&mut state.absolute,false,"Relative to session start");
+                        crate::widgets::radio_value(ui, &mut state.absolute,true,"Maintain absolute timecode");
+                        crate::widgets::radio_value(ui, &mut state.absolute,false,"Relative to session start");
                         ui.horizontal(|ui|{let label=ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
                         ui.small(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label()));
                         ui.small("An empty destination adopts the source rate and timecode. No sample-rate conversion.");
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Initial import scope").strong());
-                    if embedded { ui.small(crate::localization::text("Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations.")); } else { ui.small("New tracks and editable clips. Clip gain, automation, parametric fades, video, plugins and routing are not transferred. Existing playlists are not replaced."); }
+                    if embedded { ui.small(crate::localization::text("Clip gain, gain lines, fades and markers are transferred. See the import warnings for effects and approximations.")); } else { ui.small(crate::localization::text("New tracks and editable clips. The compatibility and media report says which clip levels are transferred. Automation other than level envelopes on edits, parametric fades, video, plugins and routing are not. Existing playlists are not replaced.")); }
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {

@@ -44,8 +44,12 @@ const RING: usize = 65_536;
 /// partitions are longer.
 const FADE: usize = 4096;
 const MAX_PREDELAY_MS: f32 = 250.0;
+/// Another pre-delay is reached with a crossfade of this many samples.
+const XFADE: usize = 256;
 /// A longer response is cut to this length.
 pub const MAX_IMPULSE_SECONDS: f32 = 30.0;
+/// In a session at a higher rate a response plays as loud as it does at this one.
+const LEVEL_RATE: f32 = 48_000.0;
 /// The per-sample mix and gain of a stretch of a block are worked out for all channels at once.
 const RAMP: usize = 256;
 
@@ -238,17 +242,56 @@ impl Output {
         }
     }
 
-    /// The next sample, `delay` samples late.
-    fn next(&mut self, delay: usize) -> f32 {
+    /// Takes the next sample into the pre-delay.
+    fn push(&mut self) {
         let wet = self.ring.get_mut(self.now % RING).map_or(0.0, std::mem::take);
         self.now += 1;
-        let len = self.pre.len().max(1);
+        self.pre_at = (self.pre_at + 1) % self.pre.len().max(1);
         if let Some(slot) = self.pre.get_mut(self.pre_at) {
             *slot = wet;
         }
-        let late = self.pre.get((self.pre_at + len - delay.min(len - 1)) % len).copied().unwrap_or(0.0);
-        self.pre_at = (self.pre_at + 1) % len;
-        late
+    }
+
+    /// The reverb as it was `delay` samples before the one taken last.
+    fn late(&self, delay: usize) -> f32 {
+        let len = self.pre.len().max(1);
+        self.pre.get((self.pre_at + len - delay.min(len - 1)) % len).copied().unwrap_or(0.0)
+    }
+}
+
+/// The pre-delay that sounds, in whole samples. It moves to another one with a crossfade: a jump
+/// would click, and a glide would bend the pitch of the reverb.
+#[derive(Default)]
+struct PreDelay {
+    /// `None` until something plays: a reverb starts at its pre-delay, whenever that was set.
+    now: Option<usize>,
+    /// Where the crossfade under way leads, and how many samples of it are left.
+    next: usize,
+    left: usize,
+}
+
+impl PreDelay {
+    /// Heads for `wanted`. A crossfade under way ends first: leading it elsewhere would click.
+    fn aim(&mut self, wanted: usize) {
+        let now = *self.now.get_or_insert(wanted);
+        if self.left == 0 && now != wanted {
+            (self.next, self.left) = (wanted, XFADE);
+        }
+    }
+
+    /// The longest pre-delay that sounds now.
+    fn longest(&self) -> usize {
+        self.now.unwrap_or(0).max(if self.left > 0 { self.next } else { 0 })
+    }
+
+    /// `n` samples have played, no more than were left of a crossfade under way.
+    fn advance(&mut self, n: usize) {
+        if self.left > 0 {
+            self.left = self.left.saturating_sub(n);
+            if self.left == 0 {
+                self.now = Some(self.next);
+            }
+        }
     }
 }
 
@@ -356,6 +399,7 @@ pub struct ConvolutionReverb {
     outputs: Vec<Output>,
     /// One for each of [`STAGES`].
     transforms: Vec<Transform>,
+    pre: PreDelay,
     mix: Smoother,
     gain: Smoother,
     ramp: [(f32, f32); RAMP],
@@ -380,6 +424,7 @@ impl ConvolutionReverb {
             lanes: Vec::new(),
             outputs: Vec::new(),
             transforms: STAGES.iter().map(|(size, ..)| Transform::new(&mut planner, *size)).collect(),
+            pre: PreDelay::default(),
             mix: Smoother::new(0.0),
             gain: Smoother::new(1.0),
             ramp: [(0.0, 0.0); RAMP],
@@ -413,16 +458,12 @@ impl ConvolutionReverb {
         self.frames.min(ends.max().unwrap_or(0).max(BLOCK))
     }
 
-    /// The response at the session's rate, at most [`MAX_IMPULSE_SECONDS`] long, scaled so that the
-    /// louder of its channels has an energy of 1: noise comes out as loud as it went in, whatever
-    /// level the file was recorded at. In true stereo that is the louder side, with what reaches it
-    /// from both.
-    fn fitted(&self) -> Vec<Vec<f32>> {
-        let (from, to) = (self.impulse_sr.round() as u32, self.sr.round() as u32);
-        let mut taps = if from == to || self.impulse.is_empty() { self.impulse.clone() } else { crate::offline::resample(&self.impulse, from, to) };
-        let most = (MAX_IMPULSE_SECONDS * self.sr) as usize;
-        let energy = |c: &Vec<f32>| c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>();
-        taps.iter_mut().for_each(|c| c.truncate(most));
+    /// The response at `rate`, at most [`MAX_IMPULSE_SECONDS`] long, as loud as its file has it.
+    fn at_rate(&self, rate: f32) -> Vec<Vec<f32>> {
+        let (from, to) = (self.impulse_sr.round() as u32, rate.round() as u32);
+        let mut taps =
+            if from == to || self.impulse.is_empty() { self.impulse.clone() } else { crate::offline::resample_response(&self.impulse, from, to) };
+        taps.iter_mut().for_each(|c| c.truncate((MAX_IMPULSE_SECONDS * rate) as usize));
         // Only a stereo track has the two sides that a true-stereo response tells apart. Any other
         // plays it as the stereo response it is to a sound in the middle.
         if let [ll, lr, rl, rr] = taps.as_slice()
@@ -430,15 +471,34 @@ impl ConvolutionReverb {
         {
             taps = vec![sum(ll, rl), sum(lr, rr)];
         }
-        let loudest = match taps.as_slice() {
+        taps
+    }
+
+    /// The response at the session's rate, scaled so that the louder of its channels has an energy
+    /// of 1: noise comes out as loud as it went in, whatever level the file was recorded at. In true
+    /// stereo that is the louder side, with what reaches it from both.
+    ///
+    /// At twice the rate the same response has twice the samples, so with an energy of 1 it would
+    /// play what people hear 3 dB louder. Above [`LEVEL_RATE`] it is scaled to the level it has
+    /// there instead, but never to an energy above 1: a response with hardly anything below 24 kHz
+    /// would be raised without limit.
+    fn fitted(&self) -> Vec<Vec<f32>> {
+        let energy = |c: &Vec<f32>| c.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>();
+        let loudest = |taps: &[Vec<f32>]| match taps {
             [ll, lr, rl, rr] => (energy(ll) + energy(rl)).max(energy(lr) + energy(rr)),
             _ => taps.iter().map(energy).fold(0.0, f64::max),
         };
-        if loudest <= 0.0 || !loudest.is_finite() {
+        let mut taps = self.at_rate(self.sr);
+        let all = loudest(&taps);
+        if all <= 0.0 || !all.is_finite() {
             return Vec::new();
         }
         // In double precision: the scale of a very quiet response is beyond what a single holds.
-        let scale = 1.0 / loudest.sqrt();
+        let mut scale = 1.0 / all.sqrt();
+        if self.sr > LEVEL_RATE {
+            let audible = loudest(&self.at_rate(LEVEL_RATE));
+            scale = scale.min(f64::from(LEVEL_RATE) / f64::from(self.sr) / audible.sqrt());
+        }
         taps.iter_mut().flatten().for_each(|v| *v = (f64::from(*v) * scale) as f32);
         taps
     }
@@ -466,6 +526,7 @@ impl ConvolutionReverb {
             outputs.push(Output { ring: vec![0.0; RING], now: 0, pre: vec![0.0; pre], pre_at: 0 });
         }
         (self.lanes, self.outputs) = (lanes, outputs);
+        self.pre = PreDelay::default();
     }
 }
 
@@ -560,6 +621,7 @@ impl Plugin for ConvolutionReverb {
     fn reset(&mut self) {
         self.lanes.iter_mut().for_each(Lane::clear);
         self.outputs.iter_mut().for_each(Output::clear);
+        self.pre = PreDelay::default();
         self.mix.snap();
         self.gain.snap();
     }
@@ -581,11 +643,14 @@ impl Plugin for ConvolutionReverb {
             return;
         }
         let frames = frames_in(io, frames, ch);
-        let delay = self.pre_delay();
+        let wanted = self.pre_delay();
         let heard = self.heard();
         let mut done = 0;
         while done < frames {
-            let n = (frames - done).min(RAMP);
+            self.pre.aim(wanted);
+            let PreDelay { now, next, left } = self.pre;
+            let delay = now.unwrap_or(wanted);
+            let n = (frames - done).min(RAMP).min(if left > 0 { left } else { RAMP });
             for slot in self.ramp.iter_mut().take(n) {
                 *slot = (self.mix.next(), self.gain.next());
             }
@@ -597,17 +662,25 @@ impl Plugin for ConvolutionReverb {
             }
             for (out, buf) in self.outputs.iter_mut().zip(io.iter_mut()).take(ch) {
                 let Some(stretch) = buf.get_mut(done..done + n) else { continue };
-                for (x, (mix, gain)) in stretch.iter_mut().zip(self.ramp) {
+                for (i, (x, (mix, gain))) in stretch.iter_mut().zip(self.ramp).enumerate() {
                     let dry = if x.is_finite() { *x } else { 0.0 };
-                    *x = dry * (1.0 - mix) + out.next(delay) * gain * mix;
+                    out.push();
+                    let mut wet = out.late(delay);
+                    if left > 0 {
+                        let t = 1.0 - (left - i) as f32 / XFADE as f32;
+                        wet = wet * (1.0 - t) + out.late(next) * t;
+                    }
+                    *x = dry * (1.0 - mix) + wet * gain * mix;
                 }
             }
+            self.pre.advance(n);
             done += n;
         }
     }
 
     fn tail_samples(&self) -> usize {
-        if self.lanes.is_empty() { 0 } else { self.pre_delay() + self.played() }
+        // While the pre-delay moves, the ones on the way still sound.
+        if self.lanes.is_empty() { 0 } else { self.pre_delay().max(self.pre.longest()) + self.played() }
     }
 }
 
@@ -801,6 +874,81 @@ mod tests {
     }
 
     #[test]
+    fn a_response_is_as_loud_in_a_session_at_a_higher_rate() {
+        // A tenth of a second of a room in stereo, the right side quieter, recorded at `rate`.
+        let side = |seed: u32, rate: f32, level: f32| -> Vec<f32> {
+            let (mut low, steps) = (0.0, noise(seed, (0.1 * rate) as usize));
+            let mut fall = |i: usize, v: &f32| {
+                low += 0.2 * (v - low);
+                level * low * (-(i as f32) / (0.02 * rate)).exp()
+            };
+            steps.iter().enumerate().map(|(i, v)| fall(i, v)).collect()
+        };
+        // How loud a tone comes out on each channel once the whole response sounds, in dB.
+        let level = |impulse: &[Vec<f32>], rate: f32, channels: usize, session: f32| -> Vec<f32> {
+            let mut r = reverb(impulse.to_vec(), rate, channels);
+            r.prepare(session, 512, channels);
+            let tone: Vec<f32> = (0..(0.15 * session) as usize).map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / session).sin()).collect();
+            let from = (0.11 * session) as usize;
+            let rms = |c: &Vec<f32>| (c[from..].iter().map(|v| v * v).sum::<f32>() / (c.len() - from) as f32).sqrt();
+            run(&mut r, &vec![tone; channels], 512).iter().map(|c| crate::gain_to_db(rms(c))).collect()
+        };
+        for rate in [48_000.0, 96_000.0] {
+            let stereo = [side(30, rate, 0.2), side(31, rate, 0.1)];
+            for (impulse, channels) in [(&stereo[..1], 1), (&stereo[..], 1), (&stereo[..], 2)] {
+                let want = level(impulse, rate, channels, 48_000.0);
+                for session in [88_200.0, 96_000.0, 192_000.0] {
+                    let got = level(impulse, rate, channels, session);
+                    let same = got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.5);
+                    assert!(same, "a {rate} Hz response on {channels} channels: {got:?} dB at {session} Hz, {want:?} at 48 kHz");
+                }
+            }
+        }
+    }
+
+    /// Half of a sample's wave at another rate comes before it. A response that opens with its direct sound, as a trimmed
+    /// one does, keeps that half: its direct sound and its echo stay as loud against each other.
+    #[test]
+    fn a_response_that_opens_with_its_direct_sound_is_as_loud_at_every_rate() {
+        // An echo 10 ms after the direct sound: against each other at 1 kHz with this sign, and together with the other.
+        for echo in [-0.3, 0.3] {
+            for rate in [44_100.0, 48_000.0, 96_000.0] {
+                let mut impulse = vec![0.0; (0.1 * rate) as usize];
+                impulse[0] = 1.0;
+                impulse[(0.01 * rate) as usize] = echo;
+                let level = |session: f32, hz: f32| {
+                    let mut r = reverb(vec![impulse.clone()], rate, 1);
+                    r.prepare(session, 512, 1);
+                    let tone: Vec<f32> = (0..(0.2 * session) as usize).map(|i| (std::f32::consts::TAU * hz * i as f32 / session).sin()).collect();
+                    let y = run(&mut r, &[tone], 512).remove(0);
+                    let steady = &y[(0.1 * session) as usize..];
+                    crate::gain_to_db((2.0 * steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt())
+                };
+                for hz in [100.0, 1000.0, 5000.0] {
+                    let want = crate::gain_to_db((1.0 + echo) / (1.0 + echo * echo).sqrt());
+                    for session in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 192_000.0] {
+                        let got = level(session, hz);
+                        assert!((got - want).abs() < 0.5, "echo {echo} at {rate} Hz in a session at {session} Hz: {got} dB at {hz} Hz, not {want}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nearly all of it is above what a session at 48 kHz can hold: brought to the level it has
+    /// there, it would come out hundreds of times too loud.
+    #[test]
+    fn a_response_of_ultrasound_is_not_raised_above_the_track() {
+        let whistle = (0..9600).map(|i| (std::f32::consts::TAU * 40_000.0 * i as f32 / 96_000.0).sin()).collect();
+        let mut r = reverb(vec![whistle], 96_000.0, 1);
+        r.prepare(96_000.0, 512, 1);
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let x = noise(32, 48_000);
+        let y = run(&mut r, std::slice::from_ref(&x), 512).remove(0);
+        assert!(rms(&y) < 2.0 * rms(&x), "{} from {}", rms(&y), rms(&x));
+    }
+
+    #[test]
     fn mix_gain_pre_delay_and_length_shape_the_reverb() {
         let x = noise(10, 12_000);
         let mut click = vec![0.0; 1];
@@ -828,6 +976,61 @@ mod tests {
         assert!(rms(&y[..4096]) > 1e-3, "the part that is kept sounds");
         assert_eq!(rms(&y[2 * 4096 + 512..]), 0.0, "the part that is cut does not");
         assert!(r.tail_samples() <= 2 * 4096 + 512, "{}", r.tail_samples());
+    }
+
+    #[test]
+    fn a_pre_delay_that_moves_does_not_click() {
+        let tone: Vec<f32> = (0..96_000).map(|i| 0.5 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin()).collect();
+        let steepest = |x: &[f32]| x.windows(2).fold(0.0_f32, |m, w| m.max((w[1] - w[0]).abs()));
+        // In one go to where the tone is half a wave further on, and a little at every block for a second.
+        for (step, block) in [(102.27, 512), (0.14, 64), (1.1, 512), (2.2, 1024)] {
+            let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+            let (mut y, mut ms) = (Vec::new(), 0.0_f32);
+            for (i, x) in tone.chunks(block).enumerate() {
+                if i * block >= 24_000 {
+                    ms = (ms + step).min(102.27);
+                }
+                r.set_param("pre_delay", ms);
+                y.extend(run(&mut r, &[x.to_vec()], block).remove(0));
+            }
+            assert!(steepest(&y) < 2.0 * steepest(&tone), "steps of {step} ms: {} in a tone that moves by {}", steepest(&y), steepest(&tone));
+            let late = (ms * 48.0) as usize;
+            close(&y[84_000..], &tone[84_000 - late..96_000 - late], 1e-4);
+        }
+    }
+
+    /// Whichever way the pre-delay moves, and wherever its crossfades are, nothing sounds after the tail.
+    #[test]
+    fn the_tail_covers_a_pre_delay_that_moves() {
+        for steps in [&[10.0, 0.0][..], &[0.0, 10.0], &[0.0, 10.0, 0.0]] {
+            for wait in [1, 100, 255, 256, 257] {
+                let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+                r.set_param("pre_delay", steps[0]);
+                run(&mut r, &[vec![1.0; 1024]], 512);
+                for ms in &steps[1..] {
+                    r.set_param("pre_delay", *ms);
+                    run(&mut r, &[vec![1.0; wait]], 512);
+                }
+                let tail = r.tail_samples();
+                let after = run(&mut r, &[vec![0.0; 4096]], 512).remove(0);
+                let last = after.iter().rposition(|v| *v != 0.0).map_or(0, |at| at + 1);
+                assert!(last <= tail, "{steps:?} ms, {wait} samples each: heard for {last}, tail {tail}");
+            }
+        }
+    }
+
+    /// The mixer sends the settings after the reset: a bounce that starts with a sound has its reverb where it belongs.
+    #[test]
+    fn a_pre_delay_set_before_anything_plays_is_there_at_once() {
+        let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+        let mut x = vec![0.0; 1000];
+        x[0] = 1.0;
+        run(&mut r, std::slice::from_ref(&x), 512);
+        r.reset();
+        r.set_param("pre_delay", 10.0);
+        let mut want = vec![0.0; 1000];
+        want[480] = 1.0;
+        close(&run(&mut r, &[x], 512).remove(0), &want, 1e-4);
     }
 
     #[test]

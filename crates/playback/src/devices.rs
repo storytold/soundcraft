@@ -32,6 +32,9 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// Device buffer in frames.
     pub buffer_size: Option<u32>,
+    /// Further output devices, each with the hardware outputs it plays ([`crate::extra`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_outputs: Vec<crate::extra::ExtraOutput>,
 }
 
 /// One device as the settings window lists it.
@@ -43,6 +46,9 @@ pub struct DeviceInfo {
     pub is_default: bool,
     /// Most channels any usable configuration offers.
     pub max_channels: u16,
+    /// The channel counts it offers.
+    #[serde(skip)]
+    pub channel_counts: Vec<u16>,
     /// Standard rates the device accepts (in a format the streams convert).
     pub sample_rates: Vec<u32>,
     /// The rates (lowest, highest) it accepts, standard or not.
@@ -57,6 +63,12 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    /// How many outputs open for a main mix of `width` channels where only that many are asked for
+    /// (all systems but Core Audio): the most up to `width`, else what the device has.
+    pub fn opened_outputs(&self, width: u16) -> u16 {
+        self.channel_counts.iter().copied().filter(|n| (2..=width.max(2)).contains(n)).max().unwrap_or(self.max_channels)
+    }
+
     /// Standard buffer sizes the device runs with at `rate`: those inside its range (all of them
     /// when the range is unknown) that are not too short for a sound server.
     pub fn buffer_sizes(&self, rate: u32) -> Vec<u32> {
@@ -137,6 +149,42 @@ struct Ident {
 /// The audio system's id for `d` (empty when the system gives none).
 pub(crate) fn device_id(d: &cpal::Device) -> String {
     d.id().map(|id| id.id().to_owned()).unwrap_or_default()
+}
+
+/// Whether the id of `d` stands for one interface: not that of a Core Audio aggregate device, which can take its input
+/// from one and its output from another, nor an ALSA device that doesn't name its card (set up by hand, it can do so too).
+pub(crate) fn one_device(d: &cpal::Device) -> bool {
+    use cpal::traits::DeviceTrait;
+    let kind = d.description().map(|about| about.interface_type()).ok();
+    d.id().is_ok_and(|id| names_one_interface(id.host().name(), id.id(), kind))
+}
+
+fn names_one_interface(host: &str, id: &str, kind: Option<cpal::InterfaceType>) -> bool {
+    kind != Some(cpal::InterfaceType::Aggregate) && (host != "ALSA" || id.contains("CARD="))
+}
+
+/// Whether an output and an input, each a name and an id, are known to run on one clock: one
+/// device both ways, or the two sides of one ALSA card or of one Windows interface (its sides have
+/// ids of their own, and are named "Speakers (Interface)" and "Microphone (Interface)"; Windows
+/// numbers a second interface of that name). `false` also where that can't be told: ALSA's own
+/// "default" and the sound servers can be another card each way.
+pub(crate) fn one_clock(output: (&str, &str), input: (&str, &str)) -> bool {
+    /// What a side belongs to.
+    fn interface<'a>((name, id): (&'a str, &'a str)) -> Option<&'a str> {
+        // Only Windows' own endpoint ids have this.
+        if id.contains("{0.0.") {
+            return name.split_once(" (")?.1.strip_suffix(')').filter(|interface| !interface.is_empty());
+        }
+        id.split_once("CARD=").map(|(_, card)| card.split(',').next().unwrap_or(card))
+    }
+    match (interface(output), interface(input)) {
+        (Some(output), Some(input)) => output == input,
+        (None, None) => {
+            let name = output.1.rsplit(':').next().unwrap_or_default();
+            output.1 == input.1 && !matches!(name, "" | "default" | "sysdefault" | "pipewire" | "pulse")
+        }
+        _ => false,
+    }
 }
 
 /// The name and id of `d`, or `None` when it has no readable name.
@@ -226,7 +274,8 @@ fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> 
     } else {
         d.supported_input_configs().ok()?.filter(|c| format_rank(c.sample_format()).is_some()).collect()
     };
-    let max_channels = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().unwrap_or(0);
+    let channel_counts: Vec<u16> = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).collect();
+    let max_channels = channel_counts.iter().copied().max().unwrap_or(0);
     let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();
     let rate_ranges = ranges.iter().map(|c| (c.min_sample_rate(), c.max_sample_rate())).collect();
     let (mut buffer_min, mut buffer_max) = (None::<u32>, None::<u32>);
@@ -238,7 +287,7 @@ fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> 
     }
     let Ident { name, id } = ident.clone();
     let server = d.id().is_ok_and(|id| behind_server(id.host().name(), id.id()));
-    Some(DeviceInfo { is_default, name, id, max_channels, sample_rates, rate_ranges, buffer_min, buffer_max, server })
+    Some(DeviceInfo { is_default, name, id, max_channels, channel_counts, sample_rates, rate_ranges, buffer_min, buffer_max, server })
 }
 
 /// The output (or input) devices of `host` as the settings window lists them.
@@ -296,26 +345,30 @@ pub fn audio_systems() -> Vec<AudioSystem> {
 /// `HostUnavailable`, `DeviceBusy` and `BackendError` stay log-only until their retry/rebuild
 /// policies exist.
 pub(crate) fn stream_lost(e: &cpal::Error) -> bool {
+    kind_lost(e.kind(), cfg!(any(target_os = "ios", target_os = "android")))
+}
+
+fn kind_lost(kind: cpal::ErrorKind, mobile: bool) -> bool {
     // ErrorKind is non-exhaustive; an equality test avoids a wildcard match arm.
-    let kind = e.kind();
-    kind == cpal::ErrorKind::DeviceNotAvailable || kind == cpal::ErrorKind::StreamInvalidated
+    kind == cpal::ErrorKind::DeviceNotAvailable || (!mobile && kind == cpal::ErrorKind::StreamInvalidated)
 }
 
 /// The device's configuration at `sample_rate` in the best sample format these streams convert.
 /// cpal 0.18 ranks `I24` (and `F64`) above `I16` when it picks a default configuration, so a
 /// default alone can name a format the callbacks do not decode; this looks for the same rate in a
 /// format [`FORMATS`] holds. The exact channel count is preferred; when the device offers none in
-/// a usable format at that rate (for example only an 8-channel F32 stream), the closest available
-/// channel count is used instead. Both callbacks fold or copy channels, so a wider or narrower
-/// device stream is better than falling back to the silent clock. Callers pass a requested count
-/// of at least 2 for output; input may ask for mono.
+/// a usable format at that rate (for example only an 8-channel F32 stream), the fallback takes the
+/// best usable format first, then the closest channel count (more channels break the tie). Both
+/// callbacks fold or copy channels, so a wider or narrower device stream is better than falling
+/// back to the silent clock. Callers pass a requested count of at least 2 for output; input may
+/// ask for mono.
 pub(crate) fn supported_format_config(
     configs: &[cpal::SupportedStreamConfigRange],
     sample_rate: u32,
     channels: u16,
 ) -> Option<cpal::SupportedStreamConfig> {
     let usable = || configs.iter().filter(|c| c.contains_rate(sample_rate)).filter_map(|c| format_rank(c.sample_format()).map(|rank| (rank, c)));
-    // Exact count first, then the nearest count (more channels breaks the tie).
+    // Exact count first; otherwise the best format, then the nearest count (more channels break the tie).
     let exact = usable().filter(|(_, c)| c.channels() == channels).min_by_key(|(rank, _)| *rank);
     let best = exact.or_else(|| {
         usable().min_by_key(|(rank, c)| {
@@ -469,6 +522,12 @@ pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item
     lazy_candidates(chosen, move || default, move |tried| fallback_devices(&host, tried, output))
 }
 
+/// The output device of `host` that the saved `name` means, and no other in its place.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    find_saved(name, host.output_devices().ok()?, ident)
+}
+
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
 /// size the open stream reports it runs at, when it reports one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,6 +666,7 @@ mod tests {
             input: None,
             sample_rate: Some(48_000),
             buffer_size: Some(256),
+            extra_outputs: vec![crate::extra::ExtraOutput { device: "Line 3-4".into(), first: 2, channels: 2 }],
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
@@ -655,11 +715,24 @@ mod tests {
 
     /// Only device-not-available and invalidated-stream errors stop playback; other cpal errors are treated as
     /// recoverable.
+    /// cpal's iOS backend raises `StreamInvalidated` for audio-session route changes the app
+    /// causes itself (category change, override, route configuration) while the stream keeps
+    /// running; on mobile only a missing device stops the stream.
+    #[test]
+    fn mobile_keeps_streams_through_invalidation_notices() {
+        assert!(kind_lost(cpal::ErrorKind::DeviceNotAvailable, true));
+        assert!(!kind_lost(cpal::ErrorKind::StreamInvalidated, true));
+        assert!(kind_lost(cpal::ErrorKind::StreamInvalidated, false));
+    }
+
     #[test]
     fn only_a_dead_stream_is_reported() {
         let error = |kind| cpal::Error::with_message(kind, "test");
+        let mobile = cfg!(any(target_os = "ios", target_os = "android"));
         assert!(stream_lost(&error(cpal::ErrorKind::DeviceNotAvailable)));
-        assert!(stream_lost(&error(cpal::ErrorKind::StreamInvalidated)), "the stream must be rebuilt");
+        // The desktop rule (rebuild required) does not hold on mobile, where the
+        // same kind also reports app-caused route changes the stream survives.
+        assert_eq!(stream_lost(&error(cpal::ErrorKind::StreamInvalidated)), !mobile, "the stream must be rebuilt on desktop");
         for kind in [
             cpal::ErrorKind::DeviceChanged,
             cpal::ErrorKind::DeviceBusy,
@@ -685,6 +758,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: Some(64),
@@ -717,6 +791,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![],
             rate_ranges: vec![],
             buffer_min: Some(1),
@@ -746,6 +821,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![],
             rate_ranges,
             buffer_min: None,
@@ -939,6 +1015,34 @@ mod tests {
         }
     }
 
+    /// Low Latency Monitoring leaves an input to the interface only when that interface plays as well.
+    #[test]
+    fn only_a_device_known_to_be_the_same_shares_a_clock() {
+        let ids = |output, input| one_clock(("", output), ("", input));
+        assert!(ids("hw:CARD=USB,DEV=0", "hw:CARD=USB,DEV=0"));
+        assert!(ids("sysdefault:CARD=USB", "plughw:CARD=USB,DEV=0"));
+        assert!(ids("AppleUSBAudioEngine:1", "AppleUSBAudioEngine:1"));
+        assert!(!ids("hw:CARD=USB,DEV=0", "hw:CARD=USB2,DEV=0"));
+        assert!(!ids("AppleUSBAudioEngine:1", "BuiltInMicrophoneDevice"));
+        for unsaid in ["", "default", "pipewire", "pulse"] {
+            assert!(!ids(unsaid, unsaid), "{unsaid}");
+        }
+        let windows = |output, input| one_clock((output, "{0.0.0.00000000}.{a}"), (input, "{0.0.1.00000000}.{b}"));
+        assert!(windows("Speakers (Interface (4 in))", "Line In (Interface (4 in))"));
+        assert!(!windows("Speakers (Interface)", "Microphone (2- Interface)"));
+        assert!(!windows("Speakers (Interface)", "Microphone (Webcam)"));
+        assert!(!windows("Speakers", "Speakers"), "no interface is named");
+    }
+
+    #[test]
+    fn an_id_can_stand_for_several_interfaces() {
+        let one = |host, id, kind| names_one_interface(host, id, Some(kind));
+        assert!(one("CoreAudio", "AppleUSBAudioEngine:1", cpal::InterfaceType::Usb));
+        assert!(!one("CoreAudio", "Desk", cpal::InterfaceType::Aggregate));
+        assert!(one("ALSA", "hw:CARD=USB,DEV=0", cpal::InterfaceType::Unknown));
+        assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
+    }
+
     /// Two devices of one name: the window says which one is open, not which one was chosen.
     #[test]
     fn the_open_device_is_told_from_another_of_its_name() {
@@ -954,6 +1058,7 @@ mod tests {
             id: id.into(),
             is_default: false,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: None,

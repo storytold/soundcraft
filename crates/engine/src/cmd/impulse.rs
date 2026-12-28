@@ -24,7 +24,7 @@ const CLEAR: &str = "mix.impulse_clear";
 /// Largest file decoded for a response (frames × channels): the reverb plays at most its first
 /// thirty seconds, and a file is read whole before it is cut. Two minutes of 192 kHz stereo, one of
 /// true stereo.
-const MAX_IMPULSE_VALUES: usize = 192_000 * 120 * 2;
+pub(super) const MAX_IMPULSE_VALUES: usize = 192_000 * 120 * 2;
 
 /// What the names of the four mono files of a true-stereo set end in, before the extension, in the
 /// order of the response's channels: the side the sound was on, then the side it was heard on.
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The track and slot a command names, which must hold the IR Reverb.
-fn reverb_slot(e: &Engine, cmd: &str, p: &Value) -> Result<(TrackId, usize)> {
+pub(super) fn reverb_slot(e: &Engine, cmd: &str, p: &Value) -> Result<(TrackId, usize)> {
     let (t, slot) = super::mix::track_slot(e, p, cmd, INSERT_SLOTS)?;
     let held = e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).map(|i| i.plugin.as_str());
     match held {
@@ -87,9 +87,12 @@ fn read(path: &Path) -> Result<Response> {
     Ok(Response { name, format: FileFormat::of(&file), audio })
 }
 
-/// The true-stereo set ([`SET`]) that the file at `path` is one of: its name, and its four files.
-/// `None` for a file with none of the others beside it, which is a response of its own.
-fn set_of(path: &Path) -> Option<(String, [PathBuf; 4])> {
+/// A true-stereo set ([`SET`]): its name, and its four files.
+pub(super) type Set = (String, [PathBuf; 4]);
+
+/// The set that the file at `path` is one of. `None` for a file with none of the others beside it,
+/// which is a response of its own.
+pub(super) fn set_of(path: &Path) -> Option<Set> {
     let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
     let room = SET.iter().find_map(|end| stem.strip_suffix(end)).filter(|room| !room.is_empty())?;
     let files = SET.map(|end| path.with_file_name(format!("{room}{end}.{ext}")));
@@ -126,19 +129,21 @@ fn read_set(name: String, files: &[PathBuf; 4]) -> Result<Response> {
 
 fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` required"))?.to_string();
-    let (t, slot) = reverb_slot(e, LOAD, p)?;
+    let at = reverb_slot(e, LOAD, p)?;
+    load_file(e, at, &path, set_of(Path::new(&path)).as_ref(), None)
+}
+
+/// Makes the audio file at `path`, or the true-stereo `set` it is one of, the response of the IR Reverb
+/// in this track and slot, called `called` in the session (without one, the file's or the set's own name).
+pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str, set: Option<&Set>, called: Option<&str>) -> Result<Value> {
     // Everything that can fail comes before the session is touched.
-    let (Response { name, format, audio: buf }, files, origin) = match set_of(Path::new(&path)) {
+    let (Response { name, format, audio: buf }, files, origin) = match set {
         // No one file holds this audio, so the source names none until the session is saved.
-        Some((name, files)) => (read_set(name, &files)?, files.iter().map(|f| f.to_string_lossy().into_owned()).collect(), None),
-        None => (read(Path::new(&path))?, vec![path.clone()], Some(path.as_str())),
+        Some((name, files)) => (read_set(name.clone(), files)?, files.iter().map(|f| f.to_string_lossy().into_owned()).collect(), None),
+        None => (read(Path::new(path))?, vec![path.to_string()], Some(path)),
     };
     let channels = buf.num_channels();
-    if !matches!(channels, 1 | 2 | 4) {
-        return Err(EngineError::Io(format!(
-            "{name}: {channels} channels; the IR Reverb plays a mono, a stereo or a true-stereo (four-channel) impulse response"
-        )));
-    }
+    check_channels(&name, channels)?;
     // Only what the reverb plays counts: it cuts a response at its longest.
     let played = (f64::from(MAX_IMPULSE_SECONDS) * f64::from(buf.sample_rate)) as usize;
     if buf.channels.iter().flat_map(|c| c.iter().take(played)).all(|v| *v == 0.0) {
@@ -147,7 +152,7 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     // As for a sampler's sample: a track preset finds the same response by this in a session at another
     // rate. For a set, which no one file holds, it is that of the four files put together.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES).map_err(|r| {
+    let buf = crate::io::response_at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES).map_err(|r| {
         EngineError::Io(format!(
             "{name}: {}",
             r.message("too long for an impulse response (at 192 kHz, two minutes of stereo or one of true stereo at most)")
@@ -155,11 +160,17 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     })?;
     let s = e.session_mut();
     let src = crate::io::add_source(s, &name, buf, origin, format);
+    if let (Some(called), Some(new)) = (called, s.sources.last_mut()) {
+        new.name = called.to_string();
+    }
     let (frames, rate, stem) = s.source(src).map_or((0, 0, String::new()), |x| (x.frames, x.sample_rate, x.name.clone()));
     let main = soundcraft_mix::main_channels(s);
     let stereo = s.track(t).is_some_and(|tr| soundcraft_mix::strip_processing_format(tr, main).channels() == 2);
-    reverb_mut(e, LOAD, t, slot)?.sample = Some(src);
+    let had = reverb_mut(e, LOAD, t, slot)?.sample.replace(src);
     super::track_more::remember_file_audio(e, src, own);
+    if let Some(had) = had {
+        super::impulse_library::drop_tried(e, had);
+    }
     let mut reply =
         json!({"track": t, "slot": slot, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate, "files": files});
     if channels == 4
@@ -169,6 +180,16 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
         o.insert("warning".into(), json!("only a stereo track plays a true-stereo response in full; on this one it is folded down"));
     }
     Ok(reply)
+}
+
+/// Refuses a file with a number of channels that the reverb has no use for.
+pub(super) fn check_channels(name: &str, channels: u16) -> Result<()> {
+    if !matches!(channels, 1 | 2 | 4) {
+        return Err(EngineError::Io(format!(
+            "{name}: {channels} channels; the IR Reverb plays a mono, a stereo or a true-stereo (four-channel) impulse response"
+        )));
+    }
+    Ok(())
 }
 
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -270,6 +291,80 @@ mod tests {
         wav(&nearer, 48_000, vec![click(4800, 2400, 1.0)]);
         e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": nearer.to_string_lossy()})).unwrap();
         assert_eq!(loudest(&e, 1).0, 3400);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A response that opens with its direct sound, as a trimmed one does, keeps that sound's level against the rest at
+    /// every rate, and in a session that is saved and opened again.
+    #[test]
+    fn a_response_that_opens_with_its_direct_sound_is_as_loud_in_a_session_at_every_rate() {
+        let d = dir("level");
+        let echo = -0.3;
+        // Tone and echo take whole turns of 10 ms, so the echo comes straight off the direct sound.
+        let want = 20.0 * ((1.0 + echo) / (1.0f32 + echo * echo).sqrt()).log10();
+        for session in [44_100u32, 48_000, 96_000, 192_000] {
+            let tone = d.join(format!("tone{session}.wav"));
+            wav(&tone, session, vec![(0..session / 5).map(|i| 0.25 * (std::f32::consts::TAU * 1000.0 * i as f32 / session as f32).sin()).collect()]);
+            // How loud the second half of the tone is, in dB.
+            let level = |e: &Engine| {
+                let out = soundcraft_mix::render_range(e.session(), Range::new(0, i64::from(session / 5)), 512);
+                let steady = &out[0][session as usize / 10..];
+                10.0 * (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).log10()
+            };
+            for rate in [44_100u32, 48_000, 96_000] {
+                let room = d.join(format!("room{rate}.wav"));
+                let mut response = click(rate as usize / 10, 0, 0.9);
+                response[rate as usize / 100] = 0.9 * echo;
+                wav(&room, rate, vec![response]);
+                let mut e = Engine::default();
+                e.execute("session.new", &json!({"sample_rate": session})).unwrap();
+                e.execute("file.import_audio", &json!({"path": tone.to_string_lossy()})).unwrap();
+                let t = e.session().tracks.last().unwrap().id.0;
+                let dry = level(&e);
+                e.execute("mix.insert", &json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+                e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "mix", "value": 100.0})).unwrap();
+                e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+                let loaded = level(&e) - dry;
+                assert!((loaded - want).abs() < 0.7, "a {rate} Hz response in a session at {session} Hz: {loaded} dB, not {want}");
+                let path = d.join(format!("{session}-{rate}.scraft")).to_string_lossy().into_owned();
+                e.execute("session.save_as", &json!({"path": path})).unwrap();
+                let mut again = Engine::default();
+                again.execute("session.open", &json!({"path": path})).unwrap();
+                let opened = level(&again) - dry;
+                assert!((opened - loaded).abs() < 0.05, "a {rate} Hz response in a session at {session} Hz: {opened} dB once opened, not {loaded}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A response converted from another rate keeps its identity when the file is decoded once more and
+    /// converted as loading it did, and in a session that is saved and opened again.
+    #[test]
+    fn a_converted_response_is_still_described_by_a_preset_after_its_session_is_opened_again() {
+        let d = dir("preset-converted");
+        let room = d.join("room.wav");
+        wav(&room, 44_100, vec![click(22_050, 0, 0.8)]);
+        let (mut e, t) = clicked(&d);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+        // While the source still names the file at its own rate: what the load remembered, and what
+        // finding it again by decoding the file gives, which compares it with the converted response.
+        let file = |e: &mut Engine, name: &str| {
+            let preset = d.join(name);
+            let r = e.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+            assert!(r.get("incomplete_samples").is_none() && r.get("warning").is_none(), "{r}");
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(preset).unwrap()).unwrap()["insert_samples"][0]["file"].clone()
+        };
+        let remembered = file(&mut e, "remembered.json");
+        assert_eq!(remembered["sample_rate"], 44_100, "{remembered}");
+        e.file_audio.borrow_mut().clear();
+        assert_eq!(file(&mut e, "decoded.json"), remembered);
+        let path = d.join("s.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_as", &json!({"path": path})).unwrap();
+        let mut again = Engine::default();
+        again.execute("session.open", &json!({"path": path})).unwrap();
+        let preset = d.join("preset.json");
+        let r = again.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+        assert!(r.get("incomplete_samples").is_none() && r.get("warning").is_none(), "{r}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
