@@ -1,6 +1,7 @@
 //! The Spot dialog: exact positions for clips in Spot mode.
 
 use crate::theme::mono;
+use craft_ui::contract::{Politeness, announce};
 use egui::{Id, RichText, TextEdit, Ui, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{
@@ -44,13 +45,15 @@ pub struct Spot {
     fresh: bool,
     /// The session revision [`Spot::refresh`] last read.
     seen: Option<u64>,
+    /// Start, Sync Point, End and Duration as [`fields`] last showed them, and the time scale they were in.
+    shown: Option<(TimeFormat, [String; 4])>,
 }
 
 const FIELDS: [&str; 3] = ["Start", "Sync Point", "End"];
 
 impl Spot {
     fn new(s: &Session, target: Target, start: Samples, len: Samples, sync: Samples, stamp: Option<Samples>) -> Spot {
-        Spot { target, start, len, sync, stamp, format: s.edit.main_counter, text: Default::default(), fresh: true, seen: None }
+        Spot { target, start, len, sync, stamp, format: s.edit.main_counter, text: Default::default(), fresh: true, seen: None, shown: None }
     }
 
     /// Clicked or dragged clips, moved `delta` so far.
@@ -69,7 +72,8 @@ impl Spot {
 
     /// Once the session is at another `revision`, takes the earliest movable clip again, with its length, Sync Point and
     /// time stamp: a script can move, trim, lock or delete clips while the dialog is open. Start stays as asked for.
-    pub(crate) fn refresh(&mut self, s: &Session, revision: u64) {
+    /// A caller of [`fields`] passes the engine's session and revision here before each call.
+    pub fn refresh(&mut self, s: &Session, revision: u64) {
         if self.seen.replace(revision) == Some(revision) {
             return;
         }
@@ -207,6 +211,11 @@ impl Spot {
         }
     }
 
+    /// Whether the dialog has a row for this field: only clips and audio from the Clip List have a Sync Point to set.
+    fn has_field(&self, field: usize) -> bool {
+        field != 1 || !matches!(self.target, Target::Trim { .. } | Target::TrimBlock { .. } | Target::MoveBlock { .. })
+    }
+
     fn editable(&self, field: usize) -> bool {
         match self.target {
             Target::Trim { start, .. } | Target::TrimBlock { start, .. } => field == if start { 0 } else { 2 },
@@ -279,13 +288,39 @@ pub(crate) fn recorded_at(s: &Session, time_reference: u64) -> Samples {
     i64::try_from(time_reference).unwrap_or(0).saturating_sub(s.timecode_start)
 }
 
+fn field_id(field: usize) -> Id {
+    Id::unique(("spot_field", field))
+}
+
+/// Tells screen readers the values that changed away from the keyboard focus: they follow what is typed in another field,
+/// the Use button and other edits of the session. A new time scale only rewrites them, so it says nothing.
+fn announce_changes(ui: &Ui, s: &Session, d: &mut Spot, duration: String) {
+    let [start, sync, end] = [0, 1, 2].map(|i| s.format_position(d.value(s, i), d.format));
+    let now = [start, sync, end, duration];
+    let Some((format, before)) = d.shown.replace((d.format, now.clone())) else { return };
+    if format != d.format {
+        return;
+    }
+    let changed: Vec<String> = FIELDS
+        .into_iter()
+        .chain(["Duration"])
+        .zip(now.iter().zip(&before))
+        .enumerate()
+        .filter(|(i, (_, (now, before)))| now != before && d.has_field(*i) && !ui.memory(|m| m.has_focus(field_id(*i))))
+        .map(|(_, (label, (now, _)))| format!("{}: {now}", crate::localization::text(label)))
+        .collect();
+    if !changed.is_empty() {
+        announce(ui.ctx(), changed.join(", "), Politeness::Polite);
+    }
+}
+
 /// One editable Spot field: accept the entered position when it parses and lies in `-MAX_POSITION..=MAX_POSITION`,
 /// or show the formatted value when read-only.
 fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str) {
     let show = |at: Samples, f: TimeFormat| s.format_position(at, f);
     let lab = ui.label(label);
     if d.editable(i) {
-        let id = Id::unique(("spot_field", i));
+        let id = field_id(i);
         if !ui.memory(|m| m.has_focus(id)) {
             d.text[i] = show(d.value(s, i), d.format);
         }
@@ -317,7 +352,7 @@ fn original_time_stamp_row(ui: &mut Ui, s: &Session, d: &mut Spot, at: Samples) 
     ui.end_row();
 }
 
-/// The dialog's fields; the caller adds OK and Cancel.
+/// The dialog's fields; the caller adds OK and Cancel, and calls [`Spot::refresh`] first.
 pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
     egui::Grid::new("spot").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
         let scale = ui.label(crate::localization::text("Time Scale"));
@@ -329,15 +364,16 @@ pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
         time_scale.response.labelled_by(scale.id);
         ui.end_row();
         for (i, label) in FIELDS.into_iter().enumerate() {
-            if i == 1 && matches!(d.target, Target::Trim { .. } | Target::TrimBlock { .. } | Target::MoveBlock { .. }) {
-                continue;
+            if d.has_field(i) {
+                spot_field_row(ui, s, d, i, label);
             }
-            spot_field_row(ui, s, d, i, label);
         }
         let (start, len) = d.duration_at(s);
         ui.label(crate::localization::text("Duration"));
-        ui.label(RichText::new(format_length(start, len, d.format, s.sample_rate, &s.tempo, s.frame_rate)).font(mono(13.0)));
+        let duration = format_length(start, len, d.format, s.sample_rate, &s.tempo, s.frame_rate);
+        ui.label(RichText::new(&duration).font(mono(13.0)));
         ui.end_row();
+        announce_changes(ui, s, d, duration);
         if let Some(at) = d.stamp {
             original_time_stamp_row(ui, s, d, at);
         }
@@ -425,6 +461,54 @@ mod tests {
             assert_eq!(spot.value(s, 2), actual.end, "{change}, audio={audio}: displayed End agrees with the drop");
             assert_eq!(spot.duration_at(s), (actual.start, actual.len()), "{change}, audio={audio}: displayed Duration agrees with the drop");
         }
+    }
+
+    #[test]
+    fn spot_announces_the_values_that_change_away_from_the_focused_field() {
+        let mut e = Engine::default();
+        let sec = e.session().sample_rate.as_f64() as Samples;
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 60, "at": 8 * sec})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * sec})).unwrap()["clip"].as_u64().unwrap();
+        let clip = ClipId(clip);
+        let mut spot = Spot::clips(e.session(), vec![clip], None, 0).unwrap();
+        spot.format = TimeFormat::Samples;
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui, (e, spot): &mut (Engine, Spot)| {
+                spot.refresh(e.session(), e.revision);
+                fields(ui, e.session(), spot);
+            },
+            (e, spot),
+        );
+        let said = |ctx: &egui::Context| craft_ui::runtime::frame::take_output(ctx).announcements;
+        let values = |h: &egui_kittest::Harness<'_, (Engine, Spot)>| {
+            let (e, spot) = h.state();
+            let show = |at| e.session().format_position(at, spot.format);
+            let (start, len) = spot.duration_at(e.session());
+            let s = e.session();
+            let duration = format_length(start, len, spot.format, s.sample_rate, &s.tempo, s.frame_rate);
+            (show(spot.value(s, 1)), show(spot.value(s, 2)), duration)
+        };
+        h.step();
+        assert!(said(&h.ctx).is_empty(), "opening says nothing: the Start field has the focus");
+
+        // Typed into the focused Start: the others follow, to where the tempo is slower.
+        h.input_mut().events.push(egui::Event::Text((8 * sec).to_string()));
+        h.step();
+        let (sync, end, duration) = values(&h);
+        assert_eq!(said(&h.ctx), [format!("Sync Point: {sync}, End: {end}, Duration: {duration}")]);
+        h.step();
+        assert!(said(&h.ctx).is_empty(), "an idle frame says nothing");
+
+        // A script trims the clip: its End and Duration change, its Start stays as asked for.
+        h.state_mut().0.execute("edit.trim_clip", &json!({"clip": clip.0, "end": sec})).unwrap();
+        h.step();
+        let (_, end, duration) = values(&h);
+        assert_eq!(said(&h.ctx), [format!("End: {end}, Duration: {duration}")]);
+
+        h.state_mut().1.format = TimeFormat::MinSecs;
+        h.step();
+        assert!(said(&h.ctx).is_empty(), "a new time scale says nothing");
     }
 
     #[test]
