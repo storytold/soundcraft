@@ -61,10 +61,10 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 {"command": "track.input", "params": {"tracks": [3], "input": "MIDI:10:Drum Pad"}}
 ```
 
-The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
-hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
-track's input monitor on.
+The device name is the one shown in Setup › Playback Engine. The channel must be 1-16 or `*`;
+a malformed MIDI input is refused and leaves the track unchanged. An audio input or a bus is
+refused on these tracks, and they keep the input they had. To hear a hardware synth, put the audio
+input it is plugged into on an audio track and switch that track's input monitor on.
 
 ## 3. Play
 
