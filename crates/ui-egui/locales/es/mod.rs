@@ -363,6 +363,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Se ha perdido entrada MIDI durante la toma: está incompleta y las notas sostenidas en ese momento terminan ahí"
         }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Se descartaron mensajes SysEx durante la toma (demasiado grandes, dañados o sin terminar al detener la grabación): está incompleta"
+        }
         "MIDI Merge Release Mode" => "Modo de liberación de la fusión MIDI",
         "MIDI Note 60" => "Nota MIDI 60",
         "MIDI Note Color Shows Velocity" => "El color de las notas MIDI muestra la velocidad",
@@ -1867,8 +1870,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "El disco es demasiado lento: esta toma ya ha perdido {lost} ms de entrada."
         }
         "the file \"{name}\"" => "el archivo «{name}»",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "La mezcla funciona en bloques de 512 muestras; el tamaño del búfer fija la latencia propia del dispositivo."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Los bloques de mezcla siguen la llamada del dispositivo a la frecuencia de muestreo de la sesión, hasta 512 muestras. Las llamadas más grandes se procesan en varios bloques."
         }
         "Theme" => "Tema",
         "Thin" => "Simplificar",

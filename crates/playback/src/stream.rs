@@ -1,6 +1,6 @@
 use super::callback::{AudioState, Fault, guarded_block};
 use super::load::{LoadMeter, LoadWindow};
-use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread, mpsc};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -37,11 +37,11 @@ pub(crate) struct Opened {
 /// sent back to the player, which drops it after closing the editors.
 pub(crate) struct ReturnedOnDrop {
     state: Option<AudioState>,
-    back: Sender<AudioState>,
+    back: mpsc::Sender<AudioState>,
 }
 
 impl ReturnedOnDrop {
-    pub(crate) fn new(state: AudioState, back: Sender<AudioState>) -> ReturnedOnDrop {
+    pub(crate) fn new(state: AudioState, back: mpsc::Sender<AudioState>) -> ReturnedOnDrop {
         ReturnedOnDrop { state: Some(state), back }
     }
 
@@ -107,6 +107,8 @@ where
     }
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
     let xruns = Arc::clone(out.load);
@@ -118,14 +120,25 @@ where
     let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved_by = Arc::clone(&moved);
     let hz = config.sample_rate;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut priority, give_back) = super::priority::AskOnce::new();
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
-            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
+            #[cfg(not(target_arch = "wasm32"))]
+            priority.ask(data.len() / frame, hz);
+            let report = crate::latency::output_report(info);
+            guard.output_latency.observe(crate::latency::report_of(host, report), data.len() / frame, hz);
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
+            // When this buffer is heard, for the external MIDI outputs' presentation timeline.
+            // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
+            // would go out uncompensated (`compensation` in the UI's `midi_sync`).
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            let mut timing = stream_lead.observe(std::time::Instant::now(), report);
+            let frames = data.len() / frame;
             // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
             // callback is not timed, so no heard moment is stamped and takes are placed by the
             // record offset alone.
@@ -136,6 +149,13 @@ where
             let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
             state.playback_clock = crate::latency::playback_clock(info, device_latency, clock);
             for (index, out) in data.chunks_mut(chunk).enumerate() {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                {
+                    timing.frame_offset = index * (chunk / frame);
+                    state.device_timing = Some(timing);
+                    state.device_buffer_frames = frames;
+                }
+                let _ = frames;
                 state.chunk_offset = index * (chunk / frame);
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
@@ -156,6 +176,8 @@ where
         // broken): marked, so the logger hands the record off instead of writing it.
         move |e: cpal::Error| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            give_back.on_error(&e);
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
@@ -168,6 +190,7 @@ where
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
             }
+            note_reroute(&lost, &e);
             if crate::latency::rerouted(&e) {
                 moved_by.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -175,6 +198,13 @@ where
         },
         None,
     )
+}
+
+/// The output went on with another device: it is no longer known to be the one the input is on.
+pub(crate) fn note_reroute(shared: &Shared, e: &cpal::Error) {
+    if e.kind() == cpal::ErrorKind::DeviceChanged {
+        shared.one_device.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Why no candidate worked: whether any could be configured (then only its streams failed to

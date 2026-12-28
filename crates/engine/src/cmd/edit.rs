@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             repeat_to_fill
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
-        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked)}", always, select),
+        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked), keep_clips?: bool (keep clips and tracks when setting the range)}", always, select),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -247,7 +247,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), anchor?: one of the clips, which `by` or `to` then places instead of the first, the others keeping their distance from it (not in Shuffle), track?: where the first clip's track goes; the others keep their distance, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none. `skipped_lanes` counts the automation left out, as for `edit.paste`",
+            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), anchor?: one of the clips, which `by` or `to` then places instead of the first, the others keeping their distance from it (not in Shuffle), track?: where the first clip's track goes; the others keep their distance, and none may play fewer channels of its clips, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none. `skipped_lanes` counts the automation left out, as for `edit.paste`",
             has_selection,
             move_clips
         ),
@@ -865,13 +865,14 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         (Some(a), None) => *range = soundcraft_time::Range::point(a.max(0)),
         _ => {}
     }
+    let keep_clips = bool_or(p, "keep_clips", false);
     if let Some(c) = clips {
-        if exact && st.is_some() {
+        if (exact || keep_clips) && st.is_some() {
             ed.selected_clips = c;
         } else {
             select_clip_ids(s, &mut ed, c);
         }
-    } else if list_changes {
+    } else if list_changes && !keep_clips {
         ed.selected_clips.clear();
     }
     if list_changes {
@@ -948,7 +949,7 @@ fn repeat(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn shift(e: &mut Engine, p: &Value) -> Result<Value> {
-    let by = position_param(e, "edit.shift", p, "by")?.ok_or_else(|| bad("edit.shift", "`by` is required"))?;
+    let by = super::sample_amount_param(e, "edit.shift", p, "by")?.ok_or_else(|| bad("edit.shift", "`by` is required"))?;
     let later = bool_or(p, "later", true);
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
@@ -1393,7 +1394,7 @@ fn move_to_track(e: &mut Engine, p: &Value, cmd: &str, down: bool) -> Result<Val
     if ids.is_empty() {
         return Err(bad(cmd, "no clips that can move"));
     }
-    let dest = ops::next_destinations(s, &ids, down).ok_or_else(|| bad(cmd, "no track that way can hold the clips"))?;
+    let dest = ops::next_destinations(s, &ids, down).map_err(|why| bad(cmd, why))?;
     if by_range {
         let s = e.session_mut();
         for (from, _) in &dest {
@@ -1479,6 +1480,9 @@ pub(super) fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad("edit.move_clips", "the clips can't land there: past the last track, or on a track that can't hold them"))?,
         None => Vec::new(),
     };
+    if let Some(why) = ops::move_refusal(s, &ids, &dest) {
+        return Err(bad("edit.move_clips", why));
+    }
     let anchor = match p.get("anchor").filter(|v| !v.is_null()) {
         Some(_) if shuffle(s) => return Err(bad("edit.move_clips", "`anchor` has no use in Shuffle, where the first clip takes a slot")),
         Some(v) => {
@@ -1492,7 +1496,7 @@ pub(super) fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let copy = flag_param(p, "edit.move_clips", "copy")?;
     // A copy leaves the clips, so their edges stay grid points it can snap to.
     let excluded: &[ClipId] = if copy { &[] } else { &ids };
-    let delta = match (position_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
+    let delta = match (super::sample_amount_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
         (Some(by), _) => by,
         (None, Some(to)) => to.saturating_sub(first.map_or(0, |c| c.start)),
         _ => 0,

@@ -772,21 +772,33 @@ pub(crate) fn rename_preset(from: &std::path::Path, to: &std::path::Path) -> std
             let _ = std::fs::remove_file(to);
         }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => copy_to_new(from, to, || {}),
+        Err(_) => copy_to_new(from, to, std::io::Write::write_all, || {}),
     }
 }
 
 /// Moves a file's bytes to `to`, which is made new (refused if anything is there, however it got there), then
-/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`. When `from` changed after
-/// the copy (another window saved it), it isn't removed: both files are kept and the error says so.
-/// `before_remove` runs between the copy and the check (a test changes `from` there).
-fn copy_to_new(from: &std::path::Path, to: &std::path::Path, before_remove: impl FnOnce()) -> std::io::Result<()> {
-    use std::io::Write;
+/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`, but never takes a preset
+/// that another window saved at `to` in the meantime. When `from` changed after the copy (another window saved it), it isn't
+/// removed: both files are kept and the error says so.
+/// `write` puts the bytes in the new file and `before_remove` runs between the copy and the check (tests change the
+/// files there).
+fn copy_to_new(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    before_remove: impl FnOnce(),
+) -> std::io::Result<()> {
     let bytes = std::fs::read(from)?;
+    // The copy, whole or cut off, has only bytes of `from`, from the start. Another preset has others.
+    let undo = || {
+        if std::fs::read(to).is_ok_and(|there| bytes.starts_with(&there)) {
+            let _ = std::fs::remove_file(to);
+        }
+    };
     let mut out = std::fs::File::create_new(to)?;
-    if let Err(error) = out.write_all(&bytes).and_then(|()| out.sync_all()) {
+    if let Err(error) = write(&mut out, &bytes).and_then(|()| out.sync_all()) {
         drop(out);
-        let _ = std::fs::remove_file(to);
+        undo();
         return Err(error);
     }
     drop(out);
@@ -794,9 +806,7 @@ fn copy_to_new(from: &std::path::Path, to: &std::path::Path, before_remove: impl
     if std::fs::read(from)? != bytes {
         return Err(std::io::Error::other("the preset was saved again while it was being renamed; both copies are kept"));
     }
-    std::fs::remove_file(from).inspect_err(|_| {
-        let _ = std::fs::remove_file(to);
-    })
+    std::fs::remove_file(from).inspect_err(|_| undo())
 }
 
 /// Loads a preset file of a VST3 or Audio Unit plugin (`.vstpreset`, `.aupreset`).
@@ -985,17 +995,50 @@ mod tests {
     /// The no-links way of renaming a preset moves it, and never writes over a file already at the new name.
     #[test]
     fn a_preset_copied_to_its_new_name_never_replaces_one_there() {
+        let copy = |from: &std::path::Path, to: &std::path::Path| super::copy_to_new(from, to, std::io::Write::write_all, || {});
         let dir = std::env::temp_dir().join(format!("sc-preset-copy-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b, c) = (dir.join("A.json"), dir.join("B.json"), dir.join("C.json"));
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
-        assert!(super::copy_to_new(&a, &b, || {}).is_err(), "B is there");
+        assert!(copy(&a, &b).is_err(), "B is there");
         assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()), "both as they were");
-        super::copy_to_new(&a, &c, || {}).unwrap();
+        copy(&a, &c).unwrap();
         assert!(!a.exists(), "moved away");
         assert_eq!(std::fs::read(&c).unwrap(), b"a".to_vec(), "with its bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy that fails, as on a full drive, leaves no preset under the new name, and one that another window saved
+    /// under that name in the meantime stays.
+    #[test]
+    fn a_failed_copy_removes_only_its_own_half_written_preset() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("sc-preset-copy-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, other) = (dir.join("A.json"), dir.join("B.json"), dir.join("other.tmp"));
+        std::fs::write(&a, br#"{"level": 1}"#).unwrap();
+        let fail_after = |written: usize, meanwhile: &dyn Fn()| {
+            let write = |out: &mut std::fs::File, bytes: &[u8]| {
+                out.write_all(&bytes[..written])?;
+                meanwhile();
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            };
+            assert!(super::copy_to_new(&a, &b, write, || {}).is_err());
+        };
+        // (some drives say only after the last byte that it isn't written)
+        for written in [5, 12] {
+            fail_after(written, &|| {});
+            assert!(a.exists() && !b.exists(), "only the original is left after {written} bytes");
+        }
+        fail_after(5, &|| {
+            std::fs::write(&other, br#"{"level": 2}"#).unwrap();
+            std::fs::rename(&other, &b).unwrap();
+        });
+        assert_eq!(std::fs::read(&b).unwrap(), br#"{"level": 2}"#.to_vec(), "the other window's preset");
+        assert!(a.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1007,7 +1050,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("A.json"), dir.join("B.json"));
         std::fs::write(&a, b"old").unwrap();
-        let err = super::copy_to_new(&a, &b, || std::fs::write(&a, b"newer save").unwrap()).unwrap_err();
+        let err = super::copy_to_new(&a, &b, std::io::Write::write_all, || std::fs::write(&a, b"newer save").unwrap()).unwrap_err();
         assert!(err.to_string().contains("both copies are kept"), "{err}");
         assert_eq!(std::fs::read(&a).unwrap(), b"newer save".to_vec(), "the newer save stays");
         assert_eq!(std::fs::read(&b).unwrap(), b"old".to_vec(), "beside the copy");

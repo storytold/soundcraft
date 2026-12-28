@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Audio File",
             [],
             None,
-            "{source: id, track?: id|name (default: a new track), at?: position}",
+            "{source: id, track?: id|name of an audio track with at least the file's channels (default: a new track), at?: position}",
             always,
             |e, p| {
                 let src = p
@@ -176,10 +176,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     .source(src)
                     .map(|x| (x.name.clone(), i64::try_from(x.frames).unwrap_or(0), usize::from(x.channels)))
                     .ok_or_else(|| bad("clip.place_source", "no such audio file"))?;
+                if let Some(why) = track.and_then(|t| crate::edit::source_refusal(e.session(), src, t)) {
+                    return Err(bad("clip.place_source", why));
+                }
                 let s = e.session_mut();
                 let t = match track {
-                    Some(t) if s.track(t).is_some_and(|x| x.kind == soundcraft_model::TrackKind::Audio) => t,
-                    Some(_) => return Err(bad("clip.place_source", "audio files go on audio tracks")),
+                    Some(t) => t,
                     None => {
                         let t = s.add_track(soundcraft_model::TrackKind::Audio, crate::io::new_track_format(chans), Some(&name));
                         crate::no_input::assign_first_input(s, t)
@@ -408,7 +410,7 @@ const MAX_LOOPS: i64 = 1000;
 fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let count = i64_or(p, "count", 4).clamp(1, MAX_LOOPS);
-    let total = position_param(e, "clip.loop", p, "length")?;
+    let total = super::sample_amount_param(e, "clip.loop", p, "length")?;
     let fill = p.get("fill").and_then(Value::as_bool).unwrap_or(false);
     let s = e.session_mut();
     let session_end = s.content_end();

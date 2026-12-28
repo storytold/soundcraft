@@ -1,6 +1,6 @@
 //! The slot panel an empty insert slot opens: the grouping and view it keeps, the slots it refuses, and the hand-off
 //! to the full browser.
-use crate::plugin_browser::{app, harness, unique_effect};
+use crate::plugin_browser::{app, harness, press, unique_effect};
 use egui::Event;
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -169,6 +169,42 @@ fn full_browser_does_not_aim_at_a_slot_filled_meanwhile() {
     assert!(h.state().ui.show_plugin_browser, "the browser still opens");
     assert_eq!(h.state().plugin_browser.target, None, "but not aimed at the filled slot, where an insert would replace it");
     assert!(h.state().plugin_browser.note.contains("no longer empty"), "{}", h.state().plugin_browser.note);
+}
+
+/// Escape on a group heading or on a chip, a switch or a button goes back to the search too: let go of there, the
+/// keyboard would be the Edit window's, and Backspace would clear the selected clips.
+#[test]
+fn escape_anywhere_in_the_panel_goes_back_to_the_search() {
+    let services = soundcraft_ui_egui::Services::default();
+    let mut h = harness(soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services));
+    let clips = |h: &egui_kittest::Harness<'_, soundcraft_ui_egui::SoundApp>| {
+        h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>()
+    };
+    let track = h.state().engine.session().tracks[0].id;
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.state_mut().run("ui.plugin_slot", json!({"track": track.0, "slot": 7})).unwrap();
+    h.run_steps(4);
+    let before = clips(&h);
+    let search = Some(soundcraft_ui_egui::plugin_slot::search_id());
+    let heading = h.query_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).find(|l| l.ends_with(" plugins"));
+    let controls = [
+        (Role::Button, heading.expect("the first group's heading")),
+        (Role::Button, "★ Favorites".into()),
+        (Role::ComboBox, "Category".into()),
+        (Role::RadioButton, "Maker".into()),
+        (Role::RadioButton, "Grid view".into()),
+        (Role::Button, "Full browser".into()),
+    ];
+    for (role, name) in controls {
+        h.get_by_role_and_label(role, &name).focus();
+        h.run_steps(2);
+        assert_ne!(h.ctx.memory(egui::Memory::focused), search, "{name} has the keyboard");
+        press(&mut h, egui::Key::Escape);
+        h.run_steps(2);
+        let back = h.ctx.memory(egui::Memory::focused);
+        press(&mut h, egui::Key::Backspace);
+        assert_eq!((back, clips(&h)), (search, before), "Escape on {name}, then Backspace");
+    }
 }
 
 #[test]

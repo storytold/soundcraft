@@ -30,7 +30,7 @@ fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -
     let lane = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
     let h = Harness::builder()
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
-        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane));
+        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane, None));
     let lines = h.output().shapes.iter().filter_map(|x| if let egui::Shape::Path(line) = &x.shape { Some(&line.points) } else { None });
     let heights: Vec<f32> = lines.flatten().map(|p| p.y).collect();
     assert!(heights.iter().all(|y| *y == heights[0]), "{param:?}: {heights:?}");
@@ -1896,7 +1896,7 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
     for (active, selection, moves) in [
         (true, vec![], [true, true, false, false, false, false]),
         (false, vec![], [true, false, false, false, false, false]),
-        (true, vec![a.0], [true, false, false, false, false, false]),
+        (true, vec![a.0], [true, true, false, false, false, false]),
         (true, vec![a.0, c.0], [true, false, false, true, false, false]),
     ] {
         if group_is_active(&h, group) != active {
@@ -1913,6 +1913,30 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
         assert_eq!(clip_starts(&h, clips), std::array::from_fn(|i| baseline[i] + if moves[i] { by } else { 0 }));
         h.state_mut().run("edit.undo", json!({})).unwrap();
         assert_eq!(clip_starts(&h, clips), baseline);
+    }
+}
+
+/// #1989: a click selects the clip under it, and a drag after that left the group behind.
+#[test]
+fn a_grabber_drag_after_a_click_moves_the_edit_group_companion_too() {
+    for active in [true, false] {
+        let (mut h, clips, group) = grouped_grabber();
+        if !active {
+            h.state_mut().run("track.group_toggle", json!({"group": group})).unwrap();
+            h.run_steps(2);
+        }
+        let baseline = clip_starts(&h, clips);
+        let grab = grouped_grab_point(&h);
+        h.hover_at(grab);
+        h.drag_at(grab);
+        h.drop_at(grab);
+        h.run_steps(30);
+        assert_eq!(h.state().engine.session().edit.selected_clips, [clips[0]], "the click selects what is under it, for Delete too");
+        quick_drag(&mut h, grab, grab + vec2(60.0, 0.0));
+        let after = clip_starts(&h, clips);
+        let by = after[0] - baseline[0];
+        assert!(by > 0, "the clip moved");
+        assert_eq!(after, std::array::from_fn(|i| baseline[i] + if i == 0 || i == 1 && active { by } else { 0 }));
     }
 }
 
@@ -2979,6 +3003,189 @@ fn a_pencil_stroke_replaces_the_breakpoints_under_it_in_one_undo_step() {
         h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(volume_points(&h, kick), want, "one undo step for each stroke");
     }
+}
+
+#[test]
+fn pencil_cursor_follows_the_pointer_and_leaves_the_lane() {
+    let (mut h, _, y) = pencil_over_breakpoints();
+    let tl = timeline(&h);
+    let start = pos2(tl.min.x + 100.0, y);
+    let end = start + vec2(55.0, -7.0);
+    let check = |h: &Harness<SoundApp>, at: Pos2| {
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+        assert!(h.output().shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Path(path) if path.fill==egui::Color32::WHITE && path.points.len()==3 && path.points[0].distance(at)<0.01)));
+    };
+    h.hover_at(start);
+    h.step();
+    check(&h, start);
+    h.drag_at(start);
+    h.hover_at(end);
+    h.run_steps(2);
+    check(&h, end);
+    h.drop_at(end);
+    h.hover_at(pos2(4.0, 4.0));
+    h.run_steps(2);
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+}
+
+#[test]
+fn pencil_stroke_previews_before_release_and_matches_the_committed_curve() {
+    let (mut h, kick, y) = pencil_over_breakpoints();
+    let tl = timeline(&h);
+    let before = volume_points(&h, kick);
+    let start = pos2(tl.min.x + 100.0, y);
+    let end = pos2(tl.min.x + 200.0, y);
+    let retrace = pos2(tl.min.x + 140.0, y - 8.0);
+    h.hover_at(start);
+    h.drag_at(start);
+    h.step();
+    h.hover_at(end);
+    h.step();
+    h.step(); // the first movement can start the drag before its first follow pass
+    h.hover_at(retrace);
+    h.step();
+
+    let points = match &h.state().gesture {
+        Some(crate::Gesture::Pencil { points, .. }) => points.clone(),
+        _ => panic!("expected held Pencil"),
+    };
+    assert!(points.len() >= 3);
+    assert_eq!(volume_points(&h, kick), before, "held Pencil must not modify the session");
+    let s = h.state().engine.session_arc();
+    let track = s.track(kick).unwrap();
+    let preview = super::automation::preview_stroke(track, &AutoParam::Volume, &points);
+    let expected = preview.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
+    let at = sample_at(&s, tl, retrace.x);
+    assert!(expected.iter().any(|(a, db)| *a == at && *db > -30.0));
+    // The curve is an open path. The closed Pencil tip also touches the pointer.
+    assert!(
+        h.output().shapes.iter().any(|shape| matches!(
+            &shape.shape, Shape::Path(path) if !path.closed && path.points.iter().any(|p| (*p - retrace).length() < 1.0)
+        )),
+        "the held Pencil should already be visible"
+    );
+    h.drop_at(retrace);
+    h.step();
+    assert_eq!(volume_points(&h, kick), expected, "release commits the same curve as the preview");
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(volume_points(&h, kick), before);
+}
+
+/// An instrument-parameter lane uses its real plugin range and the exact same preview and commit path.
+#[test]
+fn pencil_stroke_previews_instrument_parameter_lane() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+    let id = engine.session().tracks[0].id;
+    let param_name = "plugin:instrument:cutoff";
+    let param = soundcraft_model::parse_auto_param(param_name).unwrap();
+    engine.execute("track.view", &json!({"track": id.0, "view": param_name})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "pencil"})).unwrap();
+    let mut h = harness_with(engine);
+    let s = h.state().engine.session_arc();
+    let track = s.track(id).unwrap();
+    let tl = timeline(&h);
+    let lane = lane_rect(&s, track, row(&h, 0), tl);
+    let (lo, hi) = super::automation::lane_range(track, &param);
+    let history = h.state().engine.undo_history().len();
+    assert!(hi > 1.0, "cutoff is a frequency, not a normalized parameter");
+    let at = |dx, k| pos2(lane.min.x + dx, lane.max.y - 4.0 - (lane.height() - 8.0) * k);
+    let start = at(100.0, 0.25);
+    let end = at(200.0, 0.75);
+    h.hover_at(start);
+    h.drag_at(start);
+    h.step();
+    h.hover_at(end);
+    h.run_steps(2);
+    let preview = match &h.state().gesture {
+        Some(crate::Gesture::Pencil { track, points }) if *track == id => super::automation::preview_stroke(s.track(id).unwrap(), &param, points),
+        _ => panic!("expected held instrument Pencil stroke"),
+    };
+    assert!(preview.points.iter().any(|pt| (pt.value - (lo + (hi - lo) * 0.75)).abs() < 0.1));
+    assert!(h.state().engine.session().track(id).unwrap().lane(&param).is_none(), "no lane persisted yet");
+    assert_eq!(h.state().engine.undo_history().len(), history, "no undo step before release");
+    assert!(
+        h.output().shapes.iter().any(|shape| matches!(
+            &shape.shape, Shape::Path(path) if !path.closed && path.points.iter().any(|p| (*p - end).length() < 1.0)
+        )),
+        "held instrument lane is already visible"
+    );
+    h.drop_at(end);
+    h.step();
+    let committed = h.state().engine.session_arc();
+    let persisted = committed.track(id).unwrap().lane(&param).unwrap();
+    assert_eq!(
+        persisted.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>(),
+        preview.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>()
+    );
+    assert_eq!(h.state().engine.undo_history().len(), history + 1);
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert!(h.state().engine.session().track(id).unwrap().lane(&param).is_none());
+}
+
+/// Escape removes the visual preview without persisting a breakpoint or consuming an undo step.
+#[test]
+fn pencil_stroke_escape_discards_preview_even_with_release_in_the_same_frame() {
+    for same_frame in [false, true] {
+        let (mut h, kick, y) = pencil_over_breakpoints();
+        let before = volume_points(&h, kick);
+        let history = h.state().engine.undo_history().len();
+        let tl = timeline(&h);
+        let start = pos2(tl.min.x + 100.0, y);
+        let end = pos2(tl.min.x + 200.0, y - 8.0);
+        h.hover_at(start);
+        h.drag_at(start);
+        h.step();
+        h.hover_at(end);
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(crate::Gesture::Pencil { .. })));
+        assert!(
+            h.output().shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Path(path) if !path.closed && path.points.iter().any(|p| (*p - end).length() < 1.0)
+            )),
+            "the preview is visible before cancellation"
+        );
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        if !same_frame {
+            h.step();
+        }
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(2);
+        assert!(h.state().gesture.is_none());
+        assert_eq!(volume_points(&h, kick), before, "same-frame release: {same_frame}");
+        assert_eq!(h.state().engine.undo_history().len(), history);
+        assert!(
+            !h.output().shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Path(path) if !path.closed && path.points.iter().any(|p| (*p - end).length() < 1.0)
+            )),
+            "the preview disappears after cancellation"
+        );
+    }
+}
+
+/// Dense vertical strokes and retracing must leave the same curve as the original replay algorithm.
+#[test]
+fn pencil_stroke_normalization_preserves_vertical_and_retraced_points() {
+    let samples = [(0, 1.0), (10, 2.0), (30, 3.0), (20, 4.0), (20, 5.0), (5, 6.0), (25, 7.0), (25, 8.0)];
+    let mut expected = std::collections::BTreeMap::new();
+    let mut last = None;
+    for (at, value) in samples {
+        let previous = last.replace(at).unwrap_or(at);
+        expected.retain(|t, _| *t <= previous.min(at) || *t >= previous.max(at));
+        expected.insert(at, value);
+    }
+    assert_eq!(super::drag::stroke_curve(&samples), expected);
 }
 
 #[test]
@@ -8561,6 +8768,75 @@ fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
     assert!(announced(&h, &status), "and the live region speaks it");
 }
 
+/// A stereo track with a clip of a stereo file, above an empty mono track.
+fn width_harness(mode: &str) -> (Harness<'static, SoundApp>, ClipId) {
+    use soundcraft_model::ChannelFormat;
+    let mut s = Session::default();
+    let wide = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Wide"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Narrow"));
+    let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 480_000]; 2] };
+    let src = soundcraft_engine::io::add_source(&mut s, "Door", buf, None, soundcraft_model::FileFormat::Wav);
+    let clip = s.new_clip_id();
+    ops::place_clip(&mut s, wide, Clip::audio(clip, "Door", src, 0, 0, 480_000));
+    let mut e = soundcraft_engine::Engine::new(s);
+    e.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+    (harness_with(e), clip)
+}
+
+/// #3302: the drag shows no landing and the drop says which widths don't match, also in Spot mode, before it asks where.
+#[test]
+fn a_stereo_clip_dragged_over_a_mono_track_does_not_land() {
+    for mode in ["slip", "spot"] {
+        let (mut h, clip) = width_harness(mode);
+        let from = pos2(timeline(&h).min.x + 60.0, row(&h, 0).center().y);
+        let to = pos2(from.x + 80.0, row(&h, 1).center().y);
+        let (before, steps) = (h.state().engine.session().tracks.clone(), h.state().engine.undo_history().len());
+        hold_drag(&mut h, from, to);
+        let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+        assert_eq!(super::drag::ghost_landings(drag).count(), 0, "{mode}: no ghost of {clip:?}");
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::NotAllowed, "{mode}");
+        h.drop_at(to);
+        h.step();
+        assert!(h.state().dialogs.open.is_none(), "{mode}: nothing is asked");
+        assert_eq!(h.state().engine.session().tracks, before, "{mode}");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "{mode}");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("2 channels on the 1-channel track Narrow"), "{mode}: {status}");
+        assert!(announced(&h, &status), "{mode}: and the live region speaks it");
+    }
+}
+
+/// #3302: the same for a file from the Clip List. The lane is outlined only where the file can land.
+#[test]
+fn a_stereo_file_dragged_from_the_clip_list_lands_only_where_it_fits() {
+    for mode in ["slip", "spot"] {
+        let (mut h, _) = width_harness(mode);
+        let is_file = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().is_some_and(|l| l == "Door (2ch)");
+        let from = h.get_all_by_role(Role::ListBoxOption).find(is_file).expect("the file's row").rect().center();
+        let outlined = |h: &Harness<SoundApp>, i: usize| {
+            let lane = Stroke::new(2.0, Tokens::current().accent);
+            h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r) if r.stroke == lane && row(h, i).contains(r.rect.center())))
+        };
+        let over = |h: &Harness<SoundApp>, i: usize| pos2(timeline(h).min.x + 60.0, row(h, i).center().y);
+        let (wide, narrow) = (over(&h, 0), over(&h, 1));
+        hold_drag(&mut h, from, wide);
+        assert!(outlined(&h, 0), "{mode}: the stereo track takes it");
+        h.hover_at(narrow);
+        h.step();
+        assert!(!outlined(&h, 1), "{mode}: the mono track doesn't");
+        let steps = h.state().engine.undo_history().len();
+        h.drop_at(narrow);
+        h.step();
+        assert!(h.state().dialogs.open.is_none(), "{mode}: nothing is asked");
+        assert!(h.state().engine.session().tracks[1].clips().is_empty(), "{mode}");
+        assert_eq!(h.state().engine.undo_history().len(), steps, "{mode}");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("2 channels on the 1-channel track Narrow"), "{mode}: {status}");
+        assert!(announced(&h, &status), "{mode}: and the live region speaks it");
+    }
+}
+
 #[test]
 fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
     let (mut h, a, _) = move_harness("spot");
@@ -9515,4 +9791,36 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// The empty session's hint is announced when it comes up, once, and again when the session is empty again.
+#[test]
+fn the_empty_session_hint_is_announced_once_each_time_it_comes_up() {
+    const TITLE: &str = "This session is empty";
+    let mut h = harness_with(soundcraft_engine::Engine::default());
+    // How often the title was announced over `frames` frames: every announcement a frame makes, repeats included. The
+    // status node is not looked at: it carries an announcement for several frames.
+    let heard = |h: &mut Harness<SoundApp>, frames: usize| {
+        let mut said = 0;
+        for _ in 0..frames {
+            h.run_steps(1);
+            said += craft_ui::runtime::frame::take_output(&h.ctx).announcements.iter().filter(|text| *text == TITLE).count();
+        }
+        said
+    };
+    // The first frames can have passed while the harness was built, so the hint is brought up here.
+    h.state_mut().run("track.new", serde_json::json!({})).unwrap();
+    heard(&mut h, 60);
+    for _ in 0..2 {
+        h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(heard(&mut h, 60), 1, "said once when it comes up, not again while it stays");
+        h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
+        assert_eq!(heard(&mut h, 60), 0, "nothing to say with a track there");
+    }
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    assert_eq!(heard(&mut h, 60), 1, "empty again");
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    assert_eq!(heard(&mut h, 60), 0, "the Mix window has no hint");
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    assert_eq!(heard(&mut h, 60), 1, "back in the Edit window, it comes up again");
 }

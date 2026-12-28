@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| performance(e, p, true)
         ),
-        cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets", always, midi_offsets),
+        cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets, for the instrument and the external MIDI output", always, midi_offsets),
         cmd!(noundo "event.midi_rtp", "MIDI Real-Time Properties", ["Event"], None, "{tracks?, velocity?: ±127, transpose?: ±127, duration?: % (100), delay?: ticks, clear?: bool} — 960 ticks per quarter note", always, midi_rtp),
         cmd!(
             "event.extract_chords",
@@ -315,7 +315,7 @@ fn tempo_stretch(e: &mut Engine, p: &Value) -> Result<Value> {
         m.remove("length");
     }
     let (r, t0, t1) = selection_ticks(e, &range_params, id)?;
-    let factor = match position_param(e, id, p, "length")? {
+    let factor = match super::sample_amount_param(e, id, p, "length")? {
         Some(l) if l > 0 => l as f64 / r.len() as f64,
         _ => f64_or(p, "factor", f64::NAN),
     };
@@ -558,7 +558,7 @@ pub const MIDI_OFFSET_SECONDS: f64 = 10.0;
 fn midi_offsets(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.midi_track_offsets";
     let t = track_param(e, id, p, "track")?;
-    let off = position_param(e, id, p, "offset")?;
+    let off = super::sample_amount_param(e, id, p, "offset")?;
     let s = e.session_mut();
     if let (Some(t), Some(o)) = (t, off) {
         let lim = s.sample_rate.samples(MIDI_OFFSET_SECONDS);
