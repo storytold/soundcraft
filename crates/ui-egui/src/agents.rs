@@ -130,10 +130,11 @@ impl Agents {
     /// [`Self::sync`]. When they can't be saved, only what turns agents off applies.
     pub fn set(&mut self, settings: AgentSettings, connect_agents: bool) -> Result<(), String> {
         if let Err(e) = (self.save)(&settings, connect_agents) {
-            let let_in = self.lets_in();
+            let before = (self.connect_agents, self.settings.allow_agent_control);
             self.connect_agents &= connect_agents;
             self.settings.allow_agent_control &= settings.allow_agent_control;
-            return Err(if let_in && !self.lets_in() {
+            let turned_off = before != (self.connect_agents, self.settings.allow_agent_control);
+            return Err(if turned_off && !self.lets_in() {
                 format!("Agents can't use this window now, but may again after a restart, and `soundcraft-cli mcp` still reads the old setting: {e}")
             } else {
                 e
@@ -408,6 +409,9 @@ mod tests {
             assert_eq!(on.command(&json!({key: true})).unwrap_err(), "read-only");
             on.sync(&host);
             assert!(on.status().port.is_none(), "{key} on let agents in without being saved");
+            // With the other one already off, this one still comes back after a restart, and the error says so.
+            let error = window(key == "connectAgents", key != "connectAgents").command(&json!({key: false})).unwrap_err();
+            assert!(error.contains("after a restart"), "{key}: {error}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
