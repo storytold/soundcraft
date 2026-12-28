@@ -29,9 +29,16 @@ impl SoundApp {
         if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
     }
 
+    /// Whether a playback is running: the transport plays and the audio engine has not stopped on
+    /// its own (a range played to its end) without the UI having noticed yet.
+    fn playback_running(&self) -> bool {
+        self.engine.transport.playing && self.player.as_ref().is_none_or(|p| p.is_playing())
+    }
+
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        // Retrospective Record keeps the last playback only; a relocate while playing goes on with it.
-        let fresh = !self.engine.transport.playing && !self.engine.transport.recording;
+        // Retrospective Record keeps the last playback only; a relocate while playing goes on with
+        // it. A playback that ended on its own, not yet seen here, is over: this one is a new one.
+        let fresh = !self.playback_running() && !self.engine.transport.recording;
         self.collect_retro();
         if fresh {
             self.retro.begin(from, looped.filter(|l| soundcraft_playback::loops(*l)));
@@ -490,7 +497,7 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::PlayFrom(at) => {
-                    if self.is_playing() {
+                    if self.playback_running() {
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         self.collect_retro();
                         let play = self.player.as_ref().map(|p| {
@@ -528,10 +535,7 @@ impl SoundApp {
                             // what arrives while the take is being placed: the buffer is begun
                             // first (the audio engine keeps for it only what comes after the pass).
                             self.collect_retro();
-                            self.retro.begin(self.engine.transport.position, self.play_loop);
-                            if self.player.is_some() && self.midi_inputs.is_some() {
-                                self.retro.filled_by_engine(None);
-                            }
+                            self.restart_retro_at_playhead();
                             self.finish_recording();
                         } else {
                             self.stop_play();
@@ -550,6 +554,8 @@ impl SoundApp {
                             }
                             p.locate(at);
                         }
+                        // Out of the loop it goes round, Retrospective Record reads the playback in a line.
+                        self.retro.located(at);
                         if let Some(sim) = &mut self.sim {
                             sim.0 = at;
                         }
