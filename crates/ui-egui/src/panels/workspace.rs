@@ -108,8 +108,10 @@ fn adopt(w: &mut WorkspacePanel) {
         w.thumbs.hand_over(&w.roots);
         // The rows stay as they are; what was dropped is asked for again.
         w.order = list::Order::default();
-        // (a link may lead out of the folder)
-        if w.selected.as_deref().is_none_or(could_read) {
+        // (a link may lead out of the folder; and the newcomer's scope may refuse a path the other's allowed)
+        let now = w.roots.clone();
+        let may_read = |path: &Path| now.as_ref().is_none_or(|r| r.check(path, file_access::Access::Read).is_ok());
+        if w.selected.as_deref().is_none_or(|p| could_read(p) && may_read(p)) {
             return;
         }
     }
