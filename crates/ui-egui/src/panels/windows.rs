@@ -632,7 +632,9 @@ fn playback_engine_replaced_id() -> egui::Id {
 fn playback_engine_title(section: crate::PlaybackEngineSection) -> &'static str {
     match section {
         crate::PlaybackEngineSection::Hardware => "Hardware",
-        crate::PlaybackEngineSection::Combined | crate::PlaybackEngineSection::PlaybackEngine => "Playback Engine",
+        crate::PlaybackEngineSection::Combined | crate::PlaybackEngineSection::PlaybackEngine | crate::PlaybackEngineSection::MidiInputs => {
+            "Playback Engine"
+        }
     }
 }
 
@@ -640,6 +642,7 @@ fn playback_engine_scroll_target(section: crate::PlaybackEngineSection) -> crate
     match section {
         crate::PlaybackEngineSection::Combined | crate::PlaybackEngineSection::Hardware => crate::PlaybackEngineSection::Hardware,
         crate::PlaybackEngineSection::PlaybackEngine => crate::PlaybackEngineSection::PlaybackEngine,
+        crate::PlaybackEngineSection::MidiInputs => crate::PlaybackEngineSection::MidiInputs,
     }
 }
 
@@ -686,7 +689,7 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     let mut apply = false;
     let systems = systems.unwrap_or_else(|| audio_systems(ctx, false));
     let title = playback_engine_title(app.playback_engine_section);
-    scroll_win(ctx, &mut open, title, playback_engine_window_id(), vec2(460.0, 360.0), |ui| {
+    scroll_win(ctx, &mut open, title, playback_engine_window_id(), vec2(460.0, 640.0), |ui| {
         let scroll_target = app.playback_engine_section_request.take().map(playback_engine_scroll_target);
         let hardware_heading = ui.heading(crate::localization::text("Hardware"));
         if scroll_target == Some(crate::PlaybackEngineSection::Hardware) {
@@ -811,7 +814,10 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
             app.reconnect_audio();
         }
         ui.separator();
-        midi_inputs(app, ui);
+        let midi = ui.scope(|ui| midi_inputs(app, ui)).response;
+        if scroll_target == Some(crate::PlaybackEngineSection::MidiInputs) {
+            ui.scroll_to_rect(midi.rect, Some(egui::Align::Min));
+        }
     });
     if refresh {
         audio_systems(ctx, true);
@@ -1236,12 +1242,28 @@ mod playback_engine_menu_tests {
         let command = crate::menus::command_for_path(midi_path, &aliases).unwrap();
         crate::menus::invoke_menu(harness.state_mut(), &command, midi_path);
         harness.run_steps(3);
-        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::Combined);
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::MidiInputs);
         assert_eq!(harness.state().playback_engine_section_request, None);
-        assert!(visible_in_window(section_rect(&harness, "Hardware"), hardware_window));
+        assert!(visible_in_window(section_rect(&harness, "MIDI inputs"), hardware_window), "MIDI Input Devices opens with the MIDI inputs in view");
         assert_eq!(harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())), Some((original, draft)));
         assert!(harness.state().player.is_none());
         assert!(!harness.state().engine.is_dirty());
+    }
+
+    #[test]
+    fn an_unrelated_ui_patch_keeps_the_selected_section() {
+        let mut harness = harness();
+        render_section(&mut harness, "Setup > Hardware...");
+        let path = "Setup > Playback Engine...";
+        let aliases = crate::menus::ui_aliases();
+        let command = crate::menus::command_for_path(path, &aliases).unwrap();
+        crate::menus::invoke_menu(harness.state_mut(), &command, path);
+        harness.state_mut().run("ui.set", json!({"undo_levels": 9})).unwrap();
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::PlaybackEngine);
+        assert_eq!(harness.state().playback_engine_section_request, Some(crate::PlaybackEngineSection::PlaybackEngine));
+        harness.state_mut().run("ui.set", json!({"show_playback_engine": false})).unwrap();
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::Combined);
+        assert_eq!(harness.state().playback_engine_section_request, None);
     }
 
     #[test]
@@ -1262,7 +1284,7 @@ mod playback_engine_menu_tests {
             harness.get_by_role_and_label(Role::Window, "Hardware").rect().width() > 0.0,
             "the same titled window remains available when collapsed"
         );
-        assert_eq!(harness.get_all_by_role_and_label(Role::Label, "Hardware").count(), 0, "collapsed windows omit their body");
+        assert_eq!(harness.query_all_by_role_and_label(Role::Label, "Hardware").count(), 0, "collapsed windows omit their body");
 
         let path = "Setup > Playback Engine...";
         let aliases = crate::menus::ui_aliases();
@@ -1272,8 +1294,9 @@ mod playback_engine_menu_tests {
         harness.run_steps(2);
         assert_eq!(harness.state().playback_engine_section_request, Some(crate::PlaybackEngineSection::PlaybackEngine));
         assert!(harness.get_by_role_and_label(Role::Window, "Playback Engine").rect().width() > 0.0);
-        assert_eq!(harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())), Some(collapsed_window));
-        assert_eq!(harness.get_all_by_role_and_label(Role::Label, "Playback Engine").count(), 0, "the closed body did not consume the request");
+        // The collapsed window is as wide as its title, which changed, so only its position is the same.
+        assert_eq!(harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).map(|r| r.min), Some(collapsed_window.min));
+        assert_eq!(harness.query_all_by_role_and_label(Role::Label, "Playback Engine").count(), 0, "the closed body did not consume the request");
 
         set_playback_window_open(&harness, true);
         harness.run_steps(3);

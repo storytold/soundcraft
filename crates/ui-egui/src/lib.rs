@@ -290,11 +290,12 @@ impl Default for UiState {
 /// Which part of the still-combined audio setup window a menu entry opens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum PlaybackEngineSection {
-    /// Preserve the existing default route for direct window, control and MIDI-menu calls.
+    /// Preserve the existing default route for direct window and control calls.
     #[default]
     Combined,
     Hardware,
     PlaybackEngine,
+    MidiInputs,
 }
 
 /// File-system-safe folder name for a plugin id (`clap:com.x.y` → `clap_com.x.y`).
