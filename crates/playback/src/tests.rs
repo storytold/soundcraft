@@ -5189,6 +5189,35 @@ fn a_locate_and_a_punch_on_the_fly_read_by_one_callback_start_the_midi_take_at_t
     }
 }
 
+/// A device buffer of 1024 frames renders two blocks of 512 in one callback. A punch on the fly
+/// whose input is armed while the second block renders reads the playhead the callback started
+/// at, as one armed during the first block does: both start with the input block that comes after
+/// this callback, so both are placed at the same place. Stored per block, the playhead read
+/// during the second block was 512 frames on, and that take was placed 512 frames late.
+#[test]
+fn a_punch_on_the_fly_during_a_callback_of_1024_frames_starts_at_the_callbacks_playhead() {
+    let (mut st, tx, ..) = keyboard_session();
+    let shared = Arc::clone(&st.shared);
+    tx.send(Cmd::Play { from: 100_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2 * 1024];
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    let start = shared.position.load(Ordering::Relaxed);
+    let armed = Arc::new(Mutex::new(Vec::new()));
+    let (ui, at) = (Arc::clone(&shared), Arc::clone(&armed));
+    st.each_block = Some(Box::new(move || {
+        let files = record::TakeFiles { create_parent: false, samples: u64::MAX, part: |p, _| p.to_path_buf(), header: |_, _, _, _| Ok(Vec::new()) };
+        let mut r = record::Recorder::without_device(48_000, 1);
+        let got = r.arm(Vec::new(), files, &|| ui.position.load(Ordering::Relaxed));
+        r.finish();
+        at.lock().unwrap().push(got);
+    }));
+    st.fill(&mut out, 2);
+    st.each_block = None;
+    assert_eq!(*armed.lock().unwrap(), [Ok(record::Armed::At(start)), Ok(record::Armed::At(start))], "both blocks of the callback");
+    assert_eq!(shared.position.load(Ordering::Relaxed), start + 1024, "the next callback starts 1024 frames on");
+}
+
 #[test]
 fn what_is_played_after_record_is_in_the_take_before_the_audio_thread_hears_of_the_pass() {
     let (mut st, tx, feed, ..) = keyboard_session();

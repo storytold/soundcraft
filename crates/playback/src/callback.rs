@@ -405,6 +405,10 @@ pub(crate) struct AudioState {
     /// MIDI in, for tests of what happens right there.
     #[cfg(test)]
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
+    /// Called before each block a callback renders, for tests of what the UI thread reads while a
+    /// callback of several blocks renders.
+    #[cfg(test)]
+    pub(crate) each_block: Option<Box<dyn FnMut() + Send>>,
     /// Retired plugin instances go back to the UI thread to be dropped there.
     #[cfg(test)]
     garbage: Sender<Vec<Box<dyn Plugin>>>,
@@ -549,6 +553,8 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
+            #[cfg(test)]
+            each_block: None,
             unsent: MeterSnapshot::with_room(),
             #[cfg(test)]
             forget_shared: Vec::new(),
@@ -1321,6 +1327,10 @@ impl AudioState {
 
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`.
     fn render_next(&mut self, quantum: usize) {
+        #[cfg(test)]
+        if let Some(hook) = &mut self.each_block {
+            hook();
+        }
         let mut n = quantum.clamp(1, BLOCK);
         if let Some(l) = self.looped
             && self.next >= l.end
