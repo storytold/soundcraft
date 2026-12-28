@@ -4131,3 +4131,36 @@ fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_le
         }
     }
 }
+
+/// Issue 1981: an inactive plugin keeps everything it holds, its bypass state too.
+#[test]
+fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Vox"})).unwrap();
+    let t = e.session().tracks[0].id;
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": 1, "plugin": "gain", "params": {"gain": -20.0}})).unwrap();
+    e.execute("mix.insert_bypass", &json!({"track": "Vox", "slot": 1, "value": true})).unwrap();
+    let held = |e: &Engine| e.session().tracks[0].mixer.inserts[1].clone().unwrap();
+    let before = held(&e);
+    let done = e.execute("mix.insert_active", &json!({"track": "Vox", "slot": "b"})).unwrap();
+    assert_eq!(done, json!({"track": t.0, "slot": 1, "active": false}));
+    assert_eq!(held(&e), soundcraft_model::Insert { active: false, ..before.clone() });
+    e.execute("mix.insert_active", &json!({"track": "Vox", "slot": 1, "value": false})).unwrap();
+    assert!(!held(&e).active, "set to what it is, it stays");
+    e.execute("mix.insert_active", &json!({"track": "Vox", "slot": 1})).unwrap();
+    assert_eq!(held(&e), before);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(!held(&e).active);
+    for bad in [json!({"track": "Vox", "slot": 0}), json!({"track": "Vox"}), json!({"track": "Vox", "slot": 1, "value": "no"})] {
+        assert!(e.execute("mix.insert_active", &bad).is_err(), "{bad}");
+    }
+    // Several tracks are refused rather than all but one left out unsaid.
+    e.execute("track.new", &json!({"kind": "audio", "name": "Bass"})).unwrap();
+    for tracks in [json!({"tracks": ["Vox", "Bass"]}), json!({"tracks": "all"}), json!({"track": "Bass", "tracks": ["Vox"]})] {
+        let mut p = tracks.clone();
+        (p["slot"], p["value"]) = (json!(1), json!(true));
+        assert!(e.execute("mix.insert_active", &p).is_err(), "{tracks}");
+    }
+    assert!(!held(&e).active);
+    e.execute("mix.insert_active", &json!({"tracks": ["Vox"], "slot": 1, "value": true})).unwrap();
+}
