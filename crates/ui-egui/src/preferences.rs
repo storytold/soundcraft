@@ -329,7 +329,7 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
-            Self::LoopRecordNewPlaylists => Some("Loop Record also copies each take to a new playlist of its track."),
+            Self::LoopRecordNewPlaylists => Some("Loop Record also copies each take but the last to a new playlist of its track."),
             Self::GlobalMidiOffset => {
                 Some("Play every MIDI and instrument track this many samples later (earlier when negative), on top of its own MIDI Track Offset.")
             }

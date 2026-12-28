@@ -247,7 +247,7 @@ serializes more, because it needs hands-on testing.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-21 | trivial | Built-in plugin counts: 29 processors + 3 instruments with the IR Reverb (#1118). Percentages unchanged |
-| 2026-12-18 | trivial | Recording row: loop record puts the last take on the track's playlist among its other material and keeps every take, numbered, in the Clip List; Create New Playlists when Loop Recording (off by default) also copies each take to a new playlist, as in the target; percentages unchanged |
+| 2026-12-18 | trivial | Recording row: loop record puts the last take on the track's playlist among its other material and keeps every take, numbered, in the Clip List; Create New Playlists when Loop Recording (off by default) also copies each take but the last to a new playlist, as in the target; percentages unchanged |
 | 2026-12-18 | trivial | Recording row: loop record plays pre-roll once before the first pass, keeps a final pass only past halfway, and discards a take stopped before the middle of the first pass, as in the target; percentages unchanged |
 | 2026-12-15 | trivial | Recording and monitoring: dropped "monitoring opt-out (#42)" from Missing; record-enable no longer turns on input monitoring, only I does, or Options > Monitor Input on Record-Enabled Tracks. Percentages unchanged |
 | 2026-11-28 | trivial | Recording row: Cmd+. (Ctrl+. on Windows) while recording stops and discards the take, every pass of it in loop record, with no clip, file or undo step; percentages unchanged |

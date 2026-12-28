@@ -282,8 +282,9 @@ fn placed_right(before: &Session, now: &Session, track: TrackId, parts: &[(Known
 }
 
 /// A loop recording keeps each kept round as a take of its own in the Clip List, `<stem>-01`,
-/// `<stem>-02`, …, holding just that round's audio, and puts the last one on the track, where it was
-/// played; no other take is on a playlist. `take`: what was played, and the stem of the take's name.
+/// `<stem>-02`, …, holding just that round's audio, and puts the last round on the track, where it
+/// was played, cut from the recorded files; no other round is on a playlist. `take`: what was played,
+/// and the stem of the take's name.
 fn looped_right(before: &Session, now: &Session, track: TrackId, take: (&[(Known, usize)], &str), pass: &Pass) -> Result<Kept, Wrong> {
     let (parts, stem) = take;
     let song = now.sample_rate.hz();
@@ -335,16 +336,42 @@ fn looped_right(before: &Session, now: &Session, track: TrackId, take: (&[(Known
     let new = |c: &&Clip| matches!(c.content, ClipContent::Audio { source, .. } if before.source(source).is_none());
     let clips: Vec<&Clip> = t.playlists.iter().flat_map(|p| p.clips.iter().filter(new)).collect();
     match (takes.last(), rounds.last()) {
-        (Some((id, name)), Some((_, span))) => {
+        (Some((_, name)), Some((_, span))) => {
             let home = pass.home(span.start, length).map(|(_, at)| at);
-            let on_track = clips
-                .iter()
-                .map(|c| (matches!(c.content, ClipContent::Audio { source, offset: 0 } if source == *id), Some(c.start)))
-                .collect::<Vec<_>>();
-            if on_track != [(true, home)] {
+            // The stretches of the take the clips play, each from the recorded file that holds it.
+            let mut on_track = Vec::new();
+            for c in &clips {
+                let ClipContent::Audio { source, offset } = c.content else { continue };
+                let Some(audio) = now.pool.get(source) else { return wrong("a take has no audio", c.name.clone()) };
+                let audio = soundcraft_mix::whole(audio).or_else(|why| wrong("a take can't be played", why))?;
+                let mut base = 0;
+                let mut file = None;
+                for (known, from) in parts {
+                    if known.differs(&audio.buffer.channels, song, *from).is_none() {
+                        file = Some((known, *from, base));
+                        break;
+                    }
+                    base += known.length(song);
+                }
+                let Some((known, from, base)) = file else {
+                    return wrong("a take holds other audio than was played", format!("clip {} at {}", c.name, c.start));
+                };
+                kept.0.push((source, known.clone(), from));
+                let first = base + offset;
+                if c.name != *name || home.map(|at| at + first - span.start) != Some(c.start) {
+                    let detail = format!("{} at {} from sample {first} on track {}, not {name} at {home:?}", c.name, c.start, track.0);
+                    return wrong("a take isn't where it was played", detail);
+                }
+                on_track.push((first, first + c.length));
+            }
+            on_track.sort_unstable();
+            let whole = on_track.first().map(|f| f.0) == Some(span.start)
+                && on_track.last().map(|l| l.1) == Some(span.end)
+                && on_track.windows(2).all(|w| w[0].1 == w[1].0);
+            if !whole {
                 return wrong(
                     "a take isn't where it was played",
-                    format!("{name} should be the only take on track {} at {home:?}: {on_track:?}", track.0),
+                    format!("{name} should be the only take on track {}, samples {} to {}: {on_track:?}", track.0, span.start, span.end),
                 );
             }
         }

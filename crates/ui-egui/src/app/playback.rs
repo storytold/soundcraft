@@ -55,12 +55,16 @@ fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
     }
 }
 
-/// The status of a loop recording that placed its takes: how many (one per pass), and what went
-/// wrong on the way, with the first error of each kind: a take file that could not be read (a
+/// The status of a loop recording that placed its takes: how many (one per pass), how many MIDI
+/// clips the same pass recorded, and what went wrong on the way, with the first error of each kind: a take file that could not be read (a
 /// track's take is missing, or ends early), and a take that could not be written to a file of
 /// its own (it is kept in memory until the session is saved).
-fn loop_takes_placed(placed: &soundcraft_engine::io::PlacedRecording) -> String {
-    let mut status = crate::localized_format!("Loop-recorded {} take(s)", placed.loop_takes);
+fn loop_takes_placed(placed: &soundcraft_engine::io::PlacedRecording, midi_clips: usize) -> String {
+    let mut status = if midi_clips == 0 {
+        crate::localized_format!("Loop-recorded {} take(s)", placed.loop_takes)
+    } else {
+        crate::localized_format!("Loop-recorded {} take(s) and {} MIDI clip(s)", placed.loop_takes, midi_clips)
+    };
     if let Some(err) = placed.load_errors.first() {
         let what = crate::localization::text("a recorded file could not be read, so a take is missing or ends early");
         status = format!("{status}; {what} ({err})");
@@ -1047,7 +1051,8 @@ impl SoundApp {
         let unkept = self.drop_plan_without_autosave();
         // A punch keeps only its range: an input that went dead there recorded a silent clip,
         // whatever it delivered in the pre- and post-roll around it.
-        let silent_inputs = super::audio::silent_where_kept(self.engine.session(), &placed.clips, &take_inputs, device_channels, silent_inputs);
+        let silent_inputs =
+            super::audio::silent_where_kept(self.engine.session(), &placed.clips, &placed.take_sources, &take_inputs, device_channels, silent_inputs);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -1085,12 +1090,12 @@ impl SoundApp {
             crate::localization::text("Nothing could be placed in the session").to_string()
         } else if let Some(kept) = offset_kept.clone().filter(|_| ids.is_empty() && midi_clips == 0) {
             kept
-        } else if plan.pass.is_some() && midi_clips == 0 {
+        } else if plan.pass.is_some() && (midi_clips == 0 || placed.loop_takes > 0) {
             if ids.is_empty() && loop_audio {
                 // Every position after the pre-roll is inside the loop.
                 loop_take_not_placed(&placed.load_errors, before_range)
             } else {
-                loop_takes_placed(&placed)
+                loop_takes_placed(&placed, midi_clips)
             }
         } else if ids.is_empty() && midi_clips == 0 && before_punch {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
@@ -2404,8 +2409,9 @@ mod tests {
             app.engine.transport.position = 48_000 + into_round as i64;
             app.stop_play();
             let s = app.engine.session();
-            // Each round is a take of its own in the Clip List; the last one is on the track.
-            let takes: Vec<_> = s.sources.iter().map(|x| x.frames).collect();
+            // Each round is a take of its own in the Clip List; the last one is on the track. The
+            // recorded file, which its clip is cut from, is listed too.
+            let takes: Vec<_> = s.sources.iter().filter(|x| x.name != format!("take-{n}")).map(|x| x.frames).collect();
             let lists = &s.track(track).unwrap().playlists;
             let clips: Vec<_> = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
             kept.push((takes, clips, file.exists()));
@@ -6219,6 +6225,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A loop pass that records audio and MIDI says how many takes and MIDI clips it placed.
+    #[test]
+    fn a_loop_pass_with_audio_and_midi_reports_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let take = dir.path().join("Vox_01.wav");
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let one_pass = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 200_000]] };
+        std::fs::write(&take, craft_audio::encode(&one_pass, &opts).unwrap()).unwrap();
+        let mut app = midi_loop_pass();
+        // (the pass is under way, so the audio track and its take join the session and the plan here)
+        let track = app.engine.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        app.take_plan.as_mut().unwrap().takes.push(soundcraft_engine::io::Take { track, path: take, channels: 1 });
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.ui.status.starts_with("Loop-recorded 1 take(s) and 1 MIDI clip(s)"), "{}", app.ui.status);
+    }
+
     /// A loop recording that placed no clip says why: a take file that could not be read is
     /// reported as a load failure, even when recording went past the middle of the first pass;
     /// only a take that was read and stopped before that middle is reported as discarded, as
@@ -6431,8 +6454,10 @@ mod tests {
         let s = app.engine.session();
         let takes: Vec<_> =
             s.sources.iter().map(|x| (x.name.as_str(), soundcraft_mix::streamed(s.pool.get(x.id).unwrap()).is_some(), x.frames)).collect();
-        assert_eq!(takes, [("Take_01-01", true, PASS as u64), ("Take_01-02", false, (PASS * 3 / 4) as u64)]);
-        assert!(s.sources.iter().all(|x| !x.unsaved && std::path::Path::new(&x.path).is_file()), "each take is a file of its own");
+        // (the recorded file, which the clip on the track is cut from, streams as well)
+        let recorded = ("Take_01", true, (PASS + PASS * 3 / 4) as u64);
+        assert_eq!(takes, [("Take_01-01", true, PASS as u64), ("Take_01-02", false, (PASS * 3 / 4) as u64), recorded]);
+        assert!(s.sources.iter().all(|x| !x.unsaved && std::path::Path::new(&x.path).is_file()), "each plays from a file");
         let clips: Vec<_> = s.tracks[0].clips().iter().map(|c| (c.name.as_str(), c.start, c.end())).collect();
         assert_eq!(clips, [("Take_01-02", 0, pass * 3 / 4)], "the last take is on the track");
         assert!(app.ui.status.contains('2'), "two takes: {}", app.ui.status);
