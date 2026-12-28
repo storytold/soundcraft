@@ -208,6 +208,16 @@ struct Node {
     end: usize,
     arrival: usize,
     intrinsic: usize,
+    /// What a frozen track's plugins delayed it by when it was played live. The mix keeps waiting
+    /// that long, so no other track moves when the plugins stop.
+    held: usize,
+}
+
+impl Node {
+    /// When the mix has all this track's sound.
+    fn reach(&self) -> usize {
+        self.arrival + self.held.saturating_sub(self.intrinsic)
+    }
 }
 
 /// Measured offline timing, including the join clocks after common waits have been moved
@@ -316,7 +326,7 @@ impl PreparedPathPdc {
                 };
                 edge_meta.push((Key { track: t.id, slot, dest, format: fmt }, target, nodes.len(), ch));
             }
-            nodes.push(Node { aux: is_aux(t), track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0 });
+            nodes.push(Node { aux: is_aux(t), track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0, held: 0 });
         }
         // Prepare even without returns. Adding the first folder or restoring the
         // last one must not switch unrelated playback onto cold delay lines.
@@ -406,6 +416,12 @@ impl PreparedPathPdc {
         }
     }
 
+    pub(crate) fn set_held(&mut self, id: TrackId, held: usize) {
+        if let Some(&i) = self.tracks.get(&id) {
+            self.nodes[i].held = held;
+        }
+    }
+
     pub(crate) fn bypassed(&self) -> bool {
         self.bypassed
     }
@@ -457,8 +473,9 @@ impl PreparedPathPdc {
             let start = n.input.map_or(0, |i| self.arrivals[i]);
             let Some(end) = start.checked_add(n.intrinsic) else { return false };
             n.arrival = end;
+            let reach = n.reach();
             for e in &self.edges[n.first..n.end] {
-                self.arrivals[e.dest] = self.arrivals[e.dest].max(end);
+                self.arrivals[e.dest] = self.arrivals[e.dest].max(reach);
             }
         }
         self.main = self.arrivals[0];
@@ -525,9 +542,9 @@ impl PreparedPathPdc {
         let mut returned = 0;
         for node in &self.nodes {
             if !node.aux {
-                track = track.max(node.arrival);
+                track = track.max(node.reach());
             } else if self.edges[node.first..node.end].iter().any(|e| output(e.dest)) {
-                returned = returned.max(node.arrival);
+                returned = returned.max(node.reach());
             }
         }
         for edge in self.edges.iter().filter(|e| output(e.dest)) {
@@ -641,6 +658,27 @@ impl PreparedPathPdc {
                 edge.ring.discard_input = true;
             }
         }
+    }
+
+    /// A strip starts to play its frozen audio: what its routes hold is its live audio, from before
+    /// the plugins' latency was gone. They start empty, to be filled again from the strip's own
+    /// delay lines. Returns the longest wait of the routes after the fader, and of those before it
+    /// (`pre_fader` says which sends are), within what the rings keep.
+    pub(crate) fn rejoin_track(&mut self, id: TrackId, pre_fader: impl Fn(usize) -> bool) -> (usize, usize) {
+        let (mut post, mut pre) = (0, 0);
+        if let Some(&i) = self.tracks.get(&id) {
+            let node = &self.nodes[i];
+            for edge in &mut self.edges[node.first..node.end] {
+                edge.ring.reset();
+                let wanted = edge.delay.min(edge.ring.capacity - 1);
+                if edge.key.slot > 0 && pre_fader(edge.key.slot - 1) {
+                    pre = pre.max(wanted);
+                } else {
+                    post = post.max(wanted);
+                }
+            }
+        }
+        (post, pre)
     }
 
     pub(crate) fn reset(&mut self) {

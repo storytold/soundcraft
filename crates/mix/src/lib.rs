@@ -1352,6 +1352,7 @@ impl MixEngine {
             if let Some(t) = s.tracks.get(*i) {
                 let latency = self.least.path_latency(t, self.solo_muted.get(*i).copied().unwrap_or(false), st.latency);
                 plan.set_latency(t.id, latency);
+                plan.set_held(t.id, st.held_latency);
             }
         }
         for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| !t.inactive && is_aux(t)) {
@@ -1359,6 +1360,7 @@ impl MixEngine {
                 note_insert_latency(t, st, blk, st.input_age);
                 let latency = self.least.path_latency(t, self.solo_muted.get(i).copied().unwrap_or(false), st.latency);
                 plan.set_latency(t.id, latency);
+                plan.set_held(t.id, st.held_latency);
             }
         }
         if !plan.propagate(self.least.path.as_deref()) {
@@ -1513,7 +1515,7 @@ impl MixEngine {
             }
             // Leave an empty bus empty. The strip retains the clock of
             // its last actual feed for tails, and forgets it on reset.
-            st.bus_latency = self.track_latency;
+            st.bus_latency = self.input_wait(t);
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
@@ -1632,7 +1634,16 @@ impl MixEngine {
             return 0;
         }
         let own = self.strips.get(&track).map_or(0, |st| st.latency);
-        own + if s.track(track).is_some_and(is_aux) { self.track_latency } else { 0 }
+        own + s.track(track).filter(|t| is_aux(t)).map_or(0, |t| self.input_wait(t))
+    }
+
+    /// How late the bus an aux reads is: the sound of a return on the bus is as late as that. In
+    /// independent paths each bus has its own wait, otherwise it is the slowest track's.
+    fn input_wait(&self, t: &Track) -> usize {
+        match &t.mixer.input {
+            Route::Bus(bus) if self.path_pdc_active => self.bus_latency(*bus),
+            _ => self.track_latency,
+        }
     }
 
     /// Copy what `track` played before its fader in the last block into `out`.
@@ -1692,7 +1703,20 @@ impl MixEngine {
                 // disk audio and keep the meter signal out of both delay histories.
                 p.forget_track(t.id);
             } else {
-                self.prime_cold_edges(t, strip, blk, p);
+                let rejoins = strip.joins_frozen && strip.frozen.is_some();
+                if rejoins {
+                    // Its routes held the live audio, as late as the plugins made it. They start
+                    // again from the frozen audio, put in the strip's delay lines for them to take.
+                    let pre_fader = |i: usize| t.mixer.sends.get(i).and_then(Option::as_ref).is_some_and(|send| send.pre_fader);
+                    let (post, pre) = p.rejoin_track(t.id, pre_fader);
+                    let ch = strip.buf.len();
+                    strip.align.set(post, ch);
+                    if !reads_bus(t) {
+                        strip.align_pre.set(pre, ch);
+                    }
+                }
+                strip::refill_alignment(s, t, strip, blk);
+                self.prime_cold_edges(t, strip, blk, p, rejoins);
                 // Keep the preallocated legacy lines current even when path edges supply
                 // the delay. A later fallback must never read pre-edit or empty history.
                 strip.align.set(0, strip.buf.len());
@@ -1701,7 +1725,8 @@ impl MixEngine {
                 if !is_aux(t) && t.mixer.sends.iter().flatten().any(|send| send.pre_fader) {
                     strip.align_pre.set(0, strip.pre.len());
                     strip.align_pre.process_around(&mut strip.pre, blk.frames, strip.heard.clone());
-                } else {
+                } else if !reads_bus(t) {
+                    // A frozen return reading a bus keeps its wait for it in this line.
                     strip.align_pre.clear();
                 }
             }
@@ -1719,7 +1744,7 @@ impl MixEngine {
     /// frames early and again when the delay is over, or stay silent for as long. A send that is
     /// new in a live edit has no earlier contribution and waits. What the strip cannot give stays
     /// silent.
-    fn prime_cold_edges(&mut self, t: &Track, strip: &mut Strip, blk: Block, plan: &mut PreparedPathPdc) {
+    fn prime_cold_edges(&mut self, t: &Track, strip: &mut Strip, blk: Block, plan: &mut PreparedPathPdc, rejoins: bool) {
         let channels = strip.buf.len();
         if channels == 0 || strip.align.bufs.len() != channels {
             // No history to take. The output's gap stays silent.
@@ -1747,8 +1772,9 @@ impl MixEngine {
                 continue;
             }
             let Some(missing) = Self::missing_history(strip, plan, edge, snd.pre_fader) else { continue };
-            // A send with no history at all is new, unless the plan has just taken over.
-            if missing.have == 0 && !self.path_entering {
+            // A send with no history at all is new, unless the plan has just taken over, or the
+            // strip started to play its frozen audio.
+            if missing.have == 0 && !self.path_entering && !rejoins {
                 continue;
             }
             let (gain, _) =
