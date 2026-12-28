@@ -38,6 +38,7 @@ pub mod look;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
+pub mod midi_sync;
 pub mod mix_window;
 mod name_fit;
 pub mod opening;
@@ -224,6 +225,8 @@ pub struct UiState {
     pub show_unavailable_preferences: bool,
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
+    /// Insert slots in sections, or in one scrolling list per track.
+    pub insert_slots: mix_window::InsertLayout,
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
@@ -232,6 +235,8 @@ pub struct UiState {
     pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// The MIDI output ports' native bindings and delay compensation, kept per machine.
+    pub midi_sync: midi_sync::MidiSync,
     /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
@@ -384,11 +389,13 @@ impl Default for UiState {
             show_unavailable_preferences: false,
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
+            insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            midi_sync: Default::default(),
             record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
@@ -700,8 +707,18 @@ pub struct SoundApp {
     /// last saved it (see `recent`).
     recent_seen: Option<String>,
     recent_changed: bool,
-    /// When the recent sessions were last checked for existence, which list, and the result.
-    recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
+    /// When the recent sessions were last checked for existence (or no thread could be started to check), which list, and
+    /// each path's answer, if it has one that still counts.
+    recent_checked: Option<(web_time::Instant, Vec<String>, Vec<Option<bool>>)>,
+    /// The check still running on its own thread; it sends the list it looked for and the result.
+    recent_checking: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<bool>)>>,
+    /// Sessions opened or saved since the running check began: what it says of them is out of date.
+    recent_opened_since: Vec<String>,
+    /// Where the running check repaints when it answers: the context and viewport of the latest caller that gave one,
+    /// so a check a menu bar started still wakes the window that waits on it.
+    recent_repaint: std::sync::Arc<std::sync::Mutex<Option<(egui::Context, egui::ViewportId)>>>,
+    /// The last frame that showed the empty session's hint, to announce it when it comes up.
+    start_hint_frame: Option<u64>,
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
@@ -762,6 +779,19 @@ pub struct SoundApp {
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
+    /// The MIDI output ports tracks can play to, once listed (an error where there are none to
+    /// list), and when they were last listed (app uptime, seconds).
+    pub midi_output_ports: Option<Result<Vec<String>, String>>,
+    midi_output_scan_at: f64,
+    /// A MIDI output menu was shown this frame: the port list is kept fresh for it.
+    midi_output_menu_open: bool,
+    /// Lists the MIDI output ports with one MIDI client kept between listings.
+    midi_output_scanner: soundcraft_playback::MidiOutputScanner,
+    /// The ports and compensation the audio engine's MIDI output last accepted.
+    applied_midi_output: Option<(Vec<String>, bool)>,
+    /// The MIDI output failure shown in the status line: the untranslated message, and the
+    /// text inserted for it in the language of that moment, which is what a later update removes.
+    last_midi_sync_error: Option<(String, String)>,
     /// MIDI played during the current record pass.
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.

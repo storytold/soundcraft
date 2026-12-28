@@ -5,6 +5,7 @@ impl SoundApp {
     /// as bytes). Screenshot requests admitted for the old document must never receive the new
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
+        self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
@@ -28,6 +29,7 @@ impl SoundApp {
         // Both plugin pickers may be aimed at a slot of the old session: the new one can reuse its track ids.
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
+        self.extra.insert_reveals.forget();
         self.pending_open = None;
         // Another session was opened while files waited for a crash notice: that later choice stands.
         self.open_after_crash_notice.clear();

@@ -231,7 +231,7 @@ pub fn listened(s: &Session, t: &Track) -> bool {
         folder_on: |b: super::BusId| s.tracks.iter().find(|f| sums(f) && !f.inactive && f.mixer.input == super::Route::Bus(b)),
         _s: std::marker::PhantomData,
     };
-    heard_with(s, t, &find, &|x: &Track| super::routing::solo_source(s, x))
+    heard_with(s, t, &find, &|x: &Track| super::routing::own_solo_source(s, x))
 }
 
 /// The device channels the main mix plays on in a stream of `channels`, as playback places it: from
@@ -464,7 +464,7 @@ impl Listen {
             folder_on: |b: super::BusId| folders.binary_search_by_key(&b, |e| e.0).ok().and_then(|k| folders.get(k)).and_then(|e| s.tracks.get(e.1)),
             _s: std::marker::PhantomData,
         };
-        let solo = |x: &Track| super::routing::solo_source(s, x);
+        let solo = |x: &Track| super::routing::own_solo_source(s, x);
         heard.extend(s.tracks.iter().filter(|t| heard_with(s, t, &find, &solo)).map(|t| t.id));
         heard.sort_unstable();
     }
