@@ -306,6 +306,15 @@ fn a_clip_inside_another_gets_no_crossfade() {
     let before = ids.iter().map(|id| span(&e, *id)).collect::<Vec<_>>();
     let _ = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 3_000, "end": 10_000}));
     assert_eq!(ids.iter().map(|id| span(&e, *id)).collect::<Vec<_>>(), before);
+    // Both end together, each with a short fade of its own: no crossfade either.
+    let (mut e, t, ids) = row(&[(0, 10_000), (4_000, 10_000)]);
+    for (id, out) in [(ids[0], true), (ids[1], false)] {
+        let c = e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
+        if out { c.fade_out.len = 500 } else { c.fade_in.len = 500 }
+    }
+    let _ = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 0, "end": 10_000}));
+    let clip = |id| e.session().find_clip(id).unwrap().1;
+    assert_eq!((clip(ids[0]).fade_out.len, clip(ids[1]).fade_in.len), (500, 500));
 }
 
 /// The later clip has the lower id, as when a clip is pasted in front of one that was there.
