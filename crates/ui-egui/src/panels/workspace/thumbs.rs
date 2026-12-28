@@ -14,8 +14,9 @@ const SPOTS: usize = 128;
 const WHOLE_FRAMES: u64 = 48_000 * 60 * 2;
 /// The fewest frames looked at in each of those places.
 const AT_SPOT: u64 = 2048;
-/// The longest file, in frames, that is read whole though it doesn't say its length, at the lowest
-/// rate: ten minutes at 48 kHz. At a higher rate it is ten minutes of it ([`enough_frames`]).
+/// The most frames, at the lowest rate, that are decoded of a file that doesn't say its length:
+/// ten minutes at 48 kHz. At a higher rate it is ten minutes of it ([`enough_frames`]). A file that
+/// goes on shows its first part, over the whole line.
 const ENOUGH: u64 = 48_000 * 60 * 10;
 
 /// The longest file, in frames, that is read whole when it says its length: two minutes, and never
@@ -24,8 +25,8 @@ fn whole_frames(sample_rate: u32) -> u64 {
     WHOLE_FRAMES.max(u64::from(sample_rate) * 60 * 2)
 }
 
-/// The longest file, in frames, that is read whole though it doesn't say its length: ten minutes,
-/// and never fewer frames than [`ENOUGH`].
+/// The most frames decoded of a file that doesn't say its length: ten minutes, and never fewer
+/// frames than [`ENOUGH`].
 fn enough_frames(sample_rate: u32) -> u64 {
     ENOUGH.max(u64::from(sample_rate) * 60 * 10)
 }
@@ -96,18 +97,37 @@ fn read(path: &Path, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Resul
         }
         return Ok(out);
     }
+    whole(|| dec.next_block().map(|b| b.map(|b| b.channels)).map_err(|e| e.to_string()), total, rate, &*wanted)
+}
+
+/// The small waveform of a file read block by block from `next`. One that doesn't say its length
+/// (`total`) and goes on past [`enough_frames`] shows its first part, spread over the whole line:
+/// that is what was decoded, and it is more than a line that stays empty.
+fn whole(
+    mut next: impl FnMut() -> Result<Option<Vec<Vec<f32>>>, String>,
+    total: Option<u64>,
+    rate: u32,
+    wanted: &dyn Fn() -> bool,
+) -> Result<Vec<(i8, i8)>, String> {
+    let small = |level: f32| (level.clamp(-1.0, 1.0) * 127.0) as i8;
     let mut peaks = Peaks::new(total, rate);
     let enough = enough_frames(rate);
-    while let Some(block) = dec.next_block().map_err(|e| e.to_string())? {
-        peaks.push(&block.channels);
-        if !wanted() || peaks.frames > enough {
+    let mut to_the_end = true;
+    while let Some(block) = next()? {
+        peaks.push(&block);
+        if !wanted() {
             return Ok(Vec::new());
         }
+        if peaks.frames > enough {
+            to_the_end = false;
+            break;
+        }
     }
-    peaks.finish();
+    if to_the_end {
+        peaks.finish();
+    }
     let part = |i: usize| i as f64 / SPOTS as f64;
-    out.extend((0..SPOTS).map(|i| peaks.between(part(i), part(i + 1)).map_or((0, 0), |(lo, hi)| (small(lo), small(hi)))));
-    Ok(out)
+    Ok((0..SPOTS).map(|i| peaks.between(part(i), part(i + 1)).map_or((0, 0), |(lo, hi)| (small(lo), small(hi)))).collect())
 }
 
 #[cfg(test)]
@@ -136,6 +156,39 @@ mod tests {
         std::fs::write(dir.path().join("bad.wav"), "RIFF").unwrap();
         let bad = Thumb::read(&dir.path().join("bad.wav"), None, || true);
         assert!(bad.peaks.is_empty() && bad.failed(), "it is read again later");
+    }
+
+    /// An MP3 without a Xing frame doesn't say how long it is: what is decoded of it shows.
+    #[test]
+    fn a_long_file_that_does_not_say_its_length_shows_its_first_part() {
+        const BLOCK: usize = 1 << 16;
+        let rate = 8_000;
+        let (loud_from, mut given) = (enough_frames(rate) as usize * 2 / 3, 0usize);
+        let blocks = |given: &mut usize| {
+            let level = if *given >= loud_from { 0.5 } else { 0.0 };
+            *given += BLOCK;
+            Ok(Some(vec![vec![level; BLOCK]]))
+        };
+        let peaks = whole(|| blocks(&mut given), None, rate, &|| true).unwrap();
+        assert_eq!(peaks.len(), SPOTS);
+        assert!(given as u64 <= enough_frames(rate) + BLOCK as u64, "it stops once there is enough: {given}");
+        assert!(peaks[..SPOTS / 2].iter().all(|(_, hi)| *hi == 0), "the quiet part is quiet");
+        assert!(peaks[SPOTS - 8..].iter().all(|(_, hi)| *hi > 50), "the loud part is loud");
+        let mut again = 0;
+        assert!(whole(|| blocks(&mut again), None, rate, &|| false).unwrap().is_empty(), "a folder that was left is not read on");
+        // (a file that ends is read to its end)
+        let mut left = 3;
+        let short = whole(
+            || {
+                left -= 1;
+                Ok((left > 0).then(|| vec![vec![0.5; 8_000]]))
+            },
+            None,
+            rate,
+            &|| true,
+        )
+        .unwrap();
+        assert!(short.iter().all(|(_, hi)| *hi > 50), "{short:?}");
     }
 
     /// Hits of a tenth of a second, as in a recording of footsteps or doors.
