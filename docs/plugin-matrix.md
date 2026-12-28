@@ -1,6 +1,6 @@
 # Plugin matrix: real plugins, run by hand before a release
 
-> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-27 · **Change:** trivial (which signed command to use with 0.21.0; previously: new)
+> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-28 · **Change:** trivial (a signed run needs a release after 0.21.0; previously: new)
 
 The tests load the small CLAP and VST3 plugins in this repository. Real plugins break in ways those
 can't: a licence window, a thread of their own, many plugins in one file, settings that don't come
@@ -26,9 +26,15 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   The plugins are real code, and the first scan loads every installed plugin file, `--only` too, with
   your account's permissions: the time limit stops the wait, not what a plugin already did. Run it on
   a computer whose plugins you trust.
-- **Plugin folders you added in SoundCraft aren't searched**, since your settings aren't read: name them
-  in `CLAP_PATH` or `VST3_PATH`. A relative folder there is made absolute first, so on Linux and macOS
-  one can't be used from a folder whose path has a `:` in it: name it from the root.
+- **The plugin folders you added in SoundCraft are searched**: a run takes the `folders` list of your
+  `plugins.json` (in `SOUNDCRAFT_CONFIG_DIR` if set, else the app's settings folder; a portable app's
+  `SoundCraftData` isn't looked in) and copies it into its own settings before the scan starts.
+  A Nightly build keeps its settings in a profile of its own, which isn't looked in either: for the
+  folders added there, set `SOUNDCRAFT_CONFIG_DIR` to that profile's folder. The
+  plugins you hid and the formats you switched off aren't copied, so every plugin is still checked.
+  `CLAP_PATH` and `VST3_PATH` add folders on top. A relative folder there is made absolute first, so
+  on Linux and macOS one can't be used from a folder whose path has a `:` in it: name it from the
+  root.
 - **Folders and the plugins' own messages are left out of the table**, but it does list what is
   installed. Think before you publish one.
 - **Every run writes the table anew**, one with `--only` too: use another `--out` to keep the last one.
@@ -63,9 +69,9 @@ A row worth a look is repeated at the end, under "To look at".
 
 One of each: macOS on Apple silicon and on Intel (both with the signed build), Windows x64, Linux on
 X11 and on Wayland. The signed build is the one inside the app, since the one the command builds isn't signed: on macOS add
-`--cli /Applications/SoundCraft.app/Contents/MacOS/soundcraft-cli`. The 0.21.0 app doesn't contain
-it; use the signed one in that release's `soundcraft-cli-0.21.0-macos-universal.zip`. On each, by
-kind and not by brand:
+`--cli /Applications/SoundCraft.app/Contents/MacOS/soundcraft-cli`. This needs a release after
+0.21.0: that app has no `soundcraft-cli` inside, and its separate CLI lacks commands the run uses.
+Nightly apps have none inside either. On each, by kind and not by brand:
 
 1. an open-source plugin that ships as CLAP and VST3 (and AU on macOS);
 2. a free effect and a free instrument;
