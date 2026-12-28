@@ -1290,7 +1290,7 @@ fn separate_reports_the_locked_clips_it_leaves_whole() {
 /// Separate On Grid checks for locked clips in one pass over each track, not once per grid line:
 /// 100 tracks of 3,550 clips with a grid line on every clip edge, so nothing is cut, and one locked
 /// clip moved half a clip later so that a line falls inside it. Checking every clip at every line
-/// takes billions of steps here; one pass visits each of the 355,000 clips once.
+/// takes billions of steps here; one pass looks at each of the 355,000 clips once.
 #[test]
 fn separate_on_grid_checks_a_dense_session_in_one_pass() {
     let (tracks, per, len) = (100, 3_550, 480);
@@ -1310,12 +1310,14 @@ fn separate_on_grid_checks_a_dense_session_in_one_pass() {
     run(&mut e, "view.grid", json!({"value": {"samples": len}, "follow_main": false}));
     let undo_len = e.undo_history().len();
     let p = json!({"tracks": ids.iter().map(|t| t.0).collect::<Vec<_>>(), "start": 0, "end": per * len});
-    let began = std::time::Instant::now();
+    let visits = soundcraft_engine::edit::separate_preview_visits();
     let out = e.execute("edit.separate_on_grid", &p).unwrap();
-    let took = began.elapsed();
+    let visits = soundcraft_engine::edit::separate_preview_visits() - visits;
     assert_eq!((out["separated"].as_u64(), out["skipped_locked"].as_u64()), (Some(0), Some(1)), "the line inside the locked clip is seen");
     assert_eq!(e.undo_history().len(), undo_len, "nothing cut, no undo step");
-    assert!(took < std::time::Duration::from_secs(3), "the no-op check took {took:?}");
+    // Every clip is looked at, and the work grows with clips plus points, not clips times points.
+    let (all, lines) = (tracks as u64 * per as u64, tracks as u64 * (per as u64 + 1));
+    assert!((all..=all + lines).contains(&visits), "{visits} clip visits for {all} clips");
 }
 
 /// Event time edits move the entire timeline, including clips protected from ordinary edits.
