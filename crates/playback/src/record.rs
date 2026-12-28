@@ -851,7 +851,7 @@ impl Recorder {
             let (shared, monitor) = (Arc::new(Shared::new(ring, channels)), InputRing::new(channels, f.rate));
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::clone(&shared), Arc::clone(&monitor)));
             let (mut owed, mut first) = (0, true);
-            move |b: &CaptureBlock<'_'>| {
+            move |b: &CaptureBlock<'_>| {
                 crate::mark_audio_thread();
                 shared.guarded(|| {
                     if b.silent {

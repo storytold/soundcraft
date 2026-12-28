@@ -1876,6 +1876,9 @@ impl Drop for Player {
         self.close_editors();
         // Its thread ends by itself, once it sees this.
         self.stop_preview();
+        // The error counter of an exclusive stream shares the stream (WASAPI): let go of it first,
+        // or the stream outlives this call and its audio state is not handed back in time.
+        self.skipped_passes = None;
         // Stops the stream: the taken value is a temporary, dropped at the end of the statement.
         let mut had_output = self._stream.take().is_some();
         if let Some((stop, thread)) = self.clock.take() {
