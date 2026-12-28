@@ -504,6 +504,54 @@ fn escape_cancels_a_zoom_drag_without_consuming_single_zoom() {
     assert_eq!(h.state().engine.session().edit.tool, Tool::Zoom);
 }
 
+#[test]
+fn zoom_cursor_stays_with_the_gesture_chosen_when_the_drag_started() {
+    let from_zoom_in = |alt_at_start: bool| {
+        let mut h = zoom_demo("normal");
+        let from = lane_point(&h, 0);
+        if alt_at_start {
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+        }
+        start_drag(&mut h, from);
+        let box_drag = matches!(h.state().gesture, Some(Gesture::ZoomBox { .. }));
+        assert_eq!(box_drag, !alt_at_start);
+        h.event(egui::Event::ModifiersChanged(if alt_at_start { egui::Modifiers::NONE } else { egui::Modifiers::ALT }));
+        h.hover_at(from + vec2(40.0, 0.0));
+        h.step();
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(from_zoom_in(false), egui::CursorIcon::ZoomIn);
+    assert_eq!(from_zoom_in(true), egui::CursorIcon::ZoomOut);
+}
+
+#[test]
+fn an_empty_zoom_box_still_completes_single_zoom() {
+    let mut h = zoom_demo("single");
+    let from = lane_point(&h, 0);
+    let before = h.state().engine.session().edit.zoom;
+    h.hover_at(from);
+    h.drag_at(from);
+    h.hover_at(from + vec2(0.0, 12.0));
+    h.step();
+    assert!(matches!(h.state().gesture, Some(Gesture::ZoomBox { .. })));
+    h.drop_at(from + vec2(0.0, 12.0));
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom, before);
+    assert_eq!(h.state().engine.session().edit.tool, Tool::Smart);
+}
+
+#[test]
+fn zoom_drag_start_is_clamped_like_the_preview() {
+    let h = zoom_demo("normal");
+    let tl = timeline(&h);
+    let session = h.state().engine.session_arc();
+    assert_eq!(
+        super::drag::zoom_drag_samples(&session, tl, tl.min.x - 50.0, tl.max.x),
+        super::drag::zoom_drag_samples(&session, tl, tl.min.x, tl.max.x)
+    );
+}
+
 fn painted_rows(h: &Harness<SoundApp>, y_of: impl Fn(&Shape) -> Option<f32>) -> Vec<usize> {
     let rows = &h.state().edit_layout.rows;
     let mut out: Vec<usize> =

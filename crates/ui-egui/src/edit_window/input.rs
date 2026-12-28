@@ -431,8 +431,13 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
             Tool::Trim => egui::CursorIcon::ResizeHorizontal,
             Tool::Grabber => egui::CursorIcon::Grab,
             Tool::Selector => egui::CursorIcon::Text,
-            Tool::Zoom if mods.alt => egui::CursorIcon::ZoomOut,
-            Tool::Zoom => egui::CursorIcon::ZoomIn,
+            // A running Zoom gesture keeps the cursor of the gesture chosen when the drag started.
+            Tool::Zoom => match app.gesture {
+                Some(Gesture::ZoomOut) => egui::CursorIcon::ZoomOut,
+                Some(Gesture::ZoomBox { .. }) => egui::CursorIcon::ZoomIn,
+                _ if mods.alt => egui::CursorIcon::ZoomOut,
+                _ => egui::CursorIcon::ZoomIn,
+            },
             Tool::Pencil => egui::CursorIcon::Crosshair,
             _ => egui::CursorIcon::Default,
         };

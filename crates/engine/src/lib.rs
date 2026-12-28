@@ -354,14 +354,21 @@ impl Engine {
         true
     }
 
-    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all).
+    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
+    /// Zoom tool's mode and the tool Single Zoom returns to.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
         let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
         let ed = &self.doc.edit;
-        if ed.edit_mode != from.edit.edit_mode || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f)) {
+        if ed.edit_mode != from.edit.edit_mode
+            || ed.zoom_mode != from.edit.zoom_mode
+            || ed.zoom_return_tool != from.edit.zoom_return_tool
+            || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f))
+        {
             let ed = &mut Arc::make_mut(&mut self.doc).edit;
             ed.edit_mode = from.edit.edit_mode;
+            ed.zoom_mode = from.edit.zoom_mode;
+            ed.zoom_return_tool = from.edit.zoom_return_tool;
             for f in flags {
                 ed.set_flag(f, from.edit.flag(f));
             }

@@ -208,8 +208,9 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
                 let spp = ((b - a) as f64 / f64::from(tl.width())).max(0.25);
                 let _ = app.run("view.zoom_set", json!({"samples_per_px": spp}));
                 let _ = app.run("view.scroll", json!({"to": a}));
-                let _ = app.run("edit.zoom_complete", json!({}));
             }
+            // A box that covers no samples still ends the gesture, as a click does.
+            let _ = app.run("edit.zoom_complete", json!({}));
         }
         Some(Gesture::ZoomOut) => {
             let _ = app.run("view.zoom_out", json!({}));
@@ -221,6 +222,7 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
 
 /// Converts the clamped drag rectangle used by the preview into its committed sample range.
 pub(super) fn zoom_drag_samples(s: &Session, timeline: Rect, start_x: f32, release_x: f32) -> (Samples, Samples) {
+    let start_x = start_x.clamp(timeline.min.x, timeline.max.x);
     let x = release_x.clamp(timeline.min.x, timeline.max.x);
     (sample_at(s, timeline, start_x.min(x)), sample_at(s, timeline, start_x.max(x)))
 }

@@ -239,7 +239,9 @@ fn zoom_tool_selector(app: &mut SoundApp, ui: &mut Ui, selected: bool, tip: &str
     let select = ui.interact(select_rect, ui.scope_id().with("zoom_tool"), Sense::click()).on_hover_text(tip);
     let menu = ui.interact(menu_rect, ui.scope_id().with("zoom_tool_menu"), Sense::click()).on_hover_text("Zoom tool mode");
     let combined = select.clone().union(menu.clone());
-    combined.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Zoom tool"));
+    let enabled = ui.is_enabled();
+    select.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, tip));
+    menu.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Zoom tool mode"));
     key(ui.painter(), rect, &combined, if selected { t.accent } else { key_fill(&combined) });
     let tint = if selected { Color32::WHITE } else { t.text };
     let icon = if mode == ZoomMode::Single { "zoom_single" } else { "zoom" };

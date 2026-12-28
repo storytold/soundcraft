@@ -216,11 +216,12 @@ fn set_zoom_mode(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Finish a zoom gesture and restore the previous tool when Single Zoom is active.
 fn complete_zoom(e: &mut Engine, _: &Value) -> Result<Value> {
-    let edit = &mut e.session_mut().edit;
-    if edit.tool == Tool::Zoom && edit.zoom_mode == ZoomMode::Single {
-        edit.tool = edit.zoom_return_tool.take().filter(|tool| *tool != Tool::Zoom).unwrap_or(Tool::Selector);
+    let (tool, mode) = (e.session().edit.tool, e.session().edit.zoom_mode);
+    if tool == Tool::Zoom && mode == ZoomMode::Single {
+        let edit = &mut e.session_mut().edit;
+        edit.tool = edit.zoom_return_tool.take().filter(|tool| *tool != Tool::Zoom).unwrap_or(soundcraft_model::EditState::default().tool);
     }
-    Ok(json!({"tool": edit.tool.id(), "mode": edit.zoom_mode.id()}))
+    Ok(json!({"tool": e.session().edit.tool.id(), "mode": mode.id()}))
 }
 
 fn set_mode(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1068,6 +1069,46 @@ mod tests {
         e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
         e.execute("edit.zoom_complete", &json!({})).unwrap();
         assert_eq!(e.session().edit.tool, Tool::Trim);
+    }
+
+    #[test]
+    fn zoom_complete_only_touches_the_document_when_single_zoom_changes_the_tool() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        let revision = e.revision;
+        e.execute("edit.zoom_complete", &json!({})).unwrap();
+        assert_eq!(e.revision, revision);
+
+        e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
+        let revision = e.revision;
+        e.execute("edit.zoom_complete", &json!({})).unwrap();
+        assert_ne!(e.revision, revision);
+        assert_eq!(e.session().edit.tool, Tool::Smart);
+    }
+
+    #[test]
+    fn single_zoom_without_a_remembered_tool_returns_to_the_default_tool() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        e.session_mut().edit.zoom_return_tool = None;
+        e.execute("edit.zoom_complete", &json!({})).unwrap();
+        assert_eq!(e.session().edit.tool, soundcraft_model::EditState::default().tool);
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_zoom_mode_and_return_tool() {
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().track_by_name("Kick").unwrap().clips()[0].clone();
+        e.execute("edit.fades_create", &json!({"clip": clip.id.0, "side": "in", "length": clip.length / 2, "shape": "s-curve"})).unwrap();
+        e.execute("edit.zoom_mode", &json!({"mode": "single"})).unwrap();
+        e.execute("edit.tool", &json!({"tool": "zoom"})).unwrap();
+        let (mode, ret) = (e.session().edit.zoom_mode, e.session().edit.zoom_return_tool);
+        assert_eq!((mode, ret), (ZoomMode::Single, Some(Tool::Smart)));
+        assert!(e.undo());
+        assert_eq!((e.session().edit.zoom_mode, e.session().edit.zoom_return_tool), (mode, ret));
+        assert!(e.redo());
+        assert_eq!((e.session().edit.zoom_mode, e.session().edit.zoom_return_tool), (mode, ret));
     }
 
     #[test]
