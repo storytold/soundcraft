@@ -460,6 +460,18 @@ fn a_pitch_shifter_back_at_no_shift_plays_the_sound_as_it_was() {
 }
 
 #[test]
+fn a_pitch_shifter_at_no_shift_is_clean_at_every_rate() {
+    for sr in [44_100.0, 48_000.0, 88_200.0, 96_000.0] {
+        let mut p = create("pitch_shifter").unwrap();
+        p.prepare(sr, BLOCK, 1);
+        // A tone near the top of what is heard.
+        let x: Vec<f32> = (0..24_000).map(|i| 0.5 * (TAU * 15_000.0 * i as f32 / sr).sin()).collect();
+        let out = run(p.as_mut(), std::slice::from_ref(&x)).remove(0);
+        assert!(peak(&out[12_000..]) > 0.49, "at {sr}: a tone of 0.5 comes out at {}", peak(&out[12_000..]));
+    }
+}
+
+#[test]
 fn reverb_has_tail_and_decays() {
     for id in ["room_reverb", "plate_reverb"] {
         let mut p = prepared(id);
@@ -1275,4 +1287,308 @@ fn freq_shifter_parameter_changes_do_not_click() {
             assert!(step <= limit, "{id} {from} -> {to}, channel {c}: step {step}, limit {limit}");
         }
     }
+}
+
+#[test]
+fn channel_strip_sections_switch_without_a_click() {
+    // A cycle of the tone is 240 samples. A segment of half a cycle more than a whole number of
+    // them, on a tone that starts a quarter cycle in, puts every switch, off as well as on, on a peak.
+    const AT: usize = 24_120;
+    let x = sine(200.0, 0.5, 4 * AT + 60)[60..].to_vec();
+    // Settings under which each section changes the level a lot, or the EQ the phase too.
+    let set = [
+        ("gate_threshold", 0.0),
+        ("gate_range", 30.0),
+        ("comp_threshold", -40.0),
+        ("comp_ratio", 10.0),
+        ("comp_attack", 1.0),
+        ("comp_makeup", 12.0),
+        ("low_gain", 12.0),
+        ("low_freq", 300.0),
+        ("eq_on", 0.0),
+    ];
+    for section in ["gate_on", "comp_on", "eq_on"] {
+        let mut p = prepared("channel_strip");
+        for (id, v) in set {
+            p.set_param(id, v);
+        }
+        p.reset();
+        let mut out: Vec<f32> = Vec::new();
+        // On, off, and on again, so that a section also comes back with old sound in it.
+        for (on, x) in [0.0, 1.0, 0.0, 1.0].into_iter().zip(x.chunks(AT)) {
+            p.set_param(section, on);
+            out.extend(&run(p.as_mut(), &[x.to_vec(), x.to_vec()])[0]);
+        }
+        let settled = max_step(&out[12_000..AT]).max(max_step(&out[AT + 12_000..2 * AT]));
+        for switch in 1..4 {
+            let seam = switch * AT;
+            let step = max_step(&out[seam - 1..seam + 2_000]);
+            assert!(step <= 1.6 * settled, "{section}, switch {switch}: step {step}, settled {settled}");
+        }
+    }
+}
+
+#[test]
+fn channel_strip_compressor_comes_back_no_louder_than_without_it() {
+    let mut p = prepared("channel_strip");
+    for (id, v) in [("comp_threshold", -30.0), ("comp_ratio", 4.0), ("comp_makeup", 12.0)] {
+        p.set_param(id, v);
+    }
+    p.reset();
+    let x = sine(1000.0, 0.5, 24_000);
+    let mut play = |on: f32| {
+        p.set_param("comp_on", on);
+        peak(&run(p.as_mut(), &[x.clone(), x.clone()])[0])
+    };
+    play(1.0);
+    let (without, back) = (play(0.0), play(1.0));
+    assert!(back < 1.01 * without, "back on it reaches {back}, without the compressor the tone is at {without}");
+}
+
+#[test]
+fn channel_strip_compressor_comes_back_the_same_at_every_block_size() {
+    // The tone ends with the fade out of the compressor, in the middle of a long block.
+    let mut x = sine(1000.0, 0.5, 12_288 + 480);
+    x.resize(16_384, 0.0);
+    x.extend(sine(1000.0, 0.5, 4096));
+    let play = |block: usize| {
+        let mut p = create("channel_strip").unwrap();
+        p.prepare(SR, 2048, 1);
+        for (id, v) in [("comp_on", 1.0), ("comp_threshold", -40.0), ("comp_release", 5.0), ("comp_makeup", 12.0)] {
+            p.set_param(id, v);
+        }
+        p.reset();
+        let mut out = Vec::new();
+        for (n, x) in x.chunks(block).enumerate() {
+            p.set_param("comp_on", if (12_288..16_384).contains(&(n * block)) { 0.0 } else { 1.0 });
+            let mut io = vec![x.to_vec()];
+            p.process(&mut io, x.len());
+            out.append(&mut io[0]);
+        }
+        out
+    };
+    let long = play(2048);
+    // With blocks of one sample, rounding brings the fade to silence before its last sample.
+    for block in [1, 32] {
+        let off = play(block).iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(off < 1e-4, "blocks of {block} and 2048 samples differ by {off}");
+    }
+}
+
+#[test]
+fn a_new_channel_strip_in_the_middle_of_a_sound_does_not_click() {
+    // The mixer prepares a plugin and then gives it its stored settings, so an insert that comes back
+    // while the session plays starts this way.
+    let mut p = prepared("channel_strip");
+    p.set_param("high_gain", 12.0);
+    let x = sine(200.0, 0.5, 4860)[60..].to_vec();
+    let out = &run(p.as_mut(), &[x.clone(), x])[0];
+    assert!((out[0] - 0.5).abs() < 0.05, "it starts at {}, the tone is at 0.5", out[0]);
+    assert!(max_step(out) < 0.05, "{}", max_step(out));
+}
+
+#[test]
+fn a_channel_strip_section_switched_during_a_bypass_is_as_set_when_the_strip_comes_back() {
+    let set = [("gate_threshold", 0.0), ("comp_threshold", -40.0), ("comp_ratio", 10.0), ("high_gain", 12.0), ("eq_on", 0.0)];
+    let x = sine(200.0, 0.5, 24_060)[60..].to_vec();
+    // The bypass comes long after the last switch, or in the middle of the fade out it started.
+    for into_fade in [0, 100] {
+        for section in ["gate_on", "comp_on", "eq_on"] {
+            let mut p = prepared("channel_strip");
+            for (id, v) in set {
+                p.set_param(id, v);
+            }
+            p.set_param(section, 1.0);
+            run(p.as_mut(), &[x.clone(), x.clone()]);
+            p.set_param(section, 0.0);
+            if into_fade > 0 {
+                run(p.as_mut(), &[x[..into_fade].to_vec(), x[..into_fade].to_vec()]);
+            }
+            // The mixer calls `resume` before the first block after a bypass.
+            p.resume();
+            let back = run(p.as_mut(), &[x.clone(), x.clone()]);
+            assert!(back[0] == x, "{section}, {into_fade} samples into its fade: the strip is all off, and the sound is not as it went in");
+        }
+    }
+}
+
+/// Switching how a plugin plays while a tone runs through it gives no jump: the sound never moves much
+/// faster than it does with either setting left alone.
+#[test]
+fn switches_do_not_click() {
+    let tone = sine(100.0, 0.5, 24_000);
+    let steepest = |x: &[f32]| x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    let play = |id: &str, set: &[(&str, f32)], switch: Option<(&str, f32)>, at: usize| {
+        let mut p = create(id).unwrap();
+        p.prepare(SR, 64, 2);
+        for (param, value) in set {
+            p.set_param(param, *value);
+        }
+        p.reset();
+        let mut out = Vec::new();
+        for (i, block) in tone.chunks(64).enumerate() {
+            if let Some((param, value)) = switch.filter(|_| i == at) {
+                p.set_param(param, value);
+            }
+            let mut io = vec![block.to_vec(); 2];
+            p.process(&mut io, block.len());
+            // Chorus spread moves only the second channel.
+            out.extend_from_slice(&io[1]);
+        }
+        out
+    };
+    let cases: [(&str, &[(&str, f32)], &str, [f32; 2]); 8] = [
+        ("phaser", &[("mix", 100.0)], "stages", [0.0, 4.0]),
+        ("ring_mod", &[("frequency", 30.0)], "effect", [0.0, 1.0]),
+        ("ring_mod", &[("frequency", 200.0)], "effect", [0.0, 2.0]),
+        ("ring_mod", &[("frequency", 200.0)], "effect", [2.0, 3.0]),
+        ("rectifier", &[], "mode", [0.0, 1.0]),
+        ("saturator", &[], "tone", [1000.0, 20_000.0]),
+        ("chorus", &[("mix", 100.0), ("rate", 5.0), ("depth", 100.0)], "spread", [0.0, 100.0]),
+        ("de_esser", &[("freq", 2000.0)], "listen", [0.0, 1.0]),
+    ];
+    for (id, set, param, ends) in cases {
+        for [before, after] in [ends, [ends[1], ends[0]]] {
+            let alone = |value: f32| steepest(&play(id, &[set, &[(param, value)]].concat(), None, 0)[4_800..]);
+            let limit = 1.5 * alone(before).max(alone(after));
+            let start = play(id, &[set, &[(param, before)]].concat(), None, 0);
+            let target = play(id, &[set, &[(param, after)]].concat(), None, 0);
+            // The switch comes at several points of the tone's cycle.
+            for at in 200..208 {
+                let out = play(id, &[set, &[(param, before)]].concat(), Some((param, after)), at);
+                // `f32::max` skips NaN, so the comparisons below need finite renders to mean anything.
+                for (what, render) in [("switched", &out), ("old", &start), ("new", &target)] {
+                    assert!(
+                        render.iter().all(|s| s.is_finite()),
+                        "{id}: {param} from {before} to {after} has non-finite samples in the {what} render"
+                    );
+                }
+                let step = steepest(&out[4_800..]);
+                assert!(step <= limit, "{id}: {param} from {before} to {after} steps by {step}, {limit} is smooth");
+                // The new setting does take over: the end of the render is the one of the setting alone.
+                let gap = |x: &[f32], y: &[f32]| x.iter().zip(y).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                let end = out.len() - 2_400..;
+                let (to_new, apart) = (gap(&out[end.clone()], &target[end.clone()]), gap(&start[end.clone()], &target[end]));
+                assert!(to_new < 0.1 * apart, "{id}: {param} from {before} to {after} ends {to_new} from the new setting, {apart} from the old");
+            }
+        }
+    }
+}
+
+/// The two modes of the Rectifier have different offsets: switching leaves no slow bump of it.
+#[test]
+fn a_rectifier_switch_does_not_thump() {
+    let mut p = create("rectifier").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("mode", 0.0);
+    p.reset();
+    // What is left below about 60 Hz.
+    let k = 1.0 - (-TAU * 60.0 / SR).exp();
+    let (mut a, mut b, mut bump) = (0.0f32, 0.0f32, 0.0f32);
+    for (i, block) in sine(1000.0, 0.5, 96_000).chunks(64).enumerate() {
+        if i == 750 {
+            p.set_param("mode", 1.0);
+        }
+        let mut io = vec![block.to_vec()];
+        p.process(&mut io, block.len());
+        for x in &io[0] {
+            // `f32::max` skips NaN, so the bump below needs finite samples to mean anything.
+            assert!(x.is_finite(), "non-finite sample in block {i}");
+            a += (x - a) * k;
+            b += (a - b) * k;
+            bump = if i < 700 { 0.0 } else { bump.max(b.abs()) };
+        }
+    }
+    assert!(bump < 0.005, "the switch thumps by {bump}");
+}
+
+/// A second switch soon after the first leaves no step a delay later: the effect it brings in starts
+/// on the input and not on the edge where the one before it stopped feeding back.
+#[test]
+fn a_quick_second_ring_switch_does_not_click_a_delay_later() {
+    let mut p = create("ring_mod").unwrap();
+    p.prepare(SR, 64, 1);
+    for (param, value) in [("effect", 2.0), ("frequency", 20.0), ("resonance", 50.0), ("mod_depth", 0.0), ("mix", 100.0)] {
+        p.set_param(param, value);
+    }
+    p.reset();
+    let mut out = Vec::new();
+    // 20 Hz is a 50 ms delay: switch away, and back 20 ms after the first fade has ended.
+    for i in 0..300 {
+        if i == 100 {
+            p.set_param("effect", 3.0);
+        } else if i == 115 {
+            p.set_param("effect", 2.0);
+        }
+        let mut io = vec![vec![0.5f32; 64]];
+        p.process(&mut io, 64);
+        out.extend_from_slice(&io[0]);
+    }
+    // Everything after the second fade, which ends about 20 ms after the switch back.
+    let settled = &out[115 * 64 + 2_400..];
+    // `f32::max` skips NaN, so the step below needs finite samples to mean anything.
+    assert!(out.iter().all(|s| s.is_finite()), "the switches give non-finite samples");
+    let step = settled.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(step < 1e-3, "steps by {step} after the switches");
+}
+
+/// The tail covers the effect a switch is still fading out.
+#[test]
+fn ring_mod_tail_covers_a_switch_in_progress() {
+    let mut p = create("ring_mod").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("effect", 2.0);
+    p.reset();
+    p.process(&mut [vec![0.5f32; 64]], 64);
+    p.set_param("effect", 0.0);
+    // The switch has not begun, and then it is running: either way the resonator is still to be heard.
+    assert!(p.tail_samples() >= 480, "pending: {}", p.tail_samples());
+    p.process(&mut [vec![0.0f32; 64]], 64);
+    // 64 of the 480 samples of the fade have run.
+    assert!(p.tail_samples() >= 480 - 64, "fading: {}", p.tail_samples());
+    for _ in 0..8 {
+        p.process(&mut [vec![0.0f32; 64]], 64);
+    }
+    assert_eq!(p.tail_samples(), 0);
+}
+
+/// A second change during a fade waits for the first fade and then fades on its own: the tail covers both.
+#[test]
+fn ring_mod_tail_covers_two_switches_in_a_row() {
+    let mut p = create("ring_mod").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("effect", 2.0);
+    p.reset();
+    p.process(&mut [vec![0.5f32; 64]], 64);
+    p.set_param("effect", 3.0);
+    p.process(&mut [vec![0.0f32; 64]], 64);
+    p.set_param("effect", 0.0);
+    // What is left of the first fade (480 - 64), and the whole second one.
+    let tail = p.tail_samples();
+    assert!(tail >= 480 - 64 + 480, "two switches: {tail}");
+    let mut left = tail;
+    while left > 0 {
+        p.process(&mut [vec![0.0f32; 64]], 64);
+        left = p.tail_samples();
+    }
+    assert_eq!(p.tail_samples(), 0);
+}
+
+/// At a high sample rate the rounding of a fade's steps adds up: the tail still covers all of it.
+#[test]
+fn ring_mod_tail_covers_a_fade_at_a_high_sample_rate() {
+    let mut p = create("ring_mod").unwrap();
+    p.prepare(1_492_000.0, 64, 1);
+    p.set_param("effect", 2.0);
+    p.reset();
+    p.process(&mut [vec![0.5f32; 64]], 64);
+    p.set_param("effect", 0.0);
+    let tail = p.tail_samples();
+    let mut left = tail;
+    while left > 0 {
+        let n = left.min(64);
+        p.process(&mut [vec![0.0f32; n]], n);
+        left -= n;
+    }
+    assert_eq!(p.tail_samples(), 0, "the fade outlasts the tail of {tail}");
 }

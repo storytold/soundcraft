@@ -99,7 +99,7 @@ fn captured_insert_and_instrument_bytes_reach_saved_copy_without_editing_origina
     let dir = Folder::new();
     let (app, track) = fixture();
     let before = Before::new(&app);
-    let mut copy = detached_engine(&app.engine, capture(track));
+    let (mut copy, _) = detached_engine(&app.engine, capture(track));
     check_states(&copy, track);
     let path = dir.path("Copy.scraft");
     copy.execute("session.save_copy", &json!({"path":path})).unwrap();
@@ -115,7 +115,9 @@ fn skipped_captures_keep_saved_state_and_apply_valid_overlays() {
     let mut states = vec![(track, 0, vec![0; soundcraft_model::b64::MAX_DECODED_BYTES + 1])];
     states.push((TrackId(u64::MAX), 0, b"stale".to_vec()));
     states.push((track, soundcraft_mix::INSTRUMENT_SLOT, b"live instrument".to_vec()));
-    let copy = detached_engine(&app.engine, states);
+    let (copy, refused) = detached_engine(&app.engine, states);
+    assert!(refused.contains(&(track, 0)), "a state too large to store is told");
+    assert!(!refused.contains(&(track, soundcraft_mix::INSTRUMENT_SLOT)));
     let tr = copy.session().track(track).unwrap();
     assert_eq!(tr.mixer.inserts[0].as_ref().unwrap().state_bytes().unwrap(), b"stored insert");
     assert_eq!(tr.instrument.as_ref().unwrap().state_bytes().unwrap(), b"live instrument");
@@ -548,4 +550,52 @@ fn a_later_command_supersedes_an_insert_edit_drained_by_a_refused_export() {
     assert_eq!(gain(&app.export_engine()), -12.0);
     app.apply_editor_edits();
     assert_eq!(gain(&app.engine), -12.0);
+}
+
+/// Save Copy In next to the open session gives the copy's audio the names of files that are gone.
+#[test]
+fn a_copy_saved_where_the_moved_session_was_leaves_each_clip_its_audio() {
+    // Undo can come right after the copy, or after the session was saved again.
+    for (copied, saved_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let dir = Folder::new();
+        let mut app = SoundApp::new(Engine::default(), None, Services::default());
+        // Three files of one name, each a constant level.
+        let levels = [0.25_f32, 0.5, 0.75];
+        for level in levels {
+            let s = app.engine.session_mut();
+            let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+            let source = soundcraft_engine::io::add_source(s, "Vox", audio, None, soundcraft_model::FileFormat::Wav);
+            let id = s.new_clip_id();
+            soundcraft_engine::edit::place_clip(s, track, soundcraft_model::Clip::audio(id, "Vox", source, 0, 0, 4_800));
+        }
+        let session = dir.path("Song/Song.scraft");
+        app.run("session.save_as", json!({"path": session})).unwrap();
+        let first = app.engine.session().tracks[0].id;
+        let source = app.engine.session().sources[0].id;
+        app.run("track.delete", json!({"tracks": [first.0]})).unwrap();
+        app.run("clip.clear", json!({"sources": [source.0], "with_clips": true})).unwrap();
+        app.run("session.save", json!({})).unwrap();
+        std::fs::rename(dir.path("Song"), dir.path("Moved")).unwrap();
+        let copy = dir.path("Song/Copy.scraft");
+        if !copied {
+            // A folder in the way of the session file: the audio is written, the copy isn't.
+            std::fs::create_dir_all(&copy).unwrap();
+        }
+        assert_eq!(app.run("session.save_copy", json!({"path": copy, "replace": true})).is_ok(), copied);
+        if saved_first {
+            app.run("session.save", json!({})).unwrap();
+        }
+        // Back to before the first clip was removed.
+        while app.engine.session().sources.len() < 3 || app.engine.session().tracks.len() < 3 {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        app.run("session.save_as", json!({"path": session, "replace": true})).unwrap();
+        let mut reopened = Engine::default();
+        soundcraft_engine::io::open_session(&mut reopened, session.to_str().unwrap()).unwrap();
+        let s = reopened.session();
+        let played: Vec<_> =
+            s.tracks.iter().flat_map(|t| t.clips()).map(|c| s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0]).collect();
+        assert_eq!(played, levels, "copied: {copied}, saved first: {saved_first}");
+    }
 }
