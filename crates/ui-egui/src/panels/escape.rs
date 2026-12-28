@@ -8,8 +8,8 @@ use egui::{Context, Id, InnerResponse, LayerId};
 /// What the floating windows' pass keeps in the context between passes.
 #[derive(Clone, Default)]
 struct State {
-    /// A menu or a text field held the keyboard at the end of the last pass. egui closes them on Escape before the
-    /// windows draw, so this pass can no longer see that the Escape was theirs.
+    /// A menu (the Input Quantize menu too) or a text field held the keyboard at the end of the last pass. They close
+    /// on Escape before the windows draw, so this pass can no longer see that the Escape was theirs.
     busy: bool,
     /// The same for a drag, which egui ends on Escape.
     dragging: bool,
@@ -54,7 +54,7 @@ pub(crate) fn window<R>(ctx: &Context, shown: &Option<InnerResponse<R>>, open: &
 
 /// End of the pass: whether a menu, a text field or a drag takes the next Escape, and whether Escape is still down.
 pub(crate) fn end(ctx: &Context) {
-    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
+    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused() || crate::input_quantize::menu_open(ctx);
     let dragging = ctx.dragged_id().is_some();
     let held = ctx.input(|i| i.key_down(egui::Key::Escape));
     ctx.data_mut(|d| {

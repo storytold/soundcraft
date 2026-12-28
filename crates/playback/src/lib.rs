@@ -29,7 +29,62 @@ pub fn loops(range: Range) -> bool {
 }
 
 mod asked;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub mod sync_clock;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod sync_output;
+mod sync_status;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod track_midi;
+pub use sync_status::{MidiSyncStatus, OutputLeadSource, OutputTimingIssue};
+
+/// Bound per-device compensation in time when a session changes sample rate.
+pub fn max_sync_offset_samples(sr: soundcraft_time::SampleRate) -> i64 {
+    sr.samples(0.25)
+}
+/// Labels of the MIDI output ports a track can play to. Two ports with the same name get
+/// numbered labels ("DIN", "DIN (2)").
+pub fn midi_sync_outputs() -> Result<Vec<String>, String> {
+    Ok(midi_sync_output_ids(&BTreeMap::new())?.into_keys().collect())
+}
+
+/// Resolve output labels while reserving the identity of saved, offline devices.
+pub fn midi_sync_output_ids(saved: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        sync_output::output_ids(saved)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = saved;
+        Err("MIDI output is not available on this system".into())
+    }
+}
+
+/// Lists the MIDI output ports as [`midi_sync_output_ids`] does, with one MIDI client made when
+/// first needed and kept for the scanner's life, so repeated listings do not make a client each.
+#[derive(Default)]
+pub struct MidiOutputScanner {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    inner: sync_output::Scanner,
+}
+
+impl MidiOutputScanner {
+    /// Each port's label and its native port; `saved` keeps the labels of known devices.
+    pub fn ids(&mut self, saved: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.inner.ids(saved)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = saved;
+            Err("MIDI output is not available on this system".into())
+        }
+    }
+}
 pub mod devices;
+pub mod extra;
 pub mod latency;
 mod load;
 pub mod midi;
@@ -39,13 +94,16 @@ pub use devices::AudioConfig;
 pub use load::AudioLoad;
 pub use preview::{PreviewFile, PreviewStatus, Wanted};
 
+use queue::{Sender, channel};
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{Auditions, Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{
+    Auditions, Loudness, MAX_MAIN_CHANNELS, MixEngine, PreparedInstance, PreparedPathPdc, StripMeter, itu_stereo_fold, main_channels,
+};
 use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 #[cfg(test)]
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -65,6 +123,9 @@ mod audition;
 mod callback;
 mod line;
 mod preview;
+#[cfg(not(target_arch = "wasm32"))]
+mod priority;
+mod queue;
 mod stream;
 
 use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};
@@ -106,6 +167,11 @@ impl MeterSnapshot {
 }
 
 impl MeterSnapshot {
+    /// With room for a main mix in any format: the audio thread fills it in.
+    fn with_room() -> Self {
+        MeterSnapshot { main: StripMeter::with_channels(0), ..Default::default() }
+    }
+
     /// Fold one rendered block's meters in (max). Allocation-free once the tracks are known.
     fn accumulate(&mut self, main: &StripMeter, tracks: &HashMap<TrackId, StripMeter>) {
         self.main.accumulate(main);
@@ -176,7 +242,18 @@ pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
 /// A parameter edit made in a plugin's own editor: `(track, slot, param id, value)`.
 pub type EditorEdit = (TrackId, usize, String, f32);
 
+/// Why a third-party plugin doesn't play as the session has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginTrouble {
+    /// It isn't installed, or didn't load or start.
+    NotLoaded,
+    /// It refused its stored settings and plays with its defaults.
+    SettingsRefused,
+}
+
 enum Cmd {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    Clock(Option<sync_clock::Publisher>),
     /// The control thread retains the exact slot until it is no longer owned by the callback.
     Publish(Arc<PublicationSlot>),
     #[cfg(test)]
@@ -185,7 +262,8 @@ enum Cmd {
     OldSessions(SyncSender<Arc<Session>>),
     /// Where the callback counts the Play, Stop and Locate commands it has taken ([`asked`]).
     Taken(Arc<AtomicU64>),
-    Input(Arc<record::InputRing>),
+    /// Live input, and whether the interface can monitor it directly (Low Latency Monitoring).
+    Input(Arc<record::InputRing>, bool),
     Midi(Arc<midi::MidiFeed>),
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
@@ -208,6 +286,8 @@ enum Cmd {
     Auditions(Auditions),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
+    /// A plugin may have left the session's value of this parameter: it gets that value again.
+    ResendParam(TrackId, usize, &'static str),
 }
 
 struct Shared {
@@ -218,8 +298,15 @@ struct Shared {
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
-    /// What the output stream's callbacks report (see [`Player::output_latency`]).
+    /// What the output stream's callbacks report (see [`Player::output_latency`] and
+    /// [`latency::report_of`]).
     output_latency: latency::ReportedLatency,
+    /// The output still plays on the device it opened on, and that is one interface as far as is known: not once
+    /// Core Audio has moved the stream to a new default output, which leaves [`Player::device_id`] as it was, and
+    /// not where one id stands for several devices ([`devices::one_device`]).
+    one_device: AtomicBool,
+    /// When session samples are heard, from the output callbacks (see [`Player::heard_at`]).
+    heard: latency::HeardStamps,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
     audition: audition::AuditionQueue,
     /// The file being listened to ([`Player::preview`]).
@@ -232,8 +319,10 @@ impl Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
-            meters: Mutex::new(MeterSnapshot::default()),
+            meters: Mutex::new(MeterSnapshot::with_room()),
             output_latency: latency::ReportedLatency::default(),
+            one_device: AtomicBool::new(true),
+            heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
         })
@@ -274,12 +363,20 @@ pub struct Player {
     clock: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
     /// That state once it has come back: the output is gone, nothing renders sessions any more.
     held: Mutex<Option<AudioState>>,
+    /// After the stream: it holds what the callback publishes to until the callback has shut down.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    sync_output: Mutex<sync_output::Output>,
     pub device_name: String,
     /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
     /// (empty for the silent clock, and when the system gives none).
     pub device_id: String,
     pub device_rate: u32,
-    /// Output channels the device was opened with (0 for the silent clock).
+    /// The further output devices ([`Player::extra_outputs`]).
+    extras: extra::Extras,
+    /// The channels the main device was opened with, the first of `device_channels`.
+    pub main_device_channels: u16,
+    /// Hardware outputs: the channels the device was opened with, and those of the further devices
+    /// (0 for the silent clock).
     pub device_channels: u16,
     /// The buffer in frames the device was opened with when one was chosen, which is longer than a
     /// choice too short to run (`None`: the device default).
@@ -332,7 +429,7 @@ static STUCK_OPENS: std::sync::LazyLock<StuckOpens> = std::sync::LazyLock::new(S
 /// the thread does.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_open(open: impl FnOnce() -> Tried + Send + 'static) -> std::io::Result<(Receiver<Tried>, std::sync::Weak<()>)> {
-    let (answer, answered) = channel();
+    let (answer, answered) = mpsc::channel();
     let running = Arc::new(());
     let token = Arc::downgrade(&running);
     std::thread::Builder::new().name("soundcraft-audio-open".into()).spawn(move || {
@@ -365,6 +462,7 @@ struct OpenOutput {
     /// For [`Player::device_id`].
     id: String,
     config: cpal::StreamConfig,
+    extras: extra::Extras,
     buffer_range: Option<(u32, u32)>,
     running: Option<u32>,
 }
@@ -424,6 +522,28 @@ impl Player {
             .map_or(0, |config| usize::from(config.channels()))
     }
 
+    /// The further output devices ([`AudioConfig::extra_outputs`]) and how each is doing.
+    pub fn extra_outputs(&self) -> Vec<extra::ExtraStatus> {
+        self.extras.status()
+    }
+
+    /// Whether each hardware output of `outputs`, from 0, belongs to an output device: the numbers of
+    /// a further device that was removed stay free.
+    pub fn has_outputs(&self, outputs: std::ops::Range<usize>) -> bool {
+        self.extras.have(usize::from(self.main_device_channels), outputs)
+    }
+
+    /// [`Player::has_outputs`], but only for outputs whose device has already asked for audio: one
+    /// still opening may yet be refused.
+    pub fn confirmed_outputs(&self, outputs: std::ops::Range<usize>) -> bool {
+        self.extras.confirmed(usize::from(self.main_device_channels), outputs)
+    }
+
+    /// The further output devices that leave outputs silent, each told once.
+    pub fn extra_trouble(&self) -> Vec<extra::ExtraStatus> {
+        self.extras.trouble()
+    }
+
     /// How much of each device callback's time the render takes, and how many were late
     /// (dropouts). Not measured without a device.
     pub fn audio_load(&self) -> AudioLoad {
@@ -434,6 +554,11 @@ impl Player {
     /// the restart. The in-progress window is dropped on the next callback.
     pub fn take_audio_load(&self) -> AudioLoad {
         self.load.take()
+    }
+
+    /// Whether the main output still plays: its device is there and asks for audio, and the engine runs.
+    pub fn output_works(&self) -> bool {
+        self.fault.works()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -574,7 +699,7 @@ impl Player {
             let (shared, fault, load) = (Shared::new(), Arc::default(), Arc::default());
             let (name, id) = ("Late device".to_string(), "late".to_string());
             // No callback has an audio state to hand back: the sender is gone already, so nobody waits for one.
-            let returned = channel().1;
+            let returned = mpsc::channel().1;
             Tried::Opened(Box::new(OpenOutput {
                 shared,
                 stream,
@@ -586,6 +711,7 @@ impl Player {
                 name,
                 id,
                 config,
+                extras: extra::Extras::default(),
                 buffer_range: None,
                 running: None,
             }))
@@ -674,13 +800,12 @@ impl Player {
 
     /// The player on what opening the output came to: the device, else a silent clock.
     fn on(tried: Tried, session: &Arc<Session>) -> Player {
-        let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
-            // It learns of the opening session, its tracks included, when `started` publishes it.
-            Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, garbage)))
-        };
+        // It learns of the opening session, its tracks included, when `started` publishes it.
+        let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| Side::new(session.sample_rate.as_f64() as f32, garbage);
+        let shared_side = |garbage| Arc::new(Mutex::new(new_side(garbage)));
         match tried {
             Tried::Opened(output) => {
-                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running } = *output;
+                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, extras, buffer_range, running } = *output;
                 Player {
                     shared,
                     asked: asked::Asked::new(&tx),
@@ -689,8 +814,10 @@ impl Player {
                     #[cfg(not(target_arch = "wasm32"))]
                     watch: Mutex::new(None),
                     tx,
-                    side: new_side(grx),
+                    side: Arc::new(Mutex::new(new_side(grx).with_device_channels(usize::from(config.channels)))),
                     _stream: Some(stream),
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    sync_output: Mutex::default(),
                     #[cfg(not(target_arch = "wasm32"))]
                     late: Mutex::new(None),
                     clock: None,
@@ -699,7 +826,9 @@ impl Player {
                     device_name: name,
                     device_id: id,
                     device_rate: config.sample_rate,
-                    device_channels: config.channels,
+                    device_channels: u16::try_from(extras.width(usize::from(config.channels))).unwrap_or(config.channels),
+                    extras,
+                    main_device_channels: config.channels,
                     device_buffer: match config.buffer_size {
                         cpal::BufferSize::Fixed(n) => Some(n),
                         cpal::BufferSize::Default => None,
@@ -712,12 +841,12 @@ impl Player {
             Tried::NoStream => {
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
-                Player::silent_clock(Shared::new(), tx, rx, session.sample_rate.hz(), new_side(grx), gtx)
+                Player::silent_clock(Shared::new(), tx, rx, session.sample_rate.hz(), shared_side(grx), gtx)
             }
             Tried::NoDevice => {
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
-                Player::silent_clock_with(Shared::new(), tx, rx, Arc::clone(session), new_side(grx), gtx)
+                Player::silent_clock_with(Shared::new(), tx, rx, Arc::clone(session), shared_side(grx), gtx)
             }
         }
     }
@@ -745,7 +874,7 @@ impl Player {
     ) -> Player {
         let rate = session.sample_rate.hz();
         // Handed back when the clock stops, like a stream's callback ([`ReturnedOnDrop`]).
-        let (back, returned) = channel();
+        let (back, returned) = mpsc::channel();
         let mut state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), session, f64::from(rate), gtx), back);
         let fault = Arc::new(Fault::default());
         let failed = Arc::clone(&fault);
@@ -786,6 +915,8 @@ impl Player {
             tx,
             side,
             _stream: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            sync_output: Mutex::default(),
             late: Mutex::new(None),
             clock,
             returned,
@@ -794,6 +925,8 @@ impl Player {
             device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
+            extras: extra::Extras::default(),
+            main_device_channels: 0,
             device_buffer: None,
             device_buffer_range: None,
             device_buffer_running: None,
@@ -819,12 +952,14 @@ impl Player {
             side,
             _stream: None,
             clock: None,
-            returned: channel().1,
+            returned: mpsc::channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
+            extras: extra::Extras::default(),
+            main_device_channels: 0,
             device_buffer: None,
             device_buffer_range: None,
             device_buffer_running: None,
@@ -842,17 +977,29 @@ impl Player {
 
     /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
     /// takes both at once, so it never plays an audition on the slot the old session had (an insert
-    /// moved while it is auditioned).
-    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) {
+    /// moved while it is auditioned). False when the output is gone or failed: the player then keeps the instances it
+    /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`.
+    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
             // of plugins removed or replaced meanwhile still go.
             self.side().forget_removed(&s);
-            return;
+            return false;
         }
         let mut side = self.side();
-        side.publish_session(&self.tx, s, gens, auditions);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            side.revision = self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).configure(&s, &self.tx);
+        }
+        side.publish_session(&self.tx, s, gens, auditions)
+    }
+
+    /// The third-party plugins that didn't start as the session has them, of those the player was to start since the
+    /// last call. One that is inactive in `s`, or on an inactive track or one that plays its render, is among them once it
+    /// would play.
+    pub fn take_plugin_trouble(&self, s: &Session) -> Vec<((TrackId, usize), PluginTrouble)> {
+        self.side().take_trouble(s)
     }
 
     /// True once cpal has released the stream's callback (the device went away) and the audio
@@ -878,9 +1025,9 @@ impl Player {
         self.side().states.contains_key(&(track, slot))
     }
 
-    /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
+    /// Whether this slot's live instance refused its stored state, which saves keep until the plugin has other settings.
     pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
-        self.side().refused.contains(&(track, slot))
+        self.side().refused.contains_key(&(track, slot))
     }
 
     /// Whether the player keeps its instance in this slot when it takes a session that needs
@@ -908,6 +1055,13 @@ impl Player {
         self.side().changed_states()
     }
 
+    /// The plugins on frozen tracks that someone may have changed and that nobody can change any
+    /// more, each once: read their state now. They stay [`Player::touched`]: what was
+    /// started in them, like a preset that loads for a while, may still come.
+    pub fn take_settled(&self) -> Vec<(TrackId, usize)> {
+        self.side().take_settled()
+    }
+
     /// Reads the state of the plugins in `slots`.
     pub fn capture_states_of(&self, slots: &[(TrackId, usize)]) -> PluginStates {
         self.side().capture_states_of(slots)
@@ -918,18 +1072,56 @@ impl Player {
         self.side().capture_states_of_checked(slots)
     }
 
+    /// Whether someone may have changed what this slot's instance holds, in its editor or from a
+    /// MIDI input. A state it gives otherwise is the one it loaded, maybe written differently.
+    pub fn touched(&self, track: TrackId, slot: usize) -> bool {
+        self.side().touched.contains(&(track, slot))
+    }
+
+    /// The states plugins on frozen tracks had just before they were first touched, and right after
+    /// their window opened, each once.
+    pub fn take_untouched_states(&self) -> PluginStates {
+        self.side().take_untouched()
+    }
+
+    /// Call when the session has just taken every plugin's state but the `unread` ones, to freeze
+    /// what `tracks` play: their editors that are closed no longer count for [`Player::touched`].
+    pub fn forget_touched(&self, tracks: &[TrackId], unread: &[(TrackId, usize)]) {
+        self.side().forget_touched(tracks, unread);
+    }
+
+    /// Passes on the commands that found no room because the device stood still, as far as there is room now.
+    /// [`Player::idle`] does it too: this is for who waits for the callback's answer without calling that.
+    pub fn send_waiting(&self) {
+        self.tx.flush();
+    }
+
     /// Per-UI-frame housekeeping: drops retired instances and services hosted plugins and their
-    /// editors (a CLAP plugin's new latency counts after the restart it gets here). Returns
+    /// editors (a hosted plugin's new latency is found here, a CLAP plugin's after a restart). Returns
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {
+        self.send_waiting();
         let mut side = self.side();
         side.collect_garbage();
         side.playing = self.shared.playing.load(Ordering::Relaxed);
+        side.service_windows();
         side.editor_edits()
     }
 
-    /// True when the plugin in this slot has an editor window. Handles without one (Audio Units,
-    /// CLAP plugins) stay in the map so text can be read and the plugin serviced, and do not count.
+    /// Gives every open editor window its turn, where [`Self::idle`] leaves some for the next frame.
+    /// For just before the last [`Self::idle`] that counts, as when the instances are about to be
+    /// replaced; not for every frame, since slow windows hold SoundCraft up meanwhile.
+    pub fn service_every_window(&self) {
+        self.side().service_every_window();
+    }
+
+    /// Whether any plugin needs [`Player::idle`], with or without an editor.
+    pub fn has_hosted_plugins(&self) -> bool {
+        !self.side().editors.is_empty()
+    }
+
+    /// True when the plugin in this slot has an editor window. Handles without one (some
+    /// hosted plugins) stay in the map so text can be read and the plugin serviced, and do not count.
     pub fn has_editor(&self, track: TrackId, slot: usize) -> bool {
         self.side().editors.get(&(track, slot)).is_some_and(|editor| editor.has_window())
     }
@@ -950,7 +1142,13 @@ impl Player {
 
     #[doc(hidden)]
     pub fn set_state_refused(&self, track: TrackId, slot: usize) {
-        self.side().refused.insert((track, slot));
+        self.side().refused.insert((track, slot), callback::Refused::Unopened(Vec::new()));
+    }
+
+    /// Makes the output count as failed, as when its callback panicked, for tests of what the app does then.
+    #[doc(hidden)]
+    pub fn fail_output(&self) {
+        self.fault.failed.store(true, Ordering::Relaxed);
     }
 
     /// Opens the plugin's own editor window. Main thread only.
@@ -959,16 +1157,15 @@ impl Player {
     }
 
     pub fn close_editor(&self, track: TrackId, slot: usize) {
-        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
-            e.close();
-        }
+        self.side().close_editor((track, slot));
     }
 
     /// Closes every plugin editor window (main thread). Call before replacing the player: its
     /// instances may be dropped on the audio thread, where editor windows cannot be closed.
     pub fn close_editors(&self) {
-        for e in self.side().editors.values_mut() {
-            e.close();
+        let mut side = self.side();
+        for key in side.editors.keys().copied().collect::<Vec<_>>() {
+            side.close_editor(key);
         }
     }
 
@@ -988,10 +1185,29 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
+    /// The slots whose plugin has its window open.
+    pub fn open_editors(&self) -> Vec<(TrackId, usize)> {
+        self.side().editors.iter().filter(|(_, e)| e.is_open()).map(|(&k, _)| k).collect()
+    }
+
     /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
         self.side().editor_set_param((track, slot), id, value)
+    }
+
+    /// As [`Player::editor_set_param`], for a value Undo or Redo brought back: other values the plugin
+    /// reports because of it don't count as edits.
+    pub fn editor_show_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
+        self.side().editor_show_param((track, slot), id, value)
+    }
+
+    /// Sends the plugin in this slot the session's value of a parameter again, in case it changed it
+    /// by itself: the audio thread sends only values that changed in the session.
+    pub fn resend_param(&self, track: TrackId, slot: usize, id: &'static str) {
+        if !self.output_released() {
+            let _ = self.tx.send(Cmd::ResendParam(track, slot, id));
+        }
     }
 
     /// Tells the player that a value of the plugin in this slot was just set in SoundCraft's own panel,
@@ -1000,34 +1216,189 @@ impl Player {
         self.side().value_set((track, slot));
     }
 
+    /// Passes an edit made in the plugin's window on to its live instance (`PluginEditor::pass_on`).
+    pub fn editor_pass_on(&self, track: TrackId, slot: usize, id: &str, value: f32) {
+        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
+            e.pass_on(id, value);
+        }
+    }
+
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {
         self.side().editors.get_mut(&(track, slot))?.value_text(id, value)
     }
 
+    pub fn restore_sync_output_ids(&self, ids: &BTreeMap<String, String>) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).restore_port_ids(ids);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let _ = ids;
+    }
+
+    pub fn take_opened_sync_output_ids(&self) -> Option<BTreeMap<String, String>> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        return self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).opened_port_ids();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        None
+    }
+
+    /// The MIDI output ports that MIDI and instrument tracks play their clips to (each track's
+    /// port and channel are in the session, `soundcraft_model::MidiOutput`). `compensate` delays
+    /// them by the audio output latency and the mixer's plug-in delay, so the notes sound with
+    /// the audio. Whether the worker accepted them: a transient startup failure can be retried.
+    pub fn try_set_midi_note_outputs(&self, ports: Vec<String>, compensate: bool) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let ports = ports.into_iter().map(|name| (name, 0)).collect();
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).set_routes(
+                sync_output::RouteKind::Notes,
+                ports,
+                compensate,
+                track_midi::TrackMidi::boxed,
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = compensate;
+            ports.is_empty()
+        }
+    }
+
+    /// All MIDI Notes Off on the MIDI output ports: a Note-Off for every note the tracks hold,
+    /// then, on every channel, sustain pedal up, All Notes Off and All Sound Off. Returns the
+    /// number of connected ports.
+    pub fn midi_output_panic(&self) -> usize {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).panic(track_midi::panic_messages)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            0
+        }
+    }
+
+    pub fn midi_sync_status(&self) -> MidiSyncStatus {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).status()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            MidiSyncStatus::default()
+        }
+    }
+
+    /// Whether the audio device has reported no output timing since it was opened. Compensated
+    /// MIDI output cannot be timed then; the UI sends it uncompensated instead, as with the silent
+    /// clock.
+    pub fn output_timing_unknown(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).timing_unknown()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            false
+        }
+    }
+
+    /// An unusable output timestamp affecting a configured, latency-compensated MIDI destination.
+    pub fn output_timing_issue(&self) -> Option<OutputTimingIssue> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).timing_issue()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    /// Current MIDI output errors: every failing destination joined with `"; "`, or a worker
+    /// startup error.
+    pub fn midi_output_error(&self) -> Option<String> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).trouble()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    /// Send Play, Stop or Locate with `send`, which says whether the callback will get it. The MIDI
+    /// outputs then look out for what the callback does with it. Call it with `side` locked.
+    fn send_transport(&self, stop: bool, send: impl FnOnce() -> bool) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).send_transport(stop, send);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let _ = (stop, send());
+    }
+
     /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it
     /// resets the instruments and cancels the auditions sent before it, and it ends a preview.
-    pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+    /// Returns false, and does nothing, while the output is [lost](Player::lost): nothing would
+    /// advance the playhead.
+    pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) -> bool {
+        if self.lost() {
+            return false;
+        }
         self.stop_preview();
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
-        self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped });
+        self.send_transport(false, || self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped }));
+        true
     }
 
-    /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.
-    pub fn set_input(&self, ring: Arc<record::InputRing>) {
-        let mut side = self.side();
-        side.seal_publication();
-        let _ = self.tx.send(Cmd::Input(ring));
+    /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has
+    /// reported that it stopped asking for audio), for tests of what the UI refuses on such an
+    /// output. Not for use outside tests.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lost_for_tests(session: Arc<Session>, name: &str, stalled: bool) -> Player {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
+        let mut p = Player::silent_clock_with(Shared::new(), tx, rx, session, side, gtx);
+        p.device_name = name.into();
+        p.silent = false;
+        if stalled {
+            let _ = p.fault.trouble(true);
+        } else {
+            p.fault.gone.store(true, Ordering::Relaxed);
+        }
+        p
+    }
+
+    /// True while the output cannot play until the device is reopened: its stream was lost, the
+    /// device stopped asking for audio, or the engine hit an internal error. Unlike
+    /// [`Player::trouble`], it keeps answering after the problem has been reported.
+    pub fn lost(&self) -> bool {
+        self.fault.lost()
+    }
+
+    /// Feed a recorder's live input into the mix for input monitoring. Low Latency Monitoring leaves it
+    /// to the interface when [`Player::shares_interface`] says so.
+    pub fn set_input(&self, recorder: &record::Recorder) {
+        let direct = self.shares_interface(recorder);
+        self.side().send_input(&self.tx, Arc::clone(&recorder.monitor), direct);
+    }
+
+    /// Whether the interface `recorder` captures from is known to be the one that plays, so that its
+    /// own monitor mix, where it has one, can be heard beside the session.
+    pub fn shares_interface(&self, recorder: &record::Recorder) -> bool {
+        !self.silent
+            && self.shared.one_device.load(Ordering::Relaxed)
+            && devices::one_clock((&self.device_name, &self.device_id), (&recorder.device_name, &recorder.device_id))
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
-        let mut side = self.side();
-        side.seal_publication();
-        let _ = self.tx.send(Cmd::Midi(feed));
+        self.side().send_midi(&self.tx, feed);
     }
 
     /// Sound or release a note on `track`'s instrument, whether or not the track is
@@ -1069,7 +1440,12 @@ impl Player {
         self.shared.preview.take_error()
     }
 
+    /// Switch recording on or off. A record pass begun here gets its record stamp from the first
+    /// output callback that plays after it (see [`Player::record_start_heard`]).
     pub fn set_recording(&self, on: bool) {
+        if on {
+            self.shared.heard.begin_record();
+        }
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::Recording(on, 0));
@@ -1101,7 +1477,7 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
-        self.asked.ask(&self.tx, Some(false), None, Cmd::Stop);
+        self.send_transport(true, || self.asked.ask(&self.tx, Some(false), None, Cmd::Stop));
     }
 
     /// Hold `a` over the instances it names (see [`soundcraft_mix::BandAudition`]) until the next
@@ -1127,7 +1503,7 @@ impl Player {
         let mut side = self.side();
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
-        self.asked.ask(&self.tx, None, Some(at), Cmd::Locate(at));
+        self.send_transport(false, || self.asked.ask(&self.tx, None, Some(at), Cmd::Locate(at)));
     }
 
     /// How many Plays, Stops and Locates have cancelled the auditions before them: when it changes
@@ -1139,7 +1515,9 @@ impl Player {
 
     pub fn set_speed(&self, speed: f32) {
         let v = if speed.is_finite() { (speed.clamp(0.1, 4.0) * 1000.0) as u32 } else { 1000 };
-        self.shared.speed.store(v, Ordering::Relaxed);
+        // Release: the callback that renders at this speed also sees what was sent before it,
+        // so a Stop sent first stops that callback before it publishes a stamp at this speed.
+        self.shared.speed.store(v, Ordering::Release);
     }
 
     /// Playback rate last requested, 1.0 at full speed.
@@ -1159,11 +1537,74 @@ impl Player {
     }
 
     /// The output latency the audio backend reports: from an output callback to when its first
-    /// frame is heard. `None` for the silent clock and WASAPI (see [`latency::report_of`]), before
-    /// the stream reported one, or after the stream was lost. The last callback's report, for
-    /// timing; the window shows [`Player::recent_output_latency`].
+    /// frame is heard. `None` for the silent clock and WASAPI (see [`latency::report_of`]) and
+    /// before the stream reported one. The last callback's report, for timing: kept after the
+    /// stream was marked lost, as the stamps keep it (see [`latency::ReportedLatency::last_report`]);
+    /// the window shows [`Player::recent_output_latency`].
     pub fn output_latency(&self) -> Option<std::time::Duration> {
-        self.shared.output_latency.get()
+        self.shared.output_latency.last_report()
+    }
+
+    /// How long a punch's input keeps taking in after the punch-out for the main mix's delay
+    /// compensation (zero with compensation off), at the session's `rate`: the longer of what
+    /// the latest output callback's stamp included and what the stamp of `record_start` did, the
+    /// latest record pass's start, each at the transport speed it rendered at (see
+    /// [`latency::HeardStamps::punch_compensation`]).
+    pub fn punch_compensation(&self, record_start: Samples, rate: f64) -> std::time::Duration {
+        self.shared.heard.punch_compensation(record_start as f64, rate)
+    }
+
+    /// When the session sample `sample` was (or will be) heard at the output, at the session's
+    /// `rate`: exact for the first sample of the latest Play, projected from the latest output
+    /// callback otherwise. With it, the transport speed of the stamp it comes from, read in the
+    /// same look (stamps are published only while playing, so a Stop that puts the speed back
+    /// leaves the speed a pass played). `None` until an output callback with a device has run.
+    pub fn heard_at(&self, sample: Samples, rate: f64) -> Option<(latency::Moment, f64)> {
+        self.shared.heard.heard_at(sample as f64, rate)
+    }
+
+    /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
+    /// in the round of the loop played then that pass began in, and the speed then: from the
+    /// moment latched as the pass began, not from a later callback. `None` until that moment is
+    /// published.
+    pub fn record_start_heard(&self, sample: Samples, rate: f64) -> Option<(latency::Moment, f64)> {
+        self.shared.heard.record_start_heard(sample as f64, rate)
+    }
+
+    /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
+    /// to place the take whose first sample was `captured`: the moment latched as the pass began
+    /// ([`Player::record_start_heard`], in the round it began in), which a PlayFrom, a Locate or
+    /// a loop round since does not move; projected only while there is none yet, then in the
+    /// round of `looped` nearest `captured` (see [`latency::HeardStamps::take_start_heard`]).
+    /// With it, the output latency that moment includes (`None`: the stream had reported none).
+    pub fn take_start_heard(
+        &self,
+        sample: Samples,
+        rate: f64,
+        looped: Option<Range>,
+        captured: Option<latency::Moment>,
+        input_latency: Option<std::time::Duration>,
+    ) -> Option<(latency::Moment, Option<std::time::Duration>)> {
+        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured, input_latency)
+    }
+
+    /// The latest record pass's record stamp, and the stamp the record start of a take first
+    /// `captured` with `input_latency` is projected from at the session `rate` (see
+    /// [`Player::take_start_heard`]).
+    pub fn take_start_stamps(
+        &self,
+        captured: Option<latency::Moment>,
+        input_latency: Option<std::time::Duration>,
+        rate: f64,
+    ) -> Option<(latency::Heard, latency::Heard)> {
+        self.shared.heard.take_start_stamps(captured, input_latency, rate)
+    }
+
+    /// The main mix's delay compensation, in session samples, that the stamp of the record start
+    /// `sample` included (see [`latency::HeardStamps::take_start_compensation`]): what is heard
+    /// is that much later than rendered, whether or not the devices report their latency.
+    pub fn take_start_compensation(&self, sample: Samples, rate: f64) -> Samples {
+        Samples::try_from(self.shared.heard.take_start_compensation(sample as f64, rate)).unwrap_or(0)
     }
 
     /// The typical full-period output latency reported over the last half to one second of audio,
@@ -1278,6 +1719,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
             })
         },
         |device, (config, format, ..)| {
+            let extras = extra::Extras::new(host_name, cfg, usize::from(config.channels));
             // The chosen buffer size first; if the device refuses it, its default.
             let mut attempts = vec![*config];
             if config.buffer_size != cpal::BufferSize::Default {
@@ -1290,11 +1732,19 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
                     let channels = usize::from(config.channels);
                     let (tx, rx) = channel();
                     let (gtx, grx) = channel();
-                    let (back, returned) = channel();
+                    let (back, returned) = mpsc::channel();
                     let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
                     let fault = Arc::new(Fault::default());
                     let load = Arc::new(load::LoadMeter::new(Some(host_name)));
-                    let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
+                    let out = Output {
+                        channels,
+                        rate: f64::from(rate),
+                        fault: &fault,
+                        shared: &shared,
+                        load: &load,
+                        width: extras.width(channels),
+                        feeds: extras.feeds(),
+                    };
                     let stream = match format {
                         cpal::SampleFormat::I32 => build_output::<i32>(device, *config, state, &out),
                         cpal::SampleFormat::I16 => build_output::<i16>(device, *config, state, &out),
@@ -1304,9 +1754,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
                 },
                 |opened| start_stream(&opened.stream),
             )
+            .map(|(config, opened)| (config, opened, extras))
         },
     );
-    let (i, device, (_, format, name, buffer_range), (config, opened)) = match opened {
+    let (i, device, (_, format, name, buffer_range), (config, opened, mut extras)) = match opened {
         Ok(found) => found,
         Err(none) => {
             if let Some(e) = &none.first_error {
@@ -1338,7 +1789,11 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
     let id = devices::device_id(&device);
-    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running }))
+    if !devices::one_device(&device) {
+        shared.one_device.store(false, Ordering::Relaxed);
+    }
+    extras.open(cfg, config.sample_rate, id.clone());
+    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, extras, buffer_range, running }))
 }
 
 /// How long a dropped player waits for its stream to hand the audio state back.

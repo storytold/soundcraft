@@ -222,6 +222,60 @@ fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
 }
 
 #[test]
+fn out_of_order_clap_notes_release_the_sounding_channel_and_key() {
+    fixture_dir();
+    for arrival in [[200, 25, 75], [25, 75, 200]] {
+        let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+        p.prepare(48_000.0, 64, 2);
+        let mut io = vec![vec![0.0f32; 256]; 2];
+        for offset in arrival {
+            if offset == 75 {
+                p.note_off_channel(offset, 9, 60);
+            } else {
+                p.note_on_channel(offset, 9, 60, 127);
+            }
+        }
+        p.process(&mut io, 256);
+        assert_eq!(io[0][25], 1.0);
+        assert_eq!(io[0][75], 0.0);
+        assert_eq!(io[0][200], 1.0);
+        p.note_off_channel(0, 0, 60);
+        p.note_off_channel(0, 9, 61);
+        assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0));
+        p.all_notes_off();
+        assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0), "arrival {arrival:?}");
+    }
+}
+
+#[test]
+fn all_notes_off_recovers_a_note_started_before_a_clap_process_error() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.note_on_channel(0, 9, 60, 127);
+    p.midi(1, [0xB0, 119, 1]);
+    p.note_off_channel(2, 9, 60);
+    render_block(p.as_mut());
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0), "fixture aborted before the release");
+    p.all_notes_off();
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
+fn all_notes_off_retries_a_release_unconfirmed_after_a_clap_process_error() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.note_on_channel(0, 9, 60, 127);
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 1.0));
+    p.midi(0, [0xB0, 119, 1]);
+    p.note_off_channel(1, 9, 60);
+    render_block(p.as_mut());
+    p.all_notes_off();
+    assert!(render_block(p.as_mut()).iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     fixture_dir();
     // Control: 16 ports of 64 channels, the most a port may have, activates and gets its full layout.
@@ -302,6 +356,13 @@ fn state_saves_and_restores_into_a_new_instance() {
     assert!(!q.load_state(&[0xff; 16]), "NaN gain rejected by the plugin");
     assert!(!q.load_state(&[0u8; 4096]));
     assert_eq!(q.param("7"), Some(1.5));
+    // A value read before a load says nothing about the loaded state.
+    let mut unreadable = blob.clone();
+    unreadable[8..].copy_from_slice(&0.5f64.to_le_bytes());
+    assert!(q.load_state(&unreadable));
+    assert_eq!((q.param("7"), q.param("3")), (Some(1.5), None), "the plugin reports no mode");
+    assert!(q.set_param("3", 1.0));
+    assert_eq!(q.param("3"), Some(1.0), "a value the session sets is known again");
     // Plugins without clap.state.
     let mut s = soundcraft_clap_host::create(SYNTH).unwrap();
     assert!(s.save_state().is_none());
