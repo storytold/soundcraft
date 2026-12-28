@@ -10,7 +10,6 @@ MAC_NIGHTLY_SECRETS=(APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSW
 
 mac_nightly_die() { printf 'error: %s\n' "$*" >&2; exit 2; }
 
-# The exact prepared version from the feed asset name, or failure.
 mac_nightly_cpu() {
   case "$1" in
     aarch64) echo arm64 ;;
@@ -19,6 +18,7 @@ mac_nightly_cpu() {
   esac
 }
 
+# The exact prepared version from the feed asset name, or failure.
 mac_nightly_version_from_asset() {
   local name="$1" version
   [[ "$name" =~ ^soundcraft-(.+)-macos-(aarch64|x86_64)-nightly\.zip$ ]] || return 1
