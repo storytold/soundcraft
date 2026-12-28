@@ -93,7 +93,13 @@ impl SoundApp {
         }
         self.retire_player();
         drop(self.player.take());
-        let earlier = self.output_open.take().map(|o| o.rx);
+        // An open still pending was read before this one, from the plugins that then ran: its
+        // states are the earlier ones to take back. The reads above came after its player was
+        // dropped, so they only show what the session holds now.
+        let (earlier, states) = match self.output_open.take() {
+            Some(o) => (Some(o.rx), o.states),
+            None => (None, PluginStates { before, polled, captured }),
+        };
         let (open, session) = (std::sync::Arc::clone(&self.output_opener.open), self.engine.session_arc());
         let (tx, rx) = std::sync::mpsc::channel();
         let work = move || {
@@ -105,7 +111,7 @@ impl SoundApp {
         };
         match std::thread::Builder::new().name("audio-output-open".into()).spawn(work) {
             Ok(_) => {
-                self.output_open = Some(OutputOpen { rx, locate, states: PluginStates { before, polled, captured } });
+                self.output_open = Some(OutputOpen { rx, locate, states });
                 if exclusive {
                     self.ui.status = crate::localization::text("Opening the audio device in Exclusive mode…").into();
                 }
@@ -117,7 +123,7 @@ impl SoundApp {
                 let player = (self.output_opener.open)(self.engine.session_arc(), &self.ui.audio);
                 self.output_opened(player, locate.then_some(at));
                 if let Some(player) = self.player.take() {
-                    self.restore_refused_plugin_states(&player, &before, &polled, &captured);
+                    self.restore_refused_plugin_states(&player, &states.before, &states.polled, &states.captured);
                     self.player = Some(player);
                 }
             }
@@ -2100,6 +2106,41 @@ mod open_tests {
         let over_exclusive = session_holders_at_the_open(Some(WasapiMode::Exclusive));
         let over_shared = session_holders_at_the_open(Some(WasapiMode::Shared));
         assert!(over_exclusive < over_shared, "the exclusive player was still open at the shared open: {over_exclusive} vs {over_shared}");
+    }
+
+    /// A second Apply while the first open is pending keeps the plugin states read before the
+    /// first: the new reads come after its player was dropped and only show what the session
+    /// holds now, so a state the new instance refuses could not be taken back from them.
+    #[test]
+    fn a_second_apply_while_opening_keeps_the_plugin_states_read_before_the_first() {
+        use soundcraft_model::{ChannelFormat, Insert, Session, TrackKind};
+        let mut session = Session::default();
+        let track = session.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let mut insert = Insert::new("clap:owned.export-state");
+        insert.set_state_bytes(b"first state");
+        session.track_mut(track).unwrap().mixer.inserts[0] = Some(insert);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+        let (gate_tx, gate_rx) = channel::<()>();
+        let gate = Mutex::new(gate_rx);
+        app.output_opener = OutputOpener {
+            open: Arc::new(move |session, cfg| {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                Player::open_device(session, cfg)
+            }),
+            off_thread: Arc::new(|cfg: &AudioConfig| cfg.wasapi_mode == WasapiMode::Exclusive),
+        };
+        let held = |app: &SoundApp| app.output_open.as_ref().map(|o| o.states.before.get(&(track, 0)).cloned());
+        app.apply_audio_config(exclusive()).unwrap();
+        assert_eq!(held(&app), Some(Some(Some(b"first state".to_vec()))));
+        // The first open's capture stored what the old player held; the session now holds it.
+        let state = soundcraft_model::b64::encode(b"read from the old player");
+        app.engine.execute("mix.insert_state", &serde_json::json!({"track": track.0, "slot": 0, "state": state})).unwrap();
+        app.apply_audio_config(AudioConfig { buffer_size: Some(256), ..exclusive() }).unwrap();
+        assert_eq!(held(&app), Some(Some(Some(b"first state".to_vec()))), "the earlier read is the one to take back");
+        let _ = gate_tx.send(());
+        let _ = gate_tx.send(());
+        wait_for_player(&mut app);
+        assert!(app.player.is_some() && app.output_open.is_none());
     }
 
     /// Shared mode (and every other audio system) still opens on the spot, as before.
