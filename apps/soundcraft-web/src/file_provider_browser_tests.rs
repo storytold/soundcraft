@@ -138,7 +138,7 @@ fn tick(state: &Rc<RefCell<(Runtime, SoundApp)>>, ctx: &egui::Context) {
 fn dialog_frame(app: &mut SoundApp, ctx: &egui::Context, events: Vec<egui::Event>) {
     let input =
         egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), events, ..Default::default() };
-    ctx.run_ui(input, |ui| dialogs::show(app, ui.ctx())).drop_without_applying_deltas();
+    ctx.run_ui(input, |ui| dialogs::show(app, ui)).drop_without_applying_deltas();
 }
 
 fn close_via_provider(

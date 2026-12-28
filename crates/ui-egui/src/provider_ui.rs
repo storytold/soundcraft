@@ -134,9 +134,9 @@ pub fn publish(app: &SoundApp) {
     host.publish_documents(json!([{"id":doc.to_string(),"revision":app.engine.revision,"name":app.engine.session().name,"dirty":app.has_unsaved_changes(),"provider":host.bound(doc)}]),&[doc]);
 }
 
-/// Provider recent files are separate from device paths and remain account-scoped.
-pub fn recent(app: &mut SoundApp, ui: &mut egui::Ui) {
-    if let Some(error) = app.services.file_providers.recent_ui(ui) {
+/// Asks the provider for one of its recent files. A refused request is returned by the host and said on the status line.
+pub(crate) fn open_recent(app: &mut SoundApp, resource: &str) {
+    if let Err(error) = app.services.file_providers.request_open(resource) {
         app.ui.status = app.ui.language.text(&error).into();
     }
 }
@@ -399,7 +399,12 @@ mod provider_routing_tests {
                     app.bounce = Some(soundcraft_engine::cmd::bounce_job(&app.engine, &json!({"path":path})).unwrap());
                 }
                 "dialog" => {
-                    app.dialogs.open = Some(crate::dialogs::Dialog::NewSession { name: "Pending dialog".into(), sample_rate: 48000, demo: false });
+                    app.dialogs.open = Some(crate::dialogs::Dialog::NewSession {
+                        name: "Pending dialog".into(),
+                        sample_rate: 48000,
+                        demo: false,
+                        template: String::new(),
+                    });
                 }
                 "save" => {
                     let host = &app.services.file_providers;

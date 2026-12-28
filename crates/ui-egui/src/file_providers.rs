@@ -589,29 +589,12 @@ impl Host {
             "resources":s.resources, "documents":s.documents, "pending":s.busy()})
     }
 
-    /// Native Home/Open view, separate from paths belonging to this device. A refused open is
-    /// returned, not drawn: the click closes the menu, so the caller reports it on the status line.
-    pub fn recent_ui(&self, ui: &mut egui::Ui) -> Option<String> {
-        let (label, resources) = {
-            let s = self.state();
-            let identity = s.identity.as_ref().filter(|_| s.enabled)?;
-            (identity.label.clone(), s.resources.clone())
-        };
-        ui.heading(crate::localized_format!("Recent — {label}", label = label));
-        if resources.is_empty() {
-            ui.weak(crate::localization::text("No recent provider files."));
-        }
-        let mut refused = None;
-        for resource in resources {
-            if ui.button(&resource.name).on_hover_text(&resource.updated_at).clicked()
-                && let Err(error) = self.request_open(&resource.id)
-            {
-                refused = Some(error);
-            }
-        }
-        ui.separator();
-        ui.weak(crate::localization::text("Recent on this device"));
-        refused
+    /// The provider's label and recent files for Native Home/Open view, separate from paths belonging to this device;
+    /// `None` while no provider is connected and enabled.
+    pub fn recent_files(&self) -> Option<(String, Vec<Resource>)> {
+        let s = self.state();
+        let identity = s.identity.as_ref().filter(|_| s.enabled)?;
+        Some((identity.label.clone(), s.resources.clone()))
     }
 }
 
