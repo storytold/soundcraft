@@ -122,6 +122,12 @@ pub struct EditLayout {
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
+    /// Whether the active wheel/trackpad scroll gesture is Option/Alt-zooming the timeline.
+    #[serde(skip)]
+    pub(super) alt_zoom: bool,
+    /// Whether the active scroll gesture switched to Shift horizontal panning mid-gesture.
+    #[serde(skip)]
+    pub(super) shift_pan: bool,
 }
 
 impl EditLayout {

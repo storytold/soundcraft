@@ -201,15 +201,50 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     }
 }
 
+fn is_alt_zoom_mods(m: egui::Modifiers) -> bool {
+    m.alt && !m.shift && !m.ctrl && !m.command
+}
+
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     middle_pan(app, ui, tl);
     pinch(app, ui, Rect::from_min_max(pos2(tl.min.x, area.min.y), tl.max), tl);
-    let (delta, zoom, pointer, scrolling) = ui.input(|i| {
+    let zoom_speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+    let (mut delta, zoom, pointer, scrolling, wheel_start_alt, wheel_has_alt, wheel_has_shift, wheel_has_other_mod) = ui.input(|i| {
         let zoom = if i.multi_touch().is_some() { 1.0 } else { i.zoom_delta() };
-        (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), i.is_scrolling())
+        let (mut start_alt, mut has_alt, mut has_shift, mut has_other_mod) = (None, false, false, false);
+        for e in &i.events {
+            if let egui::Event::MouseWheel { phase, modifiers, .. } = e {
+                let alt = is_alt_zoom_mods(*modifiers);
+                if matches!(phase, egui::TouchPhase::Start) {
+                    start_alt = Some(alt);
+                }
+                has_alt |= alt;
+                has_shift |= modifiers.shift && !modifiers.command && !modifiers.ctrl;
+                has_other_mod |= modifiers.command || modifiers.ctrl || modifiers.shift;
+            }
+        }
+        (i.smooth_scroll_delta, zoom, i.pointer.hover_pos(), i.is_scrolling(), start_alt, has_alt, has_shift, has_other_mod)
     });
-    let mut swipe = if scrolling { app.edit_layout.swipe } else { egui::Vec2::ZERO };
-    if swipe.max_elem() < 6.0 {
+    // Latch Option/Alt-zoom for the active scroll gesture so releasing Option before lifting fingers
+    // cannot leak vertical deltas into track scrolling; explicit Command/Ctrl or Shift overrides the
+    // latch, and a new Start event or gesture end resets it.
+    let alt_zoom = if wheel_has_other_mod || zoom != 1.0 {
+        false
+    } else {
+        match wheel_start_alt {
+            Some(v) => v,
+            None if scrolling => app.edit_layout.alt_zoom || wheel_has_alt,
+            None => wheel_has_alt,
+        }
+    };
+    app.edit_layout.alt_zoom = alt_zoom;
+    let shift_pan = if wheel_start_alt.is_some() || alt_zoom || !scrolling { wheel_has_shift } else { app.edit_layout.shift_pan || wheel_has_shift };
+    app.edit_layout.shift_pan = shift_pan;
+    if !alt_zoom && shift_pan && delta.x == 0.0 && delta.y != 0.0 {
+        delta = egui::vec2(delta.y, 0.0);
+    }
+    let mut swipe = if scrolling && !alt_zoom { app.edit_layout.swipe } else { egui::Vec2::ZERO };
+    if !alt_zoom && swipe.max_elem() < 6.0 {
         swipe += delta.abs();
     }
     app.edit_layout.swipe = swipe;
@@ -218,6 +253,13 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
     let still = ui.input(|i| i.pointer.any_pressed());
     let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
+    if alt_zoom {
+        if delta.y != 0.0 {
+            let factor = f64::from((zoom_speed * delta.y).exp());
+            let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width()}));
+        }
+        return;
+    }
     if zoom != 1.0 {
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
