@@ -94,6 +94,10 @@ fn read_into_session(command: &str, name: &str, bytes: &[u8]) -> Result<bool, Te
 fn whole_movies_and_caf_files_are_read() {
     for (ext, movie) in MOVIES.iter() {
         assert!(read_into_session("file.import_video", &format!("whole.{ext}"), movie).unwrap(), "{ext}");
+        // The sweeps accept a frame that can't be decoded; an undamaged movie has to open and give its first picture.
+        let mut opened = soundcraft_video::Movie::open(movie.to_vec()).unwrap_or_else(|error| panic!("{ext}: {error:?}"));
+        let frame = opened.frame(0).unwrap_or_else(|error| panic!("{ext}: first frame: {error:?}"));
+        assert!(frame.width > 0 && frame.height > 0, "{ext}: first frame is empty");
     }
     assert!(read_into_session("file.import_audio", "whole.caf", &caf()).unwrap());
 }
