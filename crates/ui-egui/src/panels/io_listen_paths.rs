@@ -189,6 +189,8 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
     let was_open = egui::Id::unique("afl_pfl_level_was_open");
     let Some(mode) = soundcraft_mix::listen_mode(app.engine.session()).filter(|_| app.ui.show_listen_level) else {
         app.ui.show_listen_level = false;
+        // No fader to give the keys to: no window asks for them again.
+        app.focus_listen_level = false;
         ctx.data_mut(|d| d.insert_temp(was_open, false));
         return;
     };

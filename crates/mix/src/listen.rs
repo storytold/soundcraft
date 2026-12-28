@@ -188,43 +188,54 @@ fn bus_readers(s: &Session) -> impl Iterator<Item = (super::BusId, usize)> + '_ 
     })
 }
 
-/// Most readers [`goes_into`] keeps to follow at once.
-const WALK_ROOM: usize = 32;
+/// Room for walking the busses ([`goes_into`]): a mark for each track and a stack of the readers still
+/// to follow. Made with the lookup tables, so a walk takes no memory.
+#[derive(Default)]
+pub(crate) struct Walk {
+    pub(crate) seen: Vec<bool>,
+    pub(crate) stack: Vec<usize>,
+}
 
 /// Whether `x`'s output reaches a track `hit` takes, through the busses it goes on and the routing
-/// folders and auxes that read them, one behind the other, up to [`FOLDER_DEPTH`] deep. Allocates
-/// nothing.
-fn goes_into<'a>(s: &'a Session, x: &'a Track, readers: &[(super::BusId, usize)], hit: &impl Fn(&'a Track) -> bool) -> bool {
-    let mut stack: [Option<(&'a Track, usize)>; WALK_ROOM] = [None; WALK_ROOM];
-    stack[0] = Some((x, 0));
-    let mut n = 1;
-    while n > 0 {
-        n -= 1;
-        let Some((y, depth)) = stack[n].take() else { continue };
-        let super::Route::Bus(b) = y.mixer.output else { continue };
-        if depth >= FOLDER_DEPTH {
-            continue;
-        }
-        let from = readers.partition_point(|e| e.0 < b);
-        for &(_, i) in readers.get(from..).unwrap_or_default().iter().take_while(|e| e.0 == b) {
-            let Some(r) = s.tracks.get(i) else { continue };
-            if hit(r) {
-                return true;
-            }
-            if let Some(slot) = stack.get_mut(n) {
-                *slot = Some((r, depth + 1));
-                n += 1;
+/// folders and auxes that read them, one behind the other. Each reader is followed once, so a walk
+/// costs at most the number of readers, loops between busses included. Allocates nothing once `walk`
+/// has room for the session's tracks.
+fn goes_into<'a>(s: &'a Session, x: &'a Track, readers: &[(super::BusId, usize)], walk: &mut Walk, hit: &impl Fn(&'a Track) -> bool) -> bool {
+    walk.seen.clear();
+    walk.seen.resize(s.tracks.len(), false);
+    walk.stack.clear();
+    let mut out = bus_of(&x.mixer.output);
+    loop {
+        if let Some(b) = out {
+            let from = readers.partition_point(|e| e.0 < b);
+            for &(_, i) in readers.get(from..).unwrap_or_default().iter().take_while(|e| e.0 == b) {
+                let Some(seen) = walk.seen.get_mut(i).filter(|seen| !**seen) else { continue };
+                *seen = true;
+                let Some(r) = s.tracks.get(i) else { continue };
+                if hit(r) {
+                    return true;
+                }
+                walk.stack.push(i);
             }
         }
+        let Some(next) = walk.stack.pop() else { return false };
+        out = s.tracks.get(next).and_then(|r| bus_of(&r.mixer.output));
     }
-    false
+}
+
+/// The bus a route goes to, if it is one.
+fn bus_of(route: &super::Route) -> Option<super::BusId> {
+    match route {
+        super::Route::Bus(b) => Some(*b),
+        _ => None,
+    }
 }
 
 /// Whether `t` is heard on the listen bus in AFL or PFL, its folders and routing found with `find`
 /// and solos read with `solo`. A track is heard when it, or a folder it is in, is soloed; a MIDI
 /// or Video track and a folder that only holds tracks have no audio to hear. A track whose audio
 /// goes into a heard routing folder is heard there, not again ([`FOLDER_SOLO_HEARS_ITS_OUTPUT`]).
-fn heard_with<'a, T>(s: &'a Session, t: &'a Track, find: &Find<'a, T>, solo: &impl Fn(&Track) -> bool) -> bool
+fn heard_with<'a, T>(s: &'a Session, t: &'a Track, find: &Find<'a, T>, walk: &mut Walk, solo: &impl Fn(&Track) -> bool) -> bool
 where
     T: Fn(TrackId) -> Option<&'a Track>,
 {
@@ -245,9 +256,9 @@ where
     };
     // The routing folders `t`'s output goes into, directly or through an aux (a subgroup) on the way.
     if FOLDER_SOLO_HEARS_ITS_OUTPUT {
-        in_solo(t) && !goes_into(s, t, find.readers, &|f| sums(f) && audible(f) && in_solo(f))
+        in_solo(t) && !goes_into(s, t, find.readers, walk, &|f| sums(f) && audible(f) && in_solo(f))
     } else {
-        !sums(t) && (in_solo(t) || goes_into(s, t, find.readers, &|f| sums(f) && in_solo(f)))
+        !sums(t) && (in_solo(t) || goes_into(s, t, find.readers, walk, &|f| sums(f) && in_solo(f)))
     }
 }
 
@@ -259,7 +270,7 @@ pub fn listened(s: &Session, t: &Track) -> bool {
     let find = Find { track: |id: TrackId| s.track(id), readers: &readers };
     let mut folders = super::routing::FolderSolo::default();
     folders.update(s);
-    heard_with(s, t, &find, &|x: &Track| super::routing::own_solo_source(s, x, &folders))
+    heard_with(s, t, &find, &mut Walk::default(), &|x: &Track| super::routing::own_solo_source(s, x, &folders))
 }
 
 /// The device channels the main mix plays on in a stream of `channels`, as playback places it: from
@@ -301,6 +312,7 @@ pub(crate) struct Listen {
     pub(crate) by_id: Vec<(TrackId, usize)>,
     pub(crate) folders: Vec<(super::BusId, usize)>,
     pub(crate) heard: Vec<TrackId>,
+    pub(crate) walk: Walk,
     /// After a reset the lines hold nothing: for that many frames the mute stays where it was.
     hold: Option<usize>,
     hold_value: f32,
@@ -368,7 +380,11 @@ impl Listen {
 
     /// Whether the lookup tables have room for `tracks` tracks.
     pub(crate) fn tables_fit(&self, tracks: usize) -> bool {
-        self.by_id.capacity() >= tracks && self.folders.capacity() >= tracks && self.heard.capacity() >= tracks
+        self.by_id.capacity() >= tracks
+            && self.folders.capacity() >= tracks
+            && self.heard.capacity() >= tracks
+            && self.walk.seen.capacity() >= tracks
+            && self.walk.stack.capacity() >= tracks
     }
 
     /// Room in the lookup tables for `tracks` tracks. Allocates only when they have less: in realtime
@@ -377,6 +393,8 @@ impl Listen {
         self.by_id.reserve(tracks.saturating_sub(self.by_id.len()));
         self.folders.reserve(tracks.saturating_sub(self.folders.len()));
         self.heard.reserve(tracks.saturating_sub(self.heard.len()));
+        self.walk.seen.reserve(tracks.saturating_sub(self.walk.seen.len()));
+        self.walk.stack.reserve(tracks.saturating_sub(self.walk.stack.len()));
     }
 
     /// The rate the level glide is timed by.
@@ -421,7 +439,15 @@ impl Listen {
         let planar = [&self.wait, &self.now, &self.mute_env, &self.mute_now_env];
         let lines = [&self.wait_line, &self.bus_line, &self.mute_line, &self.mute_now_line].map(|l| &l.bufs);
         let mut out: Vec<_> = planar.into_iter().chain(lines).flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))).collect();
-        out.extend([place(&self.lfe_wait), place(&self.lfe_now), place(&self.by_id), place(&self.folders), place(&self.heard)]);
+        out.extend([
+            place(&self.lfe_wait),
+            place(&self.lfe_now),
+            place(&self.by_id),
+            place(&self.folders),
+            place(&self.heard),
+            place(&self.walk.seen),
+            place(&self.walk.stack),
+        ]);
         out
     }
 
@@ -434,6 +460,8 @@ impl Listen {
     /// path, and empty the taps. Offline (no device channels) nothing is listened.
     pub(crate) fn begin(&mut self, s: &Session, folders: &super::routing::FolderSolo, frames: usize, device_channels: usize, lfe_hz: f32) {
         self.lfe_hz = lfe_hz;
+        // The peaks are this block's: those of the last one have been read.
+        self.peaks = [0.0; MAX_CHANNELS];
         for lfe in [&mut self.lfe_wait, &mut self.lfe_now] {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
@@ -441,6 +469,11 @@ impl Listen {
         let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels));
         (self.any, self.any_now, self.any_input) = (false, false, false);
         self.fresh_block = std::mem::take(&mut self.fresh);
+        if self.fresh_block && self.mode.is_some() && (mode.is_none() || key != self.path_key) {
+            // Changed while nothing played: the reset emptied the lines, so nothing is left to fade out,
+            // and the new mode or path is in place at once.
+            self.end_listening();
+        }
         if self.mode.is_some() && (mode.is_none() || key != self.path_key) {
             // Back to Solo In Place, the path gone, or moved to other channels or another width:
             // the old mode and path go on while what is listened fades out and the main mix fades
@@ -480,7 +513,7 @@ impl Listen {
     /// block costs about the session's size, however deep its folders. Allocates nothing once the
     /// session's strips are made.
     fn find_heard(&mut self, s: &Session, solo_folders: &super::routing::FolderSolo) {
-        let (by_id, folders, heard) = (&mut self.by_id, &mut self.folders, &mut self.heard);
+        let (by_id, folders, heard, walk) = (&mut self.by_id, &mut self.folders, &mut self.heard, &mut self.walk);
         heard.clear();
         if !super::routing::any_solo(s) {
             return;
@@ -497,7 +530,7 @@ impl Listen {
             readers: folders,
         };
         let solo = |x: &Track| super::routing::own_solo_source(s, x, solo_folders);
-        heard.extend(s.tracks.iter().filter(|t| heard_with(s, t, &find, &solo)).map(|t| t.id));
+        heard.extend(s.tracks.iter().filter(|t| heard_with(s, t, &find, walk, &solo)).map(|t| t.id));
         heard.sort_unstable();
     }
 

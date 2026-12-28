@@ -401,7 +401,6 @@ fn solo_mutes_some(s: &Session) -> bool {
 /// any: the session's latency can then change in a playing block without allocating, and
 /// so can delay compensation and a send's pre-fader switch. A track that is left out of
 /// the blocks forgets what it played before.
-
 fn reserve_delays(strip: &mut Strip, t: &Track, ch: usize, mb: usize) {
     if !is_live(t) {
         strip.forget_delay();

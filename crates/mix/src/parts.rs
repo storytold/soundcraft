@@ -92,6 +92,8 @@ struct Larger {
     listen_by_id: Vec<(TrackId, usize)>,
     listen_folders: Vec<(BusId, usize)>,
     listen_heard: Vec<TrackId>,
+    listen_seen: Vec<bool>,
+    listen_stack: Vec<usize>,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -338,6 +340,8 @@ impl MixEngine {
             swap_larger_vec(&mut self.listen.by_id, &mut l.listen_by_id);
             swap_larger_vec(&mut self.listen.folders, &mut l.listen_folders);
             swap_larger_vec(&mut self.listen.heard, &mut l.listen_heard);
+            swap_larger_vec(&mut self.listen.walk.seen, &mut l.listen_seen);
+            swap_larger_vec(&mut self.listen.walk.stack, &mut l.listen_stack);
         }
         self.offered.clip_fx_current = true;
         self.offered.offers.push(parts);
@@ -645,6 +649,8 @@ impl Larger {
             listen_by_id: Vec::with_capacity(tracks),
             listen_folders: Vec::with_capacity(tracks),
             listen_heard: Vec::with_capacity(tracks),
+            listen_seen: Vec::with_capacity(tracks),
+            listen_stack: Vec::with_capacity(tracks),
         })
     }
 }

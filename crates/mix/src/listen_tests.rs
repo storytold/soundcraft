@@ -1404,3 +1404,64 @@ fn the_listen_meter_reads_only_what_is_heard() {
     render(&mut eng, &s, 4 * BLOCK, 1);
     assert!(eng.listen_peaks()[0] > 0.1, "the last fade out read: {}", eng.listen_peaks()[0]);
 }
+
+/// Auxes that read a bus and play back into it (a feedback loop) cost the walk only as many steps as
+/// there are readers: the listened tracks are found at once.
+#[test]
+fn auxes_feeding_their_own_bus_keep_the_walk_short() {
+    let mut s = phones_session("afl");
+    let bus = s.add_bus("X", ChannelFormat::Stereo);
+    for _ in 0..3 {
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let x = s.track_mut(aux).unwrap();
+        (x.mixer.input, x.mixer.output) = (Route::Bus(bus), Route::Bus(bus));
+    }
+    let tracks: Vec<_> = (0..20).map(|_| dc_track(&mut s, 0.01, 0.0)).collect();
+    for t in &tracks {
+        s.track_mut(*t).unwrap().mixer.output = Route::Bus(bus);
+    }
+    s.track_mut(tracks[0]).unwrap().mixer.solo = true;
+    let start = std::time::Instant::now();
+    let heard = tracks.iter().filter(|t| listen::listened(&s, s.track(**t).unwrap())).count();
+    let mut eng = device(4);
+    render(&mut eng, &s, 0, 4);
+    let took = start.elapsed();
+    assert_eq!(heard, 1);
+    assert!(took < std::time::Duration::from_millis(200), "{took:?}");
+}
+
+/// While stopped: a solo added on the main path is alone from the first sample at Play; a path moved
+/// to the main path takes the main mix's place at once; the listen meter of a mode that ended reads
+/// nothing in the SIP blocks after.
+#[test]
+fn changes_while_stopped_are_in_place_from_the_first_sample() {
+    let centre = gains(0.0, PanLaw::Minus3).0;
+    // A solo added while stopped, on the main path.
+    let mut s = phones_session("afl");
+    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+    let a = dc_track(&mut s, 0.5, 0.0);
+    dc_track(&mut s, 0.25, 0.0);
+    let mut eng = device(4);
+    render(&mut eng, &s, 0, 4);
+    eng.reset();
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let (main, _) = render(&mut eng, &s, 4 * BLOCK, 1);
+    assert!(close(main[0][0], 0.5 * centre), "the solo alone from sample 0: {}", main[0][0]);
+    // The path moved onto the main path while stopped.
+    let mut s = phones_session("afl");
+    let a = dc_track(&mut s, 0.5, 0.0);
+    dc_track(&mut s, 0.25, 0.0);
+    s.track_mut(a).unwrap().mixer.solo = true;
+    let mut eng = device(4);
+    render(&mut eng, &s, 0, 4);
+    eng.reset();
+    s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+    s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+    let (main, _) = render(&mut eng, &s, 4 * BLOCK, 1);
+    assert!(close(main[0][0], 0.5 * centre), "the main path takes the solo at once: {}", main[0][0]);
+    // The meter after the mode ended.
+    s.edit.solo_mode = "sip".into();
+    render(&mut eng, &s, 5 * BLOCK, 4);
+    assert!(eng.listen_peaks().iter().all(|p| *p == 0.0), "{:?}", &eng.listen_peaks()[..2]);
+}
