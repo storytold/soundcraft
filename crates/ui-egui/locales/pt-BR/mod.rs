@@ -2196,6 +2196,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{n} tracks" => "{n} faixas",
         "1 note now starts past the clip's end and won't play" => "1 nota agora começa depois do fim do clipe e não vai tocar",
         "{count} notes now start past the clip's end and won't play" => "{count} notas agora começam depois do fim do clipe e não vão tocar",
+        "1 locked clip was left unchanged" => "1 clipe bloqueado não foi alterado",
+        "{count} locked clips were left unchanged" => "{count} clipes bloqueados não foram alterados",
         "1 note starts past the clip's end and won't play" => "1 nota começa depois do fim do clipe e não vai tocar",
         "{count} notes start past the clip's end and won't play" => "{count} notas começam depois do fim do clipe e não vão tocar",
         "{undo}   {ms:.1} ms/frame" => "{undo}   {ms:.1} ms/quadro",

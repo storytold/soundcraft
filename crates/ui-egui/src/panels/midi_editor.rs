@@ -1433,20 +1433,33 @@ fn selected_notes(app: &SoundApp) -> Option<serde_json::Value> {
 /// Runs a MIDI operation that takes `{clip, indices}` (Reverse Notes, Invert Pitches, Double
 /// Length, Halve Length) on the notes selected in the MIDI Editor, keeping them selected, or else
 /// with `otherwise`: the editor's clip from its toolbar, the selected clips from the menu. An
-/// error shows in the status bar, as for any command, and so do notes left past a clip's end.
+/// error shows in the status bar, as for any command. So do locked clips left unchanged and notes
+/// left past a clip's end, which screen readers also hear.
 pub fn run_note_op(app: &mut SoundApp, id: &str, otherwise: serde_json::Value) {
     let params = selected_notes(app).unwrap_or(otherwise);
     // The selection follows the notes to where the reply's `note_map` put them, as after any
     // command that changes the notes.
     if let Ok(r) = app.run(id, params) {
+        let count = |key: &str| r.get(key).and_then(serde_json::Value::as_u64).filter(|&n| n > 0);
+        let locked = count("skipped").map(|n| {
+            if n == 1 {
+                crate::localized_format!("1 locked clip was left unchanged")
+            } else {
+                crate::localized_format!("{count} locked clips were left unchanged", count = n)
+            }
+        });
         // Notes moved to or past a clip's end don't play. Double Length stops at the next clip on
         // the track, and the track's MIDI delay can carry a note past the end, so no cause is named.
-        if let Some(count) = r.get("past_end").and_then(serde_json::Value::as_u64).filter(|&n| n > 0) {
-            app.ui.status = if count == 1 {
+        let past = count("past_end").map(|n| {
+            if n == 1 {
                 crate::localized_format!("1 note now starts past the clip's end and won't play")
             } else {
-                crate::localized_format!("{count} notes now start past the clip's end and won't play", count = count)
-            };
+                crate::localized_format!("{count} notes now start past the clip's end and won't play", count = n)
+            }
+        });
+        let said: Vec<String> = [locked, past].into_iter().flatten().collect();
+        if !said.is_empty() {
+            app.ui.say(said.join(" · "));
         }
     }
 }

@@ -86,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Double Length",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?} | {clip, indices: [n]} — the notes take twice as long: starts (from the clip start) and lengths double, controllers and SysEx move with them, and the clip doubles too, up to the next clip on its track. With indices, only those notes of clip, from the earliest of them, and controllers and SysEx stay where they are; the clip grows to hold them and the result gives their new indices. past_end counts the notes this moves past the clip's end, where they don't play.",
+            "{clips?} | {clip, indices: [n]} — the notes take twice as long: starts (from the clip start) and lengths double, controllers and SysEx move with them, and the clip doubles too, up to the next clip on its track. With indices, only those notes of clip, from the earliest of them, and controllers and SysEx stay where they are; the clip grows to hold them and the result gives their new indices. past_end counts the notes this moves past the clip's end, where they don't play. Edit-locked clips are left as they are and skipped counts them; with indices an edit-locked clip is an error.",
             has_selection,
             |e, p| time_scale(e, p, "event.double_length", 2, 1)
         ),
@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Halve Length",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?} | {clip, indices: [n]} — the notes take half as long: starts (from the clip start) and lengths halve, controllers and SysEx move with them, and the clip halves too. With indices, only those notes of clip, from the earliest of them, and controllers and SysEx stay where they are; the result gives their new indices.",
+            "{clips?} | {clip, indices: [n]} — the notes take half as long: starts (from the clip start) and lengths halve, controllers and SysEx move with them, and the clip halves too. With indices, only those notes of clip, from the earliest of them, and controllers and SysEx stay where they are; the result gives their new indices. Edit-locked clips are left as they are and skipped counts them; with indices an edit-locked clip is an error.",
             has_selection,
             |e, p| time_scale(e, p, "event.halve_length", 1, 2)
         ),
@@ -677,9 +677,15 @@ fn note_op(e: &mut Engine, p: &Value, cmd: &str, f: impl Fn(&mut [soundcraft_mid
 /// A clip never grows over the next clip on its track. `past_end` counts the notes this moves from
 /// before the clip's end to at or after it, where they don't play. Clips that don't change are left
 /// alone, so a run that changes nothing leaves no undo step.
+///
+/// An edit-locked clip is never changed: of whole clips it is left out and counted in `skipped`,
+/// and with `indices` the command is refused.
 fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Result<Value> {
     if p.get("indices").is_some() {
         let id = clip_id(p, cmd)?;
+        if e.session().find_clip(id).is_some_and(|(_, c)| c.edit_locked) {
+            return Err(bad(cmd, "the clip is locked"));
+        }
         let ended = clip_end(e.session(), id);
         let starts = RefCell::new(Vec::new());
         let mut r = note_op(e, p, cmd, |notes| {
@@ -700,12 +706,21 @@ fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Resul
         r["past_end"] = json!(silenced(e.session(), id, ended, &starts.into_inner()));
         return Ok(r);
     }
-    let ids: Vec<ClipId> = clip_ids_param(e, p)
-        .into_iter()
-        .filter(|&id| matches!(e.session().find_clip(id), Some((_, c)) if matches!(c.content, ClipContent::Midi { .. })))
-        .collect();
+    // A set: a clip the selection names twice is skipped once.
+    let mut locked = std::collections::HashSet::new();
+    let mut ids = clip_ids_param(e, p);
+    ids.retain(|&id| match e.session().find_clip(id) {
+        Some((_, c)) if matches!(c.content, ClipContent::Midi { .. }) => {
+            if c.edit_locked {
+                locked.insert(id);
+            }
+            !c.edit_locked
+        }
+        _ => false,
+    });
+    let skipped = locked.len();
     if ids.is_empty() {
-        return Ok(json!({"notes": 0, "past_end": 0}));
+        return Ok(json!({"notes": 0, "past_end": 0, "skipped": skipped}));
     }
     let (mut notes, mut past, mut maps) = (0, 0, Vec::new());
     for id in ids {
@@ -724,7 +739,7 @@ fn time_scale(e: &mut Engine, p: &Value, cmd: &str, num: i64, den: i64) -> Resul
         fit_clip(e, id, was * num as f64 / den as f64, num > den);
         past += silenced(e.session(), id, ended, &starts);
     }
-    Ok(json!({"notes": notes, "past_end": past, "note_map": maps}))
+    Ok(json!({"notes": notes, "past_end": past, "skipped": skipped, "note_map": maps}))
 }
 
 /// [`soundcraft_midi::ops::scale_time`], keeping positions within ±[`MAX_POSITION`] as other
@@ -2047,6 +2062,22 @@ mod tests {
         let (mut e, id) = delayed(&[(60, 3000, 120)], 480);
         let r = e.execute("event.halve_length", &json!({"clips": [id.0]})).unwrap();
         assert_eq!(r["past_end"], 1, "the delay plays the note past the halved clip's end: {r}");
+    }
+
+    #[test]
+    fn double_and_halve_length_leave_an_edit_locked_clip_alone() {
+        let (mut e, id) = one_bar_clip(&[(60, 0, 480), (62, 960, 480)]);
+        e.session_mut().find_clip_mut(id).unwrap().edit_locked = true;
+        let before = clip(&e, id);
+        let history = e.undo_history();
+        for cmd in ["event.double_length", "event.halve_length"] {
+            let r = e.execute(cmd, &json!({"clips": [id.0, id.0]})).unwrap();
+            assert_eq!(r["skipped"], 1, "{cmd} reports the locked clip once: {r}");
+            let refused = e.execute(cmd, &json!({"clip": id.0, "indices": [0, 1]})).unwrap_err();
+            assert!(refused.to_string().contains("locked"), "{cmd}: {refused}");
+            assert_eq!(clip(&e, id), before, "{cmd} changed the locked clip");
+            assert_eq!(e.undo_history(), history, "{cmd} added an undo step");
+        }
     }
 
     #[test]

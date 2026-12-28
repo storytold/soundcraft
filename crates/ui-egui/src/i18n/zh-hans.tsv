@@ -1366,6 +1366,8 @@ automation	trim	微调
 	1 track	1 条轨道
 	1 note now starts past the clip's end and won't play	1 个音符现在从片段结尾之后开始，不会播放
 	{count} notes now start past the clip's end and won't play	{count} 个音符现在从片段结尾之后开始，不会播放
+	1 locked clip was left unchanged	1 个锁定的片段未作更改
+	{count} locked clips were left unchanged	{count} 个锁定的片段未作更改
 	1 note starts past the clip's end and won't play	1 个音符从片段结尾之后开始，不会播放
 	{count} notes start past the clip's end and won't play	{count} 个音符从片段结尾之后开始，不会播放
 	Undo {l}	撤销 {l}
