@@ -1,6 +1,6 @@
 use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
-use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix};
@@ -502,6 +502,26 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.held = 0;
     }
+    /// How many of the latest input frames the line still holds.
+    pub(crate) fn held(&self) -> usize {
+        self.held
+    }
+    /// Copy `frames` of the input that came `back` frames before the newest, oldest first, into `dst`
+    /// (each channel is cleared first). Stays within what the line holds and what `dst` has room for.
+    pub(crate) fn read_back(&self, dst: &mut [Vec<f32>], back: usize, frames: usize) {
+        for (ring, out) in self.bufs.iter().zip(dst) {
+            out.clear();
+            let cap = ring.len();
+            if cap == 0 || back > self.held.min(cap) || frames > back {
+                out.resize(frames, 0.0);
+                continue;
+            }
+            let start = (self.idx % cap + cap - back) % cap;
+            let first = frames.min(cap - start);
+            out.extend_from_slice(ring.get(start..start + first).unwrap_or(&[]));
+            out.extend_from_slice(ring.get(..frames - first).unwrap_or(&[]));
+        }
+    }
 
     /// Replaces what the line holds with what `past` writes: the `len` samples before this block,
     /// into silent buffers.
@@ -765,7 +785,7 @@ impl SlotCtx<'_> {
             return Some(slot);
         } else {
             self.offered.made_here();
-            let state = if third { ins.state_bytes() } else { None };
+            let state = if has_state(&ins.plugin) { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
         let room = match self.offered.room(t, idx, &ins.plugin) {

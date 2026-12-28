@@ -69,6 +69,7 @@ fn main() {
         let mut raw = std::mem::take(h.input_mut());
         let ctx = h.ctx.clone();
         h.state_mut().raw_input_hook(&ctx, &mut raw);
+        // As the hosts do: a menu row the shared bar picked runs here, at the start of the frame.
         h.state_mut().before_input(&ctx, &raw);
         *h.input_mut() = raw;
         h.step();
