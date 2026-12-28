@@ -156,23 +156,29 @@ where
     let mon = Arc::clone(monitor);
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
     let chunk = scratch.len();
+    let in_channels = usize::from(config.channels).max(1);
     let mut owed = 0;
     device.build_input_stream(
         config,
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
             sh.guarded(|| {
+                let mut queued = false;
                 for part in data.chunks(chunk) {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
                     }
-                    mon.push(s);
+                    queued |= mon.push_part(s);
                     if sh.armed.load(Ordering::Acquire) {
                         sh.capture(s, &mut owed);
                     } else {
                         owed = 0;
                     }
+                }
+                // The whole callback sets the backlog allowance, not its last part.
+                if queued {
+                    mon.end_callback(data.len() / in_channels);
                 }
             });
         },
@@ -577,8 +583,9 @@ struct RingState {
 /// The input device may run at a different rate than the session, so the reader converts
 /// rates with linear interpolation (cheap, allocation-free, fine for monitoring).
 ///
-/// Whatever sits in the FIFO is heard that much later, so the reader also drops any backlog
-/// beyond one input callback plus one read (and some slack for jitter): the input and output
+/// Whatever sits in the FIFO is heard that much later, so the output side calls `trim_backlog`
+/// once per output callback to drop any backlog beyond one input callback plus that output
+/// callback's read (and some slack for jitter): the input and output
 /// streams start at different moments and their clocks drift, and without the trim that skew
 /// would stay as monitoring latency for as long as the stream runs.
 pub struct InputRing {
@@ -592,7 +599,8 @@ pub struct InputRing {
     last_push: std::sync::atomic::AtomicUsize,
 }
 
-/// Input frames kept beyond one input callback plus one read before a backlog is dropped.
+/// Input frames kept beyond one input callback plus one output callback's read before a backlog
+/// is dropped.
 const MONITOR_SLACK: usize = 32;
 /// A backlog is only dropped once it exceeds the allowance by at least this many frames (or by
 /// the allowance itself, whichever is more), so ordinary callback jitter never trims.
@@ -611,16 +619,54 @@ impl InputRing {
         })
     }
 
+    /// Queue one input callback's samples and record its size as the backlog allowance.
     pub fn push(&self, samples: &[f32]) {
-        let ch = self.channels.load(Ordering::Relaxed).max(1);
-        if let Ok(mut s) = self.state.try_lock() {
-            s.data.extend(samples.iter().copied().map(finite));
-            // Only a callback whose frames were queued sets the backlog allowance.
-            self.last_push.store(samples.len() / ch, Ordering::Relaxed);
-            while s.data.len() > self.cap {
-                s.data.pop_front();
-            }
+        if self.push_part(samples) {
+            self.end_callback(samples.len() / self.channels.load(Ordering::Relaxed).max(1));
         }
+    }
+
+    /// Queue part of an input callback (a callback larger than the scratch buffer arrives in
+    /// parts); true when the samples were queued. Follow the last part with `end_callback`.
+    pub fn push_part(&self, samples: &[f32]) -> bool {
+        let Ok(mut s) = self.state.try_lock() else { return false };
+        s.data.extend(samples.iter().copied().map(finite));
+        while s.data.len() > self.cap {
+            s.data.pop_front();
+        }
+        true
+    }
+
+    /// Record the frames the whole input callback delivered; the backlog allowance is one such
+    /// callback.
+    pub fn end_callback(&self, frames: usize) {
+        self.last_push.store(frames, Ordering::Relaxed);
+    }
+
+    /// Drop a backlog (oldest first) down to one input callback plus what the output callback
+    /// about to run reads (`session_frames` frames at `session_rate`), plus some slack. Call it
+    /// once per output callback, before its first `pop_into`; it only trims once the backlog
+    /// exceeds that allowance by at least the allowance itself or `MONITOR_TRIM_HYSTERESIS`
+    /// frames, whichever is more.
+    pub fn trim_backlog(&self, session_frames: usize, session_rate: u32) {
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        let Ok(mut s) = self.state.try_lock() else { return };
+        let step = self.step(session_rate);
+        let needed = ((session_frames as f64 * step).ceil() as usize).saturating_add(1);
+        let allowed = self.last_push.load(Ordering::Relaxed).saturating_add(needed).saturating_add(MONITOR_SLACK);
+        let held = s.data.len() / ch;
+        if held >= allowed.saturating_add(allowed.max(MONITOR_TRIM_HYSTERESIS)) {
+            let frames = held - allowed;
+            let drop = frames.saturating_mul(ch).min(s.data.len());
+            s.data.drain(..drop);
+            // `phase` counts from the first queued frame, which has moved on.
+            s.phase = (s.phase - frames as f64).max(0.0);
+        }
+    }
+
+    /// Input frames consumed per output frame.
+    fn step(&self, session_rate: u32) -> f64 {
+        if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) }
     }
 
     /// Fill `out` (planar, at `session_rate`) with up to `frames` frames, converting from the
@@ -631,16 +677,7 @@ impl InputRing {
             c.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
         let Ok(mut s) = self.state.try_lock() else { return };
-        // Input frames consumed per output frame.
-        let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
-        // Drop a backlog (oldest first) down to what this read and the next input callback need.
-        let needed = ((frames as f64 * step).ceil() as usize).saturating_add(1);
-        let allowed = self.last_push.load(Ordering::Relaxed).saturating_add(needed).saturating_add(MONITOR_SLACK);
-        let held = s.data.len() / ch;
-        if held > allowed.saturating_add(allowed.max(MONITOR_TRIM_HYSTERESIS)) {
-            let drop = (held - allowed).saturating_mul(ch).min(s.data.len());
-            s.data.drain(..drop);
-        }
+        let step = self.step(session_rate);
         for f in 0..frames {
             // Drop input frames we have moved past; keep the one at `phase` and the next one.
             while s.phase >= 1.0 && s.data.len() >= 2 * ch {
@@ -719,6 +756,7 @@ mod ring_tests {
             r.push(&vec![i as f32; 64]);
         }
         let mut out = vec![vec![0.0; 64]];
+        r.trim_backlog(64, 48_000);
         r.pop_into(&mut out, 64, 48_000);
         // What is heard now is from the newest input callbacks, not from 12 800 frames ago.
         assert!(out[0][0] >= 196.0, "heard frame from callback {}", out[0][0]);
@@ -734,9 +772,65 @@ mod ring_tests {
         r.push(&first);
         r.push(&[100.0; 64]);
         let mut out = vec![vec![0.0; 64]];
+        r.trim_backlog(64, 48_000);
         r.pop_into(&mut out, 64, 48_000);
         assert_eq!(out[0][0], 0.0);
         assert_eq!(out[0][63], 63.0);
+    }
+
+    /// One output callback spans many render blocks; all of its input is needed, none is trimmed.
+    #[test]
+    fn monitor_large_output_callback_loses_nothing() {
+        let r = InputRing::new(1, 48_000);
+        for c in 0..9 {
+            let cb: Vec<f32> = (0..512).map(|i| (c * 512 + i + 1) as f32).collect();
+            r.push(&cb);
+        }
+        r.trim_backlog(4096, 48_000);
+        let mut out = vec![vec![0.0; 512]];
+        for block in 0..8 {
+            r.pop_into(&mut out, 512, 48_000);
+            for (i, v) in out[0].iter().enumerate() {
+                assert_eq!(*v, (block * 512 + i + 1) as f32, "block {block} frame {i}");
+            }
+        }
+    }
+
+    /// In steady state, with a read each time, the trim never drops a frame.
+    #[test]
+    fn monitor_steady_state_is_not_trimmed() {
+        let r = InputRing::new(1, 48_000);
+        let mut out = vec![vec![0.0; 64]];
+        let mut next = 1.0;
+        for round in 0..50 {
+            let cb: Vec<f32> = (0..64).map(|i| (round * 64 + i + 1) as f32).collect();
+            r.push(&cb);
+            r.trim_backlog(64, 48_000);
+            r.pop_into(&mut out, 64, 48_000);
+            // The first read has no next frame to interpolate towards, so it is one short.
+            let heard = if round == 0 { 63 } else { 64 };
+            for v in &out[0][..heard] {
+                assert_eq!(*v, next, "round {round}");
+                next += 1.0;
+            }
+        }
+    }
+
+    /// The backlog is trimmed on the rate-converting path too, and playback stays in order.
+    #[test]
+    fn monitor_backlog_is_dropped_when_rates_differ() {
+        let r = InputRing::new(1, 96_000);
+        for c in 0..100 {
+            let cb: Vec<f32> = (0..128).map(|i| (c * 128 + i) as f32).collect();
+            r.push(&cb);
+        }
+        r.trim_backlog(64, 48_000);
+        let mut out = vec![vec![0.0; 64]];
+        r.pop_into(&mut out, 64, 48_000);
+        assert!(out[0][0] >= 12_800.0 - 300.0, "heard input frame {}", out[0][0]);
+        for k in 1..64 {
+            assert_eq!(out[0][k], out[0][0] + 2.0 * k as f32);
+        }
     }
 
     /// Nothing buffered: silence, not stale data.

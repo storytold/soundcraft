@@ -344,6 +344,10 @@ impl AudioState {
         let step = self.session.sample_rate.as_f64() / self.device_rate.max(1.0) * speed.clamp(0.1, 4.0);
         let callback_frames = out.len() / channels;
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
+        if monitoring && let Some(ring) = &self.input {
+            // Once per device callback, counting all of it as the read: its blocks need that much.
+            ring.trim_backlog((callback_frames as f64 * step).ceil() as usize, self.session.sample_rate.hz());
+        }
         for frame in out.chunks_mut(channels) {
             while self.read >= self.pending_len as f64 {
                 self.read -= self.pending_len as f64;
