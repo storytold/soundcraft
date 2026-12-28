@@ -58,14 +58,16 @@ pub fn mib(bytes: u64) -> f64 {
 }
 
 /// The process's resident memory (working set) in bytes, as last sampled; `None` where the system
-/// does not say (the web has no clock or tool to ask), before the first sample, after a failed one,
-/// and when the last sample is older than [`STALE_AFTER_MS`] (the system's tool did not answer). A
-/// sample left from before the sampler paused counts as that old only from the call that wakes the
-/// sampler, so it stays until the woken sampler replaces it. The first call starts a background
-/// thread that asks the system at once and then every two seconds while this function is being
-/// called; it pauses after [`PAUSE_AFTER_MS`] without a call and the next call wakes it. No call
-/// waits for the system (this crate keeps to safe code, so it reads what the system's own tools
-/// print rather than calling the system directly).
+/// does not say (the web has no clock or tool to ask), before the first sample, after a failed one
+/// (also one whose tool did not answer within [`TOOL_DEADLINE`]: it is stopped, and the sampler
+/// asks again at its next turn), and when the last sample is older than [`STALE_AFTER_MS`]. After
+/// the sampler has paused, the call that wakes it still gets the reading it left, however old, and
+/// that reading counts as [`STALE_AFTER_MS`] old only from that call: a non-null figure can be
+/// older than that for the moment the woken sampler takes to replace it. The first call starts a
+/// background thread that asks the system at once and then every two seconds while this function is
+/// being called; it pauses after [`PAUSE_AFTER_MS`] without a call and the next call wakes it. No
+/// call waits for the system (this crate keeps to safe code, so it reads what the system's own
+/// tools print rather than calling the system directly).
 pub fn process_memory() -> Option<u64> {
     use std::sync::atomic::Ordering;
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -75,8 +77,9 @@ pub fn process_memory() -> Option<u64> {
         return None;
     }
     let now = now_ms();
-    // Whether the sampler has paused (or is about to), so a sample it left behind is not old yet.
-    if is_idle(now, LAST_ASKED_MS.load(Ordering::Relaxed)) {
+    // Only a sampler that is parked leaves a sample behind on purpose. One that is blocked or slow
+    // in the system's tool is not given more time by a gap between calls.
+    if is_idle(now, LAST_ASKED_MS.load(Ordering::Relaxed)) && SAMPLER_PARKED.load(Ordering::Acquire) {
         WOKEN_MS.store(now, Ordering::Relaxed);
     }
     // Before waking the sampler, so it never sees this call as idle time.
@@ -88,8 +91,10 @@ pub fn process_memory() -> Option<u64> {
                 PROCESS_SAMPLED_MS.store(now_ms(), Ordering::Relaxed);
                 std::thread::sleep(SAMPLE_EVERY);
                 while is_idle(now_ms(), LAST_ASKED_MS.load(Ordering::Relaxed)) {
+                    SAMPLER_PARKED.store(true, Ordering::Release);
                     std::thread::park();
                 }
+                SAMPLER_PARKED.store(false, Ordering::Release);
             }
         });
         if let Ok(sampler) = sampler {
@@ -109,6 +114,9 @@ pub const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 const PAUSE_AFTER_MS: u64 = 10_000;
 /// A sample older than this is not shown.
 const STALE_AFTER_MS: u64 = 10_000;
+/// The longest the system's tool (`ps`, `tasklist`) may take before it is stopped.
+#[cfg(any(all(unix, not(any(target_os = "linux", target_os = "android"))), windows, test))]
+const TOOL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Milliseconds since the first call, plus one, so that 0 is "never".
 fn now_ms() -> u64 {
@@ -134,6 +142,8 @@ static PROCESS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static PROCESS_SAMPLED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When [`process_memory`] was last called ([`now_ms`]).
 static LAST_ASKED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The sampler is paused: it has found nobody asking and is parked or about to park.
+static SAMPLER_PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// When a call last found the sampler paused ([`now_ms`]); 0 if none has.
 static WOKEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -151,8 +161,9 @@ fn sample_process_memory() -> Option<u64> {
 /// macOS and the BSDs: `ps -o rss=` for this process (KiB).
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn sample_process_memory() -> Option<u64> {
-    let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok().map(|kib| kib * 1024)
+    let mut ps = std::process::Command::new("ps");
+    ps.args(["-o", "rss=", "-p", &std::process::id().to_string()]);
+    tool_output(&mut ps, TOOL_DEADLINE)?.trim().parse::<u64>().ok().map(|kib| kib * 1024)
 }
 
 /// Windows: the "Mem Usage" column of `tasklist` for this process (K), without a console window.
@@ -160,12 +171,41 @@ fn sample_process_memory() -> Option<u64> {
 fn sample_process_memory() -> Option<u64> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {}", std::process::id()), "/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    parse_tasklist_kib(&String::from_utf8_lossy(&out.stdout)).map(|kib| kib * 1024)
+    let mut tasklist = std::process::Command::new("tasklist");
+    tasklist.args(["/FI", &format!("PID eq {}", std::process::id()), "/FO", "CSV", "/NH"]).creation_flags(CREATE_NO_WINDOW);
+    parse_tasklist_kib(&tool_output(&mut tasklist, TOOL_DEADLINE)?).map(|kib| kib * 1024)
+}
+
+/// What `tool` prints (lossily as text), or `None` if it cannot start or has not finished within
+/// `deadline`: it is then killed, so a tool that hangs cannot keep the sampler from asking again.
+#[cfg(any(all(unix, not(any(target_os = "linux", target_os = "android"))), windows, test))]
+fn tool_output(tool: &mut std::process::Command, deadline: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = tool.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take();
+    let limit = Instant::now() + deadline;
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(10)),
+            _ => break false,
+        }
+    };
+    if !finished {
+        let _ = child.kill();
+        // Reaps it, but does not wait for one the system will not end.
+        let reap = Instant::now() + Duration::from_secs(1);
+        while child.try_wait().is_ok_and(|status| status.is_none()) && Instant::now() < reap {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        return None;
+    }
+    // The output is a line or two, which the pipe holds while the tool runs to its end.
+    let mut bytes = Vec::new();
+    stdout.as_mut()?.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -263,6 +303,23 @@ mod tests {
         assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 4_096);
         store_sample(&bytes, None);
         assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0, "not reported, not the old figure");
+    }
+
+    /// A tool that hangs is stopped at the deadline, and one that answers is read.
+    #[test]
+    fn a_tool_that_does_not_answer_is_stopped() {
+        assert_eq!(tool_output(&mut std::process::Command::new("no-such-tool-for-soundcraft"), TOOL_DEADLINE), None);
+        // `sleep` and `echo` are the tools at hand on Unix.
+        if cfg!(unix) {
+            let started = std::time::Instant::now();
+            let mut hung = std::process::Command::new("sleep");
+            hung.arg("30");
+            assert_eq!(tool_output(&mut hung, std::time::Duration::from_millis(200)), None);
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "stopped, not waited for");
+            let mut echo = std::process::Command::new("echo");
+            echo.arg("42");
+            assert_eq!(tool_output(&mut echo, TOOL_DEADLINE).as_deref(), Some("42\n"));
+        }
     }
 
     #[test]

@@ -112,8 +112,8 @@ pub struct StreamedAudio {
     misses: AtomicU64,
     failed: AtomicU64,
     background_failed: AtomicU64,
-    /// Blocks whose background read failed and has not read successfully since, so the worker's
-    /// retry of one bad block is counted once. Only the worker locks it.
+    /// Blocks whose background read failed and that no read has stored since, so the worker's retry
+    /// of one bad block is counted once. Held only briefly, never across a read.
     background_failing: Mutex<std::collections::BTreeSet<u64>>,
     whole_reads: AtomicU64,
     playback_error: AtomicBool,
@@ -242,6 +242,9 @@ impl StreamedAudio {
     /// change to the audio thread. An evicted block is dropped here once neither view holds it, so
     /// the audio thread never frees one.
     fn store(&self, idx: u64, block: Block) {
+        // A block that is read now is no longer failing, whoever read it (the worker, a cue or an
+        // offline read): a later failure of it is a new one.
+        lock(&self.background_failing).remove(&idx);
         let mut cache = lock(&self.cache);
         if let Some(at) = cache.find(idx) {
             cache.touch(at);
@@ -760,15 +763,12 @@ fn worker_step() {
             let Some(idx) = st.next_missing(tried) else { continue };
             tried.push(idx);
             read_any = true;
-            let mut failing = st.background_failing.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(b) = st.read_block(idx) {
-                failing.remove(&idx);
-                drop(failing);
                 st.store(idx, b);
             } else {
                 st.playback_error.store(true, Ordering::Relaxed);
                 // A block that stays unreadable is tried again on every pass: count it once.
-                if failing.insert(idx) {
+                if lock(&st.background_failing).insert(idx) {
                     st.background_failed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1298,6 +1298,15 @@ mod tests {
         assert_eq!(stream.read_failures(), 0);
         worker_step();
         assert_eq!(stream.background_failures(), counted, "the same bad block, tried again, is not counted again");
+        // Once the file reads again and a block is cached (here by a cue or an offline read, not the
+        // worker), a failure of that block later is a new one.
+        broken.store(false, Ordering::Relaxed);
+        let failing: Vec<u64> = lock(&stream.background_failing).iter().copied().collect();
+        assert!(!failing.is_empty());
+        for idx in failing {
+            assert!(stream.load(idx).is_some());
+        }
+        assert!(lock(&stream.background_failing).is_empty(), "a block read since is not failing any more");
     }
 
     #[test]
