@@ -340,6 +340,8 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         app.plugin_slot.note = crate::plugin_manager::match_count(n);
     }
     let s = &mut app.plugin_slot;
+    // An entry of the open Category list has the keyboard: the list is drawn over the panel, on a layer of its own.
+    let mut entry_focused = false;
     ui.horizontal(|ui| {
         if chip(ui, t, &format!("★ {}", crate::localization::text("Favorites")), s.favorites) {
             s.favorites = !s.favorites;
@@ -356,9 +358,9 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         categories.dedup();
         let category = egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
             ui.visuals_mut().selection.stroke.color = t.on_selection;
-            ui.selectable_value(&mut s.category, None, crate::localization::text("All effects"));
+            entry_focused |= ui.selectable_value(&mut s.category, None, crate::localization::text("All effects")).has_focus();
             for c in categories {
-                ui.selectable_value(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
+                entry_focused |= ui.selectable_value(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c))).has_focus();
             }
         });
         category.response.accessible_name(crate::localization::text("Category"));
@@ -443,7 +445,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     if esc && (focused.is_some() || app.plugin_slot.item_focused) {
         app.plugin_slot.focus_search.here(ui.ctx());
     }
-    app.plugin_slot.item_focused = focused.is_some() || ui.ctx().memory(|m| groups.iter().any(|g| m.has_focus(group_id(&g.title))));
+    app.plugin_slot.item_focused = entry_focused || focused.is_some() || ui.ctx().memory(|m| groups.iter().any(|g| m.has_focus(group_id(&g.title))));
     let s = &app.plugin_slot;
     let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
     let mut cx = Cx { t, s, want, asks };
