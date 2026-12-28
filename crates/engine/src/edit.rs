@@ -1745,10 +1745,12 @@ enum Lifted<'a> {
     Deleted,
 }
 
-/// Lift the movable `moving` clips off a track the Shuffle way (see [`lift_plan`]); with
-/// Automation Follows Edit their automation leaves with them, but for the lanes that stay (where later clips close up
-/// over that time, it goes with the time, as on any lane). Returns the clips, each with the automation that was under
-/// it, timed from its start.
+/// Lift the movable `moving` clips off a track the Shuffle way (see [`lift_plan`]) and return them. With
+/// [`Lifted::Moved`] and Automation Follows Edit their automation leaves with them, but for the lanes that stay (where
+/// later clips close up over that time, it goes with the time, as on any lane), and each clip comes with the automation
+/// that was under it, timed from its start. With [`Lifted::Deleted`] the automation stays on the lane and the clips come
+/// back without points; with Automation Follows Edit the lane closes up, and a gap that stays open keeps a line between
+/// its edge values.
 fn lift_all(s: &mut Session, track: TrackId, moving: &HashSet<ClipId>, why: Lifted<'_>) -> Vec<(Clip, Vec<(AutoParam, AutomationPoint)>)> {
     let Some(clips) = s.track(track).map(|t| spans(t.clips())) else { return Vec::new() };
     let (lifts, staying) = lift_plan(clips, moving);

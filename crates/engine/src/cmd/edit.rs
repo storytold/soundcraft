@@ -483,10 +483,18 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
     ops::clear_range(s, t, r, sh);
 }
 
-/// Clear the automation over `r` when no clip on the track reaches past it, so nothing closes up: only what's before
-/// and after `r` keeps its values. With clips after `r`, closing the gap sees to the automation.
+/// The automation over `r`, about to be cut in Shuffle with no locked clip in it. With clips that close up over `r`,
+/// closing the gap sees to it. With clips past `r` that all stay, held by a locked one, the gap stays open and keeps a
+/// line between its edge values. With no clip past `r`, clear it: only what's before and after `r` keeps its values.
 fn clear_lanes_at_the_end(s: &mut Session, t: TrackId, r: soundcraft_time::Range) {
-    if s.track(t).is_none_or(|t| t.clips().iter().any(|c| c.end() > r.end)) {
+    let Some(clips) = s.track(t).map(|t| t.clips()) else { return };
+    // What a clip has past `r` moves up when it starts before the first locked clip there.
+    let lock = clips.iter().filter(|c| ops::locked(c) && c.start >= r.end).map(|c| c.start).min().unwrap_or(Samples::MAX);
+    if clips.iter().any(|c| !ops::locked(c) && c.end() > r.end && c.start.max(r.end) < lock) {
+        return;
+    }
+    if clips.iter().any(|c| c.end() > r.end) {
+        ops::flatten_unlocked(s, t, r.start, r.end);
         return;
     }
     // A point left at the start would move with the room Paste makes there, and bend the curve that comes back.

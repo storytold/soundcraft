@@ -1314,7 +1314,7 @@ fn event_time_edits_keep_the_automation_around_them() {
 }
 
 /// Clear and Cut in Shuffle close the gap, and what closes up keeps its automation, whether a range or a clip goes. A locked
-/// clip further on stays where it is, and so does its automation.
+/// clip stays where it is, and so does its automation; right after what goes, it keeps the gap open.
 #[test]
 fn deleting_in_shuffle_keeps_the_automation_of_what_closes_up() {
     let curves: [&[(i64, f64)]; 3] = [
@@ -1323,13 +1323,14 @@ fn deleting_in_shuffle_keeps_the_automation_of_what_closes_up() {
         &[(0, 0.0), (15_000, -20.0), (30_000, -20.0), (45_000, 0.0), (55_000, -10.0)],
     ];
     for points in curves {
-        for locked in [false, true] {
+        // The clip to lock, if any: the last one, or the one right after what goes.
+        for locked in [None, Some(3), Some(2)] {
             for (command, select) in
                 [("edit.clear", "range"), ("edit.clear", "clip"), ("edit.cut", "range"), ("edit.cut", "clip"), ("edit.cut", "named")]
             {
                 let (mut e, t, ids) = long("shuffle", &[(0, 10_000, 0), (10_000, 10_000, 0), (20_000, 20_000, 0), (50_000, 10_000, 0)]);
-                if locked {
-                    run(&mut e, "clip.edit_lock", json!({"clips": [ids[3].0]}));
+                if let Some(id) = locked.and_then(|i: usize| ids.get(i)) {
+                    run(&mut e, "clip.edit_lock", json!({"clips": [id.0]}));
                 }
                 for (at, value) in points {
                     run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": value}));
@@ -1343,24 +1344,37 @@ fn deleting_in_shuffle_keeps_the_automation_of_what_closes_up() {
                         run(&mut e, command, json!({}))
                     }
                 };
-                let last = if locked { 50_000 } else { 40_000 };
-                assert_eq!(clips(&e, t), [(0, 10_000), (10_000, 20_000), (last, 10_000)], "{command} {select}");
+                let (third, last) = match locked {
+                    None => (10_000, 40_000),
+                    Some(3) => (10_000, 50_000),
+                    _ => (20_000, 50_000),
+                };
+                assert_eq!(clips(&e, t), [(0, 10_000), (third, 20_000), (last, 10_000)], "{command} {select}");
                 let after = &e.session().track(t).unwrap().automation[0];
                 let same = |old: i64, new: i64| {
                     let (old_level, level) = (before.value_at(old, 0.0), after.value_at(new, 0.0));
                     assert!(
                         (old_level - level).abs() < 1e-3,
-                        "{points:?} locked {locked}, {command} {select}: {old} at {old_level}, now {new} at {level}"
+                        "{points:?} locked {locked:?}, {command} {select}: {old} at {old_level}, now {new} at {level}"
                     );
                 };
                 for at in (0..10_000).step_by(500).chain([9_999]) {
                     same(at, at);
                 }
                 for at in (20_000..40_000).step_by(500).chain([39_999]) {
-                    same(at, at - 10_000);
+                    same(at, third + at - 20_000);
                 }
                 for at in (50_000..60_000).step_by(500) {
                     same(at, last + at - 50_000);
+                }
+                // Cut leaves a line between the edge values over a gap that stays open. Clear over a selection leaves the curve.
+                if locked == Some(2) && command == "edit.cut" {
+                    let (from, to) = (before.value_at(10_000, 0.0), before.value_at(20_000, 0.0));
+                    for at in (10_000..20_000).step_by(500) {
+                        let want = from + (to - from) * (at - 10_000) as f32 / 10_000.0;
+                        let level = after.value_at(at, 0.0);
+                        assert!((level - want).abs() < 1e-3, "{points:?}, {command} {select}: {at} at {level}, not {want}");
+                    }
                 }
             }
         }
