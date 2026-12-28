@@ -417,3 +417,132 @@ fn a_dialog_chosen_from_a_groups_menu_keeps_the_row_from_taking_keys_until_it_cl
     assert!(h.state().dialogs.open.is_none());
     assert!(h.get_by_role_and_label(Role::CheckBox, "Pair").is_focused(), "closing the dialog gives the focus back to the row");
 }
+
+fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
+    h.key_press(key);
+    h.run_steps(3);
+}
+
+/// Opens the Groups menu with the keyboard alone.
+fn groups_menu(h: &mut Harness<'_, SoundApp>) {
+    h.get_by_role_and_label(Role::Button, "Groups Menu").focus();
+    h.run_steps(1);
+    press(h, Key::Enter);
+}
+
+/// #1990: the whole menu works from the keyboard, and the focus comes back to its button.
+#[test]
+fn the_groups_menu_opens_and_runs_from_the_keyboard() {
+    let mut h = harness(session(5));
+    assert!(h.get_by_role_and_label(Role::Button, "Groups Menu").accesskit_node().has_popup().is_some(), "it says it opens a menu");
+    groups_menu(&mut h);
+    assert!(h.get_by_role_and_label(Role::Button, "New Group…").is_focused(), "the first item takes the focus");
+    assert!(h.get_by_label("Restore Previously Shown Tracks").accesskit_node().is_disabled(), "no group command changed the view");
+    press(&mut h, Key::Escape);
+    assert!(h.get_by_role_and_label(Role::Button, "Groups Menu").is_focused());
+
+    groups_menu(&mut h);
+    h.get_by_label("Delete Active Groups").focus();
+    h.run_steps(1);
+    press(&mut h, Key::Enter);
+    assert!(h.state().engine.session().groups.is_empty());
+    assert!(h.get_by_role_and_label(Role::Button, "Groups Menu").is_focused());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().groups.len(), 1, "Ctrl+Z works with the button focused");
+}
+
+#[test]
+fn the_groups_menu_restores_the_tracks_a_group_command_hid() {
+    let mut h = harness(session(5));
+    let before: Vec<bool> = h.state().engine.session().tracks.iter().map(|t| t.hidden).collect();
+    h.state_mut().run("track.group_show_only", json!({"group": "Pair"})).unwrap();
+    groups_menu(&mut h);
+    h.get_by_label("Restore Previously Shown Tracks").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().tracks.iter().map(|t| t.hidden).collect::<Vec<_>>(), before);
+}
+
+#[test]
+fn display_leaves_out_the_groups_that_do_not_link_edits_and_the_title_says_so() {
+    let mut app = session(5);
+    app.run("track.group", json!({"tracks": ["T01"], "name": "Faders", "edit": false})).unwrap();
+    let mut h = harness(app);
+    groups_menu(&mut h);
+    h.get_by_label("Display").click();
+    h.run_steps(3);
+    assert!(
+        h.get_by_role_and_label(Role::RadioButton, "All Groups").accesskit_node().toggled() == Some(egui::accesskit::Toggled::True),
+        "the choice in force is marked"
+    );
+    h.get_by_role_and_label(Role::RadioButton, "Edit Groups").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Pair").is_some());
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Faders").is_none());
+    let titled = h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == "EDIT GROUPS"));
+    assert!(titled, "a list that leaves groups out says so");
+}
+
+#[test]
+fn modify_group_in_the_groups_menu_opens_that_group() {
+    let mut h = harness(session(5));
+    let pair = h.state().engine.session().groups[0].id;
+    groups_menu(&mut h);
+    h.get_by_label("Modify Group").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "a Pair").click();
+    h.run_steps(3);
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::Group { id: Some(id), .. }) if *id == pair));
+}
+
+/// A click leaves the focus alone, so Space still plays; an arrow key then moves into the menu.
+#[test]
+fn an_arrow_key_moves_into_the_groups_menu_opened_with_the_pointer() {
+    let mut h = harness(session(5));
+    let at = h.get_by_role_and_label(Role::Button, "Groups Menu").rect().center();
+    h.event(Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert!(!h.get_by_role_and_label(Role::Button, "New Group…").is_focused());
+    press(&mut h, Key::ArrowDown);
+    assert!(h.get_by_role_and_label(Role::Button, "New Group…").is_focused(), "the first item, not the second");
+    press(&mut h, Key::Enter);
+    assert!(create_group_members(h.state()).is_some(), "Enter chooses it");
+}
+
+/// Show Only on a group of every track leaves none hidden, but there is an earlier view to forget.
+#[test]
+fn show_all_tracks_can_be_chosen_while_there_is_a_view_to_restore() {
+    let mut app = session(5);
+    let all: Vec<u64> = app.engine.session().tracks.iter().map(|t| t.id.0).collect();
+    app.run("track.group", json!({"tracks": all, "name": "Everything"})).unwrap();
+    app.run("track.hide", json!({"tracks": [all[0]], "hidden": true})).unwrap();
+    app.run("track.group_show_only", json!({"group": "Everything"})).unwrap();
+    assert!(app.engine.session().tracks.iter().all(|t| !t.hidden));
+    let mut h = harness(app);
+    group_menu(&mut h);
+    assert!(!h.get_by_label("Show All Tracks").accesskit_node().is_disabled());
+}
+
+/// Delete Active Groups also deletes the active groups the Display choice leaves out of the list: the status line says
+/// how many went, and how many of them the list was not showing.
+#[test]
+fn delete_active_groups_says_how_many_went_and_how_many_the_list_was_not_showing() {
+    for display in ["all", "edit"] {
+        let mut app = session(5);
+        app.run("track.group", json!({"tracks": ["T01"], "name": "Faders", "edit": false})).unwrap();
+        app.run("view.groups_display", json!({"show": display})).unwrap();
+        let mut h = harness(app);
+        groups_menu(&mut h);
+        h.get_by_label("Delete Active Groups").focus();
+        h.run_steps(1);
+        press(&mut h, Key::Enter);
+        assert!(h.state().engine.session().groups.is_empty(), "{display}: both groups went");
+        let status = h.state().ui.status.clone();
+        assert!(!status.is_empty(), "{display}: the status line says something");
+        assert_eq!(status.contains("not shown"), display == "edit", "{display}: {status}");
+    }
+}

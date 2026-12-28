@@ -711,6 +711,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Gate Release" => "ゲート リリース",
         "Gate Thresh" => "ゲート スレッショルド",
         "General Color" => "全般の色",
+        "German" => "ドイツ語",
         "Get Info..." => "情報を表示...",
         "Get Preferences" => "環境設定を取得",
         "Glide" => "グライド",

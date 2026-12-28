@@ -137,6 +137,28 @@ fn the_list_follows_devices_that_are_plugged_in_and_removed() {
 }
 
 #[test]
+fn the_status_line_says_when_a_device_goes_away_and_when_it_is_back() {
+    let mut h = harness(&[]);
+    let rescan = |h: &mut Harness<'_, SoundApp>, list: &[&str]| {
+        let m = h.state_mut().midi_inputs.as_mut().unwrap();
+        m.set_port_names(names(list));
+        m.rescan();
+        h.run_steps(2);
+        h.state().ui.status.clone()
+    };
+    let gone = rescan(&mut h, &["Drum Pad"]);
+    assert!(gone.contains("“Keys”") && gone.contains("disconnected"), "{gone:?}");
+    assert!(!gone.contains("Drum Pad"), "a device that stays is not named: {gone:?}");
+    // Switching a device off is the user's doing: the status line stays as it was.
+    h.state_mut().set_midi_input_enabled("Drum Pad", false);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.status, gone);
+    let back = rescan(&mut h, &["Keys", "Drum Pad"]);
+    assert!(back.contains("“Keys”") && back.contains("connected again"), "{back:?}");
+    assert!(!back.contains("disconnected"), "the message about the loss is replaced: {back:?}");
+}
+
+#[test]
 fn the_monitor_shows_what_arrives_from_a_device() {
     let mut h = harness(&[]);
     h.query_all_by_label("Test").next().unwrap().click();
@@ -244,6 +266,26 @@ fn a_midi_pass_does_not_start_while_the_previous_one_is_unconfirmed() {
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+}
+
+#[test]
+fn sysex_sent_after_a_pass_that_was_not_waited_for_is_not_kept() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    // This app has no audio engine: the pass starts, and at Stop nothing is waited for, so the
+    // feed is not told the pass ended (`end_pass`).
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    h.state_mut().run("transport.stop", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().engine.transport.recording);
+    // Stopped: a SysEx message the device begins and breaks off with a note is not kept, so it
+    // is not counted as dropped either.
+    let feed = std::sync::Arc::clone(h.state().midi_inputs.as_ref().unwrap().feed());
+    feed.receive(0, &[0xF0, 0x43, 0x10]);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert_eq!(feed.take_sysex_dropped(), 0, "SysEx is still kept after the pass");
 }
 
 #[test]

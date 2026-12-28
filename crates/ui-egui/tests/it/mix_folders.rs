@@ -162,7 +162,8 @@ fn controls(h: &Harness<'_, SoundApp>) -> Vec<Rect> {
     let strip_w = soundcraft_ui_egui::mix_window::strip_width(h.state().ui.narrow_mix);
     h.root()
         .children_recursive()
-        .filter(|n| n.accesskit_node().role() != Role::Group)
+        // The menu bar's titles sit above the Mix and are not a strip's controls.
+        .filter(|n| !matches!(n.accesskit_node().role(), Role::Group | Role::MenuBar | Role::Menu | Role::MenuItem | Role::MenuItemCheckBox))
         .filter_map(|n| n.accesskit_node().bounding_box())
         .map(|b| Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
         .filter(|r| r.min.x >= mix_left && r.width() > 0.0 && r.height() > 0.0 && r.width() <= strip_w + 0.5 && r.height() < 300.0)
@@ -522,15 +523,8 @@ fn a_fader_never_runs_into_its_volume_readout() {
         h.run_steps(4);
         for track in ["Rhythm", "Drums", "Kick", "Snare", "Bass", "Keys"] {
             let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
-            // The readout's click area: the unnamed 15 pt row below the fader, in the same strip.
-            let readout = h
-                .root()
-                .children_recursive()
-                .filter(|n| n.accesskit_node().label().is_none())
-                .filter_map(|n| n.accesskit_node().bounding_box())
-                .find(|r| (r.x0..r.x1).contains(&f64::from(fader.center().x)) && (r.y1 - r.y0 - 15.0).abs() < 0.5 && r.y0 > f64::from(fader.min.y))
-                .expect("the volume readout");
-            assert!(f64::from(fader.max.y) <= readout.y0, "at {height} pt, {track}'s fader {fader:?} runs into its readout at {}", readout.y0);
+            let readout = h.get_by_role_and_label(Role::Button, &format!("Type {track} volume")).rect();
+            assert!(fader.max.y <= readout.min.y, "at {height} pt, {track}'s fader {fader:?} runs into its readout {readout:?}");
         }
     }
 }
@@ -548,14 +542,8 @@ fn showing_track_color_never_runs_a_fader_into_its_readout() {
     assert!(h.state().ui.mix_views.iter().any(|v| v == "color"), "Track Color is shown");
     for track in ["Rhythm", "Drums", "Kick", "Snare", "Bass", "Keys"] {
         let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
-        let readout = h
-            .root()
-            .children_recursive()
-            .filter(|n| n.accesskit_node().label().is_none())
-            .filter_map(|n| n.accesskit_node().bounding_box())
-            .find(|r| (r.x0..r.x1).contains(&f64::from(fader.center().x)) && (r.y1 - r.y0 - 15.0).abs() < 0.5 && r.y0 > f64::from(fader.min.y))
-            .expect("the volume readout");
-        assert!(f64::from(fader.max.y) <= readout.y0, "{track}'s fader {fader:?} runs into its readout at {}", readout.y0);
+        let readout = h.get_by_role_and_label(Role::Button, &format!("Type {track} volume")).rect();
+        assert!(fader.max.y <= readout.min.y, "{track}'s fader {fader:?} runs into its readout {readout:?}");
     }
 }
 

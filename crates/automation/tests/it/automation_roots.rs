@@ -124,6 +124,7 @@ fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)
         ("file.import_session_data", json!({"path": p("song.scraft")})),
         ("track.load_preset", json!({"path": p("bass.json"), "tracks": ["Bass"]})),
         ("session.templates", json!({"folder": s(dir)})),
+        ("mix.impulse_list", json!({"folder": s(dir)})),
     ]
 }
 
@@ -147,6 +148,7 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     ok(&mut srv, "mix.insert", json!({"track": "Pads", "slot": 0, "plugin": "ir_reverb"}));
     let with_reverb = inspect(&mut srv);
     refused(&mut srv, "mix.impulse_load", json!({"track": "Pads", "slot": 0, "path": s(f.outside.join("secret.wav"))}), "outside the read root");
+    refused(&mut srv, "mix.impulse_step", json!({"track": "Pads", "slot": 0, "folder": s(&f.outside)}), "outside the read root");
     assert_eq!(inspect(&mut srv), with_reverb);
     // The same commands work on files inside the root.
     ok(&mut srv, "file.import_audio", json!({"path": s(f.read.join("tone.wav"))}));
@@ -156,10 +158,11 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     ok(&mut srv, "track.load_preset", json!({"path": s(f.read.join("bass.json")), "tracks": ["Bass"]}));
     ok(&mut srv, "mix.sampler_load", json!({"track": "Pads", "path": s(f.read.join("tone.wav"))}));
     ok(&mut srv, "mix.impulse_load", json!({"track": "Pads", "slot": 0, "path": s(f.read.join("tone.wav"))}));
+    ok(&mut srv, "mix.impulse_step", json!({"track": "Pads", "slot": 0, "folder": s(&f.read)}));
     // A missing movie inside the root is an ordinary error, not a refusal.
     let (failed, text) = run(&mut srv, "file.import_video", json!({"path": s(f.read.join("movie.mp4"))}));
     assert!(failed && !text.contains("read root"), "{text}");
-    ok(&mut srv, "session.new", json!({"template": s(f.read.join("song.scraft"))}));
+    ok(&mut srv, "session.new", json!({"template": s(f.read.join("song.scraft")), "replace": true}));
     ok(&mut srv, "session.open", json!({"path": s(f.read.join("song.scraft"))}));
     // The typed tools take the same path through the same checks.
     let r = srv
@@ -313,6 +316,15 @@ fn every_writing_command_is_refused_outside_the_write_root_and_writes_nothing() 
     // A save puts the audio in `Audio Files/` beside it, inside the root as well.
     assert!(f.write.join("Audio Files").is_dir());
     assert_eq!(listing(&f.outside), outside_before, "outside is as it was");
+}
+
+/// A `..` detour into the write root needs no read access there.
+#[test]
+fn a_copy_is_saved_through_dot_dot_into_a_write_root_that_cannot_be_read() {
+    let f = fixture("copy-detour");
+    let mut srv = demo_server(Some(&f.read), Some(&f.write));
+    ok(&mut srv, "session.save_copy", json!({"path": format!("{}/../out/c.scraft", s(&f.read))}));
+    assert!(f.write.join("c.scraft").is_file());
 }
 
 #[test]
@@ -484,8 +496,8 @@ fn exports_refuse_hard_links_without_changing_either_name() {
 
     // Refusal is the safe alternative allowed by #1359: neither the outside inode nor its
     // in-root alias may be truncated, and no replacement or temporary file may be left behind.
-    refused(&mut srv, "file.export_midi", json!({"path": s(&midi)}), "hard-linked");
-    refused(&mut srv, "track.save_preset", json!({"path": s(&preset), "tracks": ["Kick"]}), "hard-linked");
+    refused(&mut srv, "file.export_midi", json!({"path": s(&midi), "replace": true}), "hard-linked");
+    refused(&mut srv, "track.save_preset", json!({"path": s(&preset), "tracks": ["Kick"], "replace": true}), "hard-linked");
     for path in [&midi, &preset, &f.outside.join("secret.mid"), &f.outside.join("secret.json")] {
         assert_eq!(std::fs::read(path).unwrap(), SECRET.as_bytes());
     }
@@ -589,4 +601,28 @@ fn without_roots_nothing_is_confined() {
     ok(&mut srv, "file.import_audio", json!({"path": s(f.outside.join("tone.wav"))}));
     ok(&mut srv, "file.bounce_mix", json!({"path": s(f.outside.join("free.wav")), "start": 0, "end": 4800}));
     assert!(f.outside.join("free.wav").is_file());
+}
+
+/// The first call after an autosave failed says so, whichever call it is.
+#[test]
+fn inspecting_reports_an_autosave_that_failed_since_the_last_call() {
+    let base = std::env::temp_dir().join(format!("sc-autosave-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let blocked = base.join("Autosave");
+    std::fs::write(&blocked, "").unwrap();
+    let mut e = Engine::default();
+    e.recovery.folder = Some(blocked);
+    e.recovery.keeper = soundcraft_engine::recovery::Keeper::Commands;
+    let mut h = Headless::new(e);
+    let call = |h: &mut Headless, m: &str, p: Value| soundcraft_automation::Backend::call(h, m, p).unwrap();
+    call(&mut h, "engine.execute", json!({"command": "track.new", "params": {}}));
+    // (written in the background)
+    let reported = (0..1000).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        call(&mut h, "session.inspect", json!({}))["autosave_error"].is_string()
+    });
+    assert!(reported);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&base);
 }

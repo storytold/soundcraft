@@ -32,7 +32,9 @@ English source name the menu draws through the catalog.
   translation keeps the same placeholders (a test enforces that).
 - `localization::error_text(message)` matches an engine error against the catalog's error templates
   and carries the embedded values over, so a low-level library error stays in English rather than
-  turning into a half-translated sentence.
+  turning into a half-translated sentence. Only a wrapped message (`{why}`, or another name in `MESSAGE_FIELDS`) is translated too and
+  only a fraction (`{ratio}`, `{secs}`) takes the language's decimal separator; names and paths stay
+  as written.
 - A catalog module exposes `pub(super) fn translate(source: &str) -> Option<&'static str>` and, if
   it translates engine errors, `pub(super) const ERROR_TEMPLATES`.
 
@@ -86,9 +88,10 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
 
   and keep [`ATTRIBUTION.md`](../ATTRIBUTION.md) in step; `cargo xtask assets` enforces that.
 - Every build embeds `assets/fonts/NotoSansJP-Regular.otf` (Noto Sans JP, OFL-1.1, the `SubsetOTF/JP`
-  build of the Noto CJK fonts) so Japanese draws the same everywhere. A Japanese interface puts it
-  ahead of the operating system's Han and Hangul faces, so Han glyphs take Japanese shapes; any
-  other interface appends it as the last fallback, where it supplies kana and nothing else.
+  build of the Noto CJK fonts) so Japanese draws everywhere. A Japanese interface puts a Japanese
+  face ahead of the Han and Hangul faces, so Han glyphs take Japanese shapes: the operating system's
+  own, or this one where the system has none (and always in the web build). Otherwise it is the last
+  CJK fallback, which supplies kana and what no earlier face has.
 - Han comes before the Hangul fallback for every interface language except Korean, so a Chinese
   interface and Chinese names draw Chinese shapes even where fontconfig would resolve the Korean
   face of Noto Sans CJK first.

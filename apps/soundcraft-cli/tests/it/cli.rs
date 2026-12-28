@@ -365,6 +365,29 @@ fn script_bounce_without_range_covers_the_session() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// One of `--start` and `--end` leaves the other at the session's own start or end, whatever edit selection the
+/// commands left.
+#[test]
+fn a_bounce_with_only_a_start_or_only_an_end_takes_the_rest_from_the_session() {
+    let base = tmpdir("bounce-one-end");
+    let commands = [
+        r#"track.new={"kind":"instrument","name":"Keys"}"#,
+        r#"midi.new_clip={"track":"Keys","start":0,"end":{"seconds":4}}"#,
+        r#"edit.select={"start":{"seconds":1},"end":{"seconds":2}}"#,
+    ];
+    for (flag, at, seconds, name) in [("--start", "3", 1.0, "start.wav"), ("--end", "3", 3.0, "end.wav")] {
+        let out = base.join(name);
+        let mut args = vec!["run"];
+        args.extend(commands.iter().flat_map(|c| ["--cmd", *c]));
+        args.extend(["--bounce", out.to_str().unwrap(), flag, at]);
+        let o = run(&args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let last: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();
+        assert_eq!(last["seconds"], seconds, "{flag} {at}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `commands --json` lists every command with the details `describe` prints for one (#744).
 #[test]
 fn commands_json_lists_what_describe_prints() {
@@ -415,4 +438,44 @@ fn mcp_roots_that_hold_the_settings_folder_keep_plugin_marks() {
     let set: Value = serde_json::from_str(text(&replies[1])).unwrap();
     assert_eq!(set["saved"], true, "{set}");
     assert!(std::fs::read_to_string(settings.join("plugins.json")).unwrap().contains("room_reverb"));
+}
+
+/// Unsaved work of a server that was killed is recovered by the next one, inside its own roots.
+#[test]
+fn the_work_of_a_killed_mcp_server_is_recovered_by_the_next_one() {
+    use std::io::{BufRead, BufReader};
+    let base = tmpdir("killed");
+    let work = base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work_s = work.to_str().unwrap();
+    let args = ["--automation-read-root", work_s, "--automation-write-root", work_s];
+    let mut child = bin().arg("mcp").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut replies = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |name: &str, arguments: Value| {
+        let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        writeln!(child.stdin.as_mut().unwrap(), "{call}").unwrap();
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    ask("execute", serde_json::json!({"command": "track.new", "params": {"name": "Vocal"}}));
+    // (the list waits for the autosave)
+    let listed = ask("execute", serde_json::json!({"command": "session.recovery.list", "params": {}}));
+    assert!(text(&listed).contains("\"autosaving\"") && !text(&listed).contains("autosave_error"), "{listed}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let (_, _, replies) = mcp_session(&args, &[("execute", serde_json::json!({"command": "session.recovery.list", "params": {}}))]);
+    let listed: Value = serde_json::from_str(text(&replies[0])).unwrap();
+    let dir = listed["found"][0]["dir"].as_str().unwrap();
+    assert!(Path::new(dir).starts_with(resolved(&work)), "{dir}");
+    let calls = [
+        ("execute", serde_json::json!({"command": "session.recovery.open", "params": {"dir": dir}})),
+        ("save_session", serde_json::json!({"path": work.join("saved.scraft")})),
+    ];
+    let (success, _, replies) = mcp_session(&args, &calls);
+    assert!(success && replies.iter().all(|r| r["result"]["isError"] == false), "{replies:?}");
+    assert!(std::fs::read_to_string(work.join("saved.scraft")).unwrap().contains("Vocal"));
+    assert!(!work.join("SoundCraft Autosave").exists(), "saved work leaves no folder behind");
+    let _ = std::fs::remove_dir_all(&base);
 }

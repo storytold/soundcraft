@@ -104,7 +104,12 @@ impl Headless {
 impl Backend for Headless {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let roots = self.roots.clone();
-        file_access::confine(roots.as_ref(), || self.answer(method, params))
+        file_access::confine(roots.as_ref(), || {
+            self.engine.recovery.check();
+            let answer = self.answer(method, params);
+            soundcraft_engine::recovery::keep_changes(&mut self.engine);
+            answer
+        })
     }
     fn has_ui(&self) -> bool {
         false
@@ -563,6 +568,9 @@ mod tests {
     fn headless_window_commands_say_they_need_the_window() {
         let mut h = Headless::new(Engine::default());
         let e = h.call("engine.execute", json!({"command": "window.plugin", "params": {"track": 1, "slot": 0}})).unwrap_err();
+        assert!(e.contains("needs the open SoundCraft window"), "{e}");
+        // Nothing plays or records here either, so Record doesn't answer as if it had.
+        let e = h.call("engine.execute", json!({"command": "transport.record"})).unwrap_err();
         assert!(e.contains("needs the open SoundCraft window"), "{e}");
         // A typo is not a window command: it stays an unknown command.
         let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();

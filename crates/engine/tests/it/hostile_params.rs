@@ -58,6 +58,7 @@ const KEYS: &[&str] = &[
     "pitch",
     "velocity",
     "flag",
+    "note",
     "step",
     "on",
 ];
