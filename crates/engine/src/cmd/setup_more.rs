@@ -1412,9 +1412,9 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
         e.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
-        assert!(e.execute("track.input", &json!({"track": "Vox", "input": "phones"})).is_err());
+        assert!(e.execute("track.input", &json!({"track": "Vox", "input": "phones", "create_bus": true})).is_err());
         assert!(e.session().busses.is_empty());
-        e.execute("track.input", &json!({"track": "Vox", "input": "Drums"})).unwrap();
+        e.execute("track.input", &json!({"track": "Vox", "input": "Drums", "create_bus": true})).unwrap();
         assert!(e.session().bus_by_name("Drums").is_some(), "any other name still makes a bus");
     }
 

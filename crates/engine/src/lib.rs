@@ -161,6 +161,8 @@ pub enum EngineError {
     Unsupported(String),
     #[error("internal error in `{0}`: {1}")]
     Internal(String, String),
+    #[error("{0}")]
+    MissingInput(io::MissingInput),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -788,6 +790,9 @@ pub struct Engine {
     preview: Option<io::PreviewSource>,
     /// Document revision at the last stopped Main Counter step that kept its Edit range.
     stopped_step_revision: Option<u64>,
+    /// How many inputs the audio interface has: new tracks take only those. The window sets it; `None` when not known
+    /// (the CLI, headless MCP, no device), and new tracks then take In 1 to In 8.
+    pub device_inputs: Option<usize>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
@@ -1082,6 +1087,7 @@ impl Engine {
             preview: None,
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
+            device_inputs: None,
             path: None,
             recovery: Default::default(),
             revision: 1,
