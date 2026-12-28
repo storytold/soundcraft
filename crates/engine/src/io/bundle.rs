@@ -360,7 +360,6 @@ mod bundle_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod provider_tests {
     use super::*;
     #[test]

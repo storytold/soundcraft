@@ -189,7 +189,6 @@ pub fn suggested_name(stem: &str, extension: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     #[test]
@@ -201,7 +200,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod provider_routing_tests {
     use super::*;
     use crate::file_providers::{Capture, Command};
