@@ -155,10 +155,9 @@ where
                     state.device_timing = Some(timing);
                     state.device_buffer_frames = frames;
                 }
-                let _ = frames;
                 state.chunk_offset = index * (chunk / frame);
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
+                guarded_block(&failed, &guard, s, |d| state.fill_part(d, channels, frames));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
                     *o = T::from_sample(*x);
                 }
