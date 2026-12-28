@@ -124,9 +124,14 @@ mod history {
         // Both the flat session and a checkpoint taken over by another
         // project can outlive the numbered versions that share their media.
         mirrored: BTreeSet<String>,
+        // Checkpoint digest and exact text hash of the last known flat document.
+        last_mirror: Option<(String, blake3::Hash)>,
+        last_submission: Option<String>,
         protected: BTreeSet<String>,
         // Previous checkpoints can outlive the writer's current buffer cache.
         stamps: BTreeMap<String, super::CopyStamp>,
+        // A locked WAV can outlive its final reference. Retry it on later writes.
+        pending_removals: BTreeSet<String>,
     }
 
     // The original three-field format is accepted only when the fourth file
@@ -200,11 +205,26 @@ mod history {
             media: BTreeSet<String>,
         ) -> Result<()> {
             let (origin, origin_len) = project;
-            let links = serde_json::to_string(&[anchor]).map_err(|err| EngineError::Io(err.to_string()))?;
-            let sum = digest(text, origin, plan, Some(origin_len), Some(&links));
-            if self.live.back().is_some_and(|version| version.digest == sum) {
+            let encode = |a: &Anchor| serde_json::to_string(&[a]).map_err(|err| EngineError::Io(err.to_string()));
+            let mut links = encode(anchor)?;
+            // A retry of identical work must not publish a second version
+            // just because the previous mirror has since caught up.
+            let submission = digest(text, origin, plan, Some(origin_len), Some(&links));
+            if self.last_submission.as_ref() == Some(&submission) {
                 return Ok(());
             }
+            // If the mirror fell behind, carry its identity in the next
+            // checksummed checkpoint before rotation can retire its source.
+            let sum = if let Some((version, hash)) = &self.last_mirror
+                && self.live.back().is_some_and(|latest| latest.digest != *version)
+            {
+                let mut anchor = anchor.clone();
+                anchor.previous_mirror = Some(hash.to_hex().to_string());
+                links = encode(&anchor)?;
+                digest(text, origin, plan, Some(origin_len), Some(&links))
+            } else {
+                submission.clone()
+            };
             self.next += 1;
             let staging = dir.join(format!(".pending-{}", self.next));
             let committed = dir.join(format!("version-{:016}", self.next));
@@ -267,6 +287,7 @@ mod history {
             }
             result?;
             let elapsed = self.started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs();
+            self.last_submission = Some(submission);
             self.live.push_back(Version { elapsed, dir: committed, digest: sum, media, remaining: None });
             Ok(())
         }
@@ -277,11 +298,19 @@ mod history {
             if let Err(err) = crate::io::replace_recovery_file(&path.with_extension("tmp"), &path, text.as_bytes()) {
                 // A failed post-rename flush can leave either session on disk.
                 // Protect both until a replacement is confirmed durable.
-                if !matches!(path.try_exists(), Ok(false)) && !matches!(crate::io::read_session_text(&path), Ok(found) if found != text) {
-                    self.mirrored.extend(version.media.iter().cloned());
+                if !matches!(path.try_exists(), Ok(false)) {
+                    match crate::io::read_session_text(&path) {
+                        Ok(found) if found == text => {
+                            self.last_mirror = Some((version.digest.clone(), blake3::hash(text.as_bytes())));
+                            self.mirrored.extend(version.media.iter().cloned());
+                        }
+                        Err(_) => self.mirrored.extend(version.media.iter().cloned()),
+                        _ => {}
+                    }
                 }
                 return Err(err);
             }
+            self.last_mirror = Some((version.digest.clone(), blake3::hash(text.as_bytes())));
             let old = std::mem::replace(&mut self.mirrored, version.media.clone());
             self.release(dir, old);
             Ok(())
@@ -292,14 +321,20 @@ mod history {
         }
 
         fn release(&mut self, dir: &Path, files: BTreeSet<String>) {
+            let audio = dir.join("Audio Files");
             for name in files {
-                if !self.mirrored.contains(&name) && !self.protected.contains(&name) && !self.live.iter().any(|v| v.media.contains(&name)) {
-                    let audio = dir.join("Audio Files");
-                    if let Some(stamp) = self.stamps.remove(&name)
-                        && fs::symlink_metadata(&audio).is_ok_and(|m| m.is_dir())
-                    {
-                        stamp.remove_if_unchanged(&audio.join(name));
-                    }
+                if self.mirrored.contains(&name) || self.protected.contains(&name) || self.live.iter().any(|v| v.media.contains(&name)) {
+                    continue;
+                }
+                let Some(stamp) = self.stamps.get(&name) else { continue };
+                let gone = match fs::symlink_metadata(&audio) {
+                    Ok(meta) => meta.is_dir() && stamp.remove_if_unchanged(&audio.join(&name)),
+                    Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                };
+                if gone {
+                    self.stamps.remove(&name);
+                } else {
+                    self.pending_removals.insert(name);
                 }
             }
         }
@@ -312,6 +347,8 @@ mod history {
         // An interrupted rotation can leave one extra published version.
         // Retry before allocating any more audio or publishing another one.
         pub(super) fn resume_rotation(&mut self, dir: &Path) -> Result<()> {
+            let pending = std::mem::take(&mut self.pending_removals);
+            self.release(dir, pending);
             if self.live.len() > KEEP {
                 self.finish(dir)?;
             }
@@ -355,6 +392,7 @@ mod history {
         origin: String,
         origin_len: Option<u64>,
         plan: Option<String>,
+        links: Option<String>,
         digest: String,
         legacy: bool,
     }
@@ -378,7 +416,7 @@ mod history {
         let links = if links.try_exists().ok()? { Some(read_small(&links)?) } else { None };
         let sum = digest(text, &origin, plan.as_deref().unwrap_or_default(), length.as_deref(), links.as_deref());
         let origin_len = length.as_deref().and_then(|s| s.parse().ok());
-        Some(Checkpoint { origin, origin_len, plan, digest: sum, legacy: length.is_none() })
+        Some(Checkpoint { origin, origin_len, plan, links, digest: sum, legacy: length.is_none() })
     }
 
     fn checked(path: &Path) -> Option<Checkpoint> {
@@ -620,6 +658,13 @@ mod history {
             let audio = self.dir.join("Audio Files");
             let check_audio = audio.try_exists().ok()?;
             let mut paths = BTreeSet::new();
+            let mut include = |text: &str| {
+                if check_audio {
+                    let copies = serde_json::from_str::<Copies>(text).ok()?;
+                    paths.extend(copies.sources.into_iter().filter(|s| s.unsaved && !crate::io::linked(s)).map(|s| PathBuf::from(s.path)));
+                }
+                Some(())
+            };
             // The flat session is replaced after publication, separately from
             // its metadata. It may still be any retained version, or absent.
             let mirror = self.dir.join(SESSION);
@@ -638,13 +683,16 @@ mod history {
                 if unmatched.as_ref() == Some(&text) {
                     unmatched = None;
                 }
-                if check_audio {
-                    let copies = serde_json::from_str::<Copies>(&text).ok()?;
-                    paths.extend(copies.sources.into_iter().filter(|s| s.unsaved && !crate::io::linked(s)).map(|s| PathBuf::from(s.path)));
-                }
+                include(&text)?;
             }
-            if unmatched.is_some() {
-                return None;
+            if let Some(text) = unmatched {
+                // A flat document can predate every surviving version. Only
+                // accept its exact bytes as witnessed by the newest checkpoint.
+                let current = checked(&self.location())?;
+                (Some(&current.digest) == self.digest.as_ref()).then_some(())?;
+                let [anchor]: [Anchor; 1] = serde_json::from_str(current.links.as_deref()?).ok()?;
+                (anchor.previous_mirror.as_deref()? == blake3::hash(text.as_bytes()).to_hex().as_str()).then_some(())?;
+                include(&text)?;
             }
             if check_audio {
                 for entry in fs::read_dir(audio).ok()? {
@@ -1206,6 +1254,8 @@ struct Anchor {
     len: u64,
     hash: u64,
     from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_mirror: Option<String>,
     /// The session file it was saved to, empty for none. Missing from anchors written before it
     /// was kept.
     #[serde(default)]
@@ -1247,7 +1297,7 @@ impl Stamp {
     }
 
     fn anchor(self, from: Option<String>, saved_to: &str) -> Anchor {
-        Anchor { len: self.len, hash: self.hash, from, saved_to: Some(saved_to.to_owned()) }
+        Anchor { len: self.len, hash: self.hash, from, previous_mirror: None, saved_to: Some(saved_to.to_owned()) }
     }
 }
 
@@ -1379,10 +1429,13 @@ impl CopyStamp {
     }
 
     /// Cleanup is allowed only while the file still matches the copy we wrote.
-    fn remove_if_unchanged(&self, path: &Path) {
-        if self.reads_same(path) {
-            let _ = std::fs::remove_file(path);
-        }
+    fn remove_if_unchanged(&self, path: &Path) -> bool {
+        let result = match std::fs::symlink_metadata(path) {
+            Ok(meta) if Self::from_metadata(&meta).as_ref() == Some(self) => std::fs::remove_file(path),
+            Ok(_) => return false,
+            Err(err) => Err(err),
+        };
+        result.is_ok() || result.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     }
 }
 
@@ -2417,6 +2470,7 @@ fn recover_with_reader(
             missing.push(unread.error);
         }
     }
+    e.protect_recovered_streams = true;
     // A drive can disappear after repair, before Stop places the take. Never
     // retire a history whose plan or missing media could still be recovered.
     if !missing.is_empty() || keep_plan.is_some() {
@@ -6101,6 +6155,85 @@ mod tests {
             assert!(writer.write(e.session(), None, None).is_err());
         }
         assert_eq!(std::fs::read_dir(writer.dir.join("Audio Files")).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_wave_can_be_retired_on_retry_or_close_but_a_replacement_stays() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        for action in ["retry", "close", "replace"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut e = Engine::default();
+            record(&mut e, 0.25);
+            writer.write(e.session(), None, None).unwrap();
+            let dir = writer.dir.clone();
+            let wav = std::fs::read_dir(dir.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+            let held = std::fs::File::options().read(true).share_mode(1 | 2).open(&wav).unwrap();
+            assert!(e.undo());
+            for n in 0..12 {
+                e.session_mut().name = format!("New edit {n}");
+                writer.write(e.session(), None, None).unwrap();
+            }
+            assert!(!dir.join("version-0000000000000001").exists() && wav.is_file());
+            drop(held);
+            if action == "replace" {
+                std::fs::write(&wav, b"other project").unwrap();
+            }
+            if action != "close" {
+                writer.write(e.session(), None, None).unwrap();
+                assert_eq!(wav.exists(), action == "replace");
+            }
+            writer.discard();
+            if action == "replace" {
+                assert_eq!(std::fs::read(wav).unwrap(), b"other project");
+            } else {
+                assert!(!dir.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_lagging_mirror_remains_verifiable_after_rotation_and_restart() {
+        for action in ["discard", "save", "replace"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Autosave");
+            let mut writer = Autosave::create(&root, "Song").unwrap();
+            let mut e = Engine::default();
+            record(&mut e, 0.25);
+            writer.write(e.session(), None, None).unwrap();
+            let flat = writer.dir.join(SESSION);
+            let blocker = flat.with_extension("tmp");
+            std::fs::create_dir(&blocker).unwrap();
+            assert!(e.undo());
+            record(&mut e, -0.5);
+            for n in 0..13 {
+                e.session_mut().name = format!("New edit {n}");
+                assert!(writer.write(e.session(), None, None).is_err());
+            }
+            assert!(!writer.dir.join("version-0000000000000001").exists());
+            drop(writer);
+            std::fs::remove_dir(blocker).unwrap();
+            let left = leftovers(&root).remove(0);
+            assert_eq!(left.name, "New edit 12");
+            if action == "replace" {
+                let other = Session { name: "Other project".into(), ..Session::default() }.to_json().unwrap();
+                std::fs::write(&flat, &other).unwrap();
+                assert!(discard(&left).is_err());
+                assert_eq!(std::fs::read_to_string(flat).unwrap(), other);
+                continue;
+            }
+            if action == "save" {
+                recover(&mut e, &left).unwrap();
+                let saved = dir.path().join("Saved.scraft");
+                crate::io::save_session(&mut e, saved.to_str().unwrap()).unwrap();
+                open_session(&mut e, &saved).unwrap();
+                assert_eq!(levels(&e), [-0.5]);
+            } else {
+                discard(&left).unwrap();
+            }
+            assert!(!left.dir.exists());
+        }
     }
 
     #[test]

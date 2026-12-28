@@ -1,10 +1,12 @@
 use super::{SoundApp, midi_editor};
+use crate::RecoveryRetention;
 
 impl SoundApp {
     /// The open document was replaced outside [`Self::run`] (Recover, a session the browser read
     /// as bytes). Screenshot requests admitted for the old document must never receive the new
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
+        self.recovery_retention = RecoveryRetention::Normal;
         self.audio_health_report = None;
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.pending_send_pre_fader.clear();
@@ -262,15 +264,20 @@ impl SoundApp {
         Err(message)
     }
 
-    /// Keep a recovered session's only copy across a switch. A scoped save
-    /// can mark the session clean before the new location is confirmed.
+    /// Discarding later edits does not confirm the destination of a scoped save.
+    /// Keep the existing checkpoint without writing the discarded edits to it.
+    fn keep_recovery_copy(&self) -> bool {
+        self.engine.needs_recovery_copy() && (self.recovery_retention == RecoveryRetention::PendingSave || !self.engine.is_dirty())
+    }
+
+    /// Keep a recovered session's only copy across a switch.
     pub(super) fn keep_recovered(&mut self) -> bool {
-        if self.recovered_by_command && self.has_unsaved_changes() {
+        if self.recovery_retention == RecoveryRetention::UnsavedCommand && self.has_unsaved_changes() {
             self.capture_plugin_states();
             self.write_autosave();
             return true;
         }
-        !self.engine.is_dirty() && self.engine.needs_recovery_copy()
+        self.keep_recovery_copy()
     }
 
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
@@ -302,7 +309,7 @@ impl SoundApp {
             self.stop_play_unasked();
         }
         self.settle_take_tail();
-        let asked_to_drop = self.quit_requested && !self.quit_keeps_work && !self.recovered_by_command;
+        let asked_to_drop = self.quit_requested && !self.quit_keeps_work && self.recovery_retention != RecoveryRetention::UnsavedCommand;
         let write = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !asked_to_drop));
         if write {
             self.editor_poll_due = true;
@@ -310,7 +317,7 @@ impl SoundApp {
             self.capture_plugin_states();
             self.write_autosave();
         }
-        self.release_autosave(write || (!self.engine.is_dirty() && self.engine.needs_recovery_copy()));
+        self.release_autosave(write || self.keep_recovery_copy());
         if let Some(w) = &self.autosaver {
             let _ = w.flush();
         }
@@ -399,6 +406,9 @@ impl SoundApp {
                 return Err(message);
             }
         }
+        // A failed recovery leaves the current document open. Saving it still
+        // needs the live writer to confirm the previous save's directories.
+        keep_current |= self.engine.needs_recovery_copy();
         if !keep_current {
             self.close_autosave();
         }
@@ -408,7 +418,9 @@ impl SoundApp {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
-                self.recovered_by_command = by_command;
+                if by_command {
+                    self.recovery_retention = RecoveryRetention::UnsavedCommand;
+                }
                 // One with a take on a drive that isn't connected, or with a plan that can't be read,
                 // is kept to be recovered again.
                 let autosaved = self.autosave_dir.clone().map(|root| self.autosave_to(&root, None));

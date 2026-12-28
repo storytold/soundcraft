@@ -37,8 +37,9 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     };
     // Every save must protect recovered streams, even when the caller
     // lacks permission to confirm publication and retire the checkpoint.
-    let recovery = e.recovered.is_some();
-    let may_retire = recovery && crate::file_access::current().is_none();
+    let protect_streams = e.protect_recovered_streams || e.recovered.is_some();
+    let scoped = crate::file_access::current().is_some();
+    let may_retire = e.recovered.is_some() && !scoped;
     separate_clashing_files(e, &file);
     let gone = gone_files(e, &file);
     let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
@@ -60,10 +61,10 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
         }
     }
     let overviews = Overviews::of_session(&p, e);
-    let (moved, stuck) = rebind_streams(&mut fresh, &p, &left_out.links, overviews.as_ref(), recovery);
+    let (moved, stuck) = rebind_streams(&mut fresh, &p, &left_out.links, overviews.as_ref(), protect_streams);
     // The old streams can still depend on the only good copies in the
     // recovery folder. Keep the document and its paths intact for a retry.
-    if recovery && !stuck.is_empty() {
+    if protect_streams && !stuck.is_empty() {
         retry(e);
         return Err(EngineError::Io(stuck.join("\n")));
     }
@@ -90,6 +91,9 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     e.path = Some(p.to_string_lossy().into_owned());
     if left_out.links.is_empty() {
         e.mark_clean();
+        if !scoped {
+            e.protect_recovered_streams = false;
+        }
         // Saving a recovered document as a copy also completes recovery. A
         // partial save, a background copy or a scoped agent must not retire it.
         if may_retire
@@ -324,7 +328,7 @@ fn rebind_streams(
     saved: &Path,
     left_out: &[(usize, Source)],
     overviews: Option<&Overviews>,
-    recovery: bool,
+    protect_streams: bool,
 ) -> (Moved, Vec<String>) {
     let (mut moved, mut stuck) = (Moved::new(), Vec::new());
     let rate = s.sample_rate.hz();
@@ -347,7 +351,7 @@ fn rebind_streams(
             Ok(audio) => {
                 // Even a truncated WAV may open. Do not trade a full recovery
                 // stream for a shorter file and retire the checkpoint.
-                if recovery
+                if protect_streams
                     && let Some(why) = cut_short(&src, &audio)
                     && cut_short(&src, &old).is_none()
                 {
@@ -950,6 +954,45 @@ mod save_tests {
         save_session(&mut e, retry.to_str().unwrap()).unwrap();
         assert!(leftovers(&root).is_empty());
         assert_eq!(levels_at(retry.to_str().unwrap()), [0.5]);
+    }
+
+    #[test]
+    fn saving_an_earlier_version_rejects_a_short_copy_and_keeps_the_whole_history() {
+        use crate::autosave::{Autosaver, leftovers, recover};
+        let scratch = Scratch::new("recover-earlier-short");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        for level in [0.5, 0.25] {
+            writer.write(with_take(level).session_arc(), None, None);
+            writer.flush().unwrap();
+        }
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        {
+            let _threshold = StreamThreshold::set(1_000);
+            assert!(recover(&mut e, &left.earlier()[0]).unwrap().is_empty());
+        }
+        let id = e.session().sources[0].id;
+        let original = Arc::clone(e.session().pool.get(id).unwrap());
+        assert!(soundcraft_mix::streamed(&original).is_some());
+        let dest = scratch.0.join("Broken/Song.scraft");
+        let audio_dir = scratch.0.join("Broken/Audio Files");
+        {
+            let _truncate = crate::io::AfterAudio::set(move || {
+                let file = std::fs::read_dir(&audio_dir).unwrap().next().unwrap().unwrap().path();
+                let len = std::fs::metadata(&file).unwrap().len();
+                std::fs::File::options().write(true).open(file).unwrap().set_len(len / 2).unwrap();
+            });
+            assert!(e.execute("session.save_as", &json!({"path": dest})).is_err());
+        }
+        assert!(e.is_dirty() && e.path.is_none());
+        assert!(Arc::ptr_eq(&original, e.session().pool.get(id).unwrap()));
+        drop(original);
+        let retry = scratch.0.join("Retry/Song.scraft");
+        e.execute("session.save_as", &json!({"path": retry})).unwrap();
+        assert_eq!(levels_at(retry.to_str().unwrap()), [0.5]);
+        assert_eq!(leftovers(&root), [left]);
     }
 
     #[test]

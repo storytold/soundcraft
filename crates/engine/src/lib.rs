@@ -799,6 +799,9 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    /// Protect recovered audio even when opening an earlier version or
+    /// keeping an incomplete recording plan rules out retiring the history.
+    pub(crate) protect_recovered_streams: bool,
     pub(crate) recovered: Option<autosave::Recovery>,
     /// What recording placed in the document since the session was opened, saved or not. Undo and
     /// Redo move it with the document.
@@ -1060,6 +1063,7 @@ impl Engine {
             defer_catalog: false,
             plugin_crashes: Vec::new(),
             saved: Arc::clone(&doc),
+            protect_recovered_streams: false,
             recovered: None,
             takes: Arc::default(),
             saved_takes: Arc::default(),
@@ -1394,6 +1398,7 @@ impl Engine {
     /// ([`folders::normalize_folder_order`]). Earlier versions could save linked edit and timeline
     /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
+        self.protect_recovered_streams = false;
         self.recovered = None;
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);

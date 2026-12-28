@@ -301,6 +301,73 @@ fn closing_the_session_or_quitting_drops_its_autosave() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn recovered_with_scoped_save(root: &Path, project: &Path, by_command: bool) -> SoundApp {
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let mut first = launch(root);
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    let mut app = launch(root);
+    let left = app.leftovers.remove(0);
+    if by_command {
+        app.engine.recovery.folder = Some(root.to_path_buf());
+        app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;
+        app.run("session.recovery.open", json!({"dir": left.dir})).unwrap();
+    } else {
+        app.recover(&left);
+    }
+    assert!(app.engine.needs_recovery_copy());
+    confine(Some(&AutomationRoots::local()), || app.run("session.save_as", json!({"path": project}))).unwrap();
+    assert!(!app.engine.is_dirty() && app.engine.needs_recovery_copy());
+    app
+}
+
+#[test]
+fn discarding_edits_after_a_scoped_save_keeps_only_the_existing_checkpoint() {
+    let _one = one_at_a_time();
+    for by_command in [false, true] {
+        for end in ["session.close", "app.quit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Autosave");
+            let mut app = recovered_with_scoped_save(&root, &dir.path().join("New/Song.scraft"), by_command);
+            app.run("track.new", json!({"name": "Discard me"})).unwrap();
+            assert!(app.engine.is_dirty());
+            app.run(end, json!({"replace": true})).unwrap();
+            app.close_autosave();
+            let mut restarted = launch(&root);
+            assert_eq!(restarted.leftovers.len(), 1, "{end}, by_command={by_command}");
+            let kept = restarted.leftovers.remove(0);
+            assert_eq!(kept.number(), 1, "discard must not write a new checkpoint");
+            restarted.recover(&kept);
+            assert!(restarted.engine.session().track_by_name("Vocal").is_some());
+            assert!(restarted.engine.session().track_by_name("Discard me").is_none());
+        }
+    }
+}
+
+#[test]
+fn a_failed_recovery_leaves_the_previous_scoped_save_ready_for_confirmation() {
+    let _one = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let mut app = recovered_with_scoped_save(&root, &dir.path().join("New/Song.scraft"), false);
+    let other = dir.path().join("Other");
+    let mut second = launch(&other);
+    second.run("track.new", json!({"name": "Drums"})).unwrap();
+    second.close_autosave();
+    let left = leftovers(&other).remove(0);
+    // The claim must succeed. Invalidate the selected document only after the scan.
+    let file = left.dir.join(format!("version-{:016}", left.number())).join("session.scraft");
+    std::fs::write(file, b"broken").unwrap();
+    app.recover(&left);
+    assert!(app.leftovers.contains(&left));
+    assert!(app.engine.session().track_by_name("Vocal").is_some());
+    assert!(leftovers(&root).is_empty(), "the original writer must still hold the checkpoint");
+    app.run("session.save", json!({})).unwrap();
+    assert!(!app.engine.needs_recovery_copy());
+    app.close_autosave();
+    assert!(leftovers(&root).is_empty());
+}
+
 /// A script isn't asked to save, so its quit leaves unsaved work for the next launch, however it is
 /// sent, unless it says to discard it. With nothing unsaved nothing is left behind.
 #[test]
