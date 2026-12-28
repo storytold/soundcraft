@@ -534,9 +534,9 @@ impl SoundApp {
             return;
         }
         if self.engine.transport.recording {
-            // Punching out ends the take; while playing, the transport keeps running, like
-            // QuickPunch. `finish_recording` places the take (once a punch's tail is in) without
-            // touching playback.
+            // Punching out ends the take; while playing, the transport keeps running.
+            // `finish_recording` places the take (once a punch's tail is in) without touching
+            // playback.
             if self.is_playing() {
                 let midi_pass = self.end_capture();
                 self.finish_recording(midi_pass);
