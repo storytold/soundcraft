@@ -151,7 +151,9 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
         let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Sample…")));
-        let load = if can_pick { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
+        let native = app.native_plugins.has(ui.ctx().viewport_id());
+        let load =
+            if can_pick || native { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
         if load.clicked()
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("mix.sampler_load", craft_audio::DECODE_EXTENSIONS)
@@ -202,7 +204,10 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let Some(audio) = audio else {
         // An empty strip has no marker: forget one grabbed before the sample went away.
         ui.ctx().data_mut(|d| d.remove::<Option<String>>(grab_id));
-        p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an audio file here"), regular(12.0), t.text_dim);
+        // A native window takes no drop (its Load button opens a file), so it does not offer one.
+        if !app.native_plugins.has(ui.ctx().viewport_id()) {
+            p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an audio file here"), regular(12.0), t.text_dim);
+        }
         return;
     };
     let frames = audio.frames().max(1);

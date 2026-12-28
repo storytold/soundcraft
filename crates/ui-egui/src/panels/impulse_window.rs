@@ -139,7 +139,10 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
     p.rect_filled(r, 4.0, t.playlist_bg);
     p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
     let Some(audio) = ins.sample.and_then(|id| app.engine.session().pool.get(id)) else {
-        p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an impulse response here"), regular(12.0), t.text_dim);
+        // A native window takes no drop (its Load button opens a file), so it does not offer one.
+        if !app.native_plugins.has(ui.ctx().viewport_id()) {
+            p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an impulse response here"), regular(12.0), t.text_dim);
+        }
         return;
     };
     let played = (f64::from(audio.buffer.sample_rate) * f64::from(soundcraft_dsp::plugins::convolution::MAX_IMPULSE_SECONDS)) as usize;

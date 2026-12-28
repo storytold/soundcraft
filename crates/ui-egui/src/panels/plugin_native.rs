@@ -74,13 +74,19 @@ impl NativeWindows {
 
     /// The window of `at`: its own, the one that showed `replaced`, or a new one near `main`, the main window's corner.
     fn window(&mut self, at: Slot, replaced: Option<Slot>, main: Option<Pos2>) -> usize {
-        if let Some(i) = self.open.iter().position(|w| w.at == at) {
-            return i;
-        }
-        if let Some(i) = replaced.and_then(|old| self.open.iter().position(|w| w.at == old)) {
-            if let Some(w) = self.open.get_mut(i) {
-                w.at = at;
+        // The window that showed `replaced` goes first: a kept window of `at` closed in the same pass has left its
+        // record behind, which must not take the reusable window's place.
+        let swapped = replaced.filter(|old| *old != at).and_then(|old| self.open.iter().find(|w| w.at == old).map(|w| w.id));
+        if let Some(id) = swapped {
+            self.open.retain(|w| w.at != at);
+            if let Some(i) = self.open.iter().position(|w| w.id == id) {
+                if let Some(w) = self.open.get_mut(i) {
+                    w.at = at;
+                }
+                return i;
             }
+        }
+        if let Some(i) = self.open.iter().position(|w| w.at == at) {
             return i;
         }
         let seen = self.places.iter().find(|(slot, _)| *slot == at).map(|(_, place)| *place);
@@ -131,9 +137,12 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     let Some((id, start, was_busy, dialog_before)) = app.native_plugins.open.get(index).map(|w| (w.id, w.start, w.busy, w.dialog)) else {
         return true;
     };
-    // Over the main window while SoundCraft is in use, and out of the way of other programs.
+    // A modal dialog in the main window holds back the shortcuts and the controls here too, as in the separate Mix window.
+    let held = app.ui.show_search || crate::framework::modal_open(ctx);
+    // Over the main window while SoundCraft is in use, and out of the way of other programs, and of a dialog in the
+    // main window, which the user must answer.
     let in_use = ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)));
-    let level = if in_use { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+    let level = if in_use && !held && !crate::mix_window::dialog_in_main(app) { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
     let mut builder = crate::os_window::builder()
         .with_title(title)
         .with_inner_size(size + Vec2::splat(2.0 * MARGIN))
@@ -142,8 +151,6 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     if let Some(start) = start {
         builder = builder.with_position(start);
     }
-    // A modal dialog in the main window holds back the shortcuts here too, as in the separate Mix window.
-    let held = app.ui.show_search || crate::framework::modal_open(ctx);
     ctx.show_viewport_immediate(id, builder, |ui, _| {
         ui.set_style(ui.ctx().global_style());
         let ctx = ui.ctx().clone();
@@ -173,12 +180,13 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
         let escape = !was_busy && !covered && crate::framework::escape_pressed(&ctx);
         egui::Frame::NONE.fill(ui.visuals().window_fill).inner_margin(MARGIN).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            contents(app, ui, view, popups);
+            // The modal's layer is the main window's: it does not reach the controls here, which would still edit the session.
+            ui.add_enabled_ui(!held, |ui| contents(app, ui, view, popups));
         });
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
         let dialog_now = crate::mix_window::dialog_in_main(app);
         if !dialog && dialog_now {
-            crate::mix_window::bring_forward_after(app, crate::MainWindow::Edit, keys);
+            crate::mix_window::bring_forward_after(app, crate::MainWindow::Edit, keys, true);
         }
         if !app.ui.mix_separate {
             crate::mix_window::come_forward(app, &ctx);
@@ -227,6 +235,21 @@ mod tests {
         for (i, a) in starts.iter().enumerate() {
             assert!(starts.iter().skip(i + 1).all(|b| a.distance(*b) > 1.0), "{starts:?}");
         }
+    }
+
+    /// The reusable window keeps its own window when it swaps to a slot whose kept window closed in the same pass.
+    #[test]
+    fn a_swap_to_a_slot_whose_kept_window_just_closed_keeps_the_reusable_window() {
+        let mut windows = NativeWindows::default();
+        let (reusable, kept) = ((TrackId(1), 0), (TrackId(1), 1));
+        let main = Some(pos2(100.0, 100.0));
+        let first = windows.window(reusable, None, main);
+        windows.window(kept, None, main);
+        let id = windows.open[first].id;
+        windows.keep(&[kept], Some((kept, reusable)));
+        let shown = windows.window(kept, Some(reusable), main);
+        assert_eq!(windows.open.len(), 1);
+        assert_eq!((windows.open[shown].id, windows.open[shown].at), (id, kept));
     }
 
     /// The window about to show another slot stays only as long as that slot has a window to show.

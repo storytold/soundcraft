@@ -102,7 +102,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
         let dialog_now = dialog_in_main(app);
         if !dialog && dialog_now {
-            bring_forward(app, crate::MainWindow::Edit);
+            let keys = app.docking_context.as_ref().map_or_else(Vec::new, keys_pressed);
+            bring_forward_after(app, crate::MainWindow::Edit, keys, true);
         }
         ui.data_mut(|d| d.insert_temp(seen, dialog_now));
         come_forward(app, ui.ctx());
@@ -156,6 +157,8 @@ pub(crate) struct Forward {
     /// The keys pressed in the pass that asked, and the window they were pressed in.
     keys: Vec<egui::Key>,
     pressed_in: egui::ViewportId,
+    /// Asked for because a dialog opened in the main window: it comes only while a dialog is up.
+    for_dialog: bool,
 }
 
 /// Brings the Edit or the Mix window to the front, when Mix has a window of its own, or the main window from a native
@@ -163,7 +166,7 @@ pub(crate) struct Forward {
 /// window in front, which takes the first for a new press, so a held Mix/Edit key would switch back and forth.
 pub(crate) fn bring_forward(app: &mut SoundApp, window: crate::MainWindow) {
     let keys = app.docking_context.as_ref().map_or_else(Vec::new, keys_pressed);
-    bring_forward_after(app, window, keys);
+    bring_forward_after(app, window, keys, false);
 }
 
 /// The keys pressed in this pass that nothing has taken yet.
@@ -175,17 +178,23 @@ pub(crate) fn keys_pressed(ctx: &egui::Context) -> Vec<egui::Key> {
     ctx.input(|i| i.events.iter().filter_map(pressed).collect())
 }
 
-/// [`bring_forward`] once `keys`, pressed in this pass's window, are up.
-pub(crate) fn bring_forward_after(app: &mut SoundApp, window: crate::MainWindow, keys: Vec<egui::Key>) {
+/// [`bring_forward`] once `keys`, pressed in this pass's window, are up. With `for_dialog`, the window is brought
+/// forward for a dialog that just opened in the main window, and only while one is up: one closed in between (by a
+/// command, with the key still down) leaves the keyboard where it is.
+pub(crate) fn bring_forward_after(app: &mut SoundApp, window: crate::MainWindow, keys: Vec<egui::Key>, for_dialog: bool) {
     let pressed_in = app.docking_context.as_ref().map_or(egui::ViewportId::ROOT, egui::Context::viewport_id);
     let others = app.ui.mix_separate || app.native_plugins.has(pressed_in);
-    app.forward = others.then_some(Forward { window, keys, pressed_in });
+    app.forward = others.then_some(Forward { window, keys, pressed_in, for_dialog });
 }
 
 /// Gives the keyboard to the window [`bring_forward`] asked for, unless its key is still down. Called in the Mix
 /// window's pass, or without one in a native plugin window's. Who leaves the window with the key down, for another
 /// program say, stays where they went.
 pub(crate) fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.forward.as_ref().is_some_and(|next| next.for_dialog) && !dialog_in_main(app) {
+        app.forward = None;
+        return;
+    }
     let key_up = |next: &mut Forward| !ctx.input_for(next.pressed_in, |i| next.keys.iter().any(|key| i.key_down(*key)));
     let Some(next) = app.forward.take_if(key_up) else { return };
     if !next.keys.is_empty() && ctx.input_for(next.pressed_in, |i| i.viewport().focused) == Some(false) {

@@ -20,6 +20,9 @@ thread_local! {
     static MOVED: Cell<Option<Pos2>> = const { Cell::new(None) };
     /// Whether the main window was given the keyboard.
     static MAIN_FOCUSED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the main window shows an egui modal, and the level the last native window asked for.
+    static MODAL: Cell<bool> = const { Cell::new(false) };
+    static LEVEL: Cell<Option<egui::WindowLevel>> = const { Cell::new(None) };
 }
 
 fn input(window: ViewportId, front: bool, events: Vec<Event>, close: bool) -> RawInput {
@@ -59,6 +62,7 @@ impl Windows {
             }
             // As from a window system, every window's input lists the others.
             raw.viewports.insert(ViewportId::ROOT, ViewportInfo { focused: Some(false), ..Default::default() });
+            LEVEL.set(viewport.builder.window_level);
             let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
             output.textures_delta.clear();
             see_main_focus(&output);
@@ -99,6 +103,9 @@ impl Windows {
             }
             let app = &mut self.app;
             let mut output = self.ctx.run_ui(raw, |ui| {
+                if MODAL.get() {
+                    egui::Modal::new(egui::Id::unique("test_modal")).show(ui.ctx(), |ui| ui.label("Waiting for an answer"));
+                }
                 app.logic(ui.ctx());
                 app.ui(ui);
             });
@@ -288,6 +295,65 @@ fn escape_leaves_a_native_plugin_window_open_under_a_dialog() {
     w.frames(2);
     w.press(Key::Escape);
     assert!(w.app.ui.plugin_windows.is_empty());
+}
+
+/// A modal in the main window holds back the controls of a native plugin window, whose own layers it does not reach.
+#[test]
+fn a_modal_in_the_main_window_holds_back_a_native_plugin_windows_controls() {
+    let mut w = Windows::new();
+    w.open(4);
+    let bypassed = |w: &Windows| w.app.engine.session().track(w.track).and_then(|t| t.mixer.inserts[4].as_ref()).is_some_and(|i| i.bypass);
+    let click = |w: &mut Windows| {
+        let at = NODES.with_borrow(|nodes| nodes.iter().find(|(role, name, _)| *role == Role::Button && name == "Bypass").map(|(.., r)| r.center()));
+        let at = at.expect("a Bypass button");
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            EVENTS.set(events);
+            w.frames(2);
+        }
+    };
+    MODAL.set(true);
+    w.frames(3);
+    click(&mut w);
+    assert!(!bypassed(&w), "held under the modal");
+    MODAL.set(false);
+    w.frames(3);
+    click(&mut w);
+    assert!(bypassed(&w), "and free again without it");
+}
+
+/// A native plugin window stays over the main window while SoundCraft is in use, but not over a dialog to be answered there.
+#[test]
+fn a_native_plugin_window_leaves_a_dialog_in_the_main_window_uncovered() {
+    let mut w = Windows::new();
+    w.open(4);
+    assert_eq!(LEVEL.get(), Some(egui::WindowLevel::AlwaysOnTop));
+    w.app.ui.show_preferences = true;
+    w.frames(2);
+    assert_eq!(LEVEL.get(), Some(egui::WindowLevel::Normal));
+    w.app.ui.show_preferences = false;
+    w.frames(2);
+    assert_eq!(LEVEL.get(), Some(egui::WindowLevel::AlwaysOnTop));
+}
+
+/// The main window gets the keyboard for a dialog only while the dialog is up: Search closed with the key still down leaves it.
+#[test]
+fn search_closed_before_its_key_is_up_leaves_the_keyboard_in_the_plugin_window() {
+    let mut w = Windows::new();
+    w.open(4);
+    MAIN_FOCUSED.set(false);
+    let mac = cfg!(target_os = "macos");
+    let modifiers = Modifiers { ctrl: !mac, mac_cmd: mac, command: true, ..Modifiers::NONE };
+    let key = |pressed| vec![Event::Key { key: Key::S, physical_key: None, pressed, repeat: false, modifiers }];
+    w.app.run("ui.shortcut", json!({"command": "window.search", "shortcut": "Cmd+S"})).unwrap();
+    EVENTS.set(key(true));
+    w.frames(2);
+    assert!(w.app.ui.show_search);
+    w.app.run("window.search", json!({"value": false})).unwrap();
+    w.frames(2);
+    EVENTS.set(key(false));
+    w.frames(2);
+    assert!(!MAIN_FOCUSED.get());
 }
 
 /// Where no native windows are possible the setting can't be turned on, but it can be turned off.
