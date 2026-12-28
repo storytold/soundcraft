@@ -325,6 +325,17 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
+    /// Start playing at `pos` from a stopped transport without a [`MixEngine::reset`], so that
+    /// what is played live goes on sounding: the next block is no seek, and it strikes the clips'
+    /// notes already sounding there and starts faders at their level. Does not allocate.
+    pub fn start_at(&mut self, pos: Samples) {
+        self.last_end = pos;
+        for s in self.strips.values_mut() {
+            s.chase = true;
+            s.fader_db = None;
+        }
+    }
+
     /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
     /// compensation of the tracks that were hearing it, so monitoring that starts again does not
     /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.

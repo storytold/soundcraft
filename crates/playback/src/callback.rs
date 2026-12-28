@@ -346,10 +346,15 @@ impl AudioState {
                         self.midi_reach = Samples::MIN;
                     }
                     self.midi_stopped = None;
-                    // The pass has begun here: its start is no longer waited for.
+                    // While the transport runs, the pass has begun here (a punch-in). From stop
+                    // it begins with the command that starts the transport, which may be read by a
+                    // later callback: until then it stays pending, so that Wait for Note goes on
+                    // holding what arrives. A pass that is ended is not pending either.
                     if r && let Some(feed) = &self.midi {
                         self.midi_started = self.playing && feed.begin_pending();
-                        feed.pass_begun();
+                    }
+                    if !r || self.playing {
+                        self.pass_start_read();
                     }
                     // The UI thread waits for this pass before it builds the clips. It is told
                     // once the callback has also taken what arrived since it last looked at the
@@ -406,7 +411,9 @@ impl AudioState {
                     self.playing = true;
                     self.pending_len = 0;
                     self.read = 0.0;
-                    self.mix.reset();
+                    // Not a reset: the key that starts the pass is played live and still down.
+                    self.mix.start_at(self.pos);
+                    self.pass_start_read();
                     self.write_held(from, at);
                 }
                 Cmd::Play { from, end, looped } => {
@@ -423,8 +430,11 @@ impl AudioState {
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
+                    self.pass_start_read();
                 }
                 Cmd::Stop => {
+                    // A pass that has not started never will.
+                    self.pass_start_read();
                     self.midi_held.clear();
                     self.midi_held_lost = None;
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
@@ -457,6 +467,13 @@ impl AudioState {
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
+    }
+
+    /// The pass last begun on the MIDI feed, if any, no longer waits for its start.
+    fn pass_start_read(&self) {
+        if let Some(feed) = &self.midi {
+            feed.pass_begun();
+        }
     }
 
     /// Session frames (at normal speed) from `since` to `now`, both on the feed's clock.

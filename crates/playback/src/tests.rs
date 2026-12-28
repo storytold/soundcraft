@@ -2323,6 +2323,55 @@ fn wait_for_note_puts_the_first_event_at_the_start_and_keeps_what_follows_in_its
     assert!(got[3].2 > got[2].2, "and on from there: {got:?}");
 }
 
+/// The UI starts a pass with two commands, and a callback may run between them: what is played
+/// there is in the take, the release of the key that started the pass too.
+#[test]
+fn wait_for_note_keeps_what_is_played_between_the_two_commands_that_start_the_pass() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    st.fill(&mut out, 2); // the audio thread has the feed
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let at = feed.waited_event().unwrap();
+    feed.set_clock(21_000);
+    feed.begin_pass_at(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    feed.set_clock(22_000);
+    feed.receive(0, &[0x90, 64, 100]);
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 60), (0x90, 64), (0x80, 60)]);
+}
+
+/// The key that starts the pass is played live like any other: it sounds until it is let go.
+#[test]
+fn the_key_that_starts_the_pass_keeps_sounding() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2); // the audio thread has the feed
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "waiting, the key is heard");
+    let at = feed.waited_event().unwrap();
+    feed.begin_pass_at(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    assert!(heard(&mut st, 60), "still down, still heard");
+}
+
 /// With an output latency, the first live events after a pass that a note started land after
 /// what was held for it, also when the callback that reads them runs late. The playhead starts
 /// the output latency further on, so what the player hears lines up with the note, and the live

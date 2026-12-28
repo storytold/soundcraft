@@ -1,14 +1,16 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. A take in progress is stopped first, so it counts as a change.
+/// open instead. A take in progress is stopped first, so it counts as a change. Record Ready
+/// ends too: a note played while the question is open would otherwise start a take (Wait for
+/// Note) that the answer then throws away.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
     }
-    if app.engine.transport.recording {
+    if app.engine.transport.recording || app.record_ready() {
         app.stop_play();
     }
     if !app.engine.is_dirty() {

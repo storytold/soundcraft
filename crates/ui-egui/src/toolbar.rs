@@ -768,8 +768,13 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         mono(11.0),
         t.counter_text,
     );
-    wait_for_note_key(app, ui, Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 25.0), vec2(26.0, 14.0)));
-    ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 32.0), Align2::RIGHT_CENTER, crate::localization::text("Meter"), regular(11.0), t.counter_label);
+    let wait_key = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 25.0), vec2(26.0, 14.0));
+    wait_for_note_key(app, ui, wait_key);
+    // A longer translation of "Meter" moves right rather than lie over the key.
+    let label = ui.painter().layout_no_wrap(crate::localization::text("Meter").to_string(), regular(11.0), t.counter_label);
+    let right = (r.min.x + 70.0).max(wait_key.max.x + 4.0 + label.size().x);
+    let at = Align2::RIGHT_CENTER.anchor_size(pos2(right, r.min.y + 32.0), label.size());
+    ui.painter().galley(at.min, label, t.counter_label);
     ui.painter().text(pos2(r.max.x - 8.0, r.min.y + 32.0), Align2::RIGHT_CENTER, meter, mono(11.0), t.counter_text);
     ui.painter().text(pos2(r.min.x + 70.0, r.min.y + 48.0), Align2::RIGHT_CENTER, crate::localization::text("Tempo"), regular(11.0), t.counter_label);
     icons::draw(ui.painter(), Rect::from_center_size(pos2(r.min.x + 82.0, r.min.y + 48.0), vec2(13.0, 13.0)), "note", t.counter_text);

@@ -83,6 +83,7 @@ Play: Play still starts the pass at once.
 - What starts it: a note, a controller, pitch bend, aftertouch or a program change from a
   device and channel that a record-enabled MIDI or instrument track listens to, of a kind the
   MIDI Input Filter records. A key release (left over from before Record) does not start it.
+- A key or chord that starts the pass goes on sounding until you let it go.
 - The pre-roll is not played: the pass starts with the note. A loop pass waits for its first
   round only.
 - Audio tracks recorded in the same pass keep their timing with the note: their takes start
@@ -90,11 +91,14 @@ Play: Play still starts the pass at once.
   where it was played in the loop, and the first round opens with that moment as silence;
   nothing from before the note is kept.
 - It cannot be on with Count Off: switching one on switches the other off.
-- Stop or Record again cancels the wait; nothing is recorded.
+- Stop or Record again cancels the wait; nothing is recorded. Starting a new session, opening,
+  closing or reverting one, or quitting ends Record Ready too, before any question about unsaved
+  changes.
 - With only audio tracks record-enabled there is nothing to wait for: Record arms as usual and
   the status line says so. With no connected device that a record-enabled track listens to,
   Record says so instead of waiting, and a wait whose device is unplugged is cancelled with a
-  message.
+  message. The same goes for a MIDI Input Filter that leaves no kind of message to wait for:
+  Record says to change the filter, and a wait is cancelled when the filter is changed to that.
 - With **Setup › Preferences › MIDI › Use F11 for Wait for Note** on, F11 switches it (on a
   Mac, free F11 from Show Desktop in System Settings first). Scripts use
   `options.wait_for_note`; while waiting, `transport.status` reports `waiting_for_note` and the start point as its `position`.

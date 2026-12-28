@@ -22,6 +22,16 @@ const WAITING: &str = "Wait for Note: recording starts with the first MIDI event
 pub(super) const AUDIO_ONLY: &str =
     "Record Ready: Wait for Note waits only for MIDI, and no MIDI or instrument track is record-enabled. Press Play or Space to record.";
 
+/// Why no MIDI event could start the pass.
+#[derive(Debug, Clone, Copy)]
+enum NoNoteInput {
+    /// No open port is one a record-enabled track listens to.
+    Device,
+    /// There is such a port, and the MIDI Input Filter keeps out every kind of message that could
+    /// start the pass.
+    Filtered,
+}
+
 impl SoundApp {
     /// Whether Wait for Note is on (`options.wait_for_note`, saved with the session).
     pub fn wait_for_note(&self) -> bool {
@@ -80,32 +90,46 @@ impl SoundApp {
             }
             return;
         }
-        let inputs = feed.as_ref().map(|f| (self.note_inputs(f), f));
-        let Some((Some((ports, kinds)), feed)) = inputs else {
-            self.note_wait = false;
-            self.engine.transport.waiting_for_note = false;
-            self.leave_record_ready();
-            if let Some(feed) = &feed {
-                feed.stop_waiting();
+        let inputs = match &feed {
+            Some(f) => self.note_inputs(f).map(|found| (found, f)),
+            None => Err(NoNoteInput::Device),
+        };
+        let ((ports, kinds), feed) = match inputs {
+            Ok(found) => found,
+            Err(why) => {
+                self.note_wait = false;
+                self.engine.transport.waiting_for_note = false;
+                self.leave_record_ready();
+                if let Some(feed) = &feed {
+                    feed.stop_waiting();
+                }
+                self.ui.status = match (why, was) {
+                    (NoNoteInput::Device, true) => crate::localization::text(
+                        "Wait for Note cancelled: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them).",
+                    ),
+                    (NoNoteInput::Device, false) => crate::localization::text(
+                        "Cannot wait for a note: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them).",
+                    ),
+                    (NoNoteInput::Filtered, true) => crate::localization::text(
+                        "Wait for Note cancelled: the session's MIDI Input Filter leaves nothing to wait for (Setup > MIDI > MIDI Input Filter).",
+                    ),
+                    (NoNoteInput::Filtered, false) => crate::localization::text(
+                        "Cannot wait for a note: the session's MIDI Input Filter leaves nothing to wait for (Setup > MIDI > MIDI Input Filter).",
+                    ),
+                }
+                .into();
+                return;
             }
-            self.ui.status = if was {
-                crate::localization::text(
-                    "Wait for Note cancelled: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them).",
-                )
-            } else {
-                crate::localization::text(
-                    "Cannot wait for a note: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them).",
-                )
-            }
-            .into();
-            return;
         };
         feed.wait_for_event(ports, kinds);
         // The transport stands where the pass will start, and says so (`transport.status`): the
         // insertion point or the start of the selection, without a pre-roll. A selection
         // made without locating leaves the transport's own position elsewhere until then.
         self.engine.transport.position = self.engine.session().edit.selection.start;
-        if !was {
+        // Record Ready's own message while waiting: a Stop and a new Record Ready handled in one
+        // frame wrote it over the waiting one.
+        let ready = [super::playback::RECORD_READY, AUDIO_ONLY].iter().any(|m| self.ui.status == crate::localization::text(m));
+        if !was || ready {
             self.ui.status = crate::localization::text(WAITING).into();
         }
         match feed.waited_event() {
@@ -130,11 +154,11 @@ impl SoundApp {
 
     /// The inputs whose events start the pass: for each channel, the open ports
     /// ([`soundcraft_mix::midi_port_bit`]) a record-enabled MIDI or instrument track takes it from,
-    /// and the kinds of message the MIDI Input Filter lets into the take. `None` when no open
-    /// port is one of them.
-    fn note_inputs(&self, feed: &MidiFeed) -> Option<([u64; 16], u32)> {
-        let open: Vec<(String, u8)> =
-            self.midi_inputs.as_ref()?.ports().iter().filter(|p| p.open).map(|p| (p.name.clone(), feed.ports().assign(&p.name))).collect();
+    /// and the kinds of message the MIDI Input Filter lets into the take. An error says which of
+    /// the two is empty; with no port, the filter is not asked.
+    fn note_inputs(&self, feed: &MidiFeed) -> Result<([u64; 16], u32), NoNoteInput> {
+        let inputs = self.midi_inputs.as_ref().ok_or(NoNoteInput::Device)?;
+        let open: Vec<(String, u8)> = inputs.ports().iter().filter(|p| p.open).map(|p| (p.name.clone(), feed.ports().assign(&p.name))).collect();
         let mut ports = [0u64; 16];
         for (_, route) in soundcraft_engine::io::midi_record_inputs(&self.engine) {
             let input = MidiInput::of(&route);
@@ -146,9 +170,15 @@ impl SoundApp {
                 }
             }
         }
+        if ports.iter().all(|p| *p == 0) {
+            return Err(NoNoteInput::Device);
+        }
         let s = self.engine.session();
         let kinds = (0x9u8..=0xE).filter(|k| !soundcraft_engine::io::midi_filtered(s, k << 4)).fold(0u32, |m, k| m | 1 << (k & 7));
-        (kinds != 0 && ports.iter().any(|p| *p != 0)).then_some((ports, kinds))
+        if kinds == 0 {
+            return Err(NoNoteInput::Filtered);
+        }
+        Ok((ports, kinds))
     }
 
     /// The event that arrived at `at` starts the pass, as Play would. The pre-roll is skipped:

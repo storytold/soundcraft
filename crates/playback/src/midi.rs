@@ -496,7 +496,9 @@ impl MidiFeed {
         self.begin_pending.load(Ordering::Acquire)
     }
 
-    /// Audio thread: the command that starts the pass was read.
+    /// Audio thread: the pass no longer waits to be started. The command that starts it was read
+    /// (from stop the one that starts the transport, while it runs the one that records), or one
+    /// that ends it or stops the transport.
     pub(crate) fn pass_begun(&self) {
         self.begin_pending.store(false, Ordering::Release);
     }

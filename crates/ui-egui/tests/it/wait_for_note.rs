@@ -251,6 +251,44 @@ fn no_device_to_wait_for_says_so_and_a_device_unplugged_while_waiting_cancels_th
 }
 
 #[test]
+fn a_filter_that_leaves_nothing_to_wait_for_is_reported_as_the_filter_not_the_device() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    let all = json!(["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "cc"]);
+    h.state_mut().run("setup.midi_input_filter", json!({"filter": all})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (false, false, false));
+    let status = h.state().ui.status.clone();
+    assert!(status.starts_with("Cannot wait for a note") && status.contains("MIDI Input Filter"), "{status}");
+    // Filtered out while already waiting.
+    h.state_mut().run("setup.midi_input_filter", json!({"allow": all})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (true, true, false));
+    h.state_mut().run("setup.midi_input_filter", json!({"filter": all})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (false, false, false));
+    let status = h.state().ui.status.clone();
+    assert!(status.starts_with("Wait for Note cancelled") && status.contains("MIDI Input Filter"), "{status}");
+}
+
+/// The question about unsaved changes ends the wait: a key touched while it is open starts no
+/// take, which the answer would throw away.
+#[test]
+fn asking_to_save_ends_the_wait_so_that_a_note_records_nothing() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (true, true, false));
+    assert!(soundcraft_ui_egui::dialogs::ask_to_save(h.state_mut(), "session.new", &json!({})), "there are unsaved changes");
+    h.run_steps(2);
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert_eq!(state(&mut h), (false, false, false), "{}", h.state().ui.status);
+}
+
+#[test]
 fn f11_switches_wait_for_note_only_when_the_preference_is_on() {
     let (mut h, _) = armed();
     key(&mut h, Key::F11);
@@ -303,6 +341,7 @@ fn a_wait_cancelled_and_armed_again_in_one_frame_waits_for_a_new_event() {
     h.state_mut().run("transport.record_ready", json!({})).unwrap();
     h.run_steps(3);
     assert_eq!(state(&mut h), (true, true, false), "still waiting: {}", h.state().ui.status);
+    assert!(h.state().ui.status.starts_with("Wait for Note"), "and says so: {}", h.state().ui.status);
     play(&mut h, "Keys", &[0x90, 62, 100]);
     assert_eq!(state(&mut h), (false, false, true), "a new note starts it");
 }
