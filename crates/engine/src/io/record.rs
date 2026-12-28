@@ -518,8 +518,24 @@ fn add_recording_in(
         // must gather the recording before the temporary directory goes away.
         let temporary = paths.first().is_some_and(|first| e.take_destinations.temporary(tid, first));
         let allocated = !temporary && allocation.as_ref().is_some_and(|p| p.is_absolute() || e.path.is_some());
+        // Bind local ownership to the session that still owns this recording,
+        // never to a later Save As destination or an unsaved temporary folder.
+        let home = e.path.as_deref().and_then(|p| Path::new(p).parent()).filter(|d| !d.as_os_str().is_empty());
+        let home = home.filter(|d| allocated && e.session().folder.as_deref() == Some(*d)).map(Path::to_path_buf);
+        let first_source = e.session().sources.len();
         let mut problems = Vec::new();
-        // Every file read plays from its Media Folder.
+        if allocated
+            && let Some(first) = paths.first()
+            && let Some(folder) = first.parent()
+            && e.take_destinations.original_drive_away(tid, first, folder)
+        {
+            let error = format!("{}: recording folder is unavailable", folder.display());
+            e.message(error.clone());
+            unread.push(Unread { track: tid, managed, path: first.clone(), error });
+            retry.push(tid);
+            continue;
+        }
+        // Every file read has a stable external link or session-relative file.
         let mut linked = true;
         // The file that couldn't be read was deleted from its connected Media Folder: no recovery
         // will find it again.
@@ -541,12 +557,13 @@ fn add_recording_in(
             }
             // Asked before the take is published, while its folder is as the recorder left it.
             let gone = in_media && was_deleted(&path, &file);
+            let local = !in_media && home.as_deref().is_some_and(|d| super::session_relative_take(d, &file).is_some());
             // A take that can't be named in its Media Folder is kept like any unsaved audio, read
             // from where it is.
             let link = publish_take(&path)
                 .and_then(|link| {
                     #[cfg(any(unix, windows))]
-                    if !in_media && allocated {
+                    if !in_media && allocated && !local {
                         return Link::allocated_take(&path).map(Some);
                     }
                     Ok(link)
@@ -564,7 +581,7 @@ fn add_recording_in(
             // Where the files after an unreadable one go depends on its length: the take ends there.
             match read {
                 Ok(file) => {
-                    linked &= link.is_some();
+                    linked &= link.is_some() || (local && !file.unsaved);
                     files.push(TakeFile { recorded: path, name, link, unsaved: file.unsaved || !in_place, ..file });
                 }
                 Err(err) => {
@@ -613,6 +630,13 @@ fn add_recording_in(
         } else {
             place_take(e.session_mut(), tid, files, start, shift, pass, punch, stream, new_playlists)
         };
+        if let Some(home) = &home {
+            for source in e.session_mut().sources.iter_mut().skip(first_source).filter(|src| !src.unsaved && !super::linked(src)) {
+                if let Some(relative) = super::session_relative_take(home, Path::new(&source.path)) {
+                    source.path = relative;
+                }
+            }
+        }
         let failed = !problems.is_empty() || !placing.is_empty();
         if failed && (temporary || ((managed || allocated) && linked && !deleted && (pass.is_none() || clips.is_empty()))) {
             retry.push(tid);
@@ -1015,6 +1039,8 @@ fn place_loop_takes(
     let hz = s.sample_rate.hz();
     let channels = decoded.first().map_or(0, |f| usize::from(f.buf.num_channels()));
     let dir = decoded.first().and_then(|f| f.path.parent());
+    #[cfg(any(unix, windows))]
+    let external = decoded.iter().any(|f| f.link.is_some());
     let mut takes = Vec::new();
     let mut take_sources = Vec::new();
     for (_, pass, at) in kept {
@@ -1059,7 +1085,15 @@ fn place_loop_takes(
             let (stored, link): (Option<String>, Option<Link>) = match store {
                 TakeStore::Beside => {
                     let written = dir.and_then(|dir| write_take_audio(dir, &name, &buf).inspect_err(|err| problems.push(err.to_string())).ok());
-                    (written, None)
+                    // A numbered pass beside an external allocated take stays on that drive too.
+                    #[cfg(any(unix, windows))]
+                    let link = written
+                        .as_deref()
+                        .filter(|_| external)
+                        .and_then(|path| Link::allocated_take(Path::new(path)).inspect_err(|err| problems.push(err.to_string())).ok());
+                    #[cfg(not(any(unix, windows)))]
+                    let link = None;
+                    (written, link)
                 }
                 #[cfg(any(unix, windows))]
                 TakeStore::MediaFolder(folder, wave) => {
@@ -1377,6 +1411,125 @@ mod record_tests {
         bytes.extend((0..frames).flat_map(|i| (i as f32 / frames as f32 - 0.5).to_le_bytes()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    fn record_allocated_take(e: &mut Engine, track: TrackId, temporary: &Path, pass: Option<Samples>, frames: usize) -> PathBuf {
+        let path = plan_takes(e, temporary, 1).unwrap()[0].2.clone();
+        let plan = Recording {
+            start: 0,
+            pass,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: path.clone(), channels: 1 }],
+            new_playlists: false,
+        };
+        super::super::bind_take_destinations(e, &plan.takes, temporary);
+        write_take(&path, frames);
+        let result = finish_recording(e, &plan, vec![(track, path.clone())]);
+        assert!(!result.clips.is_empty() && result.load_errors.is_empty() && result.write_errors.is_empty(), "{result:?}");
+        path
+    }
+
+    #[test]
+    fn allocated_take_inside_session_survives_move_and_detached_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("Film");
+        let song = first.join("Song.scraft");
+        let copy = temp.path().join("Copy/Song.scraft");
+        let mut e = Engine::default();
+        let track = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"path": "Reel 1"})).unwrap();
+        save_session(&mut e, song.to_str().unwrap()).unwrap();
+        let take = record_allocated_take(&mut e, track, temp.path(), None, 480);
+        assert_eq!(take, first.join("Reel 1/Vox_01.wav"));
+        assert_eq!(e.session().sources[0].path, "Reel 1/Vox_01.wav");
+        assert!(!super::super::linked(&e.session().sources[0]));
+        assert_eq!(save_session(&mut e, song.to_str().unwrap()).unwrap(), 0);
+        assert!(!first.join("Audio Files").exists());
+        let (_, warnings) = super::super::session::save_session_copy(&mut e, copy.to_str().unwrap()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let moved = temp.path().join("Moved");
+        std::fs::rename(&first, &moved).unwrap();
+        for saved in [copy, moved.join("Song.scraft")] {
+            let mut reopened = Engine::default();
+            assert!(super::super::open_session(&mut reopened, &saved).unwrap().is_empty());
+            assert_eq!(reopened.session().pool.get(reopened.session().sources[0].id).unwrap().buffer.frames(), 480);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allocated_symlink_outside_session_remains_external() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("Session");
+        let target = temp.path().join("External");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, session.join("Linked")).unwrap();
+        let mut e = Engine::default();
+        let track = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"path": "Linked"})).unwrap();
+        let song = session.join("Song.scraft");
+        save_session(&mut e, song.to_str().unwrap()).unwrap();
+        record_allocated_take(&mut e, track, temp.path(), None, 48);
+        assert!(super::super::linked(&e.session().sources[0]));
+        assert!(target.join("Vox_01.wav").is_file());
+    }
+
+    #[test]
+    fn numbered_loop_takes_stay_in_external_allocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let drive = temp.path().join("Drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        let song = temp.path().join("Session/Song.scraft");
+        let mut e = Engine::default();
+        let track = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"path": drive})).unwrap();
+        save_session(&mut e, song.to_str().unwrap()).unwrap();
+        record_allocated_take(&mut e, track, temp.path(), Some(400), 1200);
+        assert_eq!(e.session().sources.len(), 4);
+        assert!(e.session().sources.iter().all(|src| super::super::linked(src) && Path::new(&src.path).starts_with(&drive)));
+        for name in ["Vox_01.wav", "Vox_01-01.wav", "Vox_01-02.wav", "Vox_01-03.wav"] {
+            assert!(drive.join(name).is_file(), "{name}");
+        }
+        assert_eq!(save_session(&mut e, song.to_str().unwrap()).unwrap(), 0);
+        assert!(!song.parent().unwrap().join("Audio Files").exists());
+    }
+
+    #[test]
+    fn recording_folder_changes_survive_undo_and_redo() {
+        for per_track in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let drive = temp.path().join("Drive");
+            std::fs::create_dir_all(&drive).unwrap();
+            let mut e = Engine::default();
+            let track = armed(&mut e, "Vox", "mono", "In 1");
+            save_session(&mut e, temp.path().join("Song.scraft").to_str().unwrap()).unwrap();
+            record_allocated_take(&mut e, track, temp.path(), None, 48);
+            let mut params = json!({"path": drive});
+            if per_track {
+                params["track"] = json!(track.0);
+            }
+            e.execute("setup.disk_allocation", &params).unwrap();
+            assert!(e.undo());
+            assert_eq!(super::super::allocation(e.session(), track).as_deref(), Some(drive.as_path()));
+            assert!(e.redo());
+            assert_eq!(super::super::allocation(e.session(), track).as_deref(), Some(drive.as_path()));
+        }
+    }
+
+    #[test]
+    fn freed_track_id_does_not_inherit_recording_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut e = Engine::default();
+        let first = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"track":first.0,"path":temp.path()})).unwrap();
+        while e.undo() {}
+        let new = armed(&mut e, "Gtr", "mono", "In 1");
+        assert_eq!(new, first);
+        assert!(super::super::allocation(e.session(), new).is_none());
     }
 
     /// A take file already gone is not a failure; one that can't be looked at is reported, not taken for gone.

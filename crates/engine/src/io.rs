@@ -5113,10 +5113,11 @@ pub(crate) fn allocation(s: &Session, track: TrackId) -> Option<PathBuf> {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TakeDestinations(Vec<TakeDestination>);
 
-/// The last field remembers that a relative recording started in temporary
-/// storage, even if the session acquired a permanent path before Stop.
+/// The fourth field remembers temporary relative storage even after Save As.
+/// The optional fifth is the absolute destination's original mount hint;
+/// older plan records omit it and use the recovered current setting instead.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct TakeDestination(TrackId, PathBuf, Option<PathBuf>, #[serde(default)] bool);
+struct TakeDestination(TrackId, PathBuf, Option<PathBuf>, #[serde(default)] bool, #[serde(default)] Option<PathBuf>);
 
 impl TakeDestinations {
     pub(crate) fn committed(&mut self, takes: &[Take]) {
@@ -5131,7 +5132,10 @@ impl TakeDestinations {
             let selected =
                 allocation(s, t.track).filter(|dest| validate_allocation(dest).is_ok() && t.path.parent() == Some(base.join(dest).as_path()));
             let temporary = unsaved && selected.as_ref().is_some_and(|p| p.is_relative());
-            self.0.push(TakeDestination(t.track, t.path.clone(), selected, temporary));
+            // Preserve the mount hint when arming, since a later selection
+            // can point at another drive before recovery (or Stop).
+            let mount = selected.as_ref().filter(|p| p.is_absolute()).and_then(|_| allocation_mount(s, t.track));
+            self.0.push(TakeDestination(t.track, t.path.clone(), selected, temporary, mount));
         }
     }
     pub(crate) fn get(&self, id: TrackId, path: &Path) -> Option<&Option<PathBuf>> {
@@ -5139,6 +5143,15 @@ impl TakeDestinations {
     }
     fn temporary(&self, id: TrackId, path: &Path) -> bool {
         self.0.iter().any(|d| d.0 == id && d.1 == path && d.3)
+    }
+    /// Only the originally recorded path is probed, not the saved mount hint.
+    pub(crate) fn original_drive_away(&self, track: TrackId, path: &Path, folder: &Path) -> bool {
+        #[cfg(unix)]
+        if let Some(expected) = self.0.iter().find(|d| d.0 == track && d.1 == path).and_then(|d| d.4.as_deref()) {
+            return mount_of(folder).as_deref() != Some(expected);
+        }
+        let _ = (track, path, folder);
+        false
     }
     pub(crate) fn custom(&self) -> bool {
         self.0.iter().any(|d| d.2.is_some())
@@ -5163,24 +5176,53 @@ pub fn may_create_take_folder(e: &Engine, id: TrackId) -> bool {
     !allocation(e.session(), id).is_some_and(|p| p.is_absolute())
 }
 
+fn allocation_mount(s: &Session, track: TrackId) -> Option<PathBuf> {
+    use crate::cmd::more_util::text;
+    let key = format!("disk.track.{}", track.0);
+    let key = if text(&s.edit, &key).is_some() { &key } else { "disk.root" };
+    text(&s.edit, &format!("{key}.mount")).map(PathBuf::from)
+}
+
 /// Check the drive observed when this absolute destination was selected.
 /// Never probe a path supplied by a mount hint in a session file.
-fn allocation_online(s: &Session, track: TrackId, folder: &Path) -> bool {
+pub(crate) fn allocation_online(s: &Session, track: TrackId, folder: &Path) -> bool {
     if !folder.is_dir() {
         return false;
     }
     #[cfg(unix)]
     {
-        use crate::cmd::more_util::text;
-        let key = format!("disk.track.{}", track.0);
-        let key = if text(&s.edit, &key).is_some() { &key } else { "disk.root" };
-        if let Some(expected) = text(&s.edit, &format!("{key}.mount")) {
-            return mount_of(folder).as_deref() == Some(Path::new(&expected));
+        if let Some(expected) = allocation_mount(s, track) {
+            return mount_of(folder).as_deref() == Some(expected.as_path());
         }
     }
     #[cfg(not(unix))]
     let _ = (s, track);
     true
+}
+
+/// A recorded file that belongs to the current session folder, not a symlink
+/// into a shared/external folder. Keep a portable, lossless relative spelling.
+fn session_relative_take(home: &Path, file: &Path) -> Option<String> {
+    crate::file_access::check_read(home).ok()?;
+    crate::file_access::check_read(file).ok()?;
+    let relative = file.strip_prefix(home).ok()?;
+    if relative.as_os_str().is_empty() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let mut from_home = home.to_path_buf();
+    for part in relative {
+        from_home.push(part);
+        if std::fs::symlink_metadata(&from_home).ok()?.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let actual_home = std::fs::canonicalize(home).ok()?;
+    let actual_file = std::fs::canonicalize(file).ok()?;
+    if !actual_file.starts_with(&actual_home) {
+        return None;
+    }
+    let spelling: Option<Vec<_>> = relative.iter().map(OsStr::to_str).collect();
+    spelling.map(|parts| parts.join("/"))
 }
 
 /// Create only session-relative folders. An absent absolute destination may

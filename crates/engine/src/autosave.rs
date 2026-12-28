@@ -846,6 +846,13 @@ impl Autosave {
             if let Some(f) = &file
                 && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
             {
+                // A session-owned recording is already named relative to its
+                // exact snapshot anchor. Don't turn it into an absolute path
+                // (which would make the next Save copy it out of its subfolder).
+                // Keep absolute paths from earlier Save As generations intact.
+                if !src.unsaved && !crate::io::linked(src) && Path::new(&src.path).is_relative() && f.is_file() && opens(&src.path) {
+                    continue;
+                }
                 if let Some(path) = reference_path(&src.path, f, base.as_deref(), opens) {
                     src.path = path;
                     continue;
@@ -1385,6 +1392,17 @@ fn unfinished_takes(
             && crate::file_access::check_read(parent).is_ok()
             && crate::file_access::check_write(parent).is_ok()
         {
+            // A disconnected selected drive may leave its mount directory
+            // behind, even with unrelated files there. Never repair those files
+            // or consume the plan. Check only the chosen path, not the hint.
+            if folder.is_absolute()
+                && (destinations.original_drive_away(t.track, &t.path, &folder)
+                    || (crate::io::allocation(s, t.track).as_ref() == Some(&folder) && !crate::io::allocation_online(s, t.track, &folder)))
+            {
+                keep_plan.get_or_insert(PlanKept::Away);
+                skipped.push(format!("{}: recording folder is unavailable", t.path.display()));
+                continue;
+            }
             match std::fs::canonicalize(parent) {
                 Ok(dir) => {
                     allocated = true;
@@ -3507,6 +3525,82 @@ mod tests {
     }
 
     #[test]
+    fn recovered_session_owned_recording_stays_in_its_original_subfolder() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("Session");
+        let song = project.join("Song.scraft");
+        let folder = project.join("Reel 1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("Vox.wav");
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        std::fs::write(&file, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut e = Engine::default();
+        e.session_mut().folder = Some(project.clone());
+        crate::io::add_source(e.session_mut(), "Vox", audio, Some("Reel 1/Vox.wav"), soundcraft_model::FileFormat::Wav);
+        e.session_mut().sources[0].unsaved = false;
+        std::fs::write(&song, e.session().to_json().unwrap()).unwrap();
+        backdate(&song);
+        let root = temp.path().join("Autosave");
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), song.to_str(), None).unwrap();
+        drop(a);
+        let mut recovered = Engine::default();
+        assert!(recover(&mut recovered, &leftovers(&root)[0]).unwrap().is_empty());
+        assert_eq!(recovered.session().sources[0].path, "Reel 1/Vox.wav");
+        assert_eq!(crate::io::save_session(&mut recovered, song.to_str().unwrap()).unwrap(), 0);
+        assert!(!project.join("Audio Files").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn left_behind_mount_keeps_plan_and_does_not_repair_unrelated_take_after_selection_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Autosave");
+        let drive = temp.path().join("Drive");
+        let other = temp.path().join("Other");
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.execute("track.input", &json!({"tracks":[track.0],"input":"In 1"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks":[track.0],"value":true})).unwrap();
+        e.execute("setup.disk_allocation", &json!({"path":drive})).unwrap();
+        let unsaved = root.join(sanitize_name(&e.session().name));
+        let path = crate::io::plan_takes(&e, &unsaved, 1).unwrap()[0].2.clone();
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![crate::io::Take { track, path: path.clone(), channels: 1 }],
+            new_playlists: false,
+        };
+        // Model the mount point originally remembered on a different volume;
+        // the fixture directory is intentionally on the current filesystem.
+        let flags = &mut e.session_mut().edit.flags;
+        flags.retain(|f| !f.starts_with("disk.root.mount="));
+        flags.insert(format!("disk.root.mount={}", drive.display()));
+        let writer = Autosaver::new(root.clone());
+        writer.write(e.session_arc(), None, Some(plan.clone()));
+        e.execute("setup.disk_allocation", &json!({"path":other})).unwrap();
+        writer.write(e.session_arc(), None, Some(plan));
+        drop(writer);
+        // An unrelated file has the old name and a short header. Recovery must
+        // not rewrite its header or create a clip from the wrong drive.
+        let data = [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), vec![0; 480 * 4]].concat();
+        std::fs::write(&path, &data).unwrap();
+        let left = leftovers(&root);
+        let mut recovered = Engine::default();
+        let (_, kept) = recover_with_status(&mut recovered, &left[0]).unwrap();
+        assert_eq!(kept, Some(PlanKept::Away));
+        assert!(recovered.session().track(track).unwrap().clips().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[test]
     fn allocated_take_is_repaired_only_in_the_selected_folder() {
         use crate::io::Take;
         for (case, relative, wrong) in [("allocated", false, false), ("relative", true, false), ("wrong", false, true)] {
@@ -3599,6 +3693,9 @@ mod tests {
         bindings.capture(e.session(), std::slice::from_ref(&old), root.path(), true);
         e.execute("setup.disk_allocation", &json!({"path":"Second"})).unwrap();
         bindings.capture(e.session(), std::slice::from_ref(&next), root.path(), true);
+        // Before the original mount hint, bindings were four-field tuples.
+        let legacy: crate::io::TakeDestinations = serde_json::from_value(json!([[track, old.path, "First", true]])).unwrap();
+        assert_eq!(legacy.get(track, &old.path), Some(&Some(PathBuf::from("First"))));
         let bytes = serde_json::to_vec(&(Vec::<PathBuf>::new(), &bindings)).unwrap();
         std::fs::write(root.path().join(TAKE_FOLDERS), bytes).unwrap();
         let (_, mut saved) = recorded_folders(root.path());

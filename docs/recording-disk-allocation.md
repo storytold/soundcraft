@@ -33,8 +33,12 @@ again to accept a new location. Older settings without a remembered mount
 only check the folder. Another drive mounted at the identical mount point
 cannot be distinguished. Keep that drive
 available when reopening a session or recovering a recording. A relative setting
-selects the folder for future recordings. Moving the session does not move
-previous recordings or change their links.
+selects the folder for future recordings. Recordings within the saved session
+folder move with the session folder and are gathered by Save Session Copy In.
+External recording folders retain their links when a session moves. Undo and
+Redo preserve the selected session folder and current surviving track overrides.
+Recovery holds the plan when a remembered recording drive is unavailable, even
+if the mount directory is left behind.
 
 This connects the existing command to capture planning. It does not add automatic
 round-robin volume selection, volume roles, free-space reservation, or a dedicated allocation

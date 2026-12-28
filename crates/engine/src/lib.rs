@@ -1980,7 +1980,20 @@ impl Engine {
     fn keep_view(&mut self, from: &Session) {
         /// How the flags of the View menu's switches start.
         const SWITCHES: [&str; 4] = ["view.", "edit_view.", "expanded_send.", "waveform."];
-        let is_switch = |flag: &String| SWITCHES.iter().any(|start| flag.starts_with(start));
+        // Disk allocation is also a manual setting without an undo step.
+        // Retain only exact root flags and flags for tracks present on both
+        // sides; an undone/deleted track's number must not get another's folder.
+        let track_folder = |flag: &str| {
+            let key = flag.split_once('=')?.0.strip_prefix("disk.track.")?;
+            let id = key.strip_suffix(".mount").unwrap_or(key).parse::<u64>().ok().map(TrackId)?;
+            Some(id)
+        };
+        let root_folder = |flag: &str| flag.split_once('=').is_some_and(|(key, _)| matches!(key, "disk.root" | "disk.root.mount"));
+        let is_switch = |flag: &String| {
+            root_folder(flag)
+                || track_folder(flag).is_some_and(|id| from.track(id).is_some() && self.doc.track(id).is_some())
+                || SWITCHES.iter().any(|start| flag.starts_with(start))
+        };
         let (now, then) = (&from.edit, &self.doc.edit);
         let want = soundcraft_model::EditState {
             zoom: ZoomState { samples_per_px: now.zoom.samples_per_px, scroll: now.zoom.scroll, ..then.zoom },
@@ -1994,7 +2007,13 @@ impl Engine {
             grid_follow_main: now.grid_follow_main,
             nudge: now.nudge,
             nudge_follow_main: now.nudge_follow_main,
-            flags: then.flags.iter().filter(|f| !is_switch(f)).chain(now.flags.iter().filter(|f| is_switch(f))).cloned().collect(),
+            flags: then
+                .flags
+                .iter()
+                .filter(|f| !is_switch(f) && track_folder(f).is_none_or(|id| self.doc.track(id).is_some()))
+                .chain(now.flags.iter().filter(|f| is_switch(f)))
+                .cloned()
+                .collect(),
             ..then.clone()
         };
         // Copy only when some setting has to change, so shared snapshots stay shared.
