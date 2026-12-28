@@ -29,10 +29,13 @@ Options:
 - `start` — first timecode; default `01:00:00:00`. Must be valid at the chosen rate (for
   drop-frame, frames `00` and `01` are skipped at the start of a minute not divisible by 10).
 - `seconds` — duration; default 60, maximum 3,600. Must be positive.
-- `rate` — a supported rate label; default is the session frame rate.
+- `rate` — a supported rate label; default is the session frame rate. The window's path prompt
+  has no rate picker, so in a session set to 48, 50 or 60 fps the menu item reports that LTC does
+  not support that rate; pass a supported `rate` through the command instead.
 - `sample_rate` — integer Hz; default is the session sample rate.
 - `level_db` — output level, −60 to 0 dBFS; default −20.
-- `replace` — overwrite an existing file; default false.
+- `replace` — overwrite an existing file; default false. A destination used by the session's own
+  media or linked recordings, or the open session file, is refused even with `replace`.
 
 ## Read LTC from an audio file
 

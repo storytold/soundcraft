@@ -404,7 +404,9 @@ fn stripe_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     if !wav {
         return Err(bad(id, "`path` must end in .wav"));
     }
+    let replace = bool_or(p, "replace", false);
     refuse_replacing(e, id, std::path::Path::new(&path), p)?;
+    crate::io::preflight_export_destination(e, id, std::path::Path::new(&path), replace)?;
     let rate = ltc_rate(e, p, id)?;
     let start_text = match p.get("start") {
         None => "01:00:00:00",
@@ -452,7 +454,12 @@ fn stripe_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     let buffer = craft_audio::AudioBuffer { sample_rate: sample_rate.hz(), channels: vec![samples] };
     let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Int24);
     let bytes = craft_audio::encode(&buffer, &options).map_err(|err| EngineError::Io(err.to_string()))?;
-    crate::io::write_file(&path, &bytes)?;
+    if replace {
+        crate::io::write_file(&path, &bytes)?;
+    } else {
+        crate::io::write_file_new(&path, &bytes)?;
+    }
+    e.wrote_other_session(std::path::Path::new(&path));
     Ok(json!({
         "path": path,
         "bytes": bytes.len(),
@@ -1069,7 +1076,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let target = loudness_target(p)?;
     let path = std::path::Path::new(&path);
     let replace = bool_or(p, "replace", false);
-    crate::io::preflight_bounce_destination(e, path, replace)?;
+    crate::io::preflight_export_destination(e, "file.bounce_mix", path, replace)?;
     let job = match p.get("sample_rate") {
         None => crate::io::Bounce::new(e.session_arc(), path, r, &opts, bus, normalize, fold)?,
         Some(value) => {

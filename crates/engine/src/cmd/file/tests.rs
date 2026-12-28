@@ -2760,7 +2760,7 @@ fn stripe_ltc_writes_a_wav_that_read_ltc_decodes() {
     assert_eq!(read["errors"], 0, "{read}");
     assert_eq!(read["directions"], json!(["forward"]), "{read}");
     assert!(read["frames_seen"].as_u64().unwrap() >= 29, "{read}");
-    assert!(read["first"].as_str().unwrap().starts_with("01:02:03:"), "{read}");
+    assert_eq!(read["first"], "01:02:03:04", "{read}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2787,7 +2787,8 @@ fn stripe_ltc_round_trips_every_supported_rate() {
         assert_eq!(read["parity_errors"], 0, "{rate:?}: {read}");
         assert_eq!(read["errors"], 0, "{rate:?}: {read}");
         assert!(read["frames_seen"].as_u64().unwrap() >= 10, "{rate:?}: {read}");
-        assert!(read["first"].as_str().unwrap().starts_with("01:02:03"), "{rate:?}: {read}");
+        let expected = if rate.is_drop() { "01:02:03;04" } else { "01:02:03:04" };
+        assert_eq!(read["first"], expected, "{rate:?}: {read}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2822,6 +2823,48 @@ fn stripe_ltc_refuses_to_replace_without_replace_and_validates_parameters() {
         let err = e.execute("file.stripe_ltc", &params).unwrap_err();
         assert!(format!("{err}").contains(expected), "{expected} missing from {err} for {params}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stripe_ltc_refuses_to_replace_session_media_or_the_open_session() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-stripe-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // A clip's recording in the saved session's Audio Files folder.
+    let (mut e, _) = tone_engine();
+    let song = dir.join("Song.scraft");
+    e.execute("session.save_as", &json!({"path": song.to_string_lossy()})).unwrap();
+    let media = std::fs::read_dir(dir.join("Audio Files")).unwrap().flatten().next().unwrap().path();
+    let original = std::fs::read(&media).unwrap();
+    let err = e.execute("file.stripe_ltc", &json!({"path": media.to_string_lossy(), "seconds": 0.1, "replace": true})).unwrap_err();
+    assert!(format!("{err}").contains("used by session media"), "{err}");
+    assert!(format!("{err}").contains("file.stripe_ltc"), "{err}");
+    assert_eq!(std::fs::read(&media).unwrap(), original, "the clip's audio was changed");
+
+    // A linked recording outside the session folder.
+    let linked = dir.join("Linked.wav");
+    std::fs::write(&linked, &original).unwrap();
+    let (_, audio) = craft_audio::decode(&original, Some("wav")).unwrap();
+    let session = e.session_mut();
+    let id = crate::io::add_source(session, "Linked", audio, Some("Linked.wav"), soundcraft_model::FileFormat::Wav);
+    let source = session.sources.iter_mut().find(|source| source.id == id).unwrap();
+    source.reference.external = true;
+    source.reference.location = Some(Ok(linked.clone()));
+    let err = e.execute("file.stripe_ltc", &json!({"path": linked.to_string_lossy(), "seconds": 0.1, "replace": true})).unwrap_err();
+    assert!(format!("{err}").contains("used by session media"), "{err}");
+    assert_eq!(std::fs::read(&linked).unwrap(), original, "the linked recording was changed");
+
+    // The open session itself, saved with a .wav name.
+    let wav_session = dir.join("Song.wav");
+    let mut fresh = Engine::default();
+    fresh.execute("session.save_as", &json!({"path": wav_session.to_string_lossy()})).unwrap();
+    let saved = std::fs::read(&wav_session).unwrap();
+    let err = fresh.execute("file.stripe_ltc", &json!({"path": wav_session.to_string_lossy(), "seconds": 0.1, "replace": true})).unwrap_err();
+    assert!(format!("{err}").contains("other than the open session"), "{err}");
+    assert!(format!("{err}").contains("file.stripe_ltc"), "{err}");
+    assert_eq!(std::fs::read(&wav_session).unwrap(), saved, "the session file was changed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
