@@ -3127,6 +3127,27 @@ mod tests {
         assert_eq!((rig.sounding(), rig.sent().0), (false, 1));
     }
 
+    /// Space runs before the roll in a pass: a pitch the drag reaches in that same pass must not be
+    /// struck behind the Play or Stop it asked for.
+    #[test]
+    fn a_dragged_note_stays_silent_when_space_comes_in_the_pass_that_reaches_a_new_pitch() {
+        let mut rig = NoteRig::new();
+        let up = |rig: &NoteRig, rows: f32| rig.at - vec2(0.0, ROW_H * rows);
+        rig.down();
+        let space = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let third = up(&rig, 3.0);
+        rig.frame(vec![space, egui::Event::PointerMoved(third)]);
+        rig.frame(vec![]);
+        rig.wait(1.0);
+        assert_eq!((rig.sounding(), rig.sent().0), (false, 1), "the new pitch is not struck after Space");
+        let fourth = up(&rig, 4.0);
+        rig.frame(vec![egui::Event::PointerMoved(fourth)]);
+        rig.wait(1.0);
+        assert_eq!((rig.sounding(), rig.sent().0), (false, 1), "and the rows after it stay silent");
+        rig.up(fourth);
+        assert_eq!(rig.sent().0, 1, "until a new press");
+    }
+
     #[test]
     fn a_held_note_ends_when_it_is_deleted_or_the_editor_closes_or_the_session_or_transport_changes() {
         type Act = fn(&mut NoteRig);

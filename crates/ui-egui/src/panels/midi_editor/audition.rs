@@ -67,12 +67,16 @@ pub(super) fn press(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8)
 }
 
 /// The pointer still holds the note it pressed ([`press`]), now at `pitch`: a new pitch sounds once.
-/// A note that ended meanwhile, or could not sound, waits for a new press.
+/// A note that ended meanwhile, or could not sound, waits for a new press. While a Play, Stop or
+/// Locate (any request but an audition) waits to go out, a new pitch is not struck: it would go
+/// out behind that request and sound after it. A pass later the request has either cut the note,
+/// which then stays silent, or is gone and the new pitch sounds.
 pub(super) fn follow(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     let pass = app.midi.audition.pass;
+    let waits = app.engine.transport_requests.iter().any(|r| !matches!(r, TransportRequest::Audition { .. }));
     let Some(h) = app.midi.audition.held.as_mut().filter(|h| h.track == track && h.until.is_none()) else { return };
     h.claimed = pass;
-    if h.pitch != pitch && !h.cut {
+    if h.pitch != pitch && !h.cut && !waits {
         press(app, track, pitch, velocity);
     }
 }
