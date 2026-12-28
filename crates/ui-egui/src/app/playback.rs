@@ -276,6 +276,7 @@ impl SoundApp {
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
         self.play_end = end;
+        self.pass_ended = false;
         self.engine.transport.playing = true;
         // Playing is acting on what the status line said about the audio devices: MIDI news may replace it again.
         self.audio_problem = None;
@@ -495,7 +496,7 @@ impl SoundApp {
         // Armed tracks play their clips through the pre- and post-roll; every round of a loop
         // after the pre-roll is inside it.
         if let Some(p) = &self.player {
-            p.set_punch(punch);
+            p.set_recording_punch(punch, !self.midi_take_inputs.is_empty());
         }
         // The plan goes in first: a start refused on a lost output stops the pass, and
         // `finish_recording` then consumes the plan instead of it outliving the pass.
@@ -787,7 +788,7 @@ impl SoundApp {
             && self.take_plan.as_ref().is_some_and(|plan| {
                 let captured =
                     self.recorder.as_ref().map_or_else(|| self.engine.transport.position.saturating_sub(plan.start).max(0) as u64, |r| r.taken());
-                plan.large_capture(captured.max(frames.unwrap_or_default()))
+                plan.large_capture(captured.max(frames.unwrap_or_default()), self.engine.session().sample_rate.hz())
             });
         if wait.is_some() || short || defer {
             if defer
@@ -918,8 +919,8 @@ impl SoundApp {
     /// is up at `until`; then it waits on, looking again each UI frame, until the input has delivered all the
     /// punch needs, at most to `bound`. A take still short then is placed with what it holds.
     pub(crate) fn poll_take_tail(&mut self) -> Option<std::time::Duration> {
-        let tail = self.take_tail.as_ref()?;
         let now = self.clock_now();
+        let tail = self.take_tail.as_mut()?;
         let left = tail.until.saturating_duration_since(now);
         if !left.is_zero() {
             return Some(left);
@@ -930,6 +931,8 @@ impl SoundApp {
             if !left.is_zero() {
                 return Some(left.min(TAIL_POLL));
             }
+            // A deferred take can be polled again on every frame until Stop.
+            tail.frames = None;
             log::warn!("punch take placed short: the input delivered {taken} of the {needed} frames that cover the punch");
         }
         if tail.defer && self.engine.transport.playing {
@@ -962,6 +965,11 @@ impl SoundApp {
     /// would hold the frame and give the take nothing more.
     pub(crate) fn end_take_tail(&mut self) {
         if let Some(t) = self.take_tail.take() {
+            // Save and edits need the clip now. Stop before placing a deferred
+            // take so the engine can stream it without locking a running mixer.
+            if t.defer && self.is_playing() {
+                self.stop_play();
+            }
             self.complete_take(t.end);
         }
     }
@@ -1838,6 +1846,10 @@ impl SoundApp {
         // As for Play from a place: a punch in its tail is finished before the jump.
         if self.is_playing() {
             self.settle_take_tail();
+            if !self.is_playing() {
+                self.start_play(at, None, None);
+                return None;
+            }
         }
         let ended = self.engine.transport.recording.then_some(self.play_loop.is_some());
         if self.is_playing() {
@@ -1897,6 +1909,10 @@ impl SoundApp {
         // and put it into the end of the punch. Finish it first, as a new pass
         // does (`start_play`).
         self.settle_take_tail();
+        if !self.is_playing() {
+            self.start_play(at, None, None);
+            return;
+        }
         // Playing on from `at` drops the end and loop of the earlier selection.
         if let Some(p) = &self.player {
             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
@@ -1933,6 +1949,12 @@ impl SoundApp {
     /// follows in the same batch: the selection its command set came after the stop, so the stop
     /// keeps it.
     fn locate_then_stop(&mut self, at: Samples, loop_only: bool, cue_after: bool) {
+        if !loop_only && self.pass_ended && self.play_end.is_some() && !self.engine.transport.recording {
+            self.selection_cued = cue_after;
+            self.stop_play();
+            self.locate(at);
+            return;
+        }
         if !(self.engine.transport.recording && (self.play_loop.is_some() || !loop_only)) {
             self.locate(at);
             return;
@@ -4627,6 +4649,45 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_players_reported_latency_keeps_the_midi_pass_open_until_the_heard_boundary() {
+        let mut app = midi_punch_with_post_roll(96_000);
+        let player = soundcraft_playback::Player::latent_for_tests(app.engine.session_arc(), std::time::Duration::from_millis(100));
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        player.set_midi(feed.clone());
+        player.set_recording(true);
+        player.set_recording_punch(app.punch, true);
+        assert!(player.play(384_000, app.play_end, None));
+        app.player = Some(player);
+        app.sim = None;
+        app.engine.transport.position = 388_799;
+        app.check_post_roll();
+        assert!(app.engine.transport.recording);
+        play_note(&mut app, 381_600);
+        let since = std::time::Instant::now();
+        while app.player.as_ref().is_some_and(|p| p.position() < 388_800) {
+            assert!(since.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        app.handle_transport(0.0);
+        assert!(!app.engine.transport.recording);
+        assert!(!feed.pass_owed());
+        assert_eq!(takes(&app), [(192_000, 384_000, 2)]);
+    }
+
+    #[test]
+    fn returning_to_zero_stops_a_completed_punch_during_post_roll() {
+        let mut app = midi_punch_with_post_roll(96_000);
+        app.handle_transport(3.5);
+        assert!(app.is_playing() && !app.engine.transport.recording);
+        app.run("transport.rtz", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(!app.is_playing());
+        assert_eq!(app.position(), 0);
+        assert_eq!(takes(&app), [(192_000, 384_000, 1)]);
+    }
+
+    #[test]
     fn jumping_during_post_roll_cannot_extend_or_repeat_the_midi_take() {
         for jump in [TransportRequest::PlayFrom(192_000), TransportRequest::Locate(192_000)] {
             let mut app = midi_punch_with_post_roll(96_000);
@@ -5413,7 +5474,26 @@ mod tests {
 
     #[test]
     fn a_long_selected_take_streams_after_post_roll() {
-        let (mut app, track, path) = app_punched_to_60_000("long-post-roll");
+        check_large_take("long-post-roll", false);
+    }
+
+    #[test]
+    fn a_save_in_post_roll_stops_before_placing_a_long_take() {
+        check_large_take("long-post-roll-save", true);
+    }
+
+    #[test]
+    fn capture_size_accounts_for_upsampling() {
+        let (app, _, path) = app_punched_to_60_000("upsampled-post-roll");
+        let mut plan = app.take_plan.as_ref().unwrap().clone();
+        plan.rate = 24_000;
+        assert!(!plan.large_capture(5_000_000, 24_000));
+        assert!(plan.large_capture(5_000_000, 48_000));
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn check_large_take(name: &str, save: bool) {
+        let (mut app, track, path) = app_punched_to_60_000(name);
         let frames = 9_000_000;
         let header = soundcraft_engine::io::take_header(&path, 48_000, 1, frames).unwrap();
         std::fs::write(&path, &header).unwrap();
@@ -5426,7 +5506,12 @@ mod tests {
         app.handle_transport(0.0);
         assert!(app.is_playing() && !app.engine.transport.recording);
         assert!(app.engine.session().track(track).unwrap().clips().is_empty());
-        app.handle_transport(0.125);
+        let dir = tempfile::tempdir().unwrap();
+        if save {
+            app.run("session.save_as", json!({"path":dir.path().join("Tail.scsession")})).unwrap();
+        } else {
+            app.handle_transport(0.125);
+        }
         assert!(!app.is_playing());
         let session = app.engine.session();
         let clips = session.track(track).unwrap().clips();

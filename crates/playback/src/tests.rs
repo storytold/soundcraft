@@ -3704,7 +3704,7 @@ fn low_latency_monitoring_does_not_move_a_take() {
         (0..10).for_each(|k| quiet &= callback(&mut st, k, true));
         st.shared.heard.begin_record();
         tx.send(Cmd::Recording(true, 0)).unwrap();
-        tx.send(Cmd::Punch(punch)).unwrap();
+        tx.send(Cmd::Punch(punch, false)).unwrap();
         tx.send(Cmd::Play { from: 0, end: None, looped }).unwrap();
         (10..30).for_each(|k| quiet &= callback(&mut st, k, true));
         match during {
@@ -3943,7 +3943,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     // As the app starts a punch: the pass, its range, then the transport.
     let punch = Range::new(700, 1300);
     tx.send(Cmd::Recording(true, 1)).unwrap();
-    tx.send(Cmd::Punch(Some(punch))).unwrap();
+    tx.send(Cmd::Punch(Some(punch), false)).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     // Fewer than three blocks are not enough to start reading from.
     for _ in 0..3 {
@@ -5902,6 +5902,25 @@ fn latent_keyboard_session(frames: u64) -> (AudioState, Sender<Cmd>, Arc<midi::M
     st.shared.output_latency.observe(Some(std::time::Duration::from_micros(frames * 1_000_000 / 48_000)), 480, 48_000);
     feed.set_clock(1_000);
     (st, tx, feed)
+}
+
+#[test]
+fn short_post_roll_drains_midi_without_moving_the_playhead_past_the_end() {
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Punch(Some(Range::new(48_000, 48_960)), true)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: Some(49_080), looped: None }).unwrap();
+    st.fill(&mut [0.0; 2400], 2);
+    assert!(st.playing);
+    assert_eq!(st.pos, 49_080);
+    feed.set_clock(26_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut [0.0; 960], 2);
+    assert!(!st.playing);
+    assert_eq!(st.pos, 49_080);
+    let mut events = Vec::new();
+    feed.take_recorded(&mut events);
+    assert_eq!(events.iter().map(|e| e.at).collect::<Vec<_>>(), [48_720]);
 }
 
 #[test]

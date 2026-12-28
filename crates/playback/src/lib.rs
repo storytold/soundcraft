@@ -257,7 +257,7 @@ enum Cmd {
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
     /// The range a recording punches into ([`Player::set_punch`]).
-    Punch(Option<Range>),
+    Punch(Option<Range>, bool),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -1295,6 +1295,18 @@ impl Player {
         true
     }
 
+    /// Silent callback clock with a known device latency for recording tests.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn latent_for_tests(session: Arc<Session>, latency: std::time::Duration) -> Player {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
+        let shared = Shared::new();
+        shared.output_latency.observe(Some(latency), 480, session.sample_rate.hz());
+        Player::silent_clock_with(shared, tx, rx, session, side, gtx)
+    }
+
     /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has
     /// reported that it stopped asking for audio), for tests of what the UI refuses on such an
     /// output. Not for use outside tests.
@@ -1406,9 +1418,14 @@ impl Player {
     /// post-roll and, inside it, hear their input with Options > Monitor Input on Record-Enabled
     /// Tracks on, or nothing with it off. The whole pass is still captured.
     pub fn set_punch(&self, punch: Option<Range>) {
+        self.set_recording_punch(punch, false);
+    }
+
+    /// A selected MIDI pass also waits for the last punched frames to reach the output.
+    pub fn set_recording_punch(&self, punch: Option<Range>, midi: bool) {
         let mut side = self.side();
         side.seal_publication();
-        let _ = self.tx.send(Cmd::Punch(punch));
+        let _ = self.tx.send(Cmd::Punch(punch, midi));
     }
 
     /// Stop. Auditions sent before this never sound after it, even when they reach the audio

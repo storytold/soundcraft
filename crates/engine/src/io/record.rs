@@ -43,7 +43,13 @@ pub struct Take {
 
 impl Recording {
     /// Whether decoding all armed tracks together would reach the disk streaming threshold.
-    pub fn large_capture(&self, frames: u64) -> bool {
+    pub fn large_capture(&self, frames: u64, session_rate: u32) -> bool {
+        // Either the input or its resampled copy can be the larger buffer.
+        let frames = if self.rate != 0 && self.rate < session_rate {
+            frames.saturating_mul(u64::from(session_rate)).div_ceil(u64::from(self.rate))
+        } else {
+            frames
+        };
         let channels = self.takes.iter().fold(0_u64, |n, t| n.saturating_add(t.channels as u64));
         frames.saturating_mul(channels) >= super::session::stream_min_samples()
     }

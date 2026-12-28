@@ -357,6 +357,8 @@ pub(crate) struct AudioState {
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
+    /// For selected MIDI passes only, silent frames played beyond a short post-roll.
+    midi_drain: Option<Samples>,
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events not played yet, of this callback and earlier ones ([`MIDI_WAITING`] at most): frames (session
     /// rate) until each is due.
@@ -563,6 +565,7 @@ impl AudioState {
             input_unread: false,
             recording: false,
             punch: None,
+            midi_drain: None,
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_WAITING),
             midi_delay: 0,
@@ -661,6 +664,7 @@ impl AudioState {
                     self.recording = r;
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
+                    self.midi_drain = None;
                     // The heard moment of the record start is latched as the pass begins: once
                     // the loop has gone round, the record start is heard again in later rounds.
                     self.record_begun = r.then(|| self.shared.heard.latest_record());
@@ -692,7 +696,10 @@ impl AudioState {
                         self.midi_ended = Some(self.midi_ended.map_or(pass, |p| p.max(pass)));
                     }
                 }
-                Cmd::Punch(p) => self.punch = p,
+                Cmd::Punch(p, midi) => {
+                    self.punch = p;
+                    self.midi_drain = midi.then_some(0);
+                }
                 #[cfg(test)]
                 Cmd::Session(s, instances, auditions) => {
                     changed = true;
@@ -738,6 +745,7 @@ impl AudioState {
                     }
                     self.break_heard();
                     self.pos = from;
+                    self.midi_drain = self.midi_drain.map(|_| 0);
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     if let Some(clock) = &mut self.clock {
                         clock.locate(from);
@@ -786,6 +794,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.break_heard();
                     self.pos = at;
+                    self.midi_drain = self.midi_drain.map(|_| 0);
                     self.heard_from = at;
                     self.drop_waiting();
                     self.rendered_since_reset = false;
@@ -1374,7 +1383,34 @@ impl AudioState {
                 }
             }
         }
+        if let (Some(drain), Some(end)) = (&mut self.midi_drain, self.end) {
+            *drain = self.pos.saturating_sub(end).max(0);
+            self.pos = self.pos.min(end);
+        }
         self.shared.position.store(self.pos, Ordering::Relaxed);
+    }
+
+    // Never render music beyond the requested end. Only the MIDI timestamp
+    // advances through this silence, until the performer hears the punch end.
+    fn drain_midi(&mut self, end: Samples, quantum: usize) -> bool {
+        let Some(punch) = self.punch.filter(|p| self.midi_drain.is_some() && p.end < end) else { return false };
+        let heard_end = punch.end.saturating_add(self.heard_lag(self.session.sample_rate.as_f64(), self.speed()));
+        let left = heard_end.saturating_sub(self.next);
+        if left <= 0 {
+            return false;
+        }
+        let n = quantum.min(left as usize);
+        self.next += n as i64;
+        self.queue_silence(n);
+        true
+    }
+
+    fn queue_silence(&mut self, n: usize) {
+        for channel in &mut self.pending {
+            channel.iter_mut().for_each(|x| *x = 0.0);
+        }
+        self.mix.clear_hardware_output(n);
+        self.queue(n);
     }
 
     /// Render the next block at the session rate, of `quantum` frames at most, for `line`. The whole
@@ -1391,6 +1427,9 @@ impl AudioState {
             n = n.min(usize::try_from((l.end - self.next).max(1)).unwrap_or(BLOCK));
         } else if let Some(e) = self.end {
             if self.next >= e {
+                if self.drain_midi(e, n) {
+                    return;
+                }
                 // A record pass is not over yet: the UI ends it. What was played up to here
                 // still belongs to it.
                 if self.playing && self.recording {
@@ -1407,11 +1446,7 @@ impl AudioState {
             }
         }
         if n == 0 {
-            for c in &mut self.pending {
-                c.iter_mut().for_each(|x| *x = 0.0);
-            }
-            self.mix.clear_hardware_output(BLOCK);
-            self.queue(BLOCK);
+            self.queue_silence(BLOCK);
             return;
         }
         if let Some(ring) = &self.input {
@@ -1624,7 +1659,7 @@ impl AudioState {
             start: if begun { self.midi.as_ref().and_then(|f| f.pass_start()) } else { self.midi_waiting },
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
-            pos: self.pos,
+            pos: self.pos.saturating_add(self.midi_drain.unwrap_or_default()),
             // A pass the transport stopped in goes on in the loop it was recording.
             looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
             floor: self.heard_from,
@@ -1834,7 +1869,8 @@ impl AudioState {
             Some(l) if self.next > l.end && waiting <= 0.0 => l.end,
             _ => self.next,
         };
-        whole((next + rounds) as f64 - waiting)
+        let at = whole((next + rounds) as f64 - waiting);
+        self.end.filter(|_| self.midi_drain.is_some()).map_or(at, |end| at.min(end as f64))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
