@@ -1109,6 +1109,8 @@ pub(crate) fn audio_health(app: &SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({
         "device": player.device_name,
         "silent": player.silent,
+        // The output cannot play until the device is reopened.
+        "lost": player.lost(),
         "pending": player.output_pending(),
         "sample_rate": player.device_rate,
         "buffer_frames": player.device_buffer_running.or(player.device_buffer),

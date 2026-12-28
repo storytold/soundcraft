@@ -287,6 +287,10 @@ pub struct UiState {
     pub theme: theme::ThemeMode,
     /// The user's own colours over SoundCraft's theme (`ui.theme.color`, Window › UI Customization).
     pub custom_look: look::CustomLook,
+    /// The ready-made look `custom_look` was taken from (`ui.theme.look`); `None` once the user changes a colour of it.
+    pub look_id: Option<String>,
+    /// The user's own colours that `ui.theme.look` last replaced, which it offers again as `custom`.
+    pub kept_look: Option<look::CustomLook>,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -428,6 +432,8 @@ impl Default for UiState {
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
             custom_look: look::CustomLook::default(),
+            look_id: None,
+            kept_look: None,
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -731,6 +737,8 @@ pub struct SoundApp {
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
+    /// The separate Mix window is being drawn now, natively or floating inside the main one.
+    drawing_separate_mix: bool,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is

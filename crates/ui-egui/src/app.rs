@@ -58,6 +58,7 @@ impl SoundApp {
             player: None,
             recorder: None,
             record_start: 0,
+            drawing_separate_mix: false,
             record_heard_lag: 0,
             punch: None,
             input_error: None,
