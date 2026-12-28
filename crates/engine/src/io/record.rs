@@ -1561,6 +1561,7 @@ mod record_tests {
         let plan = Recording {
             start: 100,
             pass: None,
+            new_playlists: false,
             punch: None,
             placement_offset: 0,
             record_offset: 0,
