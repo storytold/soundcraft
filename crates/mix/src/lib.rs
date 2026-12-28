@@ -145,8 +145,32 @@ use strip::{DelayLine, MAX_LATENCY};
 use threads::run_strips;
 pub use threads::{mark_audio_thread, on_audio_thread};
 
-/// How many times [`MixEngine::warm_up_instruments`] waits for an instrument that keeps restarting.
+/// How many times [`MixEngine::continue_warm_up`] waits for an instrument that keeps restarting.
 const WARM_UP_ROUNDS: usize = 3;
+
+/// How long [`MixEngine::continue_warm_up`] sleeps before it looks after the instruments again.
+const WARM_UP_STEP: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Hosted instruments that warm up before a render, see [`MixEngine::start_warm_up`].
+pub(crate) struct WarmUp {
+    pos: Samples,
+    /// How much silence they run on at a time.
+    frames: usize,
+    /// All of them, with the latency each had before.
+    warmed: Vec<(TrackId, Option<usize>)>,
+    /// Those that are still waited for.
+    waiting: Vec<TrackId>,
+    /// Those that were restarted during this wait.
+    restarted: Vec<TrackId>,
+    /// How many waits are over.
+    rounds: usize,
+    started: std::time::Instant,
+    /// When this wait began.
+    round: std::time::Instant,
+    /// How often the process had read from files, and when that last went up.
+    reads: Option<u64>,
+    read: std::time::Instant,
+}
 
 /// Top of the clip effects gain slider; a stored or wired gain is clamped to it (#884).
 pub const CLIP_FX_MAX_GAIN_DB: f32 = 24.0;
@@ -685,19 +709,14 @@ impl MixEngine {
         }
     }
 
-    /// Runs the hosted instruments on `seconds` of silence before a render that starts at `pos`
-    /// (see [`strip::warm_up_instrument`]), waits until `settle` has passed, once for all of them,
-    /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
-    /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
-    /// so silence alone doesn't cover it. What they processed before that doesn't warm them up either
-    /// (Ample Guitar VC), so they run on silence once more after the wait. Offline only: it allocates
-    /// and sleeps.
-    ///
-    /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
-    /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
-    /// True when an instrument's latency changed meanwhile, in `idle` or while processing (VST3):
-    /// it may only delay by it once prepared again.
-    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) -> bool {
+    /// Warms the hosted instruments up before a render that starts at `pos`: they run on `seconds` of
+    /// silence (see [`strip::warm_up_instrument`]), and [`MixEngine::continue_warm_up`] does the rest.
+    /// Some (MODO BASS 2) finish setting up in the background once they process audio, and then cut off
+    /// every note that sounds. A render is far ahead by then, so silence alone doesn't cover it, and they
+    /// are waited for, once for all of them. What they processed before that doesn't warm them up either
+    /// (Ample Guitar VC), so they run on silence once more after the wait. `None` without such an
+    /// instrument. Offline only: it allocates.
+    pub(crate) fn start_warm_up(&mut self, s: &Session, pos: Samples, seconds: f64) -> Option<WarmUp> {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
         let mut warmed = Vec::new();
@@ -709,34 +728,77 @@ impl MixEngine {
             }
         }
         if warmed.is_empty() {
-            return false;
+            return None;
         }
-        let mut waiting: Vec<TrackId> = warmed.iter().map(|(id, _)| *id).collect();
-        for _ in 0..WARM_UP_ROUNDS {
-            if waiting.is_empty() {
-                break;
+        let now = std::time::Instant::now();
+        Some(WarmUp {
+            pos,
+            frames,
+            waiting: warmed.iter().map(|(id, _)| *id).collect(),
+            warmed,
+            restarted: Vec::new(),
+            rounds: 0,
+            started: now,
+            round: now,
+            reads: soundcraft_vst3_host::reads_of_process(),
+            read: now,
+        })
+    }
+
+    /// Waits a moment for the instruments of `w` and gives them main-thread time, where some load their
+    /// sounds. `None` while that goes on, so a window can draw in between: call it again. The wait is over
+    /// after `settle`, but not before `settle` has passed without the process reading a file, up to `limit`
+    /// in all. No plugin says when it has loaded, and EZdrummer reads its kit for seconds; what is still
+    /// missing at the first block is missing from the render.
+    ///
+    /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
+    /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
+    /// In the end they are reset, and it's true when an instrument's latency changed meanwhile, in `idle`
+    /// or while processing (VST3): it may only delay by it once prepared again. Offline only: it allocates
+    /// and sleeps.
+    pub(crate) fn continue_warm_up(&mut self, s: &Session, w: &mut WarmUp, settle: std::time::Duration, limit: std::time::Duration) -> Option<bool> {
+        for id in &w.waiting {
+            if self.strips.get_mut(id).is_some_and(idle_restarts) && !w.restarted.contains(id) {
+                w.restarted.push(*id);
             }
-            std::thread::sleep(settle);
-            waiting.retain(|id| {
-                let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
-                let mut restarted = idle_restarts(strip);
-                let warm = strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
-                // It may only ask for a restart now that it has loaded.
-                if warm && idle_restarts(strip) {
-                    restarted = true;
-                    strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
-                }
-                warm && restarted
-            });
+        }
+        let reads = soundcraft_vst3_host::reads_of_process();
+        if reads != w.reads {
+            (w.reads, w.read) = (reads, std::time::Instant::now());
+        }
+        let loading = w.read.elapsed() < settle;
+        if w.round.elapsed() < settle || (loading && w.started.elapsed() < limit) {
+            std::thread::sleep(WARM_UP_STEP);
+            return None;
+        }
+        if loading && limit > settle {
+            log::warn!("files were still being read after {} s: an instrument may miss sounds at the start of the render", limit.as_secs());
+        }
+        let WarmUp { pos, frames, ref restarted, .. } = *w;
+        w.waiting.retain(|id| {
+            let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
+            let warm = strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+            // It may only ask for a restart now that it has loaded.
+            let again = warm && idle_restarts(strip);
+            if again {
+                strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block);
+            }
+            warm && (again || restarted.contains(id))
+        });
+        w.restarted.clear();
+        w.rounds += 1;
+        w.round = std::time::Instant::now();
+        if !w.waiting.is_empty() && w.rounds < WARM_UP_ROUNDS {
+            return None;
         }
         let mut changed = false;
-        for (id, before) in warmed {
-            if let Some(inst) = self.strips.get_mut(&id).and_then(|strip| strip.instrument.as_mut()) {
-                changed |= Some(inst.plugin.latency()) != before;
+        for (id, before) in &w.warmed {
+            if let Some(inst) = self.strips.get_mut(id).and_then(|strip| strip.instrument.as_mut()) {
+                changed |= Some(inst.plugin.latency()) != *before;
                 inst.plugin.reset();
             }
         }
-        changed
+        Some(changed)
     }
 
     /// Runs the hosted inserts the session moves knobs of on `seconds` of silence before a render of
