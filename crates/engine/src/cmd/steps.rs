@@ -126,7 +126,7 @@ impl Layout {
     }
 
     /// Ticks from the start of the bar step 0 is in to `tick`.
-    fn from_bar(&self, tick: i64) -> i64 {
+    fn since_bar(&self, tick: i64) -> i64 {
         tick.saturating_sub(self.origin).saturating_add(self.bar_step * self.len)
     }
 
@@ -264,6 +264,8 @@ fn change_row(notes: &mut Vec<Tracked>, l: &Layout, pitch: u8, among: std::ops::
 /// A note of a row as it is without swing.
 struct Straight {
     note: Note,
+    /// Where it would start if the clip start did not cut it.
+    line: i64,
     /// How far it starts from the sixteenth it belongs to, for one the swing moves when that is an off-beat.
     beside: Option<i64>,
     /// Whether the clip remembers that it keeps its end; `None` for a note the swing has not moved.
@@ -275,10 +277,16 @@ impl Straight {
         match entry {
             Some(w) => Straight {
                 note: Note { start: w.orig_start, length: w.orig_len, ..*n },
-                beside: Some((l.from_bar(w.line) + SIXTEENTH / 2).rem_euclid(SIXTEENTH) - SIXTEENTH / 2),
+                line: w.line,
+                // Of two sixteenths equally near the earlier one, as in `Layout::nearest`.
+                beside: Some((l.since_bar(w.line) + SIXTEENTH / 2 - 1).rem_euclid(SIXTEENTH) - (SIXTEENTH / 2 - 1)),
                 keeps_end: Some(w.keeps_end),
             },
-            None => Straight { note: *n, beside: l.on_step(n.start).map(|_| 0), keeps_end: None },
+            None => {
+                let step = l.on_step(n.start);
+                let line = step.map_or(n.start, |step| l.origin + step * l.len);
+                Straight { note: *n, line, beside: step.map(|_| 0), keeps_end: None }
+            }
         }
     }
 
@@ -288,21 +296,29 @@ impl Straight {
         let n = self.note;
         let (old_line, step_line) = (old.origin + from * old.len, new.origin + step * new.len);
         // A note beside its step keeps its distance, as far as it stays that step's.
-        let distance = if old.on_step(n.start).is_some() { 0 } else { (n.start - old_line).clamp(-((new.len - 1) / 2), new.len / 2) };
+        let distance = (self.line - old_line).clamp(-((new.len - 1) / 2), new.len / 2);
         let line = step_line + distance;
         let orig_start = line.max(0);
         // A note one step long stays one step long.
         let whole = n.start.saturating_add(n.length) == old_line + old.len;
-        let orig_len = if whole { step_line + new.len - orig_start } else { n.length };
+        // Any other ends as long after its line as it did, unless the clip start would cut all of it.
+        let rest = n.length + (n.start - self.line) - (orig_start - line);
+        let orig_len = if whole {
+            step_line + new.len - orig_start
+        } else if rest > 0 {
+            rest
+        } else {
+            n.length
+        };
         let straight = Note { start: orig_start, length: orig_len, ..n };
-        if !new.fits_late(line, new.swing) || !self.beside.is_some_and(|by| off_beat(new.from_bar(line) - by)) {
+        if !new.fits_late(line, new.swing) || !self.beside.is_some_and(|by| off_beat(new.since_bar(line) - by)) {
             return (straight, None);
         }
         let start = line.saturating_add(new.swing).max(0);
         let end = orig_start.saturating_add(orig_len);
         // As in `step_swing`: one that ends on the grid keeps its end.
         let on_grid = || end.saturating_sub(new.origin).rem_euclid(SHORTEST_SWUNG) == 0 && end > start;
-        let keeps_end = whole || self.keeps_end.unwrap_or_else(on_grid);
+        let keeps_end = self.keeps_end.unwrap_or_else(|| whole || on_grid());
         let note = Note { start, length: if keeps_end && end > start { end - start } else { orig_len }, ..n };
         let entry = SwungNote {
             id: 0,

@@ -2030,3 +2030,45 @@ fn notes_a_trimmed_end_hides_go_back_after_the_swing_was_set_to_zero_twice() {
     swing(&mut e, clip, 0);
     assert_eq!(starts(&mut e, clip, 36), [S, 13 * S]);
 }
+
+/// Clip starts are in samples, 25 to a tick.
+#[test]
+fn the_same_row_again_leaves_swung_notes_of_a_moved_clip() {
+    // Half a sixteenth later, and one whose first step the clip start cuts 40 ticks earlier.
+    for (step, from, to) in [(1, 0, 3_000), (0, 7_500, 6_500)] {
+        let (mut e, clip) = fixture_at(from, CLIP_LEN);
+        row(&mut e, clip, json!({"length": 4}));
+        set(&mut e, clip, 36, step, true);
+        swing(&mut e, clip, 100);
+        let swung = places(&mut e, clip);
+        e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().start = to;
+        row(&mut e, clip, json!({"length": 4}));
+        assert_eq!(places(&mut e, clip), swung, "clip moved from {from} to {to}");
+    }
+}
+
+#[test]
+fn a_swung_note_made_longer_by_hand_keeps_its_length_in_a_row() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 1, true);
+    swing(&mut e, clip, 100);
+    e.execute("midi.note_edit", &json!({"clip": clip, "index": 0, "length_ticks": S})).unwrap();
+    row(&mut e, clip, json!({"length": 4}));
+    let all = |late: i64| (0..4).map(|i| ((4 * i + 1) * S + late, S)).collect::<Vec<_>>();
+    assert_eq!(places(&mut e, clip), all(80));
+    swing(&mut e, clip, 0);
+    assert_eq!(places(&mut e, clip), all(0));
+}
+
+#[test]
+fn a_repeat_the_clip_start_cuts_ends_where_the_others_do() {
+    // Step 0 starts 60 ticks before the clip.
+    let (mut e, clip) = fixture_at(7_500, CLIP_LEN);
+    row(&mut e, clip, json!({"length": 4}));
+    add_note(&mut e, clip, 4 * S - 60, S / 2);
+    row(&mut e, clip, json!({"length": 4}));
+    assert_eq!(places(&mut e, clip)[..2], [(0, 60), (4 * S - 60, S / 2)]);
+    swing(&mut e, clip, 100);
+    row(&mut e, clip, json!({"length": 4}));
+    assert_eq!(places(&mut e, clip)[..2], [(20, 40), (4 * S + 20, 40)]);
+}
