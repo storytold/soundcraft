@@ -292,8 +292,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Text for naming the clips that editing makes from the selected clips:" => {
             "Texto para nomear os clipes criados ao editar os clipes selecionados:"
         }
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "A mixagem é processada em blocos de 512 amostras; o tamanho do buffer define a latência do dispositivo."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Os blocos de mixagem seguem o callback do dispositivo na taxa de amostragem da sessão, até 512 amostras. Callbacks maiores são processados em vários blocos."
         }
         "Theme" => "Tema",
         "Thin All" => "Simplificar tudo",
@@ -1643,6 +1643,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Parte da entrada MIDI foi perdida durante o take: ele está incompleto, e as notas que estavam pressionadas terminam nesse ponto"
+        }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Mensagens SysEx foram descartadas durante o take (grandes demais, corrompidas ou não terminadas quando a gravação parou): ele está incompleto"
         }
         "The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take" => {
             "O mecanismo de áudio não respondeu quando a passagem terminou: as últimas notas MIDI tocadas podem estar faltando no take"
