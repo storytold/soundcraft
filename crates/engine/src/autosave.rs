@@ -1067,11 +1067,12 @@ fn os_error(err: &std::io::Error) -> String {
 }
 
 /// The value of `result`, or None when `operation` failed; a failure other than a missing file is
-/// logged.
+/// logged. A path under a plain file is missing too: a stray file in the autosave folder, such as a
+/// `.DS_Store`, has no `lock` inside it, and that isn't worth a warning on every scan.
 fn present<T>(result: std::io::Result<T>, operation: &str) -> Option<T> {
     match result {
         Ok(v) => Some(v),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => None,
         Err(err) => {
             log::warn!("autosave: {operation} failed: {}", os_error(&err));
             None
