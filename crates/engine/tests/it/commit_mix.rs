@@ -2,7 +2,8 @@
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, io};
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, FileFormat, Session, TrackKind};
+use soundcraft_midi::{Note, Sequence};
+use soundcraft_model::{AutoParam, ChannelFormat, Clip, FileFormat, Insert, Session, TrackKind};
 use soundcraft_time::{Range, SampleRate};
 
 const FRAMES: usize = 4_096;
@@ -29,6 +30,19 @@ fn session(format: ChannelFormat) -> Engine {
         ],
     );
     e
+}
+
+/// The same, but "Vox" is a mono instrument track, whose sound moves between left and right.
+fn mono_instrument() -> Engine {
+    let mut s = session(ChannelFormat::Mono).session().clone();
+    let note = Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+    let clip = Clip::midi(s.new_clip_id(), "Vox", 0, FRAMES as i64, Sequence { notes: vec![note], ..Default::default() });
+    let track = s.tracks.iter_mut().find(|t| t.name == "Vox").unwrap();
+    track.kind = TrackKind::Instrument;
+    track.instrument = Some(Insert::new("subtractive_synth"));
+    track.mixer.inserts[2] = Some(Insert::new("auto_pan"));
+    track.playlist_mut().unwrap().clips = vec![clip];
+    Engine::new(s)
 }
 
 fn run(e: &mut Engine, steps: &[(&str, Value)]) {
@@ -65,6 +79,8 @@ fn the_mix_sounds_the_same_after_commit() {
         params["track"] = json!("Vox");
         (id, params)
     };
+    // The mixer reads the pan at sample 2048.
+    let steep = [(2_047, -0.5), (2_049, 1.0)].map(|(at, pan)| vox("automation.set_point", json!({"param": "pan", "at": at, "value": pan})));
     let vca = || vec![("track.new", json!({"kind": "vca", "name": "Leads"})), ("track.vca", json!({"tracks": ["Vox"], "vca": "Leads"}))];
     let settings = [
         ("as it is", vec![]),
@@ -80,19 +96,20 @@ fn the_mix_sounds_the_same_after_commit() {
         ("volume automation", line("volume", -30.0, 0.0)),
         ("trim automation", line("plugin:255:trim", -20.0, 0.0)),
         ("pan automation", line("pan", -1.0, 1.0)),
+        ("pan automation that is steep in the middle", steep.to_vec()),
         ("mute automation", line("mute", 0.0, 1.0)),
         ("send automation", line("send_a_level", -60.0, 6.0)),
         ("automation that is off", [line("volume", -30.0, 0.0), vec![vox("mix.automation_mode", json!({"mode": "off"}))]].concat()),
         ("automation of the insert", [vec![vox("mix.insert", json!({"slot": 1, "plugin": "gain"}))], line("plugin:b:gain", -30.0, 0.0)].concat()),
     ];
-    for format in [ChannelFormat::Mono, ChannelFormat::Stereo] {
+    let tracks = [("mono", session(ChannelFormat::Mono)), ("stereo", session(ChannelFormat::Stereo)), ("mono instrument", mono_instrument())];
+    for (track, start) in tracks {
         for (what, steps) in &settings {
-            let mut before = session(format);
+            let mut before = Engine::new(start.session().clone());
             run(&mut before, steps);
-            let mut after = session(format);
-            run(&mut after, steps);
+            let mut after = Engine::new(before.session().clone());
             run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
-            assert!(!far_apart(&before, &after), "{} track, {what}", format.label());
+            assert!(!far_apart(&before, &after), "{track} track, {what}");
         }
     }
 }

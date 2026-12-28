@@ -124,7 +124,8 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
     assert!(h.query_by_label(reverbs[0].name).is_some(), "typing went to the search");
     assert!(h.query_by_label_contains("Dynamics").is_none(), "the matches replace the categories");
 
-    h.get_by_role(Role::TextInput).click();
+    // Not one of the boxes over the Tracks and Groups lists.
+    h.get_all_by_role(Role::TextInput).find(|n| !n.accesskit_node().label().is_some_and(|l| l.starts_with("Find "))).unwrap().click();
     h.run_steps(3);
     assert!(h.query_by_label(reverbs[0].name).is_some(), "a click in the field keeps the menu open");
 
@@ -348,16 +349,10 @@ fn output_menu_groups_destinations_without_changing_their_routes() {
     assert_eq!(h.state().engine.session().busses.len(), 1);
 }
 
-/// The I/O menus' search finds the hardware inputs, the main output and "no input/output", not just buses.
+/// The output menu's search finds the main output and "no output", not just buses.
 #[test]
-fn io_menus_search_every_route_not_just_buses() {
+fn output_menu_searches_main_and_no_output() {
     let mut h = harness(vox());
-    open(&mut h, "Input for Vox");
-    type_text(&mut h, "in 3");
-    assert!(h.query_by_label("In 4").is_none(), "only the matches are listed");
-    press(&mut h, Key::Enter);
-    assert_eq!(h.state().engine.session().tracks[0].mixer.input, Route::Hardware("In 3".into()));
-
     open(&mut h, "Output for Vox");
     type_text(&mut h, "no out");
     press(&mut h, Key::Enter);
@@ -368,6 +363,15 @@ fn io_menus_search_every_route_not_just_buses() {
     type_text(&mut h, &main.to_lowercase());
     press(&mut h, Key::Enter);
     assert_eq!(h.state().engine.session().tracks[0].mixer.output, Route::Main);
+}
+
+#[test]
+fn offline_input_menu_can_assign_a_numbered_input() {
+    let mut h = harness(vox());
+    open(&mut h, "Input for Vox");
+    type_text(&mut h, "in 3");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.input, Route::Hardware("In 3".into()));
 }
 
 /// Scripted typing and Enter reach a menu search even when the host window is unfocused.

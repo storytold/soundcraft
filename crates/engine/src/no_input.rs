@@ -22,7 +22,8 @@ pub const NO_INPUT_CHANNEL: usize = usize::MAX;
 /// The number of numbered inputs offered by the built-in input picker.
 pub const NUMBERED_INPUT_COUNT: usize = 8;
 
-fn input_name(first: usize, width: usize) -> String {
+/// The path of `width` hardware inputs from channel `first`: `In 3`, or `In 3-4`.
+pub(crate) fn input_name(first: usize, width: usize) -> String {
     if width == 1 { format!("In {first}") } else { format!("In {first}-{}", first + width - 1) }
 }
 
@@ -46,6 +47,17 @@ fn occupied_input_start(name: &str) -> Option<usize> {
         let (prefix, number) = name.split_at_checked(3)?;
         prefix.eq_ignore_ascii_case("In ").then_some(number).and_then(parse_input_number)
     })
+}
+
+/// The highest channel inputs can start counting up from.
+pub(crate) const MAX_HARDWARE_INPUT: usize = 1024;
+
+/// The first channel, from 1, that a hardware input path names: 3 for `In 3` and `In 3-4`. `None`
+/// for anything else. It may be above [`MAX_HARDWARE_INPUT`]; the caller refuses that.
+pub(crate) fn first_input_channel(name: &str) -> Option<usize> {
+    let (prefix, number) = name.trim().split_at_checked(3)?;
+    let start = prefix.eq_ignore_ascii_case("In ").then_some(number).and_then(parse_input_number);
+    start.map(|start| start.saturating_add(1))
 }
 
 /// The numbered hardware inputs a track `width` channels wide takes from the input path `name`: from the one it names on.

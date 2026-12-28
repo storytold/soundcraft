@@ -3,6 +3,7 @@
 use super::{CommandSpec, always};
 
 use crate::cmd;
+use crate::plugin_catalog::Format;
 use serde_json::{Value, json};
 use soundcraft_dsp::PluginInfo;
 
@@ -12,10 +13,11 @@ pub fn specs() -> Vec<CommandSpec> {
         "List CLAP Plugins",
         [],
         None,
-        "{rescan?: bool} → [{id: \"clap:…\", plugin_id, name, vendor, version, description, features, category, is_instrument, path}]",
+        "{rescan?: bool (refused while a scan runs in the background)} → [{id: \"clap:…\", plugin_id, name, vendor, version, description, features, category, is_instrument, path}]",
         always,
-        |_, p| {
+        |e, p| {
             let list = if p.get("rescan").and_then(Value::as_bool).unwrap_or(false) {
+                super::plugins::not_while_scanning(e, "engine.clap_plugins", &[Format::Clap])?;
                 soundcraft_clap_host::rescan()
             } else {
                 soundcraft_clap_host::scan()

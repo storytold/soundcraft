@@ -45,6 +45,9 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+// Used by `ffi`; built on every OS for its tests.
+#[cfg(any(target_os = "macos", test))]
+mod channel_layout;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod ffi;
@@ -60,6 +63,10 @@ use soundcraft_dsp::{Category, Plugin, PluginInfo};
 
 /// Prefix of every hosted-Audio-Unit plugin id.
 pub const ID_PREFIX: &str = "au:";
+
+/// The format's name in plugin activity notes.
+#[cfg(target_os = "macos")]
+pub(crate) const FORMAT: &str = "Audio Unit";
 
 /// `aufx`: an audio effect.
 pub const TYPE_EFFECT: u32 = u32::from_be_bytes(*b"aufx");

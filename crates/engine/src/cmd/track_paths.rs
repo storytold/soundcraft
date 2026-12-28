@@ -102,8 +102,14 @@ impl PathRef {
     }
 }
 
+/// Whether the sound of `t` goes to its output: a track with an audio path does, and a MIDI track with an instrument of
+/// its own. Any other track (video, VCA, MIDI) has the default output `Main` without using it.
+pub fn feeds_output(t: &Track) -> bool {
+    t.kind.is_audio_path() || (t.kind.is_midi() && t.instrument.is_some())
+}
+
 /// Every track using `path`, in session order: a bus on either side, a hardware input on the
-/// input side, an output path on the output side; only tracks with an audio path count. A send counts as the output side, so a track
+/// input side, an output path on the output side; only tracks that feed an output count. A send counts as the output side, so a track
 /// sending to a bus uses it. The main output and the first output path,
 /// by name, are one path. Names match without regard to case, as the engine looks them up.
 pub fn tracks_using_path(s: &Session, path: &PathRef) -> Vec<TrackId> {
@@ -127,12 +133,11 @@ pub fn tracks_using_path(s: &Session, path: &PathRef) -> Vec<TrackId> {
         _ => false,
     };
     // A send feeds its target as an output does. A MIDI or instrument track's input is a MIDI
-    // device and channel, not an audio path. A track with no audio path (video, VCA, MIDI) has
-    // the default output `Main` without using it.
+    // device and channel, not an audio path.
     let sends = |t: &Track| t.mixer.sends.iter().flatten().any(|send| uses_output(&send.target));
     s.tracks
         .iter()
-        .filter(|t| t.kind.is_audio_path() && ((!t.kind.is_midi() && uses_input(&t.mixer.input)) || uses_output(&t.mixer.output) || sends(t)))
+        .filter(|t| feeds_output(t) && ((!t.kind.is_midi() && uses_input(&t.mixer.input)) || uses_output(&t.mixer.output) || sends(t)))
         .map(|t| t.id)
         .collect()
 }
@@ -187,6 +192,13 @@ fn within_reach(index: &HashMap<TrackId, &Track>, t: &Track) -> bool {
         folder = parent.folder;
     }
     false
+}
+
+/// Whether track `id` can ever be shown, by the rule of `within_reach`: a hidden track, or one in
+/// a closed folder, still can, once revealed; one nested too deeply or in a cycle never can.
+pub(super) fn can_be_shown(s: &Session, id: TrackId) -> bool {
+    let index: HashMap<TrackId, &Track> = s.tracks.iter().map(|t| (t.id, t)).collect();
+    index.get(&id).is_some_and(|t| within_reach(&index, t))
 }
 
 /// The tracks in `users`, in session order, that no Show can show (see `within_reach`). Show
@@ -303,11 +315,15 @@ mod tests {
         e.execute("track.output", &json!({"tracks": [on_main], "output": "main"})).unwrap();
         e.execute("track.output", &json!({"tracks": [by_name], "output": "Monitor", "create_bus": false})).unwrap();
         e.execute("track.output", &json!({"tracks": [elsewhere], "output": "none"})).unwrap();
+        // `track.output` takes the main path's name as the main route; a session saved by an
+        // older build can still hold the name.
+        let named = new_track(&mut e, "D", "audio");
+        e.session_mut().track_mut(TrackId(named)).unwrap().mixer.output = Route::Hardware("Monitor".into());
         let s = e.session();
         assert_eq!(s.track(TrackId(on_main)).unwrap().mixer.output, Route::Main);
-        assert_eq!(s.track(TrackId(by_name)).unwrap().mixer.output, Route::Hardware("Monitor".into()));
+        assert_eq!(s.track(TrackId(by_name)).unwrap().mixer.output, Route::Main);
         for path in [json!({"kind": "main"}), json!({"kind": "output", "name": "Monitor"}), json!("main"), json!("monitor")] {
-            assert_eq!(users(&mut e, path.clone()), [on_main, by_name], "{path}");
+            assert_eq!(users(&mut e, path.clone()), [on_main, by_name, named], "{path}");
         }
     }
 
@@ -570,10 +586,11 @@ mod tests {
     }
 
     /// Video and VCA tracks carry the default output `Main` but have no audio path: they use
-    /// neither Main nor a bus through a send, and Show only hides them.
+    /// neither Main nor a bus through a send, and Show only hides them. An instrument that a session
+    /// file gives them makes no sound.
     #[test]
     fn tracks_without_an_audio_path_do_not_use_the_main_output() {
-        use soundcraft_model::{ChannelFormat, SendSlot, TrackKind};
+        use soundcraft_model::{ChannelFormat, Insert, SendSlot, TrackKind};
         let (mut e, [_, _, verb, vox, pad]) = engine();
         let bus = e.session().bus_by_name("Drums").unwrap().id;
         let extra = [TrackKind::Video, TrackKind::Vca].map(|kind| e.session_mut().add_track(kind, ChannelFormat::Mono, None));
@@ -581,11 +598,31 @@ mod tests {
             let t = e.session_mut().track_mut(id).unwrap();
             t.mixer.output = Route::Main;
             t.mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+            t.instrument = Some(Insert::new("drum_synth"));
         }
         assert_eq!(users(&mut e, json!({"kind": "main"})), [verb, vox, pad]);
         assert!(users(&mut e, json!({"kind": "bus", "id": bus.0})).iter().all(|u| !extra.iter().any(|x| x.0 == *u)));
         e.execute("track.show_only_using_path", &json!({"path": {"kind": "main"}})).unwrap();
         assert!(extra.iter().all(|id| e.session().track(*id).unwrap().hidden));
+    }
+
+    /// The instrument of a MIDI track plays into the track's output and sends, so the track uses them. A MIDI track with no
+    /// instrument uses neither.
+    #[test]
+    fn a_midi_track_uses_its_output_and_sends_when_it_has_an_instrument() {
+        let (mut e, [kick, snare, verb, vox, pad]) = engine();
+        let [synth, sending, cues] = ["Synth", "Sending", "Cues"].map(|n| new_track(&mut e, n, "midi"));
+        e.execute("track.output", &json!({"tracks": [synth, cues], "output": "Drums"})).unwrap();
+        for t in [sending, cues] {
+            e.execute("mix.send", &json!({"track": t, "bus": "Drums"})).unwrap();
+        }
+        for t in [synth, sending] {
+            e.execute("mix.instrument", &json!({"track": t, "plugin": "drum_synth"})).unwrap();
+        }
+        assert_eq!(users(&mut e, json!("Drums")), [kick, snare, verb, synth, sending]);
+        assert_eq!(users(&mut e, json!("main")), [verb, vox, pad, sending]);
+        e.execute("track.show_only_using_path", &json!({"path": "Drums"})).unwrap();
+        assert_eq!(hidden(&e), [vox, pad, cues]);
     }
 
     #[test]
