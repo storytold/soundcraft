@@ -78,7 +78,7 @@ impl eframe::App for App {
         }
         // Files opened from Finder and the Dock's Quit (see `apple_events`).
         #[cfg(target_os = "macos")]
-        apple_events::apply(&mut self.0, ctx, self.4.take());
+        apple_events::apply(&mut self.0, ctx, self.4.pending());
         if self.0.quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

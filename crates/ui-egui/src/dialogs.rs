@@ -114,6 +114,12 @@ impl Dialogs {
         })
     }
 
+    /// Whether a Save Changes question waits for its answer: the question itself, or the Save As
+    /// its Save opened for an untitled session. The action it carries on with hasn't run yet.
+    pub fn deciding_save(&self) -> bool {
+        matches!(self.open, Some(Dialog::SaveChanges { .. })) || (self.after_save.is_some() && self.open.is_some())
+    }
+
     /// Whether a worker thread is finding Strip Silence rectangles.
     pub fn strip_scan_running(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1145,6 +1151,30 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.dialogs.after_save.is_none());
         assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    /// The save decision lasts through the Save As that Save opens for an untitled session, and
+    /// ends when that is canceled.
+    #[test]
+    fn deciding_save_lasts_through_the_save_as_it_opens() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert!(!app.dialogs.deciding_save());
+        app.dialogs.open = Some(Dialog::SaveChanges { then: ("session.close".into(), json!({})) });
+        assert!(app.dialogs.deciding_save());
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(matches!(&app.dialogs.open, Some(Dialog::PathPrompt { cmd, .. }) if cmd == "session.save_as"));
+        assert!(app.dialogs.deciding_save());
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none());
+        assert!(!app.dialogs.deciding_save());
     }
 
     /// Windows and Linux chords cover every editable field and row action.
