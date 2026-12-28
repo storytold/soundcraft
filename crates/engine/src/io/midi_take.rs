@@ -336,14 +336,12 @@ pub fn add_midi_recording_from(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeRelease {
-    /// "Continues writing the last value until the next event even if you are still recording":
-    /// the existing events of a controller are replaced from the first to the last value played,
-    /// and after that the existing ones play on.
+    /// Old values of a moved controller give way from its first to its last new value; after
+    /// that they play on.
     #[default]
     LatchUntilNextEvent,
-    /// "Continues writing the last value. Any existing events are overwritten until you stop
-    /// recording": from the first value played to the stop. In a loop pass the later rounds go
-    /// on writing the last value over the whole loop.
+    /// Old values give way from the first new value until the pass stops; in a loop pass the last
+    /// value holds over the later rounds.
     Latch,
 }
 
