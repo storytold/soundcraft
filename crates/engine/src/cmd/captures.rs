@@ -612,7 +612,7 @@ fn note(cmd: &str, p: &Value, of: fn(&mut Notes) -> &mut BTreeMap<String, String
     if text.len() > MAX_TYPES_BYTES {
         return Err(EngineError::Io("too many capture types".into()));
     }
-    io::write_file(&library.join(TYPES_FILE).to_string_lossy(), &text)?;
+    io::replace_own_file(&library.join(TYPES_FILE), &text)?;
     Ok(path.to_string())
 }
 
@@ -708,7 +708,7 @@ pub fn add_file(library: &Path, path: &Path) -> Result<Value> {
     if data.len() as u64 > limit {
         return Err(EngineError::Io(format!("{}: too large for a capture", path.display())));
     }
-    io::write_new_file(&to, &data)?;
+    io::publish_new_file(&to, &data)?;
     Ok(json!({"pack": null, "added": [to.to_string_lossy()], "skipped": []}))
 }
 
@@ -998,6 +998,19 @@ mod tests {
             assert!(!d.path().join(name).join("Read me.txt").exists());
             assert!(add().is_err(), "the same pack again");
         }
+    }
+
+    #[test]
+    fn a_single_file_is_added_once_and_nothing_else_is_left_in_the_folder() {
+        let (d, from) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        put(from.path(), "One.nam", &nam("amp"));
+        let add = || run("mix.capture_add", json!({"folder": d.path(), "path": from.path().join("One.nam")}));
+        add().unwrap();
+        put(from.path(), "One.nam", &nam("pedal"));
+        assert!(add().unwrap_err().contains("there already"));
+        assert_eq!(std::fs::read(d.path().join("One.nam")).unwrap(), nam("amp"));
+        run("mix.capture_type", json!({"folder": d.path(), "path": d.path().join("One.nam"), "type": "Boost"})).unwrap();
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2, "the file and the list of types");
     }
 
     #[test]

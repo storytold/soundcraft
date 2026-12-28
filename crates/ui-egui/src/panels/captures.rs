@@ -41,9 +41,9 @@ pub(crate) struct Captures {
     search: HashMap<(TrackId, usize), String>,
     own_type: String,
     whole_pack: bool,
-    /// The file each amp came from, by [`fingerprint`]: packs hold files with the same name, and Undo and linked
+    /// The files each amp came from and the slots they were loaded into, the last one last, by [`fingerprint`]: packs hold files with the same name, and Undo and linked
     /// tracks bring an amp to a slot without its file.
-    loaded: HashMap<u64, PathBuf>,
+    loaded: HashMap<u64, Vec<((TrackId, usize), PathBuf)>>,
     /// The folders of the agent who used a window last; none for a person. What is known was read within them.
     reader: Roots,
     /// The pack or file that is being added.
@@ -59,7 +59,16 @@ impl Captures {
         use egui::Event as E;
         // A script of the person's own reads for the person.
         let agent = file_access::current().filter(|roots| !roots.is_local());
-        let acts = |e: &E| matches!(e, E::PointerButton { pressed: true, .. } | E::MouseWheel { .. } | E::Key { pressed: true, .. } | E::Text(_));
+        let acts = |e: &E| {
+            matches!(
+                e,
+                E::PointerButton { pressed: true, .. }
+                    | E::MouseWheel { .. }
+                    | E::Key { pressed: true, .. }
+                    | E::Text(_)
+                    | E::AccessKitActionRequest(_)
+            )
+        };
         let same = self.reader.as_ref().map(Arc::as_ptr) == agent.as_ref().map(Arc::as_ptr);
         if !same && (agent.is_some() || ctx.input(|i| i.events.iter().any(acts))) {
             self.reader = agent;
@@ -284,7 +293,11 @@ fn playing<'a>(app: &SoundApp, tid: TrackId, slot: usize, all: &'a [Capture]) ->
         return of.clone().find(|c| c.path == file).or_else(|| only(of.filter(|c| !file.is_absolute() && c.name == source.name)));
     }
     match app.captures.loaded.get(&fingerprint(insert.state.as_ref()?.as_ref())) {
-        Some(file) => of.clone().find(|c| c.path == *file),
+        // Packs may hold the same file: the one loaded here goes first.
+        Some(files) => {
+            let (_, file) = files.iter().find(|(at, _)| *at == (tid, slot)).or(files.last())?;
+            of.clone().find(|c| c.path == *file)
+        }
         None => only(of.filter(|c| c.name == insert.preset)),
     }
 }
@@ -510,7 +523,9 @@ fn load(app: &mut SoundApp, at: (TrackId, usize), c: &Capture) {
 pub(super) fn note_loaded(app: &mut SoundApp, (tid, slot): (TrackId, usize), file: &str) {
     let state = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()?.state.as_ref());
     if let Some(amp) = state.map(|state| fingerprint(state.as_ref())) {
-        app.captures.loaded.insert(amp, file.into());
+        let files = app.captures.loaded.entry(amp).or_default();
+        files.retain(|(at, _)| *at != (tid, slot));
+        files.push(((tid, slot), file.into()));
     }
 }
 
@@ -548,6 +563,7 @@ fn add(app: &mut SoundApp, ctx: &egui::Context, folder: &str, path: &Path) {
 pub(crate) fn added(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(done) = app.captures.adding.as_ref().and_then(|slot| slot.get().cloned()) else { return };
     app.captures.adding = None;
+    app.captures.follow(ctx);
     app.captures.read_again(ctx);
     let done = match done {
         Ok(done) => done,

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, Samples};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -334,19 +334,9 @@ pub(crate) fn in_new_folder<T>(path: &Path, fill: impl FnOnce(&Path) -> Result<T
     if path.symlink_metadata().is_ok() {
         return Err(taken());
     }
-    let mut number = 0;
-    let made = loop {
-        let mut name = std::ffi::OsString::from(".");
-        name.push(path.file_name().unwrap_or_default());
-        name.push(format!(".{}-{number}.partial", std::process::id()));
-        let made = path.with_file_name(name);
-        crate::file_access::check_write(&made).map_err(EngineError::Io)?;
-        match std::fs::create_dir(&made) {
-            Ok(()) => break made,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && number < 100 => number += 1,
-            Err(e) => return Err(refuse(e)),
-        }
-    };
+    let made = unfinished(path);
+    crate::file_access::check_write(&made).map_err(EngineError::Io)?;
+    std::fs::create_dir(&made).map_err(refuse)?;
     let done = fill(&made).and_then(|done| {
         // (a folder is never put in the place of one that holds something)
         if path.symlink_metadata().is_ok() {
@@ -360,6 +350,56 @@ pub(crate) fn in_new_folder<T>(path: &Path, fill: impl FnOnce(&Path) -> Result<T
             log::warn!("{}: {e}", made.display());
         }
     })
+}
+
+/// A free, hidden name beside `path` for what gets that name once it is complete.
+fn unfinished(path: &Path) -> PathBuf {
+    static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(path.file_name().unwrap_or_default());
+        name.push(format!(".{}-{number}.partial", std::process::id()));
+        let made = path.with_file_name(name);
+        // (a crash may have left one)
+        if made.symlink_metadata().is_err() {
+            return made;
+        }
+    }
+}
+
+/// Puts a complete file at `path`, where there was none: nobody finds half of it, not even after a crash.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn publish_new_file(path: &Path, data: &[u8]) -> Result<()> {
+    let made = unfinished(path);
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    crate::file_access::check_write(&made).map_err(EngineError::Io)?;
+    let refuse = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => EngineError::Io(format!("{}: there already", path.display())),
+        _ => EngineError::Io(format!("{}: {e}", path.display())),
+    };
+    // Unlike a rename, a link never takes the place of a file.
+    let done = write_synced(&made, data).map_err(refuse).and_then(|()| match std::fs::hard_link(&made, path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            log::debug!("{}: {e}; written in place", path.display());
+            write_new_file(path, data)
+        }
+        linked => linked.map_err(refuse),
+    });
+    let _ = std::fs::remove_file(&made);
+    done
+}
+
+/// The browser has no folder to put a file in.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn publish_new_file(path: &Path, data: &[u8]) -> Result<()> {
+    write_new_file(path, data)
+}
+
+/// Writes `data` over `path`, a file of the program's own, in one step: it holds the old or the new contents, never a
+/// mix, and a link there is replaced, not followed.
+pub(crate) fn replace_own_file(path: &Path, data: &[u8]) -> Result<()> {
+    replace_file(&unfinished(path), path, data)
 }
 
 /// Writes a file that isn't there yet, and makes the folders it is in. One that another program puts there meanwhile
