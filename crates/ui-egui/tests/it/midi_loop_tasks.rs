@@ -27,6 +27,13 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     h
 }
 
+/// A selection Record loops in Loop Record mode (an insertion point or a very short selection is
+/// recorded as a punch or in a line instead).
+fn loopable_selection(h: &mut Harness<'static, SoundApp>) {
+    h.state_mut().engine.session_mut().edit.selection = Range::new(BAR, 3 * BAR);
+    h.run_steps(2);
+}
+
 /// A Transport window showing its MIDI controls (View > Transport > MIDI Controls).
 fn transport() -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -66,6 +73,7 @@ fn the_release_mode_is_chosen_from_the_midi_merge_button_menu_and_shown_there() 
 #[test]
 fn loop_rec_in_the_transport_dims_midi_merge_and_keeps_its_state() {
     let mut h = transport();
+    loopable_selection(&mut h);
     h.get_by_label("MIDI Merge").click();
     h.run_steps(2);
     h.get_by_label("Loop Rec").click();
@@ -73,6 +81,12 @@ fn loop_rec_in_the_transport_dims_midi_merge_and_keeps_its_state() {
     let e = h.state().engine.session().edit.clone();
     assert!(e.loop_record && e.midi_merge, "Loop Rec switches Loop Record; MIDI Merge stays on underneath");
     assert!(h.get_by_label("MIDI Merge").accesskit_node().is_disabled(), "dimmed in Loop Record");
+    // With only an insertion point Record does not loop, and MIDI Merge applies to its pass.
+    h.state_mut().engine.session_mut().edit.selection = Range::point(BAR);
+    h.run_steps(2);
+    assert!(!h.get_by_label("MIDI Merge").accesskit_node().is_disabled(), "Record would not loop an insertion point");
+    h.state_mut().engine.session_mut().edit.selection = Range::new(BAR, 3 * BAR);
+    h.run_steps(2);
     h.get_by_label("Loop Rec").click();
     h.run_steps(2);
     assert!(!h.get_by_label("MIDI Merge").accesskit_node().is_disabled());
@@ -97,6 +111,7 @@ fn the_midi_merge_button_says_what_merge_and_replace_do_and_where_the_release_mo
 #[test]
 fn the_dimmed_midi_merge_button_keeps_its_release_mode_menu() {
     let mut h = transport();
+    loopable_selection(&mut h);
     h.state_mut().run("options.loop_record", json!({"value": true})).unwrap();
     h.run_steps(2);
     assert!(h.get_by_label("MIDI Merge").accesskit_node().is_disabled());
@@ -116,6 +131,7 @@ fn the_dimmed_midi_merge_button_keeps_its_release_mode_menu() {
 #[test]
 fn loop_record_shows_on_both_record_buttons() {
     let mut h = transport();
+    loopable_selection(&mut h);
     let mode = |h: &Harness<'static, SoundApp>, label: &str| {
         h.get_by_label(label).accesskit_node().description().is_some_and(|d| d.lines().any(|l| l == "Loop Record mode"))
     };

@@ -110,9 +110,10 @@ struct RoundTake {
     /// In ticks from the start of the range.
     seq: Sequence,
     /// Whether the track received new material in this round: a note played or a controller
-    /// moved. The part of a key held over from the round before, a lone release or dropped
-    /// input are not new material (a Loop Record take is made only for a round that received new
-    /// MIDI).
+    /// moved. The part of a key held over from the round before, a lone release, a sustain-type
+    /// pedal let go (CC 64 to 69 below 64) or dropped input are not new material (a Loop Record
+    /// take is made only for a round that received new MIDI). A controller that returns to rest
+    /// (mod wheel to 0, pitch bend to centre) is a controller moved, and counts as new material.
     fresh: bool,
 }
 
@@ -262,7 +263,10 @@ fn midi_take_rounds(
         if let Some(c) = moved {
             let i = slot(&mut takes, round);
             takes[i].seq.ctrls.push(c);
-            takes[i].fresh = true;
+            // Like a lone key release, a sustain-type pedal let go (CC 64 to 69 below 64) plays
+            // nothing new.
+            let released = e.status & 0xF0 == 0xB0 && (64..=69).contains(&d1) && d2 < 64;
+            takes[i].fresh |= !released;
         }
     }
     // Still down when the pass stopped. A loop pass stops somewhere inside the loop: the keys end
@@ -475,6 +479,11 @@ fn record_midi(
             };
             let mut changed = false;
             for (tid, name, rounds) in takes {
+                // A track that received nothing is left as it is: taking the session for writing
+                // would mark the document as modified with no undo step to go with it.
+                if rounds.iter().all(|r| !r.fresh && r.seq.notes.is_empty() && r.seq.ctrls.is_empty()) {
+                    continue;
+                }
                 let s = e.session_mut();
                 changed |= if style.loop_record && rounds.len() > 1 {
                     place_round_takes(s, tid, &name, range, &rounds, &mut out)
@@ -1175,6 +1184,60 @@ mod tests {
     }
 
     #[test]
+    fn letting_go_of_the_sustain_pedal_in_a_later_round_is_not_new_material() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let events = [
+            ev(Q / 4, 0, 0xB0, 64, 127), // round 1: the pedal down, a note…
+            ev(Q, 0, 0x90, 60, 100),
+            ev(2 * Q, 0, 0x80, 60, 0),
+            WRAP,
+            ev(Q / 4, 0, 0xB0, 64, 0), // round 2: only the pedal let go
+        ];
+        let pass = MidiPass::Loop { stopped: Some(Q), marked: true };
+        // Replacing: the notes of round 1 stay.
+        record(&mut e, LOOP, pass, &events, &style(false, &[false], MergeRelease::default()));
+        let notes: Vec<u8> = e.session().track(t).unwrap().clips().iter().flat_map(|c| midi_of(c).notes.iter().map(|n| n.pitch)).collect();
+        assert_eq!(notes, [60]);
+        // Loop Record: no take, no playlist for round 2.
+        e.run("edit.undo").unwrap();
+        let take = record(&mut e, LOOP, pass, &events, &style(true, &[], MergeRelease::default()));
+        assert_eq!(take.clips.len(), 1);
+        let track = e.session().track(t).unwrap();
+        assert_eq!((track.playlists.len(), track.active_playlist), (1, 0));
+        assert_eq!(pitches(&e, t), [vec![60]]);
+        // The pedal pressed, and another controller back at rest, are played.
+        for (cc, value) in [(64, 127), (1, 0)] {
+            let events = [ev(Q, 0, 0x90, 60, 100), ev(2 * Q, 0, 0x80, 60, 0), WRAP, ev(Q / 4, 0, 0xB0, cc, value)];
+            let take = record(&mut e, LOOP, pass, &events, &style(true, &[], MergeRelease::default()));
+            assert_eq!(take.clips.len(), 2, "controller {cc} to {value} is a new take");
+            e.run("edit.undo").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_pass_that_received_nothing_leaves_the_document_and_its_history_alone() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        e.mark_clean();
+        let (revision, label) = (e.revision, e.undo_label().map(str::to_string));
+        let pass = MidiPass::Loop { stopped: Some(2 * Q), marked: true };
+        for style in [
+            style(false, &[false], MergeRelease::default()),
+            style(false, &[true], MergeRelease::default()),
+            style(true, &[], MergeRelease::default()),
+        ] {
+            for (pass, events) in [(MidiPass::Linear, vec![]), (pass, vec![WRAP]), (pass, vec![ev(0, 0, 0x80, 60, 0)])] {
+                let take = record(&mut e, LOOP, pass, &events, &style);
+                assert!(take.clips.is_empty() && take.merged.is_empty());
+                assert!(!e.dirty, "nothing was recorded, so nothing is unsaved");
+                assert_eq!((e.revision, e.undo_label().map(str::to_string)), (revision, label.clone()));
+                assert!(e.session().track(t).unwrap().clips().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn loop_playback_with_midi_merge_layers_the_rounds_in_one_clip() {
         let mut e = Engine::default();
         let t = armed(&mut e, "Drums", "none");
@@ -1329,6 +1392,28 @@ mod tests {
         let clips = e.session().track(t).unwrap().clips().to_vec();
         assert!(clips.contains(&before), "the locked clip is as it was");
         assert_eq!(take.clips.len(), 1, "what was played is in a new clip over it");
+    }
+
+    #[test]
+    fn what_is_played_in_the_last_tick_before_an_edit_locked_clip_is_kept() {
+        let mut e = Engine::default();
+        let (t, host) = with_a_clip(&mut e);
+        {
+            let c = e.session_mut().find_clip_mut(host).unwrap();
+            c.edit_locked = true;
+            c.start = Q;
+        }
+        let locked = e.session().track(t).unwrap().clips()[0].clone();
+        // A note and a controller one sample before the locked clip, which round to its first tick.
+        let events = [ev(Q - 1, 0, 0x90, 72, 100), ev(Q - 1, 0, 0xB0, 11, 50), ev(Q + Q / 2, 0, 0x80, 72, 0)];
+        let range = Range::new(0, 4 * Q);
+        let take = record(&mut e, range, MidiPass::Linear, &events, &style(false, &[true], MergeRelease::default()));
+        assert!(take.merged.is_empty() && take.clips.len() == 1, "{take:?}");
+        let clips = e.session().track(t).unwrap().clips().to_vec();
+        assert!(clips.contains(&locked), "the locked clip is as it was");
+        let new = clips.iter().find(|c| c.id == take.clips[0]).unwrap();
+        assert!(midi_of(new).notes.iter().any(|n| n.pitch == 72), "the note is in the new clip: {:?}", midi_of(new));
+        assert!(midi_of(new).ctrls.iter().any(|c| matches!(c.kind, CtrlKind::Cc(11))), "the controller is in the new clip: {:?}", midi_of(new));
     }
 
     #[test]

@@ -73,7 +73,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   switches (Setup › Playback Engine, also opened by Setup › MIDI › MIDI Input Devices) are app
   preferences. User guide: [midi-input.md](midi-input.md). On Linux, live play was checked with
   a hardware keyboard (Akai MPK mini 3) and recording with a virtual one;
-  **not yet on macOS or Windows** (type-checked only).
+  **no hardware keyboard has been tried on macOS or Windows yet** (loop and merge recording
+  were checked there with a scripted virtual source, below).
 - **Done (2026-11-26):** MIDI loop and merge recording: MIDI Merge merges a pass into the clips
   already on the track, Loop Playback loops a MIDI-only pass with each round merged or replacing,
   Loop Record makes a take per round with new material on numbered playlists, and MIDI Merge

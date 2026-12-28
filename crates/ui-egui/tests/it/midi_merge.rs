@@ -5,6 +5,7 @@ use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
+use soundcraft_time::Range;
 use soundcraft_ui_egui::{Services, SoundApp};
 
 #[test]
@@ -25,7 +26,11 @@ fn midi_merge_is_dimmed_while_loop_record_is_on() {
     h.get_by_label("MIDI Merge").click();
     h.run_steps(2);
     assert!(h.state().engine.session().edit.midi_merge, "the button runs options.midi_merge");
+    // An insertion point is not looped by Record: its pass merges, and the button stays enabled.
     h.state_mut().run("options.loop_record", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    assert!(!h.get_by_label("MIDI Merge").accesskit_node().is_disabled(), "Record would not loop an insertion point");
+    h.state_mut().engine.session_mut().edit.selection = Range::new(96_000, 288_000);
     h.run_steps(2);
     assert!(h.get_by_label("MIDI Merge").accesskit_node().is_disabled());
 }
@@ -37,6 +42,7 @@ fn midi_merge_release_mode_is_chosen_by_keyboard_on_the_transport() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.ui.show_transport = true;
     app.run("view.transport_midi_controls", json!({"value": true})).unwrap();
+    app.engine.session_mut().edit.selection = Range::new(96_000, 288_000);
     app.run("options.loop_record", json!({"value": true})).unwrap();
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(

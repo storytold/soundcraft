@@ -27,7 +27,8 @@ impl SoundApp {
     /// The record mode the Record buttons show, by its name, or `None` in Normal mode,
     /// which shows nothing. Loop Record is the only other mode drawn yet.
     /// It is shown for a pass that loop-records and, when stopped, for the pass Record would
-    /// start. Record pressed while playing punches in, and a punch-in pass records as a normal
+    /// start: with Loop Record on, a selection the transport loops (an insertion point or a
+    /// selection too short to loop is recorded as a punch or in a line, where MIDI Merge applies). Record pressed while playing punches in, and a punch-in pass records as a normal
     /// pass even when Loop Record is on and a loop plays (looping playback does not turn on loop
     /// recording; audio records it in a line too).
     pub(crate) fn record_mode(&self) -> Option<&'static str> {
@@ -35,7 +36,11 @@ impl SoundApp {
         let looping = if t.recording {
             self.take_plan.as_ref().is_some_and(|p| p.pass.is_some())
         } else {
-            !t.playing && self.engine.session().edit.loop_record
+            // The selection `start_recording` loops: Loop Record needs one the transport loops.
+            !t.playing && {
+                let e = &self.engine.session().edit;
+                e.loop_record && !e.selection.is_empty() && soundcraft_playback::loops(e.selection)
+            }
         };
         looping.then_some("Loop Record mode")
     }
@@ -612,8 +617,14 @@ mod tests {
     #[test]
     fn the_record_buttons_name_loop_record_only_for_a_pass_that_loop_records() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.session_mut().edit.selection = Range::new(96_000, 288_000);
         app.engine.session_mut().edit.loop_record = true;
         assert_eq!(app.record_mode(), Some("Loop Record mode"), "stopped: Record starts a Loop Record pass");
+        // An insertion point, or a selection too short to loop, is recorded as a punch or in a
+        // line: Record does not loop there.
+        app.engine.session_mut().edit.selection = Range::point(96_000);
+        assert_eq!(app.record_mode(), None, "nothing to loop");
+        app.engine.session_mut().edit.selection = Range::new(96_000, 288_000);
         // Playing: Record punches in, which records in Normal mode (Loop Playback does not enable
         // loop recording).
         app.engine.transport.playing = true;

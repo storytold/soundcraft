@@ -1141,6 +1141,30 @@ fn a_pass_punched_into_a_loop_that_went_round_just_before_record_starts_where_th
 }
 
 #[test]
+fn a_pass_punched_in_before_the_loop_start_while_the_loop_plays_is_not_taken_for_a_wrap() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let looped = Range::new(2_048, 6_144);
+    tx.send(Cmd::Play { from: 2_500, end: None, looped: Some(looped) }).unwrap();
+    feed.set_clock(10_000);
+    st.fill(&mut out, 2);
+    // The playhead is located before the loop start while the loop plays (it has not gone round),
+    // and Record is pressed there.
+    tx.send(Cmd::Locate(500)).unwrap();
+    st.fill(&mut out, 2);
+    feed.begin_pass();
+    feed.receive(0, &[0x90, 60, 100]);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(feed.pass_started_at(), Some(500 + 1_024), "where the playhead stood, not a loop length later");
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert!(!rec[0].is_wrap(), "the loop has not gone round: {rec:?}");
+    assert!(rec[0].at < looped.start, "the key was played before the loop start, not a loop length later: {rec:?}");
+}
+
+#[test]
 fn a_pass_begun_while_the_start_command_is_read_starts_where_the_playhead_stands() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Play { from: 1_000, end: None, looped: Some(Range::new(0, 4096)) }).unwrap();

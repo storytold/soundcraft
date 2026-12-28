@@ -3,9 +3,11 @@
 SoundCraft plays MIDI keyboards and pads through its instruments and records what is played into
 MIDI clips.
 
-**Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM). It has been
-played and recorded on Linux only; on macOS and Windows the code builds but has not been tried
-with a device yet. There is no MIDI input on FreeBSD or in the web version. MIDI output and MIDI
+**Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM). On Linux, live
+play was checked with a hardware keyboard and recording with a virtual one. Loop and merge
+recording were checked on macOS and Windows with a scripted virtual source (on Linux they are
+type-checked only); no hardware keyboard has been tried on macOS or Windows yet. There is no MIDI
+input on FreeBSD or in the web version. MIDI output and MIDI
 clock are not there yet (see [gaps.md](gaps.md), G-02). Loop and merge recording: section 5.
 
 ## 1. Switch a device on
@@ -93,12 +95,14 @@ What a pass does with the MIDI already on a track depends on the record mode.
 | **Loop Playback** on, Loop Record off, only MIDI tracks record-enabled | Record (from stop) loops the selection, after the pre-roll. With MIDI Merge each round is merged into what the rounds before it recorded, so you can play the hi-hats in one round and the kick in the next. Without it the last round in which you played something replaces the others; a round in which nothing was played changes nothing, and a round cut short by Stop (the first one too, when you stop before the loop goes round) replaces only up to where it stopped. |
 | **Loop Playback** on with an audio track record-enabled | The pass runs in a line, as audio recording does. |
 | Record pressed while a loop plays (punch-in) | The pass records as a normal pass over the loop, merged or replacing as **MIDI Merge** says, even with Loop Record on: a loop that is already playing does not turn the pass into a Loop Record pass. Its first round starts at the punch-in point, so with Replace that round leaves what lies before the punch-in point; a later round covers the whole loop and, with Replace, may replace it. |
-| **Loop Record** | Every round of the loop in which a track received new material (a key pressed or a controller moved) is a take of its own, the length of the loop. The first replaces what the loop covers on the track's playlist; each further one goes on a new playlist named after the track (*Keys.02*, *Keys.03*…), which becomes the track's. Earlier takes stay on their playlists. MIDI Merge has no effect, and its button in the Transport window is dimmed. A last round cut short by Stop is kept when something was played in it. |
+| **Loop Record** | Every round of the loop in which a track received new material (a key pressed or a controller moved; a sustain-type pedal let go or a lone key release is not) is a take of its own, the length of the loop. The first replaces what the loop covers on the track's playlist; each further one goes on a new playlist named after the track (*Keys.02*, *Keys.03*…), which becomes the track's. Earlier takes stay on their playlists. MIDI Merge has no effect, and its button in the Transport window is dimmed. A last round cut short by Stop is kept when something was played in it. |
 
 - While **Options › Loop Record** is on, the Record buttons (Edit window toolbar and Transport
   window) show a loop symbol and their tooltip says *Loop Record mode*: when
-  stopped, and during a pass started in Loop Record mode. While playing, and during a punch-in
-  pass, they show the normal mode and **MIDI Merge** is not dimmed.
+  stopped with a selection that loops (an insertion point, or a selection too short to loop, is
+  recorded as a punch or in a line, where **MIDI Merge** applies), and during a pass started in
+  Loop Record mode. While playing, and during a punch-in pass, they show the normal mode and
+  **MIDI Merge** is not dimmed.
 - The **MIDI Merge** button's tooltip says what Merge and Replace do and that a right-click
   chooses the release mode.
 - **MIDI Merge** can be switched during a pass. Each round (the whole pass, when it does not

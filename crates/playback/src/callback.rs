@@ -437,7 +437,11 @@ impl AudioState {
         // playhead lags behind this one, by a round when the loop went round just before Record.
         if pass.begun && !pass.running && feed.begin_pending() {
             let mut began = pass.pos.saturating_sub(take_frames(feed.record_from()));
+            // Only a playhead inside the loop can have gone round: one still before the loop start
+            // (located there while the loop plays) has not entered it, and the pass began before
+            // the loop start.
             if let Some(l) = pass.looped
+                && pass.pos >= l.start
                 && began < l.start
             {
                 let len = l.len().max(1);
