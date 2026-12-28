@@ -827,6 +827,125 @@ fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
     assert_eq!(app.edit_layout.zoom_back, Some(120.0));
 }
 
+/// #1250: each track header has a track height button that lists the presets and sets the height.
+#[test]
+fn the_track_height_button_sets_the_tracks_height() {
+    let mut h = harness(2);
+    h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+    let before = h.state().engine.session().tracks[1].height;
+    assert_ne!(before, TrackHeight::Large);
+    let id = h.state().engine.session().tracks[0].id;
+    let name = h.state().engine.session().tracks[0].name.clone();
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    assert!(h.query_by_label("extreme").is_some(), "the presets are listed");
+    assert!(h.query_by_label("Fit to Window").is_some(), "Fit to Window is listed");
+    h.get_by_label("large").click();
+    h.run_steps(8);
+    let s = h.state().engine.session();
+    assert_eq!(s.track(id).map(|t| t.height), Some(TrackHeight::Large));
+    assert_eq!(s.tracks[1].height, before, "only the clicked track changes");
+}
+
+/// The height button's menu takes the selection and the modifiers held over it: a selected track
+/// brings the selection, Alt every shown track, Alt+Shift every selected one.
+#[test]
+fn the_track_height_menu_reaches_the_selection_and_modifier_targets() {
+    let alt_shift = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+    // (modifiers, selected tracks, tracks that change), clicking track 0's button; track 3 is hidden.
+    let cases: [(egui::Modifiers, &[usize], &[usize]); 3] =
+        [(egui::Modifiers::NONE, &[0, 1], &[0, 1]), (egui::Modifiers::ALT, &[], &[0, 1, 2]), (alt_shift, &[1, 3], &[0, 1, 3])];
+    for (mods, selected, changed) in cases {
+        let mut h = harness(4);
+        let s = h.state_mut().engine.session_mut();
+        s.tracks[3].hidden = true;
+        s.edit.selected_tracks = selected.iter().map(|&i| s.tracks[i].id).collect();
+        let name = s.tracks[0].name.clone();
+        h.run_steps(4);
+        h.get_by_label(&format!("Track height for {name}")).click();
+        h.run_steps(8);
+        h.get_by_label("large").click_modifiers(mods);
+        h.run_steps(8);
+        let large: Vec<usize> = (0..4).filter(|&i| h.state().engine.session().tracks[i].height == TrackHeight::Large).collect();
+        assert_eq!(large, changed, "{mods:?} with {selected:?} selected");
+    }
+}
+
+/// #1250: Fit to Window sizes the targeted track(s) to the Edit window's track area, and the menu
+/// marks Fit to Window when Zoom Toggle is showing the track at a fitted height.
+#[test]
+fn the_track_height_button_fits_tracks_to_the_window() {
+    let cases: [(egui::Modifiers, &[usize], &[usize]); 3] =
+        [(egui::Modifiers::NONE, &[], &[0]), (egui::Modifiers::NONE, &[0, 1], &[0, 1]), (egui::Modifiers::ALT, &[], &[0, 1, 2])];
+    for (mods, selected, changed) in cases {
+        let mut h = harness(4);
+        let s = h.state_mut().engine.session_mut();
+        s.tracks[3].hidden = true;
+        let before: Vec<TrackHeight> = s.tracks.iter().map(|t| t.height).collect();
+        s.edit.selected_tracks = selected.iter().map(|&i| s.tracks[i].id).collect();
+        let name = s.tracks[0].name.clone();
+        h.run_steps(4);
+        let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+        let want = ((view_h - changed.len() as f32 * super::layout::GUTTER) / changed.len() as f32).floor();
+        h.get_by_label(&format!("Track height for {name}")).click();
+        h.run_steps(8);
+        h.get_by_label("Fit to Window").click_modifiers(mods);
+        h.run_steps(8);
+        let s = h.state().engine.session();
+        for (i, &prev) in before.iter().enumerate() {
+            if changed.contains(&i) {
+                assert_eq!(s.tracks[i].height, TrackHeight::Fit(want as u16), "track {i} fits with {mods:?} and {selected:?} selected");
+            } else {
+                assert_eq!(s.tracks[i].height, prev, "track {i} unchanged with {mods:?} and {selected:?} selected");
+            }
+        }
+        if mods.is_none() && selected.is_empty() {
+            h.get_by_label(&format!("Track height for {name}")).click();
+            h.run_steps(8);
+            assert_eq!(h.get_by_label("Fit to Window").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        }
+    }
+
+    let mut h = harness(2);
+    let id = h.state().engine.session().tracks[0].id;
+    let name = h.state().engine.session().tracks[0].name.clone();
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![id];
+    h.run_steps(4);
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": 1000.0, "height_px": 500.0})).unwrap();
+    h.run_steps(4);
+    assert!(matches!(h.state().engine.shown_height(&h.state().engine.session().tracks[0]), TrackHeight::Fit(_)));
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    assert_eq!(h.get_by_label("Fit to Window").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_ne!(h.get_by_label("medium").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+}
+
+/// Fit to Window with a row left out between two targets leaves room for that row, and the view
+/// scrolls to the first fitted track, so both targets fit the track area together.
+#[test]
+fn fit_to_window_with_a_row_between_the_targets_fits_them_in_the_view() {
+    let mut h = harness(4);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.selected_tracks = vec![s.tracks[1].id, s.tracks[3].id];
+    let (ids, name) = ([s.tracks[0].id, s.tracks[1].id, s.tracks[2].id, s.tracks[3].id], s.tracks[1].name.clone());
+    h.run_steps(4);
+    let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    h.get_by_label("Fit to Window").click();
+    h.run_steps(8);
+    let e = &h.state().engine;
+    let s = e.session();
+    for id in [ids[1], ids[3]] {
+        assert!(matches!(s.track(id).map(|t| t.height), Some(TrackHeight::Fit(_))), "{id:?} is fitted");
+    }
+    let row = |i: usize| super::layout::track_height(e, s.track(ids[i]).unwrap());
+    let span = row(1) + row(2) + row(3) + 2.0 * super::layout::GUTTER;
+    assert!(span <= view_h, "both targets and the row between take {span} of the {view_h} the track area has");
+    assert!(span > view_h - 3.0 * super::layout::GUTTER, "and fill it: {span} of {view_h}");
+    assert_eq!(h.state().edit_layout.scroll_y, row(0) + super::layout::GUTTER, "the first fitted track is at the top of the view");
+}
+
 fn harness(n: usize) -> Harness<'static, SoundApp> {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"count": n})).unwrap();
