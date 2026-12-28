@@ -89,6 +89,8 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            #[cfg(test)]
+            arm_in_test: None,
             take_tail: None,
             take_unread: false,
             take_notice: None,

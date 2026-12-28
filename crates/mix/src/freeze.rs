@@ -196,10 +196,10 @@ fn same_sound(a: &Session, x: &Track, b: &Session, y: &Track) -> bool {
         && settings(a, x) == settings(b, y)
 }
 
-/// The Clip Effects of a track's clips and its real-time properties: what the session keeps by name.
+/// The Clip Effects and clip gain bypasses of a track's clips and its real-time properties: what the session keeps by name.
 fn settings<'a>(s: &'a Session, t: &Track) -> Vec<(&'a str, f64)> {
     let named = s.edit.values.iter().map(|(k, v)| (k.as_str(), *v)).chain(s.edit.flags.iter().map(|k| (k.as_str(), 1.0)));
-    let mut kept: Vec<_> = named.filter(|(k, _)| ["rtp.", "midi.offset.", "clip_fx."].iter().any(|p| k.starts_with(p))).collect();
+    let mut kept: Vec<_> = named.filter(|(k, _)| ["rtp.", "midi.offset.", "clip_fx.", "clip_gain."].iter().any(|p| k.starts_with(p))).collect();
     if kept.is_empty() {
         return kept;
     }
