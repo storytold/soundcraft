@@ -5098,6 +5098,8 @@ struct Reloading {
     /// How many times it was prepared.
     prepares: std::sync::atomic::AtomicUsize,
     loading: std::sync::atomic::AtomicBool,
+    /// Whether it got to process or to idle at all.
+    ran: std::sync::atomic::AtomicBool,
     dropped: std::sync::atomic::AtomicBool,
 }
 
@@ -5114,7 +5116,9 @@ struct Reloads {
     /// A note came, so there is another latency to report.
     found: bool,
     line: std::collections::VecDeque<f32>,
+    /// Frames in the next block where a note starts and ends.
     on: Option<usize>,
+    off: Option<usize>,
     held: bool,
 }
 
@@ -5133,6 +5137,7 @@ impl Reloads {
             found: false,
             line: Default::default(),
             on: None,
+            off: None,
             held: false,
         }
     }
@@ -5160,7 +5165,7 @@ impl Plugin for Reloads {
     }
     fn reset(&mut self) {
         self.line.iter_mut().for_each(|x| *x = 0.0);
-        (self.on, self.held) = (None, false);
+        (self.on, self.off, self.held) = (None, None, false);
     }
     fn set_param(&mut self, id: &str, v: f32) -> bool {
         self.inner.set_param(id, v)
@@ -5172,19 +5177,24 @@ impl Plugin for Reloads {
         self.found = true;
         self.on = (!self.loading()).then_some(at);
     }
+    fn note_off(&mut self, at: usize, _: u8) {
+        self.off = Some(at);
+    }
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.seen.ran.store(true, std::sync::atomic::Ordering::Relaxed);
         for i in 0..frames {
-            self.held |= self.on == Some(i);
+            self.held = (self.held && self.off != Some(i)) || self.on == Some(i);
             self.line.push_back(if self.held { 1.0 } else { 0.0 });
             let x = self.line.pop_front().unwrap();
             io.iter_mut().for_each(|c| c[i] = x);
         }
-        self.on = None;
+        (self.on, self.off) = (None, None);
     }
     fn latency(&self) -> usize {
         self.reported
     }
     fn idle(&mut self) {
+        self.seen.ran.store(true, std::sync::atomic::Ordering::Relaxed);
         let loading = self.loading();
         if loading {
             use std::io::Read as _;
@@ -5199,8 +5209,8 @@ impl Plugin for Reloads {
     }
 }
 
-/// A render of a note at 100 on `plugin`, and what the plugin shows of itself.
-fn render_of(plugin: Reloads) -> (Session, RangeRender, Arc<Reloading>) {
+/// A session with a note at 100 on an instrument track, held to the end of its clip at 96100.
+fn session_that_reloads() -> (Session, TrackId) {
     let mut s = Session::default();
     s.edit.delay_compensation = true;
     let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
@@ -5209,6 +5219,12 @@ fn render_of(plugin: Reloads) -> (Session, RangeRender, Arc<Reloading>) {
     let mut notes = soundcraft_midi::Sequence::default();
     notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
     s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 100, 96_000, notes));
+    (s, inst)
+}
+
+/// A render of it on `plugin`, and what the plugin shows of itself.
+fn render_of(plugin: Reloads) -> (Session, RangeRender, Arc<Reloading>) {
+    let (s, inst) = session_that_reloads();
     let seen = plugin.seen.clone();
     let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
     r.engine().set_external_instances(true);
@@ -5265,6 +5281,102 @@ fn a_latency_that_never_settles_does_not_wait_the_longest_time_again_and_again()
     let again = seen.prepares.load(std::sync::atomic::Ordering::Relaxed);
     assert!(again > 1, "it started over {again} times");
     assert!(started.elapsed() < limit * 2, "it waited {:?} with a limit of {limit:?}, over {again} new starts", started.elapsed());
+}
+
+/// Runs `f` where the instrument of [`session_that_reloads`] is what `make` gives, and tells what the
+/// last one made shows of itself.
+fn with_reloads<T>(make: impl Fn() -> Reloads + 'static, f: impl FnOnce(&dyn Fn() -> Arc<Reloading>) -> T) -> T {
+    let last: std::rc::Rc<std::cell::RefCell<Arc<Reloading>>> = Default::default();
+    let made = last.clone();
+    instances::register_test_plugin("clap:test.reloads", move || {
+        let plugin = make();
+        *made.borrow_mut() = plugin.seen.clone();
+        Box::new(plugin)
+    });
+    let out = f(&|| last.borrow().clone());
+    instances::unregister_test_plugin("clap:test.reloads");
+    out
+}
+
+/// The timing the stems of a mix are rendered with is that of the mix once its instruments found their
+/// latencies, also when they still load where it is measured.
+#[test]
+fn the_timing_of_a_mix_waits_for_an_instrument_that_loads() {
+    let (mut s, inst) = session_that_reloads();
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(inst).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let of = |plugin: fn() -> Reloads| with_reloads(plugin, |_| Alignment::of(&s, Range::new(0, 4096)));
+    let known = of(|| {
+        let mut plugin = Reloads::new(0, std::time::Duration::ZERO);
+        plugin.reported = 64;
+        plugin
+    });
+    assert!(known.path.is_some() && known.tracks >= 64, "{known:?}");
+    assert_eq!(of(|| Reloads::new(1, Reloads::LOADS)), known);
+}
+
+/// A freeze gives its caller the thread back while the instrument loads, so its window can draw and drop
+/// it, and has all of what the track plays when it goes on.
+#[test]
+fn a_freeze_waits_for_an_instrument_that_loads() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (s, inst) = session_that_reloads();
+    for cancel in [true, false] {
+        with_reloads(
+            || Reloads::new(1, Reloads::LOADS),
+            |seen| {
+                let mut freeze = crate::FreezeRender::new(&s, inst).unwrap();
+                let mut waited = 0;
+                let out = loop {
+                    let done = freeze.step(|| false).unwrap();
+                    if done.is_some() {
+                        break done;
+                    }
+                    if seen().loading.load(Relaxed) {
+                        assert_eq!(freeze.progress(), 0.0, "nothing is rendered while it loads");
+                        waited += 1;
+                        // The second time is the one after its latency changed.
+                        if cancel && seen().prepares.load(Relaxed) > 1 {
+                            break None;
+                        }
+                    }
+                };
+                assert!(waited > 0, "the freeze kept the thread while the instrument loaded");
+                drop(freeze);
+                assert!(seen().dropped.load(Relaxed), "the instrument goes with the freeze");
+                assert_eq!(out.is_none(), cancel);
+                let Some(out) = out else { return };
+                assert_eq!(out[0].iter().position(|x| x.abs() > 0.1), Some(100), "where the note starts");
+                assert_eq!(out[0].iter().skip(100).position(|x| x.abs() < 0.1), None, "where it stops");
+                assert_eq!(out[0].len(), 96_100, "it goes on to the end of its clip");
+            },
+        );
+    }
+}
+
+/// A frozen track plays its render: its instrument isn't run, given time to load, or waited for.
+#[test]
+fn a_render_does_not_wait_for_the_instrument_of_a_frozen_track() {
+    let (mut s, inst) = session_that_reloads();
+    let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 8192]; 2] };
+    s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(audio)));
+    freeze::set_frozen_source(&mut s, inst, Some(SourceId(905)));
+    with_reloads(
+        || Reloads::new(1, Reloads::LOADS),
+        |seen| {
+            let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+            let mut n = 0;
+            while let Some((chunk, k)) = r.next_block(&s) {
+                assert!(k > 0, "the render waited after {n} samples");
+                assert!(chunk[0][..k].iter().all(|x| x.abs() > 0.1), "the render of the track plays");
+                n += k;
+            }
+            assert_eq!(n, 4096);
+            assert!(!seen().ran.load(std::sync::atomic::Ordering::Relaxed), "its instrument ran");
+        },
+    );
 }
 
 /// A master fader's breakpoint acts on its own sample too.

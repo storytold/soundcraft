@@ -807,13 +807,13 @@ impl MixEngine {
     /// every note that sounds. A render is far ahead by then, so silence alone doesn't cover it, and they
     /// are waited for, once for all of them. What they processed before that doesn't warm them up either
     /// (Ample Guitar VC), so they run on silence once more after the wait. `None` without such an
-    /// instrument. Offline only: it allocates.
+    /// instrument: that of a frozen track isn't played. Offline only: it allocates.
     pub(crate) fn start_warm_up(&mut self, s: &Session, pos: Samples, seconds: f64) -> Option<WarmUp> {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
         let mut warmed = Vec::new();
         for t in s.tracks.iter().filter(|t| is_live(t)) {
-            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let Some(strip) = self.strips.get_mut(&t.id).filter(|st| !st.plays_frozen) else { continue };
             let before = strip.instrument.as_ref().map(|i| i.plugin.latency());
             if strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block) {
                 warmed.push((t.id, before));
@@ -915,11 +915,12 @@ impl MixEngine {
     }
 
     /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
-    /// blocks, the audio thread never does. True when an insert's or an instrument's latency
-    /// changed (both are delay-compensated).
+    /// blocks, the audio thread never does. Not for those of a track that plays its frozen audio: they
+    /// aren't heard, and some would load their sounds in it. True when an insert's or an instrument's
+    /// latency changed (both are delay-compensated).
     pub(crate) fn idle_plugins(&mut self) -> bool {
         let mut changed = false;
-        for s in self.strips.values_mut() {
+        for s in self.strips.values_mut().filter(|s| !s.plays_frozen) {
             for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
                 let before = p.plugin.latency();
                 p.plugin.idle();

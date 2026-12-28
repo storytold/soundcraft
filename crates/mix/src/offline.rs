@@ -259,6 +259,8 @@ impl RangeRender {
             Some(begun) => begun,
             None => {
                 self.eng.ensure_synced(s);
+                // The plugins of a track that plays its frozen audio get none of this.
+                self.eng.pick_frozen(s, super::any_solo(s), self.start);
                 let changed = self.eng.idle_plugins();
                 Starting { instruments: self.eng.start_warm_up(s, self.start, INSTRUMENT_WARM_UP_SECONDS), changed, before: 0 }
             }
