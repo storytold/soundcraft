@@ -171,6 +171,12 @@ impl<T: FromFile> Reader<T> {
         self.shared.state().listing += 1;
     }
 
+    /// Whether nothing is waiting to be read and no thread reads: all that was asked for is known.
+    pub fn idle(&self) -> bool {
+        let s = self.shared.state();
+        !s.running && s.jobs.is_empty() && s.rest.is_empty() && s.dated.is_empty()
+    }
+
     pub fn version(&self) -> u64 {
         self.shared.state().version
     }

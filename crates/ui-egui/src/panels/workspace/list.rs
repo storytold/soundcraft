@@ -154,15 +154,18 @@ pub(super) struct Order {
     chosen: Option<(PathBuf, Option<usize>)>,
     /// What was known of the files is gone (see [`Order::hold`]): all of it is asked for again.
     refill: bool,
+    /// The rows stay until the files were read again, however long that takes.
+    held: bool,
 }
 
 impl Order {
     /// What was read of the files is dropped, as when someone else takes over. The rows stay as they
-    /// are for the time the order stands, so that a press lands on the row it was aimed at, and are
-    /// sorted again once the files were read again. No detail of the old reading is shown meanwhile.
+    /// are until the files were read again, however long that takes, so that a press lands on the
+    /// row it was aimed at; then they are sorted once, by all that was read. No detail of the old
+    /// reading is shown meanwhile.
     pub(super) fn hold(&mut self) {
         if self.of.is_some() {
-            (self.at, self.stands, self.refill) = (Some(Instant::now()), self.stands.max(SETTLE), true);
+            (self.at, self.stands, self.refill, self.held) = (Some(Instant::now()), self.stands.max(SETTLE), true, true);
         }
     }
 }
@@ -191,7 +194,9 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
         // The rows stay while it is read again, the files on screen first.
         w.details.want_all(entries.iter().filter(|e| !e.2).map(|e| e.0.as_path()), sort == Column::Date);
     }
-    if !same || (news && settled) {
+    // (the reader ends its thread with a repaint, which is when the rows are sorted)
+    let waiting = w.order.held && !w.details.idle();
+    if !same || (news && settled && !waiting) {
         let began = Instant::now();
         let rows = w.details.with(|known, stamps| {
             let key = |path: &Path| match known.get(path) {
@@ -212,8 +217,9 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
             rows: Arc::new(rows),
             chosen: None,
             refill: false,
+            held: false,
         };
-    } else if news {
+    } else if news && !waiting {
         ctx.request_repaint_after(w.order.stands);
     }
     Arc::clone(&w.order.rows)
@@ -551,7 +557,13 @@ mod tests {
         app.workspace.order.hold();
         assert_eq!(*order(&mut app, &entries, &ctx), [2, 0, 1], "the rows stay while the order stands");
         assert!(!app.workspace.order.refill, "the files were asked for again");
+        assert!(!app.workspace.details.idle(), "they are not read yet");
+        // However long it takes, the rows stay until they are read.
         app.workspace.order.at = Instant::now().checked_sub(Duration::from_secs(60));
+        assert_eq!(*order(&mut app, &entries, &ctx), [2, 0, 1], "the rows stay while the files are read again");
+        // (nothing is left to read)
+        app.workspace.details.want_all(std::iter::empty(), false);
+        assert!(app.workspace.details.idle());
         assert_eq!(*order(&mut app, &entries, &ctx), [0, 1, 2], "then they are sorted by what was read again");
     }
 
