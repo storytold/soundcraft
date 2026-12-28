@@ -596,7 +596,24 @@ impl Autosave {
     }
 
     #[cfg(windows)]
-    fn new_lock(dir: &Path, _directory: &same_file::Handle) -> Result<same_file::Handle> {
+    fn new_lock(dir: &Path, directory: &same_file::Handle) -> Result<same_file::Handle> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Pin the actual folder without FILE_SHARE_DELETE through publication. A
+        // path swapped since ensure_locked must not receive this session's lock.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_SHARE_READ_WRITE: u32 = 0x3;
+        let canonical = std::fs::canonicalize(dir).map_err(|err| io_error(dir, err))?;
+        let dir = canonical.as_path();
+        let pinned = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .and_then(same_file::Handle::from_file)
+            .map_err(|err| io_error(dir, err))?;
+        if &pinned != directory {
+            return Err(EngineError::Io(format!("{}: autosave folder changed", dir.display())));
+        }
         let staged = tempfile::NamedTempFile::new_in(dir).map_err(|err| io_error(dir, err))?;
         staged.as_file().try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
         let file = staged.persist_noclobber(dir.join(LOCK)).map_err(|err| io_error(dir, err.error))?;
@@ -2252,6 +2269,19 @@ mod tests {
         assert!(active.relock_after_remount().is_err());
         active.discard();
         assert_eq!(std::fs::read(&path).unwrap(), b"another owner");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_repair_refuses_a_different_windows_folder_before_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let a = Autosave::create(root.path(), "Open").unwrap();
+        // Present a different folder at the point after the ownership check.
+        let replacement = root.path().join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        assert!(Autosave::new_lock(&replacement, &a.directory).is_err());
+        assert!(std::fs::read_dir(&replacement).unwrap().next().is_none());
+        assert!(a.check_lock().unwrap());
     }
 
     #[cfg(unix)]
