@@ -31,7 +31,7 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
-    #[serde(rename = "he")]
+    #[serde(rename = "he", alias = "iw")]
     Hebrew,
 }
 

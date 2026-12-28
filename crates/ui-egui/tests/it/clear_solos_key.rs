@@ -53,6 +53,8 @@ fn the_solo_keys_name_starts_with_its_letter_in_every_language() {
     for language in soundcraft_ui_egui::localization::Language::ALL {
         let name = language.text(NAME);
         assert!(name.starts_with('S'), "{language:?}: {name}");
+        // Without system fonts a language that needs one (Hebrew) falls back to English.
+        let shown = if language.is_supported_with_system_fonts(false) { name } else { NAME };
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         app.ui.language = language;
         app.set_system_fonts(false);
@@ -68,6 +70,6 @@ fn the_solo_keys_name_starts_with_its_letter_in_every_language() {
                 app,
             );
         h.run_steps(3);
-        h.get_by_role_and_label(Role::Button, name);
+        h.get_by_role_and_label(Role::Button, shown);
     }
 }

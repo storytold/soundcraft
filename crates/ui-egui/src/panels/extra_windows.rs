@@ -207,12 +207,14 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
             if let Some(choice) = selected_language {
                 let _ = app.run("ui.language", json!({"language": choice.id()}));
             }
-            if language != app.ui.language {
+            if app.effective_language() != app.ui.language {
                 let t = Tokens::current();
                 ui.label(
-                    egui::RichText::new("Saved Hebrew preference is unavailable without a Hebrew system font; showing English.")
-                        .small()
-                        .color(t.text_dim),
+                    egui::RichText::new(crate::localization::text(
+                        "Saved Hebrew preference is unavailable without a Hebrew system font; showing English.",
+                    ))
+                    .small()
+                    .color(t.text_dim),
                 );
             }
             let mut chosen = None;

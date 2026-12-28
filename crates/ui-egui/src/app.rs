@@ -35,7 +35,7 @@ impl SoundApp {
 
     /// Language currently active in the UI; falls back to English when a persisted Hebrew choice
     /// cannot draw because no Hebrew system font is available.
-    pub(crate) fn effective_language(&self) -> crate::localization::Language {
+    pub fn effective_language(&self) -> crate::localization::Language {
         if self.ui.language.is_supported_with_system_fonts(self.system_fonts) { self.ui.language } else { crate::localization::Language::English }
     }
 
@@ -207,15 +207,16 @@ impl SoundApp {
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
         let active_language = self.effective_language();
+        let _language = crate::localization::enter(active_language);
         if active_language != self.ui.language {
             if !self.hebrew_font_notice_shown {
-                self.ui.status = "Hebrew interface is unavailable without a Hebrew system font; showing English".to_owned();
+                self.ui.status =
+                    crate::localization::text("Hebrew interface is unavailable without a Hebrew system font; showing English").to_owned();
                 self.hebrew_font_notice_shown = true;
             }
         } else {
             self.hebrew_font_notice_shown = false;
         }
-        let _language = crate::localization::enter(active_language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
@@ -266,6 +267,8 @@ impl SoundApp {
         self.last_frame = Some(self.uptime);
         crate::control::expire_gestures(self, ctx);
         crate::control::drain(self, ctx);
+        let active_language = self.effective_language();
+        let _language = crate::localization::enter(active_language);
         let rtl = active_language.direction() == craft_ui::runtime::env::Direction::Rtl;
         if theme_changed || ctx.global_style().right_to_left != rtl {
             ctx.all_styles_mut(|s| s.right_to_left = rtl);
@@ -354,7 +357,7 @@ impl SoundApp {
             // cancelled synthetic press's events are not read: like `ui_pass`, wait for the next
             // input hook to cancel it, so its release is not taken for a click.
             if !self.cancel_synthetic_pointer {
-                let _language = crate::localization::enter(self.ui.language);
+                let _language = crate::localization::enter(self.effective_language());
                 crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
             }
         });

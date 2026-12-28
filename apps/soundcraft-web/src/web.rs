@@ -143,7 +143,7 @@ impl WebShell {
         self.app.dialogs.open = None;
         let (inbox, ctx) = (self.inbox.clone(), ctx.clone());
         let (label, exts) = {
-            let _language = localization::enter(self.app.ui.language);
+            let _language = localization::enter(self.app.effective_language());
             purpose.filter()
         };
         wasm_bindgen_futures::spawn_local(async move {
@@ -184,7 +184,7 @@ impl WebShell {
     }
 
     fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) {
-        let _language = localization::enter(self.app.ui.language);
+        let _language = localization::enter(self.app.effective_language());
         let e = &mut self.app.engine;
         let at = e.session().edit.selection.start.max(0);
         let result = match purpose {
