@@ -10058,3 +10058,22 @@ fn a_second_delete_where_a_file_holds_two_keys_takes_the_other_and_no_clips() {
         assert_eq!((keys(&h).len(), h.state().engine.session().all_clips().count()), (left, clips));
     }
 }
+
+/// A focused key that goes away (here removed by a script) hands its focus to the nearest key in view, so the next
+/// Delete takes that key and not the selected clips.
+#[test]
+fn a_focused_key_that_goes_away_hands_its_focus_on() {
+    let (mut h, [first, second]) = harness_with_keys();
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    h.run_steps(3);
+    let clips = h.state().engine.session().all_clips().count();
+    key_control(&h, "D major").focus();
+    h.run_steps(3);
+    h.state_mut().run("event.key_change_remove", json!({"at": second})).unwrap();
+    h.run_steps(5);
+    assert!(key_control(&h, "F# minor").is_focused(), "the focus goes to the nearest key");
+    h.key_press(egui::Key::Delete);
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().all_clips().count(), clips, "Delete leaves the clips alone");
+    assert!(keys(&h).iter().all(|(at, _)| *at != first), "it took the key that had the focus");
+}

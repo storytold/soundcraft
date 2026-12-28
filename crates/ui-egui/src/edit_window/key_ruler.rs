@@ -157,7 +157,8 @@ pub(super) fn key_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter
 }
 
 /// The keys in view as controls in time order, in a group named like the ruler. Enter or Space edits one, Delete
-/// deletes it, and Shift+F10 opens the menu a right-click opens. `ruler` takes the pointer.
+/// deletes it, and Shift+F10 opens the menu a right-click opens. `ruler` takes the pointer. A focused key that leaves the
+/// view passes its focus to the nearest key in view.
 fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place: &RulerRow, ruler: &egui::Response) {
     let RulerRow { tl, row, .. } = *place;
     if !ui.is_visible() || !row.is_positive() {
@@ -176,6 +177,17 @@ fn controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, stops: &[Stop], place:
     // Read before any menu runs: a key that takes the focus from a deleted one must not also act on that key press.
     let focused = group.memory(|memory| memory.focused());
     let shown: Vec<(&Stop, Rect)> = stops.iter().filter_map(|stop| stop.area.map(|area| (stop, area))).collect();
+    // A focused key that leaves the view (scrolled or paged away, undone, removed by a script) hands the focus to the key
+    // nearest to where it was, instead of dropping it: with nothing focused, Delete would clear the selected clips.
+    let last_focused = group.unique_id().with("last_focused");
+    if let Some(&(stop, _)) = shown.iter().find(|(stop, _)| focused == Some(control_id(stop.at))) {
+        group.data_mut(|d| d.insert_temp(last_focused, (control_id(stop.at), stop.at)));
+    } else if let Some((id, at)) = group.data(|d| d.get_temp::<(egui::Id, Samples)>(last_focused))
+        && focused == Some(id)
+        && let Some(&(stop, _)) = shown.iter().min_by_key(|(stop, _)| stop.at.abs_diff(at))
+    {
+        focus(&group, Some(control_id(stop.at)));
+    }
     for (n, &(stop, area)) in shown.iter().enumerate() {
         let control = group.interact(area, control_id(stop.at), Sense::FOCUSABLE);
         let start = s.format_position(stop.at, s.edit.main_counter);
