@@ -3,7 +3,8 @@ use super::{
     Arc, AtomicBool, AtomicU32, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IConnectionPointTrait,
     IHostApplicationTrait, Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use vst3::com_scrape_types::{Construct, Guid, Header, Inherits, Unknown, Wrapper};
 
 // ---- host-side COM objects -----------------------------------------------------------------
 
@@ -34,8 +35,52 @@ impl HostContext {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Class for HostContext {
     type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+}
+
+/// On Linux the host context is also the plugin's `IWaylandHost` (VST3 3.8): Wayland editors draw
+/// on the connection it hands out, the one SoundCraft's editor windows are on.
+#[cfg(target_os = "linux")]
+impl Class for HostContext {
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sb::IWaylandHost);
+}
+
+#[cfg(target_os = "linux")]
+impl sb::IWaylandHostTrait for HostContext {
+    unsafe fn openWaylandConnection(&self) -> *mut vst3::wl_display {
+        super::window::wayland_display().cast::<vst3::wl_display>()
+    }
+
+    /// The connection is shared and stays open for the process.
+    unsafe fn closeWaylandConnection(&self, _display: *mut vst3::wl_display) -> sb::tresult {
+        sb::kResultOk
+    }
+}
+
+/// The `IWaylandHost` that `IHostApplication::createInstance` hands out, the way the SDK says
+/// plugins get it. Like the host context's, it hands out the one shared connection, so every
+/// instance of it is the same host.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandHost;
+
+#[cfg(target_os = "linux")]
+impl Class for WaylandHost {
+    type Interfaces = (sb::IWaylandHost,);
+}
+
+#[cfg(target_os = "linux")]
+impl sb::IWaylandHostTrait for WaylandHost {
+    unsafe fn openWaylandConnection(&self) -> *mut vst3::wl_display {
+        super::window::wayland_display().cast::<vst3::wl_display>()
+    }
+
+    /// The connection is shared and stays open for the process.
+    unsafe fn closeWaylandConnection(&self, _display: *mut vst3::wl_display) -> sb::tresult {
+        sb::kResultOk
+    }
 }
 
 impl IHostApplicationTrait for HostContext {
@@ -51,7 +96,8 @@ impl IHostApplicationTrait for HostContext {
     }
 
     /// Creates the objects plugins may ask the host for: `IMessage` (what a controller and its
-    /// processor send each other through `IConnectionPoint::notify`) and `IAttributeList`.
+    /// processor send each other through `IConnectionPoint::notify`), `IAttributeList` and, on
+    /// Linux, `IWaylandHost` (VST3 3.8).
     /// Plugins that talk between their halves this way fail without them (Line 6 Helix
     /// reported "Failed to get content database recovery info (Out of memory condition)").
     unsafe fn createInstance(&self, cid: *mut sb::TUID, iid: *mut sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
@@ -63,11 +109,11 @@ impl IHostApplicationTrait for HostContext {
         let (cid, iid) = (tuid_bytes(cid), tuid_bytes(iid));
         let wants = |class: [u8; 16]| cid == class && (iid == class || iid == FUnknown::IID);
         let made = if wants(sv::IMessage::IID) {
-            ComWrapper::new(HostMessage::default()).to_com_ptr::<sv::IMessage>().map(|p| p.into_raw().cast::<c_void>())
+            HostMessage::default().into_com().map(|p| p.into_raw().cast::<c_void>())
         } else if wants(sv::IAttributeList::IID) {
             ComWrapper::new(HostAttributes::default()).to_com_ptr::<sv::IAttributeList>().map(|p| p.into_raw().cast::<c_void>())
         } else {
-            None
+            wayland_host(wants)
         };
         match made {
             Some(p) => {
@@ -77,6 +123,21 @@ impl IHostApplicationTrait for HostContext {
             None => sb::kResultFalse,
         }
     }
+}
+
+/// A new `IWaylandHost` for `createInstance`, when that is what `wants` asks for.
+#[cfg(target_os = "linux")]
+fn wayland_host(wants: impl Fn([u8; 16]) -> bool) -> Option<*mut c_void> {
+    if !wants(sb::IWaylandHost::IID) {
+        return None;
+    }
+    ComWrapper::new(WaylandHost).to_com_ptr::<sb::IWaylandHost>().map(|p| p.into_raw().cast::<c_void>())
+}
+
+/// No `IWaylandHost` off Linux.
+#[cfg(not(target_os = "linux"))]
+fn wayland_host(_wants: impl Fn([u8; 16]) -> bool) -> Option<*mut c_void> {
+    None
 }
 
 impl IComponentHandlerTrait for HostContext {
@@ -112,34 +173,27 @@ const ATTR_STRING_MAX: usize = 1 << 20;
 /// Largest binary attribute kept.
 const ATTR_BINARY_MAX: usize = 256 << 20;
 
-/// One `IAttributeList` value. Binary data is shared immutable storage: a pointer handed out by
-/// `getBinary` stays valid while that handout is retained, even when the sender replaces the
-/// attribute before the receiver finishes reading.
+/// One `IAttributeList` value. Strings and binary data are shared immutable storage, so copying a
+/// list's values copies none of their bytes.
+#[derive(Clone)]
 enum Attr {
     Int(i64),
     Float(f64),
-    Str(Box<[u16]>),
+    Str(Arc<[u16]>),
     Bin(Arc<[u8]>),
 }
 
-/// An attribute value plus the binary handout most recently returned from `getBinary`. Keeping
-/// that one clone is the bounded deferred-delivery policy: no snapshot is made in `notify`, while
-/// a receiver's pointer survives a rewrite until the attribute is read again or the list is released.
-struct AttrEntry {
-    value: Attr,
-    lent_binary: Option<Arc<[u8]>>,
-}
-
-impl AttrEntry {
-    fn new(value: Attr) -> AttrEntry {
-        AttrEntry { value, lent_binary: None }
-    }
-}
+/// The values of an attribute list by id.
+type Attrs = HashMap<Arc<[u8]>, Attr>;
 
 /// The host's `IAttributeList`: what a plugin puts in an `IMessage`.
 #[derive(Default)]
 pub(crate) struct HostAttributes {
-    values: Mutex<std::collections::HashMap<Vec<u8>, AttrEntry>>,
+    /// Shared with the [`Contents`] taken of them; a change after that goes into a copy.
+    values: Mutex<Arc<Attrs>>,
+    /// The binary data most recently returned from `getBinary`, by id. A receiver's pointer survives
+    /// a rewrite until the attribute is read again or the list is released.
+    lent: Mutex<HashMap<Arc<[u8]>, Arc<[u8]>>>,
 }
 
 impl Class for HostAttributes {
@@ -147,25 +201,20 @@ impl Class for HostAttributes {
 }
 
 /// An attribute id's bytes (`None` for a null id).
-fn attr_key(id: sv::IAttributeList_::AttrID) -> Option<Vec<u8>> {
+fn attr_key(id: sv::IAttributeList_::AttrID) -> Option<Arc<[u8]>> {
     // SAFETY: a non-null AttrID is a NUL-terminated C string owned by the caller.
-    (!id.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(id) }.to_bytes().to_vec())
+    (!id.is_null()).then(|| Arc::from(unsafe { std::ffi::CStr::from_ptr(id) }.to_bytes()))
 }
 
 impl HostAttributes {
-    fn values(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Vec<u8>, AttrEntry>> {
-        self.values.lock().unwrap_or_else(PoisonError::into_inner)
+    fn get(&self, id: sv::IAttributeList_::AttrID) -> Option<Attr> {
+        let k = attr_key(id)?;
+        self.values.lock().unwrap_or_else(PoisonError::into_inner).get(&k).cloned()
     }
 
     fn set(&self, id: sv::IAttributeList_::AttrID, v: Attr) -> sb::tresult {
         let Some(k) = attr_key(id) else { return sb::kInvalidArgument };
-        let mut values = self.values();
-        match values.get_mut(&k) {
-            Some(entry) => entry.value = v,
-            None => {
-                values.insert(k, AttrEntry::new(v));
-            }
-        }
+        Arc::make_mut(&mut self.values.lock().unwrap_or_else(PoisonError::into_inner)).insert(k, v);
         sb::kResultOk
     }
 }
@@ -176,15 +225,13 @@ impl sv::IAttributeListTrait for HostAttributes {
     }
 
     unsafe fn getInt(&self, id: sv::IAttributeList_::AttrID, value: *mut sb::int64) -> sb::tresult {
-        // SAFETY: `value` is the caller's out-pointer (or null, handled).
         match (
-            attr_key(id).and_then(|k| match self.values().get(&k).map(|entry| &entry.value) {
-                Some(Attr::Int(v)) => Some(*v),
-                _ => None,
-            }),
+            self.get(id),
+            // SAFETY: the caller must pass null or valid, aligned, exclusively writable `int64`
+            // storage; `as_mut` maps null to `None` before the output is written.
             unsafe { value.as_mut() },
         ) {
-            (Some(v), Some(out)) => {
+            (Some(Attr::Int(v)), Some(out)) => {
                 *out = v;
                 sb::kResultOk
             }
@@ -197,15 +244,13 @@ impl sv::IAttributeListTrait for HostAttributes {
     }
 
     unsafe fn getFloat(&self, id: sv::IAttributeList_::AttrID, value: *mut f64) -> sb::tresult {
-        // SAFETY: `value` is the caller's out-pointer (or null, handled).
         match (
-            attr_key(id).and_then(|k| match self.values().get(&k).map(|entry| &entry.value) {
-                Some(Attr::Float(v)) => Some(*v),
-                _ => None,
-            }),
+            self.get(id),
+            // SAFETY: the caller must pass null or valid, aligned, exclusively writable `f64`
+            // storage; `as_mut` maps null to `None` before the output is written.
             unsafe { value.as_mut() },
         ) {
-            (Some(v), Some(out)) => {
+            (Some(Attr::Float(v)), Some(out)) => {
                 *out = v;
                 sb::kResultOk
             }
@@ -218,16 +263,16 @@ impl sv::IAttributeListTrait for HostAttributes {
             return sb::kInvalidArgument;
         }
         let mut s = Vec::new();
-        // SAFETY: a non-null string is NUL-terminated UTF-16 owned by the caller; reading stops at
-        // the NUL or at ATTR_STRING_MAX units.
         while s.len() < ATTR_STRING_MAX {
+            // SAFETY: the caller must provide readable storage through the NUL or for at least
+            // ATTR_STRING_MAX units; the loop does not read beyond that limit.
             let c = unsafe { *string.add(s.len()) };
             if c == 0 {
                 break;
             }
             s.push(c);
         }
-        self.set(id, Attr::Str(s.into_boxed_slice()))
+        self.set(id, Attr::Str(Arc::from(s)))
     }
 
     unsafe fn getString(&self, id: sv::IAttributeList_::AttrID, string: *mut sv::TChar, size_in_bytes: sb::uint32) -> sb::tresult {
@@ -235,10 +280,10 @@ impl sv::IAttributeListTrait for HostAttributes {
         if string.is_null() || units == 0 {
             return sb::kInvalidArgument;
         }
-        let Some(k) = attr_key(id) else { return sb::kInvalidArgument };
-        let values = self.values();
-        let Some(entry) = values.get(&k) else { return sb::kResultFalse };
-        let Attr::Str(s) = &entry.value else { return sb::kResultFalse };
+        if id.is_null() {
+            return sb::kInvalidArgument;
+        }
+        let Some(Attr::Str(s)) = self.get(id) else { return sb::kResultFalse };
         let n = s.len().min(units - 1);
         // SAFETY: the caller's buffer holds `units` UTF-16 units; `n + 1 <= units` are written.
         unsafe {
@@ -264,21 +309,14 @@ impl sv::IAttributeListTrait for HostAttributes {
 
     unsafe fn getBinary(&self, id: sv::IAttributeList_::AttrID, data: *mut *const c_void, size_in_bytes: *mut sb::uint32) -> sb::tresult {
         let Some(k) = attr_key(id) else { return sb::kInvalidArgument };
-        let mut values = self.values();
-        let Some(entry) = values.get_mut(&k) else { return sb::kResultFalse };
-        let (ptr, len, retained) = match &entry.value {
-            Attr::Bin(b) => {
-                let retained = b.clone();
-                (retained.as_ptr(), retained.len(), retained)
-            }
-            _ => return sb::kResultFalse,
-        };
+        let Some(Attr::Bin(bytes)) = self.get(id) else { return sb::kResultFalse };
+        let (ptr, len) = (bytes.as_ptr(), bytes.len());
         // Keep the exact allocation this call hands out until this attribute is read again or the
-        // list is released. Rewriting the attribute replaces `value` but must not free this copy
-        // while the receiver is still using the pointer deferred delivery gave it.
-        entry.lent_binary = Some(retained);
+        // list is released. Rewriting the attribute must not free it while the receiver still uses
+        // the pointer.
+        self.lent.lock().unwrap_or_else(PoisonError::into_inner).insert(k, bytes);
         // SAFETY: both are the caller's out-pointers (or null, handled). The pointer is stable
-        // because the Arc allocation is immutable and retained in `lent_binary`.
+        // because the Arc allocation is immutable and retained in `lent`.
         match (unsafe { data.as_mut() }, unsafe { size_in_bytes.as_mut() }) {
             (Some(d), Some(sz)) => {
                 *d = ptr.cast::<c_void>();
@@ -318,7 +356,134 @@ impl Default for HostMessage {
 }
 
 impl Class for HostMessage {
-    type Interfaces = (sv::IMessage,);
+    type Interfaces = (sv::IMessage, IHostMessage);
+}
+
+/// The `IMessage` table of every [`HostMessage`]; null until the first one is made.
+static HOST_MESSAGE_TABLE: std::sync::atomic::AtomicPtr<sv::IMessageVtbl> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// What a [`HostMessage`] holds at one moment. Taking it copies no data and allocates nothing.
+#[derive(Clone)]
+struct Contents {
+    id: Arc<[u8]>,
+    values: Arc<Attrs>,
+}
+
+impl HostMessage {
+    /// The message's contents now; `None` while another thread is reading or writing them.
+    fn contents(&self) -> Option<Contents> {
+        fn now<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+            match m.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+        Some(Contents { id: now(&self.id)?.current.clone(), values: Arc::clone(&*now(&self.attributes.values)?) })
+    }
+
+    /// The message as a plugin gets it. Every host message is made here, the one place that names its
+    /// table, so they all have the same one ([`HostMessage::of`]).
+    #[inline(never)]
+    fn into_com(self) -> Option<ComPtr<sv::IMessage>> {
+        let message = ComWrapper::new(self).to_com_ptr::<sv::IMessage>()?;
+        // SAFETY: a live `IMessage`, which starts with the pointer to its table.
+        HOST_MESSAGE_TABLE.store(unsafe { (*message.as_ptr()).vtbl }.cast_mut(), Ordering::Release);
+        Some(message)
+    }
+
+    /// `message` when the host made it. Told by its table, without a call into a plugin's own message:
+    /// that could take its time on the audio thread, or say it has an interface it doesn't have.
+    fn of(message: &ComPtr<sv::IMessage>) -> Option<ComPtr<IHostMessage>> {
+        // SAFETY: a live `IMessage`, which starts with the pointer to its table.
+        let table = unsafe { (*message.as_ptr()).vtbl };
+        if std::ptr::eq(table, HOST_MESSAGE_TABLE.load(Ordering::Acquire)) { message.cast() } else { None }
+    }
+
+    /// A message of its own with these contents.
+    fn with(contents: Contents) -> HostMessage {
+        HostMessage {
+            id: Mutex::new(MessageId { current: contents.id, lent: None }),
+            attributes: ComWrapper::new(HostAttributes { values: Mutex::new(contents.values), lent: Mutex::default() }),
+        }
+    }
+}
+
+/// An interface only [`HostMessage`] has: how [`ConnProxy`] gets at the contents of a message the host
+/// made. Only asked of those ([`HostMessage::of`]).
+#[repr(C)]
+pub(crate) struct IHostMessage {
+    vtbl: *const IHostMessageVtbl,
+}
+
+#[repr(C)]
+pub(crate) struct IHostMessageVtbl {
+    base: sb::FUnknownVtbl,
+    /// Writes an `Option<Contents>` to `out`, which points to one.
+    contents: unsafe extern "system" fn(this: *mut IHostMessage, out: *mut c_void),
+}
+
+impl IHostMessage {
+    /// [`HostMessage::contents`] of `message`.
+    fn contents(message: &ComPtr<IHostMessage>) -> Option<Contents> {
+        let mut out: Option<Contents> = None;
+        let this = message.as_ptr();
+        // SAFETY: `this` is a live `IHostMessage`, whose table is the one `Construct` makes below;
+        // `out` is what its `contents` writes to.
+        unsafe { ((*(*this).vtbl).contents)(this, (&raw mut out).cast()) };
+        out
+    }
+}
+
+impl Unknown for IHostMessage {
+    unsafe fn query_interface(this: *mut Self, iid: &Guid) -> Option<*mut c_void> {
+        // SAFETY: the caller's; an `IHostMessage` starts with `FUnknown`'s table.
+        unsafe { FUnknown::query_interface(this.cast(), iid) }
+    }
+
+    unsafe fn add_ref(this: *mut Self) -> usize {
+        // SAFETY: as above.
+        unsafe { FUnknown::add_ref(this.cast()) }
+    }
+
+    unsafe fn release(this: *mut Self) -> usize {
+        // SAFETY: as above.
+        unsafe { FUnknown::release(this.cast()) }
+    }
+}
+
+// SAFETY: the struct is one pointer to its table, and the table starts with `FUnknown`'s.
+unsafe impl Interface for IHostMessage {
+    type Vtbl = IHostMessageVtbl;
+    const IID: Guid = *b"SoundCraftHostMs";
+
+    fn inherits(iid: &Guid) -> bool {
+        *iid == Self::IID || FUnknown::inherits(iid)
+    }
+}
+
+// SAFETY: as above.
+unsafe impl Inherits<FUnknown> for IHostMessage {}
+
+// SAFETY: `OBJ` points to a table of this interface for a `HostMessage` in `W`, at `OFFSET` in its header.
+unsafe impl<W: Wrapper<HostMessage>, const OFFSET: isize> Construct<HostMessage, W, OFFSET> for IHostMessage {
+    const OBJ: IHostMessage = {
+        unsafe extern "system" fn contents<W: Wrapper<HostMessage>, const OFFSET: isize>(this: *mut IHostMessage, out: *mut c_void) {
+            // SAFETY: `this` lies `OFFSET` bytes into the header of a live `HostMessage`, and `out` is
+            // the `Option<Contents>` that `IHostMessage::contents`, the only caller, passes.
+            unsafe {
+                let header = this.cast::<u8>().offset(-OFFSET).cast::<Header<HostMessage>>();
+                *out.cast::<Option<Contents>>() = (*W::data_from_header(header)).contents();
+            }
+        }
+        IHostMessage {
+            vtbl: &IHostMessageVtbl {
+                // SAFETY: `FUnknown`'s own object holds a valid pointer to its table.
+                base: unsafe { *<FUnknown as Construct<HostMessage, W, OFFSET>>::OBJ.vtbl },
+                contents: contents::<W, OFFSET>,
+            },
+        }
+    };
 }
 
 impl sv::IMessageTrait for HostMessage {
@@ -343,6 +508,15 @@ impl sv::IMessageTrait for HostMessage {
     }
 }
 
+/// A message queued for delivery.
+struct Sent {
+    /// The sender's message. Kept also when `contents` is delivered instead, so that a sender that
+    /// lets go of it right after sending doesn't free it in the audio callback.
+    message: ComPtr<sv::IMessage>,
+    /// What it held when it was sent; `None` for a message the host didn't make.
+    contents: Option<Contents>,
+}
+
 /// Most `IConnectionPoint` messages queued for delivery; a chatty processor may not grow the
 /// queue without bound (NI instruments post once per `process` call — #1358).
 pub(crate) const CONN_CAP: usize = 1024;
@@ -357,19 +531,19 @@ pub(crate) const CONN_CAP: usize = 1024;
 /// the sender the peer's return value: `notify` reports whether the message was accepted for
 /// dispatch, not whether the peer handled it; a peer's refusal surfaces in the delivery log.
 ///
-/// The queue retains the message object, in order; it does not snapshot its contents in the
-/// sender's callback. Every queued reference observes the contents current at delivery, so a
-/// sender that reuses one message and rewrites it beforehand can deliver the newest contents more
-/// than once, not each earlier payload. Host-created messages
-/// keep the storage behind a returned binary pointer or message id alive until that attribute or
-/// id is read again (or the object is released), so such a rewrite cannot free storage while the
-/// receiver is reading it. Queue acceptance itself remains bounded and non-allocating: a full or
-/// busy queue refuses the message instead of waiting or growing in the audio callback.
+/// The queue keeps each message as it was when it was sent. A sender may rewrite a message and send
+/// it again before the delivery: the peer gets a message of its own for each send, with the id and
+/// attributes of that moment. Taking them copies no data and allocates nothing in `notify`: the
+/// sender's next change goes into a copy, made in its own `set…` call, which allocates anyway. A
+/// message the plugin made itself can't be read this way (an attribute list can't be listed), so it
+/// is delivered as it is by then. Queue acceptance itself is bounded and non-allocating: a full or
+/// busy queue, or a message another thread has hold of, is refused instead of waiting or growing in
+/// the audio callback.
 pub(crate) struct ConnProxy {
     /// The peer's connection point, registered by `connect`.
     target: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
     /// Undelivered messages, in order (preallocated: pushing never allocates).
-    queue: Mutex<VecDeque<ComPtr<sv::IMessage>>>,
+    queue: Mutex<VecDeque<Sent>>,
     /// Set in `notify` when a full queue refuses a message; `deliver` logs it off the audio thread.
     full_refused: AtomicBool,
     /// Set in `notify` when the queue lock is busy; `deliver` logs it off the audio thread.
@@ -411,7 +585,7 @@ impl ConnProxy {
             log::warn!("vst3: a plugin's connection message queue is full ({CONN_CAP}); messages are being refused");
         }
         if self.busy_refused.swap(false, Ordering::Relaxed) && !self.warned_busy.swap(true, Ordering::Relaxed) {
-            log::warn!("vst3: a plugin's connection message queue was busy; messages are being refused");
+            log::warn!("vst3: a plugin's connection message queue or a message in it was busy; messages are being refused");
         }
         let target = self.target.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let Some(t) = target else { return };
@@ -427,7 +601,9 @@ impl ConnProxy {
             std::mem::swap(&mut replacement, &mut *q);
             replacement
         };
-        for m in queue {
+        for Sent { message, contents } in queue {
+            let as_sent = contents.and_then(|c| HostMessage::with(c).into_com());
+            let m = as_sent.as_ref().unwrap_or(&message);
             // SAFETY: the peer's connection point lives while the instance does; the caller
             // holds the link lock that guards that lifetime.
             let r = unsafe { t.notify(m.as_ptr()) };
@@ -474,7 +650,17 @@ impl IConnectionPointTrait for ConnProxy {
             }
         };
         if q.len() < CONN_CAP {
-            q.push_back(msg);
+            let contents = match HostMessage::of(&msg) {
+                None => None,
+                Some(ours) => match IHostMessage::contents(&ours) {
+                    None => {
+                        self.busy_refused.store(true, Ordering::Relaxed);
+                        return sb::kResultFalse;
+                    }
+                    contents => contents,
+                },
+            };
+            q.push_back(Sent { message: msg, contents });
             sb::kResultOk
         } else {
             // The bound protects the audio path; a dropped message the sender believes
@@ -501,6 +687,26 @@ mod tests {
         let r = unsafe { app.createInstance(&mut cid, &mut iid, &mut obj) };
         // SAFETY: on success `obj` is an owned (add-ref'ed) `IMessage` pointer.
         (r == sb::kResultOk).then(|| unsafe { ComPtr::from_raw(obj.cast::<sv::IMessage>()) }).flatten()
+    }
+
+    /// The SDK's route to `IWaylandHost` (`gui/iwaylandframe.h`): `createInstance`, not only
+    /// `queryInterface` on the host context.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plugins_can_create_the_wayland_host_through_the_host_application() {
+        let host = ComWrapper::new(HostContext::default());
+        let app = host.to_com_ptr::<sv::IHostApplication>().expect("IHostApplication");
+        for asked in [sb::IWaylandHost::IID, FUnknown::IID] {
+            let mut cid = sb::IWaylandHost::IID.map(|b| b as std::ffi::c_char);
+            let mut iid = asked.map(|b| b as std::ffi::c_char);
+            let mut obj: *mut c_void = std::ptr::null_mut();
+            // SAFETY: valid TUIDs and out-pointer, as a plugin passes them.
+            let r = unsafe { app.createInstance(&mut cid, &mut iid, &mut obj) };
+            assert_eq!(r, sb::kResultOk);
+            // SAFETY: on success `obj` is an owned (add-ref'ed) `IWaylandHost` pointer.
+            let made = unsafe { ComPtr::from_raw(obj.cast::<sb::IWaylandHost>()) };
+            assert!(made.is_some(), "an IWaylandHost comes back");
+        }
     }
 
     #[test]
@@ -546,6 +752,167 @@ mod tests {
             assert_eq!(attrs.getBinary(c"payload".as_ptr(), &mut second_ptr, &mut second_len), sb::kResultOk);
             assert_eq!(std::slice::from_raw_parts(second_ptr.cast::<u8>(), second_len as usize), second);
         }
+    }
+
+    /// Keeps, from every message it gets, the id and each kind of attribute under `v`.
+    #[derive(Default)]
+    struct Reader {
+        got: Mutex<Vec<(String, i64, f64, String, Vec<u8>)>>,
+    }
+
+    impl Class for Reader {
+        type Interfaces = (sv::IConnectionPoint,);
+    }
+
+    impl IConnectionPointTrait for Reader {
+        unsafe fn connect(&self, _: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn disconnect(&self, _: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn notify(&self, message: *mut sv::IMessage) -> sb::tresult {
+            let (mut int, mut float, mut text, mut data, mut len) = (0, 0.0, [0u16; 16], std::ptr::null(), 0);
+            // SAFETY: a valid message for the call, and out-pointers of the sizes given.
+            let read = unsafe {
+                let m = ComRef::from_raw(message).expect("message");
+                let id = std::ffi::CStr::from_ptr(m.getMessageID()).to_string_lossy().into_owned();
+                if let Some(a) = ComRef::from_raw(m.getAttributes()) {
+                    a.getInt(c"int".as_ptr(), &mut int);
+                    a.getFloat(c"float".as_ptr(), &mut float);
+                    a.getString(c"text".as_ptr(), text.as_mut_ptr().cast(), 32);
+                    a.getBinary(c"data".as_ptr(), &mut data, &mut len);
+                }
+                let data = if data.is_null() { Vec::new() } else { std::slice::from_raw_parts(data.cast::<u8>(), len as usize).to_vec() };
+                (id, int, float, String::from_utf16_lossy(&text).trim_end_matches('\0').to_owned(), data)
+            };
+            self.got.lock().unwrap_or_else(PoisonError::into_inner).push(read);
+            sb::kResultOk
+        }
+    }
+
+    /// A message made by a plugin instead of the host: it has an id and no attributes.
+    struct Foreign(Mutex<&'static std::ffi::CStr>);
+
+    impl Class for Foreign {
+        type Interfaces = (sv::IMessage,);
+    }
+
+    impl sv::IMessageTrait for Foreign {
+        unsafe fn getMessageID(&self) -> sb::FIDString {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ptr()
+        }
+        unsafe fn setMessageID(&self, _: sb::FIDString) {}
+        unsafe fn getAttributes(&self) -> *mut sv::IAttributeList {
+            std::ptr::null_mut()
+        }
+    }
+
+    /// A proxy whose messages arrive in the returned [`Reader`].
+    fn read_through_proxy() -> (ComWrapper<ConnProxy>, ComWrapper<Reader>) {
+        let (proxy, reader) = (ComWrapper::new(ConnProxy::default()), ComWrapper::new(Reader::default()));
+        let peer = reader.as_com_ref::<sv::IConnectionPoint>().expect("reader");
+        // SAFETY: both are valid; the proxy add-refs the reader.
+        assert_eq!(unsafe { proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy").connect(peer.as_ptr()) }, sb::kResultOk);
+        (proxy, reader)
+    }
+
+    /// A processor keeps one message, and fills and sends it several times before the main thread
+    /// delivers (#3092).
+    #[test]
+    fn each_send_of_a_reused_message_arrives_as_it_was_sent() {
+        let (proxy, reader) = read_through_proxy();
+        let msg = create_message(&ComWrapper::new(HostContext::default())).expect("IMessage");
+        let sent = |n: u8| (format!("id {n}"), i64::from(n), f64::from(n) / 4.0, format!("text {n}"), vec![n; 3]);
+        // SAFETY: a valid message and attribute list; every pointer passed lives for its call.
+        unsafe {
+            let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy");
+            let a = ComRef::from_raw(msg.getAttributes()).expect("attributes");
+            for n in 1..=3 {
+                let (id, int, float, text, data) = sent(n);
+                msg.setMessageID(std::ffi::CString::new(id).expect("id").as_ptr());
+                a.setInt(c"int".as_ptr(), int);
+                a.setFloat(c"float".as_ptr(), float);
+                a.setString(c"text".as_ptr(), text.encode_utf16().chain([0]).collect::<Vec<_>>().as_ptr().cast());
+                a.setBinary(c"data".as_ptr(), data.as_ptr().cast(), 3);
+                assert_eq!(p.notify(msg.as_ptr()), sb::kResultOk);
+            }
+            // Not sent any more.
+            a.setInt(c"int".as_ptr(), 99);
+        }
+        proxy.deliver();
+        assert_eq!(*reader.got.lock().unwrap_or_else(PoisonError::into_inner), [sent(1), sent(2), sent(3)]);
+        let mut now = 0;
+        // SAFETY: as above.
+        unsafe { ComRef::from_raw(msg.getAttributes()).expect("attributes").getInt(c"int".as_ptr(), &mut now) };
+        assert_eq!(now, 99, "the sender's own message is still the sender's");
+    }
+
+    #[test]
+    fn a_message_a_plugin_made_itself_is_delivered_too() {
+        let (proxy, reader) = read_through_proxy();
+        let foreign = ComWrapper::new(Foreign(Mutex::new(c"theirs")));
+        let msg = foreign.as_com_ref::<sv::IMessage>().expect("IMessage");
+        // SAFETY: valid message and connection point.
+        assert_eq!(unsafe { proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy").notify(msg.as_ptr()) }, sb::kResultOk);
+        proxy.deliver();
+        let got = reader.got.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(got.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["theirs"]);
+    }
+
+    /// A plugin's own message that claims to have every interface it is asked for.
+    #[test]
+    fn a_plugins_own_message_is_not_asked_what_it_is() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn yes(this: *mut FUnknown, _: *const sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the caller's out-pointer.
+            unsafe { *obj = this.cast() };
+            sb::kResultOk
+        }
+        unsafe extern "system" fn count(_: *mut FUnknown) -> sb::uint32 {
+            1
+        }
+        unsafe extern "system" fn id(_: *mut sv::IMessage) -> sb::FIDString {
+            c"theirs".as_ptr()
+        }
+        unsafe extern "system" fn set_id(_: *mut sv::IMessage, _: sb::FIDString) {}
+        unsafe extern "system" fn attributes(_: *mut sv::IMessage) -> *mut sv::IAttributeList {
+            std::ptr::null_mut()
+        }
+        let table = sv::IMessageVtbl {
+            base: sb::FUnknownVtbl { queryInterface: yes, addRef: count, release: count },
+            getMessageID: id,
+            setMessageID: set_id,
+            getAttributes: attributes,
+        };
+        let mut theirs = sv::IMessage { vtbl: &table };
+        let (proxy, reader) = read_through_proxy();
+        // The host's own table is known by now.
+        create_message(&ComWrapper::new(HostContext::default())).expect("IMessage");
+        // SAFETY: a valid connection point, and a message that outlives the delivery below.
+        assert_eq!(unsafe { proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy").notify(&mut theirs) }, sb::kResultOk);
+        proxy.deliver();
+        assert_eq!(ASKED.load(Ordering::Relaxed), 0);
+        assert_eq!(reader.got.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["theirs"]);
+    }
+
+    #[test]
+    fn a_message_another_thread_is_writing_is_refused_instead_of_waited_for() {
+        let (proxy, reader) = read_through_proxy();
+        let message = HostMessage::default();
+        let attributes = message.attributes.clone();
+        let msg = message.into_com().expect("IMessage");
+        let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy");
+        let writing = attributes.values.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: valid message and connection point.
+        assert_eq!(unsafe { p.notify(msg.as_ptr()) }, sb::kResultFalse, "it returns at once");
+        drop(writing);
+        // SAFETY: as above.
+        assert_eq!(unsafe { p.notify(msg.as_ptr()) }, sb::kResultOk);
+        proxy.deliver();
+        assert_eq!(reader.got.lock().unwrap_or_else(PoisonError::into_inner).len(), 1);
     }
 
     #[test]

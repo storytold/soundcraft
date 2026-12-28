@@ -582,3 +582,162 @@ fn quantizing_a_double_hit_leaves_a_hidden_note_hidden() {
     let written: Vec<u8> = file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| n.velocity).collect();
     assert_eq!(written, [40]);
 }
+
+/// The steps of `pitch` that are on, read from the grid.
+fn on_steps(e: &mut Engine, clip: u64, pitch: u8) -> Vec<i64> {
+    let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    let row = g["rows"].as_array().unwrap().iter().find(|r| r["pitch"] == pitch).cloned();
+    row.map(|r| r["steps"].as_array().unwrap().iter().map(|s| s["step"].as_i64().unwrap()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn a_fill_sets_the_whole_row_and_keeps_the_notes_of_steps_that_stay_on() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": 0, "length_ticks": 700, "velocity": 33})).unwrap();
+    set(&mut e, clip, 36, 3, true);
+    set(&mut e, clip, 38, 3, true);
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 4})).unwrap();
+    assert_eq!(on_steps(&mut e, clip, 36), [0, 4, 8, 12], "step 4 of the old pattern is gone");
+    assert_eq!(on_steps(&mut e, clip, 38), [3], "the other row is left alone");
+    let first = notes(&mut e, clip).into_iter().find(|n| n["pitch"] == 36 && n["start"] == 0).unwrap();
+    assert_eq!((first["length"].as_i64(), first["velocity"].as_i64()), (Some(700), Some(33)), "a step that stays on keeps its note");
+    let undo = e.undo_history().len();
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 4})).unwrap();
+    assert_eq!(e.undo_history().len(), undo, "the same fill again changes nothing");
+}
+
+#[test]
+fn an_even_spread_has_every_pulse_and_gaps_that_differ_by_at_most_one() {
+    let (mut e, clip) = fixture();
+    for pulses in 1..=16i64 {
+        for rotation in [0, 1, 5] {
+            e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "pulses": pulses, "rotation": rotation})).unwrap();
+            let on = on_steps(&mut e, clip, 36);
+            assert_eq!(on.len() as i64, pulses);
+            assert!(on.contains(&(rotation % 16)), "the first pulse moves right by the rotation");
+            let gaps: Vec<i64> = (0..on.len()).map(|i| if i + 1 < on.len() { on[i + 1] - on[i] } else { on[0] + 16 - on[i] }).collect();
+            assert!(gaps.iter().max().unwrap() - gaps.iter().min().unwrap() <= 1, "{pulses} pulses: gaps {gaps:?}");
+        }
+    }
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "pulses": 0})).unwrap();
+    assert!(on_steps(&mut e, clip, 36).is_empty(), "no pulses clear the row");
+}
+
+#[test]
+fn a_seed_repeats_a_random_pattern_and_density_sets_how_full_it_is() {
+    let run = |density: i64, seed: u64| {
+        let (mut e, clip) = fixture_at(0, CLIP_LEN * 8);
+        e.execute("midi.step_randomize", &json!({"clip": clip, "pitches": [36, 38], "density": density, "seed": seed})).unwrap();
+        notes(&mut e, clip)
+    };
+    assert_eq!(run(50, 7), run(50, 7));
+    assert_ne!(run(50, 7), run(50, 8));
+    assert!(run(0, 7).is_empty());
+    assert_eq!(run(100, 7).len(), 2 * 16 * 8);
+    assert!(run(20, 7).len() < run(50, 7).len() && run(50, 7).len() < run(80, 7).len());
+}
+
+#[test]
+fn randomizing_the_velocity_alone_keeps_every_step_where_it_is() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 2})).unwrap();
+    e.execute("midi.step_randomize", &json!({"clip": clip, "steps": false})).unwrap();
+    assert_eq!(on_steps(&mut e, clip, 36), [0, 2, 4, 6, 8, 10, 12, 14]);
+    let mut velocities: Vec<i64> = notes(&mut e, clip).iter().map(|n| n["velocity"].as_i64().unwrap()).collect();
+    velocities.dedup();
+    assert!(velocities.len() > 1, "the velocities differ: {velocities:?}");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(notes(&mut e, clip).iter().all(|n| n["velocity"] == 100), "one undo puts them back");
+}
+
+#[test]
+fn fill_and_randomize_refuse_what_they_cannot_do_and_change_nothing() {
+    let (mut e, clip) = fixture();
+    for (id, p) in [
+        ("midi.step_fill", json!({"clip": clip, "pitch": 36})),
+        ("midi.step_fill", json!({"clip": clip, "pitch": 36, "every": 0})),
+        ("midi.step_fill", json!({"clip": clip, "pitch": 36, "every": 2, "pulses": 3})),
+        ("midi.step_fill", json!({"clip": clip, "pitch": 36, "pulses": 9, "over": 8})),
+        ("midi.step_fill", json!({"clip": clip, "pitch": 36, "every": 2, "over": 8})),
+        ("midi.step_fill", json!({"clip": clip, "pitch": 128, "every": 2})),
+        ("midi.step_randomize", json!({"clip": clip})),
+        ("midi.step_randomize", json!({"clip": clip, "pitches": [36, 200]})),
+        ("midi.step_randomize", json!({"clip": clip, "pitches": [36], "density": 101})),
+        ("midi.step_randomize", json!({"clip": clip, "pitches": [36], "steps": false, "velocity": false})),
+    ] {
+        assert!(e.execute(id, &p).is_err(), "{id} {p} should be refused");
+    }
+    assert!(notes(&mut e, clip).is_empty());
+}
+
+/// As pasting does. Randomize also says what is missing when the clip's notes are all outside it.
+#[test]
+fn step_edits_do_not_fill_a_clip_past_what_it_can_hold() {
+    let (mut e, clip) = fixture();
+    let far = soundcraft_midi::Note { pitch: 40, velocity: 90, release_velocity: 64, channel: 0, start: 100 * TICKS_PER_QUARTER, length: SIXTEENTH };
+    if let Some(soundcraft_model::ClipContent::Midi { sequence }) =
+        e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).map(|c| &mut c.content)
+    {
+        sequence.notes = vec![far; soundcraft_midi::MAX_EVENTS - 1];
+    }
+    assert!(e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 8})).is_err(), "two more");
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 16})).unwrap();
+    assert!(e.execute("midi.step_set", &json!({"clip": clip, "pitch": 38, "step": 1, "on": true})).is_err());
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": 0, "on": false})).unwrap();
+    let said = e.execute("midi.step_randomize", &json!({"clip": clip})).unwrap_err().to_string();
+    assert!(said.contains("inside the clip"), "{said}");
+}
+
+/// A clip shorter than the run of a pattern, as one bar of 3/4 is, gets the part of the pattern that is in it.
+#[test]
+fn a_clip_shorter_than_the_pattern_gets_its_first_part() {
+    let (mut e, clip) = fixture_at(0, CLIP_LEN * 12 / 16);
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "pulses": 4})).unwrap();
+    assert_eq!(on_steps(&mut e, clip, 36), [0, 4, 8]);
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "pulses": 16, "rotation": 15})).unwrap();
+    assert_eq!(on_steps(&mut e, clip, 36).len(), 12);
+    let (mut e, clip) = fixture_at(0, CLIP_LEN * 2 / 16);
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 4})).unwrap();
+    assert_eq!(on_steps(&mut e, clip, 36), [0]);
+}
+
+/// Fill and Randomize say where every note went, as a step edit does.
+#[test]
+fn whole_row_edits_map_each_note_to_its_new_index() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 1, true);
+    set(&mut e, clip, 38, 1, true);
+    set(&mut e, clip, 36, 4, true);
+    // Steps 0, 4, 8 and 12 of pitch 36: its step 1 goes, step 4 stays, the other pitch is left alone.
+    let r = e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 4})).unwrap();
+    assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [null, 1, 2]}]));
+    let r = e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 4})).unwrap();
+    assert_eq!(r["note_map"], json!([]), "a fill that changes nothing has no map");
+    let r = e.execute("midi.step_randomize", &json!({"clip": clip, "pitches": [36], "density": 0})).unwrap();
+    assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [null, 0, null, null, null]}]));
+}
+
+/// A fill counts from the bar, so in a clip that begins off the beat every 4th step is still on it, and a first step that
+/// starts before the clip gets its note at the clip start.
+#[test]
+fn a_fill_in_a_clip_off_the_beat_lands_on_the_beats() {
+    let mut e = Engine::default();
+    let at = |e: &Engine, tick: i64| e.session().tempo.tick_to_samples(tick, e.session().sample_rate);
+    let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Late"})).unwrap()["tracks"][0].as_u64().unwrap();
+    let clip_from = |e: &mut Engine, tick: i64| {
+        let (from, to) = (at(e, tick), at(e, 16 * SIXTEENTH));
+        e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": to - from})).unwrap()["clip"].as_u64().unwrap()
+    };
+    let clip = clip_from(&mut e, SIXTEENTH);
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 4})).unwrap();
+    assert_eq!(starts(&mut e, clip, 36), [3 * SIXTEENTH, 7 * SIXTEENTH, 11 * SIXTEENTH], "beats 2, 3 and 4");
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "pulses": 4, "over": 8, "rotation": 1})).unwrap();
+    assert_eq!(on_steps(&mut e, clip, 36), [0, 2, 4, 6, 8, 10, 12, 14], "the rotation counts from the bar too");
+
+    let clip = clip_from(&mut e, SIXTEENTH / 4);
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 4})).unwrap();
+    assert_eq!(on_steps(&mut e, clip, 36), [0, 4, 8, 12]);
+    let early = SIXTEENTH / 4;
+    assert_eq!(starts(&mut e, clip, 36), [0, 4 * SIXTEENTH - early, 8 * SIXTEENTH - early, 12 * SIXTEENTH - early]);
+    assert_eq!(notes(&mut e, clip)[0]["length"], SIXTEENTH - early, "the first note is shorter by the part before the clip");
+}
