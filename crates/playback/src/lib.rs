@@ -236,11 +236,35 @@ impl Player {
     /// Open the output device `cfg` chooses (system, device, rate, buffer size), falling back to the
     /// defaults for whatever is unavailable. Never fails: without a device it runs a silent clock.
     pub fn with_config(session: Arc<Session>, cfg: &AudioConfig) -> Player {
-        let p = Player::open(Arc::clone(&session), cfg);
+        Player::start(session, cfg, false)
+    }
+
+    /// [`Player::with_config`] for a reopen after the device asked for it (a reset). It asks the
+    /// device for the rate it runs at now, not the chosen or session rate: on a system that sets
+    /// the hardware rate with the stream (Core Audio), another application may have changed the
+    /// device's rate, and opening at the session rate would set it back while that application
+    /// uses it. The mix resamples when the rate differs from the session's. When the present rate
+    /// cannot be read, the open is as `with_config`'s.
+    pub fn reopened_after_reset(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+        Player::start(session, cfg, true)
+    }
+
+    fn start(session: Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
+        let p = Player::open(Arc::clone(&session), cfg, keep_device_rate);
         p.side().return_old_sessions(&p.tx);
         // Hand the initial session's third-party plugins over.
         p.update_session(session);
         p
+    }
+
+    /// Whether this player holds an ASIO driver, or is waiting for its device to come back: an ASIO
+    /// driver is loaded once per process, so a new player for it can open only after this one is
+    /// dropped.
+    pub fn uses_asio(&self) -> bool {
+        #[cfg(all(windows, feature = "asio"))]
+        return self.asio_device.is_some() || self.asio_recovery.is_some();
+        #[cfg(not(all(windows, feature = "asio")))]
+        false
     }
 
     /// Open recording and monitoring on the configured input. Reuse the active ASIO device
@@ -312,7 +336,7 @@ impl Player {
     /// Open the output device for `session`, trying the requested buffer size before the device default, then build
     /// the shared player state. If no configuration starts or the device cannot open, fall back to a silent clock at
     /// the session rate.
-    fn open(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+    fn open(session: Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool) -> Player {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
@@ -327,7 +351,14 @@ impl Player {
             side.gone_tracks(&session);
             Mutex::new(side)
         };
-        match open_device(want, want_ch, cfg) {
+        // A reset reopen asks for the rate the device has now and no other: the chosen and the
+        // session rate are not tried, so a device another application set to its own rate is left
+        // there. (`want` stays the session rate for the silent clock.)
+        let opened = match keep_device_rate.then(|| stream::present_output_rate(cfg)).flatten() {
+            Some(present) => open_device(present, want_ch, &AudioConfig { sample_rate: None, ..cfg.clone() }),
+            None => open_device(want, want_ch, cfg),
+        };
+        match opened {
             Ok((device, config, format, name)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];

@@ -23,7 +23,7 @@ impl SoundApp {
         if self.is_playing() {
             self.stop_play();
         }
-        self.reopen_audio();
+        self.reopen_audio(false);
         Ok(())
     }
 
@@ -72,7 +72,7 @@ impl SoundApp {
     /// (`Player::recover_idle_asio`), with the status line saying what happened.
     pub(super) fn watch_output(&mut self) {
         if let Some(pending) = self.reopen_pending.take() {
-            self.reopen_devices();
+            self.reopen_devices(true);
             let silent = self.player.as_ref().is_none_or(|p| p.silent);
             self.ui.status = reset_reopen_status(&pending, silent);
             return;
@@ -247,23 +247,27 @@ impl SoundApp {
     /// (`reopen_after_reset`).
     pub fn reconnect_audio(&mut self) {
         self.auto_reopened = None;
-        self.reopen_devices();
+        self.reopen_devices(false);
     }
 
     /// Reopen the audio devices, keeping a take in progress: Reconnect, and the automatic reopen
     /// after a device reset.
-    fn reopen_devices(&mut self) {
+    /// `after_reset` is the automatic reopen of a device that asked for it: it asks for the rate
+    /// the device runs at now (see [`Player::reopened_after_reset`]), so that another application's
+    /// rate change is not undone.
+    fn reopen_devices(&mut self, after_reset: bool) {
         // A reopen pending after a device reset is done now.
         self.reopen_pending = None;
         if self.is_playing() || self.engine.transport.recording {
             self.stop_play();
         }
-        self.reopen_audio();
+        self.reopen_audio(after_reset);
     }
 
     /// Open the player again with `ui.audio`, keeping the transport position. The input reopens
-    /// on the next record or monitor.
-    fn reopen_audio(&mut self) {
+    /// on the next record or monitor. `after_reset`: see `reopen_devices`; `ui.audio` itself is
+    /// not changed.
+    fn reopen_audio(&mut self, after_reset: bool) {
         let at = self.position();
         // Keep what open plugin editors changed: the plugins go with the old player.
         self.capture_plugin_states();
@@ -272,20 +276,34 @@ impl SoundApp {
         self.clock_stop = None;
         self.recorder = None;
         self.recorder_failed = false;
-        // Drop the old player, with both its streams, before the device opens again: an ASIO
-        // driver is loaded once per process, and dropping the old stream after the new one opened
-        // stops the new one too (or reuses a disconnected driver instance). Its plugin editors go
-        // with it and are closed here, on the main thread, or they would stay on screen orphaned.
-        if let Some(p) = self.player.take() {
+        // An ASIO driver is loaded once per process, and dropping the old stream after the new one
+        // opened stops the new one too (or reuses a disconnected driver instance): with ASIO the
+        // old player, with both its streams, is dropped before the device opens again. Other audio
+        // systems open the new player first, which keeps Apply fast (on Core Audio, about ten
+        // times as fast as opening after the drop).
+        let asio_first = self.player.as_ref().is_some_and(Player::uses_asio) || asks_for_asio(&self.ui.audio);
+        // The old plugin editors go with it and are closed here, on the main thread, or they would
+        // stay on screen orphaned.
+        let mut old = self.player.take();
+        if let Some(p) = &old {
             p.stop();
             p.close_editors();
-            drop(p);
         }
-        let player = Player::with_config(self.engine.session_arc(), &self.ui.audio);
+        if asio_first {
+            old = None;
+        }
+        let session = self.engine.session_arc();
+        let player = if after_reset { Player::reopened_after_reset(session, &self.ui.audio) } else { Player::with_config(session, &self.ui.audio) };
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
+        drop(old);
     }
+}
+
+/// Whether `cfg` chooses the ASIO audio system (cpal's host name "ASIO").
+fn asks_for_asio(cfg: &soundcraft_playback::AudioConfig) -> bool {
+    cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"))
 }
 
 /// The shortest time between two automatic reopens after a device reset (see
@@ -545,6 +563,19 @@ mod reset_tests {
             assert!(app.clock_stop.is_none(), "expired stop notice is cleared");
         }
         close(&mut app);
+    }
+
+    #[test]
+    fn only_the_asio_system_drops_the_old_player_before_the_reopen() {
+        use soundcraft_playback::AudioConfig;
+        let on = |system: Option<&str>| super::asks_for_asio(&AudioConfig { system: system.map(Into::into), ..AudioConfig::default() });
+        assert!(on(Some("ASIO")));
+        assert!(!on(Some("CoreAudio")));
+        assert!(!on(Some("WASAPI")));
+        assert!(!on(None));
+        let silent = soundcraft_playback::Player::new(std::sync::Arc::new(soundcraft_model::Session::default()));
+        assert!(!silent.uses_asio(), "a player on no ASIO device holds no driver");
+        silent.stop();
     }
 
     #[test]

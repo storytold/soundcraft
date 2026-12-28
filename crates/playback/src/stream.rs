@@ -188,6 +188,17 @@ pub(crate) fn open_device(
     Ok((device, config, format, name))
 }
 
+/// The rate the output device `cfg` chooses runs at now (its default output configuration), or
+/// `None` when the device or its configuration cannot be read. After a reset another application
+/// may have set this rate: a reopen at it leaves the device alone, where opening at the session
+/// rate would set it back on a system that changes the hardware rate with the stream (Core Audio).
+pub(crate) fn present_output_rate(cfg: &AudioConfig) -> Option<u32> {
+    use cpal::traits::DeviceTrait;
+    let host = devices::host(cfg);
+    let device = devices::device(&host, cfg.output.as_deref(), true)?;
+    device.default_output_config().ok().map(|c| c.sample_rate())
+}
+
 /// Pick the output configuration for the first requested rate the device offers (the configured
 /// rate first, then the session rate), preferring the best sample format and then the most
 /// channels from stereo up to `want_ch`. `None` when the device offers none of the requested
