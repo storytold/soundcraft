@@ -591,6 +591,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.configurations = app.ui.configurations.clone();
     st.theme = app.ui.theme;
     st.custom_look = app.ui.custom_look.clone();
+    st.look_id = app.ui.look_id.clone();
+    st.kept_look = app.ui.kept_look.clone();
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
     // What was opened or said since, and the devices in use now, are not part of a window layout.
