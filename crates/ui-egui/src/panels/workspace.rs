@@ -106,7 +106,7 @@ fn adopt(w: &mut WorkspacePanel) {
     if wider && could_read(Path::new(&dir)) {
         w.details.hand_over(&w.roots);
         w.thumbs.hand_over(&w.roots);
-        // The rows stay as they are; what was dropped is asked for again.
+        // What was read is held back, and shows again as each file is found unchanged under the new scope.
         w.order = list::Order::default();
         // (a link may lead out of the folder; and the newcomer's scope may refuse a path the other's allowed)
         let now = w.roots.clone();

@@ -59,6 +59,10 @@ struct State<T> {
     stamps: HashMap<PathBuf, Option<Stamp>>,
     /// What was read, and in which listing of the folder it was last looked at.
     known: HashMap<PathBuf, (T, u64)>,
+    /// What was read for someone who could read less, which nothing shows: a file's turn comes on
+    /// the thread, which finds out under the newcomer's scope whether it is still the same file, and
+    /// only then takes what is held of it as known.
+    held: HashMap<PathBuf, (T, u64)>,
     /// When a file whose read failed may be tried again.
     retry: HashMap<PathBuf, Instant>,
     listing: u64,
@@ -93,6 +97,7 @@ impl<T> Default for Shared<T> {
             dated: VecDeque::new(),
             stamps: HashMap::new(),
             known: HashMap::new(),
+            held: HashMap::new(),
             retry: HashMap::new(),
             listing: 0,
             version: 0,
@@ -143,19 +148,20 @@ impl<T: FromFile> Reader<T> {
         other
     }
 
-    /// Reads on for someone who may read more, as `roots` say. What is known stays, but for the
-    /// files that could not be looked at before and those `roots` don't let be read (their scope
-    /// may refuse a path the earlier one allowed). A thread that still reads as before is given up.
+    /// Reads on for someone who may read more, as `roots` say. What is known is held back, but for
+    /// the files that could not be looked at before: it shows again, file by file, as the thread
+    /// finds the file unchanged under `roots`, which may refuse a path the earlier ones allowed. No
+    /// path is looked at here, so a slow drive holds nothing up. The stamps asked for alone are
+    /// asked for again. A thread that still reads as before is given up.
     pub fn hand_over(&mut self, roots: &Roots) {
         self.roots.clone_from(roots);
-        let may_read = |path: &Path| roots.as_ref().is_none_or(|r| r.check(path, file_access::Access::Read).is_ok());
         let shared = Shared::default();
         {
             let (mut s, mut before) = (shared.state(), self.shared.state());
-            s.known = std::mem::take(&mut before.known);
-            s.known.retain(|path, (d, _)| d.stamp().is_some() && may_read(path));
-            s.stamps = std::mem::take(&mut before.stamps);
-            s.stamps.retain(|path, stamp| stamp.is_some() && may_read(path));
+            // (what was held and not yet taken back stays held)
+            s.held = std::mem::take(&mut before.held);
+            s.held.extend(std::mem::take(&mut before.known));
+            s.held.retain(|_, (d, _)| d.stamp().is_some());
             s.retry = std::mem::take(&mut before.retry);
             (s.listing, s.version) = (before.listing, before.version);
         }
@@ -244,16 +250,19 @@ fn work<T: FromFile>(shared: &Arc<Shared<T>>, ctx: &egui::Context) {
             show();
             continue;
         }
-        let (path, before, due, listing) = {
+        let (path, before, held, due, listing) = {
             let mut s = shared.state();
             let job = if shared.left.load(Ordering::Relaxed) { None } else { s.jobs.pop_front().or_else(|| s.unknown()) };
             let Some(path) = job else {
                 s.running = false;
                 break;
             };
-            let before = s.known.get(&path).map(|(d, _)| d.clone());
+            // What was held is judged below, by the stamp the file has now under this thread's scope.
+            let known = s.known.get(&path).map(|(d, _)| d.clone());
+            let held = known.is_none() && s.held.contains_key(&path);
+            let before = known.or_else(|| s.held.get(&path).map(|(d, _)| d.clone()));
             let due = s.retry.get(&path).is_none_or(|at| Instant::now() >= *at);
-            (path, before, due, s.listing)
+            (path, before, held, due, s.listing)
         };
         let stamp = Stamp::of(&path);
         let (found, news, retry) = match before {
@@ -271,8 +280,10 @@ fn work<T: FromFile>(shared: &Arc<Shared<T>>, ctx: &egui::Context) {
         if let Some(at) = retry {
             s.retry.insert(path.clone(), at);
         }
+        s.held.remove(&path);
         s.known.insert(path, (found, listing));
-        s.version += u64::from(news);
+        // (what was held shows now)
+        s.version += u64::from(news || held);
         drop(s);
         show();
     }
@@ -347,6 +358,31 @@ mod tests {
             let d = reader.get(&path).unwrap();
             assert!(d.length == length && d.stamp.is_some() == length.is_some() && d.trouble.is_none(), "{d:?}");
         }
+    }
+
+    /// What was read for someone who could read less shows again only once the thread has found the
+    /// file unchanged under the newcomer's scope; a file that changed meanwhile is read again.
+    #[test]
+    fn what_was_read_before_a_handover_shows_once_the_thread_has_checked_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (same, changed) = (dir.path().join("Same.wav"), dir.path().join("Changed.wav"));
+        std::fs::write(&same, wav(2, 2)).unwrap();
+        std::fs::write(&changed, wav(2, 2)).unwrap();
+        let agent = file_access::AutomationRoots::new(&[dir.path()], &[]).unwrap();
+        let (mut reader, ctx) = (Reader::<Details>::default(), egui::Context::default());
+        reader.show("a", &agent);
+        reader.want([same.as_path(), changed.as_path()].into_iter(), &ctx);
+        until("the details never came", || reader.get(&same).is_some() && reader.get(&changed).is_some());
+        let (before, old) = (reader.get(&same).unwrap(), reader.get(&changed).unwrap());
+        std::fs::write(&changed, wav(2, 4)).unwrap();
+        reader.hand_over(&None);
+        assert!(reader.get(&same).is_none() && reader.get(&changed).is_none(), "nothing shows before the thread has looked");
+        until("the thread never looked", || {
+            reader.want([same.as_path(), changed.as_path()].into_iter(), &ctx);
+            reader.get(&same).is_some() && reader.get(&changed).is_some()
+        });
+        assert_eq!(reader.get(&same).unwrap(), before);
+        assert_ne!(reader.get(&changed).unwrap(), old, "a file that changed is read again");
     }
 
     /// Says who it was read for. A read for an agent takes until the test lets it end.
