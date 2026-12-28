@@ -1,12 +1,18 @@
-//! Fonts: egui's bundled defaults, plus the operating system's own UI fonts loaded at runtime when
-//! present (never redistributed). The web build, which reaches no operating-system fonts, bundles a
-//! small Open Font License subset of Noto Sans SC instead (see `assets/fonts/` and
+//! Fonts: craft-ui's Inter for interface text and JetBrains Mono for monospace text (egui's Hack in a build without
+//! craft-fonts). Behind them come egui's bundled defaults and the operating system's own UI fonts, loaded at runtime
+//! when present (never redistributed), for the characters they lack. The web build, which reaches no operating-system
+//! fonts, bundles a small Open Font License subset of Noto Sans SC instead (see `assets/fonts/` and
 //! `ATTRIBUTION.md`). A "bold" family is always defined so the UI can use it.
 
+use craft_ui::fonts::EmbeddedFace;
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::sync::Arc;
 
-/// (path, ttc index) candidates for regular and bold UI text, by platform.
+/// JetBrains Mono, when the build had a craft-fonts checkout with it (`build.rs`).
+static MONO_FACE: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/mono_face.rs"));
+/// (path, ttc index) candidates for the regular and bold system faces behind Inter, by platform, for
+/// characters it lacks. Which ones depends on the face: those of Windows and Linux add Hebrew and Arabic, Helvetica Neue
+/// does not.
 #[cfg(not(target_arch = "wasm32"))]
 const REGULAR: &[(&str, u32)] = &[
     ("/System/Library/Fonts/HelveticaNeue.ttc", 0),
@@ -113,6 +119,20 @@ const HAN: &[(&str, u32)] = &[
     ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
+/// Thai fallback, appended after every family (after Hangul) so Thai session, track and clip names
+/// draw instead of boxes whatever the interface language.
+#[cfg(not(target_arch = "wasm32"))]
+const THAI: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/Supplemental/Thonburi.ttc", 0),
+    ("/System/Library/Fonts/Thonburi.ttc", 0),
+    ("C:\\Windows\\Fonts\\LeelawUI.ttf", 0),
+    ("C:\\Windows\\Fonts\\leelawad.ttf", 0),
+    ("C:\\Windows\\Fonts\\tahoma.ttf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf", 0),
+    ("/usr/share/fonts/noto/NotoSansThai-Regular.ttf", 0),
+    ("/usr/share/fonts/google-noto/NotoSansThai-Regular.ttf", 0),
+    ("/usr/share/fonts/truetype/tlwg/Loma.ttf", 0),
+];
 /// Key signs: the Control and Option signs a Mac writes its shortcuts with, which the faces above do not all have.
 #[cfg(target_os = "macos")]
 const SYMBOLS: &[(&str, u32)] = &[("/System/Library/Fonts/LucidaGrande.ttc", 0), ("/System/Library/Fonts/Apple Symbols.ttf", 0)];
@@ -125,7 +145,7 @@ const MAX_FONT_BYTES: u64 = 64 << 20;
 /// glyph set; regenerate it with `docs/i18n/tools/subset_web_font.py`. See `assets/fonts/OFL.txt`
 /// and `ATTRIBUTION.md`. Native builds never embed it: the include is compiled out of them
 /// (`test` keeps it available to the glyph-coverage tests).
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", feature = "bundled-han", test))]
 const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
 
 /// Asks fontconfig for the desktop's font matching `pattern`. Only TrueType/OpenType results are
@@ -221,7 +241,7 @@ fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: 
 }
 
 /// The web build has no operating-system fonts: the bundled subset is the CJK fallback.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "bundled-han"))]
 fn bundled_han() -> FontData {
     FontData::from_static(BUNDLED_HAN)
 }
@@ -258,9 +278,34 @@ fn cjk_order(language: &str) -> [&'static str; 3] {
     }
 }
 
-/// The font set: egui's bundled defaults, the operating system's faces where present and when
-/// `system_fonts` is true, and (web only) the bundled Han face as the last fallback of every
-/// family. The interface language decides the order of the two CJK fallbacks.
+/// Puts `face` first in `family`, which must exist, and nowhere else in it.
+fn lead(fonts: &mut FontDefinitions, family: &FontFamily, name: &str, face: Arc<FontData>) {
+    if let Some(chain) = fonts.families.get_mut(family) {
+        chain.retain(|existing| existing != name);
+        chain.insert(0, name.to_owned());
+        fonts.font_data.insert(name.to_owned(), face);
+    }
+}
+
+/// Puts the app's own faces ahead of every other: craft-ui's Inter in the proportional and bold families, and the
+/// monospace face, the first of `mono`, when the build has it.
+fn lead_with_app_faces(fonts: &mut FontDefinitions, mono: &[EmbeddedFace]) {
+    let suite = craft_ui::fonts::deflated_default_definitions();
+    for (from, to) in
+        [(FontFamily::Proportional, FontFamily::Proportional), (FontFamily::Name(craft_ui::fonts::SEMIBOLD.into()), FontFamily::Name("bold".into()))]
+    {
+        if let Some((name, face)) = suite.families.get(&from).and_then(|f| f.first()).and_then(|n| suite.font_data.get_key_value(n)) {
+            lead(fonts, &to, name, face.clone());
+        }
+    }
+    if let Some(face) = mono.first() {
+        lead(fonts, &FontFamily::Monospace, face.family, Arc::new(FontData { index: face.index, ..FontData::from_static(face.bytes) }));
+    }
+}
+
+/// The font set: the app's own faces, egui's bundled defaults, the operating system's faces where present and when
+/// `system_fonts` is true, and (web, or native with the `bundled-han` feature and no system fonts) the bundled Han face as the last
+/// fallback of every family. The interface language decides the order of the two CJK fallbacks.
 pub fn definitions(system_fonts: bool) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -296,6 +341,18 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
                 add_fallback(&mut fonts, name, font);
             }
         }
+        // After the CJK faces, so Thai only draws from it when no earlier face has the glyph.
+        if let Some(thai) = load(THAI, "sans-serif:lang=th", Some("th"), system_fonts) {
+            add_fallback(&mut fonts, "system-thai", thai);
+        }
+        // A build that asks for it (`bundled-han`) and runs without the system's fonts has no Han face at all: the bundled one is the
+        // last fallback, so a Chinese interface and Chinese session, track and clip names do not draw boxes.
+        #[cfg(feature = "bundled-han")]
+        {
+            if !system_fonts {
+                add_fallback(&mut fonts, "bundled-han", bundled_han());
+            }
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -313,6 +370,7 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
     if let Some(symbols) = load(SYMBOLS, "", None, system_fonts) {
         add_fallback(&mut fonts, "system-symbols", symbols);
     }
+    lead_with_app_faces(&mut fonts, MONO_FACE);
     fonts
 }
 
@@ -328,6 +386,15 @@ pub fn install(ctx: &egui::Context, system_fonts: bool) {
     fonts.families.entry(craft_ui::fonts::FontRef::signature().family()).or_insert(proportional);
     fonts.families.entry(FontFamily::Name(craft_ui::fonts::SEMIBOLD.into())).or_insert(bold);
     craft_ui::fonts::load(ctx, fonts);
+}
+
+/// Adds real Han glyphs to an initialized headless fixture without depending on system fonts.
+#[cfg(test)]
+pub(crate) fn add_bundled_han_for_test(ctx: &egui::Context) {
+    let families = ctx.fonts(|fonts| {
+        fonts.definitions().families.keys().cloned().map(|family| egui::InsertFontFamily { family, priority: egui::FontPriority::Lowest }).collect()
+    });
+    ctx.add_font(egui::FontInsert::new("test-bundled-han", FontData::from_static(BUNDLED_HAN), families));
 }
 
 #[cfg(test)]
@@ -367,22 +434,63 @@ mod tests {
     /// without relying on an installed system font. This is the 0.37 font-feature regression test.
     #[test]
     fn bundled_faces_cover_the_ui_glyphs_in_every_family() {
-        let mut defs = FontDefinitions::default();
-        let proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-        defs.families.insert(FontFamily::Name("bold".into()), proportional);
         let ctx = egui::Context::default();
-        ctx.set_fonts(defs);
+        ctx.set_fonts(definitions(false));
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
         output.textures_delta.clear();
         // Status/menu text, transport/meter symbols, file/audio/search icons, music symbols and
         // platform key hints used by the UI. Close/delete controls paint a cross in `icons.rs`
         // instead of typesetting U+2715, which no bundled face covers in every family.
-        let glyphs = ["›", "v", "♩", "𝄞", "⌘", "📁", "🔊", "🔍", "⬆", "−", "∞"];
+        // Czech diacritics and quotation marks must work without system fonts too.
+        let glyphs = ["áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ„“…", "›", "v", "♩", "𝄞", "⌘", "📁", "🔊", "🔍", "⬆", "−", "∞"];
         for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("bold".into())] {
             let font = egui::FontId::new(13.0, family.clone());
             for glyph in glyphs {
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, glyph)), "{family:?} has no glyph for {glyph:?}");
             }
+        }
+    }
+
+    /// Interface text draws in craft-ui's Inter and monospace text in the face the build embeds, whether or not the
+    /// system's fonts are used; every face that led before stays behind them for the characters they lack.
+    #[test]
+    fn the_apps_own_faces_lead_every_family() {
+        let own = craft_ui::fonts::deflated_default_definitions();
+        let before = FontDefinitions::default();
+        let mono: &'static [u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
+        for system_fonts in [false, true] {
+            let mut fonts = definitions(system_fonts);
+            for (family, source, system) in [
+                (FontFamily::Proportional, FontFamily::Proportional, "system-regular"),
+                (FontFamily::Name("bold".into()), FontFamily::Name(craft_ui::fonts::SEMIBOLD.into()), "system-bold"),
+            ] {
+                assert_eq!(fonts.families[&family][0], own.families[&source][0], "{family:?}, system fonts {system_fonts}");
+                assert!(before.families[&FontFamily::Proportional].iter().all(|name| fonts.families[&family].contains(name)));
+                // Not every system has the face; one that was loaded stays behind Inter.
+                assert!(!fonts.font_data.contains_key(system) || fonts.families[&family].iter().any(|name| name == system));
+            }
+            // Stands in for JetBrains Mono, which only a build with craft-fonts has.
+            lead_with_app_faces(&mut fonts, &[EmbeddedFace::new("Stand-in", "Regular", &["Latn"], mono)]);
+            let chain = &fonts.families[&FontFamily::Monospace];
+            let first: &[u8] = (*fonts.font_data[&chain[0]].font).as_ref();
+            assert!(first == mono, "monospace starts with {}", chain[0]);
+            assert!(before.families[&FontFamily::Monospace].iter().all(|name| chain.contains(name)));
+        }
+    }
+
+    /// The toolbar's counters run in Inter: every digit takes the same width, or they would shift while they play.
+    #[test]
+    fn numerals_are_equally_wide() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let painter = ctx.debug_painter();
+        let width = |text: &str| crate::theme::numerals(&painter, text, 26.0, egui::Color32::WHITE).size().x;
+        let zero = width("0000");
+        for digit in 1..=9 {
+            assert!((width(&digit.to_string().repeat(4)) - zero).abs() < 0.01, "{digit} is not as wide as 0");
         }
     }
 
@@ -406,6 +514,21 @@ mod tests {
                 let font = egui::FontId::new(14.0, family.clone());
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "Check for Updates")), "{family:?} has no Latin face (system fonts {system_fonts})");
             }
+        }
+    }
+
+    /// With the `bundled-han` feature and no system fonts, Chinese draws in every family, not as boxes.
+    #[cfg(feature = "bundled-han")]
+    #[test]
+    fn bundled_han_covers_chinese_without_system_fonts() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("bold".into())] {
+            let font = egui::FontId::new(13.0, family.clone());
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "轨道中文")), "{family:?} draws boxes for Chinese");
         }
     }
 
@@ -594,6 +717,68 @@ mod tests {
         for family in families {
             let font = egui::FontId::new(13.0, family.clone());
             assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "ქართული სესია")), "{family:?} has no Georgian");
+        }
+    }
+
+    /// Every desktop platform has at least one Thai candidate, and each candidate is a font file
+    /// egui can read.
+    #[test]
+    fn thai_candidates_cover_every_desktop_platform() {
+        for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
+            assert!(THAI.iter().any(|(p, _)| p.starts_with(prefix)), "no Thai candidate under {prefix}");
+        }
+        for (path, _) in THAI {
+            let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+            assert!(["ttf", "ttc", "otf"].contains(&ext.as_str()), "{path} is not a TrueType/OpenType file");
+        }
+    }
+
+    /// `system-thai` is registered and is the last entry of every family, after `system-hangul`,
+    /// whatever fonts the machine has: bundled egui faces stand in for the system ones.
+    #[test]
+    fn thai_fallback_is_the_last_entry_of_every_family() {
+        let mut fonts = FontDefinitions::default();
+        let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        fonts.families.insert(FontFamily::Name("bold".into()), base);
+        let stand_in = fonts.font_data.values().next().map(|f| (**f).clone()).expect("egui bundles a face");
+        add_fallback(&mut fonts, "system-hangul", stand_in.clone());
+        add_fallback(&mut fonts, "system-thai", stand_in);
+        assert!(fonts.font_data.contains_key("system-thai"));
+        for (family, names) in &fonts.families {
+            assert_eq!(names.last().map(String::as_str), Some("system-thai"), "{family:?}: {names:?}");
+            let hangul = names.iter().position(|n| n == "system-hangul");
+            assert_eq!(hangul, Some(names.len() - 2), "{family:?}: {names:?}");
+        }
+    }
+
+    /// With system fonts off, no Thai face is loaded or referenced by any family.
+    #[test]
+    fn no_thai_fallback_without_system_fonts() {
+        let defs = definitions(false);
+        assert!(!defs.font_data.contains_key("system-thai"));
+        for (family, names) in &defs.families {
+            assert!(!names.iter().any(|n| n == "system-thai"), "{family:?}: {names:?}");
+        }
+    }
+
+    /// Thai names, including stacked vowel and tone marks, draw in every family, not as boxes
+    /// (#1458); skipped when the system has no Thai font, as font files are not committed.
+    #[test]
+    fn every_family_draws_thai_with_a_system_thai_font() {
+        if load(THAI, "sans-serif:lang=th", Some("th"), true).is_none() {
+            eprintln!("skipping: no Thai system font");
+            return;
+        }
+        let defs = definitions(true);
+        let families: Vec<FontFamily> = defs.families.keys().cloned().collect();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        for family in families {
+            let font = egui::FontId::new(13.0, family.clone());
+            let text = "สวัสดีเซสชัน บุญฤทธิ์ ปั้นจั่น น้ำ กี่ปี่ ผู้ใหญ่";
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, text)), "{family:?} has no Thai");
         }
     }
 }

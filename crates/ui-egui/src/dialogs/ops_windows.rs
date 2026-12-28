@@ -12,6 +12,8 @@ use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
 #[serde(default)]
 pub struct OpsState {
     pub beat_sensitivity: f32,
+    /// The note value whose lines keep a hit, as `event.beat_detective` takes it; empty keeps every hit.
+    pub beat_subdivision: String,
     pub beat_separate: bool,
     pub beat_set_tempo: bool,
     pub beat_result: String,
@@ -44,6 +46,12 @@ pub struct OpsState {
     pub quant_swing: f64,
     pub transpose: i64,
     pub velocity_add: i64,
+    /// Humanize: how far each property may move either way (velocity steps, timing ticks, duration %
+    /// of each note's length; 0 leaves it alone), and the seed the preview and the next Apply use.
+    pub humanize_velocity: i64,
+    pub humanize_timing: i64,
+    pub humanize_duration: i64,
+    pub humanize_seed: u64,
     /// Change Duration: which way ("scale", "set" or "legato"), and the value of each.
     pub duration_mode: String,
     pub duration_scale: f64,
@@ -77,6 +85,7 @@ impl Default for OpsState {
     fn default() -> Self {
         OpsState {
             beat_sensitivity: 0.5,
+            beat_subdivision: String::new(),
             beat_separate: true,
             beat_set_tempo: false,
             beat_result: String::new(),
@@ -99,6 +108,10 @@ impl Default for OpsState {
             quant_swing: 0.0,
             transpose: 12,
             velocity_add: 10,
+            humanize_velocity: 10,
+            humanize_timing: 0,
+            humanize_duration: 10,
+            humanize_seed: 0,
             duration_mode: "scale".into(),
             duration_scale: 50.0,
             duration_note: "1/16".into(),
@@ -153,6 +166,19 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 impl OpsState {
+    /// Forget a Change Meter draft read from the session that was just replaced. Returns whether
+    /// the Time Operations window was showing it, so the caller can close that window.
+    pub(crate) fn discard_meter_draft(&mut self) -> bool {
+        let defaults = OpsState::default();
+        self.meter_num = defaults.meter_num;
+        self.meter_den = defaults.meter_den;
+        let showing = self.time_op == "change meter";
+        if showing {
+            self.time_op = defaults.time_op;
+        }
+        showing
+    }
+
     /// An offset being dragged belongs to the old session's track (the new one can have the same id), or to a track
     /// Undo or Redo may have replaced by another with its id. The drag itself goes on until the pointer is let go,
     /// but it sets nothing.
@@ -309,6 +335,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 ui,
                 egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")),
             );
+            subdivision_menu(ui, &mut app.ops.beat_subdivision);
             crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
             crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
             ui.horizontal(|ui| {
@@ -316,13 +343,14 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 let apply =
                     ui.add_enabled(range.is_some(), egui::Button::new(egui::RichText::new(crate::localization::text("Apply")).strong())).clicked();
                 if let Some((start, end)) = range.filter(|_| analyze || apply) {
-                    let r = app.run(
-                        "event.beat_detective",
-                        json!({
-                            "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
-                            "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
-                        }),
-                    );
+                    let mut p = json!({
+                        "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
+                        "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
+                    });
+                    if !app.ops.beat_subdivision.is_empty() {
+                        p["subdivision"] = json!(app.ops.beat_subdivision);
+                    }
+                    let r = app.run("event.beat_detective", p);
                     app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
                 }
             });
@@ -366,6 +394,33 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_beat_detective = open;
+}
+
+/// Which hits Beat Analysis keeps: every one, or those on a note value, straight, dotted or triplet.
+fn subdivision_menu(ui: &mut egui::Ui, value: &mut String) {
+    use crate::localization::text;
+    use crate::toolbar::{note_value_id, note_value_name};
+    use soundcraft_time::NoteValue;
+    let notes = [NoteValue::Quarter, NoteValue::Eighth, NoteValue::Sixteenth, NoteValue::ThirtySecond];
+    let options = notes.into_iter().flat_map(|note| {
+        let name = note_value_name(note);
+        [
+            (note_value_id(note).to_owned(), name.to_owned()),
+            (format!("{}.", note_value_id(note)), crate::localized_format!("{value}, dotted", value = name)),
+            (format!("{}t", note_value_id(note)), crate::localized_format!("{value}, triplet", value = name)),
+        ]
+    });
+    let options: Vec<(String, String)> = std::iter::once((String::new(), text("Every hit").to_owned())).chain(options).collect();
+    let shown = options.iter().find(|(id, _)| id == value).or(options.first()).map(|(_, name)| name.clone()).unwrap_or_default();
+    ui.horizontal(|ui| {
+        let label = ui.label(text("Subdivision"));
+        let menu = egui::ComboBox::from_id_salt("beat_subdivision").width(140.0).height(320.0).selected_text(shown).show_ui(ui, |ui| {
+            for (id, name) in options {
+                ui.selectable_value(value, id, name);
+            }
+        });
+        menu.response.labelled_by(label.id).on_hover_text(text("Keeps the hit nearest each line of this note value, by the session's tempo"));
+    });
 }
 
 /// Where Identify Beat's span starts, in ticks, and the session meter there. With only a cursor that is the last
@@ -532,7 +587,8 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
             egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.midi_op)).show_ui(
                 ui,
                 |ui| {
-                    for c in ["quantize", "transpose", "change velocity", "change duration", "flatten performance", "restore performance"] {
+                    for c in ["quantize", "transpose", "change velocity", "change duration", "humanize", "flatten performance", "restore performance"]
+                    {
                         ui.selectable_value(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
                     }
                 },
@@ -588,6 +644,9 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     }
                 }
+                "humanize" => {
+                    humanize_controls(ui, &mut app.ops);
+                }
                 _ => {}
             }
             ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
@@ -597,6 +656,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                         .run("event.quantize", json!({"grid": app.ops.quant_grid, "strength": app.ops.quant_strength, "swing": app.ops.quant_swing})),
                     "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
                     "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
+                    "humanize" => apply_humanize(app, ctx, None),
                     "change duration" => app.run("event.change_duration", duration_params(&app.ops)),
                     "flatten performance" => app.run("event.flatten_performance", json!({})),
                     _ => app.run("event.restore_performance", json!({})),
@@ -606,6 +666,76 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_midi_ops = open;
+}
+
+/// The Humanize form shared by the MIDI Operations window and the MIDI Editor's toolbar: per
+/// property, how far it may move either way, where 0 leaves it alone. Returns the first slider, so a
+/// caller can move the focus into the form.
+pub(crate) fn humanize_controls(ui: &mut egui::Ui, ops: &mut OpsState) -> egui::Response {
+    egui::Grid::new("humanize_controls")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label(crate::localization::text("Velocity"));
+            let first =
+                ui.add(egui::Slider::new(&mut ops.humanize_velocity, 0..=64).prefix("± ")).accessible_name(crate::localization::text("Velocity"));
+            ui.end_row();
+            ui.label(crate::localization::text("Timing"));
+            ui.add(egui::Slider::new(&mut ops.humanize_timing, 0..=120).prefix("± ").suffix(crate::localization::text(" ticks")))
+                .accessible_name(crate::localization::text("Timing"))
+                .on_hover_text(crate::localization::text("960 ticks = one quarter note"));
+            ui.end_row();
+            ui.label(crate::localization::text("Duration"));
+            ui.add(egui::Slider::new(&mut ops.humanize_duration, 0..=50).prefix("± ").suffix(" %"))
+                .accessible_name(crate::localization::text("Duration"));
+            ui.end_row();
+            first
+        })
+        .inner
+}
+
+/// The `event.humanize` parameters for the form, plus `target` (`clip`, `indices`) when given: only
+/// the amounts above 0, or `None` when every one is 0 (so nothing would change).
+pub(crate) fn humanize_params(ops: &OpsState, target: Option<Value>) -> Option<Value> {
+    let mut p = serde_json::Map::new();
+    for (key, amount) in [("velocity", ops.humanize_velocity), ("timing", ops.humanize_timing), ("duration", ops.humanize_duration)] {
+        if amount > 0 {
+            p.insert(key.into(), json!(amount));
+        }
+    }
+    if p.is_empty() {
+        return None;
+    }
+    p.insert("seed".into(), json!(ops.humanize_seed));
+    if let Some(Value::Object(t)) = target {
+        p.extend(t);
+    }
+    Some(Value::Object(p))
+}
+
+/// Runs Humanize with the form's settings, on `target` (`clip`, `indices`) when given, else on the
+/// selected MIDI clips. A success moves the seed on, so Undo then Apply gives a new variation, and
+/// is announced rather than written to the status line: the change is in the notes, away from the
+/// focus, and a status-line message would stay after a later Humanize elsewhere or an Undo. A
+/// refusal goes to the status line until Humanize next succeeds, as [`SoundApp::run`] reports a
+/// command's errors.
+pub(crate) fn apply_humanize(app: &mut SoundApp, ctx: &egui::Context, target: Option<Value>) -> Result<Value, String> {
+    let Some(p) = humanize_params(&app.ops, target) else {
+        let e = crate::localization::text("Set velocity, timing or duration above 0.").to_string();
+        app.show_command_error_text("event.humanize", e.clone());
+        return Err(e);
+    };
+    let r = app.run("event.humanize", p);
+    if let Ok(v) = &r {
+        app.ops.humanize_seed = app.ops.humanize_seed.wrapping_add(1);
+        let done = if v["notes"] == 1 {
+            crate::localization::text("Humanized 1 note.").to_string()
+        } else {
+            crate::localized_format!("Humanized {n} notes.", n = v["notes"])
+        };
+        craft_ui::runtime::access::announce(ctx, done, craft_ui::runtime::access::Politeness::Polite);
+    }
+    r
 }
 
 fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
@@ -1078,6 +1208,17 @@ mod tests {
         let only_duration = RtpChanged { duration: true, ..RtpChanged::default() };
         assert_eq!(rtp_params(only_duration, &ops), Some(json!({"duration": 50.0})));
         assert_eq!(rtp_params(RtpChanged::default(), &ops), None, "no control moved, no command");
+    }
+
+    /// Only amounts above 0 are sent. With all at 0 nothing is: a request with no amount at all
+    /// would get the command's defaults (±10 each) instead of changing nothing.
+    #[test]
+    fn humanize_leaves_out_the_properties_at_zero() {
+        let ops = OpsState { humanize_velocity: 0, humanize_timing: 20, humanize_duration: 5, ..OpsState::default() };
+        let p = humanize_params(&ops, Some(json!({"clip": 3}))).unwrap();
+        assert!(p.get("velocity").is_none() && p.get("timing").is_some() && p.get("duration").is_some() && p["clip"] == 3, "{p}");
+        let none = OpsState { humanize_velocity: 0, humanize_timing: 0, humanize_duration: 0, ..OpsState::default() };
+        assert_eq!(humanize_params(&none, None), None);
     }
 
     /// The menu items that need a value open the window on their own operation. Before, they ran without one and failed.

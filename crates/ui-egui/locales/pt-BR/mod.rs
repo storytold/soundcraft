@@ -292,8 +292,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Text for naming the clips that editing makes from the selected clips:" => {
             "Texto para nomear os clipes criados ao editar os clipes selecionados:"
         }
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "A mixagem é processada em blocos de 512 amostras; o tamanho do buffer define a latência do dispositivo."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Os blocos de mixagem seguem o callback do dispositivo na taxa de amostragem da sessão, até 512 amostras. Callbacks maiores são processados em vários blocos."
         }
         "Theme" => "Tema",
         "Thin All" => "Simplificar tudo",
@@ -306,6 +306,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Title" => "Título",
         "Track Color" => "Cor da faixa",
         "Track Height" => "Altura da faixa",
+        "Track height" => "Altura da faixa",
+        "Track height for {name}" => "Altura da faixa {name}",
         "Track options" => "Opções da faixa",
         "Track tint in the Edit window" => "Tonalidade das faixas na janela Edit",
         "Tracks" => "Faixas",
@@ -1000,6 +1002,21 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "change velocity" => "alterar velocidade",
         "flatten performance" => "consolidar execução",
         "restore performance" => "restaurar execução",
+        "humanize" => "humanizar",
+        "Humanize" => "Humanizar",
+        "Humanize…" => "Humanizar…",
+        "Humanize all notes in the clip" => "Humanizar todas as notas do clipe",
+        "Humanize 1 selected note" => "Humanizar 1 nota selecionada",
+        "Humanize {n} selected notes" => "Humanizar {n} notas selecionadas",
+        "Humanized 1 note." => "1 nota humanizada.",
+        "Humanized {n} notes." => "{n} notas humanizadas.",
+        "New Variation" => "Nova variação",
+        "Try another random pattern with the same amounts" => "Experimentar outro padrão aleatório com as mesmas quantidades",
+        "Set velocity, timing or duration above 0." => "Defina velocidade, tempo ou duração acima de 0.",
+        "Add random variation to velocity, timing and duration" => "Adicionar variação aleatória à velocidade, ao tempo e à duração",
+        "Timing" => "Tempo",
+        " ticks" => " ticks",
+        "960 ticks = one quarter note" => "960 ticks = uma semínima",
         "start bpm " => "andamento inicial ",
         "end bpm " => "andamento final ",
         "Identify beat bars" => "Compassos para identificar a batida",
@@ -1090,8 +1107,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "minute" => "minuto",
         "hour" => "hora",
         "day" => "dia",
-        "{n} {unit} ago" => "há {n} {unit}",
-        "{n} {unit}s ago" => "há {n} {unit}s",
+        "{n} minute ago" => "há {n} minuto",
+        "{n} minutes ago" => "há {n} minutos",
+        "{n} hour ago" => "há {n} hora",
+        "{n} hours ago" => "há {n} horas",
+        "{n} day ago" => "há {n} dia",
+        "{n} days ago" => "há {n} dias",
         // Command, menu and dialog labels. The menus, the command palette and the Keyboard
         // Shortcuts window all read these, so one entry serves every surface.
         "Add Automation Breakpoint" => "Adicionar ponto de automação",
@@ -1627,7 +1648,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "invert" => "Inverter",
         "{sr} Hz{note}" => "{sr} Hz{note}",
         "Autosave failed: {e}" => "Falha ao salvar automaticamente: {e}",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
         "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
             "Não foi possível reproduzir: “{name}” não está em execução. Use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
@@ -1643,6 +1666,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Parte da entrada MIDI foi perdida durante o take: ele está incompleto, e as notas que estavam pressionadas terminam nesse ponto"
+        }
+        "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete" => {
+            "Mensagens SysEx foram descartadas durante o take (grandes demais, corrompidas ou não terminadas quando a gravação parou): ele está incompleto"
         }
         "The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take" => {
             "O mecanismo de áudio não respondeu quando a passagem terminou: as últimas notas MIDI tocadas podem estar faltando no take"
@@ -1877,11 +1903,13 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable GPU Processing" => "Ativar o processamento por GPU",
         "Enable Session File Auto Backup" => "Ativar o backup automático do arquivo da sessão",
         "Enable Track Notes Dialog" => "Ativar o diálogo de notas da pista",
+        "Czech" => "Tcheco",
         "English" => "Inglês",
         "Portuguese (Brazil)" => "Português (Brasil)",
         "French" => "Francês",
         "Spanish" => "Espanhol",
         "Simplified Chinese" => "Chinês simplificado",
+        "German" => "Alemão",
         "Finnish" => "Finlandês",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
@@ -2180,8 +2208,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
             "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com {mute_key} para silenciar · clique com o botão direito para opções"
         }
-        "1 {what}" => "1 {what}",
-        "{n} {what}s" => "{n} {what}s",
+        "1 clip" => "1 clipe",
+        "{n} clips" => "{n} clipes",
+        "1 file" => "1 arquivo",
+        "{n} files" => "{n} arquivos",
         "the clip \"{name}\"" => "o clipe \"{name}\"",
         "the file \"{name}\"" => "o arquivo \"{name}\"",
         "{clips} and {files}" => "{clips} e {files}",
@@ -2300,7 +2330,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` deve ser um número inteiro de 0 a {max}",
     "`{k}` must be text" => "`{k}` deve ser texto",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` é um plugin hospedado; o AudioSuite só executa plugins internos (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` não tem uma pista chamada `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` não tem uma pista chamada `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` não tem o parâmetro `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` não é um instrumento",
     "`{name}` has more than a day of clips to scan" => "`{name}` tem mais de um dia de clipes para analisar",
