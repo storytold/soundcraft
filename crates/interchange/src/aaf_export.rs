@@ -513,7 +513,7 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
                 b.track(track, &mut tracks)
             }
             TrackKind::Midi | TrackKind::Instrument | TrackKind::Video => b.notes.add("MIDI, instrument and video tracks were left out", &track.name),
-            TrackKind::Aux | TrackKind::Master | TrackKind::Vca | TrackKind::Folder => {}
+            TrackKind::Aux | TrackKind::Master | TrackKind::Vca | TrackKind::Folder | TrackKind::BasicFolder => {}
         }
     }
     // An AAF sequence holds at least one segment: a track without clips is silence as long as the longest track.
