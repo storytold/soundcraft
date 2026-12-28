@@ -92,6 +92,11 @@ impl SoundApp {
             if let Some(m) = mode {
                 self.midi_learn_mode = m;
             }
+        } else {
+            // The palette runs this command without a target: nothing could start.
+            let message = text("Choose MIDI Learn from a control's menu");
+            self.ui.status = message.to_owned();
+            return Err(message.into());
         }
         Ok(json!({
             "pending": self.midi_learn_target,
@@ -177,7 +182,8 @@ impl SoundApp {
                     });
                     ui.data_mut(|d| d.insert_temp(key, (channel, cc)));
                     if ui.add_enabled(soundcraft_model::is_mixer_cc(cc), egui::Button::new(text("Assign"))).clicked() {
-                        let _ = self.run("midi.learn.bind", json!({"source":{"device":device,"channel":channel,"cc":cc},"target":target}));
+                        let source = Source { device: device.clone(), channel, cc };
+                        let _ = self.run("midi.learn.bind", json!(manual_assignment(binding, source, target)));
                         ui.close();
                     }
                 });
@@ -193,7 +199,7 @@ impl SoundApp {
                 return;
             };
             let Some(pi) = crate::mix_window::plugin_info(plugin).and_then(|info| info.param(id)) else { return };
-            let current = pi.to_normalized(insert.params.get(id).copied().unwrap_or(pi.default));
+            let current = pi.to_normalized(self.plugin_param_value(target.track, *slot, insert, pi));
             let [low, high] = binding.range.unwrap_or([0.0, 1.0]);
             let endpoints = format!("{} – {}", pi.format(pi.from_normalized(low)), pi.format(pi.from_normalized(high)));
             ui.label(if low > high { format!("{endpoints} {}", text("(inverted)")) } else { endpoints });
@@ -206,6 +212,26 @@ impl SoundApp {
                 }
             }
         }
+    }
+
+    /// The value a plug-in parameter holds. A hosted plug-in's parameter that nothing has moved
+    /// has no stored value and plays what its patch holds, which its editor link reads; the
+    /// declared default stands in when that is not available.
+    pub(crate) fn plugin_param_value(
+        &self,
+        track: soundcraft_model::TrackId,
+        slot: Option<usize>,
+        insert: &soundcraft_model::Insert,
+        info: &soundcraft_dsp::ParamInfo,
+    ) -> f32 {
+        insert.params.get(info.id).copied().or_else(|| self.held_plugin_value(track, slot, &insert.plugin, info.id)).unwrap_or(info.default)
+    }
+
+    fn held_plugin_value(&self, track: soundcraft_model::TrackId, slot: Option<usize>, plugin: &str, id: &str) -> Option<f32> {
+        if !soundcraft_mix::is_third_party(plugin) {
+            return None;
+        }
+        self.player.as_ref()?.editor_param(track, slot.unwrap_or(soundcraft_mix::INSTRUMENT_SLOT), id)
     }
 
     pub(super) fn service_midi_learn(&mut self) -> bool {
@@ -257,7 +283,11 @@ impl SoundApp {
         }
         for (binding, change) in updates {
             let target = binding.target.clone();
-            let Some((id, params)) = mixer_move(self.engine.session(), &binding, change) else { continue };
+            let held = match &target.parameter {
+                Parameter::Plugin { slot, plugin, id } => self.held_plugin_value(target.track, *slot, plugin, id),
+                _ => None,
+            };
+            let Some((id, params)) = mixer_move(self.engine.session(), &binding, change, held) else { continue };
             // A switch is a discrete edit. Each press keeps its own undo step.
             if matches!(target.parameter, Parameter::Mute | Parameter::Solo) {
                 if let Err(err) = self.engine.execute(id, &params) {
@@ -284,11 +314,24 @@ impl SoundApp {
                     // A native gesture still in progress must not restore its older value.
                     values.remove(id);
                 }
+                if let (Parameter::Plugin { slot, id, .. }, Some(player), Some(value)) = (&target.parameter, &self.player, params["value"].as_f64()) {
+                    // Keep the plugin's own editor in step: it shows the new position, and a VST3
+                    // controller that still held the old value would report it back.
+                    player.editor_set_param(target.track, slot.unwrap_or(soundcraft_mix::INSTRUMENT_SLOT), id, value as f32);
+                }
                 self.midi_moves.retain(|(other, _)| *other != target);
                 self.midi_moves.push((target, self.uptime + RELEASE_SECONDS));
             }
         }
         true
+    }
+}
+
+/// The request of Assign MIDI CC. Changing only the CC keeps the assignment's range and control mode.
+fn manual_assignment(existing: Option<&Binding>, source: Source, target: &Target) -> Binding {
+    match existing {
+        Some(old) => Binding { source, ..old.clone() },
+        None => Binding { range: None, mode: ControlMode::Absolute, source, target: target.clone() },
     }
 }
 
@@ -320,6 +363,7 @@ fn mixer_move(
     session: &soundcraft_model::Session,
     binding: &Binding,
     change: soundcraft_playback::midi::ControlChange,
+    held: Option<f32>,
 ) -> Option<(&'static str, Value)> {
     let target = binding.target.clone();
     if !target.available(session) {
@@ -335,7 +379,8 @@ fn mixer_move(
             None => session.track(target.track)?.instrument.as_ref()?,
         };
         let [lo, hi] = binding.range.unwrap_or([0.0, 1.0]);
-        let current = insert.params.get(id).copied().unwrap_or(descriptor.default);
+        // A hosted plug-in's parameter that nothing has moved plays what its patch holds (`held`).
+        let current = insert.params.get(id).copied().or(held).unwrap_or(descriptor.default);
         let value = if binding.mode == ControlMode::Relative64 {
             relative_plugin_value(descriptor, current, [lo, hi], change)
         } else {
@@ -446,6 +491,30 @@ mod tests {
         assert_eq!(turn(&mut app, 73, &[70, 61], "waveform"), 3.0);
         let moved = turn(&mut app, 74, &[65], "width");
         assert!((moved - (42.1 + 100.0 / 127.0)).abs() < 0.0001, "{moved}");
+    }
+
+    #[test]
+    fn midi_learn_assigning_another_cc_keeps_range_and_mode() {
+        let (mut app, _, track, _) = controller();
+        app.run("mix.insert", json!({"track":track,"slot":0,"plugin":"auto_pan"})).unwrap();
+        let target = json!({"track":track,"parameter":{"plugin":{"slot":0,"plugin":"auto_pan","id":"width"}}});
+        app.run("midi.learn.bind", json!({"target":target,"source":{"device":"Keys","channel":1,"cc":74},"range":[0.8,0.2],"mode":"relative_64"}))
+            .unwrap();
+        let target: Target = serde_json::from_value(target).unwrap();
+        let old = midi_learn::bindings(app.engine.session()).find(|b| b.target == target).unwrap();
+        let moved = manual_assignment(Some(&old), Source { device: "Keys".into(), channel: 2, cc: 76 }, &target);
+        app.run("midi.learn.bind", json!(moved)).unwrap();
+        let now = midi_learn::bindings(app.engine.session()).find(|b| b.target == target).unwrap();
+        assert_eq!((now.source.channel, now.source.cc), (2, 76));
+        assert_eq!((now.range, now.mode), (old.range, old.mode));
+    }
+
+    #[test]
+    fn midi_learn_palette_entry_without_a_target_says_what_to_do() {
+        let (mut app, _, _, _) = controller();
+        assert!(app.run("ui.midi_learn", json!({})).is_err());
+        assert!(!app.ui.status.is_empty());
+        assert!(app.midi_learn_target.is_none());
     }
 
     #[test]

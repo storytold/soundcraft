@@ -318,6 +318,12 @@ pub trait PluginEditor: Send {
     /// Tells the editor that a parameter changed elsewhere (generic editor, automation), so the
     /// GUI shows it. Values are in SoundCraft units.
     fn set_param(&mut self, _id: &str, _value: f32) {}
+    /// The value the plugin itself holds for a parameter (SoundCraft units), read on the main
+    /// thread. `None` when it cannot be read. A hosted instrument's parameter that the session
+    /// stores no value for plays this value.
+    fn param(&mut self, _id: &str) -> Option<f32> {
+        None
+    }
     /// The plugin's own text for a parameter value (SoundCraft units) when SoundCraft's
     /// [`ParamInfo::format`] would be wrong for it. Main thread only; `None` means "format it
     /// yourself".

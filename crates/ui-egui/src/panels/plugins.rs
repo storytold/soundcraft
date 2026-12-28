@@ -82,7 +82,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // Built-in parameters are translated; a third-party plugin supplies its own names.
                         let localize_params = !soundcraft_mix::is_third_party(&ins.plugin);
                         for p in info.params.iter().filter(|p| words.iter().all(|w| p.name.to_lowercase().contains(w) || p.id.contains(w))) {
-                            let v = ins.params.get(p.id).copied().unwrap_or(p.default);
+                            let v = app.plugin_param_value(tid, (!instrument).then_some(slot), &ins, p);
                             let label_text = if localize_params { crate::localization::text(p.name) } else { p.name };
                             let label = ui.label(label_text);
                             let mut x = v;
@@ -142,6 +142,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                     &json!({"track": tid.0, "param": p.id, "value": x}),
                                     &format!("instrument_param:{}:{}", tid.0, p.id),
                                 );
+                                if let Some(pl) = &app.player {
+                                    // Keep the plugin's own editor in step.
+                                    pl.editor_set_param(tid, slot, p.id, x);
+                                }
                             } else if (x - v).abs() > f32::EPSILON {
                                 let _ = app.engine.execute_merged(
                                     "mix.insert_param",

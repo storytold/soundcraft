@@ -549,6 +549,11 @@ impl PluginEditor for Vst3Editor {
         out
     }
 
+    fn param(&mut self, id: &str) -> Option<f32> {
+        let i = self.info.params.iter().position(|p| p.id == id)?;
+        self.plain(i, self.link.normalized_value(*self.ids.get(i)?)?)
+    }
+
     fn set_param(&mut self, id: &str, value: f32) {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
         if let (Some(&vid), Some(n)) = (self.ids.get(i), self.normalized(i, value)) {

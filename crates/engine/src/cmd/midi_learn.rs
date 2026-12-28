@@ -10,7 +10,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Assign MIDI Controller",
             [],
             None,
-            "{source: {device, channel, cc}, target: {track, parameter}, mode?}",
+            "{source: {device, channel 1–16, cc}, target: {track, parameter: \"volume\" | \"mute\" | \"solo\" | {pan: i} | {send_level: {slot, bus}} | {send_pan: {slot, bus}} | {plugin: {slot: insert index | null for the instrument, plugin, id}}}, mode?: \"absolute\" | \"relative_64\" | \"toggle\", range?: [lo, hi] (0..1 plug-in endpoints; descending inverts)}",
             always,
             bind
         ),
@@ -33,7 +33,8 @@ fn bind(e: &mut Engine, p: &Value) -> Result<Value> {
     if !binding.source.valid() {
         return Err(bad(id, "expected a device name of up to 256 bytes without control characters, channel 1–16, and an eligible CC"));
     }
-    if bindings(e.session()).any(|old| old.source == binding.source && old.target != binding.target) {
+    // An assignment kept for a target that is unavailable still owns its control.
+    if stored(e.session()).any(|(_, old)| old.source == binding.source && old.target != binding.target) {
         return Err(bad(id, "this MIDI control is already assigned"));
     }
     if bindings(e.session()).any(|old| old == binding) {
@@ -101,6 +102,19 @@ mod tests {
 
     fn plugin_assignment(track: soundcraft_model::TrackId, slot: Option<usize>, plugin: &str, id: &str, cc: u8) -> Value {
         json!({"source":{"device":"Keys","channel":1,"cc":cc},"target":{"track":track,"parameter":{"plugin":{"slot":slot,"plugin":plugin,"id":id}}}})
+    }
+
+    #[test]
+    fn midi_learn_binding_does_not_take_the_cc_of_a_retained_assignment() {
+        let mut e = crate::demo::demo_engine();
+        let t = e.session().track_by_name("Kick").unwrap().id;
+        // The effect is not on the track (yet): the assignment is kept but unavailable.
+        let retained = plugin_assignment(t, Some(0), "gain", "gain", 75);
+        e.session_mut().edit.flags.insert(format!("{PREFIX}{retained}"));
+        assert_eq!(bindings(e.session()).count(), 0);
+        let volume = json!({"source":{"device":"Keys","channel":1,"cc":75},"target":{"track":t,"parameter":"volume"}});
+        assert!(e.execute("midi.learn.bind", &volume).is_err());
+        assert_eq!(stored(e.session()).count(), 1);
     }
 
     #[test]

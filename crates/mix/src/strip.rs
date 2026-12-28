@@ -25,6 +25,10 @@ pub(crate) struct PluginSlot {
     pub(crate) plugin: Box<dyn Plugin>,
     /// Last values pushed to the plugin, in the insert's parameter-map order.
     applied: Vec<f32>,
+    /// What the plugin held for a parameter before the host first sent it a value. Sent back
+    /// when the parameter leaves the insert's map (an Undo of the first move of a hosted
+    /// instrument's parameter), so the plugin does not keep playing the value the host set.
+    baseline: HashMap<String, f32>,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
@@ -203,7 +207,7 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false })
+        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), baseline: HashMap::new(), lanes: Vec::new(), failed: false })
     }
 }
 
@@ -581,9 +585,24 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
     for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
         let val = value(k, *v);
         if val.to_bits() != last.to_bits() {
+            if !slot.baseline.contains_key(k)
+                && let Some(held) = slot.plugin.param(k)
+            {
+                slot.baseline.insert(k.clone(), held);
+            }
             slot.plugin.set_param(k, val);
             *last = val;
         }
+    }
+    if slot.baseline.keys().any(|k| !ins.params.contains_key(k)) {
+        let plugin = &mut slot.plugin;
+        slot.baseline.retain(|k, held| {
+            let kept = ins.params.contains_key(k);
+            if !kept {
+                plugin.set_param(k, *held);
+            }
+            kept
+        });
     }
 }
 
@@ -624,7 +643,7 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false }, sets)
+        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), baseline: HashMap::new(), lanes: Vec::new(), failed: false }, sets)
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {
@@ -660,6 +679,30 @@ mod apply_params_tests {
         // Unchanged values are not sent again.
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_parameter_that_leaves_the_map_goes_back_to_what_the_plugin_held() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let (mut slot, sets) = recorder();
+        let id = slot.plugin.info().params[0].id;
+        let held = slot.plugin.param(id).unwrap();
+        let mut ins = Insert::new("gain");
+        // Nothing is sent for an empty map, so the plugin keeps its own value.
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!(sets.lock().unwrap().is_empty());
+        ins.params.insert(id.into(), held - 3.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().last(), Some(&(id.to_string(), held - 3.0)));
+        // An Undo removes the key again: the plugin gets back the value it held before.
+        ins.params.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().last(), Some(&(id.to_string(), held)));
+        let sent = sets.lock().unwrap().len();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().len(), sent, "sent back once");
     }
 
     #[test]

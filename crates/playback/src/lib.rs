@@ -468,6 +468,13 @@ impl Player {
         }
     }
 
+    /// The value the plugin in this slot itself holds for a parameter (`PluginEditor::param`), in
+    /// SoundCraft units. `None` without an editor link or when the plugin does not say. Main
+    /// thread only.
+    pub fn editor_param(&self, track: TrackId, slot: usize, id: &str) -> Option<f32> {
+        self.side().editors.get_mut(&(track, slot))?.param(id)
+    }
+
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {
