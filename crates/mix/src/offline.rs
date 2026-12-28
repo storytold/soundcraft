@@ -262,12 +262,13 @@ impl RangeRender {
         let mut now = match self.starting.take() {
             Some(begun) => begun,
             None => {
+                // An instrument may start to load as soon as it is made.
+                self.wait.watch_files();
                 self.eng.ensure_synced(s);
                 // The plugins of a track that plays its frozen audio get none of this.
                 self.eng.pick_frozen(s, super::any_solo(s), self.start);
                 let changed = self.eng.idle_plugins();
                 let instruments = self.eng.start_warm_up(s, self.start, INSTRUMENT_WARM_UP_SECONDS);
-                self.wait.watch_files();
                 Starting { instruments, changed, before: 0 }
             }
         };
