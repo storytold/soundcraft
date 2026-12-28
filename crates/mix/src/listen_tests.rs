@@ -1594,3 +1594,30 @@ fn the_listen_bus_goes_on_when_the_path_plan_comes_or_goes() {
         }
     }
 }
+
+/// On the main path a solo's fade in and the main mix's fade out add up to the soloed track at a
+/// steady level: the bus starts at its level, so only the fade moves, also the first time.
+#[test]
+fn the_replacement_crossfade_keeps_the_level() {
+    for legacy in [false, true] {
+        for _second in [false, true] {
+            let mut s = phones_session("sip");
+            s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+            s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Out 1-2"));
+            let a = dc_track(&mut s, 0.5, -1.0);
+            let tr = s.track_mut(a).unwrap();
+            (tr.mixer.inserts[0], tr.mixer.solo) = (Some(lookahead()), true);
+            let mut eng = device(4);
+            if legacy {
+                eng.set_path_pdc_controlled();
+            }
+            render(&mut eng, &s, 0, 20);
+            for (b, mode) in [(20, "afl"), (24, "sip"), (28, "afl")] {
+                s.edit.solo_mode = mode.into();
+                let (m, _) = render(&mut eng, &s, b * BLOCK, 4);
+                let low = m[0].iter().fold(f32::MAX, |l, x| l.min(*x));
+                assert!(low > 0.499, "legacy {legacy}, into {mode}: the soloed track fell to {low}");
+            }
+        }
+    }
+}

@@ -349,6 +349,8 @@ pub(crate) struct Listen {
     level: f32,
     glide_from: f32,
     glide_to: f32,
+    /// The level has been taken since listening began: a change after it glides, the first is in place.
+    level_set: bool,
     glide_left: usize,
     /// The loudest sample of each channel of the bus in the last block.
     peaks: [f32; MAX_CHANNELS],
@@ -430,6 +432,7 @@ impl Listen {
     fn end_listening(&mut self) {
         (self.leaving, self.mode, self.path, self.lanes, self.overlap, self.path_key) = (None, None, None, None, false, None);
         (self.mute, self.mute_now, self.hold_value) = (0.0, 0.0, 0.0);
+        self.level_set = false;
     }
 
     /// Where its buffers are and how much room they have, for tests that see a render make none.
@@ -682,6 +685,10 @@ impl Listen {
 
     /// The bus times its level `to`, gliding there from the level it had, and its peaks measured.
     fn apply_level(&mut self, to: f32, frames: usize) {
+        if !self.level_set {
+            // Listening begins at its level: the solos' fade in is the only ramp.
+            (self.level, self.glide_from, self.glide_to, self.glide_left, self.level_set) = (to, to, to, 0, true);
+        }
         if to != self.glide_to {
             (self.glide_from, self.glide_to) = (self.level, to);
             self.glide_left = ((self.sample_rate * GLIDE_SECS) as usize).max(1);
