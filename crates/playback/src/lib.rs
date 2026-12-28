@@ -329,6 +329,14 @@ impl AudioState {
 
     /// Fill an interleaved device buffer.
     fn fill(&mut self, out: &mut [f32], channels: usize) {
+        let frames = out.len() / channels.max(1);
+        self.fill_part(out, channels, Some(frames));
+    }
+
+    /// Fill `out`, which is the whole device buffer or one chunk of it. `trim_for` is the frames
+    /// of the whole device callback, given on its first chunk only: the input monitor's backlog
+    /// is trimmed once per device callback, counting all of it as the read.
+    fn fill_part(&mut self, out: &mut [f32], channels: usize, trim_for: Option<usize>) {
         self.drain();
         let channels = channels.max(1);
         let monitoring = self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm);
@@ -344,11 +352,15 @@ impl AudioState {
         let step = self.session.sample_rate.as_f64() / self.device_rate.max(1.0) * speed.clamp(0.1, 4.0);
         let callback_frames = out.len() / channels;
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
-        if monitoring && let Some(ring) = &self.input {
+        if monitoring && let (Some(ring), Some(total)) = (&self.input, trim_for) {
             // Once per device callback, counting all of it as the read: its blocks need that much.
             // The frames still in `pending` are played first, and the last block renders in full
             // (a whole `quantum`), so the ring must keep every block this callback renders.
-            let upto = (self.read + callback_frames as f64 * step).ceil() as usize + 1;
+            // A block is rendered while the read position of an output frame is at or past the end
+            // of `pending`, so the last frame (at `read + (total - 1) * step`) sets how far to
+            // render. The small epsilon keeps rounding from dropping a block.
+            let quantum = ((total as f64 * step).ceil() as usize).clamp(1, BLOCK);
+            let upto = if total == 0 { 0 } else { (self.read + (total - 1) as f64 * step + 1e-6).floor() as usize + 1 };
             let blocks = upto.saturating_sub(self.pending_len).div_ceil(quantum);
             ring.trim_backlog(blocks.saturating_mul(quantum), self.session.sample_rate.hz());
         }
@@ -947,9 +959,13 @@ where
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
-            for out in data.chunks_mut(chunk) {
+            // The input monitor's backlog is trimmed once per device callback, before its first
+            // chunk, counting the frames of all the chunks.
+            let callback_frames = data.len() / frame;
+            for (i, out) in data.chunks_mut(chunk).enumerate() {
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
+                let trim_for = (i == 0).then_some(callback_frames);
+                guarded_block(&failed, &guard, s, |d| state.fill_part(d, channels, trim_for));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
                     *o = T::from_sample(*x);
                 }
@@ -1500,5 +1516,57 @@ mod tests {
         st.fill(&mut out, 2);
         assert!(out.iter().any(|x| x.abs() > 0.1), "the input is heard");
         assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
+    }
+
+    /// An `AudioState` monitoring an armed mono track from a fresh 48 kHz input ring.
+    fn monitoring_state() -> (AudioState, Arc<record::InputRing>) {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(t).unwrap().mixer.record_arm = true;
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+        });
+        let (tx, rx) = channel();
+        let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
+        let ring = record::InputRing::new(1, 48_000);
+        tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+        (st, ring)
+    }
+
+    /// A device callback larger than the output scratch buffer arrives in chunks: the backlog is
+    /// trimmed once for the whole callback, so the later chunks still find their input.
+    #[test]
+    fn monitor_trim_counts_every_chunk_of_a_large_callback() {
+        let (mut st, ring) = monitoring_state();
+        for _ in 0..277 {
+            ring.push(&[0.5; 64]);
+        }
+        let total = 16_384;
+        let mut out = vec![0.0f32; 2 * 8192];
+        for i in 0..2 {
+            st.fill_part(&mut out, 2, (i == 0).then_some(total));
+            let silent = out.chunks(2).filter(|f| f[0].abs() < 0.1).count();
+            assert_eq!(silent, 0, "chunk {i} has {silent} silent frames");
+        }
+    }
+
+    /// At equal rates a callback of one block needs one block: the trim does not keep a second one.
+    #[test]
+    fn monitor_trim_counts_only_the_blocks_a_callback_renders() {
+        let (mut st, ring) = monitoring_state();
+        let mut out = vec![0.0f32; 2 * 512];
+        ring.push(&[0.5; 512]);
+        st.fill(&mut out, 2);
+        for _ in 0..5 {
+            ring.push(&[0.5; 512]);
+        }
+        st.fill(&mut out, 2);
+        // Kept: one callback, one block, a frame and the slack, less the block just read.
+        let held = ring.held_frames();
+        assert!(held < 1200, "{held} frames still queued");
     }
 }

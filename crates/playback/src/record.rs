@@ -657,6 +657,12 @@ impl InputRing {
         }
     }
 
+    /// Frames queued (tests).
+    #[cfg(test)]
+    pub(crate) fn held_frames(&self) -> usize {
+        self.state.lock().unwrap().data.len() / self.channels.load(Ordering::Relaxed).max(1)
+    }
+
     /// Input frames consumed per output frame.
     fn step(&self, session_rate: u32) -> f64 {
         if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) }
