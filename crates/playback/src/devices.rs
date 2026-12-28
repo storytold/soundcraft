@@ -13,7 +13,14 @@ pub const STANDARD_BUFFERS: [u32; 9] = [32, 64, 128, 256, 512, 1024, 2048, 4096,
 
 /// Sample formats the streams convert to and from, best first (ASIO drivers usually run in
 /// 32-bit integers, WASAPI and Core Audio in float).
-pub(crate) const FORMATS: [cpal::SampleFormat; 3] = [cpal::SampleFormat::F32, cpal::SampleFormat::I32, cpal::SampleFormat::I16];
+pub(crate) const FORMATS: [cpal::SampleFormat; 4] =
+    [cpal::SampleFormat::F32, cpal::SampleFormat::I32, cpal::SampleFormat::I24, cpal::SampleFormat::I16];
+
+/// The loudest sample a stream of format `f` takes: 24-bit integers have no value for full scale itself, and wrap round to
+/// the other side past it instead of stopping there.
+pub(crate) fn ceiling(f: cpal::SampleFormat) -> f32 {
+    if f == cpal::SampleFormat::I24 { 1.0 - 1.0 / 8_388_608.0 } else { f32::INFINITY }
+}
 
 /// Preference of a sample format (lower is better); `None` when it is not supported.
 pub(crate) fn format_rank(f: cpal::SampleFormat) -> Option<usize> {
@@ -469,6 +476,15 @@ pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item
     lazy_candidates(chosen, move || default, move |tried| fallback_devices(&host, tried, output))
 }
 
+/// Whether an output device of `cfg` is there to be opened. ASIO is not asked: its one driver would have to be let go first.
+pub fn output_ready(cfg: &AudioConfig) -> bool {
+    use cpal::traits::DeviceTrait;
+    if cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO")) {
+        return true;
+    }
+    candidates(cfg, true).0.any(|d| d.default_output_config().is_ok())
+}
+
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
 /// size the open stream reports it runs at, when it reports one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,7 +640,7 @@ mod tests {
     #[test]
     fn a_default_format_the_streams_cannot_convert_uses_a_supported_one_at_the_same_rate() {
         let configs = [
-            range(2, 44_100, 48_000, cpal::SampleFormat::I24),
+            range(2, 44_100, 48_000, cpal::SampleFormat::F64),
             range(2, 44_100, 48_000, cpal::SampleFormat::I16),
             range(2, 44_100, 48_000, cpal::SampleFormat::F32),
             range(2, 96_000, 96_000, cpal::SampleFormat::F32),
@@ -637,20 +653,32 @@ mod tests {
             Some((2, cpal::SampleFormat::F32)),
             "with no mono stream, the nearest usable channel count keeps the device open"
         );
-        let i24_only = [range(2, 44_100, 48_000, cpal::SampleFormat::I24)];
-        assert!(supported_format_config(&i24_only, 48_000, 2).is_none(), "no supported format at this rate");
+        let f64_only = [range(2, 44_100, 48_000, cpal::SampleFormat::F64)];
+        assert!(supported_format_config(&f64_only, 48_000, 2).is_none(), "no supported format at this rate");
     }
 
-    /// cpal 0.18 may name an I24 stereo default while the only format the callbacks decode is a
+    /// cpal 0.18 may name an F64 stereo default while the only format the callbacks decode is a
     /// wider F32 stream at another supported rate. The default-rate search finds nothing usable,
     /// so the output fallback retries at the session rate over any usable channel count; the mix
     /// already folds or copies channels and resamples.
     #[test]
     fn a_default_format_with_no_usable_same_rate_stream_falls_back_to_the_session_rate() {
-        let configs = [range(2, 44_100, 44_100, cpal::SampleFormat::I24), range(8, 48_000, 48_000, cpal::SampleFormat::F32)];
+        let configs = [range(2, 44_100, 44_100, cpal::SampleFormat::F64), range(8, 48_000, 48_000, cpal::SampleFormat::F32)];
         assert!(supported_format_config(&configs, 44_100, 2).is_none(), "the default rate has no usable format");
         let c = supported_format_config(&configs, 48_000, 2).expect("the wider F32 stream at the session rate");
         assert_eq!((c.sample_rate(), c.channels(), c.sample_format()), (48_000, 8, cpal::SampleFormat::F32));
+    }
+
+    /// A driver that offers only 24-bit integers, as many ASIO drivers of built-in cards do, is opened as it is, and full
+    /// scale stays full scale there.
+    #[test]
+    fn a_24_bit_driver_is_opened() {
+        use cpal::{FromSample as _, SampleFormat};
+        let only = [range(2, 44_100, 48_000, SampleFormat::I24)];
+        assert_eq!(supported_format_config(&only, 48_000, 2).map(|c| c.sample_format()), Some(SampleFormat::I24));
+        let out = |x: f32| cpal::I24::from_sample_(x.clamp(-1.0, ceiling(SampleFormat::I24))).inner();
+        assert_eq!([out(0.0), out(0.5), out(-1.0)], [0, 1 << 22, -(1 << 23)]);
+        assert!(out(1.0) > (1 << 23) - 3 && out(4.0) == out(1.0), "{}", out(1.0));
     }
 
     /// Only device-not-available and invalidated-stream errors stop playback; other cpal errors are treated as

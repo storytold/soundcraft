@@ -19,7 +19,7 @@ pub(crate) use sync::Sync;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{SignalWatch, Stall, one_driver_per_process};
+pub(crate) use audio::{Reopening, SignalWatch, Stall, one_driver_per_process};
 pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
@@ -65,6 +65,7 @@ impl SoundApp {
             stop_note: Vec::new(),
             lost_refusal: None,
             stall: None,
+            reopening_output: Default::default(),
             output_wait_said: false,
             audio_problem: None,
             presses_after_panels: Vec::new(),
@@ -175,6 +176,7 @@ impl SoundApp {
             pending_open: None,
             reopening: Vec::new(),
             pending_editors: Vec::new(),
+            own_windows: Default::default(),
             drag_origin: None,
             last_rev: 0,
             last_audition_rev: 0,
@@ -304,6 +306,8 @@ impl SoundApp {
         if let Some(old) = &self.player {
             old.stop();
             old.close_editors();
+            // With another player (another sound card, say) those of the plugins on show open again.
+            self.pending_editors.extend(self.own_windows.drain().filter(|at| self.ui.plugin_windows.contains(at)));
             let waiting = std::mem::take(&mut self.engine.transport_requests);
             crate::panels::midi_editor::audition_cancelled(self, &waiting);
             self.engine.transport_requests = waiting;
@@ -464,6 +468,7 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         self.watch_output();
+        self.reopen_lost_output(ctx);
         self.watch_input();
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.

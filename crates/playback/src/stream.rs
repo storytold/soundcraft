@@ -137,6 +137,7 @@ where
     if let Some(state) = state.state() {
         state.set_hardware_channels(frame);
     }
+    let top = devices::ceiling(T::FORMAT);
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
@@ -178,7 +179,7 @@ where
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
+                    *o = T::from_sample(x.clamp(-top.max(1.0), top));
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]

@@ -141,6 +141,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
+    ("view.mix_rows", "Tall Faders", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
     ("view.mix_find", "Find Mix Strips", "", None),
     ("view.mix_spill", "Spill in Mix", "", None),
@@ -1508,6 +1509,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             json!({"mix_views": app.ui.mix_views})
         }
+        "view.mix_rows" => return Some(crate::mix_window::rows::command(app, p)),
         "view.scroll_into_view" => {
             // `track` (id or name), else the first selected track: the palette passes no params.
             let track = match soundcraft_engine::cmd::track_param(&app.engine, id, p, "track") {

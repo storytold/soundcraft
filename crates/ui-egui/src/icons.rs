@@ -26,6 +26,21 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
                 painter.rect_filled(Rect::from_center_size(p(r, x, cap), vec2(r.width() * 0.26, r.height() * 0.2)), 0.5, c);
             }
         }
+        // Tracks with their clips.
+        "edit_window" => {
+            for (y, from, to) in [(0.2, 0.06, 0.6), (0.5, 0.36, 0.94), (0.8, 0.14, 0.72)] {
+                painter.line_segment([p(r, 0.02, y), p(r, 0.98, y)], Stroke::new(1.0, c.gamma_multiply(0.5)));
+                painter.rect_filled(Rect::from_min_max(p(r, from, y - 0.11), p(r, to, y + 0.11)), 1.0, c);
+            }
+        }
+        // A fader and the arrow that makes it taller.
+        "tall_faders" => {
+            painter.line_segment([p(r, 0.3, 0.04), p(r, 0.3, 0.96)], s);
+            painter.rect_filled(Rect::from_center_size(p(r, 0.3, 0.4), vec2(r.width() * 0.4, r.height() * 0.2)), 0.5, c);
+            painter.line_segment([p(r, 0.76, 0.14), p(r, 0.76, 0.86)], s);
+            painter.add(Shape::line(vec![p(r, 0.6, 0.3), p(r, 0.76, 0.12), p(r, 0.92, 0.3)], s));
+            painter.add(Shape::line(vec![p(r, 0.6, 0.7), p(r, 0.76, 0.88), p(r, 0.92, 0.7)], s));
+        }
         "stop" => {
             painter.rect_filled(Rect::from_min_max(p(r, 0.26, 0.26), p(r, 0.74, 0.74)), 1.0, c);
         }

@@ -7,6 +7,48 @@ pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
     engine.set_live_plugins(Some(player.live_plugins()));
 }
 
+/// When a lost output is opened again.
+#[derive(Debug, Default)]
+pub(crate) struct Reopening {
+    /// The next try; none is due while the output is there, or once there were too many.
+    due: Option<web_time::Instant>,
+    tries: u32,
+    opened: Option<web_time::Instant>,
+    /// Where playback stopped with it.
+    playing_at: Option<soundcraft_time::Samples>,
+}
+
+impl Reopening {
+    const MOST: u32 = 12;
+
+    fn lost(&mut self, now: web_time::Instant, trouble: OutputTrouble, playing_at: Option<soundcraft_time::Samples>) {
+        // One that lasted counts afresh; one that goes each time it is opened comes to an end.
+        if self.opened.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= 20) {
+            self.tries = 0;
+        }
+        self.playing_at = playing_at;
+        self.due = None;
+        if !matches!(trouble, OutputTrouble::Bug) {
+            self.later(now);
+        }
+    }
+
+    /// Half a second after the loss, then less and less often.
+    fn later(&mut self, now: web_time::Instant) {
+        let wait = std::time::Duration::from_millis(500 * (1 << self.tries.min(4)));
+        self.due = (self.tries < Self::MOST).then(|| now + wait);
+        self.tries += 1;
+        if self.tries > 3 {
+            // Too long ago to go on by itself.
+            self.playing_at = None;
+        }
+    }
+
+    fn opened(&mut self, now: web_time::Instant) {
+        (self.due, self.opened) = (None, Some(now));
+    }
+}
+
 impl SoundApp {
     /// How many channels the audio input has, for the input menus; 0 when that isn't known.
     pub(crate) fn available_input_channels(&self) -> usize {
@@ -93,7 +135,40 @@ impl SoundApp {
         let Some(p) = &self.player else { return };
         let Some(trouble) = p.trouble() else { return };
         let name = p.device_name.clone();
+        let t = &self.engine.transport;
+        let playing_at = (t.playing && !t.recording).then(|| self.position());
         self.output_failed(trouble, &name);
+        self.reopening_output.lost(web_time::Instant::now(), trouble, playing_at);
+    }
+
+    /// Opens an output again that went away: Windows takes a device back whenever its format, its jack or its driver
+    /// changes, and it is there again a moment later. Playback goes on from where it stopped. What a recording had is
+    /// finished first, and after some tries it is left to Reconnect audio device.
+    pub(super) fn reopen_lost_output(&mut self, ctx: &egui::Context) {
+        let Some(due) = self.reopening_output.due else { return };
+        let now = web_time::Instant::now();
+        if !self.player.as_ref().is_some_and(Player::lost) {
+            // Opened by hand meanwhile.
+            self.reopening_output.due = None;
+            return;
+        }
+        if self.engine.transport.recording || self.take_tail.is_some() || now < due {
+            ctx.request_repaint_after(due.saturating_duration_since(now).max(std::time::Duration::from_millis(100)));
+            return;
+        }
+        if !soundcraft_playback::output_ready(&self.ui.audio) {
+            self.reopening_output.later(now);
+            return;
+        }
+        let playing_at = self.reopening_output.playing_at.take();
+        self.reopening_output.opened(now);
+        self.reconnect_audio();
+        let Some(p) = self.player.as_ref().filter(|p| !p.silent && !p.lost()) else { return };
+        self.ui.say(crate::localized_format!("Audio output: “{name}” went away and is open again.", name = p.device_name));
+        if let Some(at) = playing_at {
+            let _ = self.run("transport.locate", serde_json::json!({"at": at}));
+            let _ = self.run("transport.play", serde_json::json!({}));
+        }
     }
 
     /// What [`Self::watch_output`] does once the output, the device `name`, can't go on.

@@ -203,6 +203,68 @@ fn levels(ui: &mut Ui, r: Rect, md: &crate::MeterDisplay, format: ChannelFormat,
     clip_light(ui, bars, ui.scope_id().with("clip"), md.clip, name)
 }
 
+/// The widest a fader is beside a meter.
+const FADER_W: f32 = 84.0;
+
+/// Where a fader, its level, the meter and its highest peak go in `r`: the first two on the left, the others beside them.
+struct Beside {
+    fader: Rect,
+    level: Rect,
+    meter: Rect,
+    peak: Rect,
+}
+
+impl Beside {
+    fn new(r: Rect) -> Self {
+        let split = r.min.x + (r.width() * 0.46).min(FADER_W);
+        let foot = r.max.y - 18.0;
+        let part = |x0: f32, x1: f32, y0: f32, y1: f32| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1.max(y0)));
+        Self {
+            fader: part(r.min.x, split, r.min.y, foot - 4.0),
+            level: part(r.min.x, split, foot, r.max.y),
+            meter: part(split + 6.0, r.max.x, r.min.y, foot - 4.0),
+            peak: part(split + 6.0, r.max.x, foot, r.max.y),
+        }
+    }
+
+    /// Whether the fader has room to move.
+    fn roomy(&self) -> bool {
+        self.fader.height() >= 80.0
+    }
+}
+
+/// The fader of the main mix: the Master track's. In a session without one it stands at 0 dB, and moving it makes the track.
+fn main_fader(app: &mut SoundApp, ui: &mut Ui, at: &Beside) {
+    let id = ui.scope_id().with("main-fader");
+    let session = app.engine.session_arc();
+    let masters = || session.tracks.iter().filter(|t| t.kind == TrackKind::Master);
+    if let Some(master) = masters().find(|t| !t.inactive).or_else(|| masters().next()) {
+        crate::mix_window::level_fader(app, ui, master, at.fader, at.level, id);
+        return;
+    }
+    let t = Tokens::current();
+    let moved = crate::widgets::fader(ui, at.fader, 0.0, id, text("Main output level"));
+    inset(ui.painter(), at.level, t.counter_bg);
+    ui.painter().text(at.level.center(), Align2::CENTER_CENTER, "0.0 dB", bold(11.0), t.counter_text);
+    let grabbed = ui.ctx().read_response(id).is_some_and(|resp| {
+        let grabbed = resp.dragged();
+        if !grabbed {
+            resp.on_hover_text(text("Moving this fader adds a Master track to the session"));
+        }
+        grabbed
+    });
+    let Some(db) = moved.filter(|db| grabbed && *db != 0.0) else { return };
+    // The tracks that were selected stay so: the new one is not what was being worked on.
+    let selected = session.edit.selected_tracks.clone();
+    if app.run("track.new", json!({"kind": "master", "format": session.main_format().label()})).is_err() {
+        return;
+    }
+    let _ = app.run("edit.select", json!({"tracks": selected}));
+    if let Some(made) = app.engine.session().master().map(|m| m.id) {
+        crate::mix_window::move_track_fader(app, made, 0.0, db);
+    }
+}
+
 /// The highest sample peak since the last reset, under a meter.
 fn highest(ui: &Ui, r: Rect, md: &crate::MeterDisplay) {
     let t = Tokens::current();
@@ -213,7 +275,7 @@ fn highest(ui: &Ui, r: Rect, md: &crate::MeterDisplay) {
     say(ui, r, "highest", text("Highest peak"), &shown);
 }
 
-/// The Track Meter tab: the selected track's level, top to bottom.
+/// The Track Meter tab: the selected track's fader and level, top to bottom.
 pub(crate) fn track_meter(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let all = ui.available_rect_before_wrap().shrink(8.0);
@@ -231,32 +293,37 @@ pub(crate) fn track_meter(app: &mut SoundApp, ui: &mut Ui) {
     let md = app.meters.get(&track.id).copied().unwrap_or_default();
     let format = if track.kind == TrackKind::Master { session.main_format() } else { track.format };
     let reset = Rect::from_min_max(pos2(all.min.x, all.max.y - 18.0), all.max);
-    let peak = Rect::from_min_size(pos2(all.min.x, reset.min.y - 22.0), vec2(all.width(), 18.0));
-    let body = Rect::from_min_max(pos2(all.min.x, name.max.y + 6.0), pos2(all.max.x, peak.min.y - 4.0));
-    if body.height() > 30.0 && levels(ui, body, &md, format, &track.name) {
+    let at = Beside::new(Rect::from_min_max(pos2(all.min.x, name.max.y + 6.0), pos2(all.max.x, reset.min.y - 4.0)));
+    if at.roomy() {
+        let id = ui.scope_id().with(("track-fader", track.id.0));
+        crate::mix_window::level_fader(app, ui, track, at.fader, at.level, id);
+    }
+    if at.meter.height() > 30.0 && levels(ui, at.meter, &md, format, &track.name) {
         let _ = app.run("track.clear_clip_indicators", json!({}));
     }
-    highest(ui, peak, &md);
+    highest(ui, at.peak, &md);
     if reset_key(ui, reset).on_hover_text(text("Clears the highest peaks and the clip lights")).clicked() {
         let _ = app.run("track.clear_clip_indicators", json!({}));
     }
 }
 
-/// The Main Meter tab: the level of the main mix, and its loudness.
+/// The Main Meter tab: the fader and the level of the main mix, and its loudness.
 pub(crate) fn main_meter(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let all = ui.available_rect_before_wrap().shrink(8.0);
     ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, t.panel_bg);
     let block = all.with_min_x(all.max.x - BLOCK_W.max(all.width() * 0.5 - 4.0).min(140.0));
     let left = all.with_max_x(block.min.x - 8.0);
-    let peak = left.with_min_y(left.max.y - 18.0);
+    let at = Beside::new(left);
     let md = app.main_meter;
     let format = app.engine.session().main_format();
-    let body = left.with_max_y(peak.min.y - 4.0);
-    if body.height() > 30.0 && levels(ui, body, &md, format, text("Main output")) {
+    if at.roomy() {
+        main_fader(app, ui, &at);
+    }
+    if at.meter.height() > 30.0 && levels(ui, at.meter, &md, format, text("Main output")) {
         let _ = app.run("track.clear_clip_indicators", json!({}));
     }
-    highest(ui, peak, &md);
+    highest(ui, at.peak, &md);
     loudness_block(app, ui, block);
 }
 

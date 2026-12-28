@@ -72,7 +72,8 @@ fn lit(h: &Harness<'_, SoundApp>) -> Vec<&'static str> {
 fn ctrl_clicked_faders_move_together_and_keep_their_distance() {
     let mut h = harness();
     let before = levels(&h);
-    for t in ["A", "B", "C", "C"] {
+    click(&mut h, "A", Modifiers::NONE);
+    for t in ["B", "C", "C"] {
         click(&mut h, t, CTRL);
     }
     assert_eq!(lit(&h), ["A", "B"], "a second Ctrl-click takes one out");
@@ -97,7 +98,7 @@ fn ctrl_clicked_faders_move_together_and_keep_their_distance() {
 fn a_fader_held_at_the_end_comes_back_to_its_place() {
     let mut h = harness();
     let before = levels(&h);
-    click(&mut h, "A", CTRL);
+    click(&mut h, "A", Modifiers::NONE);
     click(&mut h, "C", CTRL);
     let pos = at(&h, "A");
     h.event(Event::PointerMoved(pos));
@@ -110,4 +111,73 @@ fn a_fader_held_at_the_end_comes_back_to_its_place() {
     let there = levels(&h);
     press(&mut h, pos, false, Modifiers::NONE);
     assert!((there[0] - there[2] - (before[0] - before[2])).abs() < 0.05, "{there:?}");
+}
+
+fn click_at(h: &mut Harness<'_, SoundApp>, pos: Pos2, modifiers: Modifiers) {
+    h.event(Event::PointerMoved(pos));
+    h.run_steps(1);
+    press(h, pos, true, modifiers);
+    press(h, pos, false, modifiers);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(40);
+}
+
+/// The panel of the I/O section, under its selectors: no control is there.
+fn on_strip(h: &Harness<'_, SoundApp>, track: &str) -> Pos2 {
+    let r = h.get_by_label(&format!("Group for {track}")).rect();
+    r.center_top() - vec2(0.0, 7.0)
+}
+
+#[test]
+fn ctrl_click_anywhere_on_strips_makes_their_buttons_work_together() {
+    let mut h = harness();
+    let pos = on_strip(&h, "A");
+    click_at(&mut h, pos, Modifiers::NONE);
+    let pos = on_strip(&h, "C");
+    click_at(&mut h, pos, CTRL);
+    let names = |h: &Harness<'_, SoundApp>| {
+        let s = h.state().engine.session();
+        s.edit.selected_tracks.iter().filter_map(|t| s.track(*t)).map(|t| t.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&h), ["A", "C"]);
+    assert_eq!(lit(&h), ["A", "C"]);
+    let state = |h: &Harness<'_, SoundApp>| {
+        ["A", "B", "C", "D"].map(|n| {
+            let m = &h.state().engine.session().track_by_name(n).unwrap().mixer;
+            (m.mute, m.solo, m.input_monitor, m.record_arm)
+        })
+    };
+    for what in ["Mute", "Solo", "Input monitoring", "Record enable"] {
+        let pos = h.get_by_label(&format!("{what} for A")).rect().center();
+        click_at(&mut h, pos, Modifiers::NONE);
+    }
+    let (on, off) = ((true, true, true, true), (false, false, false, false));
+    assert_eq!(state(&h), [on, off, on, off]);
+    // A strip outside the selection answers alone.
+    let pos = h.get_by_label("Mute for B").rect().center();
+    click_at(&mut h, pos, Modifiers::NONE);
+    assert_eq!(state(&h).map(|s| s.0), [true, true, true, false]);
+    // A plain click leaves one strip.
+    let pos = on_strip(&h, "D");
+    click_at(&mut h, pos, Modifiers::NONE);
+    assert_eq!(names(&h), ["D"]);
+    assert!(lit(&h).is_empty());
+}
+
+#[test]
+fn double_clicking_a_track_header_goes_to_its_strip() {
+    let mut h = harness();
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    // Beside the buttons, on none of them.
+    let pos = h.get_by_label("Record enable for C").rect().left_center() - vec2(2.0, 0.0);
+    h.event(Event::PointerMoved(pos));
+    for _ in 0..2 {
+        press(&mut h, pos, true, Modifiers::NONE);
+        press(&mut h, pos, false, Modifiers::NONE);
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().ui.window, MainWindow::Mix);
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selected_tracks, [s.track_by_name("C").unwrap().id]);
 }

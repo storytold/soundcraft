@@ -9,7 +9,9 @@ use crate::widgets::icon_button;
 use egui::{Rect, Sense, Ui, Vec2, ViewportCommand, vec2};
 use serde_json::{Value, json};
 
-const BAR_H: f32 = 26.0;
+const BAR_H: f32 = 34.0;
+/// The buttons at its start.
+const SWITCH: Vec2 = vec2(40.0, 28.0);
 /// How many passes full screen waits to know which monitor the window is on, when no one tells.
 const PATIENCE: u32 = 30;
 
@@ -160,6 +162,13 @@ pub(super) fn bar(app: &mut SoundApp, ui: &mut Ui) {
     let frame = egui::Frame::NONE.fill(t.toolbar_bg).inner_margin(egui::Margin::symmetric(6, 3));
     egui::Panel::top("mix_bar").exact_size(BAR_H).frame(frame).show(ui, |ui| {
         let all = ui.interact(ui.max_rect(), ui.scope_id().with("mix_bar"), Sense::CLICK);
+        // Its own room in the row, which the buttons at the other end keep as well.
+        let mut start = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let name = crate::keymap::tip("Edit window (Cmd+=)", "window.toggle_mix_edit", ui.ctx().os().is_mac());
+        if icon_button(&mut start, SWITCH, "edit_window", false, &name).clicked() {
+            let _ = app.run("window.edit", json!({}));
+        }
+        super::rows::button(app, &mut start, SWITCH);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // Where every window is drawn inside the main one there is no other monitor to fill.
             if !ui.ctx().embed_viewports() {

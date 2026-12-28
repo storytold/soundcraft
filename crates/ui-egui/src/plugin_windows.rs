@@ -31,6 +31,17 @@ impl Role {
     }
 }
 
+/// The own window of a hosted plugin whose slot is on show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Own {
+    /// It is open, or about to be: nothing else shows the plugin.
+    Shown,
+    /// It was closed by hand since.
+    Closed,
+    /// It has none, or it didn't open.
+    None,
+}
+
 /// Focus moves for plugin windows, carried out when they are next drawn.
 #[derive(Debug, Clone, Default)]
 pub struct FocusRequests {
@@ -215,6 +226,21 @@ impl SoundApp {
         !p.holds_instance(at.0, at.1, spec)
     }
 
+    /// How the own window of the hosted plugin in `at` stands. Asked every frame, as only the plugin's window knows that
+    /// it was closed.
+    pub(crate) fn own_window(&mut self, at: Slot) -> Own {
+        let waits = self.pending_editors.contains(&at) || self.reopening.iter().any(|d| d.key == at);
+        let Some(p) = &self.player else { return if waits { Own::Shown } else { Own::None } };
+        if p.editor_open(at.0, at.1) {
+            self.own_windows.insert(at);
+            return Own::Shown;
+        }
+        if waits || (self.own_windows.contains(&at) && self.player_behind()) {
+            return Own::Shown;
+        }
+        if self.own_windows.remove(&at) { Own::Closed } else { Own::None }
+    }
+
     fn open_editor_now(&mut self, at: Slot) {
         let Some(p) = &self.player else { return };
         // A change in it would let a save replace a stored state the plugin refused: that waits for the user to ask.
@@ -304,6 +330,7 @@ impl SoundApp {
     /// editor, which belongs to that window.
     fn slot_left_window(&mut self, at: Slot) {
         self.reopening.retain(|d| d.key != at);
+        self.own_windows.remove(&at);
         let focus = &mut self.ui.plugin_window_focus;
         focus.openers.retain(|(s, _)| *s != at);
         if focus.announce.as_ref().is_some_and(|(s, ..)| *s == at) {

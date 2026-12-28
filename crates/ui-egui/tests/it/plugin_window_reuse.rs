@@ -715,3 +715,33 @@ fn a_plugins_own_editor_stays_aside_from_the_bounce_question_to_its_progress() {
     h.run_steps(4);
     assert_eq!(steps, [true], "and still aside for its progress");
 }
+
+/// A hosted plugin with a window of its own shows only that one: no settings window of the app beside it, and closed by
+/// hand it leaves nothing on show. What its window doesn't have is in its slot's menu.
+#[test]
+fn a_hosted_plugin_shows_only_its_own_window() {
+    crate::track_preset_state::install_clap_fixture();
+    let mut h = harness();
+    let vox = track(&h, "Vox");
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    player.set_editor(vox, 0, Box::new(Editor(opened.clone())));
+    h.state_mut().set_player(Some(player));
+    let is_open = || opened.load(std::sync::atomic::Ordering::Relaxed);
+    let drawn = |h: &Harness<SoundApp>| h.ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|l| l.id == window_id(vox, 0)));
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    assert!(is_open() && !drawn(&h), "only the plugin's own window");
+    assert_eq!(open(&h), [(vox, 0)]);
+    // Its window's own close button.
+    opened.store(false, std::sync::atomic::Ordering::Relaxed);
+    h.run_steps(3);
+    assert!(open(&h).is_empty() && !drawn(&h), "closed, nothing takes its place");
+    // One click opens it again.
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    assert!(is_open() && !drawn(&h));
+    h.get_by_label("Insert A for Vox").click_secondary();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("Bypass").is_some() && h.query_by_label_contains("Presets").is_some());
+}

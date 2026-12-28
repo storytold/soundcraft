@@ -588,6 +588,7 @@ fn open_input(
     }
     let build = |config: cpal::StreamConfig| match format {
         cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
+        cpal::SampleFormat::I24 => build_input::<cpal::I24>(device, config, &shared, &monitor),
         cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
         _ => build_input::<f32>(device, config, &shared, &monitor),
     };

@@ -38,7 +38,7 @@ pub mod mmc;
 pub mod record;
 pub mod sync;
 
-pub use devices::AudioConfig;
+pub use devices::{AudioConfig, output_ready};
 pub use load::AudioLoad;
 pub use preview::{PreviewFile, PreviewStatus, Wanted};
 
@@ -1526,6 +1526,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
                     let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
                     let stream = match format {
                         cpal::SampleFormat::I32 => build_output::<i32>(device, *config, state, &out),
+                        cpal::SampleFormat::I24 => build_output::<cpal::I24>(device, *config, state, &out),
                         cpal::SampleFormat::I16 => build_output::<i16>(device, *config, state, &out),
                         _ => build_output::<f32>(device, *config, state, &out),
                     }?;

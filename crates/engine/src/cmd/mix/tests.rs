@@ -2517,8 +2517,7 @@ fn an_instrument_insert_only_goes_to_a_midi_track() {
         let p = json!({"track": "A", "slot": "a", "to_track": to, "to_slot": "d", "copy": true});
         assert!(e.plugin_slots_moved("mix.insert_transfer", &p).is_empty(), "{to}");
         let err = e.execute("mix.insert_transfer", &p).unwrap_err();
-        let why = if to == "Keys" { "no inserts on this kind of track" } else { "instrument slot" };
-        assert!(err.to_string().contains(why), "{to}: {err}");
+        assert!(err.to_string().contains("instrument slot"), "{to}: {err}");
     }
     assert_eq!(insert_at(&e, "C", 3), None);
     assert_eq!(insert_at(&e, "Keys", 3), None);
@@ -2530,8 +2529,8 @@ fn an_instrument_insert_only_goes_to_a_midi_track() {
 fn a_transfer_only_goes_to_a_track_that_takes_inserts() {
     let mut e = many_track_session();
     let steps = e.undo_history().len();
-    // The effect (B's slot c) can't go to a MIDI or VCA track, which take no inserts.
-    for (to, copy) in [("Keys", false), ("V", true)] {
+    // The effect (B's slot c) can't go to a VCA track, which takes no inserts.
+    for (to, copy) in [("V", false), ("V", true)] {
         let p = json!({"track": "B", "slot": "c", "to_track": to, "to_slot": "d", "copy": copy});
         assert!(e.plugin_slots_moved("mix.insert_transfer", &p).is_empty(), "{to}");
         let err = e.execute("mix.insert_transfer", &p).unwrap_err();
@@ -3127,10 +3126,9 @@ fn insert_on_all_tracks_skips_tracks_without_inserts_and_is_one_undo_step() {
     let mut e = many_track_session();
     let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 2, "plugin": "compressor"})).unwrap();
     let inserted: Vec<&str> = r["inserted"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(inserted, ["A", "C"]);
+    assert_eq!(inserted, ["A", "C", "Keys"]);
     let skipped: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(skipped, ["B", "Keys", "V"]);
-    assert!(e.session().track_by_name("Keys").unwrap().mixer.inserts.iter().all(Option::is_none));
+    assert_eq!(skipped, ["B", "V"]);
     assert!(e.undo());
     assert_eq!(plugin_in(&e, "A", 2), None, "undo left an insert behind");
     assert_eq!(plugin_in(&e, "C", 2), None, "undo left an insert behind");
@@ -3227,11 +3225,11 @@ fn an_omitted_slot_is_chosen_over_every_eligible_track() {
 #[test]
 fn an_omitted_slot_with_no_eligible_track_still_gives_each_reason() {
     let mut e = many_track_session();
-    let r = e.execute("mix.insert", &json!({"tracks": ["Keys", "V"], "plugin": "compressor"})).unwrap();
+    let r = e.execute("mix.insert", &json!({"tracks": ["V"], "plugin": "compressor"})).unwrap();
     assert!(r["slot"].is_null(), "a slot was chosen: {}", r["slot"]);
     assert!(r["inserted"].as_array().unwrap().is_empty());
     let reasons: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|t| t["reason"].as_str().unwrap()).collect();
-    assert_eq!(reasons, ["no inserts on this kind of track"; 2]);
+    assert_eq!(reasons, ["no inserts on this kind of track"]);
 }
 
 /// One named track that can't take inserts is refused, as it is among many: nothing is stored that processes nothing.
@@ -3239,11 +3237,20 @@ fn an_omitted_slot_with_no_eligible_track_still_gives_each_reason() {
 fn an_insert_on_a_track_without_inserts_is_refused() {
     let mut e = many_track_session();
     let before = e.session().clone();
-    for track in ["Keys", "V"] {
-        let err = e.execute("mix.insert", &json!({"track": track, "plugin": "compressor"})).unwrap_err().to_string();
-        assert!(err.contains("no inserts on this kind of track"), "{track}: {err}");
-    }
+    let err = e.execute("mix.insert", &json!({"track": "V", "plugin": "compressor"})).unwrap_err().to_string();
+    assert!(err.contains("no inserts on this kind of track"), "{err}");
     assert_eq!(e.session(), &before, "nothing changed");
+}
+
+/// A MIDI track's own instrument plays through its inserts, as an instrument track's does.
+#[test]
+fn midi_and_instrument_tracks_take_effects() {
+    let mut e = many_track_session();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+    for track in ["Keys", "Synth"] {
+        e.execute("mix.insert", &json!({"track": track, "slot": 1, "plugin": "compressor"})).unwrap();
+        assert_eq!(plugin_in(&e, track, 1).as_deref(), Some("compressor"), "{track}");
+    }
 }
 
 #[test]

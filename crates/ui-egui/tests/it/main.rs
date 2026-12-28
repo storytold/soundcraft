@@ -100,6 +100,7 @@ mod mix_folders;
 mod mix_instrument_section;
 mod mix_narrow_headers;
 mod mix_preamp;
+mod mix_rows;
 mod mix_scrolling;
 mod mix_separate;
 mod name_plates;

@@ -46,6 +46,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             crate::input_quantize::toolbar_group(app, ui);
             quantize_width = ui.cursor().min.x - before;
         };
+        mix_key(app, ui);
         edit_modes(app, ui);
         zoom_group(app, ui);
         tools(app, ui);
@@ -67,6 +68,16 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         ui.data_mut(|d| d.insert_temp(others_id, now));
         ui.ctx().request_repaint();
     }
+}
+
+/// To the Mix window. The bar over its strips has the way back at the same place.
+fn mix_key(app: &mut SoundApp, ui: &mut Ui) {
+    group(ui, 46.0, 52.0, |ui, r| {
+        let name = tip("Mix window (Cmd+=)", "window.toggle_mix_edit", ui.ctx().os().is_mac());
+        if icon_button(ui, r.shrink(5.0).size(), "mixer", false, &name).clicked() {
+            let _ = app.run("window.mix", json!({}));
+        }
+    });
 }
 
 struct ModeCellState {

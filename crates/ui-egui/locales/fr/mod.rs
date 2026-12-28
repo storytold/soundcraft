@@ -1208,7 +1208,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "How loud the surrounds, heights, center and LFE are in a bounce folded down" => {
             "Le niveau des surrounds, des hauteurs, du centre et du LFE dans un bounce réduit"
         }
-        "Ctrl-click: select several faders to move them together" => "Ctrl+clic : sélectionner plusieurs faders pour les bouger ensemble",
+        "Ctrl-click: select several strips to work on them together" => "Ctrl+clic : sélectionner plusieurs tranches pour agir dessus ensemble",
         "Equalization" => "Égalisation",
         "Parametric EQ" => "EQ paramétrique",
         "Compressor" => "Compresseur",
@@ -1354,6 +1354,21 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Save Kit" => "Enregistrer le kit",
         "Load Kit" => "Charger un kit",
         "Sat. Drive" => "Drive",
+        "Main output level" => "Niveau de la sortie principale",
+        "Moving this fader adds a Master track to the session" => "Déplacer ce fader ajoute une piste Master à la session",
+        "Sidechain: {name}" => "Sidechain : {name}",
+        "Sidechain" => "Sidechain",
+        "Programs" => "Programmes",
+        "MIDI channel: {channel}" => "Canal MIDI : {channel}",
+        "Tall Faders" => "Faders hauts",
+        "Shows inserts, sends and I/O again" => "Réaffiche les inserts, les départs et les E/S",
+        "Tall faders: inserts, sends and I/O fold to their titles" => "Faders hauts : les inserts, les départs et les E/S se replient sur leur titre",
+        "{n} in use here and not shown. Click: show them" => "{n} utilisés ici et non affichés. Clic : les afficher",
+        "Click: fold or unfold. Drag the bottom edge to size" => "Clic : replier ou déplier. Glisser le bord inférieur pour redimensionner",
+        "Edit window (Cmd+=)" => "Fenêtre Édition (Cmd+=)",
+        "Mix window (Cmd+=)" => "Table de mixage (Cmd+=)",
+        "Audio output: “{name}” went away and is open again." => "Sortie audio : « {name} » avait disparu, elle est rouverte.",
+        "{} · lost: use Reconnect audio device below" => "{} · perdue : utilisez Reconnecter le périphérique audio ci-dessous",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
@@ -4620,6 +4635,8 @@ macro_rules! error_templates {
 }
 
 error_templates! {
+        "unknown mixer section `{}`" => "section de console inconnue : `{}`",
+        "`rows` must be a whole number" => "`rows` doit être un nombre entier",
     "`{}` must be a pad from 1 to {}" => "`{}` doit être un pad de 1 à {}",
     "no pad has a sample" => "aucun pad n'a de sample",
     "pad {} has no sample" => "le pad {} n'a pas de sample",

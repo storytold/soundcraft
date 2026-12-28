@@ -36,6 +36,7 @@ pub(crate) use color_palette::{
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
 pub(crate) use midi_editor::fret_has_keyboard;
+pub(crate) use plugins::hosted_menus;
 pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;

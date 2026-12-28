@@ -185,6 +185,37 @@ fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
     egui::pos2(x, window.min.y)
 }
 
+/// What a hosted plugin's own window doesn't have, for the menu of its slot: the session's presets, what its sidechain
+/// listens to, its programs and its MIDI channel.
+pub(crate) fn hosted_menus(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId, slot: usize) {
+    let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
+    let Some(ins) = app.engine.session().track(tid).and_then(|t| {
+        let ins = if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
+        ins.filter(|i| soundcraft_mix::is_third_party(&i.plugin)).map(window_view)
+    }) else {
+        return;
+    };
+    let Some(info) = crate::mix_window::plugin_info(&ins.plugin) else { return };
+    if !instrument {
+        ui.menu_button(crate::localization::text("Presets"), |ui| preset_menu(app, ui, tid, slot, info, &ins));
+        if soundcraft_mix::takes_key(&ins.plugin) {
+            let label = match key_name(app, tid, &ins) {
+                Some(name) => crate::localized_format!("Sidechain: {name}", name = name),
+                None => crate::localization::text("Sidechain").to_string(),
+            };
+            ui.menu_button(label, |ui| key_menu(app, ui, tid, slot, &ins));
+        }
+    }
+    let lists = app.player().map(|p| p.program_lists(tid, slot)).unwrap_or_default();
+    if !lists.is_empty() {
+        ui.menu_button(crate::localization::text("Programs"), |ui| program_menu(app, ui, tid, slot, info, &ins, &lists));
+    }
+    if instrument {
+        let set = channel_label(channel_of(app, tid), false);
+        ui.menu_button(crate::localized_format!("MIDI channel: {channel}", channel = set), |ui| channel_menu(app, ui, tid));
+    }
+}
+
 /// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from
 /// the list. Each window's title says its track, slot and whether it is the reusable or a kept
 /// window (#2242), and its first control switches that.
@@ -216,6 +247,19 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             gone.push(at);
             continue;
         };
+        // A plugin with a window of its own has its settings there: this one only stands in for it while it can't show.
+        if soundcraft_mix::is_third_party(&ins.plugin) {
+            use crate::plugin_windows::Own;
+            let own = app.own_window(at);
+            if own == Own::Closed {
+                closed.push(at);
+            }
+            if own != Own::None {
+                app.ui.plugin_window_focus.into.take_if(|into| *into == at);
+                app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at);
+                continue;
+            }
+        }
         let place = app.slot_place(at);
         let role = if reusable == Some(at) { Role::Reusable } else { Role::Kept };
         let role_name = crate::localization::text(if role == Role::Reusable { "reusable window" } else { "kept window" });

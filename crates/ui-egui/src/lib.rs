@@ -180,6 +180,8 @@ pub struct UiState {
     pub narrow_mix: bool,
     /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color, console.
     pub mix_views: Vec<String>,
+    /// The rows of the Mix window sections that show fewer than they have (`view.mix_rows`).
+    pub mix_rows: mix_window::rows::Rows,
     /// Settings saved before the mixer had Console Color don't have this: it is shown to them once.
     #[serde(default)]
     pub console_shown: bool,
@@ -418,6 +420,7 @@ impl Default for UiState {
             midi_window: false,
             show_universe: false,
             narrow_mix: false,
+            mix_rows: Default::default(),
             mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "console".into(), "color".into()],
             console_shown: true,
             edit_views: vec!["color".into()],
@@ -830,6 +833,8 @@ pub struct SoundApp {
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).
     stall: Option<app::Stall>,
+    /// The lost output is opened again by itself.
+    pub(crate) reopening_output: app::Reopening,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// What the status line was told when the audio output or input device stopped or did not
@@ -1062,6 +1067,8 @@ pub struct SoundApp {
     /// Slots whose window was shown before the audio engine had their plugin's instance: the
     /// plugin's own editor opens once it does, if the window is still open.
     pub(crate) pending_editors: Vec<(TrackId, usize)>,
+    /// The slots on show whose plugin has had its own window open (see `SoundApp::own_window`).
+    pub(crate) own_windows: std::collections::HashSet<(TrackId, usize)>,
     /// The document epoch, and what the source held, when the current insert drag
     /// started: a drop after either changed (another session opened, an Undo
     /// mid-drag) moves nothing.

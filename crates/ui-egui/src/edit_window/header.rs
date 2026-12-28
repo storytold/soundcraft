@@ -19,6 +19,10 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if bg.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
+    // Between its controls a double click goes to the track's strip in the mixer, as its mixer button does.
+    if bg.double_clicked() && track.kind != TrackKind::Video {
+        let _ = app.run("window.mix_track", json!({"track": id.0}));
+    }
     // What its menu opens gives the focus back to the name plate, because the background can't take it.
     let name = ui.scope_id().with(("name", id.0));
     bg.context_menu(|ui| track_context_menu(app, ui, id, name));

@@ -1017,6 +1017,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                     crate::localization::text("device not answering yet (silent clock)").to_string()
                 } else if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
+                } else if p.lost() {
+                    crate::localized_format!("{} · lost: use Reconnect audio device below", p.device_name)
                 } else {
                     // On the device default, the size it runs at: on Core Audio not always the size
                     // it started with, so "default" alone would not say what the device does.

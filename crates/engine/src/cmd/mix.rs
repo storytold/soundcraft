@@ -1420,9 +1420,14 @@ fn insert_targets(e: &Engine, p: &Value) -> Result<InsertTargets> {
     }
 }
 
+/// Whether a track has inserts: one that sounds, and a MIDI track, whose own instrument plays through them.
+fn has_inserts(tr: &soundcraft_model::Track) -> bool {
+    tr.kind.is_audio_path() || tr.kind == soundcraft_model::TrackKind::Midi
+}
+
 /// Why a track can't take `info` in an insert slot, or `None` when it can.
 fn insert_unsuitable(tr: &soundcraft_model::Track, info: &soundcraft_dsp::PluginInfo) -> Option<&'static str> {
-    if !tr.kind.is_audio_path() {
+    if !has_inserts(tr) {
         Some("no inserts on this kind of track")
     } else if info.is_instrument {
         // Inserts get audio only, no MIDI: an instrument there would play nothing over the track.
@@ -2187,11 +2192,11 @@ fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (
     let s = e.session();
     let ins = s.track(t).ok_or_else(|| bad(CMD, "no track"))?.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
     let to_track = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
-    // The same rule as `mix.insert`: only audio-path tracks have inserts, and those get audio only,
+    // The same rule as `mix.insert`: tracks that sound have inserts, and those get audio only,
     // so an instrument plugin there would play nothing.
     let reason = match super::clap::plugin_info(&ins.plugin) {
         Some(info) => insert_unsuitable(to_track, info),
-        None => (!to_track.kind.is_audio_path()).then_some("no inserts on this kind of track"),
+        None => (!has_inserts(to_track)).then_some("no inserts on this kind of track"),
     };
     if let Some(reason) = reason {
         return Err(bad(CMD, reason));

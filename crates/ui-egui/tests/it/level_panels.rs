@@ -109,3 +109,57 @@ fn a_tracks_button_opens_the_mix_window_at_its_fader() {
     click(&mut h, fader.center_bottom() + vec2(-60.0, 20.0));
     assert!(!ring(&h), "until something is pressed there");
 }
+
+fn drag(h: &mut Harness<'_, SoundApp>, from: Pos2, by: f32) {
+    h.hover_at(from);
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    for k in 1..=10 {
+        h.hover_at(from + vec2(0.0, by * k as f32 / 10.0));
+        h.run_steps(1);
+    }
+    h.event(Event::PointerButton { pos: from + vec2(0.0, by), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+}
+
+#[test]
+fn each_meter_tab_has_the_fader_of_what_it_measures() {
+    let mut h = harness();
+    let level = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().track_by_name(name).unwrap().mixer.volume_db;
+    let bass = h.state().engine.session().track_by_name("Bass").unwrap().id;
+    h.state_mut().run("edit.select", json!({"tracks": [bass.0]})).unwrap();
+    tab(&mut h, "trackMeter");
+    let before = level(&h, "Bass");
+    let at = h.get_by_role_and_label(Role::Slider, "Bass level").rect();
+    drag(&mut h, at.center(), 60.0);
+    let after = level(&h, "Bass");
+    assert!(after < before - 3.0, "{before} {after}");
+    h.state_mut().engine.undo();
+    assert_eq!(level(&h, "Bass"), before, "one drag is one step");
+
+    tab(&mut h, "mainMeter");
+    let name = h.state().engine.session().master().unwrap().name.clone();
+    let before = level(&h, &name);
+    let at = h.get_by_role_and_label(Role::Slider, &format!("{name} level")).rect();
+    drag(&mut h, at.center(), 60.0);
+    assert!(level(&h, &name) < before - 3.0);
+}
+
+#[test]
+fn the_main_fader_makes_a_master_track_when_there_is_none() {
+    let mut h = harness();
+    let master = h.state().engine.session().master().unwrap().id;
+    h.state_mut().engine.session_mut().tracks.retain(|t| t.id != master);
+    let bass = h.state().engine.session().track_by_name("Bass").unwrap().id;
+    h.state_mut().run("edit.select", json!({"tracks": [bass.0]})).unwrap();
+    tab(&mut h, "mainMeter");
+    let at = h.get_by_role_and_label(Role::Slider, "Main output level").rect();
+    click(&mut h, at.center());
+    assert!(h.state().engine.session().master().is_none(), "a click alone makes nothing");
+    drag(&mut h, at.center(), 60.0);
+    let s = h.state().engine.session();
+    let made = s.master().unwrap();
+    assert!(made.mixer.volume_db < -3.0, "{}", made.mixer.volume_db);
+    assert_eq!(s.edit.selected_tracks, [bass]);
+}
