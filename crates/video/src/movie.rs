@@ -204,7 +204,7 @@ pub(crate) fn check_matroska_sps(nal: &[u8]) -> Result<()> {
 /// its edit list begins with, and not before its first sample. `movie_scale` is the movie's ticks per second. What an
 /// edit skips at the head of the media (an encoder's priming) doesn't count.
 fn start_secs(track: &isobmff::Track, movie_scale: u32) -> f64 {
-    let empty: f64 = track.edits.iter().take_while(|e| e.media_time == -1).map(|e| e.segment_duration as f64).sum();
+    let empty: f64 = track.edits.iter().take_while(|e| e.media_time == -1).map(|e| e.segment_duration as f64).fold(0.0, |sum, one| sum + one);
     let first = track.presentation_pts(0).unwrap_or(0) as f64 / f64::from(track.timescale.max(1));
     (empty / f64::from(movie_scale.max(1))).max(first)
 }
