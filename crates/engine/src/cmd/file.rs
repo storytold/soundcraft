@@ -204,7 +204,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "file.export_clips", "Export Clips as Files...", [], Some("Cmd+Shift+K"), "{dir, clips?, format?: wav|aiff|flac, bit_depth?: 16|24|32f} → written, and clipped: how many of the clips went over full scale and were cut off there (none in 32f)", always, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.export_clips", "`dir` required"))?.to_string();
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "file.export_clips", p)?;
             if ids.is_empty() {
                 return Err(bad("file.export_clips", "no clips selected"));
             }
@@ -232,7 +232,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?, replace?: false} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
             write_score(e, p, "file.export_sibelius", false)
         }),
-        cmd!(noundo "file.send_to_sibelius", "MusicXML", ["File", "Send To..."], None, "{path?, tracks?, replace?: false} — writes MusicXML for a notation program (to the temp folder when no `path`)", always, |e, p| {
+        cmd!(noundo "file.send_to_sibelius", "MusicXML", ["File", "Send To..."], None, "{path?, tracks?, replace?: false} — writes MusicXML for a notation program (to the temp folder when no `path`; a browser downloads it)", always, |e, p| {
             write_score(e, p, "file.send_to_sibelius", false)
         }),
         cmd!(noundo "file.print_score", "Print Score...", ["File"], Some("Cmd+P"), "{path?, tracks?, replace?: false} — engraves the MIDI tracks as a printable SVG page", always, |e, p| {
@@ -268,7 +268,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.export_clip_groups", "Export Clip Groups...", [], None, "{path, clips?, replace?: false} — writes a .scgrp clip group file with its audio", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_clip_groups", "`path` required"))?.to_string();
             refuse_replacing(e, "file.export_clip_groups", &crate::io::written_file("file.export_clip_groups", &path), p)?;
-            let ids = clip_ids_param(e, p);
+            let ids = clip_ids_param(e, "file.export_clip_groups", p)?;
             let n = crate::clip_group_file::export(e, &ids, &path)?;
             e.wrote_other_session(&crate::clip_group_file::with_extension(&path));
             Ok(json!({"path": path, "clips": n}))
@@ -1031,10 +1031,11 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
             refuse_replacing(e, id, std::path::Path::new(path), p)?;
             path.to_string()
         }
-        None => std::env::temp_dir()
-            .join(crate::io::with_ending(&crate::io::sanitize_name(&setup.title), &format!(".{ext}")))
-            .to_string_lossy()
-            .to_string(),
+        None => {
+            let name = crate::io::with_ending(&crate::io::sanitize_name(&setup.title), &format!(".{ext}"));
+            // The browser has no folders: `write_file` hands the file over by its name there.
+            if cfg!(target_arch = "wasm32") { name } else { std::env::temp_dir().join(name).to_string_lossy().to_string() }
+        }
     };
     crate::io::write_file(&path, text.as_bytes())?;
     e.wrote_other_session(std::path::Path::new(&path));

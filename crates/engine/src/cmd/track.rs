@@ -200,13 +200,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_tracks,
             move_track
         ),
-        cmd!("track.freeze", "Freeze", ["Track"], None, "{tracks?}", has_selection, |e, p| flag(
-            e,
-            p,
+        cmd!(
             "track.freeze",
-            |t, v| t.frozen = v,
-            |t| t.frozen
-        )),
+            "Freeze",
+            ["Track"],
+            None,
+            "{tracks?, value?: bool} (toggles when omitted) — plays the tracks from a render of their clips and plugins; editing those unfreezes them",
+            has_selection,
+            crate::freeze::command
+        ),
         cmd!(
             "track.commit",
             "Commit...",
@@ -354,6 +356,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("track.output", "Track Output", [], None, "{tracks?, output: main|none|output path or bus name}", has_selection, |e, p| route(
             e, p, false
         )),
+        cmd!(
+            "track.midi_output",
+            "Track MIDI Output",
+            [],
+            None,
+            "{tracks?, output: MIDI:<channel 1-16>:<device>|none} — MIDI and instrument tracks; a device that is unavailable (not listed) stays chosen",
+            has_selection,
+            midi_output
+        ),
         cmd!("track.timebase", "Track Timebase", [], None, "{tracks?, ticks: bool}", has_selection, |e, p| flag(
             e,
             p,
@@ -423,6 +434,13 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": ids}))
 }
 
+/// Whether `track.new` (and so the New Tracks dialog) can make a track of this kind. A basic
+/// folder loads, plays its members and saves, but creating one waits for the rest of the
+/// basic-folder feature.
+pub fn can_create_track(kind: TrackKind) -> bool {
+    kind != TrackKind::BasicFolder
+}
+
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
 fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
@@ -430,6 +448,9 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
     };
+    if !can_create_track(kind) {
+        return Err(bad("track.new", format!("creating a {} is not supported yet", kind.label())));
+    }
     let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument | TrackKind::Folder) {
         ChannelFormat::Stereo
     } else {
@@ -510,6 +531,7 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
         active: true,
         color,
         attributes: attributes.clone(),
+        use_defaults: false,
     });
     Ok(json!({"group": id, "attributes": attributes}))
 }
@@ -660,9 +682,18 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     gr.mix = bool_or(p, "mix", gr.mix);
     // Omitted, a group keeps its saved attributes, also any this build does not know.
     if let Some(a) = attributes {
-        gr.attributes = a;
+        set_group_attributes(gr, a);
     }
     Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color, "attributes": gr.attributes}))
+}
+
+/// Link the controls `attributes` names. A group that followed the session's default attributes stops
+/// following them once it links others, or saving would put the defaults back.
+fn set_group_attributes(group: &mut Group, attributes: Vec<String>) {
+    if group.attributes != attributes {
+        group.attributes = attributes;
+        group.use_defaults = false;
+    }
 }
 
 /// The `format` of a group attribute preset file.
@@ -826,7 +857,7 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     copy.mix = bool_or(p, "mix", copy.mix);
     // Omitted, the copy keeps the source's attributes, also any this build does not know.
     if let Some(a) = super::mix::attributes_param(p, CMD)? {
-        copy.attributes = a;
+        set_group_attributes(&mut copy, a);
     }
     let s = e.session_mut();
     let id = GroupId(s.alloc());
@@ -1078,6 +1109,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let s = e.session_mut();
+    let gain_bypassed = crate::clip_effects::bypassed_gains(s);
     let folders = summing_folders(s, &tracks);
     let mut out = Vec::new();
     let mut copies = Vec::new();
@@ -1085,6 +1117,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
         nt.id = soundcraft_model::TrackId(s.alloc());
+        nt.frozen = false;
         copies.push((t, nt.id));
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
         if !pl {
@@ -1094,7 +1127,9 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             for p in &mut nt.playlists {
                 for c in &mut p.clips {
+                    let bypassed = gain_bypassed.contains(&c.id);
                     c.id = s.new_clip_id();
+                    crate::clip_effects::bypass_gain(s, c.id, bypassed);
                 }
             }
         }
@@ -1113,6 +1148,10 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
         s.edit.values.extend(midi);
+        // The copy plays to the same MIDI output as the original.
+        if let Some(midi) = soundcraft_model::MidiOutput::of(&s.edit, t).map(|o| (o.device.to_string(), o.channel)) {
+            soundcraft_model::MidiOutput::store(&mut s.edit, nt.id, Some(soundcraft_model::MidiOutput { device: &midi.0, channel: midi.1 }));
+        }
         let safe = crate::record_safe::is_on(s, t);
         crate::record_safe::set(s, nt.id, safe);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
@@ -1519,8 +1558,10 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let old_bus = s.track(*t).and_then(|track| track.folder).and_then(|parent| folder_bus(s, parent));
         if let Some(tr) = s.track_mut(*t) {
             tr.folder = Some(fid);
-            if tr.mixer.output == Route::Main || Some(&tr.mixer.output) == old_bus.as_ref() {
-                tr.mixer.output = Route::Bus(bus);
+        }
+        for id in summed_with(s, *t) {
+            if let Some(tr) = s.track_mut(id) {
+                follow_folder_bus(tr, old_bus.as_ref(), Some(&Route::Bus(bus)));
             }
         }
     }
@@ -1587,8 +1628,55 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     }
 }
 
+/// The bus the members of `folder` sum through: a routing folder's own. A basic folder has none,
+/// whatever its input says, so its members play into the nearest routing folder around it (walks at
+/// most 64 levels), and through their own outputs when there is none.
 fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
-    s.track(folder).map(|folder| folder.mixer.input.clone()).filter(|route| matches!(route, Route::Bus(_)))
+    let mut folder = s.track(folder)?;
+    for _ in 0..64 {
+        if folder.kind != TrackKind::BasicFolder {
+            break;
+        }
+        folder = s.track(folder.folder?)?;
+    }
+    Some(&folder.mixer.input).filter(|route| folder.kind == TrackKind::Folder && matches!(route, Route::Bus(_))).cloned()
+}
+
+/// `head` and the tracks that play into the same folder bus as it: a basic folder has no bus of
+/// its own, so its members, also through further basic folders, go where it goes.
+fn summed_with(s: &Session, head: TrackId) -> Vec<TrackId> {
+    let basic = |id: TrackId| s.track(id).is_some_and(|track| track.kind == TrackKind::BasicFolder);
+    let mut out = vec![head];
+    if !basic(head) {
+        return out;
+    }
+    let mut members: std::collections::HashMap<TrackId, Vec<TrackId>> = std::collections::HashMap::new();
+    for track in &s.tracks {
+        if let Some(folder) = track.folder {
+            members.entry(folder).or_default().push(track.id);
+        }
+    }
+    let mut open = vec![head];
+    while let Some(folder) = open.pop() {
+        // Taken out, so a folder cycle ends.
+        for id in members.remove(&folder).unwrap_or_default() {
+            if id != head {
+                out.push(id);
+            }
+            if basic(id) {
+                open.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Route a track whose folder bus changed from `old` to `new`: an output on the old bus follows,
+/// to Main without a new one, and one on Main joins the new bus. Any other output is the user's own.
+fn follow_folder_bus(track: &mut Track, old: Option<&Route>, new: Option<&Route>) {
+    if old != new && (old == Some(&track.mixer.output) || track.mixer.output == Route::Main) {
+        track.mixer.output = new.cloned().unwrap_or(Route::Main);
+    }
 }
 
 /// The summing bus owned by a routing folder.
@@ -1637,10 +1725,10 @@ fn move_into_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let old_bus = session.track(*track).and_then(|track| track.folder).and_then(|parent| folder_bus(session, parent));
         if let Some(moved) = session.track_mut(*track) {
             moved.folder = Some(folder);
-            if let Some(bus) = &bus
-                && (moved.mixer.output == Route::Main || Some(&moved.mixer.output) == old_bus.as_ref())
-            {
-                moved.mixer.output = bus.clone();
+        }
+        for id in summed_with(session, *track) {
+            if let Some(moved) = session.track_mut(id) {
+                follow_folder_bus(moved, old_bus.as_ref(), bus.as_ref());
             }
         }
     }
@@ -1660,10 +1748,13 @@ fn remove_from_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let parent_bus = parent.and_then(|parent| folder_bus(session, parent));
         if let Some(moved) = session.track_mut(*track) {
             moved.folder = parent;
-            if bus.as_ref() == Some(&moved.mixer.output) {
-                moved.mixer.output = parent_bus.unwrap_or(Route::Main);
-            }
             removed += 1;
+        }
+        for id in summed_with(session, *track) {
+            // Only what played into the folder moves up: an output on Main stays there.
+            if let Some(moved) = session.track_mut(id).filter(|moved| bus.as_ref() == Some(&moved.mixer.output)) {
+                follow_folder_bus(moved, bus.as_ref(), parent_bus.as_ref());
+            }
         }
         let moved: Vec<_> =
             session.tracks.iter().filter(|candidate| candidate.id == *track || in_folder(session, candidate.id, *track)).cloned().collect();
@@ -1780,6 +1871,9 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.tracks.retain(|t| !tracks.contains(&t.id));
     s.edit.selected_tracks.retain(|t| !tracks.contains(t));
+    for t in &tracks {
+        soundcraft_model::MidiOutput::store(&mut s.edit, *t, None);
+    }
     for g in &mut s.groups {
         g.members.retain(|t| !tracks.contains(t));
     }
@@ -1950,12 +2044,20 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
 }
 
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "track.view", p)?;
+    let mut tracks = tracks_required(e, "track.view", p)?;
     let v = str_param(p, "view").ok_or_else(|| bad("track.view", "`view` required"))?.to_string();
     let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists")
         || soundcraft_model::parse_auto_param(&v).is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
+    }
+    // A basic folder has no audio path, so no automation lane to show or edit.
+    if soundcraft_model::parse_auto_param(&v).is_some() {
+        let all = tracks.len();
+        tracks.retain(|t| e.session().track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder));
+        if tracks.is_empty() && all > 0 {
+            return Err(bad("track.view", "a Basic Folder Track has no audio path to automate"));
+        }
     }
     let views = tracks
         .iter()
@@ -2051,17 +2153,16 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut buses: std::collections::HashMap<TrackId, Option<Route>> = std::collections::HashMap::new();
     let changes: std::collections::HashMap<TrackId, Option<Route>> =
         changes.into_iter().map(|(h, old)| (h, old.and_then(|f| buses.entry(f).or_insert_with(|| folder_bus(s, f)).clone()))).collect();
+    let rerouted: std::collections::HashMap<TrackId, Option<Route>> =
+        changes.iter().flat_map(|(head, old)| summed_with(s, *head).into_iter().map(move |id| (id, old.clone()))).collect();
     let s = e.session_mut();
     crate::folders::apply_order(s, &new_order);
     for moved in &mut s.tracks {
-        let Some(old_bus) = changes.get(&moved.id) else { continue };
-        moved.folder = folder;
-        if old_bus.is_some() && Some(&moved.mixer.output) == old_bus.as_ref() {
-            moved.mixer.output = new_bus.clone().unwrap_or(Route::Main);
-        } else if let Some(bus) = &new_bus
-            && moved.mixer.output == Route::Main
-        {
-            moved.mixer.output = bus.clone();
+        if changes.contains_key(&moved.id) {
+            moved.folder = folder;
+        }
+        if let Some(old_bus) = rerouted.get(&moved.id) {
+            follow_folder_bus(moved, old_bus.as_ref(), new_bus.as_ref());
         }
     }
     // A move that breaks a folder cycle can leave a folder before its new parent: put the order right here, so the
@@ -2354,9 +2455,90 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     Ok(json!({key: r}))
 }
 
+/// Longest MIDI output port label `track.midi_output` accepts.
+const MAX_MIDI_PORT_CHARS: usize = 256;
+
+/// Where MIDI and instrument tracks play their clips outside SoundCraft: one port and one
+/// channel (`MidiOutput`), or none. Every value is checked; a bad one changes nothing.
+fn midi_output(e: &mut Engine, p: &Value) -> Result<Value> {
+    use soundcraft_model::MidiOutput;
+    let id = "track.midi_output";
+    let tracks = tracks_required(e, id, p)?;
+    let value = p.get("output").ok_or_else(|| bad(id, "`output` required: MIDI:<channel 1-16>:<device> or none"))?;
+    let value = value.as_str().ok_or_else(|| bad(id, format!("`output` must be a string, not {value}")))?;
+    let output = if value == "none" {
+        None
+    } else {
+        let text = value.strip_prefix("MIDI:").ok_or_else(|| bad(id, format!("`{value}` is not MIDI:<channel 1-16>:<device> or none")))?;
+        let output = MidiOutput::parse(text).map_err(|e| bad(id, e))?;
+        if output.device.chars().count() > MAX_MIDI_PORT_CHARS {
+            return Err(bad(id, format!("the MIDI output device name is longer than {MAX_MIDI_PORT_CHARS} characters")));
+        }
+        Some(output)
+    };
+    let s = e.session_mut();
+    for t in &tracks {
+        let track = s.track(*t).ok_or_else(|| bad(id, format!("no track {}", t.0)))?;
+        if !track.kind.is_midi() {
+            return Err(bad(id, format!("{} is not a MIDI or instrument track", track.name)));
+        }
+    }
+    for t in &tracks {
+        MidiOutput::store(&mut s.edit, *t, output);
+    }
+    let outputs: Vec<Value> =
+        tracks.iter().map(|t| json!({"track": t, "output": MidiOutput::of(&s.edit, *t).map_or_else(|| "none".to_string(), |o| o.route())})).collect();
+    Ok(json!({"outputs": outputs}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_output_names_each_bad_value_and_survives_undo_duplicate_delete_and_save() {
+        use soundcraft_model::{MidiOutput, TrackId};
+        let mut e = Engine::default();
+        let keys = e.execute("track.new", &json!({"name": "Keys", "kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let vox = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        // (output, what the error must name)
+        for (output, named) in [
+            (json!(null), "`output` required"),
+            (json!(3), "must be a string"),
+            (json!("MIDI:0:UM-ONE"), "`0`"),
+            (json!("MIDI:17:UM-ONE"), "`17`"),
+            (json!("MIDI:*:UM-ONE"), "`*`"),
+            (json!("MIDI:1:"), "must name one port"),
+            (json!("MIDI:1:*"), "must name one port"),
+            (json!("UM-ONE"), "`UM-ONE`"),
+            (json!(format!("MIDI:1:{}", "x".repeat(300))), "longer than"),
+        ] {
+            let mut p = json!({"tracks": [keys]});
+            if !output.is_null() {
+                p["output"] = output.clone();
+            }
+            let err = e.execute("track.midi_output", &p).unwrap_err().to_string();
+            assert!(err.contains(named), "{output}: {err}");
+        }
+        let err = e.execute("track.midi_output", &json!({"tracks": [keys, vox], "output": "MIDI:1:UM-ONE"})).unwrap_err().to_string();
+        assert!(err.contains("Vox"), "{err}");
+        assert!(MidiOutput::all(&e.session().edit).next().is_none(), "a rejected call changes nothing");
+        let done = e.execute("track.midi_output", &json!({"tracks": [keys], "output": "MIDI:10:UM-ONE"})).unwrap();
+        assert_eq!(done["outputs"][0]["output"], "MIDI:10:UM-ONE");
+        let routed = |e: &Engine, t: u64| MidiOutput::of(&e.session().edit, TrackId(t)).map(|o| o.route());
+        assert!(e.undo());
+        assert_eq!(routed(&e, keys), None);
+        assert!(e.redo());
+        assert_eq!(routed(&e, keys).as_deref(), Some("MIDI:10:UM-ONE"));
+        let copy = e.execute("track.duplicate", &json!({"tracks": [keys]})).unwrap()["tracks"][0].as_u64().unwrap();
+        assert_eq!(routed(&e, copy), routed(&e, keys), "a duplicate plays to the same output");
+        let reloaded = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(MidiOutput::of(&reloaded.edit, TrackId(keys)).map(|o| o.route()).as_deref(), Some("MIDI:10:UM-ONE"));
+        e.execute("track.delete", &json!({"tracks": [copy]})).unwrap();
+        assert_eq!(routed(&e, copy), None, "a deleted track leaves no output behind");
+        e.execute("track.midi_output", &json!({"tracks": [keys], "output": "none"})).unwrap();
+        assert_eq!(routed(&e, keys), None);
+    }
 
     #[test]
     fn a_midi_input_is_kept_as_typed_and_never_becomes_a_bus() {

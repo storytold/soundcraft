@@ -1,4 +1,4 @@
-//! Test-only VST3 plugin for soundcraft-vst3-host (nine audio module classes):
+//! Test-only VST3 plugin for soundcraft-vst3-host (eleven audio module classes):
 //!
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
@@ -20,6 +20,8 @@
 //!   its edit controller). No audio input, one stereo output, one event input; every output
 //!   sample is the velocity of the held note (sample-accurate), 0 when none. Poly pressure, and
 //!   MIDI CC 7 through `IMidiMapping` (hidden parameter 1), set it to their value too.
+//! - "Fixture Synth Channel 1" (`Instrument|Synth`): the same instrument, but `IMidiMapping`
+//!   answers for channel 1 only, as many plug-ins do.
 //! - "Fixture CC Synth" (`Instrument|Synth`): a single-component instrument that hosts MIDI
 //!   controllers the way JUCE does: 16 × 130 visible stand-in parameters (`IMidiMapping` on every
 //!   channel), each change played as that controller, CC 121 resetting the channel's controllers.
@@ -67,6 +69,7 @@ const ECHO_CID: TUID = uid(0x5C0A1D07, 0x11112222, 0x33334444, 0x55556666);
 const MONO_IN_CID: TUID = uid(0x5C0A1D08, 0x11112222, 0x33334444, 0x55556666);
 const ANY_LAYOUT_CID: TUID = uid(0x5C0A1D09, 0x11112222, 0x33334444, 0x55556666);
 const CC_SYNTH_CID: TUID = uid(0x5C0A1D0A, 0x11112222, 0x33334444, 0x55556666);
+const SYNTH_CH1_CID: TUID = uid(0x5C0A1D0B, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -185,8 +188,8 @@ fn host_message(context: *mut FUnknown) -> Option<ComPtr<IMessage>> {
 }
 
 /// Writes the message's one binary payload and posts it. The caller may rewrite and post the
-/// same object again before the host's delivery idle: deferred delivery is specified to carry
-/// the object's newest contents, not a send-time snapshot.
+/// same object again before the host's delivery idle: each delivery carries what the object held
+/// when it was posted.
 fn post_fixture_sync(peer: &ComPtr<IConnectionPoint>, message: &ComPtr<IMessage>, payload: u32) {
     unsafe {
         let attrs = message.getAttributes();
@@ -440,7 +443,7 @@ impl IAudioProcessorTrait for GainProcessor {
         // Offline renders have no UI idle loop of their own: post the sync message here, like
         // NI's processors do every block, so the tests can check which thread delivers it. From
         // the second block, rewrite the reusable host message and post it twice before the idle:
-        // both deliveries are specified to observe the newest payload, not a send-time snapshot.
+        // each delivery has to bring the payload of its own post.
         if d.processMode == ProcessModes_::kOffline as i32
             && let Some((peer, message)) = &*self.conn.lock().unwrap()
         {
@@ -605,9 +608,9 @@ impl IConnectionPointTrait for GainController {
             return kResultOk;
         }
         // `notify` is a UI-thread call in the VST3 contract. Report the thread it ran on as a
-        // Level edit the host's tests read back. The repeated-send pair must both contain the
-        // odd, newest payload: an even first payload would mean the host snapshotted it before
-        // the rewrite, which is not the deferred-delivery semantics.
+        // Level edit the host's tests read back. Of a repeated-send pair the first must bring the
+        // even payload and the second the odd one after it: the odd one twice means the rewrite
+        // reached the message that was already posted.
         let on_ui_thread = os_thread() == ENTRY_THREAD.load(Ordering::SeqCst);
         let payload = fixture_sync_payload(message);
         let mut check = self.conn_check.lock().unwrap();
@@ -618,8 +621,8 @@ impl IConnectionPointTrait for GainController {
         } else if check.deliveries % 2 == 0 {
             check.pair_payload = payload;
         } else {
-            let repeated_newest = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first == last && last % 2 == 1);
-            if repeated_newest {
+            let each_its_own = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first % 2 == 0 && last == first + 1);
+            if each_its_own {
                 report += 0.5;
             }
         }
@@ -811,6 +814,10 @@ impl IEditControllerTrait for GainController {
 
 struct Synth {
     level: AtomicU32,
+    /// Packed channel/key of the one test voice, or MAX when no key is held.
+    active_note: AtomicU32,
+    /// `IMidiMapping` answers for channel 1 only.
+    first_channel_only: bool,
     /// The thread that created the instance; edit-controller methods are only legal there.
     thread: AtomicUsize,
     _live: Live,
@@ -825,8 +832,9 @@ const VOLUME_PARAM: ParamID = 1;
 
 impl IMidiMappingTrait for Synth {
     unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
-        if bus == 0 && channel == 0 && ctrl == 7 {
-            unsafe { *id = VOLUME_PARAM };
+        let channels = if self.first_channel_only { 0..1 } else { 0..16 };
+        if bus == 0 && channels.contains(&channel) && ctrl == 7 {
+            unsafe { *id = VOLUME_PARAM + channel as u32 };
             kResultOk
         } else {
             kResultFalse
@@ -941,26 +949,37 @@ impl IAudioProcessorTrait for Synth {
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
             for i in 0..unsafe { changes.getParameterCount() } {
                 let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
-                if unsafe { q.getParameterId() } != VOLUME_PARAM {
+                let id = unsafe { q.getParameterId() };
+                if !(VOLUME_PARAM..VOLUME_PARAM + 16).contains(&id) {
                     continue;
                 }
+                // Encode the mapped channel in the test signal, so routing a channel-10
+                // controller through channel 1 cannot accidentally pass the integration test.
+                let channel = (id - VOLUME_PARAM) as f32;
                 for k in 0..unsafe { q.getPointCount() } {
                     let (mut at, mut v) = (0i32, 0f64);
                     if unsafe { q.getPoint(k, &mut at, &mut v) } == kResultOk {
-                        volume.push((at.max(0) as usize, v as f32));
+                        volume.push((at.max(0) as usize, v as f32 + channel));
                     }
                 }
             }
         }
         let outs = unsafe { channels(&*d.outputs, frames) };
         let mut level = f32::from_bits(self.level.load(Ordering::Relaxed));
+        let mut active_note = self.active_note.load(Ordering::Relaxed);
         let mut out = vec![0.0f32; frames];
         for (i, o) in out.iter_mut().enumerate() {
             for e in events.iter().filter(|e| e.sampleOffset as usize == i) {
                 if e.r#type == Event_::EventTypes_::kNoteOnEvent as u16 {
-                    level = unsafe { e.__field0.noteOn.velocity };
+                    let on = unsafe { e.__field0.noteOn };
+                    active_note = (u32::from(on.channel as u16) << 8) | u32::from(on.pitch as u16);
+                    level = on.velocity + f32::from(on.channel);
                 } else if e.r#type == Event_::EventTypes_::kNoteOffEvent as u16 {
-                    level = 0.0;
+                    let off = unsafe { e.__field0.noteOff };
+                    if active_note == (u32::from(off.channel as u16) << 8) | u32::from(off.pitch as u16) {
+                        level = 0.0;
+                        active_note = u32::MAX;
+                    }
                 } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
                     level = unsafe { e.__field0.polyPressure.pressure };
                 }
@@ -971,6 +990,7 @@ impl IAudioProcessorTrait for Synth {
             *o = level;
         }
         self.level.store(level.to_bits(), Ordering::Relaxed);
+        self.active_note.store(active_note, Ordering::Relaxed);
         for ch in outs {
             ch.copy_from_slice(&out);
         }
@@ -1497,7 +1517,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 11] = [
+const CLASSES: [(TUID, &str, &str, &str); 12] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -1509,6 +1529,7 @@ const CLASSES: [(TUID, &str, &str, &str); 11] = [
     (MONO_IN_CID, "Audio Module Class", "Fixture Mono In", "Fx"),
     (ANY_LAYOUT_CID, "Audio Module Class", "Fixture Any Layout", "Fx"),
     (CC_SYNTH_CID, "Audio Module Class", "Fixture CC Synth", "Instrument|Synth"),
+    (SYNTH_CH1_CID, "Audio Module Class", "Fixture Synth Channel 1", "Instrument|Synth"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -1564,8 +1585,15 @@ impl IPluginFactoryTrait for Factory {
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
-        } else if cid == SYNTH_CID {
-            ComWrapper::new(Synth { level: AtomicU32::new(0), thread: AtomicUsize::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID {
+            ComWrapper::new(Synth {
+                level: AtomicU32::new(0),
+                active_note: AtomicU32::new(u32::MAX),
+                first_channel_only: cid == SYNTH_CH1_CID,
+                thread: AtomicUsize::new(0),
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
             ComWrapper::new(Echo {
