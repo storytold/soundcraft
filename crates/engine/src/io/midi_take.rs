@@ -917,6 +917,24 @@ mod tests {
         assert!(add_midi_recording(&mut e, Range::new(5, 5), &events, &devices, false).clips.is_empty());
     }
 
+    #[test]
+    fn a_control_port_is_recorded_only_on_a_track_that_chose_it() {
+        let mut e = Engine::default();
+        let all = armed(&mut e, "Keys", "none");
+        let control = armed(&mut e, "Control", "MIDI:*:Pro Mackie/HUI");
+        let range = Range::new(0, 48_000);
+        let events = [
+            ev(1_000, 0, 0x90, 60, 100),
+            ev(2_000, 1, 0xB0, 64, 65), // a knob; on an instrument, the sustain pedal
+            ev(3_000, 0, 0x80, 60, 0),
+        ];
+        add_midi_recording(&mut e, range, &events, &["Pro USB MIDI".to_string(), "Pro Mackie/HUI".to_string()], false);
+        let keys = sequence(&e, all, range);
+        assert_eq!((keys.notes.len(), keys.ctrls.len()), (1, 0));
+        let chosen = sequence(&e, control, range);
+        assert_eq!((chosen.notes.len(), chosen.ctrls.len()), (0, 1));
+    }
+
     /// The pass starts a sixteenth off the beat: the grid is the session's, not one that starts with the clip.
     #[test]
     fn input_quantize_puts_recorded_notes_on_the_session_grid_and_restore_performance_takes_them_off() {

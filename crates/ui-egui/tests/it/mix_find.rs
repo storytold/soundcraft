@@ -23,7 +23,7 @@ fn mix_sized(width: f32) -> Harness<'static, SoundApp> {
     app.run("track.move_to_new_folder", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
     app.run("track.vca", json!({"tracks": ["Bass"], "vca": "Low"})).unwrap();
     app.run("mix.new_bus", json!({"name": "Verb bus"})).unwrap();
-    app.run("track.input", json!({"track": "Verb", "input": "Verb bus"})).unwrap();
+    app.run("track.input", json!({"track": "Verb", "input": "Verb bus", "create_bus": true})).unwrap();
     for name in ["Snare", "Keys"] {
         app.run("mix.send", json!({"track": name, "slot": 0, "bus": "Verb bus"})).unwrap();
     }
