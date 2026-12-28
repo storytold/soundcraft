@@ -1403,7 +1403,8 @@ impl MixEngine {
     }
 
     /// The part of [`MixEngine::route_wait`] that live input heard at once keeps on `route`, a path
-    /// that shares the main mix's channels, when the track also plays on the main mix: its copy
+    /// that shares the main mix's channels (directly, or through paths the track itself plays on,
+    /// see [`MixEngine::links_to_main_by`]), when the track also plays on the main mix: its copy
     /// there reaches the main mix's sum `on_main` frames after the input (through the auxes on the
     /// way, see [`MixEngine::find_on_main`]) and then goes through the master inserts, which it
     /// cannot skip. The path's copy waits as long, so the input is heard once on those channels;
@@ -1414,7 +1415,7 @@ impl MixEngine {
     /// clips, so its lines do not jump at a punch edge.
     fn kept_wait(&self, s: &Session, t: &Track, on_main: Option<usize>, route: &Route) -> usize {
         let shares_main = match route {
-            Route::Hardware(name) => output_index(s, name).is_some_and(|i| self.main_outputs.contains(&i)),
+            Route::Hardware(name) => output_index(s, name).is_some_and(|i| self.links_to_main_by(s, t, i)),
             _ => false,
         };
         match on_main {
@@ -1423,11 +1424,43 @@ impl MixEngine {
         }
     }
 
+    /// Whether output path `path` shares a physical channel with the main mix's, directly or
+    /// through paths `t` itself plays on (its output and audible sends): only then does a copy of
+    /// its input from the main mix reach the path's channels. A path that links to the main mix
+    /// only through paths the track does not play on gets no such copy. The channels that the main
+    /// mix and the paths the track plays on that overlap it cover are one run, so it is kept as a
+    /// range; no allocation.
+    fn links_to_main_by(&self, s: &Session, t: &Track, path: usize) -> bool {
+        let channels = self.device_channels;
+        let main_first = main_first_channel(s, channels);
+        let Some(mut run) = path_channels(s, 0, main_first, channels) else { return false };
+        let range = |route: &Route| match route {
+            Route::Hardware(name) => output_index(s, name).and_then(|i| path_channels(s, i, main_first, channels)),
+            _ => None,
+        };
+        let touches = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| a.start < b.end && b.start < a.end;
+        // Each pass takes in the played paths that touch the run; at most one pass per route.
+        for _ in 0..=t.mixer.sends.len() {
+            let mut grown = false;
+            for r in audible_routes(s, t).filter_map(range) {
+                if !r.is_empty() && touches(&r, &run) && (r.start < run.start || r.end > run.end) {
+                    run = run.start.min(r.start)..run.end.max(r.end);
+                    grown = true;
+                }
+            }
+            if !grown {
+                break;
+            }
+        }
+        path_channels(s, path, main_first, channels).is_some_and(|own| !own.is_empty() && touches(&own, &run))
+    }
+
     /// Fill `on_main`: for each track that plays on the main mix, how many frames after its live
     /// input (heard without a wait) that reaches the main mix's sum. By its output or an audible
-    /// send (see [`audible_routes`]) at once; through a bus to a live aux, after the auxes'
-    /// alignment, one per aux on the way. The latest of its ways there. Passes until nothing
-    /// changes, at most one per track; no allocation.
+    /// send (see [`audible_routes`]) at once; only without such a way, through a bus to a live
+    /// aux, after the auxes' alignment, one per aux on the way, the earliest of those. A way
+    /// through an aux returns a different (wet) signal later, so it never moves the dry copy. Passes
+    /// until nothing changes, at most one per track; no allocation.
     fn find_on_main(&mut self, s: &Session) {
         let main_like = |r: &Route| match r {
             Route::Main => true,
@@ -1443,7 +1476,8 @@ impl MixEngine {
         for _ in 0..s.tracks.len() {
             let mut changed = false;
             for i in 0..at.len().min(s.tracks.len()) {
-                let Some(t) = s.tracks.get(i).filter(|t| is_live(t)) else { continue };
+                // A track that plays on the main mix directly keeps its own time.
+                let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !audible_routes(s, t).any(main_like)) else { continue };
                 let via = audible_routes(s, t)
                     .filter_map(|r| match r {
                         Route::Bus(b) => Some(*b),
@@ -1451,10 +1485,10 @@ impl MixEngine {
                     })
                     .flat_map(|b| s.tracks.iter().zip(&at).filter(move |(a, _)| is_aux(a) && is_live(a) && a.mixer.input == Route::Bus(b)))
                     .filter_map(|(_, x)| *x)
-                    .max();
+                    .min();
                 let Some(via) = via.map(|x| x + own(t)) else { continue };
                 if let Some(slot) = at.get_mut(i)
-                    && slot.is_none_or(|x| x < via)
+                    && slot.is_none_or(|x| x > via)
                 {
                     *slot = Some(via);
                     changed = true;
@@ -1525,7 +1559,9 @@ impl MixEngine {
         let (out_delay, live_delay) = match (routed, hears) {
             (false, _) => (0, 0),
             (true, true) => (if whole { kept } else { wait }, kept),
-            (true, false) => (if whole { 0 } else { wait }, 0),
+            // An aux or folder is aligned by `render_auxes` even when it plays a hardware input,
+            // so its output keeps the whole wait.
+            (true, false) => (if whole && !is_aux(t) { 0 } else { wait }, 0),
         };
         let src: &[Vec<f32>] = match (routed, hears) {
             (true, true) if wait > 0 || kept > 0 || !strip.out_kept.is_empty() => {
@@ -1955,10 +1991,13 @@ impl Overlaps {
 
 /// Where track `t` plays: its output, and each send its static controls do not keep silent. A
 /// muted send plays only where its mute automation is read (bus sends, as `route_sends` reads it),
-/// and one at the silent floor only with level automation read.
+/// and one at the silent floor only with level automation read. A muted track (its own mute, or
+/// that of its active VCA master; automation only adds mutes) plays nowhere but by its pre-fader
+/// sends.
 fn audible_routes<'a>(s: &'a Session, t: &'a Track) -> impl Iterator<Item = &'a Route> {
+    let muted = t.mixer.mute || active_vca(s, t).is_some_and(|vca| vca.mixer.mute);
     let sends = t.mixer.sends.iter().enumerate().filter_map(move |(i, snd)| {
-        let snd = snd.as_ref()?;
+        let snd = snd.as_ref().filter(|snd| !muted || snd.pre_fader)?;
         let ordinary = match &snd.target {
             Route::Bus(b) => !t.format.is_ambisonic() && !s.busses.iter().any(|x| x.id == *b && x.format.is_ambisonic()),
             _ => false,
@@ -1968,7 +2007,7 @@ fn audible_routes<'a>(s: &'a Session, t: &'a Track) -> impl Iterator<Item = &'a 
             t.mixer.automation_mode.reads() && t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).is_some_and(|l| !l.points.is_empty());
         ((!snd.mute || unmutes) && (automated || snd.level_db > soundcraft_dsp::MIN_DB)).then_some(&snd.target)
     });
-    std::iter::once(&t.mixer.output).chain(sends)
+    (!muted).then_some(&t.mixer.output).into_iter().chain(sends)
 }
 
 fn is_aux(t: &Track) -> bool {

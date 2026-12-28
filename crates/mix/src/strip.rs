@@ -635,6 +635,8 @@ impl AheadLine {
         }
         let ch = self.bufs.len();
         line.set(len, ch);
+        // The line caps its delay at `MAX_LATENCY`: load that, not the wait it was asked for.
+        let len = line.len;
         line.load(len, |c, j| {
             let ring = self.bufs.get_mut(c)?;
             let cap = ring.len();
