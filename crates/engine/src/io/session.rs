@@ -76,6 +76,8 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
         }
         e.saved = Arc::new(saved);
         e.file_replaced = false;
+        // The file holds this document's tracks now, as after any save.
+        e.id_floor = u64::MAX;
     }
     let why: Vec<String> = left_out.why.into_iter().chain(stuck).collect();
     why.iter().for_each(|w| e.message(w.clone()));
@@ -828,6 +830,26 @@ mod save_tests {
         e.execute("session.revert", &json!({})).unwrap();
         let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
         assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(0), Some(1)));
+    }
+
+    /// Undo and Redo alone make no track take another's ID: the track is the saved file's again.
+    #[test]
+    fn revert_keeps_copied_track_markers_after_an_undo_and_redo_of_the_saved_track() {
+        let dir = Scratch::new("revert-undo-redo");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::new(Session::default());
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let guitar = e.session().tracks[0].id;
+        e.execute("session.save", &json!({"path": path})).unwrap();
+        assert!(e.undo());
+        assert!(e.session().track(guitar).is_none());
+        assert!(e.redo());
+        e.execute("markers.add", &json!({"name": "Lane", "at": 10, "track": guitar.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [guitar.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("session.revert", &json!({})).unwrap();
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(0)));
     }
 
     /// An Undo of what came after the save frees no ID the saved file uses.

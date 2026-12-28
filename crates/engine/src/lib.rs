@@ -872,10 +872,11 @@ pub struct Engine {
     next_take: u64,
     /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
     file_replaced: bool,
-    /// The lowest ID counter (`Session::next_id`) a document Undo, Redo or a cancelled gesture brought
-    /// back since the session was opened or saved, `u64::MAX` if none. The counter goes back with
-    /// the document, so a later track can take the ID of one the saved file has: a track ID from
-    /// here up may no longer be the saved file's track of that ID.
+    /// The lowest ID counter (`Session::next_id`) the document had when it was changed while that was
+    /// below the saved file's, since the session was opened or saved, `u64::MAX` if never. Undo takes
+    /// the counter back with the document, so what is made next can take the ID of a track the saved
+    /// file has: a track ID from here up may no longer be the saved file's track of that ID. Undo and
+    /// Redo alone change nothing here. Recovered work starts at 0: its file is an older session.
     id_floor: u64,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
@@ -1402,6 +1403,11 @@ impl Engine {
     pub fn session_mut(&mut self) -> &mut Session {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
+        // Undo took the ID counter back below the saved file's: what is made from here on can take the ID of a
+        // track the file has.
+        if self.doc.next_id < self.saved.next_id {
+            self.id_floor = self.id_floor.min(self.doc.next_id);
+        }
         Arc::make_mut(&mut self.doc)
     }
 
@@ -1926,7 +1932,6 @@ impl Engine {
         let takes = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
-        self.id_floor = self.id_floor.min(self.doc.next_id);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.forget_dropped_plugins(&cur, &gens);
@@ -1958,7 +1963,6 @@ impl Engine {
         let takes = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.clipboard.forget_gone_tracks(&self.doc, true);
-        self.id_floor = self.id_floor.min(self.doc.next_id);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.forget_dropped_plugins(&cur, &gens);
@@ -2652,7 +2656,6 @@ impl Engine {
         self.state_gens = h.gens;
         self.takes = h.takes;
         self.zoom_fit.forget_gone(&cur, &self.doc);
-        self.id_floor = self.id_floor.min(self.doc.next_id);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
