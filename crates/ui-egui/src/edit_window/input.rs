@@ -67,11 +67,12 @@ fn fade_curve_handle_at(s: &Session, tl: Rect, lane: Rect, clip: &Clip, p: Pos2)
 
 pub const CLIP_FADER_TRAVEL: f32 = 200.0;
 
-/// Bottom-left of an audio clip's visible part, when Clip Gain Info is on or the clip has gain and it fits.
+/// Bottom-left of an audio clip's visible part, when Clip Gain Info is on or the clip has gain, or a bypassed one, and it fits.
 pub fn clip_gain_icon(s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<Rect> {
     let x0 = x_of(s, tl, clip.start).max(lane.min.x);
     let x1 = x_of(s, tl, clip.end()).min(lane.max.x);
-    let shown = matches!(clip.content, ClipContent::Audio { .. }) && (s.edit.flag("view.clip.gain_info") || clip.gain_db.abs() > 0.01);
+    let has_gain = || clip.gain_db.abs() > 0.01 || soundcraft_mix::clip_gain_bypassed(s, clip.id);
+    let shown = matches!(clip.content, ClipContent::Audio { .. }) && (s.edit.flag("view.clip.gain_info") || has_gain());
     (shown && x1 - x0 >= 48.0 && lane.height() >= 30.0).then(|| Rect::from_min_size(pos2(x0 + 4.0, lane.max.y - 16.0), vec2(9.0, 13.0)))
 }
 
@@ -210,13 +211,52 @@ fn hit_test<'a>(inp: &LaneInput<'a>, command: bool) -> LaneHits<'a> {
 fn near_edge(inp: &LaneInput<'_>, c: &Clip) -> Option<bool> {
     let xs = x_of(inp.s, inp.tl, c.start);
     let xe = x_of(inp.s, inp.tl, c.end());
-    if (inp.origin.x - xs).abs() < 6.0 {
-        Some(true)
-    } else if (inp.origin.x - xe).abs() < 6.0 {
-        Some(false)
-    } else {
-        None
+    let from_start = (inp.origin.x - xs).abs();
+    let from_end = (inp.origin.x - xe).abs();
+    (from_start.min(from_end) < 6.0).then_some(from_start < from_end)
+}
+
+fn trim_at_start(inp: &LaneInput<'_>, clip: &Clip) -> bool {
+    near_edge(inp, clip).unwrap_or_else(|| inp.at_origin - clip.start < clip.end() - inp.at_origin)
+}
+
+pub(super) fn trim_feedback(s: &Session, clip: &Clip, at_start: bool) -> Option<(egui::CursorIcon, &'static str)> {
+    use egui::CursorIcon;
+
+    if clip.edit_locked {
+        // The trim command refuses an edit-locked clip, so neither edge can move.
+        let hint = if at_start { "Cannot trim the start" } else { "Cannot trim the end" };
+        return Some((CursorIcon::NotAllowed, hint));
     }
+    let (start, end) = ops::trim_extension_bounds(s, clip.id, s.edit.edit_mode == EditMode::Shuffle)?;
+    // Both trims keep at least one sample. Even in Shuffle, the pointer stops at sample zero.
+    let shorten = clip.length > 1;
+    let extend = if at_start { clip.start > start.max(0) } else { clip.end() < end };
+    Some(match (at_start, shorten, extend) {
+        (true, true, true) => (CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
+        (true, true, false) => (CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (true, false, true) => (CursorIcon::ResizeWest, "Trim the start to the left only"),
+        (true, false, false) => (CursorIcon::NotAllowed, "Cannot trim the start"),
+        (false, true, true) => (CursorIcon::ResizeHorizontal, "Trim the end in either direction"),
+        (false, true, false) => (CursorIcon::ResizeWest, "Trim the end to the left only"),
+        (false, false, true) => (CursorIcon::ResizeEast, "Trim the end to the right only"),
+        (false, false, false) => (CursorIcon::NotAllowed, "Cannot trim the end"),
+    })
+}
+
+fn paint_windows_trim_direction(ui: &Ui, pointer: Pos2) {
+    let direction = match ui.ctx().output(|output| output.cursor_icon) {
+        egui::CursorIcon::ResizeEast => 1.0,
+        egui::CursorIcon::ResizeWest => -1.0,
+        _ => return,
+    };
+    // Windows maps both one-way resize cursors to the same double arrow.
+    let center = pointer + egui::vec2(0.0, -10.0);
+    let start = center - egui::vec2(direction * 6.0, 0.0);
+    let arrow = egui::vec2(direction * 12.0, 0.0);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("trim_direction")));
+    painter.arrow(start, arrow, egui::Stroke::new(3.0, ui.visuals().window_fill()));
+    painter.arrow(start, arrow, egui::Stroke::new(1.5, ui.visuals().text_color()));
 }
 
 /// Effective tool under the Smart tool; on a breakpoint every tool that edits one grabs it.
@@ -288,7 +328,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (track, lane, s, origin, at_origin, auto_view) = (inp.track, inp.lane, inp.s, inp.origin, inp.at_origin, &inp.auto_view);
     let (point_hit, curve_handle, hit) = (&hits.point_hit, hits.curve_handle, &hits.hit);
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
+    // In Pencil mode a drag over a breakpoint starts a new stroke. Command
+    // retains the temporary breakpoint grab, and Alt-click deletion is unchanged.
+    let eff = if inp.tool == Tool::Pencil && auto_view.is_some() && !mods.command { Tool::Pencil } else { eff };
     if resp.drag_started()
+        && (eff != Tool::Pencil || mods.command)
         && let Some((param, at)) = &point_hit
         && let Some(point) = track.lane(param).and_then(|l| l.points.iter().find(|pt| pt.at == *at))
     {
@@ -330,16 +374,24 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
                 Some(select_gesture(&live, track.id, snap(&live, at_origin), mods.shift))
             }
             Tool::Grabber => hit.as_ref().map(|c| Gesture::MoveClips(ClipDrag::new(ui.ctx(), s, app.engine.revision, c.id, track.id, at_origin))),
-            Tool::Trim => hit.as_ref().map(|c| match near_edge(inp, c) {
-                Some(false) => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
-                _ if at_origin - c.start < c.end() - at_origin => Gesture::TrimStart { clip: c.id, track: track.id, to: c.start },
-                _ => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
+            Tool::Trim => hit.as_ref().map(|c| {
+                if trim_at_start(inp, c) {
+                    Gesture::TrimStart { clip: c.id, track: track.id, to: c.start }
+                } else {
+                    Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() }
+                }
             }),
             Tool::Scrubber => Some(Gesture::Scrub { last: at }),
             Tool::Pencil if auto_view.is_none() && track.kind.is_midi() => {
                 hit.is_none().then_some(Gesture::MidiClip { track: track.id, from: at_origin, to: at_origin })
             }
-            Tool::Pencil => Some(Gesture::Pencil { track: track.id, points: Vec::new() }),
+            Tool::Pencil => shown_automation(track).map(|param| Gesture::Pencil {
+                track: track.id,
+                points: vec![(
+                    at_origin.clamp(0, soundcraft_time::MAX_POSITION - 1),
+                    super::automation::auto_value(lane, super::automation::lane_range(track, &param), origin.y),
+                )],
+            }),
             Tool::Zoom => Some(Gesture::ZoomBox { start: x_of(app.engine.session(), inp.tl, at_origin) }),
         };
     }
@@ -397,9 +449,8 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
         match eff {
             Tool::Grabber => {
                 if let Some(c) = &hit {
-                    let mut ids = if mods.shift { s.edit.selected_clips.iter().map(|x| x.0).collect::<Vec<_>>() } else { Vec::new() };
-                    ids.push(c.id.0);
-                    let _ = app.run("edit.select", json!({"clips": ids}));
+                    // Shift adds the clip to the selection as it is: only the clicked clip follows its edit groups.
+                    let _ = app.run("edit.select", json!({"clips": [c.id.0], "add": mods.shift}));
                     if s.edit.edit_mode == EditMode::Spot {
                         match Spot::clips(s, vec![c.id], None, 0) {
                             Some(spot) => app.dialogs.set(Dialog::Spot(spot)),
@@ -409,9 +460,9 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                 }
             }
             Tool::Trim if s.edit.edit_mode == EditMode::Spot && hit.is_some() => {
-                if let Some(c) = &hit {
-                    let start = at - c.start < c.end() - at;
-                    match Spot::trim(s, c.id, start, if start { c.start } else { c.end() }) {
+                if let Some(clip) = &hit {
+                    let start = trim_at_start(&c.inp, clip);
+                    match Spot::trim(s, clip.id, start, if start { clip.start } else { clip.end() }) {
                         Some(spot) => app.dialogs.set(Dialog::Spot(spot)),
                         None => app.dialogs.open = None,
                     }
@@ -526,7 +577,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         return;
     }
     let tool = s.edit.tool;
-    let auto_view = soundcraft_model::parse_auto_param(&track.view);
+    let auto_view = super::automation::lane_automation(track);
     let gain_icons_visible = auto_view.is_none();
     let gain_icon_at = |q: Pos2| {
         let c = clip_at(track, sample_at(&then, tl, q.x).max(0)).filter(|_| gain_icons_visible)?;
@@ -548,9 +599,14 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
+    let trim = if resp.hovered() && !resp.dragged() && eff == Tool::Trim {
+        hits.hit.as_ref().and_then(|clip| trim_feedback(&s, clip, trim_at_start(&inp, clip)))
+    } else {
+        None
+    };
     if resp.hovered() {
         let icon = match eff {
-            Tool::Trim => egui::CursorIcon::ResizeHorizontal,
+            Tool::Trim => trim.map_or(egui::CursorIcon::ResizeHorizontal, |(icon, _)| icon),
             Tool::Grabber => egui::CursorIcon::Grab,
             Tool::Selector => egui::CursorIcon::Text,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
@@ -611,12 +667,40 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         lane_click(app, ui, &cx, &resp);
     }
     let add_hint = if command_point { Some("Click to add an automation point") } else { gain_add.then_some("Click to add a clip gain breakpoint") };
-    if let Some(hint) = add_hint
+    if resp.dragged() && matches!(app.gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })) {
+        // The pointer can cross the opposite edge while the original edge is still being dragged.
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if let Some(hint) = add_hint
         && resp.hovered()
         && !resp.dragged()
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
+    } else if matches!(app.gesture, Some(Gesture::Pencil { track: id, .. }) if id == track.id)
+        || (resp.hovered()
+            && tool == Tool::Pencil
+            && !mods.command
+            && !mods.alt
+            && (eff == Tool::Pencil || cx.inp.auto_view.is_some())
+            && fade_corner.is_none()
+            && curve_handle.is_none()
+            && gain.is_none()
+            && gain_icon_at(p).is_none())
+    {
+        crate::icons::pencil_cursor(ui.ctx(), p);
+    } else if let Some((icon, hint)) = trim
+        && ui.ctx().output(|output| output.cursor_icon) == icon
+    {
+        let id = resp.id.with("trim_direction");
+        ui.ctx().register_accesskit_parent(id, ui.unique_id());
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_label(crate::localization::text(hint).to_string());
+        });
+        if cfg!(target_os = "windows") {
+            paint_windows_trim_direction(ui, p);
+        }
     }
 }
 
@@ -699,7 +783,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     let target = if in_selection { json!({}) } else { json!({"clips": [c.0]}) };
     // Each item shows its command's shortcut only when pressing it would do the same as clicking the item. With no
     // clip given, a shortcut acts on the selected clips or else the clips the edit selection touches.
-    let shortcut_clips = soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({}));
+    let shortcut_clips = app.engine.target_clips();
     let same_clips = in_selection || shortcut_clips == [c];
     for (label, cmd) in [
         ("Mute/Unmute", "edit.mute_clips"),
@@ -739,7 +823,9 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         let selected: Vec<u64> = s.edit.selected_clips.iter().map(|id| id.0).collect();
         let track: Vec<u64> = s.find_clip(c).map(|(t, _)| t.0).into_iter().collect();
         if !in_selection {
-            let _ = app.run("edit.select", json!({"clips": [c.0]}));
+            // The clicked clip alone: its Edit group's members don't join the selection, so Clear doesn't empty the
+            // clip's span on their tracks.
+            let _ = app.run("edit.select", json!({"clips": [c.0], "exact": true}));
             let _ = app.run("edit.clear", json!({}));
         } else if selected.is_empty() {
             let _ = app.run("edit.clear", json!({}));

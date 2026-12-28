@@ -173,8 +173,13 @@ fn accept(id: &str, binding: &Binding, mac: bool) -> Result<(), String> {
     if !keymap::takes_keys(id) {
         return Err(keymap::fixed_keys(id));
     }
-    let chord = keymap::registry_chord(&binding.trigger.chord, mac);
-    if shortcuts::parse(&chord).is_some() { Ok(()) } else { Err(crate::localized_format!("{keys} cannot be a shortcut here.", keys = chord)) }
+    // Keys are all a shortcut can be here: a mouse click has none.
+    let chord = binding.trigger.chord().map(|chord| keymap::registry_chord(&chord, mac));
+    if chord.as_deref().and_then(shortcuts::parse).is_some() {
+        return Ok(());
+    }
+    let chord = chord.unwrap_or_else(|| binding.to_string());
+    Err(crate::localized_format!("{keys} cannot be a shortcut here.", keys = chord))
 }
 
 /// What an edit of one command's keys does to the others.
@@ -183,13 +188,18 @@ fn after_edit(keymap: &mut Keymap, command: &CommandRef, before: &Keymap) {
     keep_fixed(keymap);
 }
 
+/// The commands that a press of the binding's keys can run.
+fn holders(keymap: &Keymap, binding: &Binding) -> Vec<CommandRef> {
+    binding.trigger.chord().map(|chord| keymap.holders(&chord)).unwrap_or_default()
+}
+
 /// The commands that keep their keys have each of them that no other command was given, whatever the edit did.
 fn keep_fixed(keymap: &mut Keymap) {
     let fixed: Vec<CommandRef> = keymap.catalog().iter().map(|c| &c.command).filter(|c| !keymap::takes_keys(&c.id)).cloned().collect();
     for command in fixed {
         keymap.reset(&command);
         for binding in keymap.default_bindings(&command) {
-            if keymap.holders(&binding.trigger.chord).iter().any(|holder| *holder != command) {
+            if holders(keymap, &binding).iter().any(|holder| *holder != command) {
                 keymap.remove(&command, &binding);
             }
         }
@@ -203,7 +213,7 @@ fn take_back(keymap: &mut Keymap, command: &CommandRef, before: &Keymap) {
         return;
     }
     for binding in keymap.default_bindings(command) {
-        for holder in keymap.holders(&binding.trigger.chord) {
+        for holder in holders(keymap, &binding) {
             // Two commands can have the same keys by default: neither took them.
             if holder != *command && !keymap.default_bindings(&holder).contains(&binding) {
                 keymap.remove(&holder, &binding);

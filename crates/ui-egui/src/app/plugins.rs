@@ -1,5 +1,6 @@
 use super::{SoundApp, TrackId, Value, json, mix_window};
 use crate::QueuedInstrumentParam;
+use soundcraft_playback::PluginTrouble;
 
 /// The plugins whose state the session takes this frame, out of those changed in their editors
 /// (`pending`, kept across frames). A plugin editor doesn't say when a gesture ends: a plugin's
@@ -78,6 +79,7 @@ impl SoundApp {
             return failed;
         }
         let mut failed = Vec::new();
+        self.store_untouched_states();
         if let Some(p) = &self.player {
             let (states, mut unread) = p.capture_states_checked();
             // An instance the slot has since been given another state for holds nothing the session
@@ -93,6 +95,36 @@ impl SoundApp {
         let queued = self.queued_instrument_tracks();
         self.persist_queued_instrument_params(&queued);
         failed
+    }
+
+    /// Stores what every plugin holds for the `track.freeze` of `params`. A closed editor changes the
+    /// tracks it renders no more after that. Fails when a plugin that may have changed can't be read:
+    /// the render would hold its old sound.
+    pub(crate) fn capture_plugin_states_to_freeze(&mut self, params: &Value) -> Result<(), String> {
+        // What editors reported since the last frame belongs to the states read here.
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
+        let unread = self.capture_plugin_states_checked();
+        let Some(p) = &self.player else { return Ok(()) };
+        let plays = soundcraft_engine::freeze::plays_plugins_of(&self.engine, params);
+        if let Some((t, _)) = unread.iter().find(|(t, slot)| plays.contains(t) && p.touched(*t, *slot)) {
+            let track = self.engine.session().track(*t).map_or("", |t| t.name.as_str());
+            return Err(crate::localized_format!("Couldn't read the settings of a plugin on {}, so nothing was frozen. Try again.", track));
+        }
+        p.forget_touched(&soundcraft_engine::freeze::renders_anew(&self.engine, params), &unread);
+        Ok(())
+    }
+
+    /// Stores what plugins on frozen tracks held before they were touched, so what they hold
+    /// later is compared with that.
+    fn store_untouched_states(&mut self) {
+        let states = self.player.as_ref().map(soundcraft_playback::Player::take_untouched_states).unwrap_or_default();
+        self.store_states(states, true);
+    }
+
+    /// Whether what this slot's instance reports can't be an edit: nobody touched it.
+    pub(crate) fn untouched(&self, t: TrackId, slot: usize) -> bool {
+        self.player.as_ref().is_some_and(|p| !p.touched(t, slot))
     }
 
     /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
@@ -128,6 +160,10 @@ impl SoundApp {
 
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.
     pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> Vec<(TrackId, usize)> {
+        self.store_states(states, false)
+    }
+
+    fn store_states(&mut self, states: soundcraft_playback::PluginStates, before_opening: bool) -> Vec<(TrackId, usize)> {
         let mut failed = Vec::new();
         for (t, slot, data) in states {
             let key = (t, slot);
@@ -140,10 +176,12 @@ impl SoundApp {
             }
             let generation = generation.unwrap_or_else(|| self.engine.state_generation(t, slot));
             let instrument = slot == soundcraft_mix::INSTRUMENT_SLOT;
+            let changed = !before_opening && !self.untouched(t, slot);
             let slot = if instrument { json!("instrument") } else { json!(slot) };
-            let mut params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation});
+            let mut params =
+                json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation, "edited": changed});
             let mut edited = Vec::new();
-            if instrument {
+            if instrument && !before_opening {
                 edited = self.take_track_instrument_params(t);
                 // A later command owns a parameter whose session value moved since the queue.
                 edited.retain(|e| self.queued_param_matches_session(e));
@@ -245,9 +283,12 @@ impl SoundApp {
     }
 
     fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
-        if let Some(entry) = self.editor_instrument_param(track, param, value) {
+        if let Some(entry) = self.editor_instrument_param(track, param.clone(), value) {
             self.editor_instrument_params.retain(|e| e.track != track || e.param != entry.param);
             self.editor_instrument_params.push(entry);
+        } else if let Some(p) = &self.player {
+            // The session doesn't send it, so the plugin's window has to.
+            p.editor_pass_on(track, soundcraft_mix::INSTRUMENT_SLOT, &param, value);
         }
     }
 
@@ -268,6 +309,9 @@ impl SoundApp {
             let Some(param) = edited.first().map(|e| e.param.clone()) else { continue };
             let values: serde_json::Map<String, Value> = edited.iter().map(|e| (e.param.clone(), json!(e.value))).collect();
             let params = json!({"track": t.0, "slot": "instrument", "params": values});
+            if self.untouched(t, soundcraft_mix::INSTRUMENT_SLOT) {
+                self.engine.keep_freeze_of(t, soundcraft_mix::INSTRUMENT_SLOT);
+            }
             if !self.store_instrument_turn("mix.insert_params", &params, t, &param) {
                 self.requeue_held_instrument_params(edited);
             }
@@ -367,6 +411,25 @@ impl SoundApp {
         }
     }
 
+    /// Says which third-party plugins the player couldn't start as the session has them, behind what the status line was
+    /// given since the last frame: how the session opened, or that an audio device is gone, is said only once too.
+    pub(crate) fn tell_plugin_trouble(&mut self) {
+        let trouble = self.player.as_ref().map(|p| p.take_plugin_trouble(self.engine.session())).unwrap_or_default();
+        if let Some(message) = plugin_trouble_status(self.engine.session(), &trouble) {
+            let (line, announcements) = &self.status_seen;
+            let new = !self.ui.status.is_empty() && (self.ui.status != *line || self.ui.announcements != *announcements);
+            let said = if new { format!("{}. {message}", self.ui.status.trim_end_matches('.')) } else { message.clone() };
+            // The reason of an edit that was just refused is about this session, too.
+            let all_of_it = self.document_command_status.as_ref() == Some(&self.ui.status);
+            self.document_command_status = Some(if all_of_it { said.clone() } else { message });
+            self.ui.say(said);
+        }
+        if self.status_seen.0 != self.ui.status {
+            self.status_seen.0.clone_from(&self.ui.status);
+        }
+        self.status_seen.1 = self.ui.announcements;
+    }
+
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).
     /// Hosted instruments keep their parameters in their own state, which the session takes
     /// instead (a parameter the session also holds, set by command, is kept in step), as it does for plugins that said their state changed: either way the session is
@@ -376,8 +439,6 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
-        // Here rather than in the player: the one that let go of them may be gone itself.
-        soundcraft_engine::release_dropped_plugins();
         let mut reports = self.take_export_edits();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
@@ -387,6 +448,7 @@ impl SoundApp {
             self.finish_editor_capture(reports, states, &missed, unread);
             return;
         }
+        self.store_untouched_states();
         let Some(p) = &self.player else {
             if !reports.is_empty() {
                 self.store_editor_changes(reports, Vec::new());
@@ -400,11 +462,16 @@ impl SoundApp {
             return;
         };
         reports.extend(p.idle());
+        let mut changed = p.changed_states();
+        // Read only in case something changed: one of these that gives no state left no edit that anyone knows of.
+        let known = |k: &(TrackId, usize)| changed.contains(k) || self.editor_states.contains(k) || reports.iter().any(|e| (e.0, e.1) == *k);
+        let settled: Vec<_> = p.take_settled().into_iter().filter(|k| !known(k)).collect();
+        changed.extend(&settled);
         let mut read = Vec::new();
         let (edits, states, missed) = editor_changes(
             &mut self.editor_states,
             reports,
-            p.changed_states(),
+            changed,
             |(t, slot)| !p.editor_open(t, slot),
             |due| {
                 read = due.to_vec();
@@ -413,7 +480,7 @@ impl SoundApp {
         );
         // A gesture that ended is read once: a plugin that gave no state leaves its edit out of the session.
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
-        read.retain(|&(t, slot)| !states.iter().any(|(st, ss, _)| (*st, *ss) == (t, slot)) && p.reads_state(t, slot));
+        read.retain(|k| !states.iter().any(|(t, slot, _)| (*t, *slot) == *k) && !settled.contains(k) && p.reads_state(k.0, k.1));
         self.finish_editor_capture(edits, states, &missed, read);
     }
 
@@ -451,7 +518,12 @@ impl SoundApp {
         }
     }
 
-    pub(crate) fn store_editor_changes(&mut self, edits: Vec<soundcraft_playback::EditorEdit>, states: soundcraft_playback::PluginStates) {
+    /// Returns the slots whose state couldn't be stored.
+    pub(crate) fn store_editor_changes(
+        &mut self,
+        edits: Vec<soundcraft_playback::EditorEdit>,
+        states: soundcraft_playback::PluginStates,
+    ) -> Vec<(TrackId, usize)> {
         let now = self.clock_now();
         let session = self.engine.session();
         self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
@@ -504,6 +576,9 @@ impl SoundApp {
                 continue;
             }
             let key = self.plugin_turn_key(t, slot, param, now);
+            if self.untouched(t, slot) {
+                self.engine.keep_freeze_of(t, slot);
+            }
             // A VST3 edit can already be queued when the panel sets the source controller.
             // Show the accepted edit there too, but only on the poll that drains that queue.
             if let Some((held, _)) = self.edit_insert_param(t, slot, param, value, &key, false)
@@ -517,11 +592,12 @@ impl SoundApp {
         let stored: Vec<(TrackId, usize)> = states.iter().map(|(t, slot, _)| (*t, *slot)).collect();
         let failed = self.store_plugin_states(states);
         self.editor_states_unread.retain(|k| !stored.contains(k));
-        for k in failed {
-            if !self.editor_states_unread.contains(&k) {
-                self.editor_states_unread.push(k);
+        for k in &failed {
+            if !self.editor_states_unread.contains(k) {
+                self.editor_states_unread.push(*k);
             }
         }
+        failed
     }
 }
 
@@ -851,17 +927,55 @@ impl LinkEchoes {
     }
 }
 
-/// The status line naming the plugin in `slot` (an insert index or
-/// [`soundcraft_mix::INSTRUMENT_SLOT`]), which the engine took out of the signal path.
-pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<String> {
+/// The names of the plugin in `slot` (an insert index or [`soundcraft_mix::INSTRUMENT_SLOT`]) and of its track.
+fn plugin_and_track(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<(&str, &str)> {
     let t = s.track(track)?;
     let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
-    let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
+    Some((crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name), t.name.as_str()))
+}
+
+/// The status line naming the plugin in `slot`, which the engine took out of the signal path.
+pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId, slot: usize) -> Option<String> {
+    let (name, track) = plugin_and_track(s, track, slot)?;
     Some(crate::localized_format!(
         "{name} on {track} put out invalid audio, so it is bypassed until playback stops or starts again.",
         name = name,
-        track = t.name
+        track = track
     ))
+}
+
+/// The status line naming the plugins that didn't start as the session has them.
+fn plugin_trouble_status(s: &soundcraft_model::Session, trouble: &[((TrackId, usize), PluginTrouble)]) -> Option<String> {
+    let named = |of: PluginTrouble| -> Vec<String> {
+        let slots = trouble.iter().filter(|(_, t)| *t == of).filter_map(|((track, slot), _)| plugin_and_track(s, *track, *slot));
+        slots.map(|(name, track)| crate::localized_format!("{plugin} on {track}", plugin = name, track = track)).collect()
+    };
+    let not_loaded = match named(PluginTrouble::NotLoaded).as_slice() {
+        [] => None,
+        [one] => Some(crate::localized_format!("{plugin} isn't installed or didn't load, so the session plays without it.", plugin = one)),
+        all => Some(crate::localized_format!(
+            "The session plays without {count} plugins that aren't installed or didn't load ({plugins}).",
+            count = all.len(),
+            plugins = first_few(all)
+        )),
+    };
+    let refused = match named(PluginTrouble::SettingsRefused).as_slice() {
+        [] => None,
+        [one] => Some(crate::localized_format!("{plugin} didn't accept its saved settings and plays with its defaults.", plugin = one)),
+        all => Some(crate::localized_format!(
+            "{count} plugins didn't accept their saved settings and play with their defaults ({plugins}).",
+            count = all.len(),
+            plugins = first_few(all)
+        )),
+    };
+    let said: Vec<String> = not_loaded.into_iter().chain(refused).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// The first three of `names`, and an ellipsis when there are more.
+fn first_few(names: &[String]) -> String {
+    let shown = names.iter().take(3).map(String::as_str);
+    shown.chain((names.len() > 3).then_some("…")).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]

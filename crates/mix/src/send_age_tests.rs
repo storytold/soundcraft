@@ -91,6 +91,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     strip.plugins = vec![Some(slot(MAX_LATENCY + 5)), Some(slot(MAX_LATENCY + 9))];
     let busses = HashMap::new();
     let live = LiveInput {
+        direct_monitor_available: false,
         input: &[],
         midi: &[],
         ports: None,

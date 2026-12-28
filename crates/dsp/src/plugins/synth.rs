@@ -100,7 +100,7 @@ fn wave(i: usize) -> Waveform {
     }
 }
 
-static SYNTH_PARAMS: [ParamInfo; 19] = [
+static SYNTH_PARAMS: [ParamInfo; 20] = [
     choice("osc1_wave", "Osc 1", WAVES, 0),
     choice("osc2_wave", "Osc 2", WAVES, 0),
     lin("osc2_semitones", "Osc 2 Pitch", -24.0, 24.0, 0.0, Unit::Semitones),
@@ -120,7 +120,30 @@ static SYNTH_PARAMS: [ParamInfo; 19] = [
     lin("glide", "Glide", 0.0, 1000.0, 0.0, Unit::Ms),
     lin("velocity", "Velocity Sens", 0.0, 100.0, 70.0, Unit::Percent),
     lin("level", "Level", -48.0, 6.0, -6.0, Unit::Db),
+    lin("body", "Body Resonance", 0.0, 100.0, 0.0, Unit::Percent),
 ];
+
+/// Acoustic body resonances a plucked note can couple to (Hz): the air
+/// resonance near 100 Hz and the top plate's first mode near 200 Hz.
+const BODY_MODES: [f32; 2] = [100.0, 200.0];
+/// How far from a body mode a note still couples, as a Gaussian width in
+/// octaves (about two semitones).
+const BODY_WIDTH_OCT: f32 = 1.0 / 6.0;
+/// The coupled first stage fades with this time constant (ms) and ramps in
+/// over BODY_ONSET_MS, so it never steps the level.
+const BODY_DECAY_MS: f32 = 120.0;
+const BODY_ONSET_MS: f32 = 2.0;
+
+/// How strongly a note at `freq` couples to the body (0-1).
+fn body_coupling(freq: f32) -> f32 {
+    BODY_MODES
+        .iter()
+        .map(|mode| {
+            let oct = (freq / mode).log2() / BODY_WIDTH_OCT;
+            (-0.5 * oct * oct).exp()
+        })
+        .fold(0.0, f32::max)
+}
 
 pub static SYNTH_INFO: PluginInfo = PluginInfo {
     id: "subtractive_synth",
@@ -250,6 +273,11 @@ struct Voice {
     /// Where `vel` is heading: a retriggered, still-sounding voice glides to
     /// its new velocity instead of jumping, which would click.
     vel_target: f32,
+    /// Extra gain from body coupling: a fast first stage of a two-stage
+    /// decay on notes near a body resonance. `body_target` decays, `body`
+    /// follows it smoothly.
+    body: f32,
+    body_target: f32,
     freq: f32,
     target: f32,
     osc1: Osc,
@@ -269,6 +297,8 @@ impl Voice {
             note: 0,
             vel: 0.0,
             vel_target: 0.0,
+            body: 0.0,
+            body_target: 0.0,
             freq: 440.0,
             target: 440.0,
             osc1: Osc::new(seed),
@@ -338,14 +368,27 @@ impl Voice {
         if self.vel != self.vel_target {
             glide(&mut self.vel, self.vel_target, tone.vel_coef, vel.get_mut(..len).unwrap_or_default());
         }
+        let mut body = [0.0f32; RUN];
+        if self.body != 0.0 || self.body_target != 0.0 {
+            let mut bt = self.body_target;
+            let mut b = self.body;
+            for o in body.iter_mut().take(len) {
+                // Flushed so a held note never lingers in denormal arithmetic.
+                bt = crate::util::flush(bt * tone.body_decay);
+                b = crate::util::flush(bt + (b - bt) * tone.body_onset);
+                *o = b;
+            }
+            self.body_target = bt;
+            self.body = b;
+        }
         let coefs = g.map(|g| Svf::coefs(g, tone.k));
         let mut svf = self.svf;
         for (x, c) in raw.iter_mut().zip(coefs).take(len) {
             *x = svf.step(*x, c);
         }
         self.svf = svf;
-        for (((y, x), a), vel) in out.iter_mut().zip(&raw).zip(&amp).zip(&vel).take(len) {
-            *y += x * a * vel;
+        for ((((y, x), a), vel), body) in out.iter_mut().zip(&raw).zip(&amp).zip(&vel).zip(&body).take(len) {
+            *y += x * a * vel * (1.0 + body);
         }
     }
 }
@@ -377,6 +420,8 @@ struct Tone {
     bend: f32,
     glide_coef: f32,
     vel_coef: f32,
+    body_decay: f32,
+    body_onset: f32,
     sr: f32,
 }
 
@@ -392,6 +437,8 @@ pub struct SubtractiveSynth {
     glide_coef: f32,
     /// Per-sample coefficient for a velocity change on a sounding voice.
     vel_coef: f32,
+    body_decay: f32,
+    body_onset: f32,
     last_freq: Option<f32>,
     counter: u64,
     level: Smoother,
@@ -422,6 +469,8 @@ impl SubtractiveSynth {
             filt_rates: AdsrRates::default(),
             glide_coef: 0.0,
             vel_coef: 0.0,
+            body_decay: 0.0,
+            body_onset: 0.0,
             last_freq: None,
             counter: 0,
             level: Smoother::new(0.5),
@@ -442,6 +491,8 @@ impl SubtractiveSynth {
         self.glide_coef = if glide < 0.5 { 0.0 } else { crate::util::time_coef(glide / 3.0, sr) };
         self.vel_coef = crate::util::time_coef(VELOCITY_GLIDE_MS, sr);
         self.level.set(db_to_gain(v(18)));
+        self.body_decay = crate::util::time_coef(BODY_DECAY_MS, sr);
+        self.body_onset = crate::util::time_coef(BODY_ONSET_MS, sr);
         self.cutoff.set(v(5));
     }
 
@@ -482,12 +533,17 @@ impl SubtractiveSynth {
             if !was_active {
                 v.vel = v.vel_target;
             }
+            // Each strike couples to the body anew (up to +6 dB at first).
+            v.body_target = self.p.v(19) / 100.0 * body_coupling(freq);
             v.target = freq;
             v.freq = if was_active && glide { v.freq } else { start };
             if !was_active {
                 v.osc1.reset();
                 v.osc2.phase = 0.37;
                 v.svf = Svf::default();
+                // A short previous note can idle before its body gain decays;
+                // that residual must not leak into the fresh strike.
+                v.body = 0.0;
             }
             v.amp.gate_on();
             v.filt.gate_on();
@@ -563,6 +619,8 @@ impl SubtractiveSynth {
             bend: self.bend,
             glide_coef: self.glide_coef,
             vel_coef: self.vel_coef,
+            body_decay: self.body_decay,
+            body_onset: self.body_onset,
             sr: self.sr,
         };
         for v in self.voices.iter_mut().filter(|v| v.active()) {

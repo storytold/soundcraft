@@ -47,15 +47,16 @@ impl Asked {
         (self.taken.load(Ordering::Acquire) < number).then_some(asked)
     }
 
-    /// Sends `cmd` (Play, Stop or Locate), which sets whether the transport plays, where it is, or both.
-    pub(crate) fn ask(&self, tx: &Sender<Cmd>, playing: Option<bool>, position: Option<Samples>, cmd: Cmd) {
+    /// Sends `cmd` (Play, Stop or Locate), which sets whether the transport plays, where it is, or both. Returns
+    /// whether there is a callback to get it.
+    pub(crate) fn ask(&self, tx: &Sender<Cmd>, playing: Option<bool>, position: Option<Samples>, cmd: Cmd) -> bool {
         // Held until `cmd` is sent, so the numbers follow the order in which the callback takes them.
         let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
         sent.count += 1;
         let number = sent.count;
         sent.playing = playing.map(|p| (number, p)).or(sent.playing);
         sent.position = position.map(|p| (number, p)).or(sent.position);
-        let _ = tx.send(cmd);
+        tx.send(cmd).is_ok()
     }
 }
 
@@ -81,6 +82,7 @@ mod tests {
                 speed: AtomicU32::new(1000),
                 meters: Mutex::default(),
                 output_latency: latency::ReportedLatency::default(),
+                one_device: AtomicBool::new(true),
                 audition: Default::default(),
                 heard: Default::default(),
                 preview: Default::default(),
@@ -97,6 +99,8 @@ mod tests {
                 tx,
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                sync_output: Mutex::default(),
                 late: Mutex::new(None),
                 returned: channel().1,
                 clock: None,
@@ -105,6 +109,8 @@ mod tests {
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
+                extras: Default::default(),
+                main_device_channels: 2,
                 device_buffer: None,
                 device_buffer_range: None,
                 device_buffer_running: None,

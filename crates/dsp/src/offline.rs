@@ -158,7 +158,7 @@ pub fn fade(ch: &mut [Vec<f32>], fade_in: usize, fade_out: usize, shape: FadeSha
 // ---------------------------------------------------------------------------------------------
 // Resampling (Kaiser-windowed sinc)
 
-fn bessel_i0(x: f64) -> f64 {
+pub(crate) fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
     let y = x * x / 4.0;
@@ -441,21 +441,22 @@ pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
 /// short wave at another rate, and half of that comes before it. A response that opens with its direct sound would lose
 /// that half, and with it 2.5 dB of the direct sound at twice the rate. A reverb can't play it earlier, so it is added to
 /// the first sample.
-pub(crate) fn resample_response(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
+pub fn resample_response(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
     if from == 0 || to == 0 || from == to {
         return ch.to_vec();
     }
-    // Silence in front, longer than the kernel reaches and a whole number of samples at both rates.
-    let common = gcd(from, to);
-    let (step, step_out) = ((from / common) as usize, (to / common) as usize);
-    let steps = (64 * from.div_ceil(to) as usize).div_ceil(step);
-    let padded: Vec<Vec<f32>> = ch.iter().map(|c| [&vec![0.0; steps * step], c.as_slice()].concat()).collect();
-    let mut out = resample(&padded, from, to);
-    for c in &mut out {
-        let early: f32 = c.drain(..(steps * step_out).min(c.len())).sum();
-        if let Some(first) = c.first_mut() {
-            *first += early;
-        }
+    let ratio = f64::from(to) / f64::from(from);
+    let table = SincTable::new(if ratio < 1.0 { ratio * 0.94 } else { 0.97 });
+    let mut out = resample(ch, from, to);
+    for (c, converted) in ch.iter().zip(&mut out) {
+        let Some(first) = converted.first_mut() else { continue };
+        // What output sample `-n` would be, `ahead` input samples before the first one.
+        let before = |n: u32| {
+            let ahead = f64::from(n) / ratio;
+            let heard = c.iter().take((table.half_width - ahead) as usize + 1);
+            heard.enumerate().map(|(j, v)| v * table.at(ahead + j as f64)).sum::<f32>()
+        };
+        *first += (1..=(table.half_width * ratio) as u32).map(before).sum::<f32>();
     }
     out
 }
@@ -769,6 +770,58 @@ pub enum SpeedRampSelection {
     Extend,
 }
 
+/// Where [`speed_ramp`] reads its input, for whatever has to move with the audio.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeedRampMap {
+    change: SpeedRampChange,
+    total: f64,
+    first: f64,
+    played: f64,
+}
+
+impl SpeedRampMap {
+    /// The map for an input of `len` samples.
+    pub fn new(len: usize, change: SpeedRampChange, selection: SpeedRampSelection) -> Self {
+        let len = len as f64;
+        let (total, first, played) = match selection {
+            SpeedRampSelection::Extend => ((len * 1.5).round(), 0.0, len),
+            SpeedRampSelection::FitTo => {
+                let played = len * 2.0 / 3.0;
+                (len, if change == SpeedRampChange::SlowDown { 0.0 } else { len - played }, played)
+            }
+        };
+        SpeedRampMap { change, total, first, played }
+    }
+
+    /// The length of the result.
+    pub fn out_len(&self) -> usize {
+        (self.total as usize).min(MAX_OFFLINE_SAMPLES)
+    }
+
+    /// The input position read at output position `n`. It never goes back as `n` grows; at
+    /// [`out_len`](Self::out_len) it is the end of the played input.
+    pub fn source(&self, n: usize) -> f64 {
+        self.at(n).0
+    }
+
+    /// [`source`](Self::source), and the speed there (0 to 1).
+    fn at(&self, n: usize) -> (f64, f64) {
+        // An empty input is all at its start.
+        if self.total == 0.0 {
+            return (self.first, 0.0);
+        }
+        let u = n as f64 / self.total;
+        let (pos, speed) = match self.change {
+            SpeedRampChange::SlowDown => ((3.0 * u - u * u * u) / 2.0, 1.0 - u * u),
+            SpeedRampChange::SpeedUp => {
+                let r = 1.0 - u;
+                (1.0 - (3.0 * r - r * r * r) / 2.0, 1.0 - r * r)
+            }
+        };
+        (self.first + self.played * pos, speed)
+    }
+}
+
 /// Plays `ch` with the speed ramping between normal speed and a complete stop, so the pitch follows
 /// the speed. The speed is `1 - u²` for Slow Down and `1 - (1 - u)²` for Speed Up, where `u`
 /// runs from 0 to 1 over the result; both curves average 2/3 of normal speed. With `fades`, the
@@ -776,34 +829,17 @@ pub enum SpeedRampSelection {
 /// is read at the same positions, and a channel shorter than the others is silent past its end.
 pub fn speed_ramp(ch: &[Vec<f32>], change: SpeedRampChange, selection: SpeedRampSelection, fades: bool) -> Vec<Vec<f32>> {
     let len = max_len(ch) as f64;
-    let (total, first, played) = match selection {
-        SpeedRampSelection::Extend => ((len * 1.5).round(), 0.0, len),
-        SpeedRampSelection::FitTo => {
-            let played = len * 2.0 / 3.0;
-            (len, if change == SpeedRampChange::SlowDown { 0.0 } else { len - played }, played)
-        }
-    };
-    let out_len = (total as usize).min(MAX_OFFLINE_SAMPLES);
+    let map = SpeedRampMap::new(max_len(ch), change, selection);
+    let out_len = map.out_len();
     let table = SincTable::new(0.97);
     let hw = table.half_width;
-    // The fraction of the played input reached at `u`, and the speed there (0 to 1).
-    let at = |u: f64| -> (f64, f64) {
-        match change {
-            SpeedRampChange::SlowDown => ((3.0 * u - u * u * u) / 2.0, 1.0 - u * u),
-            SpeedRampChange::SpeedUp => {
-                let r = 1.0 - u;
-                (1.0 - (3.0 * r - r * r * r) / 2.0, 1.0 - r * r)
-            }
-        }
-    };
     // The interpolation reads the first or last sample of the input for taps before or after it.
     let last = (len as i64 - 1).max(0);
     ch.iter()
         .map(|x| {
             (0..out_len)
                 .map(|n| {
-                    let (pos, speed) = at(n as f64 / total);
-                    let t = first + played * pos;
+                    let (t, speed) = map.at(n);
                     let lo = (t - hw).ceil() as i64;
                     let hi = (t + hw).floor() as i64;
                     let mut acc = 0.0f32;
@@ -975,7 +1011,8 @@ fn attack_start(ch: &[Vec<f32>], frame: usize, n: usize, sr: f32) -> (usize, f64
 }
 
 /// Strip Silence: ranges `(start, end)` (end exclusive) of material whose peak across channels
-/// exceeds `threshold_db`. Silent gaps shorter than `min_len` samples do not split a region.
+/// exceeds `threshold_db`. Silent runs shorter than `min_len` samples are kept, including at the
+/// start and end of the input.
 /// Each region is padded by `pad_before`/`pad_after` (clamped to the buffer) and overlapping
 /// regions are merged.
 pub fn non_silent_ranges(ch: &[Vec<f32>], threshold_db: f32, min_len: usize, pad_before: usize, pad_after: usize) -> Vec<(usize, usize)> {
@@ -1015,7 +1052,7 @@ impl SilenceScan {
                     self.raw.push((s, self.last_loud.saturating_add(1)));
                     self.start = Some(i);
                 }
-                None => self.start = Some(i),
+                None => self.start = Some(if i < self.min_len { 0 } else { i }),
                 _ => {}
             }
             self.last_loud = i;
@@ -1031,7 +1068,10 @@ impl SilenceScan {
     /// The regions found, padded and merged (see [`non_silent_ranges`]).
     pub fn finish(mut self, pad_before: u64, pad_after: u64) -> Vec<(u64, u64)> {
         if let Some(s) = self.start {
-            self.raw.push((s, self.last_loud.saturating_add(1)));
+            let end = self.last_loud.saturating_add(1);
+            self.raw.push((s, if self.len - end < self.min_len { self.len } else { end }));
+        } else if self.len > 0 && self.len < self.min_len {
+            self.raw.push((0, self.len));
         }
         let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.raw.len());
         for (s, e) in self.raw {

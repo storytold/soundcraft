@@ -67,7 +67,7 @@ fn kind(v: &Value) -> u8 {
 
 /// `good` with the values `picks` points at replaced by edge values, written out and then cut to
 /// `keep` thousandths of its length (all of it from 1000 up).
-fn damaged(good: &Value, picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
+pub fn damaged(good: &Value, picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
     let mut all = Vec::new();
     paths(good, String::new(), &mut all);
     damaged_at(good, &all, picks, keep)
@@ -153,17 +153,17 @@ fn whole_audio_files_are_read_and_heard() {
 }
 
 /// A scratch folder, removed when the guard drops, also when a case fails.
-fn scratch(tag: &str) -> TempDir {
+pub fn scratch(tag: &str) -> TempDir {
     tempfile::Builder::new().prefix(&format!("soundcraft-hostile-{tag}-")).tempdir().unwrap()
 }
 
-fn clip_ids(e: &Engine) -> HashSet<u64> {
+pub fn clip_ids(e: &Engine) -> HashSet<u64> {
     e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| c.id.0).collect()
 }
 
 /// The first 4 s, and 4 s from the start of each clip not in `before`: a damaged start can place
 /// what was brought in far past the first window.
-fn renders_finite(e: &Engine, before: &HashSet<u64>) -> bool {
+pub fn renders_finite(e: &Engine, before: &HashSet<u64>) -> bool {
     renders_finite_for(e, before, 4 * 48_000)
 }
 
@@ -205,7 +205,7 @@ fn track_preset(dir: &Path) -> Value {
 }
 
 /// An autosave folder under `root` left by a crash during a recording, with its take file.
-fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
+pub fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
     let mut e = Engine::default();
     let track = e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
     let take = root.join(io::sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
@@ -222,7 +222,7 @@ fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
     (dir, serde_json::to_value(plan).unwrap(), take, take_bytes)
 }
 
-fn picks() -> impl Strategy<Value = Vec<(u32, u8)>> {
+pub fn picks() -> impl Strategy<Value = Vec<(u32, u8)>> {
     proptest::collection::vec((any::<u32>(), any::<u8>()), 0..5)
 }
 
@@ -342,6 +342,13 @@ fn damaged_session_files_open_or_fail_cleanly() {
     });
 }
 
+/// The smallest amp file of each kind of network. Our own, with made-up weights.
+const AMP_FILES: &[&str] = &[
+    r#"{"version":"0.5.4","architecture":"Linear","config":{"receptive_field":2,"bias":true},"weights":[0.5,0.25,0.0],"sample_rate":48000,"metadata":{"loudness":-18.0}}"#,
+    r#"{"version":"0.5.4","architecture":"LSTM","config":{"input_size":1,"hidden_size":1,"num_layers":1},"weights":[0.9,0.1,0.2,0.0,1.5,0.0,0.3,0.1,0.0,0.1,0.0,0.0,0.0,0.0,0.8,0.0],"sample_rate":44100}"#,
+    r#"{"version":"0.5.4","architecture":"WaveNet","config":{"layers":[{"input_size":1,"condition_size":1,"channels":1,"head_size":1,"kernel_size":2,"dilations":[1,2],"activation":"Tanh","gated":false,"head_bias":false}],"head":null,"head_scale":0.5},"weights":[0.5,0.4,0.3,0.1,0.6,0.7,0.0,0.4,0.3,0.1,0.6,0.7,0.0,0.9,0.5],"sample_rate":48000}"#,
+];
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
 
@@ -373,6 +380,30 @@ proptest! {
         prop_assert!(!matches!(loaded, Err(EngineError::Internal(..))), "{loaded:?}");
         if loaded.is_ok() {
             prop_assert!(renders_finite(&e, &before));
+        }
+    }
+
+    /// Amp files are shared online, so what one says of its own size is not to be trusted.
+    #[test]
+    fn damaged_amp_files_load_or_fail_cleanly(good in proptest::sample::select(AMP_FILES), picks in picks(), keep in 960u16..1400) {
+        let dir = scratch("nam");
+        let path = dir.path().join("damaged.nam");
+        std::fs::write(&path, damaged(&serde_json::from_str(good).unwrap(), &picks, keep)).unwrap();
+        let mut e = demo_engine();
+        e.execute("mix.insert", &json!({"track": "Bass", "slot": 0, "plugin": "captured_amp"})).unwrap();
+        let session = serde_json::to_value(e.session()).unwrap();
+        let loaded = e.execute("mix.load_plugin_preset", &json!({"track": "Bass", "slot": 0, "path": path}));
+        prop_assert!(!matches!(loaded, Err(EngineError::Internal(..))), "{loaded:?}");
+        prop_assert!(loaded.is_ok() || !picks.is_empty() || keep < 1000, "the whole file is refused: {loaded:?}");
+        if loaded.is_ok() {
+            prop_assert!(renders_finite_for(&e, &clip_ids(&e), 24_000), "{loaded:?}");
+            // The mix silences a plugin that fails, so the amp's own track is asked too, where it has sound.
+            let bass = e.session().track_by_name("Bass").unwrap();
+            let start = bass.clips().first().unwrap().start;
+            let alone = soundcraft_mix::render_track_pre_fader(e.session(), bass.id, soundcraft_time::Range::new(start, start + 24_000));
+            prop_assert!(alone.failed.is_empty(), "the amp dropped out: {loaded:?}");
+        } else {
+            prop_assert!(serde_json::to_value(e.session()).unwrap() == session, "refused, but the session changed");
         }
     }
 
