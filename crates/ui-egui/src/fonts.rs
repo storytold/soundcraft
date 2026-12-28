@@ -356,6 +356,15 @@ pub fn install(ctx: &egui::Context, system_fonts: bool) {
     craft_ui::fonts::load(ctx, fonts);
 }
 
+/// Adds real Han glyphs to an initialized headless fixture without depending on system fonts.
+#[cfg(test)]
+pub(crate) fn add_bundled_han_for_test(ctx: &egui::Context) {
+    let families = ctx.fonts(|fonts| {
+        fonts.definitions().families.keys().cloned().map(|family| egui::InsertFontFamily { family, priority: egui::FontPriority::Lowest }).collect()
+    });
+    ctx.add_font(egui::FontInsert::new("test-bundled-han", FontData::from_static(BUNDLED_HAN), families));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,7 +412,8 @@ mod tests {
         // Status/menu text, transport/meter symbols, file/audio/search icons, music symbols and
         // platform key hints used by the UI. Close/delete controls paint a cross in `icons.rs`
         // instead of typesetting U+2715, which no bundled face covers in every family.
-        let glyphs = ["›", "v", "♩", "𝄞", "⌘", "📁", "🔊", "🔍", "⬆", "−", "∞"];
+        // Czech diacritics and quotation marks must work without system fonts too.
+        let glyphs = ["áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ„“…", "›", "v", "♩", "𝄞", "⌘", "📁", "🔊", "🔍", "⬆", "−", "∞"];
         for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("bold".into())] {
             let font = egui::FontId::new(13.0, family.clone());
             for glyph in glyphs {
