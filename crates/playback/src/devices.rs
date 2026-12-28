@@ -112,13 +112,14 @@ fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Optio
 /// Every audio system on this machine with its devices. Enumerating can take a moment (some
 /// systems probe each device): call it when the settings window opens, not every frame.
 ///
-/// `in_use` is the audio system the open output or input runs on, if any. ASIO cannot list its
+/// `in_use` are the audio systems the open output and input run on (the systems the devices were
+/// opened on, not the ones chosen since), none when nothing is open. ASIO cannot list its
 /// drivers while this process holds one: cpal loads each driver in turn to read what it offers,
 /// ASIO allows one loaded driver per process, and cpal ends the list at the first other driver.
 /// So while ASIO is in use, its list is what is known of its drivers (the last list taken while
 /// none was open, and the open one as it was opened), brought up to date with what can still be
 /// listed, and completed by name with the other installed drivers (see [`remember`]).
-pub fn audio_systems(in_use: Option<&str>) -> Vec<AudioSystem> {
+pub fn audio_systems(in_use: &[&str]) -> Vec<AudioSystem> {
     let default_id = cpal::default_host().id();
     cpal::available_hosts()
         .into_iter()
@@ -127,7 +128,7 @@ pub fn audio_systems(in_use: Option<&str>) -> Vec<AudioSystem> {
             let (outputs, inputs) = list(&host);
             let name = id.name();
             let (outputs, inputs) = if lists_only_when_idle(name) {
-                let held = in_use.is_some_and(|u| u.eq_ignore_ascii_case(name));
+                let held = in_use.iter().any(|u| u.eq_ignore_ascii_case(name));
                 let installed = if held { installed(name) } else { None };
                 remember(name, outputs, inputs, held, installed.as_deref())
             } else {
@@ -201,20 +202,37 @@ fn remember(
 /// the device offers, so that the settings window shows it while it is open. cpal read that when
 /// it found the device; this loads no driver, so opening costs nothing more (the other drivers are
 /// not listed before opening: each would be loaded in turn on the launch path).
-pub(crate) fn keep_opened(device: &cpal::Device) {
+///
+/// `output` is the direction the device was opened for, and `from_default` whether it came from
+/// the default lookup (no device chosen, or the chosen one not found; see [`device`]): then it is
+/// the default of that direction, whichever driver a listing would have taken for it.
+pub(crate) fn keep_opened(device: &cpal::Device, output: bool, from_default: bool) {
     let Some(name) = device.id().ok().map(|id| id.host().name()).filter(|name| lists_only_when_idle(name)) else {
         return;
     };
     let outputs = describe(device, None, true).into_iter().collect();
     let inputs = describe(device, None, false).into_iter().collect();
-    remember_opened(name, outputs, inputs);
+    remember_opened(name, outputs, inputs, from_default.then_some(output));
+}
+
+/// The audio system (cpal host name) `device` runs on.
+pub(crate) fn system_of(device: &cpal::Device) -> Option<String> {
+    device.id().ok().map(|id| id.host().name().to_string())
 }
 
 /// [`remember`] what an opened device offers (`outputs`, `inputs`: the device, described without
 /// knowing the default). Whether it is the default is kept from what is known of it: the default
 /// a listing found stays the default (an installed driver that cannot be loaded is not listed,
 /// and is not the one the default opens). A device nothing is known of is not marked.
-fn remember_opened(system: &str, mut outputs: Vec<DeviceInfo>, mut inputs: Vec<DeviceInfo>) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+///
+/// `default_of`: the direction (`true`: output) in which the device came from the default lookup,
+/// if it did. It is then the default of that direction, and no other kept device is.
+fn remember_opened(
+    system: &str,
+    mut outputs: Vec<DeviceInfo>,
+    mut inputs: Vec<DeviceInfo>,
+    default_of: Option<bool>,
+) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
     {
         let listed = LISTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, kept_out, kept_in)) = listed.iter().find(|(s, ..)| s == system) {
@@ -225,14 +243,28 @@ fn remember_opened(system: &str, mut outputs: Vec<DeviceInfo>, mut inputs: Vec<D
             }
         }
     }
+    if let Some(output) = default_of {
+        // `remembered` clears the mark on the kept devices this list does not describe.
+        for d in if output { &mut outputs } else { &mut inputs } {
+            d.is_default = true;
+        }
+    }
     remember(system, outputs, inputs, true, None)
 }
 
 /// The devices `kept` from a whole list, brought up to date with a list `now` that may have ended
 /// early: in the kept order, each as `now` describes it if it is there, then what only `now` has.
-/// A device that is in neither is not there.
+/// A device that is in neither is not there. When `now` marks a default, no kept device that `now`
+/// does not describe stays marked: the default is the one `now` found.
 fn remembered(kept: &[DeviceInfo], now: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
-    let mut out: Vec<DeviceInfo> = kept.iter().map(|k| now.iter().find(|n| n.name == k.name).unwrap_or(k).clone()).collect();
+    let now_has_default = now.iter().any(|n| n.is_default);
+    let mut out: Vec<DeviceInfo> = kept
+        .iter()
+        .map(|k| match now.iter().find(|n| n.name == k.name) {
+            Some(n) => n.clone(),
+            None => DeviceInfo { is_default: k.is_default && !now_has_default, ..k.clone() },
+        })
+        .collect();
     out.extend(now.into_iter().filter(|n| !kept.iter().any(|k| k.name == n.name)));
     out
 }
@@ -312,17 +344,18 @@ pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
         })
 }
 
-/// The named output (or input) device of `host`, else its default device.
-pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
+/// The named output (or input) device of `host`, else its default device; with whether it is the
+/// default lookup's (no name was given, or no device has the name given).
+pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<(cpal::Device, bool)> {
     if let Some(want) = name {
         let found = if output { host.output_devices().ok() } else { host.input_devices().ok() }
             .and_then(|mut ds| ds.find(|d| device_name(d).as_deref() == Some(want)));
-        if found.is_some() {
-            return found;
+        if let Some(found) = found {
+            return Some((found, false));
         }
         log::warn!("audio device `{want}` is not available; using the default");
     }
-    if output { host.default_output_device() } else { host.default_input_device() }
+    (if output { host.default_output_device() } else { host.default_input_device() }).map(|d| (d, true))
 }
 
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
@@ -546,7 +579,9 @@ mod tests {
         assert_eq!(host(&cfg).id(), cpal::default_host().id());
         // No device with this name exists: the default (or none, on a machine without audio).
         let h = cpal::default_host();
-        let fallback = device(&h, Some("No Such Device 1234"), true).as_ref().and_then(device_name);
+        let found = device(&h, Some("No Such Device 1234"), true);
+        assert!(found.as_ref().is_none_or(|(_, from_default)| *from_default), "a device that is not there is the default lookup's");
+        let fallback = found.as_ref().map(|(d, _)| d).and_then(device_name);
         assert_eq!(fallback, h.default_output_device().as_ref().and_then(device_name));
     }
 
@@ -570,6 +605,11 @@ mod tests {
 
     fn expect(l: &[(&str, u16, bool)]) -> Vec<(String, u16, bool)> {
         l.iter().map(|(n, c, o)| ((*n).to_string(), *c, *o)).collect()
+    }
+
+    /// The names of the devices of a list that are marked as the default.
+    fn defaults(l: &[DeviceInfo]) -> Vec<&str> {
+        l.iter().filter(|d| d.is_default).map(|d| d.name.as_str()).collect()
     }
 
     #[test]
@@ -641,22 +681,67 @@ mod tests {
         let mut b = listed("B", 8);
         b.is_default = true;
         remember(system, vec![b.clone()], vec![b], false, None);
-        remember_opened(system, vec![listed("B", 10)], vec![listed("B", 10)]);
+        remember_opened(system, vec![listed("B", 10)], vec![listed("B", 10)], None);
         let (out, ins) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
         assert_eq!(shown(&out), expect(&[("A", 0, true), ("B", 10, false)]));
         for l in [&out, &ins] {
-            assert_eq!(l.iter().filter(|d| d.is_default).map(|d| d.name.as_str()).collect::<Vec<_>>(), ["B"]);
+            assert_eq!(defaults(l), ["B"]);
         }
         // Nothing known of it: not marked, and the first installed one is taken for the default.
         let system = "test: opened without anything known";
-        remember_opened(system, vec![listed("B", 10)], Vec::new());
+        remember_opened(system, vec![listed("B", 10)], Vec::new(), None);
         let (out, _) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
-        assert_eq!(out.iter().filter(|d| d.is_default).map(|d| d.name.as_str()).collect::<Vec<_>>(), ["A"]);
+        assert_eq!(defaults(&out), ["A"]);
+        // The kept list never holds two defaults: B was marked while A could not load; once A is
+        // connected, opened and listed as the default, B is not the default any more.
+        let system = "test: one default after a listing";
+        let mut b = listed("B", 8);
+        b.is_default = true;
+        remember(system, vec![b.clone()], vec![b], false, None);
+        // A is connected and opened; the listing while it is open finds it, as the first driver.
+        remember_opened(system, vec![listed("A", 2)], vec![listed("A", 2)], None);
+        let (out, ins) = remember(system, vec![listed("A", 2)], vec![listed("A", 2)], true, Some(&installed));
+        for l in [&out, &ins] {
+            assert_eq!(defaults(l), ["A"]);
+        }
+        // And what is kept holds the one default too.
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, None);
+        assert_eq!(defaults(&out), ["A"]);
+        // A listing that marks no default leaves the mark of the kept devices it does not describe.
+        let (out, _) = remember(system, vec![listed("C", 2)], Vec::new(), true, None);
+        assert_eq!(shown(&out), expect(&[("B", 8, false), ("A", 2, false), ("C", 2, false)]));
+        assert_eq!(defaults(&out), ["A"]);
+    }
+
+    /// The default lookup opened the second installed driver (the first cannot load) and nothing
+    /// was listed before: it is the default of its direction, not the first installed driver.
+    #[test]
+    fn the_driver_the_default_opened_is_the_default_when_nothing_was_listed() {
+        let system = "test: default opened, nothing listed";
+        let installed = ["A", "B", "C"].map(String::from);
+        remember_opened(system, vec![listed("B", 10)], vec![listed("B", 10)], Some(true));
+        let (out, ins) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(shown(&out), expect(&[("A", 0, true), ("B", 10, false), ("C", 0, true)]));
+        assert_eq!(defaults(&out), ["B"]);
+        // The input direction was not opened: nothing says what its default is.
+        assert_eq!(defaults(&ins), ["A"]);
+        // A driver opened by name does not take the mark from the default a listing found.
+        let system = "test: named driver opened";
+        let mut a = listed("A", 2);
+        a.is_default = true;
+        remember(system, vec![a, listed("B", 8)], Vec::new(), false, None);
+        remember_opened(system, vec![listed("B", 10)], Vec::new(), None);
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(defaults(&out), ["A"]);
+        // When the default lookup opens B, A stops being the default.
+        remember_opened(system, vec![listed("B", 10)], Vec::new(), Some(true));
+        let (out, _) = remember(system, Vec::new(), Vec::new(), true, Some(&installed));
+        assert_eq!(defaults(&out), ["B"]);
     }
 
     #[test]
     fn enumeration_does_not_fail() {
-        let systems = audio_systems(None);
+        let systems = audio_systems(&[]);
         // Every listed system has a name; on a machine without audio the lists are just empty.
         assert!(systems.iter().all(|s| !s.name.is_empty()));
         assert!(systems.iter().filter(|s| s.is_default).count() <= 1);

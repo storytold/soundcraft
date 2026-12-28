@@ -180,6 +180,8 @@ pub struct Player {
     #[cfg(target_arch = "wasm32")]
     _stream: Option<cpal::Stream>,
     pub device_name: String,
+    /// The audio system (cpal host name) the device was opened on (`None` for the silent clock).
+    pub audio_system: Option<String>,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
@@ -259,6 +261,7 @@ impl Player {
         };
         match open_device(want, want_ch, cfg) {
             Ok((device, config, format, name, buffer_range)) => {
+                let audio_system = devices::system_of(&device);
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
@@ -305,6 +308,7 @@ impl Player {
                             side: new_side(grx),
                             _stream: Some(stream),
                             device_name: name,
+                            audio_system,
                             device_rate: rate,
                             device_channels: config.channels,
                             device_buffer: buffer,
@@ -384,6 +388,7 @@ impl Player {
             side,
             _stream: None,
             device_name: "No audio device (silent)".into(),
+            audio_system: None,
             device_rate: rate,
             device_channels: 0,
             device_buffer: None,
@@ -409,6 +414,7 @@ impl Player {
             side,
             _stream: None,
             device_name: "No audio device".into(),
+            audio_system: None,
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
             device_buffer: None,
