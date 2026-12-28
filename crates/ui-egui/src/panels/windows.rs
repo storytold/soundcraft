@@ -731,9 +731,12 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui.weak("No audio engine, so MIDI devices are not opened.");
         return;
     };
+    // A system that does not answer keeps the ports it last listed: they and their switches stay, under the message.
     if let Some(e) = m.error() {
         ui.colored_label(ui.visuals().warn_fg_color, e);
-        return;
+        if m.ports().is_empty() {
+            return;
+        }
     }
     let ports = m.ports().to_vec();
     if ports.is_empty() {
