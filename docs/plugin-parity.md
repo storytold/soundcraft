@@ -60,7 +60,7 @@ User report #152: a saved instrument level does not reach the bounce.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-27 | minor | Windows: offline renders hand VST3 plugins the messages they post to their own windows, and wait for hosted instruments while files are still being read (20 s at most), so EZdrummer 3 is no longer silent or short of sounds in a bounce |
+| 2026-12-27 | minor | Windows: offline renders hand VST3 plugins the messages they post to their own windows, and wait for hosted instruments until no file was read for 1 s (20 s at most), so EZdrummer 3 is no longer silent or short of sounds in a bounce |
 | 2026-12-23 | trivial | Playback and offline renders follow an Audio Unit's latency when a setting changes it (#3301) |
 | 2026-12-25 | trivial | AudioSuite gives built-in plugins the song's tempo and meter at the clip's start, so Auto Pan renders there what it plays as an insert |
 | 2026-12-23 | trivial | IR Reverb: Previous and Next Response go through a folder of impulse responses (`mix.impulse_list`, `mix.impulse_step`); one that was only tried leaves the session. Another response while the track plays no longer lets the dry track through at a high Mix (#2647) |

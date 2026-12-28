@@ -5105,12 +5105,14 @@ struct Reloading {
 
 /// Plays 1.0 while a note is held. A note makes it report another latency at the next `idle`, `changes`
 /// times at most, which it delays by once prepared again. That also makes it load its sounds
-/// anew, for `loads` of real time: it reads a file each `idle` and swallows notes until then.
+/// anew, for `loads` of real time: it swallows notes until then, and reads a file each `idle` for the
+/// first `reads` of it.
 struct Reloads {
     inner: Box<dyn Plugin>,
     seen: Arc<Reloading>,
     changes: usize,
     loads: std::time::Duration,
+    reads: std::time::Duration,
     prepared: Option<std::time::Instant>,
     reported: usize,
     /// A note came, so there is another latency to report.
@@ -5132,6 +5134,7 @@ impl Reloads {
             seen: Arc::default(),
             changes,
             loads,
+            reads: loads,
             prepared: None,
             reported: 0,
             found: false,
@@ -5196,7 +5199,7 @@ impl Plugin for Reloads {
     fn idle(&mut self) {
         self.seen.ran.store(true, std::sync::atomic::Ordering::Relaxed);
         let loading = self.loading();
-        if loading {
+        if self.prepared.is_some_and(|t| t.elapsed() < self.reads) {
             use std::io::Read as _;
             let file = std::env::current_exe().and_then(std::fs::File::open);
             file.and_then(|mut f| f.read(&mut [0u8; 4096])).expect("a file to read");
@@ -5281,6 +5284,22 @@ fn a_latency_that_never_settles_does_not_wait_the_longest_time_again_and_again()
     let again = seen.prepares.load(std::sync::atomic::Ordering::Relaxed);
     assert!(again > 1, "it started over {again} times");
     assert!(started.elapsed() < limit * 2, "it waited {:?} with a limit of {limit:?}, over {again} new starts", started.elapsed());
+}
+
+/// One that stops reading files for a while before it has loaded, as on a busy machine, is waited for
+/// all the same.
+#[test]
+fn a_render_waits_for_an_instrument_that_pauses_while_it_loads() {
+    // It pauses for longer than a render waits for one that reads no file.
+    let loads = Reloads::LOADS + Reloads::LOADS / 2;
+    let mut plugin = Reloads::new(0, loads);
+    plugin.reads = loads / 6;
+    let (s, mut r, _) = render_of(plugin);
+    let mut out = Vec::new();
+    while let Some((chunk, k)) = r.next_block(&s) {
+        out.extend_from_slice(&chunk[0][..k]);
+    }
+    assert_eq!(out.iter().position(|x| x.abs() > 0.1), Some(100), "where the note starts");
 }
 
 /// Runs `f` where the instrument of [`session_that_reloads`] is what `make` gives, and tells what the

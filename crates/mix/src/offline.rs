@@ -114,6 +114,10 @@ const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
 /// milliseconds after its first block.
 const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long it waits instead without another read once the process has read a file: loading pauses for
+/// longer than [`INSTRUMENT_SETTLE`] on a busy machine, and a render that starts then lacks sounds.
+const INSTRUMENT_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The longest a render waits for its hosted instruments, all its waits together: they are longer while
 /// files are still being read. EZdrummer reads 1.8 GB for a kit, 4.4 s from a fast SSD. A plugin that
 /// never stops reading costs every render this long.
@@ -200,7 +204,7 @@ impl RangeRender {
             total: len,
             latency: 0,
             starting: None,
-            wait: Wait::new(INSTRUMENT_SETTLE, INSTRUMENT_WAIT_LIMIT),
+            wait: Wait::new(INSTRUMENT_SETTLE, INSTRUMENT_QUIET, INSTRUMENT_WAIT_LIMIT),
         }
     }
 
@@ -219,7 +223,7 @@ impl RangeRender {
     /// Another longest wait than [`INSTRUMENT_WAIT_LIMIT`], so a test needn't take as long.
     #[cfg(test)]
     pub(crate) fn set_wait_limit(&mut self, limit: std::time::Duration) {
-        self.wait = Wait::new(INSTRUMENT_SETTLE, limit);
+        self.wait = Wait::new(INSTRUMENT_SETTLE, INSTRUMENT_QUIET, limit);
     }
 
     /// How late what `track` played before its fader in the last block still is in the render.
@@ -262,7 +266,9 @@ impl RangeRender {
                 // The plugins of a track that plays its frozen audio get none of this.
                 self.eng.pick_frozen(s, super::any_solo(s), self.start);
                 let changed = self.eng.idle_plugins();
-                Starting { instruments: self.eng.start_warm_up(s, self.start, INSTRUMENT_WARM_UP_SECONDS), changed, before: 0 }
+                let instruments = self.eng.start_warm_up(s, self.start, INSTRUMENT_WARM_UP_SECONDS);
+                self.wait.watch_files();
+                Starting { instruments, changed, before: 0 }
             }
         };
         if let Some(w) = &mut now.instruments {

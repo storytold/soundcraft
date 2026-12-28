@@ -176,15 +176,13 @@ pub(crate) struct WarmUp {
     rounds: usize,
     /// When this wait began.
     round: std::time::Instant,
-    /// How often the process had read from files, and when that last went up since the warm-up began.
-    reads: Option<u64>,
-    read: Option<std::time::Instant>,
 }
 
 /// How long the warm-ups of one render may wait for hosted instruments, see [`MixEngine::continue_warm_up`].
 pub(crate) struct Wait {
-    /// How long each wait is at least.
+    /// How long each wait is at least, and how long once the process has read a file.
     settle: std::time::Duration,
+    quiet: std::time::Duration,
     /// Whether to wait longer while files are being read.
     pub(crate) for_files: bool,
     /// How long all of them may take together, and how long those that are over took, without the
@@ -193,11 +191,31 @@ pub(crate) struct Wait {
     waited: std::time::Duration,
     /// Whether the log says that the limit was reached.
     warned: bool,
+    /// How often the process had read from files, and when that was last seen to go up.
+    reads: Option<u64>,
+    read: Option<std::time::Instant>,
 }
 
 impl Wait {
-    pub(crate) fn new(settle: std::time::Duration, limit: std::time::Duration) -> Self {
-        Wait { settle, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false }
+    pub(crate) fn new(settle: std::time::Duration, quiet: std::time::Duration, limit: std::time::Duration) -> Self {
+        Wait { settle, quiet, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false, reads: None, read: None }
+    }
+
+    /// Files read from now on count.
+    pub(crate) fn watch_files(&mut self) {
+        self.reads = soundcraft_vst3_host::reads_of_process();
+    }
+
+    /// Whether a wait that began at `round` goes on.
+    fn goes_on(&mut self, round: std::time::Instant) -> bool {
+        let reads = soundcraft_vst3_host::reads_of_process();
+        if reads != self.reads {
+            (self.reads, self.read) = (reads, Some(std::time::Instant::now()));
+        }
+        match self.read.filter(|_| self.for_files) {
+            Some(read) => read.max(round).elapsed() < self.quiet,
+            None => round.elapsed() < self.settle,
+        }
     }
 }
 
@@ -822,7 +840,6 @@ impl MixEngine {
         if warmed.is_empty() {
             return None;
         }
-        let now = std::time::Instant::now();
         Some(WarmUp {
             pos,
             frames,
@@ -830,18 +847,16 @@ impl MixEngine {
             warmed,
             restarted: Vec::new(),
             rounds: 0,
-            round: now,
-            reads: soundcraft_vst3_host::reads_of_process(),
-            read: None,
+            round: std::time::Instant::now(),
         })
     }
 
     /// Waits a moment for the instruments of `w` and gives them main-thread time, where some load their
     /// sounds. `None` while that goes on, so a window can draw in between: call it again. The wait is over
-    /// after `wait.settle`, but not before that long has passed without the process reading a file, and
-    /// always once the waits of the render took `wait.limit` together. No plugin says when it has loaded,
-    /// and EZdrummer reads its kit for seconds; what is still missing at the first block is missing from
-    /// the render.
+    /// after `wait.settle`, or once the process has read a file, after `wait.quiet` without another read;
+    /// and always once the waits of the render took `wait.limit` together. No plugin says when it has
+    /// loaded, and EZdrummer reads its kit for seconds; what is still missing at the first block is missing
+    /// from the render.
     ///
     /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
     /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
@@ -854,13 +869,9 @@ impl MixEngine {
                 w.restarted.push(*id);
             }
         }
-        let reads = soundcraft_vst3_host::reads_of_process();
-        if reads != w.reads {
-            (w.reads, w.read) = (reads, Some(std::time::Instant::now()));
-        }
-        let loading = wait.for_files && w.read.is_some_and(|read| read.elapsed() < wait.settle);
+        let goes_on = wait.goes_on(w.round);
         let waited = w.round.elapsed();
-        if loading || waited < wait.settle {
+        if goes_on {
             if wait.waited.saturating_add(waited) < wait.limit {
                 std::thread::sleep(WARM_UP_STEP);
                 return None;
