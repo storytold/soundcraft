@@ -1626,7 +1626,8 @@ impl AudioState {
     /// filled in one device callback: no input arrives between them.
     pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
         self.fill_session(out, channels, device_frames);
-        self.preview.mix(&self.shared.preview, out, channels);
+        let main = self.mix.main_device_outputs(channels.max(1));
+        self.preview.mix(&self.shared.preview, out, channels, main);
     }
 
     /// The session's part of it: silence while nothing plays or is monitored.
