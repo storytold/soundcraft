@@ -819,7 +819,8 @@ mod tests {
         assert!(add().unwrap_err().contains("there already"));
         assert_eq!(std::fs::read(d.path().join("One.nam")).unwrap(), nam("amp"));
         run("mix.capture_type", json!({"folder": d.path(), "path": d.path().join("One.nam"), "type": "Boost"})).unwrap();
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2, "the file and the list of types");
+        let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 2, "the file and the list of types: {left:?}");
     }
 
     #[test]
