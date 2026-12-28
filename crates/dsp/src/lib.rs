@@ -286,6 +286,9 @@ pub trait Plugin: Send {
     /// of playing on without it.
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
+    /// Drops what the plugin reported so far, so that the values it starts with come after its next
+    /// block, as if none had run: the silent one that starts it isn't playback.
+    fn forget_start(&mut self) {}
     fn reset(&mut self);
     /// Called instead of `reset` before the first block after some that went past the plugin (a
     /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so
@@ -564,6 +567,11 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// Whether a plugin makes sound instead of processing its input (it ignores the input).
 pub fn is_generator(id: &str) -> bool {
     id == "signal_generator"
+}
+
+/// Whether a built-in plugin plays a file that an insert keeps as the plugin's state ([`Plugin::load_state`]).
+pub fn keeps_file(id: &str) -> bool {
+    id == plugins::captured_amp::INFO.id
 }
 
 /// Silence floor used by the dB helpers.

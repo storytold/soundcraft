@@ -29,6 +29,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
+# Compares file names as macOS does, in either Unicode form.
+icu_normalizer = "2"
 
 # Media Folders (`io::managed`) need a file system.
 [target.'cfg(any(unix, windows))'.dependencies]
@@ -45,6 +47,10 @@ winsafe = { version = "0.0.29", features = ["kernel"] }
 # The account SoundCraft runs as decides which kept copies it trusts and which files it may replace.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+# Identify the same removable volume after macOS assigns a different device number.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSURL", "NSString", "NSArray", "NSDictionary", "NSError"] }
 
 [dev-dependencies]
 tempfile = "3"

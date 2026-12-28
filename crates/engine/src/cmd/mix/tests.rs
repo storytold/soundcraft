@@ -4131,3 +4131,62 @@ fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_le
         }
     }
 }
+
+/// Issue 871: a track named in the command, but outside the edit selection, lost only the points
+/// inside the selection. The one left at its end then set the level of the whole track.
+#[test]
+fn automation_clear_applies_the_edit_selection_only_to_its_own_tracks() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Tone"})).unwrap();
+    e.execute("track.new", &json!({"kind": "master"})).unwrap();
+    e.execute("edit.select", &json!({"tracks": ["Tone"], "start": 0, "end": 96_000})).unwrap();
+    let set = |e: &mut Engine| {
+        for track in ["Tone", "Master 1"] {
+            for (at, value) in [(0, -80.0), (24_000, 0.0), (72_000, 0.0), (96_000, -80.0)] {
+                e.execute("automation.set_point", &json!({"track": track, "param": "volume", "at": at, "value": value})).unwrap();
+            }
+        }
+    };
+    let mut clear = |params: serde_json::Value| {
+        set(&mut e);
+        e.execute("automation.clear", &params).unwrap()["removed"].as_u64().unwrap()
+    };
+    assert_eq!(clear(json!({"track": "Master 1"})), 4, "the selection isn't on the master");
+    assert_eq!(clear(json!({"track": "Tone"})), 3, "the selection is on this track, and ends before its last point");
+    assert_eq!(clear(json!({"tracks": ["Tone", "Master 1"]})), 7);
+    assert_eq!(clear(json!({"track": "Master 1", "start": 0, "end": 48_000})), 2, "a range that is given holds on any track");
+    assert_eq!(clear(json!({"track": "Master 1", "end": 48_000})), 2);
+}
+
+/// Issue 1981: an inactive plugin keeps everything it holds, its bypass state too.
+#[test]
+fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Vox"})).unwrap();
+    let t = e.session().tracks[0].id;
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": 1, "plugin": "gain", "params": {"gain": -20.0}})).unwrap();
+    e.execute("mix.insert_bypass", &json!({"track": "Vox", "slot": 1, "value": true})).unwrap();
+    let held = |e: &Engine| e.session().tracks[0].mixer.inserts[1].clone().unwrap();
+    let before = held(&e);
+    let done = e.execute("mix.insert_active", &json!({"track": "Vox", "slot": "b"})).unwrap();
+    assert_eq!(done, json!({"track": t.0, "slot": 1, "active": false}));
+    assert_eq!(held(&e), soundcraft_model::Insert { active: false, ..before.clone() });
+    e.execute("mix.insert_active", &json!({"track": "Vox", "slot": 1, "value": false})).unwrap();
+    assert!(!held(&e).active, "set to what it is, it stays");
+    e.execute("mix.insert_active", &json!({"track": "Vox", "slot": 1})).unwrap();
+    assert_eq!(held(&e), before);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(!held(&e).active);
+    for bad in [json!({"track": "Vox", "slot": 0}), json!({"track": "Vox"}), json!({"track": "Vox", "slot": 1, "value": "no"})] {
+        assert!(e.execute("mix.insert_active", &bad).is_err(), "{bad}");
+    }
+    // Several tracks are refused rather than all but one left out unsaid.
+    e.execute("track.new", &json!({"kind": "audio", "name": "Bass"})).unwrap();
+    for tracks in [json!({"tracks": ["Vox", "Bass"]}), json!({"tracks": "all"}), json!({"track": "Bass", "tracks": ["Vox"]})] {
+        let mut p = tracks.clone();
+        (p["slot"], p["value"]) = (json!(1), json!(true));
+        assert!(e.execute("mix.insert_active", &p).is_err(), "{tracks}");
+    }
+    assert!(!held(&e).active);
+    e.execute("mix.insert_active", &json!({"tracks": ["Vox"], "slot": 1, "value": true})).unwrap();
+}

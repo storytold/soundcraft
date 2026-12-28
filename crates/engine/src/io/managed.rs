@@ -634,9 +634,10 @@ fn load_open(
                 && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm
             {
-                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, soundcraft_mix::Scan { stop, keep })
-                    .map_err(|e| fail(&e))?
-                    .ok_or_else(|| fail(&"cannot stream recording"))?;
+                let audio =
+                    soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, soundcraft_mix::Scan { stop, keep, recorded: None })
+                        .map_err(|e| fail(&e))?
+                        .ok_or_else(|| fail(&"cannot stream recording"))?;
                 return Ok(Loaded { audio, digest, metadata });
             }
             let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };
