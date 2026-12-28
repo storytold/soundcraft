@@ -17,6 +17,13 @@ pub(crate) const CLIP_GAIN_DIALOG_COMMAND: &str = "ui.clip_gain_dialog";
 const CLIP_GAIN_DIALOG_PATH: &str = "Clip > Clip Gain > Adjust Clip Gain...";
 pub(crate) const CLIP_GAIN_DIALOG_LABEL: &str = "Adjust Clip Gain...";
 
+/// Check rows that the macOS menu bar appends to its Window menu: (command, label). Each one flips
+/// its command when clicked. That menu bar is built from the menu tree, which has no such rows; the
+/// in-window menu bar draws its own by hand, below the tree's entries. "Video in Separate Window"
+/// is one of those and is not here yet: it also needs the in-window row's check for whether the
+/// picture can leave the window.
+pub const WINDOW_TOGGLES: &[(&str, &str)] = &[("window.mix_separate", "Mix in Separate Window")];
+
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("app.checkForUpdates", "Check for Updates…", "", None),
@@ -103,6 +110,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.mix_find", "Find Mix Strips", "", None),
+    ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
     ("ui.bounce_dialog", "Bounce Mix…", "", None),
@@ -116,6 +125,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
+    ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
+    ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
@@ -195,6 +206,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
     "track.delete",
+    "track.scroll_to",
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
@@ -707,6 +719,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
         Some("window.edit") => app.ui.window == MainWindow::Edit,
+        Some("window.mix_separate") => app.ui.mix_separate,
         Some("window.track_list") => app.ui.show_tracks_list,
         Some("window.clip_list_view") | Some("window.clip_list") => app.ui.show_clip_list,
         Some("window.narrow_mix") => app.ui.narrow_mix,
@@ -939,6 +952,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if id == "event.meter" {
+        let s = app.engine.session();
+        let tick = s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate);
+        let meter = s.tempo.meter_at_tick(tick);
+        app.ops.time_op = "change meter".into();
+        app.ops.meter_num = meter.numerator;
+        app.ops.meter_den = meter.denominator;
+        app.ui.show_time_ops = true;
+        return;
+    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
@@ -1084,6 +1107,31 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
 }
 
+/// Asks the Edit and Mix windows to bring `track` into view. A window only takes a request it has a row or strip
+/// for: a track it can't show (a hidden one, one in a closed folder, a video track in the Mix) must not replace the
+/// request that window still has waiting.
+fn request_scroll_into_view(app: &mut SoundApp, track: TrackId) {
+    let s = app.engine.session();
+    let (edit, mix) = s.track(track).map_or((false, false), |t| (s.track_shown(t), crate::mix_window::in_mix(s, t)));
+    if edit {
+        app.edit_scroll_into_view = Some(track);
+    }
+    if mix {
+        app.mix_scroll_into_view = Some(track);
+    }
+}
+
+/// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset is in range.
+fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
+    crate::docking::validate(&ns.docking)?;
+    crate::docking::validate_mix(&ns.mix_docking)?;
+    let limit = crate::RECORD_OFFSET_LIMIT;
+    if !(-limit..=limit).contains(&ns.record_offset) {
+        return Err(format!("`record_offset` must be a whole number of samples within ±{limit}"));
+    }
+    Ok(())
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -1152,26 +1200,27 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.mix" => {
             app.ui.window = MainWindow::Mix;
-            app.focus_mix = app.ui.mix_separate;
+            crate::mix_window::bring_forward(app, MainWindow::Mix);
             json!({"window": "mix"})
         }
         "window.mix_separate" => {
             let v = toggle(&mut app.ui.mix_separate);
-            app.focus_mix = app.ui.mix_separate;
+            crate::mix_window::bring_forward(app, MainWindow::Mix);
             v
         }
         "window.edit" => {
             app.ui.window = MainWindow::Edit;
+            crate::mix_window::bring_forward(app, MainWindow::Edit);
             json!({"window": "edit"})
         }
         "window.toggle_mix_edit" => {
-            if app.ui.mix_separate {
-                // Both are on screen: bring the Mix window forward instead.
-                app.focus_mix = true;
-            } else {
-                app.ui.window = if app.ui.window == MainWindow::Edit { MainWindow::Mix } else { MainWindow::Edit };
+            let other = if crate::mix_window::in_front(app) { MainWindow::Edit } else { MainWindow::Mix };
+            // With both on screen the main window keeps Edit, and the other one comes forward instead.
+            if !app.ui.mix_separate {
+                app.ui.window = other;
             }
-            json!({"window": app.ui.window})
+            crate::mix_window::bring_forward(app, other);
+            json!({"window": other})
         }
         "window.transport" => toggle(&mut app.ui.show_transport),
         "window.big_counter" => toggle(&mut app.ui.show_big_counter),
@@ -1374,10 +1423,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             {
                 return Some(Err(e.to_string()));
             }
-            app.edit_scroll_into_view = Some(track);
-            app.mix_scroll_into_view = Some(track);
+            request_scroll_into_view(app, track);
             json!({"track": track.0})
         }
+        "view.mix_find" | "view.mix_spill" => return Some(crate::mix_window::find_command(app, id, p)),
         "ui.new_tracks_dialog" => {
             return Some(Err("ui.new_tracks_dialog opens a dialog from the menu only; call track.new with parameters".into()));
         }
@@ -1403,6 +1452,19 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
+        }
+        "ui.midi_output_compensation" => return Some(app.midi_output_compensation_command(p)),
+        "ui.insert_slots" => {
+            let layout = match p.get("layout") {
+                None => return Some(Ok(json!({"layout": app.ui.insert_slots.id()}))),
+                Some(Value::String(layout)) => layout.as_str(),
+                Some(other) => return Some(Err(format!("insert slots layout must be the string \"sections\" or \"list\", not {other}"))),
+            };
+            let Some(layout) = crate::mix_window::InsertLayout::parse(layout) else {
+                return Some(Err(format!("unknown insert slots layout `{layout}` (sections or list)")));
+            };
+            app.ui.insert_slots = layout;
+            json!({"layout": layout.id()})
         }
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {
@@ -1434,9 +1496,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 }
                 match serde_json::from_value::<crate::UiState>(cur) {
                     Ok(mut ns) => {
-                        if let Err(error) = crate::docking::validate(&ns.docking)
-                            .and_then(|()| crate::docking::validate_mix(&ns.mix_docking))
-                            .and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
+                        if let Err(error) =
+                            validate_ui(&ns).and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
                         {
                             return Some(Err(error));
                         }
@@ -1516,6 +1577,23 @@ mod tests {
             assert!(says_not_available_yet(path, None), "{path}: hovering says it isn't available yet");
         }
         assert!(![SIP, XOR, LATCH].iter().any(|p| says_not_available_yet(p, None)));
+    }
+
+    /// The Window menu's extra check rows can be clicked, and their tick follows what a click did:
+    /// the macOS menu bar shows them from this state alone.
+    #[test]
+    fn window_toggle_rows_are_enabled_and_their_tick_follows_a_click() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(WINDOW_TOGGLES.iter().any(|(command, _)| *command == "window.mix_separate"));
+        for (command, label) in WINDOW_TOGGLES {
+            assert!(UI_COMMANDS.iter().any(|(id, name, ..)| id == command && name == label), "{command}: a UI command of that name");
+            let before = item_state(&app, "", Some(command));
+            assert!(before.0, "{command}: enabled");
+            app.run(command, json!({})).unwrap();
+            assert_eq!(item_state(&app, "", Some(command)), (true, !before.1), "{command}: a click flips the tick");
+            app.run(command, json!({})).unwrap();
+            assert_eq!(item_state(&app, "", Some(command)), before, "{command}: and a second click flips it back");
+        }
     }
 
     /// Preferences menu entries follow transport safety and the modal window locks every menu.

@@ -3,9 +3,9 @@ use super::clips::{
     ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence, trim_lane_preview,
 };
 use super::drag::move_lane_preview;
-use super::header::{header_column, track_header};
+use super::header::{header_column, insert_list_columns, track_header};
 use super::input::{lane_interaction, snap};
-use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
+use super::layout::{Column, LANE_H, STRIP_W, is_insert_column, lane_rect, sample_at, x_of};
 use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
     Align2, AutoParam, Clip, Gesture, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Tool, Track, TrackHeight, TrackId, TrackKind, Ui,
@@ -342,7 +342,18 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let head = Rect::from_min_max(row.min, pos2(row.min.x + head_w, row.max.y));
     let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
     let mut x = head.max.x;
+    let list = app.ui.insert_slots == crate::mix_window::InsertLayout::List;
+    let mut inserts = cols.iter().filter(|c| list && is_insert_column(c.0)).count();
     for &(col, _, _, w) in cols {
+        if list && is_insert_column(col) {
+            // One list over all the insert columns, drawn with the first.
+            if inserts > 0 {
+                insert_list_columns(app, ui, track, inserts, Rect::from_min_size(pos2(x, row.min.y), vec2(w * inserts as f32, row.height())));
+            }
+            inserts = 0;
+            x += w;
+            continue;
+        }
         header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())), head_bg);
         x += w;
     }
@@ -444,12 +455,12 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     if s.edit.grid_lines {
         grid.draw(&painter, lane);
     }
-    if let Some(p) = &auto_view {
-        draw_automation(&painter, &s, track, p, tl, lane);
-    }
-    if track.kind == TrackKind::Master || track.kind == TrackKind::Aux || track.kind == TrackKind::Vca {
-        let p = auto_view.clone().unwrap_or(AutoParam::Volume);
-        draw_automation(&painter, &s, track, &p, tl, lane);
+    if let Some(p) = super::automation::shown_automation(track) {
+        let stroke = match &app.gesture {
+            Some(crate::Gesture::Pencil { track: id, points }) if *id == track.id => Some(points.as_slice()),
+            _ => None,
+        };
+        draw_automation(&painter, &s, track, &p, tl, lane, stroke);
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
     if let Some(span) = selection_span(app, &s, track, tl, lane) {
@@ -803,7 +814,12 @@ fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
 /// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
-    let tid = id.0;
+    let selected = app.engine.session().edit.selected_tracks.clone();
+    track_context_menu_among(app, ui, id, opener, &selected);
+}
+
+/// [`track_context_menu`] acting on the tracks `selected` when it is opened on one of them.
+pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id, selected: &[TrackId]) {
     let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
         ("Duplicate...", "track.duplicate"),
@@ -817,10 +833,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
         ("Move to New Folder...", "track.move_to_new_folder"),
         ("Group...", "track.group"),
     ];
-    let selection: Vec<u64> = {
-        let selected = &app.engine.session().edit.selected_tracks;
-        if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
-    };
+    let selection: Vec<u64> = if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![id.0] };
     for (label, cmd) in items {
         let label = if cmd == "track.make_inactive" {
             crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))
@@ -852,7 +865,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
         }
         // After the single-track Rename, which stays the first item a keyboard-opened menu focuses.
         if cmd == "ui.rename_track" {
-            crate::batch_rename::context_menu(app, ui, id, opener);
+            crate::batch_rename::context_menu(app, ui, id, opener, selected);
         }
     }
     let folders: Vec<(u64, String)> = app

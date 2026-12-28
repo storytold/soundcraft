@@ -10,11 +10,11 @@ use std::collections::HashMap;
 const CMD: &str = "mix.headphone_mix";
 
 /// Gives each track a pre-fader send to an output path other than the main one, starting at the level, pan and mute the
-/// track has in the main mix at the playhead (where it plays only on other outputs, as it is there, and where it plays
-/// nowhere, at its own fader and mute). From then on the main faders leave that output alone. A track that already
-/// sends there keeps its send, which only becomes pre-fader, unless `reset` asks for the main mix's levels again. A
-/// track that can't get a send is named in `left_out` with the reason, and the others still get theirs. A
-/// solo is only for the moment, so it mutes no send.
+/// track has in the main mix at the playhead (where it plays only on other outputs, as on the loudest of them, and
+/// where it plays nowhere, at its own fader and mute). From then on the main faders leave that output alone. A track
+/// that already sends there keeps its send, which only becomes pre-fader, unless `reset` asks for the main mix's levels
+/// again. A track that can't get a send is named in `left_out` with the reason, and the others still get theirs. A solo
+/// is only for the moment, so it mutes no send.
 pub(super) fn headphone_mix(e: &mut Engine, p: &Value) -> Result<Value> {
     let output = str_param(p, "output").ok_or_else(|| bad(CMD, "`output` required: the name of an output path in I/O Setup"))?;
     let reset = flag_param(p, CMD, "reset")?;
@@ -134,7 +134,12 @@ fn refusal(s: &Session, t: &Track, chosen: &[&Track], target: &Route) -> Option<
         let gets_one = || chosen.iter().any(|c| c.id == o.id) && o.mixer.sends.iter().any(Option::is_none) && heard_through(o).is_none();
         has_sound(o) && !o.inactive && (send_to(o, target).is_some() || gets_one())
     };
-    feeders(s, t).into_iter().find(|o| o.id != t.id && sends_there(o)).map(|o| format!("it carries {}, which has a send of its own", o.name))
+    // The innermost ones first: a submix inside this one can give way to a track of its own, and isn't the one to name.
+    let gives_way = |o: &Track| send_to(o, target).is_none() && feeders(s, o).into_iter().any(|x| x.id != o.id && sends_there(x));
+    let carried = feeders(s, t);
+    let mut there = carried.into_iter().rev().filter(|o| o.id != t.id && sends_there(o)).peekable();
+    let innermost = there.peek().copied();
+    there.find(|o| !gives_way(o)).or(innermost).map(|o| format!("it carries {}, which has a send of its own", o.name))
 }
 
 /// The tracks that play into `t`, straight or through other aux and folder tracks.
@@ -180,43 +185,42 @@ fn submixes<'a>(s: &'a Session, t: &Track) -> Vec<&'a Track> {
     found
 }
 
-/// Where a way out of a track ends, the one heard most last: a way that ends in the main mix is the one that sets the
-/// level, and only where none does, one that ends on another output path.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Ends {
-    Nowhere,
-    Elsewhere,
-    Main,
-}
-
-/// Where a track's `output` ends, `None` for a bus, which goes on to the tracks that read it. A route that names the
-/// main output path is the main mix, as in the mixer.
-fn ends_at(s: &Session, output: &Route) -> Option<Ends> {
+/// The output path that a track's `output` plays on, `None` for a bus, which goes on to the tracks that read it, and for
+/// no output. A route that names the main output path is the main mix, as in the mixer.
+fn plays_on(s: &Session, output: &Route) -> Option<Route> {
     match output {
-        Route::Bus(_) => None,
-        Route::Main => Some(Ends::Main),
-        Route::Hardware(name) => Some(match output_path_route(s, name) {
-            Some(Route::Main) => Ends::Main,
-            Some(_) => Ends::Elsewhere,
-            None => Ends::Nowhere,
-        }),
-        _ => Some(Ends::Nowhere),
+        Route::Main => Some(Route::Main),
+        Route::Hardware(name) => output_path_route(s, name),
+        _ => None,
     }
 }
 
-/// Where the best way out of `t` ends, on its own output or through the submixes it runs through.
-fn ends(s: &Session, t: &Track) -> Ends {
-    let submixes = submixes(s, t);
-    std::iter::once(t).chain(submixes).filter_map(|x| ends_at(s, &x.mixer.output)).max().unwrap_or(Ends::Nowhere)
+/// The output paths that set `t`'s level, reached on its own output or through the submixes it runs through: the main one
+/// alone where a way leads there, else every other one, and none where it plays nowhere.
+fn paths_out(s: &Session, t: &Track) -> Vec<Route> {
+    let mut paths = Vec::new();
+    for path in std::iter::once(t).chain(submixes(s, t)).filter_map(|x| plays_on(s, &x.mixer.output)) {
+        if path == Route::Main {
+            return vec![path];
+        }
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
-/// The level at which `t` is heard at `at` where it plays most, and whether it is muted there: in the main mix, else on
-/// other output paths, and where it plays nowhere, at its own fader and mute.
+/// The level at which `t` is heard at `at`, and whether it is muted there: in the main mix, else on the other output path
+/// where it is loudest, and where it plays nowhere, at its own fader and mute.
 fn heard_at(s: &Session, t: &Track, at: Samples) -> (f32, bool) {
-    let ends = ends(s, t);
-    let level = |unmuted: bool| match ends {
-        Ends::Nowhere => own_gain(s, t, at, unmuted),
-        ends => gain_to_main(s, t, at, unmuted, ends, &mut HashMap::new()),
+    let paths = paths_out(s, t);
+    let level = |unmuted: bool| match paths[..] {
+        [] => own_gain(s, t, at, unmuted),
+        // Each output plays its own ways only, so they aren't added up across outputs.
+        _ => {
+            let gains = paths.iter().filter_map(|path| gain_to(s, t, at, unmuted, path, &mut HashMap::new()));
+            gains.max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        }
     };
     let heard = level(false);
     // A muted track's send keeps the level it has once it's unmuted.
@@ -224,29 +228,29 @@ fn heard_at(s: &Session, t: &Track, at: Samples) -> (f32, bool) {
     ((20.0 * gain.abs().max(1e-9).log10()).clamp(-144.0, 12.0), heard.is_none())
 }
 
-/// The gain from `t`'s fader to where its ways end, `ends` (the best of them, [`ends`]), below 0 where submixes turn the
-/// polarity over: its own fader and its VCA master's, those of the submixes it runs through and, in the main mix, of the
-/// Master faders. `None` when it is muted on every way there; `unmuted` passes over the mutes. `found` keeps each
-/// track's, so ways that meet again are followed once.
-fn gain_to_main(s: &Session, t: &Track, at: Samples, unmuted: bool, ends: Ends, found: &mut HashMap<TrackId, Option<f32>>) -> Option<f32> {
+/// The gain from `t`'s fader to the output path `path`, below 0 where submixes turn the polarity over: its own fader and
+/// its VCA master's, those of the submixes it runs through and, in the main mix, of the Master faders. `None` when no way
+/// leads there or it is muted on every one; `unmuted` passes over the mutes. `found` keeps each track's, so ways that meet
+/// again are followed once.
+fn gain_to(s: &Session, t: &Track, at: Samples, unmuted: bool, path: &Route, found: &mut HashMap<TrackId, Option<f32>>) -> Option<f32> {
     if let Some(gain) = found.get(&t.id) {
         return *gain;
     }
     // Busses in a circle end here.
     found.insert(t.id, None);
     let own = own_gain(s, t, at, unmuted)?;
-    let rest = match ends_at(s, &t.mixer.output) {
-        Some(Ends::Main) => {
+    let rest = match plays_on(s, &t.mixer.output) {
+        Some(on) if on != *path => None,
+        Some(Route::Main) => {
             let masters = s.tracks.iter().filter(|m| m.kind == TrackKind::Master && !m.inactive);
             Some(masters.map(|m| gain(fader_at(m, at))).product::<f32>())
         }
         Some(_) => Some(1.0),
         None => {
-            // A way that ends somewhere else counts only where none ends where the track plays most.
-            let mut ways = readers(s, t).filter(|x| self::ends(s, x) == ends).filter_map(|x| {
+            let mut ways = readers(s, t).filter_map(|x| {
                 // An aux read by its input trim: the send starts after the track's own.
                 let input = gain(x.mixer.trim_db) * if x.mixer.phase_invert { -1.0 } else { 1.0 };
-                Some(input * gain_to_main(s, x, at, unmuted, ends, found)?)
+                Some(input * gain_to(s, x, at, unmuted, path, found)?)
             });
             ways.next().map(|first| first + ways.sum::<f32>())
         }
@@ -474,6 +478,25 @@ mod tests {
         }
     }
 
+    /// Two submixes on one other output add up there. On two outputs neither has the sum, so the louder one counts.
+    #[test]
+    fn a_track_on_two_other_outputs_starts_where_it_is_loudest() {
+        for (side, muted, level) in [("Singer Too", false, 3.52), ("Drummer", false, 0.0), ("Drummer", true, -6.0)] {
+            let mut e = side_by_side();
+            for (name, first) in [("Singer Too", 4), ("Drummer", 6)] {
+                e.execute("setup.io", &json!({"action": "create_output", "name": name, "first_channel": first})).unwrap();
+            }
+            let track = id(&e, "Side");
+            e.session_mut().track_mut(track).unwrap().mixer.volume_db = -6.0;
+            e.execute("track.output", &json!({"track": "Dry", "output": "Singer Too"})).unwrap();
+            e.execute("track.output", &json!({"track": "Side", "output": side})).unwrap();
+            e.execute("mix.mute", &json!({"tracks": ["Dry"], "value": muted})).unwrap();
+            e.execute("mix.headphone_mix", &json!({"tracks": ["Vox"], "output": "Singer"})).unwrap();
+            let send = send(&e, "Vox", 0);
+            assert!((send.level_db - level).abs() < 0.01 && !send.mute, "{side} {muted}: {send:?}");
+        }
+    }
+
     /// With one of two submixes of a track in the headphones already, the other joins beside it.
     #[test]
     fn a_submix_joins_beside_one_that_is_there() {
@@ -579,6 +602,20 @@ mod tests {
             let now = heard(&e).1;
             assert!(close(once, now), "{picks:?}: {once:?}, then {now:?}, {again:?}");
         }
+    }
+
+    /// With folders inside folders, the reason names the track that gets the send, not a folder that is left out too.
+    #[test]
+    fn a_folder_is_left_out_for_the_track_that_gets_the_send() {
+        let mut e = drums();
+        e.execute("track.new", &json!({"name": "Band", "kind": "folder"})).unwrap();
+        e.execute("track.move_to_folder", &json!({"tracks": ["Drums"], "folder": "Band"})).unwrap();
+        let r = e.execute("mix.headphone_mix", &json!({"tracks": ["Band", "Drums", "Bass"], "output": "Singer"})).unwrap();
+        assert_eq!(r["sends"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["sends"][0]["track"], json!(id(&e, "Bass")), "{r}");
+        let out = r["left_out"].as_array().unwrap();
+        assert_eq!(out.len(), 2, "{r}");
+        assert!(out.iter().all(|l| l["why"].as_str().unwrap().contains("Bass")), "{r}");
     }
 
     /// A submix gives way only to a track that gets a send: not to one without a free slot, nor to a MIDI track with no

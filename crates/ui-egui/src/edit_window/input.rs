@@ -1,6 +1,6 @@
 use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
 use super::clips::fade_control_position;
-use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, spot_or_run};
+use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
 use super::layout::{sample_at, x_of};
 use super::{
@@ -153,12 +153,19 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
         && let Some(p) = ui.ctx().pointer_interact_pos()
     {
-        let s = app.engine.session();
-        let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
-        let spot = Spot::source(s, soundcraft_model::SourceId(src.0), track.id, at);
-        spot_or_run(app, spot);
+        let (s, source) = (app.engine.session(), soundcraft_model::SourceId(src.0));
+        if let Some(why) = ops::source_refusal(s, source, track.id) {
+            refuse_drop(app, crate::localization::error_text(&why));
+        } else {
+            let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
+            let spot = Spot::source(s, source, track.id, at);
+            spot_or_run(app, spot);
+        }
     }
-    if resp.dnd_hover_payload::<crate::DragSource>().is_some() {
+    // Outlined only where the file can land.
+    if let Some(src) = resp.dnd_hover_payload::<crate::DragSource>()
+        && ops::source_refusal(app.engine.session(), soundcraft_model::SourceId(src.0), track.id).is_none()
+    {
         ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
     }
     // Audio files dropped from outside onto an instrument track load its sampler.
@@ -281,7 +288,11 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (track, lane, s, origin, at_origin, auto_view) = (inp.track, inp.lane, inp.s, inp.origin, inp.at_origin, &inp.auto_view);
     let (point_hit, curve_handle, hit) = (&hits.point_hit, hits.curve_handle, &hits.hit);
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
+    // In Pencil mode a drag over a breakpoint starts a new stroke. Command
+    // retains the temporary breakpoint grab, and Alt-click deletion is unchanged.
+    let eff = if inp.tool == Tool::Pencil && auto_view.is_some() && !mods.command { Tool::Pencil } else { eff };
     if resp.drag_started()
+        && (eff != Tool::Pencil || mods.command)
         && let Some((param, at)) = &point_hit
         && let Some(point) = track.lane(param).and_then(|l| l.points.iter().find(|pt| pt.at == *at))
     {
@@ -332,7 +343,13 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
             Tool::Pencil if auto_view.is_none() && track.kind.is_midi() => {
                 hit.is_none().then_some(Gesture::MidiClip { track: track.id, from: at_origin, to: at_origin })
             }
-            Tool::Pencil => Some(Gesture::Pencil { track: track.id, points: Vec::new() }),
+            Tool::Pencil => shown_automation(track).map(|param| Gesture::Pencil {
+                track: track.id,
+                points: vec![(
+                    at_origin.clamp(0, soundcraft_time::MAX_POSITION - 1),
+                    super::automation::auto_value(lane, super::automation::lane_range(track, &param), origin.y),
+                )],
+            }),
             Tool::Zoom => Some(Gesture::ZoomBox { start: x_of(app.engine.session(), inp.tl, at_origin) }),
         };
     }
@@ -610,6 +627,18 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
+    } else if matches!(app.gesture, Some(Gesture::Pencil { track: id, .. }) if id == track.id)
+        || (resp.hovered()
+            && tool == Tool::Pencil
+            && !mods.command
+            && !mods.alt
+            && (eff == Tool::Pencil || cx.inp.auto_view.is_some())
+            && fade_corner.is_none()
+            && curve_handle.is_none()
+            && gain.is_none()
+            && gain_icon_at(p).is_none())
+    {
+        crate::icons::pencil_cursor(ui.ctx(), p);
     }
 }
 
