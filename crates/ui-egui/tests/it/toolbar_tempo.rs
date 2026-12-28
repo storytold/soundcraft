@@ -239,8 +239,15 @@ fn tab_reaches_count_off_with_only_its_face_focus_ring() {
     }
     assert!(focused_on_co(&r), "Tab never reached Count Off");
     let after: Vec<Rect> = rings(&r).into_iter().filter(|rect| !before.contains(rect)).collect();
-    assert!(!after.is_empty(), "the focused Count Off key shows a focus ring");
-    assert!(after.iter().all(|rect| rect.width() <= 56.5 && rect.height() <= 13.5), "stray focus ring outside Count Off face: {after:?}");
+    // The two strokes of `show_focus`: along the face's edge, and one point inside it.
+    assert_eq!(after.len(), 2, "the focused Count Off key shows exactly one focus ring of two strokes: {after:?}");
+    let (outer, inner) = (after[0], after[1]);
+    assert!(outer.width() <= 56.5 && outer.height() <= 13.5, "stray focus ring outside Count Off face: {after:?}");
+    assert!(outer.contains_rect(inner), "the inner stroke lies inside the outer one: {after:?}");
+    assert!(
+        (outer.width() - inner.width() - 2.0).abs() < 0.01 && (outer.height() - inner.height() - 2.0).abs() < 0.01,
+        "the inner stroke is one point inside the outer one: {after:?}"
+    );
 }
 
 /// The meter/tempo readout box ends 3 pt above Tap: a press in that gap is no beat, so one tap after it sets no tempo.

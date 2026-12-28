@@ -30,10 +30,14 @@ pub(super) fn lit_fill(t: &Tokens) -> Color32 {
     darker(t, t.accent)
 }
 
-/// White, or black where that reads better on the lit face. A see-through accent shows the panel behind the key.
+/// White, or black where that reads better on the lit face. A see-through accent shows what is behind the key: the
+/// toolbar's backdrop, or the panel where a key is shown on one. The ink is the one that reads worse least over both.
 fn lit_ink(t: &Tokens) -> Color32 {
-    let face = composite(lit_fill(t), t.panel_bg);
-    if contrast_ratio(Color32::WHITE, face) >= contrast_ratio(Color32::BLACK, face) { Color32::WHITE } else { Color32::BLACK }
+    let fill = lit_fill(t);
+    let worst = |ink: Color32| {
+        [t.panel_bg, t.toolbar_bg].map(|behind| contrast_ratio(ink, composite(fill, behind))).into_iter().fold(f32::INFINITY, f32::min)
+    };
+    if worst(Color32::WHITE) >= worst(Color32::BLACK) { Color32::WHITE } else { Color32::BLACK }
 }
 
 /// A key's face in `fill` with a lit top edge, which goes out while it is pressed. The caller shows the focus.
