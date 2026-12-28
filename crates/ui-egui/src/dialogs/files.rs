@@ -1,7 +1,9 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. A take in progress is stopped first, so it counts as a change.
+/// open instead. A take in progress is stopped first, so it counts as a change, and so does a
+/// plugin editor change the session hasn't taken yet (`SoundApp::has_unsaved_changes`): Save
+/// reads its state, and closing without the question would drop it with the autosave.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
@@ -11,7 +13,7 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if app.engine.transport.recording {
         app.stop_play();
     }
-    if !app.engine.is_dirty() {
+    if !app.has_unsaved_changes() {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
@@ -47,13 +49,15 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
 /// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
-pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+/// False when the file could not be opened or imported (the failure is logged); true when it was,
+/// when the question to save first is open instead, or when an audio file was queued to import.
+pub fn open_path(app: &mut SoundApp, path: &std::path::Path) -> bool {
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
             app.ui.status = crate::localization::error_text(&e.to_string());
-            return;
+            return false;
         }
     };
     let lower = p.to_ascii_lowercase();
@@ -68,9 +72,15 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         crate::import::start(app, json!({"path": p, "at": at}));
         Ok(Value::Null)
     };
-    if let Err(e) = r {
+    if let Err(e) = &r {
         log::warn!("{p}: {e}");
     }
+    r.is_ok()
+}
+
+/// Whether `open_path` opens `path` as a session (by its extension), rather than importing it.
+pub fn opens_session(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".scraft"))
 }
 
 /// What `SaveChanges` carries on with to open the session the browser read.

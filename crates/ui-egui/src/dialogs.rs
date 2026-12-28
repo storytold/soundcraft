@@ -18,7 +18,7 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
-pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
+pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, opens_session, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
 pub use strip_silence::{StripRects, strip_silence_rectangles};
@@ -76,8 +76,8 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
-    /// How many Save Changes decisions ended without their action running: canceled, or a Save
-    /// that left the session unsaved.
+    /// How many Save Changes decisions ended without their action done: canceled, a Save that
+    /// left the session unsaved, or the action itself failing.
     save_declined: u64,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
     pub strip_names: StripNames,
@@ -123,8 +123,8 @@ impl Dialogs {
         matches!(self.open, Some(Dialog::SaveChanges { .. })) || (self.after_save.is_some() && self.open.is_some())
     }
 
-    /// How many Save Changes decisions ended without the action they carried running (Cancel,
-    /// Escape, or a Save that failed). A caller that queued work behind a question compares it
+    /// How many Save Changes decisions ended without the action they carried done (Cancel,
+    /// Escape, a Save that failed, or the action failing). A caller that queued work behind a question compares it
     /// with the value it saw when the question was asked.
     pub fn save_declined(&self) -> u64 {
         self.save_declined
@@ -870,7 +870,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
                 Ok(_) => {}
-                Err(e) => app.ui.status = e,
+                Err(e) => {
+                    app.ui.status = e;
+                    // Don't Save (or Revert) carried on with an action that failed.
+                    app.dialogs.save_declined += u64::from(confirmed);
+                }
             }
         }
     }
@@ -880,6 +884,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             app.dialogs.save_declined += 1;
         } else if let Err(e) = run_then(app, &then, params) {
             app.ui.status = e;
+            app.dialogs.save_declined += 1;
         }
     }
     if keep {

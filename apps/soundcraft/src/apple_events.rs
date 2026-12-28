@@ -21,12 +21,15 @@
 //! open or quit can't take the place of the action the question belongs to; when the question is
 //! canceled, what waited behind it is dropped. Requests wait as well while an audio file is still
 //! importing, so it lands in the session it was opened for. A minimized window is restored and brought to the
-//! front when a request asks such a question.
+//! front when a request asks such a question. The session that is already open isn't opened
+//! again (its window just comes to the front), and when a session fails to open, the files that
+//! came with it aren't imported into the session that is still open.
 //! A hidden SoundCraft (⌘H) is unhidden when either event arrives, so that it can come to the front
 //! to ask; with nothing unsaved, the window shows for a moment before the app quits.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use fmv_macos_events::{Event, Inbox, Registration};
 use objc2::MainThreadMarker;
@@ -76,8 +79,9 @@ impl AppleEvents {
 /// One thing macOS asked of the app.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Request {
-    /// A file to open.
-    Open(PathBuf),
+    /// A file to open, and the number of the event that named it: the files of one event (a
+    /// Finder multi-selection) belong together, like a session and the media meant for it.
+    Open(PathBuf, u64),
     /// The Dock's Quit or a log-out.
     Quit,
 }
@@ -93,6 +97,8 @@ pub(crate) struct Requests {
     /// How many requests wait behind that question: the count at the last frame it was up. Those
     /// that arrive after it (such as in the frame it is canceled in) are not dropped with it.
     behind: usize,
+    /// The number the next event's files get.
+    next_event: u64,
 }
 
 impl Requests {
@@ -107,10 +113,27 @@ impl Requests {
     fn extend(&mut self, events: Vec<Event>) {
         for event in events {
             match event {
-                Event::Open(paths) => self.queue.extend(paths.into_iter().map(Request::Open)),
+                Event::Open(paths) => {
+                    let event = self.next_event;
+                    self.next_event += 1;
+                    self.queue.extend(paths.into_iter().map(|path| Request::Open(path, event)));
+                }
                 Event::Quit => self.queue.push_back(Request::Quit),
             }
         }
+    }
+}
+
+/// Whether `path` is the session that is open: the same path, or the same file reached another way
+/// (a link, another spelling or letter case of the name).
+fn is_open_session(app: &SoundApp, path: &Path) -> bool {
+    let Some(open) = app.engine.path.as_deref().map(Path::new) else { return false };
+    if open == path {
+        return true;
+    }
+    match (std::fs::metadata(open), std::fs::metadata(path)) {
+        (Ok(open), Ok(path)) => open.dev() == path.dev() && open.ino() == path.ino(),
+        _ => false,
     }
 }
 
@@ -128,6 +151,12 @@ impl Requests {
 /// are dropped, and ones that arrived since still run. The rest wait as well while an audio file
 /// is still importing (success or failure), so it is placed in the session it was opened for.
 /// Once the app quits, nothing more runs.
+///
+/// The session that is already open isn't opened again (that would read it from disk, clear Undo
+/// and stop a take): its window just comes to the front. A session that fails to open, or whose
+/// question to save ends with its open failing, takes the files meant for it along: the rest of
+/// its event (or, after the question, what waited behind it) is dropped rather than imported into
+/// the session that is still open.
 pub(crate) fn apply(app: &mut SoundApp, ctx: &egui::Context, requests: &mut Requests) {
     if app.dialogs.deciding_save() {
         requests.behind = requests.queue.len();
@@ -145,8 +174,17 @@ pub(crate) fn apply(app: &mut SoundApp, ctx: &egui::Context, requests: &mut Requ
         let Some(request) = requests.queue.pop_front() else { break };
         match request {
             // A URL without a path.
-            Request::Open(path) if path.as_os_str().is_empty() => continue,
-            Request::Open(path) => dialogs::open_path(app, &path),
+            Request::Open(path, _) if path.as_os_str().is_empty() => continue,
+            Request::Open(path, _) if dialogs::opens_session(&path) && is_open_session(app, &path) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                continue;
+            }
+            Request::Open(path, event) => {
+                if !dialogs::open_path(app, &path) && dialogs::opens_session(&path) {
+                    requests.queue.retain(|r| !matches!(r, Request::Open(_, e) if *e == event));
+                }
+            }
             Request::Quit => {
                 if let Err(e) = dialogs::run_or_ask(app, "app.quit", json!({})) {
                     log::warn!("quit: {e}");
@@ -180,17 +218,18 @@ mod tests {
 
     #[test]
     fn events_become_requests_in_arrival_order() {
-        let open = |p: &str| Request::Open(PathBuf::from(p));
+        let open = |p: &str, event: u64| Request::Open(PathBuf::from(p), event);
         let events = vec![
             Event::Open(vec![PathBuf::from("/a/Song.scraft")]),
             Event::Quit,
             Event::Open(vec![PathBuf::from("/a/kick.wav"), PathBuf::from("/a/groove.mid")]),
         ];
         let mut requests = Requests::from_events(events);
-        assert_eq!(requests.queue, [open("/a/Song.scraft"), Request::Quit, open("/a/kick.wav"), open("/a/groove.mid")]);
+        // The files of one event share its number.
+        assert_eq!(requests.queue, [open("/a/Song.scraft", 0), Request::Quit, open("/a/kick.wav", 1), open("/a/groove.mid", 1)]);
         // What arrives later goes after what is still waiting.
         requests.extend(vec![Event::Open(vec![PathBuf::from("/a/Later.scraft")])]);
-        assert_eq!(requests.queue.back(), Some(&open("/a/Later.scraft")));
+        assert_eq!(requests.queue.back(), Some(&open("/a/Later.scraft", 2)));
         assert_eq!(Requests::from_events(vec![Event::Quit, Event::Quit]).queue, [Request::Quit, Request::Quit]);
         assert_eq!(Requests::from_events(Vec::new()), Requests::default());
     }
@@ -207,7 +246,7 @@ mod tests {
         let mut app = SoundApp::new(Engine::default(), None, soundcraft_ui_egui::Services::default());
         let mut requests = Requests::from_events(vec![Event::Open(vec![path.clone()])]);
         apply(&mut app, &egui::Context::default(), &mut requests);
-        assert_eq!(requests, Requests::default());
+        assert!(requests.queue.is_empty());
         assert_eq!(app.engine.path.as_deref(), path.to_str());
         assert_eq!(app.engine.session().tracks.len(), 3);
         assert!(!app.quit_requested);
@@ -220,7 +259,7 @@ mod tests {
         let mut app = SoundApp::new(Engine::default(), None, soundcraft_ui_egui::Services::default());
         let mut requests = Requests::from_events(vec![Event::Open(vec![PathBuf::new(), PathBuf::from("/nonexistent/Gone.scraft")])]);
         apply(&mut app, &egui::Context::default(), &mut requests);
-        assert_eq!(requests, Requests::default());
+        assert!(requests.queue.is_empty());
         assert!(app.engine.path.is_none());
         assert!(app.engine.session().tracks.is_empty());
         assert!(!app.quit_requested);
@@ -349,7 +388,7 @@ mod tests {
         assert_eq!(app.engine.session().tracks.len(), 3);
         apply(&mut app, &egui::Context::default(), &mut requests);
         assert!(app.quit_requested);
-        assert_eq!(requests, Requests::default());
+        assert!(requests.queue.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -362,7 +401,7 @@ mod tests {
         let mut requests = Requests::from_events(vec![Event::Quit, Event::Open(vec![path.clone()])]);
         assert!(in_front(&commands(&mut app, &mut requests)));
         assert_eq!(asked(&app), Some("app.quit"));
-        assert_eq!(requests.queue, [Request::Open(path.clone())]);
+        assert_eq!(requests.queue, [Request::Open(path.clone(), 0)]);
         assert!(!in_front(&commands(&mut app, &mut requests)));
         assert_eq!(asked(&app), Some("app.quit"));
         assert!(app.engine.path.is_none());
@@ -372,7 +411,7 @@ mod tests {
         assert!(!app.quit_requested);
         assert!(app.dialogs.open.is_none());
         assert!(app.engine.path.is_none());
-        assert_eq!(requests, Requests::default());
+        assert!(requests.queue.is_empty());
 
         requests.extend(vec![Event::Open(vec![path.clone()])]);
         apply(&mut app, &egui::Context::default(), &mut requests);
@@ -395,7 +434,7 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.engine.path.is_none());
         assert_eq!(app.engine.session().tracks.len(), 1);
-        assert_eq!(requests, Requests::default());
+        assert!(requests.queue.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -427,7 +466,7 @@ mod tests {
         let mut requests = Requests::from_events(vec![Event::Open(vec![dir.join("kick.wav"), path.clone()]), Event::Quit]);
         apply(&mut app, &ctx, &mut requests);
         assert!(app.imports.busy());
-        assert_eq!(requests.queue, [Request::Open(path.clone()), Request::Quit]);
+        assert_eq!(requests.queue, [Request::Open(path.clone(), 0), Request::Quit]);
         assert!(app.engine.path.is_none());
         // The file isn't there: the import fails, which also lets the requests go on.
         for _ in 0..500 {
@@ -441,7 +480,7 @@ mod tests {
         apply(&mut app, &ctx, &mut requests);
         assert_eq!(app.engine.path.as_deref(), path.to_str());
         assert!(app.quit_requested);
-        assert_eq!(requests, Requests::default());
+        assert!(requests.queue.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -458,14 +497,14 @@ mod tests {
         let mut requests = Requests::from_events(vec![Event::Open(vec![path.clone(), midi.clone()])]);
         apply(&mut app, &egui::Context::default(), &mut requests);
         assert_eq!(asked(&app), Some("session.open"));
-        assert_eq!(requests.queue, [Request::Open(midi)]);
+        assert_eq!(requests.queue, [Request::Open(midi, 0)]);
         assert_eq!(app.engine.session().tracks.len(), 1);
         assert!(app.engine.is_dirty());
 
         dont_save(&mut app);
         assert_eq!(app.engine.path.as_deref(), path.to_str());
         apply(&mut app, &egui::Context::default(), &mut requests);
-        assert_eq!(requests, Requests::default());
+        assert!(requests.queue.is_empty());
         assert!(app.engine.session().tracks.len() > 3, "the MIDI file is imported into the opened session");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -483,6 +522,119 @@ mod tests {
         apply(&mut app, &egui::Context::default(), &mut requests);
         assert!(app.engine.path.is_none());
         assert!(app.dialogs.open.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A double-click on the session that is already open brings its window back as it is: it
+    /// isn't read again, so Undo stays, and nothing is asked.
+    #[test]
+    fn opening_the_open_session_again_keeps_its_undo_steps() {
+        let dir = scratch("again");
+        let path = dir.join("Scene.scraft");
+        let mut app = SoundApp::new(Engine::default(), None, soundcraft_ui_egui::Services::default());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        app.run("session.save_as", json!({"path": path})).unwrap();
+        assert!(!app.engine.is_dirty());
+        let undo = app.engine.undo_history().len();
+        assert!(undo > 0);
+        let mut requests = Requests::from_events(vec![Event::Open(vec![path.clone()])]);
+        assert!(in_front(&commands(&mut app, &mut requests)));
+        assert_eq!(app.engine.undo_history().len(), undo);
+        assert!(app.dialogs.open.is_none());
+        assert!(requests.queue.is_empty());
+
+        // Another name for the same file (a link) is the same session; unsaved changes stay too.
+        let link = dir.join("Link.scraft");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        assert!(app.engine.is_dirty());
+        let tracks = app.engine.session().tracks.len();
+        let mut requests = Requests::from_events(vec![Event::Open(vec![link])]);
+        assert!(in_front(&commands(&mut app, &mut requests)));
+        assert!(app.dialogs.open.is_none());
+        assert_eq!(app.engine.session().tracks.len(), tracks);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another session is still opened (with the question first when there are changes).
+    #[test]
+    fn opening_another_session_is_not_skipped() {
+        let (mut app, dir, path) = dirty_app_and_saved_session("another");
+        let mut requests = Requests::from_events(vec![Event::Open(vec![path])]);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        assert_eq!(asked(&app), Some("session.open"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session that fails to open takes the media of its event along: they are not imported into
+    /// the session that is still open. A later event is not affected.
+    #[test]
+    fn media_after_a_session_that_fails_to_open_are_dropped() {
+        let dir = scratch("failed-open");
+        let midi = dir.join("groove.mid");
+        let smf = [b"MThd".as_slice(), &[0, 0, 0, 6, 0, 0, 0, 1, 0, 96], b"MTrk", &[0, 0, 0, 12, 0, 0x90, 60, 64, 96, 0x80, 60, 0, 0, 0xFF, 0x2F, 0]]
+            .concat();
+        std::fs::write(&midi, smf).unwrap();
+        let mut app = SoundApp::new(Engine::default(), None, soundcraft_ui_egui::Services::default());
+        let mut requests =
+            Requests::from_events(vec![Event::Open(vec![dir.join("Gone.scraft"), midi.clone()]), Event::Open(vec![midi]), Event::Quit]);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        // Only the later event's MIDI file was imported (one track), and the quit ran: it asks,
+        // as the import changed the session.
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        assert_eq!(asked(&app), Some("app.quit"));
+        assert!(requests.queue.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same with an import that succeeds: the audio is placed in the session it was opened
+    /// for, and only then does the session open (asking, as the import changed the session).
+    #[test]
+    fn requests_wait_until_an_import_is_placed() {
+        let dir = scratch("import-ok");
+        let path = dir.join("Finder Song.scraft");
+        let mut saved = Engine::default();
+        saved.execute("track.new", &json!({"count": 3, "format": "mono"})).unwrap();
+        saved.execute("session.save_as", &json!({"path": path})).unwrap();
+        // 16-bit mono, 48 kHz, 4800 frames of silence.
+        let data = 4800u32 * 2;
+        let header = [
+            b"RIFF".as_slice(),
+            &(36 + data).to_le_bytes(),
+            b"WAVEfmt ",
+            &16u32.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &48_000u32.to_le_bytes(),
+            &96_000u32.to_le_bytes(),
+            &2u16.to_le_bytes(),
+            &16u16.to_le_bytes(),
+            b"data",
+            &data.to_le_bytes(),
+        ]
+        .concat();
+        let wav = dir.join("kick.wav");
+        std::fs::write(&wav, [header, vec![0; data as usize]].concat()).unwrap();
+
+        let mut app = SoundApp::new(Engine::default(), None, soundcraft_ui_egui::Services::default());
+        let ctx = egui::Context::default();
+        let mut requests = Requests::from_events(vec![Event::Open(vec![wav, path.clone()])]);
+        apply(&mut app, &ctx, &mut requests);
+        assert!(app.imports.busy());
+        assert!(app.engine.session().tracks.is_empty());
+        for _ in 0..500 {
+            if !app.imports.busy() {
+                break;
+            }
+            soundcraft_ui_egui::import::step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.imports.busy());
+        assert_eq!(app.engine.session().tracks.len(), 1, "the audio is placed in the untitled session");
+        assert_eq!(requests.queue.len(), 1, "the open still waits until the frame after the import");
+        apply(&mut app, &ctx, &mut requests);
+        assert_eq!(asked(&app), Some("session.open"));
+        assert!(requests.queue.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

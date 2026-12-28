@@ -167,3 +167,23 @@ fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
     assert!(h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A question that ends without its action done (Cancel, or the action failing) is counted, so a
+/// caller that queued work behind it can drop that work.
+#[test]
+fn the_question_counts_a_canceled_or_failed_decision() {
+    let mut h = harness();
+    mute_kick(&mut h);
+    let gone = std::env::temp_dir().join(format!("soundcraft-save-changes-gone-{}", std::process::id())).join("Gone.scraft");
+    assert!(dialogs::ask_to_save(h.state_mut(), "session.open", &json!({"path": gone})));
+    steps(&mut h);
+    assert_eq!(h.state().dialogs.save_declined(), 0);
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().dialogs.save_declined(), 1);
+
+    assert!(dialogs::ask_to_save(h.state_mut(), "session.open", &json!({"path": gone})));
+    steps(&mut h);
+    click(&mut h, "Don't Save");
+    assert!(h.state().dialogs.open.is_none());
+    assert_eq!(h.state().dialogs.save_declined(), 2, "Don't Save opened a session that is not there");
+}
