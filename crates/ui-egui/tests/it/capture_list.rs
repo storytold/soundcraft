@@ -176,6 +176,18 @@ fn a_change_follows_its_effect_and_ends_on_another_track() {
     h.state_mut().run("mix.insert_move", json!({"track": kick.0, "from": 4, "to": 7})).unwrap();
     h.run_steps(2);
     assert!(h.query_by_label("Loud").is_none(), "the list is closed");
+    // Their knobs tell, when they change places. A knob that is turned closes nothing.
+    h.query_all_by_label(&change).next().unwrap().click();
+    h.run_steps(3);
+    h.state_mut().run("mix.insert_param", json!({"track": kick.0, "slot": 5, "param": "gain", "value": -6.0})).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_label("Loud").is_some(), "the same effect");
+    h.state_mut().run("mix.insert_move", json!({"track": kick.0, "from": 5, "to": 7})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Loud").click();
+    h.run_steps(3);
+    let slots = &h.state().engine.session().track(kick).unwrap().mixer.inserts;
+    assert_eq!([5, 7].map(|slot| slots[slot].as_ref().unwrap().plugin == "gain"), [true, false], "the one that moved");
 }
 
 /// A box dragged past the others takes its place among them, in one step. Escape, or a drop away from the board, moves

@@ -807,6 +807,12 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let plays = slots.get(slot).is_some_and(|ins| ins.as_ref().is_some_and(|ins| ins.plugin == plugin));
     let at = json!({"track": t.0, "slot": slot});
     if !plays {
+        // A file that is refused must leave the effect in the slot as it runs, not only as the session has it.
+        if nam {
+            super::plugin_presets::read_capture(path)?;
+        } else {
+            super::impulse::read_response(e, path)?;
+        }
         let kind = match str_param(p, "type") {
             Some(kind) => kind.to_string(),
             None if nam => String::new(),
@@ -1101,6 +1107,14 @@ mod tests {
         // One that can't be played leaves no plugin behind.
         add(&mut e, "Bad.nam").unwrap_err();
         assert_eq!(held(&e), two);
+        // Nor does it disturb the effect that it was to replace, which a window may be trying out.
+        put(d.path(), "Bad.wav", b"nothing");
+        let guitar = e.session().track_by_name("Guitar").unwrap().id;
+        let seen = e.inserts_retaken(guitar, 2);
+        for name in ["Bad.nam", "Bad.wav"] {
+            e.execute("mix.capture_insert", &json!({"track": "Guitar", "slot": 2, "path": d.path().join(name)})).unwrap_err();
+        }
+        assert_eq!(e.inserts_retaken(guitar, 2), seen);
         for _ in 0..2 {
             e.execute("edit.undo", &json!({})).unwrap();
         }

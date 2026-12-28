@@ -14,6 +14,7 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind
 use serde_json::json;
 use soundcraft_dsp::{ParamInfo, PluginInfo, Taper, Unit};
 use soundcraft_model::{Insert, TrackId};
+use std::collections::BTreeMap;
 
 const BOX_WIDTH: f32 = 168.0;
 /// An amp is wide: its knobs stand in one line, and its grille or speakers have the room below them.
@@ -59,6 +60,8 @@ struct ChosenFor {
     document: u64,
     track: TrackId,
     effect: Option<Effect>,
+    /// The knobs of that effect and of those that are alike, by slot: only they tell which is which.
+    alike: Alike,
 }
 
 /// An effect as its slot holds it, whatever its knobs say.
@@ -66,6 +69,13 @@ type Effect = (String, String, Option<soundcraft_model::SourceId>);
 
 fn effect_of(ins: &Insert) -> Effect {
     (ins.plugin.clone(), ins.preset.clone(), ins.sample)
+}
+
+type Alike = BTreeMap<usize, BTreeMap<String, f32>>;
+
+fn alike(effect: Option<&Effect>, inserts: &[(usize, Insert)]) -> Alike {
+    let same = inserts.iter().filter(|(_, ins)| effect == Some(&effect_of(ins)));
+    same.map(|(slot, ins)| (*slot, ins.params.clone())).collect()
 }
 
 impl Pedalboard {
@@ -77,7 +87,7 @@ impl Pedalboard {
             return;
         };
         let in_slot = |at: usize| inserts.iter().find(|(slot, _)| *slot == at).map(|(_, ins)| effect_of(ins));
-        let mut now = ChosenFor { document, track, effect: None };
+        let mut now = ChosenFor { document, track, effect: None, alike: Alike::new() };
         if let Choose::Replace(at) = choose {
             now.effect = in_slot(at);
             if let Some(was) = self.chosen_for.as_ref().and_then(|was| was.effect.clone())
@@ -92,6 +102,16 @@ impl Pedalboard {
                     // (another preset or capture in the same plugin, as after Undo, is still that effect)
                     self.choosing = None;
                 }
+            }
+            now.alike = alike(now.effect.as_ref(), inserts);
+            // Two that are alike may have changed places: each has the knobs that the other one had.
+            if self.choosing == Some(Choose::Replace(at))
+                && let Some(was) = &self.chosen_for
+                && let (Some(old), Some(new)) = (was.alike.get(&at), now.alike.get(&at))
+                && old != new
+                && let Some((moved, _)) = was.alike.iter().find(|(slot, knobs)| *knobs == new && now.alike.get(slot) == Some(old))
+            {
+                self.choosing = Some(Choose::Replace(*moved));
             }
             if now.effect.is_none() {
                 self.choosing = None;
@@ -566,12 +586,15 @@ fn knobs(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Inser
 /// Opens the list of captures for `what` on the board of `track`, as it is now: a command may change either before the
 /// board is drawn again.
 fn open_list(app: &mut SoundApp, track: TrackId, what: Choose) {
+    let slots = app.engine.session().track(track).map(|t| t.mixer.inserts.as_slice()).unwrap_or_default();
+    let inserts: Vec<_> = slots.iter().enumerate().filter_map(|(slot, ins)| Some((slot, ins.clone()?))).collect();
     let effect = match what {
         Choose::Add => None,
-        Choose::Replace(slot) => app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()).map(effect_of),
+        Choose::Replace(at) => inserts.iter().find(|(slot, _)| *slot == at).map(|(_, ins)| effect_of(ins)),
     };
+    let alike = alike(effect.as_ref(), &inserts);
     app.pedalboard.choosing = Some(what);
-    app.pedalboard.chosen_for = Some(ChosenFor { document: app.doc_epoch, track, effect });
+    app.pedalboard.chosen_for = Some(ChosenFor { document: app.doc_epoch, track, effect, alike });
 }
 
 fn add_buttons(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, inserts: &[(usize, Insert)]) {
