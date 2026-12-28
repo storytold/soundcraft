@@ -39,6 +39,50 @@ fn handshake_and_tool_list() {
 }
 
 #[test]
+fn new_session_accepts_bit_depth_and_defaults_to_24_bit() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    let r = rpc(&mut s, 1, "tools/list", json!({}));
+    let new_session = r["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "new_session").unwrap();
+    let supported = [
+        (json!(16), "Int16"),
+        (json!("16"), "Int16"),
+        (json!(24), "Int24"),
+        (json!("24"), "Int24"),
+        (json!(32), "Float32"),
+        (json!("32"), "Float32"),
+        (json!("32f"), "Float32"),
+    ];
+    let advertised = new_session["inputSchema"]["properties"]["bit_depth"]["enum"].as_array().unwrap();
+    assert_eq!(advertised.len(), supported.len());
+    for (argument, expected) in supported {
+        assert!(advertised.contains(&argument), "{argument} is not advertised");
+        tool(&mut s, "new_session", json!({"bit_depth": argument}));
+        assert_eq!(session(&mut s)["bit_depth"], expected, "{argument}");
+    }
+    tool(&mut s, "new_session", json!({}));
+    assert_eq!(session(&mut s)["bit_depth"], "Int24");
+}
+
+#[test]
+fn new_session_rejects_an_unsupported_bit_depth_without_replacing_the_session() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    tool(&mut s, "new_session", json!({"name": "Keep this session", "template": "demo", "bit_depth": 16}));
+    let before = session(&mut s);
+    for bit_depth in [json!(20), json!("64"), Value::Null] {
+        for (name, arguments) in [
+            ("new_session", json!({"name": "Discard this request", "bit_depth": bit_depth})),
+            ("execute", json!({"command": "session.new", "params": {"name": "Discard this request", "bit_depth": bit_depth}})),
+        ] {
+            let r = rpc(&mut s, 1, "tools/call", json!({"name": name, "arguments": arguments}));
+            let result = &r["result"];
+            assert_eq!(result["isError"], true, "{name} accepted {bit_depth}: {r}");
+            assert!(result["content"][0]["text"].as_str().unwrap().contains("bit_depth"), "{r}");
+            assert_eq!(session(&mut s), before, "{name} replaced the session for {bit_depth}");
+        }
+    }
+}
+
+#[test]
 fn agent_builds_and_mixes_a_session() {
     let mut s = Server::new(Headless::new(Engine::default()));
     // 1. New demo session.
@@ -204,4 +248,81 @@ fn batch_accepts_empty_and_limit_sized_calls_in_order() {
             assert_eq!(result["result"]["text"], at.to_string());
         }
     }
+}
+
+/// A fresh directory under the temp dir, removed on drop (also when an assertion panics).
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("cannot remove stale {}: {e}", dir.display()),
+        }
+        // `create_dir` (not `create_dir_all`) fails if the directory still exists.
+        std::fs::create_dir(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// #2028: `bounce_mix` takes `bit_depth` as a number, as `file.bounce_mix` does, and the number
+/// reaches the bounce (16-bit is smaller than the default 24-bit), not only the string form.
+#[test]
+fn bounce_mix_takes_a_numeric_bit_depth() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    tool(&mut s, "new_session", json!({"template": "demo"}));
+    let tmp = TempDir::new("soundcraft-bit-depth");
+    let dir = &tmp.0;
+    let bounce = |s: &mut Server<Headless>, file: &str, bit_depth: Value| {
+        let path = dir.join(file);
+        tool(s, "bounce_mix", json!({"path": path.to_string_lossy(), "start": 0, "end": 4800, "bit_depth": bit_depth}));
+        std::fs::metadata(&path).unwrap().len()
+    };
+    let int16 = bounce(&mut s, "int16.wav", json!(16));
+    let str16 = bounce(&mut s, "str16.wav", json!("16"));
+    let int24 = bounce(&mut s, "int24.wav", json!(24));
+    let float32 = bounce(&mut s, "float32.wav", json!("32f"));
+    assert_eq!(int16, str16, "16 and \"16\" bounce alike");
+    assert!(int16 < int24 && int24 < float32, "{int16} < {int24} < {float32}");
+}
+
+/// #2028 review: a depth the bounce cannot write is refused, through MCP and the engine command,
+/// instead of a successful 24-bit bounce. No file is written.
+#[test]
+fn bounce_mix_refuses_an_unsupported_bit_depth() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    tool(&mut s, "new_session", json!({"template": "demo"}));
+    let tmp = TempDir::new("soundcraft-bad-bit-depth");
+    let dir = &tmp.0;
+    for (i, bit_depth) in [json!(8), json!(20), json!("8"), json!("24-bit")].into_iter().enumerate() {
+        let path = dir.join(format!("mix{i}.wav"));
+        let args = json!({"path": path.to_string_lossy(), "start": 0, "end": 4800, "bit_depth": bit_depth});
+        let r = rpc(&mut s, 1, "tools/call", json!({"name": "bounce_mix", "arguments": args}));
+        assert_eq!(r["result"]["isError"], true, "bit_depth {bit_depth}: {r}");
+        let args = json!({"command": "file.bounce_mix", "params": args});
+        let r = rpc(&mut s, 2, "tools/call", json!({"name": "execute", "arguments": args}));
+        assert_eq!(r["result"]["isError"], true, "execute bit_depth {bit_depth}: {r}");
+        assert!(!path.exists(), "bit_depth {bit_depth} wrote {}", path.display());
+    }
+}
+
+#[test]
+fn new_session_advertises_saved_templates_and_a_null_rate() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    let r = rpc(&mut s, 1, "tools/list", json!({}));
+    let new_session = r["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "new_session").unwrap();
+    let props = &new_session["inputSchema"]["properties"];
+    // A schema-following client can pass a template path, and null to keep the template's rate.
+    assert_eq!(props["template"]["type"], "string", "the template is advertised as text: {}", props["template"]);
+    assert!(props["template"].get("enum").is_none(), "a template path is allowed: {}", props["template"]);
+    let rate_types = props["sample_rate"]["type"].as_array().expect("the rate's types");
+    assert!(rate_types.contains(&json!("null")) && rate_types.contains(&json!("integer")), "{}", props["sample_rate"]);
 }

@@ -49,9 +49,10 @@ pub fn start() {
                     if let Some(rs) = &cc.wgpu_render_state {
                         log::info!("soundcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                     }
+                    soundcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                     let engine = if query().contains("empty") { Engine::default() } else { soundcraft_engine::demo::demo_engine() };
                     let player = soundcraft_playback::Player::new(Arc::new(engine.session().clone()));
-                    let app = SoundApp::new(engine, Some(player), Services::default());
+                    let app = SoundApp::new(engine, Some(player), Services::default()).with_control(crate::api::install(cc.egui_ctx.clone()));
                     Ok(Box::new(WebShell { app, inbox: Rc::default(), samples: Rc::default() }))
                 }),
             )
@@ -182,30 +183,46 @@ impl WebShell {
         }
     }
 
-    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) {
+    /// Imports one file; true when it was MIDI whose tempo or meter replaced the session's. What an audio import could
+    /// not do is added to `warnings`, for the caller to say once the whole batch is in.
+    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>, warnings: &mut Vec<String>) -> bool {
         let _language = localization::enter(self.app.ui.language);
         let e = &mut self.app.engine;
         let at = e.session().edit.selection.start.max(0);
+        let mut tempo_replaced = false;
         let result = match purpose {
             // Asks first when the open session has changes: the bytes wait for the answer.
-            Purpose::Session => return soundcraft_ui_egui::dialogs::open_session_bytes(&mut self.app, name, bytes),
+            Purpose::Session => {
+                soundcraft_ui_egui::dialogs::open_session_bytes(&mut self.app, name, bytes);
+                return false;
+            }
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
-                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|_| {
+                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|placed| {
                     e.push_undo(localization::text("Import Audio"), before);
-                    localized_format!("Imported {name}", name = name)
+                    // What the import could not do, as the desktop app says it.
+                    placed["warning"].as_str().map_or_else(
+                        || localized_format!("Imported {name}", name = name),
+                        |why| {
+                            let why = localization::error_text(why);
+                            warnings.push(why.clone());
+                            why
+                        },
+                    )
                 })
             }
             Purpose::Midi => {
                 let before = e.session_arc();
                 io::import_midi_bytes(e, &bytes, at, true).map(|_| {
+                    tempo_replaced = e.session().tempo != before.tempo;
                     e.push_undo(localization::text("Import MIDI"), before);
                     localized_format!("Imported {name}", name = name)
                 })
             }
         };
         self.app.ui.status = result.unwrap_or_else(|err| err.to_string());
+        tempo_replaced
     }
 }
 
@@ -214,8 +231,33 @@ impl eframe::App for WebShell {
         self.take_drops(ctx);
         self.take_path_prompt(ctx);
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
+        let mut tempo_replaced = false;
+        let mut warnings = Vec::new();
         for (purpose, name, bytes) in pending {
-            self.handle(purpose, name, bytes);
+            tempo_replaced |= self.handle(purpose, name, bytes, &mut warnings);
+        }
+        if !warnings.is_empty() {
+            // A later file of the batch must not hide what an earlier one could not do: the status line has the latest
+            // file's, then the earlier warnings (compared whole: the name of one file can end like another's). It is said
+            // as it now reads, for screen readers.
+            let mut line = self.app.ui.status.clone();
+            let mut said: Vec<&str> = Vec::new();
+            for w in &warnings {
+                if *w != self.app.ui.status && !said.contains(&w.as_str()) {
+                    said.push(w);
+                    line = format!("{line} · {w}");
+                }
+            }
+            self.app.ui.say(line);
+        }
+        if tempo_replaced {
+            // #1702: say so when a MIDI file's tempo or meter replaced the session's, as the desktop app does.
+            // The notice goes first, so a long file name can't push it off the status bar, and once per batch,
+            // so a later file in the same drop can't overwrite it.
+            let _language = localization::enter(self.app.ui.language);
+            // It is also announced through the status line's live region, for screen readers.
+            let notice = format!("{} {}", soundcraft_ui_egui::import::midi_tempo_replaced(), self.app.ui.status);
+            self.app.ui.say(notice);
         }
         let samples = std::mem::take(&mut *self.samples.borrow_mut());
         for (read, bytes) in samples {
@@ -224,12 +266,14 @@ impl eframe::App for WebShell {
         self.app.logic(ctx);
         // A prompt opened during this frame becomes a picker on the next one.
         self.take_path_prompt(ctx);
+        self.app.close_path(ctx);
     }
 
     /// Forward raw input to the shared app hook so scripted gestures and host-key protection behave like the desktop
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.app.raw_input_hook(ctx, raw);
+        self.app.before_input(ctx, raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

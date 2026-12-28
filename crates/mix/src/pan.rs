@@ -1,12 +1,18 @@
 use super::{ChannelFormat, MAX_CHANNELS, PanLaw, Speaker, SpeakerPos, SurroundPan, SurroundParams, db_to_gain, gains};
 
 /// Per-block routing gains: `m[src][dst]`.
-type Matrix = [[f32; MAX_CHANNELS]; MAX_CHANNELS];
+pub(crate) type Matrix = [[f32; MAX_CHANNELS]; MAX_CHANNELS];
 
 /// How a source is panned: the stereo pan pair (mono uses `[0]`) and the optional surround pan.
 pub(crate) struct PanSpec<'a> {
     pub(crate) stereo: [f32; 2],
     pub(crate) surround: Option<&'a SurroundPan>,
+}
+
+/// Where the two channels of a mono instrument, which renders in stereo, go with its one panner at `pan`: in the middle
+/// it leaves them left and right, and towards a side it brings both there.
+pub fn mono_instrument_pan(pan: f32) -> [f32; 2] {
+    [(2.0 * pan - 1.0).max(-1.0), (2.0 * pan + 1.0).min(1.0)]
 }
 
 pub(crate) fn identity_matrix(n: usize) -> Matrix {
