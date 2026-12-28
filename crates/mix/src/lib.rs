@@ -2142,10 +2142,8 @@ impl MixEngine {
                 let spec = PanSpec { stereo, surround };
                 // With the session's LFE low-pass on, the panner's LFE send goes through it apart.
                 let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
-                let m = match &lfe_send {
-                    Some(split) => split.rest,
-                    None => build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law),
-                };
+                let whole = || build_matrix(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law);
+                let m = lfe_send.as_ref().map_or_else(whole, |split| split.rest);
                 let filtered = match (&lfe_send, strip.lfe.sends.get_mut(i)) {
                     (Some(split), Some(feed)) => {
                         feed.aim(route_number(&snd.target));

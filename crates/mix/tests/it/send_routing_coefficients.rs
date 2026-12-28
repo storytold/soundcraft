@@ -3,7 +3,7 @@
 
 use craft_audio::AudioBuffer;
 use soundcraft_dsp::pan::PanLaw;
-use soundcraft_mix::{MAX_CHANNELS, MixEngine, main_channels};
+use soundcraft_mix::{MAX_MAIN_CHANNELS, MixEngine, main_channels};
 use soundcraft_model::{BusId, ChannelFormat, Clip, Route, SEND_SLOTS, SendSlot, Session, SourceAudio, SourceId, SurroundPan, TrackId, TrackKind};
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ struct Fixture {
 fn destination(fixture: &mut Fixture, format: ChannelFormat) {
     fixture.session.busses.iter_mut().find(|bus| bus.id == fixture.bus).unwrap().format = format;
     let capture = if format == ChannelFormat::Mono { ChannelFormat::Stereo } else { format };
-    fixture.session.outputs[0].format = if capture.channels() > MAX_CHANNELS { ChannelFormat::Ambisonics(3) } else { capture };
+    fixture.session.outputs[0].format = if capture.channels() > MAX_MAIN_CHANNELS { ChannelFormat::Ambisonics(3) } else { capture };
     let consumer = fixture.session.track_mut(fixture.consumer).unwrap();
     consumer.format = capture;
     consumer.mixer.pan = if capture == ChannelFormat::Stereo { vec![-1.0, 1.0] } else { Vec::new() };
@@ -279,7 +279,7 @@ fn sends_beyond_ten_slots_remain_audible_and_live() {
 #[test]
 fn oversized_internal_route_keeps_sixteen_channels_with_valid_capture() {
     let fixture = fixture(ChannelFormat::Ambisonics(7), ChannelFormat::Ambisonics(7));
-    check(&mut engine(), &fixture, &signal(64)[..MAX_CHANNELS]);
+    check(&mut engine(), &fixture, &signal(64)[..MAX_MAIN_CHANNELS]);
 }
 
 #[test]
