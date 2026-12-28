@@ -116,15 +116,18 @@ Nothing is kept while the transport stands still. A key still down at Stop gets 
 (a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest
 (Retrospective Record then says that some of what was played was lost, also when it makes no clip). A record pass empties it,
 and so does Retrospective Record once it made a clip, so a second Retrospective Record adds nothing.
-While a loop plays on after the clip, the buffer keeps what is in it instead: the next clip is the
-loop again, and holds that and what you play next, so it does not replace the first.
 When the audio engine does not answer a Stop within a tenth of a second, the clip is made of what
 is there, and the status line and the reply (`confirmed: false`) say its last notes may be missing.
 Punching out while the transport plays on starts it over from there, and so does a clip made while
-the transport still plays: what you play next is kept for the next one (round a loop, with what the
-first one held, as said above). Opening or starting another session lets it go. Input Quantize applies, on the
-session's grid (a note it would move out of the clip stays where it was played), and Event › Restore
-Performance brings back the notes as played. One **Undo** removes the clip.
+the transport still plays: what you play next is kept for the next one. Until the next playback,
+Retrospective Record does not replace a clip it made, or a take you punched out, earlier in the same
+playback (round a loop, every clip is the loop again): within its range the new clip holds what that
+one holds, edits included, and what you undid or deleted does not come back. A muted or locked
+earlier clip stays as it is, under the new one. The part after a separation in an earlier clip is a
+new clip, and is replaced like any other. Opening or starting another session lets it go. Input
+Quantize applies, on the session's grid (a note it would move out of the clip stays where it was
+played), and Event › Restore Performance brings back the notes as played. One **Undo** removes the
+clip.
 
 ## If something is lost
 

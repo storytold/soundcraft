@@ -284,24 +284,25 @@ pub fn remove_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
 pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     let t = TimeCtx::of(s);
     let Some(tr) = s.track(track) else { return Vec::new() };
-    let mut out = Vec::new();
-    for c in tr.clips() {
-        let Some(isect) = c.range().intersect(&range) else { continue };
-        let mut part = c.clone();
-        if isect.start > part.start {
-            let old = part.start;
-            part.trim_start_to(isect.start);
-            rebase_midi_start(&mut part, old, t);
-            part.fade_in = Fade::default();
-        }
-        if isect.end < part.end() {
-            part.trim_end_to(isect.end);
-            part.fade_out = Fade::default();
-        }
-        part.start -= range.start;
-        out.push(part);
+    tr.clips().iter().filter_map(|c| part_of(c, range, t)).collect()
+}
+
+/// What `c` holds within `range`: the clip trimmed to the range, relative to `range.start`.
+fn part_of(c: &Clip, range: Range, t: TimeCtx<'_>) -> Option<Clip> {
+    let isect = c.range().intersect(&range)?;
+    let mut part = c.clone();
+    if isect.start > part.start {
+        let old = part.start;
+        part.trim_start_to(isect.start);
+        rebase_midi_start(&mut part, old, t);
+        part.fade_in = Fade::default();
     }
-    out
+    if isect.end < part.end() {
+        part.trim_end_to(isect.end);
+        part.fade_out = Fade::default();
+    }
+    part.start -= range.start;
+    Some(part)
 }
 
 /// The material [`clear_range`] removes from `range`: [`copy_range`] without the time- and edit-locked
@@ -318,30 +319,37 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     let mut merged = soundcraft_midi::Sequence::default();
     {
         let t = TimeCtx::of(s);
-        let base = t.ticks(range.start);
-        for part in copy_range(s, track, range).into_iter().filter(|c| !c.muted) {
-            let at = t.ticks(range.start.saturating_add(part.start)).saturating_sub(base);
-            let len = t.ticks(range.start.saturating_add(part.end())).saturating_sub(base).saturating_sub(at);
-            let ClipContent::Midi { sequence } = part.content else { continue };
-            for mut n in sequence.notes.into_iter().filter(|n| (0..len).contains(&n.start)) {
-                n.length = n.length.min(len - n.start);
-                n.start += at;
-                merged.notes.push(n);
-            }
-            for mut c in sequence.ctrls.into_iter().filter(|c| (0..len).contains(&c.tick)) {
-                c.tick += at;
-                merged.ctrls.push(c);
-            }
-            for mut e in sequence.sysex.into_iter().filter(|e| (0..len).contains(&e.tick)) {
-                e.tick += at;
-                merged.sysex.push(e);
-            }
+        for c in s.track(track).into_iter().flat_map(|tr| tr.clips()).filter(|c| !c.muted) {
+            add_midi_part(&mut merged, c, range, t);
         }
     }
     merged.sort();
     let id = s.new_clip_id();
     place_clip(s, track, Clip::midi(id, name, range.start, range.len(), merged));
     true
+}
+
+/// Add to `into`, a sequence that starts where `range` does, what the MIDI clip `c` holds within
+/// `range`. The caller sorts it.
+pub(crate) fn add_midi_part(into: &mut soundcraft_midi::Sequence, c: &Clip, range: Range, t: TimeCtx<'_>) {
+    let Some(part) = part_of(c, range, t) else { return };
+    let base = t.ticks(range.start);
+    let at = t.ticks(range.start.saturating_add(part.start)).saturating_sub(base);
+    let len = t.ticks(range.start.saturating_add(part.end())).saturating_sub(base).saturating_sub(at);
+    let ClipContent::Midi { sequence } = part.content else { return };
+    for mut n in sequence.notes.into_iter().filter(|n| (0..len).contains(&n.start)) {
+        n.length = n.length.min(len - n.start);
+        n.start += at;
+        into.notes.push(n);
+    }
+    for mut c in sequence.ctrls.into_iter().filter(|c| (0..len).contains(&c.tick)) {
+        c.tick += at;
+        into.ctrls.push(c);
+    }
+    for mut e in sequence.sysex.into_iter().filter(|e| (0..len).contains(&e.tick)) {
+        e.tick += at;
+        into.sysex.push(e);
+    }
 }
 
 /// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
