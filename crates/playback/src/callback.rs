@@ -1,13 +1,13 @@
 use super::{
-    Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
-    Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, PreparedPathPdc, Range, Receiver, Samples, Sender, Session, Shared,
-    StateGenerations, StripMeter, TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
+    Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_MAIN_CHANNELS, MeterSnapshot, MixEngine, Ordering,
+    OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, PreparedPathPdc, Range, Receiver, Samples, Sender,
+    Session, Shared, StateGenerations, StripMeter, TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::ParamAdmission;
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, Parts, PartsMaker, PreparedSendSession, main_first_channel, midi_port_bit, midi_thru};
 use soundcraft_model::{ChannelFormat, TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
@@ -57,6 +57,11 @@ pub struct AudioHealth {
 }
 
 impl Fault {
+    /// Whether the output still plays: the engine runs, the device is there, and it has not stalled.
+    pub(crate) fn works(&self) -> bool {
+        !self.lost()
+    }
+
     /// True while the output cannot play: a block panicked, the stream was lost, or the device
     /// stopped asking for audio. Unlike [`Fault::trouble`], it keeps answering after the UI has
     /// been told.
@@ -172,14 +177,14 @@ enum PathTransfer {
 pub(crate) struct Publication {
     path: Option<PathChange>,
     retired_path: Option<PreparedPathPdc>,
-    pub(crate) session: Option<Arc<Session>>,
+    pub(crate) session: Option<PreparedSendSession>,
     /// The number the MIDI outputs know the session by.
     generation: u64,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
     auditions: Option<Auditions>,
     gone: Vec<TrackId>,
-    old_session: Option<Arc<Session>>,
+    old_session: Option<PreparedSendSession>,
     old_mix: Option<MixEngine>,
     /// The callback's buffers for another main format, and what they replaced.
     output: Option<(Vec<Vec<f32>>, line::Line)>,
@@ -211,7 +216,7 @@ impl Publication {
     }
 
     fn new(
-        session: Arc<Session>,
+        session: PreparedSendSession,
         generation: u64,
         instances: Vec<PreparedInstance>,
         failed: Vec<(TrackId, usize)>,
@@ -283,7 +288,7 @@ pub(crate) struct AudioState {
     pub(crate) device_buffer_frames: usize,
     rx: Receiver<Cmd>,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) session: Arc<Session>,
+    pub(crate) session: PreparedSendSession,
     session_generation: u64,
     /// The session the last rendered block is of.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -308,7 +313,7 @@ pub(crate) struct AudioState {
     /// The block just rendered (planar, main channels), before it joins `line`.
     pending: Vec<Vec<f32>>,
     /// Stereo fold-down gains per main channel (used when the device has fewer channels).
-    fold: [(f32, f32); MAX_CHANNELS],
+    fold: [(f32, f32); MAX_MAIN_CHANNELS],
     /// The rendered frames that wait to be played: how many, the position in them (fractional) of
     /// the next frame out, and the frames. The last one is the frame before `next`.
     pub(crate) pending_len: usize,
@@ -351,8 +356,8 @@ pub(crate) struct AudioState {
     /// `input` is captured on the interface the output opened on, as [`Cmd::Input`] said.
     one_interface: bool,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
-    /// holds may be older than the device period, so the first callback that reads it again keeps
-    /// only the newest input ([`record::InputRing::keep_latest`]).
+    /// holds is from before anyone listened, so the first callback that reads it again drops it
+    /// ([`record::InputRing::clear`]).
     input_unread: bool,
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
@@ -474,8 +479,19 @@ pub(crate) const MIDI_EVENTS: usize = 256;
 
 /// Live MIDI events waiting to be played: all that one callback can find in the queue from the
 /// devices, on top of as many still waiting from the callbacks before. More than that counts as
-/// lost input for the ports concerned (see `capture_midi`).
+/// lost input for the port that has the most in it (see `capture_midi`).
 pub(crate) const MIDI_WAITING: usize = 2 * midi::INCOMING;
+
+/// The bit ([`midi_port_bit`]) of the port with the most events in `waiting`.
+fn busiest_port(waiting: &[(i64, LiveMidi)]) -> u64 {
+    let mut counts = [0usize; 64];
+    for (_, e) in waiting {
+        if let Some(n) = counts.get_mut(midi_port_bit(e.port).trailing_zeros() as usize) {
+            *n += 1;
+        }
+    }
+    (0..64u32).zip(counts).max_by_key(|(_, n)| *n).map_or(0, |(bit, _)| 1u64 << bit)
+}
 
 /// For a main mix of `main` channels, and a line with the device's `hardware` channels, as the output paths play on
 /// them, behind those.
@@ -521,7 +537,7 @@ impl AudioState {
             rx,
             shared,
             mix: new_engine(sr),
-            session,
+            session: PreparedSendSession::owned_with_budget(session, 0),
             session_generation: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             rendered: None,
@@ -719,7 +735,7 @@ impl AudioState {
                         self.drop_waiting();
                     }
                     self.fold = fold_gains(&s);
-                    let old = std::mem::replace(&mut self.session, s);
+                    let old = std::mem::replace(&mut self.session, PreparedSendSession::owned_with_budget(s, 0)).into_source();
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
@@ -1200,17 +1216,23 @@ impl AudioState {
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
             }
-            if self.midi_pending.len() < self.midi_pending.capacity() {
-                // Due a callback after it arrived, and not before what arrived ahead of it: the
-                // list is in order of arrival, so its last entry is the latest due.
-                let due = callback.saturating_sub(age).max(0);
-                let due = self.midi_pending.last().map_or(due, |(last, _)| due.max(*last));
-                self.midi_pending.push((due, e));
-            } else {
-                // More than can wait: this event is not played (it is recorded), and its port
-                // lets go of its notes.
-                unplayed |= midi_port_bit(e.port);
+            // More than can wait: the port that fills the list lets go of its notes, and what it has
+            // in this callback is not played (it is recorded). Another port, whose event may be the
+            // one that finds the list full, plays on. A port goes once a callback, so the list is
+            // counted no more often than there are ports.
+            if unplayed & midi_port_bit(e.port) == 0 && self.midi_pending.len() >= self.midi_pending.capacity() {
+                let most = busiest_port(&self.midi_pending);
+                self.midi_pending.retain(|(_, p)| most & midi_port_bit(p.port) == 0);
+                unplayed |= most;
             }
+            if unplayed & midi_port_bit(e.port) != 0 {
+                continue;
+            }
+            // Due a callback after it arrived, and not before what arrived ahead of it: the
+            // list is in order of arrival, so its last entry is the latest due.
+            let due = callback.saturating_sub(age).max(0);
+            let due = self.midi_pending.last().map_or(due, |(last, _)| due.max(*last));
+            self.midi_pending.push((due, e));
         }
         if record || take.waiting().is_some() {
             // Nothing arrived after these losses: their marks close the callback's events.
@@ -1297,8 +1319,8 @@ impl AudioState {
     /// Render until the frame at `read` can be played: it waits, and so do the `ahead` frames after
     /// it that the filter reads. `left` more frames, `step` apart, follow it in this callback;
     /// nothing past what they read is rendered, since a frame rendered early is one whose input
-    /// was monitored late.
-    fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, monitoring: bool) {
+    /// was monitored late. The whole device callback takes `demand` frames.
+    fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, demand: usize, monitoring: bool) {
         while self.read as usize + ahead >= self.pending_len {
             // The frames before the end are all played before the transport stops. The filter reads
             // silence after them.
@@ -1307,7 +1329,7 @@ impl AudioState {
                 break;
             }
             let last = (self.read + step * left as f64) as usize;
-            self.render_next((last + ahead + 1).saturating_sub(self.pending_len));
+            self.render_next((last + ahead + 1).saturating_sub(self.pending_len), demand);
         }
     }
 
@@ -1323,6 +1345,13 @@ impl AudioState {
             self.pending_latency = self.mix.latency;
         }
         self.pending_len = waiting + n;
+    }
+
+    /// Like [`Self::set_hardware_channels`], for `channels` outputs of which only the first `main` are
+    /// the main device's.
+    pub(crate) fn set_outputs(&mut self, channels: usize, main: usize) {
+        self.set_hardware_channels(channels);
+        self.mix.set_main_device_outputs(main);
     }
 
     /// Tell the mix how many output channels the device has, before it plays or when it changes.
@@ -1377,8 +1406,9 @@ impl AudioState {
         self.shared.position.store(self.pos, Ordering::Relaxed);
     }
 
-    /// Render the next block at the session rate, of `quantum` frames at most, for `line`.
-    fn render_next(&mut self, quantum: usize) {
+    /// Render the next block at the session rate, of `quantum` frames at most, for `line`. The whole
+    /// device callback takes `demand` frames.
+    fn render_next(&mut self, quantum: usize, demand: usize) {
         let mut n = quantum.clamp(1, BLOCK);
         if let Some(l) = self.looped
             && self.next >= l.end
@@ -1419,11 +1449,10 @@ impl AudioState {
                 self.mix.input = vec![vec![0.0; BLOCK]; ch];
             }
             if self.input_unread {
-                // Stale input could not be trimmed yet (the device held the lock): silence
-                // rather than old frames, until `keep_latest` succeeds.
+                // Nobody hears the input (a keyboard plays through the stopped engine): leave it.
                 self.mix.input.iter_mut().for_each(|c| c.iter_mut().take(n).for_each(|x| *x = 0.0));
             } else {
-                ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
+                ring.pop_into(&mut self.mix.input, n, demand, self.session.sample_rate.hz());
             }
         }
         self.due_midi(n);
@@ -1432,7 +1461,7 @@ impl AudioState {
         self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
         self.mix.punch = self.punch;
         self.install_render_path();
-        self.mix.render(&self.session, self.next, n, &mut self.pending);
+        self.mix.render_prepared(&self.session, self.next, n, &mut self.pending);
         self.rendered_since_reset = self.playing;
         // The block played the auditions.
         self.mix.audition.clear();
@@ -1590,12 +1619,19 @@ impl AudioState {
 
     /// Fill an interleaved device buffer.
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
-        self.fill_session(out, channels);
-        self.preview.mix(&self.shared.preview, out, channels);
+        self.fill_part(out, channels, out.len() / channels.max(1));
+    }
+
+    /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
+    /// filled in one device callback: no input arrives between them.
+    pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        self.fill_session(out, channels, device_frames);
+        let main = self.mix.main_device_outputs(channels.max(1));
+        self.preview.mix(&self.shared.preview, out, channels, main);
     }
 
     /// The session's part of it: silence while nothing plays or is monitored.
-    fn fill_session(&mut self, out: &mut [f32], channels: usize) {
+    fn fill_session(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
         // The speed is read once: the callback renders at the speed it keeps for the ages of
@@ -1712,21 +1748,13 @@ impl AudioState {
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
         let audio_monitoring = self.input.is_some() && soundcraft_mix::hears_audio_input(&self.session);
         if !self.playing && !audio_monitoring {
-            // Nothing reads the monitor input now; keep it from piling up into latency.
-            if let Some(ring) = &self.input {
-                ring.clear();
-            }
+            // Nothing reads the monitor input now. It fills the ring and is dropped there.
             self.input_unread = true;
-        } else if self.input_unread {
-            // Reading it again: the input device may have refilled it after the last clear, or
-            // that clear was skipped while the device held the lock. Keep only this callback's
-            // worth of the newest input (in session frames: the callback's device frames at this
-            // step, and what the filter reads ahead), so monitoring starts fresh. If the device
-            // holds the lock now, the input reads as silence (`render_next`) and this is tried
-            // again next time.
-            let session_rate = self.session.sample_rate.hz();
-            let session_frames = (callback_frames as f64 * step).ceil() as usize + ahead;
-            self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(session_frames, session_rate));
+        } else if std::mem::take(&mut self.input_unread)
+            && let Some(ring) = &self.input
+        {
+            // Reading it again: what is queued is from before anyone listened.
+            ring.clear();
         }
         let monitoring = midi_live || auditioning || audio_monitoring;
         if !self.playing && !monitoring {
@@ -1759,14 +1787,18 @@ impl AudioState {
             self.stamp_heard(next, self.waiting_latency());
             return;
         }
-        let first = main_first_channel(&self.session, channels);
+        let main = self.mix.main_device_outputs(channels);
+        // Session frames the whole device callback takes, of which this may be a part, and what the
+        // filter reads ahead.
+        let demand = (device_frames as f64 * step).ceil() as usize + ahead;
+        let first = main_first_channel(&self.session, main);
         if !midi_live {
             self.drop_midi();
         }
         // The compensation of the block this fill's first frame comes from.
         let mut first_latency = None;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
-            self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), monitoring);
+            self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), demand, monitoring);
             first_latency.get_or_insert(self.waiting_latency());
             let sounding = self.playing || monitoring;
             if sounding {
@@ -1775,7 +1807,7 @@ impl AudioState {
             }
             // The output paths' channels wait behind the main mix's in the same line.
             let nch = self.pending.len();
-            write_frame(frame, first..channels, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
+            write_frame(frame, first..main, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
         }
         if self.playing {
             self.move_playhead();
@@ -2235,7 +2267,7 @@ fn write_frame(
             let main = match c.checked_sub(first) {
                 Some(0) if channels == 1 => 0.5 * l + 0.5 * r,
                 Some(0) => l,
-                Some(1) => r,
+                Some(1) if channels > 1 => r,
                 _ => 0.0,
             };
             *o = out_sample(main + physical(c));
@@ -2393,6 +2425,8 @@ pub(crate) struct Side {
     /// How many plugins the engine can retire at its next synchronization: what it held at the last one, and every
     /// instance sent since.
     may_retire: usize,
+    /// Plugins that couldn't start as the session sent has them (see [`Side::take_trouble`]).
+    trouble: Vec<((TrackId, usize), super::PluginTrouble)>,
     /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     #[cfg(test)]
@@ -2466,6 +2500,15 @@ impl Heard {
     }
 }
 
+/// Whether the plugin in `slot` (an insert index or [`soundcraft_mix::INSTRUMENT_SLOT`]) is active, on an active track
+/// that plays its plugins and not a render made with them.
+fn is_active(s: &Session, track: TrackId, slot: usize) -> bool {
+    s.track(track).filter(|t| !t.inactive && !soundcraft_mix::plays_render(s, t)).is_some_and(|t| {
+        let plugin = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot).and_then(Option::as_ref) };
+        plugin.is_some_and(|p| p.active)
+    })
+}
+
 impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
@@ -2500,6 +2543,7 @@ impl Side {
             revision: 0,
             maker: PartsMaker::default(),
             may_retire: 0,
+            trouble: Vec::new(),
             #[cfg(test)]
             failed: Vec::new(),
             playing: false,
@@ -2583,6 +2627,7 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.trouble.retain(|(slot, _)| *slot != key);
         self.touched.remove(&key);
         self.settled.remove(&key);
         self.untouched.retain(|(t, slot, _)| (*t, *slot) != key);
@@ -2902,6 +2947,14 @@ impl Side {
         Ok(())
     }
 
+    /// The plugins that didn't start as the session has them, each told once. One that is inactive in `s`, or on an
+    /// inactive track or one that plays its render, wouldn't play anyway: it waits here until it would.
+    pub(crate) fn take_trouble(&mut self, s: &Session) -> Vec<((TrackId, usize), super::PluginTrouble)> {
+        let (told, waiting) = std::mem::take(&mut self.trouble).into_iter().partition(|((track, slot), _)| is_active(s, *track, *slot));
+        self.trouble = waiting;
+        told
+    }
+
     /// Forgets the slots (and closes the editors) whose plugin `s` removed or replaced by another,
     /// without creating anything: for a player whose output is gone, so its editor handles stay
     /// current. A width change keeps the slot: the instance is still that plugin, and its state
@@ -3020,6 +3073,16 @@ impl Side {
         let key = PreparedPathPdc::session_key(&session);
         let mut path = (self.path_key != Some(key)).then(|| PathChange(PreparedPathPdc::prepare_reusing(&session, BLOCK, self.spare_path.take())));
         let new_plan = path.is_some();
+        // Scan before locking a coalescible slot. The index and its document move together,
+        // including when the callback returns the previous snapshot for control-side disposal.
+        // A stalled callback can leave arbitrarily many sealed edits queued. Bound
+        // the extra indexes to the same window as prepared offers. Overflow edits
+        // still publish their exact snapshot and use the ordinary send reader.
+        let session = if self.publications.len() < soundcraft_mix::MAX_OFFERS {
+            PreparedSendSession::owned(session)
+        } else {
+            PreparedSendSession::owned_with_budget(session, 0)
+        };
         // Keep only the last edit in the most recent pending slot. A rate change, new hosted
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
@@ -3034,7 +3097,7 @@ impl Side {
             && let Ok(mut pending) = slot.try_lock()
             && pending.session.as_ref().is_some_and(|s| s.main_format() == session.main_format())
         {
-            let old = pending.session.replace(Arc::clone(&session));
+            let old = pending.session.replace(session);
             let old_path = path.and_then(|change| pending.path.replace(change));
             pending.generation = self.revision;
             if auditions.is_some() {
@@ -3144,7 +3207,7 @@ impl Side {
     /// it can replace. The parts are made before the slot is taken, so the callback never waits for them.
     fn replace_waiting(
         &mut self,
-        session: &Arc<Session>,
+        session: &PreparedSendSession,
         tracks: &HashSet<TrackId>,
         path: &mut Option<PathChange>,
         auditions: Option<Auditions>,
@@ -3161,7 +3224,7 @@ impl Side {
         let gone = had.difference(tracks).copied().collect();
         let may_retire = self.may_retire.max(self.maker.plugins());
         let ahead = Ahead { path: None, output: None, parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
-        let mut next = Publication::new(Arc::clone(session), self.revision, Vec::new(), Vec::new(), gone, auditions, ahead);
+        let mut next = Publication::new(session.clone(), self.revision, Vec::new(), Vec::new(), gone, auditions, ahead);
         // What it replaces is dropped here, once the slot is free again.
         let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };
         next.auditions = next.auditions.or_else(|| pending.auditions.take());
@@ -3276,6 +3339,10 @@ impl Side {
                 state: None,
                 refused: None,
                 active: made.is_some(),
+                trouble: match &made {
+                    Some(new) if new.plugin.is_ready() => new.refused_state.then_some(super::PluginTrouble::SettingsRefused),
+                    _ => Some(super::PluginTrouble::NotLoaded),
+                },
             };
             if made.is_none() && was_live {
                 plan.failed.push(key);
@@ -3325,6 +3392,7 @@ impl Side {
             if let Some(refused) = slot.refused {
                 self.refused.insert(slot.key, refused);
             }
+            self.trouble.extend(slot.trouble.map(|trouble| (slot.key, trouble)));
             if let Some(held) = slot.held {
                 self.untouched.push((slot.key.0, slot.key.1, held));
                 self.touched.insert(slot.key);
@@ -3367,11 +3435,12 @@ struct PreparedSlot {
     state: Option<Box<dyn PluginStateReader>>,
     refused: Option<Refused>,
     active: bool,
+    trouble: Option<super::PluginTrouble>,
 }
 
 /// ITU stereo fold-down gains for each main channel of a session.
-fn fold_gains(s: &Session) -> [(f32, f32); MAX_CHANNELS] {
-    let mut g = [(0.0, 0.0); MAX_CHANNELS];
+fn fold_gains(s: &Session) -> [(f32, f32); MAX_MAIN_CHANNELS] {
+    let mut g = [(0.0, 0.0); MAX_MAIN_CHANNELS];
     let f = s.main_format();
     let sp = f.speakers();
     if sp.len() == f.channels() {

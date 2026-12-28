@@ -21,21 +21,34 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
 
 /// The name an output or send selector shows for `r`. A route to an output path this session does
 /// not have (a deleted path in an older session, or an imported track's), or to one that does not
-/// fit the device, is marked unavailable: it plays nothing.
+/// fit the device, is marked unavailable: it plays nothing. One on a device that was asked for but
+/// has not asked for audio yet is marked "Opening": it may still be refused.
 pub(crate) fn output_name(app: &SoundApp, r: &Route) -> String {
     let name = route_name(app, r);
     let Route::Hardware(path) = r else { return name };
-    if output_available(app, path) { name } else { format!("{name} ({})", crate::localization::text("Unavailable")) }
+    let found = app.engine.session().outputs.iter().enumerate().find(|(_, p)| p.name.eq_ignore_ascii_case(path));
+    let Some((index, p)) = found else { return format!("{name} ({})", crate::localization::text("Unavailable")) };
+    if index == 0 {
+        return name;
+    }
+    let (first, count) = (usize::from(p.first_channel), p.format.channels());
+    if !crate::panels::more_outputs::connected(app, first, count) {
+        format!("{name} ({})", crate::localization::text("Unavailable"))
+    } else if !crate::panels::more_outputs::confirmed(app, first, count) {
+        // Its device was asked for but has not answered yet: it may still be refused.
+        format!("{name} ({})", crate::localization::text("Opening"))
+    } else {
+        name
+    }
 }
 
-/// Whether this session has the output path `path` and it fits the device in use. With no device open, every path does.
+/// Whether this session has the output path `path` and it belongs to a connected output device.
+/// With no device open, every path does.
 pub(crate) fn output_available(app: &SoundApp, path: &str) -> bool {
-    let channels = output_channels(app);
     let paths = &app.engine.session().outputs;
-    paths
-        .iter()
-        .position(|p| p.name.eq_ignore_ascii_case(path))
-        .is_some_and(|index| index == 0 || channels == 0 || usize::from(paths[index].first_channel) + paths[index].format.channels() <= channels)
+    paths.iter().position(|p| p.name.eq_ignore_ascii_case(path)).is_some_and(|index| {
+        index == 0 || crate::panels::more_outputs::connected(app, usize::from(paths[index].first_channel), paths[index].format.channels())
+    })
 }
 
 /// The first "Bus N" from the bus count on that no bus, track or output path is called, for New
@@ -311,18 +324,20 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
 
 /// The output paths a track output or send selector lists, as (label, the name `track.output` or
 /// `mix.send` is given): the main path, then the other paths in I/O Setup. Only the paths I/O
-/// Setup holds are offered; Default there makes one for every pair of the device.
+/// Setup holds are offered; Default there makes one for every pair of the device. A path whose
+/// device has not answered yet is labelled "Opening", and can still be chosen.
 pub(crate) fn output_path_choices(app: &SoundApp) -> Vec<(String, String)> {
     let session = app.engine.session();
     let main_name = session.outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
     let mut choices = vec![(main_name, "main".to_string())];
-    choices.extend(session.outputs.iter().skip(1).map(|path| (path.name.clone(), path.name.clone())));
+    choices.extend(session.outputs.iter().skip(1).map(|path| {
+        let (first, count) = (usize::from(path.first_channel), path.format.channels());
+        // A path on a device that has not answered yet may still be refused: say so, as I/O Setup does.
+        let opening = crate::panels::more_outputs::connected(app, first, count) && !crate::panels::more_outputs::confirmed(app, first, count);
+        let label = if opening { format!("{} ({})", path.name, crate::localization::text("Opening")) } else { path.name.clone() };
+        (label, path.name.clone())
+    }));
     choices
-}
-
-/// The device's output channels as the output and send selectors use them (0 when unknown).
-pub(crate) fn output_channels(app: &SoundApp) -> usize {
-    app.player.as_ref().map_or(0, |player| usize::from(player.device_channels))
 }
 
 /// What other tracks than `id` have as their input (`input`) or as their output, by the names the commands take: the
@@ -686,7 +701,7 @@ fn targets(s: &Session, clicked: TrackId, reach: Reach, pick: Pick, count_up: bo
             TrackKind::Aux => pick != Pick::HardwareInput || reach == Reach::Selected,
             TrackKind::Instrument | TrackKind::Folder => !input,
             TrackKind::Midi => !input && t.instrument.is_some(),
-            TrackKind::Master | TrackKind::Vca | TrackKind::Video => false,
+            TrackKind::Master | TrackKind::Vca | TrackKind::Video | TrackKind::BasicFolder => false,
         };
         if !takes {
             reached.unfit += usize::from(reach == Reach::Selected);
@@ -834,6 +849,7 @@ mod tests {
             let mut app = SoundApp::new(engine, None, Services::default());
             let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
             player.device_channels = channels;
+            player.main_device_channels = channels;
             app.player = Some(player);
 
             let made = app.run("mix.headphone_mix", json!({"tracks": ["Vox"], "output": "Singer"})).unwrap();
@@ -1064,7 +1080,7 @@ mod midi_input_tests {
             ("MIDI:10:Drum Pad", "Drum Pad ch 10"),
             ("MIDI:*:Keys", "Keys"),
             ("MIDI:2:*", "All ch 2"),
-            ("MIDI:99:*", "All MIDI"),
+            ("MIDI:16:*", "All ch 16"),
             ("none", "All MIDI"),
         ] {
             app.run("track.input", json!({"tracks": [midi], "input": input})).unwrap();
@@ -1117,7 +1133,7 @@ mod route_target_tests {
             app.run("track.new", json!({"name": name, "kind": kind, "format": "mono"})).unwrap();
         }
         let verb = app.engine.session().track_by_name("Verb").unwrap().id.0;
-        app.run("track.input", json!({"track": verb, "input": "Send"})).unwrap();
+        app.run("track.input", json!({"track": verb, "input": "Send", "create_bus": true})).unwrap();
         app
     }
 
@@ -1131,7 +1147,7 @@ mod route_target_tests {
 
     fn set(app: &mut SoundApp, track: &str, key: &str, value: &str) {
         let id = app.engine.session().track_by_name(track).unwrap().id.0;
-        app.run(&format!("track.{key}"), json!({"track": id, key: value})).unwrap();
+        app.run(&format!("track.{key}"), json!({"track": id, key: value, "create_bus": true})).unwrap();
     }
 
     fn add(app: &mut SoundApp, name: &str, kind: &str) {
