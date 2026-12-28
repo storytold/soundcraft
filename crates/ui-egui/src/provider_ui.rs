@@ -7,6 +7,19 @@ pub fn document_id(app: &SoundApp) -> u64 {
     app.doc_epoch
 }
 pub fn choose(app: &mut SoundApp, id: &str) -> Option<Result<Value, String>> {
+    // A Save behind an unfinished one is not queued, so say so.
+    Some(request_choice(app, id)?.and_then(|request| {
+        let request = request.ok_or_else(|| text("A provider save of this project is still in progress; save again when it finishes"))?;
+        Ok(pending_choice(&request))
+    }))
+}
+
+fn pending_choice(request: &str) -> Value {
+    json!({"pending":"fileProvider","requestId":request})
+}
+
+/// `Ok(None)` means an earlier save of this document is past its chooser and unfinished.
+fn request_choice(app: &mut SoundApp, id: &str) -> Option<Result<Option<String>, String>> {
     let host = app.services.file_providers.clone();
     let doc = document_id(app);
     if !host.enabled() {
@@ -25,10 +38,7 @@ pub fn choose(app: &mut SoundApp, id: &str) -> Option<Result<Value, String>> {
         return None;
     }
     let name = host.filename(doc).unwrap_or_else(|| suggested_name(&app.engine.session().name, "scraftz"));
-    Some(
-        host.choose_request(doc, app.engine.revision, name, id == "session.save_as")
-            .map(|request| json!({"pending":"fileProvider","requestId":request})),
-    )
+    Some(host.choose_request(doc, app.engine.revision, name, id == "session.save_as"))
 }
 
 /// A close/open/quit continuation belongs to one interactive save request and its actual capture.
@@ -47,10 +57,10 @@ pub(crate) fn close_capture_identity(app: &SoundApp) -> Option<(&str, u64, Optio
 
 /// Save from the Save Changes prompt uses exactly the same provider chooser as menu Save.
 pub(crate) fn save_before_replacing(app: &mut SoundApp, next: &(String, Value)) -> Option<Result<Value, String>> {
-    let result = choose(app, "session.save")?;
-    Some(result.and_then(|value| {
-        let request =
-            value["requestId"].as_str().ok_or_else(|| text("Finish the pending provider save before starting another close operation"))?.to_owned();
+    let result = request_choice(app, "session.save")?;
+    Some(result.and_then(|request| {
+        let request = request.ok_or_else(|| text("Finish the pending provider save before starting another close operation"))?;
+        let value = pending_choice(&request);
         app.dialogs.provider_after_save = Some(AfterSave { doc: document_id(app), request, captured_revision: None, next: next.clone() });
         Ok(value)
     }))
@@ -344,6 +354,16 @@ mod provider_routing_tests {
         assert!(app.dialogs.provider_after_save.is_none());
         assert!(host.take_events().is_empty(), "coalescing an in-flight snapshot must not emit a fresh chooser");
         assert!(!app.quit_requested);
+        for command in ["session.save", "session.save_as"] {
+            app.ui.status.clear();
+            crate::menus::invoke_menu(&mut app, command, "File > Save Session");
+            assert!(app.ui.status.contains("still in progress"), "{command} must not be dropped silently");
+            app.ui.status.clear();
+            assert!(crate::menus::invoke_shortcut_dialog(&mut app, command));
+            assert!(app.ui.status.contains("still in progress"), "{command} shortcut must not be dropped silently");
+        }
+        assert!(host.take_events().is_empty());
+        assert!(app.dialogs.open.is_none());
     }
 
     #[test]
@@ -489,69 +509,71 @@ mod provider_routing_tests {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod delivery_recovery_tests {
     use super::*;
     use crate::file_providers::{Capture, Command, Host};
     use soundcraft_engine::{Engine, io};
     use std::sync::Arc;
 
-    fn audio_app() -> SoundApp {
+    fn audio_app() -> Result<SoundApp, String> {
         let mut engine = Engine::default();
         let audio = craft_audio::AudioBuffer { sample_rate: engine.session().sample_rate.hz(), channels: vec![vec![0.0, 0.25, -0.5, 0.75]] };
         let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-        let wav = craft_audio::encode(&audio, &options).unwrap();
-        io::import_audio_bytes(&mut engine, "Original.wav", &wav, None, None, 0).unwrap();
-        SoundApp::new(engine, None, crate::Services::default())
+        let wav = craft_audio::encode(&audio, &options).map_err(|e| e.to_string())?;
+        io::import_audio_bytes(&mut engine, "Original.wav", &wav, None, None, 0).map_err(|e| e.to_string())?;
+        Ok(SoundApp::new(engine, None, crate::Services::default()))
     }
 
-    fn connect(app: &SoundApp) -> Host {
+    fn connect(app: &SoundApp) -> Result<Host, String> {
         let host = app.services.file_providers.clone();
-        host.set_session("0123456789abcdef0123456789abcdef".into()).unwrap();
-        host.connect("test".into(), "Provider".into(), "account".into()).unwrap();
-        host
+        host.set_session("0123456789abcdef0123456789abcdef".into())?;
+        host.connect("test".into(), "Provider".into(), "account".into())?;
+        Ok(host)
     }
 
-    fn capture_next(app: &mut SoundApp, host: &Host) -> (String, Capture, Arc<soundcraft_model::Session>, Vec<u8>) {
+    fn capture_next(app: &mut SoundApp, host: &Host) -> Result<(String, Capture, Arc<soundcraft_model::Session>, Vec<u8>), String> {
         let mut commands = host.take_commands();
         assert_eq!(commands.len(), 1);
-        let Command::Save { request, doc, destination, name, save_as } = commands.remove(0) else { panic!("expected actual Save command") };
+        let Command::Save { request, doc, destination, name, save_as } = commands.remove(0) else {
+            return Err("expected actual Save command".into());
+        };
         assert_eq!(destination, "provider");
         assert_eq!(doc, document_id(app));
         app.capture_plugin_states();
         let capture = Capture { doc, revision: app.engine.revision, name, save_as };
         record_close_capture(app, &request, doc, capture.revision);
         let snapshot = app.engine.session_arc();
-        let bytes = io::session_provider_bundle(&snapshot).unwrap();
-        host.capture(&request, capture.clone(), bytes.clone()).unwrap();
-        (request, capture, snapshot, bytes)
+        let bytes = io::session_provider_bundle(&snapshot).map_err(|e| e.to_string())?;
+        host.capture(&request, capture.clone(), bytes.clone())?;
+        Ok((request, capture, snapshot, bytes))
     }
 
-    fn assert_audio_bundle(bytes: &[u8], expected: &soundcraft_model::Session) {
+    fn assert_audio_bundle(bytes: &[u8], expected: &soundcraft_model::Session) -> Result<(), String> {
         assert!(bytes.starts_with(b"PK\x03\x04"));
         let mut decoded = Engine::default();
-        assert!(io::open_provider_session_bytes(&mut decoded, "Recovery.scraftz", bytes).unwrap().is_empty());
+        assert!(io::open_provider_session_bytes(&mut decoded, "Recovery.scraftz", bytes).map_err(|e| e.to_string())?.is_empty());
         assert_eq!(decoded.session().tracks.len(), expected.tracks.len());
         assert_eq!(decoded.session().sources.len(), expected.sources.len());
         for source in &expected.sources {
-            let original = expected.pool.get(source.id).unwrap();
-            let restored = decoded.session().pool.get(source.id).unwrap();
+            let original = expected.pool.get(source.id).ok_or("the captured session lost a source")?;
+            let restored = decoded.session().pool.get(source.id).ok_or("the bundle lost a source")?;
             assert_eq!(restored.buffer.sample_rate, original.buffer.sample_rate);
             assert_eq!(restored.buffer.channels, original.buffer.channels, "native bundle must retain every source sample");
         }
+        Ok(())
     }
 
     #[test]
     fn delivery_failure_reaches_app_consumer_keeps_audio_drafts_and_close_open_until_retry() {
-        let mut app = audio_app();
-        let host = connect(&app);
+        let mut app = audio_app().unwrap();
+        let host = connect(&app).unwrap();
         let ctx = egui::Context::default();
         let value = save_before_replacing(&mut app, &("app.quit".into(), json!({}))).unwrap().unwrap();
         let request = value["requestId"].as_str().unwrap().to_string();
         host.take_events();
         host.resolve_dialog(&request, "provider", "Recovery.scraftz").unwrap();
-        let (_, capture, snapshot, bytes) = capture_next(&mut app, &host);
-        assert_audio_bundle(&bytes, &snapshot);
+        let (_, capture, snapshot, bytes) = capture_next(&mut app, &host).unwrap();
+        assert_audio_bundle(&bytes, &snapshot).unwrap();
         app.run("track.new", json!({"count":1,"format":"mono"})).unwrap();
         let revision = app.engine.revision;
         assert_ne!(revision, capture.revision);
@@ -581,8 +603,8 @@ mod delivery_recovery_tests {
         choose(&mut app, "session.save").unwrap().unwrap();
         let retry = host.take_events().remove(0).metadata["requestId"].as_str().unwrap().to_string();
         host.resolve_dialog(&retry, "provider", "Recovery.scraftz").unwrap();
-        let (_, captured, snapshot, bytes) = capture_next(&mut app, &host);
-        assert_audio_bundle(&bytes, &snapshot);
+        let (_, captured, snapshot, bytes) = capture_next(&mut app, &host).unwrap();
+        assert_audio_bundle(&bytes, &snapshot).unwrap();
         assert_eq!(snapshot.tracks.len(), current.tracks.len());
         host.publish_events_with(|_, _| Ok::<(), ()>(()), |_| {});
         host.result(retry, "saved".into(), "recovered".into()).unwrap();
@@ -596,13 +618,13 @@ mod delivery_recovery_tests {
 
     #[test]
     fn accepted_reentrant_checkpoint_preserves_later_edits_and_plugin_state_draft() {
-        let mut app = audio_app();
-        let host = connect(&app);
+        let mut app = audio_app().unwrap();
+        let host = connect(&app).unwrap();
         choose(&mut app, "session.save").unwrap().unwrap();
         let request = host.take_events().remove(0).metadata["requestId"].as_str().unwrap().to_string();
         host.resolve_dialog(&request, "provider", "Captured.scraftz").unwrap();
-        let (_, capture, snapshot, bytes) = capture_next(&mut app, &host);
-        assert_audio_bundle(&bytes, &snapshot);
+        let (_, capture, snapshot, bytes) = capture_next(&mut app, &host).unwrap();
+        assert_audio_bundle(&bytes, &snapshot).unwrap();
         app.run("track.new", json!({"count":1,"format":"mono"})).unwrap();
         let current = app.engine.session_arc();
         let revision = app.engine.revision;
@@ -630,14 +652,14 @@ mod delivery_recovery_tests {
 
     #[test]
     fn an_ack_for_clean_engine_state_cannot_clean_a_plugin_draft_or_resume_close() {
-        let mut app = audio_app();
-        let host = connect(&app);
+        let mut app = audio_app().unwrap();
+        let host = connect(&app).unwrap();
         let ctx = egui::Context::default();
         let value = save_before_replacing(&mut app, &("app.quit".into(), json!({}))).unwrap().unwrap();
         let request = value["requestId"].as_str().unwrap().to_string();
         host.take_events();
         host.resolve_dialog(&request, "provider", "Captured.scraftz").unwrap();
-        let (_, capture, snapshot, _) = capture_next(&mut app, &host);
+        let (_, capture, snapshot, _) = capture_next(&mut app, &host).unwrap();
         host.publish_events_with(|_, _| Ok::<(), ()>(()), |_| {});
         let draft = (app.engine.session().tracks[0].id, 0);
         app.editor_states.push(draft);

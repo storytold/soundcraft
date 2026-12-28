@@ -811,6 +811,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Recent on this device" => "此设备上最近使用的文件",
         "Saved to the provider. The close, open or quit that followed was cancelled; repeat it to continue." => "已保存到提供方。随后的关闭、打开或退出操作已取消；请重新执行以继续。",
         "Finish or cancel the open save choice first" => "请先完成或取消当前打开的保存选择",
+        "A provider save of this project is still in progress; save again when it finishes" => "此项目的提供方保存仍在进行中；请在完成后再次保存",
         "{name} was not imported because the session changed" => "由于会话已更改，未导入 {name}",
         "unknown or unavailable provider resource" => "提供方资源未知或不可用",
         "too many pending provider reads" => "待处理的提供方读取过多",

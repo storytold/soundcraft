@@ -200,6 +200,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Salvo no provedor. O fechamento, a abertura ou a saída que viria em seguida foi cancelado; repita a ação para continuar."
         }
         "Finish or cancel the open save choice first" => "Conclua ou cancele a escolha de salvamento aberta primeiro",
+        "A provider save of this project is still in progress; save again when it finishes" => {
+            "Ainda há um salvamento deste projeto no provedor em andamento; salve novamente quando ele terminar"
+        }
         "{name} was not imported because the session changed" => "{name} não foi importado porque a sessão mudou",
         "unknown or unavailable provider resource" => "Recurso do provedor desconhecido ou indisponível",
         "too many pending provider reads" => "Há leituras do provedor pendentes demais",

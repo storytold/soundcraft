@@ -42,7 +42,9 @@ and accompanying fields (including bytes) from event.detail. The API exposes:
 - snapshot() reports connected/enabled, provider identity, resources, active document and pending work.
 
 Every interactive Save and Save As emits saveDialog with requestId, documentId, revision, name,
-saveAs and the existing resourceId where relevant. Repeated Save (or repeated Save As) while pending is coalesced; the other kind is refused until the open choice is resolved.
+saveAs and the existing resourceId where relevant. Repeated Save (or repeated Save As) while its choice is open is coalesced; the other kind is refused until the open choice is resolved.
+While a resolved save is unfinished, another Save or Save As of that document is refused with a status
+message; save again when it finishes.
 After the choice, the editor freezes native document state and all supported media. A provider
 save event owns bytes (Uint8Array), bytesLength, destination=provider and the exact captured
 revision. The host MUST acknowledge only after durable persistence. Later edits remain dirty.
