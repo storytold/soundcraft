@@ -351,9 +351,9 @@ impl GuiLink {
         if let Some(s) = g.sizer.take() {
             s.set_target(None, false);
         }
-        // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
-        // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
         if g.created
+            // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
+            // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
             && let Some(f) = unsafe { g.gui.as_ref() }.and_then(|v| v.destroy)
         {
             // SAFETY: the plugin exists and has a created GUI; destroyed exactly once.

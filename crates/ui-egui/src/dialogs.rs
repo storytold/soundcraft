@@ -138,6 +138,15 @@ pub enum Dialog {
         at: Samples,
         bpm: f64,
     }, // from double-clicking the tempo ruler
+    /// A key change at `at`: a new one that replaces what is there (Event > Add Key Change), or with `edits` the one that
+    /// is there (the Key ruler).
+    KeyChange {
+        at: Samples,
+        key: soundcraft_engine::keys::Key,
+        /// The key as its note was last chosen: switching the scale there and back keeps that spelling.
+        picked: soundcraft_engine::keys::Key,
+        edits: bool,
+    },
     Spot(crate::spot::Spot),
     Fades {
         shape: String,
@@ -402,6 +411,7 @@ impl Dialogs {
             Dialog::PathPrompt { .. } => "path",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
+            Dialog::KeyChange { .. } => "key_change",
             Dialog::Spot(_) => "spot",
             Dialog::Fades { .. } => "fades",
             Dialog::Elastic { .. } => "elastic_properties",
@@ -432,7 +442,7 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects, or a reading of the old session.
+    /// session can reuse those ids for other objects, or one that holds a key change or a reading of the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
@@ -456,6 +466,7 @@ impl Dialogs {
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
+                    | Dialog::KeyChange { .. }
                     | Dialog::Position(_)
                     | Dialog::ScrollToTrack(_)
             )
@@ -511,6 +522,24 @@ impl Dialogs {
         let Some(d) = memory_location::Location::edit(e.session(), id) else { return false };
         self.set(Dialog::MemoryLocation(Box::new(d)));
         true
+    }
+
+    /// The Key Change dialog the Key ruler opens for `at`, filled in with the key in force there. OK edits the change at
+    /// `at`, or adds one when none is there.
+    pub(crate) fn open_key_change(&mut self, e: &Engine, at: Samples) {
+        let edits = e.session().key_signatures.iter().any(|(t, _)| *t == at);
+        self.open_key_change_as(e, at, edits);
+    }
+
+    /// The Key Change dialog Event > Add Key Change opens for `at`. OK always adds: the key it picks replaces what the
+    /// position holds, also when a change there is gone by then.
+    pub(crate) fn open_add_key_change(&mut self, e: &Engine, at: Samples) {
+        self.open_key_change_as(e, at, false);
+    }
+
+    fn open_key_change_as(&mut self, e: &Engine, at: Samples, edits: bool) {
+        let key = crate::edit_window::key_at(e.session(), at);
+        self.set(Dialog::KeyChange { at, key, picked: key, edits });
     }
 
     /// Groups list › Modify Group…: the creation dialog, pre-filled from an existing group. False
@@ -798,6 +827,10 @@ impl Dialogs {
             }
             "event.quantize" => {
                 Dialog::Number { cmd: id.into(), title: "Quantize strength".into(), key: "strength".into(), value: 100.0, suffix: "%".into() }
+            }
+            "event.add_key_change" => {
+                self.open_add_key_change(e, e.session().edit.selection.start.max(0));
+                return true;
             }
             "edit.fades_create" => Dialog::Fades { shape: "equal power".into() },
             "edit.strip_silence" => {
@@ -1362,6 +1395,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::DeletePlaylists { .. } => "Delete Unused Playlists",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
+        Dialog::KeyChange { .. } => "Key Change",
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
@@ -1658,6 +1692,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
                 Dialog::Number { .. }
                 | Dialog::TempoChange { .. }
+                | Dialog::KeyChange { .. }
                 | Dialog::Fades { .. }
                 | Dialog::Elastic { .. }
                 | Dialog::Session { .. }
@@ -1670,6 +1705,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::RenameClip { .. }
                 | Dialog::AutoRename { .. } => {}
                 Dialog::Spot(d) => {
+                    d.refresh(app.engine.session(), app.engine.revision);
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
                         keep = false;

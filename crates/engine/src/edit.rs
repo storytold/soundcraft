@@ -964,9 +964,9 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
 ///
 /// A [`Fade`] always runs from silence to full level over its own length, so it can't say "the rest of a longer
 /// fade": trimmed, one side of the crossfade would start or stop at full level on top of the other. A fade no
-/// other clip overlaps is left as it is.
-pub(crate) fn keep_cut_crossfades(c: &Clip, clips: &[Clip], range: Range) -> Option<Clip> {
-    if !c.is_audio() {
+/// other clip overlaps is left as it is, and so is one of a clip whose gain is bypassed: its line would not be heard.
+pub(crate) fn keep_cut_crossfades(s: &Session, c: &Clip, clips: &[Clip], range: Range) -> Option<Clip> {
+    if !c.is_audio() || soundcraft_mix::clip_gain_bypassed(s, c.id) {
         return None;
     }
     let cut = |span: Range| {
@@ -1060,7 +1060,7 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     let mut out = Vec::new();
     for c in tr.clips() {
         let Some(isect) = c.range().intersect(&range) else { continue };
-        let mut part = keep_cut_crossfades(c, tr.clips(), range).unwrap_or_else(|| c.clone());
+        let mut part = keep_cut_crossfades(s, c, tr.clips(), range).unwrap_or_else(|| c.clone());
         if isect.start > part.start {
             let old = part.start;
             trim_start(&mut part, isect.start);

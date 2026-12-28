@@ -67,11 +67,12 @@ fn fade_curve_handle_at(s: &Session, tl: Rect, lane: Rect, clip: &Clip, p: Pos2)
 
 pub const CLIP_FADER_TRAVEL: f32 = 200.0;
 
-/// Bottom-left of an audio clip's visible part, when Clip Gain Info is on or the clip has gain and it fits.
+/// Bottom-left of an audio clip's visible part, when Clip Gain Info is on or the clip has gain, or a bypassed one, and it fits.
 pub fn clip_gain_icon(s: &Session, tl: Rect, lane: Rect, clip: &Clip) -> Option<Rect> {
     let x0 = x_of(s, tl, clip.start).max(lane.min.x);
     let x1 = x_of(s, tl, clip.end()).min(lane.max.x);
-    let shown = matches!(clip.content, ClipContent::Audio { .. }) && (s.edit.flag("view.clip.gain_info") || clip.gain_db.abs() > 0.01);
+    let has_gain = || clip.gain_db.abs() > 0.01 || soundcraft_mix::clip_gain_bypassed(s, clip.id);
+    let shown = matches!(clip.content, ClipContent::Audio { .. }) && (s.edit.flag("view.clip.gain_info") || has_gain());
     (shown && x1 - x0 >= 48.0 && lane.height() >= 30.0).then(|| Rect::from_min_size(pos2(x0 + 4.0, lane.max.y - 16.0), vec2(9.0, 13.0)))
 }
 

@@ -80,6 +80,7 @@ mod listen;
 mod live_midi;
 mod meter;
 mod midi;
+pub use midi::{GLOBAL_MIDI_OFFSET, GLOBAL_MIDI_OFFSET_LIMIT};
 mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 mod overview;
@@ -102,6 +103,7 @@ use automation::{
     Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_fader, send_gain, send_ramp, transport_at, volume_level,
     with_level,
 };
+pub use clips::{clip_gain_bypassed, without_bypassed_gain};
 pub use freeze::{
     FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, same_freeze, set_frozen_late, set_frozen_source,
 };
@@ -126,7 +128,7 @@ pub use offline::{
     render_track_pre_fader, source_channels,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use overview::{BuiltOverview, Keep, OverviewStore};
+pub use overview::{BuiltOverview, Keep, OverviewStore, RecordedOverview, forget_recorded};
 use pan::{PanSpec, apply_matrix_span, build_matrix};
 pub use pan::{itu_stereo_fold, mono_instrument_pan};
 use param_steps::run_plugin;
@@ -145,6 +147,8 @@ pub use stream::{
     set_stream_cache_limit, source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures,
     whole,
 };
+#[cfg(target_arch = "wasm32")]
+pub use stream::{RecordedOverview, forget_recorded};
 use strip::{
     ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
     strip_format,
