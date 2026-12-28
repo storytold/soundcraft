@@ -135,6 +135,7 @@ fn instrument(app: &SoundApp) -> Node {
     if let Some(name) = app.engine.session().track(track).and_then(crate::mix_window::midi_instrument_insert_name) {
         return Node::submenu(text("Instrument"), vec![Node::Item(Item::new(app_row("instrument", Value::Null), name).enabled(false))])
             .keyed("Track > Instrument")
+            .open_with_disabled_children(true)
             .enabled(!app.ui.show_preferences);
     }
     let current = app.engine.session().track(track).and_then(|t| t.instrument.clone());
