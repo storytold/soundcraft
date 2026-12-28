@@ -14,15 +14,18 @@ repository = "https://github.com/storytold/soundcraft"
 craft-score = { git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
+craft-i18n = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 # internal
 soundcraft-interchange = { path = "crates/interchange" }
 soundcraft-time = { path = "crates/time" }
+soundcraft-ltc = { path = "crates/ltc" }
 soundcraft-midi = { path = "crates/midi" }
 soundcraft-video = { path = "crates/video" }
 soundcraft-dsp = { path = "crates/dsp" }
 soundcraft-clap-host = { path = "crates/clap-host" }
 soundcraft-vst3-host = { path = "crates/vst3-host" }
 soundcraft-au-host = { path = "crates/au-host" }
+soundcraft-winmm-midi = { path = "crates/winmm-midi" }
 soundcraft-model = { path = "crates/model" }
 soundcraft-mix = { path = "crates/mix" }
 soundcraft-engine = { path = "crates/engine" }
@@ -41,6 +44,8 @@ log = "0.4"
 # All date/time conversion goes through chrono (no hand-rolled calendar code beyond the 400-year range extension; AGENTS.md).
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 rayon = "1"
+# Realtime priority for the audio threads on Linux.
+thread-priority = "3.1.1"
 # Whether an output path is one of the inputs (the CLI refuses to replace an input unless asked).
 same-file = "1"
 proptest = "1"
@@ -53,11 +58,12 @@ cfb = "0.15"
 zip = { version = "9", default-features = false }
 cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # MIDI input devices. Pinned: it talks to the system's MIDI service and runs on its threads.
-# Only soundcraft-playback depends on it, and only on Linux, macOS and Windows; there it builds
-# alsa (already used by cpal), coremidi + coremidi-sys, or the `windows` crate (already in the
-# tree). Its Android and web dependencies (jni, android-build, java-locator, dlopen2,
-# process_path, wasm-bindgen) are in Cargo.lock because the lock file covers every target, and
-# are never compiled for SoundCraft.
+# Only soundcraft-playback depends on it, and only on Linux and macOS; there it builds alsa
+# (already used by cpal) or coremidi + coremidi-sys. On Windows, MIDI input goes through
+# soundcraft-winmm-midi (#1890). Its Android and web dependencies (jni, android-build,
+# java-locator, dlopen2, process_path, wasm-bindgen) are in Cargo.lock because the lock file
+# covers every target, and are never compiled for SoundCraft; its Windows one (`windows`) is
+# built only for the other crates that use it (cpal among them).
 midir = "=0.11.1"
 
 # Which file paths stored in a session may be opened.
@@ -73,6 +79,10 @@ craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-lib
 # Standard MIDI Files and the note/controller model, shared with the other craft apps.
 craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016", features = ["serde"] }
 craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016", features = ["decode", "lossless-encode", "peaks", "serde"] }
+# Pan laws and the surround panner, shared with the other craft apps.
+craft-audio-dsp = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
+# Crash-safe file replacement, shared with the other craft apps.
+craft-atomic = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 # AAF property-stream framing, shared with the other craft apps.
 craft-aaf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
@@ -93,6 +103,7 @@ craft-behavior = { version = "0.1.0", git = "https://github.com/storytold/craft-
 # the framework's components draw in (craft-libs).
 craft-host = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-keymap = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
+craft-menu = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-theme = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 craft-window = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "abe14c9628064da59e386335f6ae2a4ecc97b016" }
 egui = { version = "0.37" }
