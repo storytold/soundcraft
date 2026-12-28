@@ -333,10 +333,10 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
 }
 
 /// Whether the transport plays once the requests already waiting for the host have run.
-pub(super) fn plays_on(e: &Engine) -> bool {
+pub(crate) fn plays_on(e: &Engine) -> bool {
     use crate::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => true,
         R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,
@@ -433,11 +433,6 @@ pub(crate) fn reference_kept_by_undo(from: &Session, to: &Session) -> Vec<(Strin
 
 fn reference_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.reference_tracks";
-    // `tracks_param` reads only a list, so a name or number there would fall through to the
-    // selected tracks and change the wrong ones.
-    if p.get("tracks").is_some_and(|v| !v.is_null() && !v.is_array()) {
-        return Err(bad(CMD, "`tracks` must be a list of track ids or names"));
-    }
     let tracks = tracks_required(e, CMD, p)?;
     let s = e.session();
     if let Some(t) = tracks.iter().find_map(|id| s.track(*id).filter(|t| !t.kind.is_midi())) {

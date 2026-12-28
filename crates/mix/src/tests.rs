@@ -567,6 +567,55 @@ fn an_inactive_track_does_not_solo_its_aux() {
     }
 }
 
+/// A basic folder has no audio path: it gets no strip, so even a generator left in its inserts
+/// (as a session file may hold) stays silent, and its members play through their own outputs
+/// exactly as before.
+#[test]
+fn a_basic_folder_renders_nothing_and_leaves_its_members_alone() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    let alone = render_range(&s, Range::new(0, 4800), 512);
+    let folder = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, None);
+    s.track_mut(member).unwrap().folder = Some(folder);
+    let mut tone = Insert::new("signal_generator");
+    tone.params.insert("freq".into(), 440.0);
+    s.track_mut(folder).unwrap().mixer.inserts[0] = Some(tone);
+    assert_eq!(render_range(&s, Range::new(0, 4800), 512), alone);
+}
+
+/// A basic folder gets no strip at all: no buffer, no meter and no plug-in instance for an
+/// insert a session file left on it, hosted or built in.
+#[test]
+fn a_basic_folder_gets_no_strip_or_plugin_instances() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    let folder = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, None);
+    s.track_mut(member).unwrap().folder = Some(folder);
+    let inserts = &mut s.track_mut(folder).unwrap().mixer.inserts;
+    inserts[0] = Some(Insert::new("signal_generator"));
+    inserts[1] = Some(Insert::new("clap:test.fake"));
+    assert!(instance_specs(&s).iter().all(|spec| spec.track != folder), "no hosted instance is prepared for it");
+    let mut eng = MixEngine::new(48_000.0, 512);
+    render_block(&mut eng, &s, 0);
+    assert!(eng.strips.contains_key(&member));
+    assert!(!eng.strips.contains_key(&folder) && !eng.meters.contains_key(&folder));
+}
+
+/// Soloing or muting a basic folder changes nothing: it is no solo source, so its members and
+/// every other track play on as before.
+#[test]
+fn a_soloed_or_muted_basic_folder_leaves_playback_unchanged() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    add_dc_track(&mut s, 0.25, 4800);
+    let before = render_range(&s, Range::new(0, 4800), 512);
+    let folder = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, None);
+    s.track_mut(member).unwrap().folder = Some(folder);
+    let flags = &mut s.track_mut(folder).unwrap().mixer;
+    flags.solo = true;
+    flags.mute = true;
+    assert!(!routing::any_solo(&s));
+    assert!(s.tracks.iter().all(|t| !solo_mutes(&s, t)));
+    assert_eq!(render_range(&s, Range::new(0, 4800), 512), before);
+}
+
 #[test]
 fn mono_center_pan_is_minus_3db() {
     let (s, _) = session_with_dc(0.5, 4800);
@@ -4533,7 +4582,7 @@ fn surround_busses_and_master_fader() {
         let x = 0.1 * (c + 1) as f32 + (1000 % 7) as f32 * 1e-3;
         assert!((ch[1000] - x * g).abs() < 1e-5, "channel {c}: {} vs {}", ch[1000], x * g);
     }
-    // A mono bus sums a stereo source like the old stereo bus did.
+    // A mono track reaches a mono bus at unity; only the aux's panner applies.
     let (mut s, t) = session_with_dc(0.5, 4800);
     let bus = s.add_bus("Mono", ChannelFormat::Mono);
     let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("M"));
@@ -4541,7 +4590,38 @@ fn surround_busses_and_master_fader() {
     s.track_mut(aux).unwrap().mixer.pan = vec![-1.0];
     s.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
     let out = render_range(&s, Range::new(0, 4800), 512);
-    assert!((out[0][1000] - 0.5 * gains(0.0, PanLaw::Minus3).0).abs() < 1e-6, "{}", out[0][1000]);
+    assert!((out[0][1000] - 0.5 * gains(-1.0, PanLaw::Minus3).0).abs() < 1e-6, "{}", out[0][1000]);
+}
+
+/// #1718: a mono track into a mono bus, by output or by send, has no panner,
+/// so the pan law applies once, at the aux that feeds the stereo main.
+#[test]
+fn mono_into_mono_bus_passes_at_unity() {
+    for by_send in [false, true] {
+        for pan in [0.0, -1.0, 0.7] {
+            let (mut s, t) = session_with_dc(0.5, 4800);
+            let bus = s.add_bus("Mono", ChannelFormat::Mono);
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("M"));
+            s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+            let tr = s.track_mut(t).unwrap();
+            tr.mixer.pan = vec![pan];
+            if by_send {
+                tr.mixer.output = Route::None;
+                let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+                send.level_db = 0.0;
+                send.pan = pan;
+                send.follow_main_pan = false;
+                tr.mixer.sends[0] = Some(send);
+            } else {
+                tr.mixer.output = Route::Bus(bus);
+            }
+            let out = render_range(&s, Range::new(0, 4800), 512);
+            let want = 0.5 * gains(0.0, PanLaw::Minus3).0;
+            for ch in &out[..2] {
+                assert!((ch[1000] - want).abs() < 1e-6, "send {by_send}, pan {pan}: {} vs {want}", ch[1000]);
+            }
+        }
+    }
 }
 
 #[test]
@@ -5631,6 +5711,7 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
         let params = crate::clips::clip_fx_params(s, c.id.0).unwrap();
         let mut fx = crate::clips::ClipFx::new(48_000.0, out.len());
         fx.configure(params);
+        fx.reset();
         for done in (0..len).step_by(4096) {
             let n = (len - done).min(4096);
             let mut block = vec![vec![0.0f32; n]; out.len()];
@@ -5672,8 +5753,8 @@ fn consolidate_clip_effects_cover_the_clip_and_its_tail() {
     }
 }
 
-/// A clip that starts a few frames into the selection, while the EQ's smoothers are still settling: the
-/// effect's 32-frame chunks must line up with the full-span render's.
+/// A clip that starts a few frames into the selection: it sounds as in a render of the full span, whose
+/// 32-frame effect chunks the clip's own line up with.
 #[test]
 fn consolidate_clip_effects_keep_the_reference_chunk_grid() {
     for offset in [1i64, 31, 32, 33, 1000] {
@@ -7433,7 +7514,7 @@ fn a_send_to_an_output_path_sums_into_its_hardware_channels() {
     let (main, hw) = render(&s);
     let centre = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
     assert!((hw[8] - centre).abs() < 1e-3 && (hw[9] - centre).abs() < 1e-3, "a centred mono send on Out 9-10: {hw:?}");
-    assert!((hw[4] - centre * db_to_gain(-6.0)).abs() < 1e-3, "the mono path takes the send as a mono bus does: {hw:?}");
+    assert!((hw[4] - 0.5 * db_to_gain(-6.0)).abs() < 1e-3, "the mono path takes the send as a mono bus does: {hw:?}");
     for (channel, sample) in hw.iter().enumerate().filter(|(channel, _)| ![4, 8, 9].contains(channel)) {
         assert!(sample.abs() < 1e-6, "channel {channel} stays silent: {hw:?}");
     }
@@ -8902,6 +8983,34 @@ fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
     assert!(peak > 0.0 && reduction > 0.0, "{peak} {reduction}");
     s.track_mut(master).unwrap().inactive = true;
     assert_eq!(shown(&s), (0.0, 0.0));
+}
+
+/// A surround mix folded onto a stereo main device plays on that device's two outputs only, so a
+/// path on the outputs of a further device doesn't wait for the master fader's inserts.
+#[test]
+fn a_path_on_a_further_device_does_not_wait_for_a_wider_main_mix() {
+    let mut s = Session::default();
+    s.outputs[0].format = ChannelFormat::Surround51;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    impulse_tracks(&mut s, 4096, 904, vec![Route::Hardware("Phones".into())]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Surround51, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(comp);
+    let arrives = |main: usize| {
+        let mut mix = MixEngine::new(48_000.0, 512);
+        mix.set_hardware_channels(4);
+        mix.set_main_device_outputs(main);
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        let mut phones = Vec::new();
+        for pos in (0..4096).step_by(512) {
+            mix.render(&s, pos, 512, &mut out);
+            phones.extend_from_slice(&mix.hardware_output()[2][..512]);
+        }
+        impulse_at(&phones)
+    };
+    assert_eq!(arrives(2), [1000]);
+    assert!(arrives(0)[0] > 1000, "on one device the mix reaches those outputs too");
 }
 
 /// Playback stops within the few milliseconds before a clip with an EQ. When the clip plays next, its EQ is as after any

@@ -520,7 +520,7 @@ fn an_imported_folder_does_not_share_a_bus_that_another_track_hears() {
     for kind in ["aux", "audio"] {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Return", "kind": kind})).unwrap();
-        e.execute("track.input", &json!({"tracks": ["Return"], "input": "FOLDER 1 BUS"})).unwrap();
+        e.execute("track.input", &json!({"tracks": ["Return"], "input": "FOLDER 1 BUS", "create_bus": true})).unwrap();
         import(&mut e, &session(), &["Folder 1"]);
         assert_ne!(folder_bus(&e, "Folder 1"), input(&e, "Return"), "{kind}");
     }
@@ -541,7 +541,7 @@ fn an_imported_track_does_not_play_into_the_new_bus_of_a_folder_that_has_the_nam
     let (mut e, mut donor) = (session(), session());
     e.execute("track.new", &json!({"name": "SONG", "kind": "folder"})).unwrap();
     donor.execute("track.new", &json!({"name": "Song", "kind": "folder"})).unwrap();
-    donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Song Bus 2"})).unwrap();
+    donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Song Bus 2", "create_bus": true})).unwrap();
     import(&mut e, &donor, &["Song", "T3"]);
     assert_ne!(output(&e, "T3 1"), folder_bus(&e, "Song"));
 }
@@ -552,7 +552,7 @@ fn an_imported_track_does_not_play_into_the_new_bus_of_a_folder_that_has_the_nam
 fn an_imported_output_does_not_count_as_a_listener_on_a_local_bus() {
     let (mut e, mut donor) = (session(), session());
     for song in [&mut e, &mut donor] {
-        song.execute("track.output", &json!({"tracks": ["T3"], "output": "Folder 1 1 Bus"})).unwrap();
+        song.execute("track.output", &json!({"tracks": ["T3"], "output": "Folder 1 1 Bus", "create_bus": true})).unwrap();
     }
     import(&mut e, &donor, &["T3", "Folder 1"]);
     assert_ne!(folder_bus(&e, "Folder 1 1"), output(&e, "T3"));
@@ -611,8 +611,8 @@ fn the_new_bus_of_an_imported_folder_has_no_name_that_the_donor_uses_for_another
     for imports in [&[&["Folder 1", "T3"][..]][..], &[&["Folder 1"], &["T3"]], &[&["T3"], &["Folder 1"]], &[&["T3"], &["Folder 1", "T3"]]] {
         let (mut e, mut donor) = (Engine::default(), session());
         e.execute("track.new", &json!({"name": "Folder 1"})).unwrap();
-        e.execute("track.input", &json!({"tracks": ["Folder 1"], "input": "Folder 1 Bus"})).unwrap();
-        donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Folder 1 1 Bus"})).unwrap();
+        e.execute("track.input", &json!({"tracks": ["Folder 1"], "input": "Folder 1 Bus", "create_bus": true})).unwrap();
+        donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Folder 1 1 Bus", "create_bus": true})).unwrap();
         for tracks in imports {
             import(&mut e, &donor, tracks);
         }
@@ -662,7 +662,7 @@ fn an_imported_bus_never_takes_the_name_of_an_output_path() {
     // Plain bus whose name an output path holds here.
     let (mut e, mut donor) = (Engine::default(), session());
     e.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
-    donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Phones"})).unwrap();
+    donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Phones", "create_bus": true})).unwrap();
     donor.execute("mix.send", &json!({"track": "T4", "slot": 0, "bus": "Phones"})).unwrap();
     let reply = import_reply(&mut e, &donor, &["T3", "T4"]);
     assert!(e.session().bus_by_name("Phones").is_none());
@@ -786,6 +786,7 @@ fn a_new_folder_made_inside_a_folder_keeps_both_whole() {
 #[test]
 fn a_track_moved_from_a_folder_to_a_new_one_plays_through_the_new_one() {
     let mut e = session();
+    e.execute("setup.io", &json!({"action": "create_output", "name": "Elsewhere", "first_channel": 2})).unwrap();
     let own = json!({"track": "T2", "output": "Elsewhere"});
     e.execute("track.output", &own).unwrap();
     let elsewhere = output(&e, "T2");
@@ -855,7 +856,8 @@ fn many_tracks_from_different_places_join_a_routing_folder_in_one_move() {
     for name in &loose {
         e.execute("track.new", &json!({"name": name})).unwrap();
     }
-    e.execute("track.output", &json!({"tracks": ["L7"], "output": "Out 3-4", "create_bus": false})).unwrap();
+    e.execute("setup.io", &json!({"action": "create_output", "name": "Out 3-4", "first_channel": 2})).unwrap();
+    e.execute("track.output", &json!({"tracks": ["L7"], "output": "Out 3-4"})).unwrap();
     let elsewhere = output(&e, "L7");
     // From the top level and from Folder 2 at once: each leaves its own bus for Folder 1's, wherever it starts.
     let mut picked: Vec<&str> = loose.iter().map(String::as_str).collect();

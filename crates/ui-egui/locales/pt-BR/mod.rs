@@ -306,6 +306,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Title" => "Título",
         "Track Color" => "Cor da faixa",
         "Track Height" => "Altura da faixa",
+        "Track height" => "Altura da faixa",
+        "Track height for {name}" => "Altura da faixa {name}",
         "Track options" => "Opções da faixa",
         "Track tint in the Edit window" => "Tonalidade das faixas na janela Edit",
         "Tracks" => "Faixas",
@@ -1646,7 +1648,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "invert" => "Inverter",
         "{sr} Hz{note}" => "{sr} Hz{note}",
         "Autosave failed: {e}" => "Falha ao salvar automaticamente: {e}",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
         "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
             "Não foi possível reproduzir: “{name}” não está em execução. Use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
@@ -1899,6 +1903,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enable GPU Processing" => "Ativar o processamento por GPU",
         "Enable Session File Auto Backup" => "Ativar o backup automático do arquivo da sessão",
         "Enable Track Notes Dialog" => "Ativar o diálogo de notas da pista",
+        "Czech" => "Tcheco",
         "English" => "Inglês",
         "Portuguese (Brazil)" => "Português (Brasil)",
         "French" => "Francês",
@@ -2325,7 +2330,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` deve ser um número inteiro de 0 a {max}",
     "`{k}` must be text" => "`{k}` deve ser texto",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` é um plugin hospedado; o AudioSuite só executa plugins internos (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` não tem uma pista chamada `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` não tem uma pista chamada `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` não tem o parâmetro `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` não é um instrumento",
     "`{name}` has more than a day of clips to scan" => "`{name}` tem mais de um dia de clipes para analisar",

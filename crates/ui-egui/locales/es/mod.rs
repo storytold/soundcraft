@@ -146,7 +146,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Backup Every" => "Copia de seguridad cada",
         "Basics" => "Básico",
         "Beat Detective" => "Beat Detective",
-        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce de {} terminado (pico {:.1} dBFS, {:.1} LUFS)",
+        "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)" => {
+            "Bounce de {} terminado (pico {:.1} dBFS, {:.1} LUFS, pico real {:.1} dBTP)"
+        }
         "Bouncing {} ({:.0}%)" => "Bounce de {} en curso ({:.0}%)",
         "Bus name: {name}" => "Nombre del bus: {name}",
         "C3" => "C3",
@@ -998,6 +1000,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm final ",
         "End to Fill Selection" => "Final hasta llenar la selección",
         "End to Insertion" => "Final hasta el punto de inserción",
+        "Czech" => "Checo",
         "English" => "Inglés",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
@@ -2190,7 +2193,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` debe ser un número entero de 0 a {max}",
     "`{k}` must be text" => "`{k}` debe ser texto",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` es un plug-in alojado; AudioSuite solo ejecuta plug-ins integrados (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` no tiene ninguna pista llamada `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` no tiene ninguna pista llamada `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` no tiene el parámetro `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` no es un instrumento",
     "`{name}` has more than a day of clips to scan" => "`{name}` tiene más de un día de clips que analizar",

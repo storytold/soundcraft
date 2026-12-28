@@ -212,6 +212,12 @@ pub struct UiState {
     pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
+    /// Window › Tuner. Not saved: a restart would open the audio input without being asked.
+    #[serde(skip)]
+    pub show_tuner: bool,
+    /// The device channel the tuner hears, from 0, and what its A4 is in Hz.
+    pub tuner_input: usize,
+    pub tuner_a4: f64,
     /// The status bar shows the UI frame time, a readout for debugging, at any value (idle gaps between frames count
     /// too); Window › System Usage always shows it. A preference, not part of the layout: recalling a window
     /// configuration keeps the current one.
@@ -242,6 +248,10 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Loop Record also copies each take but the last to a new playlist (Preferences › Operation › Create New
+    /// Playlists when Loop Recording). Off by default: the takes stay in the Clip List, with only
+    /// the last on the track.
+    pub loop_record_new_playlists: bool,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
@@ -392,6 +402,9 @@ impl Default for UiState {
             color_palette_item: None,
             show_disk_usage: false,
             show_system_usage: false,
+            show_tuner: false,
+            tuner_input: 0,
+            tuner_a4: 440.0,
             show_frame_time: false,
             show_task_manager: false,
             show_metadata: false,
@@ -410,6 +423,7 @@ impl Default for UiState {
             insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
@@ -501,6 +515,9 @@ impl MeterDisplay {
 pub(crate) struct WritePass {
     /// Lanes being written now, by track and lane id, with the curve they had before.
     pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
+    /// The curve each lane had before this pass first wrote it, in whichever round of a loop: what Undo of all of the
+    /// pass's rides brings back.
+    pub(crate) first: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
     /// Each track's fader and send levels when the pass started: what a lane with no points played.
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
@@ -519,6 +536,8 @@ pub(crate) struct WritePass {
     /// What the pass held for a send that another send took the slot of, by track, slot and the generation the send
     /// had: Undo can bring that send back, and the pass then goes on with it.
     pub(crate) parked: std::collections::HashMap<(TrackId, usize, u64), SendPass>,
+    /// Lanes touched only because a held control of their group carried them along: Undo of the ride ends it for them.
+    pub(crate) carried: HashSet<(TrackId, String)>,
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
@@ -528,10 +547,12 @@ pub(crate) struct WritePass {
 #[derive(Default)]
 pub(crate) struct SendPass {
     pub(crate) writing: Option<soundcraft_model::AutomationLane>,
+    pub(crate) first: Option<soundcraft_model::AutomationLane>,
     pub(crate) level: Option<f32>,
     pub(crate) began: Option<soundcraft_time::Samples>,
     pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
     pub(crate) touched: bool,
+    pub(crate) carried: bool,
 }
 
 impl SendPass {
@@ -752,6 +773,13 @@ pub struct SoundApp {
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
+    pub tuner: panels::tuner::Tuner,
+    /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
+    tuner_opened_input: bool,
+    /// No track or take has asked for the input since the tuner did, whether it opened or not.
+    tuner_only_input: bool,
+    /// The window was hidden or minimised at the latest frame: nothing is drawn then, and the Tuner doesn't listen.
+    window_hidden: bool,
     record_start: Samples,
     /// The separate Mix window is being drawn now, natively or floating inside the main one.
     drawing_separate_mix: bool,
@@ -782,6 +810,9 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// How many channels the audio input of the open player has, probed off the UI thread only when
+    /// `track.new` (or the New Tracks dialog) asks for audio tracks with no recorder open.
+    input_width: app::InputWidth,
     /// What the status line last said about Low Latency Monitoring, while that still holds.
     low_latency_said: Option<app::LowLatency>,
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
@@ -858,10 +889,13 @@ pub struct SoundApp {
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
     pub ui: UiState,
-    /// The status text of the last invalid-parameter error from a document edit command, which
-    /// a session replacement should clear. A later command error, an explicit status or a
-    /// replacement resets it.
+    /// The status text of the last invalid-parameter error from a document edit command, or about
+    /// the session's plugins, or both, which a session replacement should clear. A later command
+    /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
+    /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
+    /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
+    status_seen: (String, u64),
     /// The status text of the last Copy to Send that skipped tracks: a later copy that skips none clears the line only
     /// while it still shows this, so an unrelated message stays.
     copy_to_send_status: Option<String>,
@@ -919,7 +953,8 @@ pub struct SoundApp {
     /// The group members the held fader's or send's moves carry along, each with the `Engine::send_generation` of the
     /// send moved (0 for a fader). Only these are held with it: a member that joins or comes back during the gesture, or
     /// a send that replaces one, waits for the next move, which takes it on from the level it plays. For a send, the held
-    /// send itself is listed as well: with it removed or replaced, nobody is carried until the next move.
+    /// send itself is listed as well: with it removed or replaced, nobody is carried until the next move,
+    /// or until Undo brings it back.
     pub(crate) carried: std::collections::HashMap<TrackId, u64>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
@@ -943,6 +978,9 @@ pub struct SoundApp {
     /// next draws, so a window not on screen catches up when it is shown. A window has a request only for a track
     /// it has a row or strip for, and a replaced session drops both.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
+    /// The marker a command just went to and brought into view, until its jump is made: a Stop before it may scroll
+    /// the view back first.
+    pub(crate) marker_shown: Option<soundcraft_time::Samples>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
     /// The strips the Mix window is narrowed to.
     pub(crate) mix_find: mix_window::MixFind,

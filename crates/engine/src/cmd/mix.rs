@@ -8,7 +8,7 @@ use super::track::output_path_route;
 use crate::{Engine, EngineError, Result, cmd, record_safe as safe};
 use serde_json::{Value, json};
 use soundcraft_model::{
-    AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, Route, SEND_SLOTS, SendSlot, Session, TrackId, TrackPlugins,
+    AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, Route, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind, TrackPlugins,
 };
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
@@ -24,13 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             volume
         ),
         cmd!("mix.pan", "Set Pan", [], None, "{tracks?, pan: -1..1, index?: 0|1 (stereo: required, 0 = left, 1 = right)}", has_selection, pan),
-        cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, |e, p| toggle(
-            e,
-            p,
-            "mix.mute",
-            |s, t, v| set_grouped(s, t, "mute", |tr| tr.mixer.mute = v),
-            |tr| tr.mixer.mute
-        )),
+        cmd!("mix.mute", "Mute", [], Some("Shift+M"), "{tracks?, value?: bool}", has_selection, mute),
         cmd!("mix.solo", "Solo", [], Some("Shift+S"), "{tracks?, value?: bool, exclusive?: bool}", has_selection, solo),
         cmd!("mix.solo_safe", "Solo Safe", [], None, "{tracks?, value?: bool}", has_selection, |e, p| toggle(
             e,
@@ -449,12 +443,18 @@ pub fn group_members(s: &Session, t: TrackId, send: Option<usize>) -> Vec<TrackI
 }
 
 /// `t` plus the members of its active mix groups that share `attr`.
+/// `t` and its active mix-group siblings that share `attr`. A basic folder has no audio path, so
+/// it neither leads a group change nor follows one.
 fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
+    let audible = |id: &TrackId| s.track(*id).is_none_or(|tr| tr.kind != TrackKind::BasicFolder);
+    if !audible(&t) {
+        return Vec::new();
+    }
     let mut ids = vec![t];
     for g in &s.groups {
         if g.active && g.mix && g.members.contains(&t) && g.attributes.iter().any(|a| a == attr) {
             for m in &g.members {
-                if !ids.contains(m) {
+                if !ids.contains(m) && audible(m) {
                     ids.push(*m);
                 }
             }
@@ -483,15 +483,40 @@ fn set_siblings(s: &mut Session, t: TrackId, attr: &str, mut f: impl FnMut(&mut 
     }
 }
 
-fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, bool), get: fn(&soundcraft_model::Track) -> bool) -> Result<Value> {
+/// The targets of a mixer control without the basic folders, which have no audio path: an error
+/// when they were all basic folders, so the command never reports a change it did not make.
+pub(super) fn audible_tracks(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
     let tracks = tracks_required(e, cmd, p)?;
+    let s = e.session();
+    let kept: Vec<TrackId> = tracks.iter().copied().filter(|t| s.track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder)).collect();
+    if kept.is_empty() && !tracks.is_empty() {
+        return Err(bad(cmd, NO_AUDIO_PATH));
+    }
+    Ok(kept)
+}
+
+/// Why a basic folder takes no mixer control, send or preset.
+const NO_AUDIO_PATH: &str = "a Basic Folder Track has no audio path";
+
+fn mute(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = audible_tracks(e, "mix.mute", p)?;
+    let s = e.session_mut();
+    let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.mute)));
+    for t in &tracks {
+        set_grouped(s, *t, "mute", |tr| tr.mixer.mute = v);
+    }
+    Ok(json!({"value": v}))
+}
+
+fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, bool), get: fn(&soundcraft_model::Track) -> bool) -> Result<Value> {
+    let tracks = audible_tracks(e, cmd, p)?;
     toggle_tracks(e, p, &tracks, set, get)
 }
 
 /// The tracks a command that sets the trim or the polarity changes. A Master, VCA or
 /// video track has no input they act on, so those are passed over among others, and refused when there is no other.
 fn tracks_with_input_trim(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>> {
-    let mut tracks = tracks_required(e, cmd, p)?;
+    let mut tracks = audible_tracks(e, cmd, p)?;
     tracks.retain(|t| {
         e.session().track(*t).is_some_and(|tr| {
             use soundcraft_model::TrackKind::{Master, Vca, Video};
@@ -522,7 +547,7 @@ fn toggle_tracks(
 /// Record-enable tracks and their group siblings, except those in Record Safe.
 fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.record_arm";
-    let mut tracks = tracks_required(e, CMD, p)?;
+    let mut tracks = audible_tracks(e, CMD, p)?;
     // `"false"` read as the default would change tracks the caller meant to leave out.
     let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, CMD, "follow_groups")?;
     let s = e.session();
@@ -590,7 +615,7 @@ fn toggle_runtime(
     set: fn(&mut soundcraft_model::Track, bool),
     get: fn(&soundcraft_model::Track) -> bool,
 ) -> Result<Value> {
-    let tracks = tracks_required(e, cmd, p)?;
+    let tracks = audible_tracks(e, cmd, p)?;
     // `"false"` read as the default would change tracks the caller meant to leave out.
     let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, cmd, "follow_groups")?;
     let s = e.runtime_session_mut();
@@ -637,7 +662,7 @@ fn group_levels(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<(TrackId, f32)>>
 }
 
 fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "mix.volume", p)?;
+    let tracks = audible_tracks(e, "mix.volume", p)?;
     let abs = p.get("db").and_then(Value::as_f64);
     let delta = p.get("delta_db").and_then(Value::as_f64);
     if abs.is_none() && delta.is_none() {
@@ -712,7 +737,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
-    let mut tracks = tracks_required(e, "mix.pan", p)?;
+    let mut tracks = audible_tracks(e, "mix.pan", p)?;
     // A track without a pan is passed over among others.
     tracks.retain(|t| e.session().track(*t).is_some_and(|tr| soundcraft_mix::has_pan_and_sends(tr.kind)));
     if tracks.is_empty() {
@@ -782,12 +807,13 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "mix.solo", p)?;
+    let tracks = audible_tracks(e, "mix.solo", p)?;
     let exclusive = bool_or(p, "exclusive", e.session().edit.solo_mode.contains("xor"));
     let s = e.session_mut();
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.solo)));
     if exclusive && v {
-        for tr in &mut s.tracks {
+        // A basic folder's stored flag plays no part in the solo, so it is left as it is.
+        for tr in s.tracks.iter_mut().filter(|tr| tr.kind != TrackKind::BasicFolder) {
             tr.mixer.solo = false;
         }
     }
@@ -799,6 +825,12 @@ fn solo(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn automation_mode(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "mix.automation_mode", p)?;
+    // A basic folder has no audio path, so nothing to automate: refuse when it is all there is,
+    // rather than report a mode nothing took. Beside other tracks it is skipped (`grouped_ids`).
+    let s = e.session();
+    if !tracks.is_empty() && tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.kind == TrackKind::BasicFolder)) {
+        return Err(bad("mix.automation_mode", "a Basic Folder Track has no audio path to automate"));
+    }
     let m = str_param(p, "mode").and_then(AutomationMode::from_id).ok_or_else(|| bad("mix.automation_mode", "unknown mode"))?;
     let s = e.session_mut();
     for t in &tracks {
@@ -2266,6 +2298,9 @@ fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").map(str::to_string);
     let output = str_param(p, "output").map(str::to_string);
     let (t, explicit) = send_slot_target(e, p)?;
+    if e.session().track(t).is_some_and(|tr| tr.kind == TrackKind::BasicFolder) {
+        return Err(bad("mix.send", NO_AUDIO_PATH));
+    }
     let s = e.session_mut();
     let slot = {
         let tr = s.track(t).ok_or_else(|| bad("mix.send", "no track"))?;
@@ -3201,7 +3236,7 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "automation.copy_to_send", p)?;
+    let tracks = audible_tracks(e, "automation.copy_to_send", p)?;
     // No `send` means Send A (the menu item passes none); a given one must be valid.
     let slot = match p.get("send") {
         None | Some(Value::Null) => 0,
