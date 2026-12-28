@@ -213,7 +213,7 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
         checked: current.as_deref() == Some(id),
         action: Some(Action::SetInstrument { document, track, plugin: id.to_string() }),
     };
-    let built_in = soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument).map(|p| pick(p.id, p.name)).collect();
+    let built_in = soundcraft_engine::pack::built_ins().filter(|p| p.is_instrument).map(|p| pick(p.id, p.name)).collect();
     out.push(Entry::submenu(text("Built-in"), built_in));
     // CLAP and VST3 scans load every plugin binary, so they run only when asked; Audio Units are
     // listed without creating instances, as the egui menu does.

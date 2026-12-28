@@ -583,6 +583,7 @@ fn main() -> eframe::Result {
         }
     };
     let plugin_activity_dir = env.config_dir.as_ref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-activity"));
+    soundcraft_engine::pack::use_pack(std::env::current_exe().map(|exe| soundcraft_engine::pack::folders_beside(&exe)).unwrap_or_default());
     let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -605,6 +606,7 @@ fn main() -> eframe::Result {
         };
         let mut app = SoundApp::new(engine, player, services());
         app.plugin_crash_notices = plugin_crash_notices;
+        app.look_for_plugins();
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());

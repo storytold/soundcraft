@@ -573,8 +573,15 @@ fn audiosuite_menu(app: &mut SoundApp, ui: &mut egui::Ui, root: &MenuNode, extra
     }
     ui.separator();
     ui.menu_button(crate::localization::text("Built-in Plugins"), |ui| {
-        for n in built_in {
-            menu_node(app, ui, n, extra);
+        if !soundcraft_engine::pack::in_use() {
+            for n in built_in {
+                menu_node(app, ui, n, extra);
+            }
+            return;
+        }
+        if let Some(p) = crate::pack::menus(ui, |_| true) {
+            crate::pack::process(app, p);
+            ui.close();
         }
     });
     ui.separator();

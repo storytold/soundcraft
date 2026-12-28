@@ -51,6 +51,7 @@ mod monitors;
 mod name_fit;
 pub mod opening;
 pub mod os_window;
+mod pack;
 pub mod palette;
 pub mod panels;
 pub mod plugin_browser;

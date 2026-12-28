@@ -18,3 +18,6 @@ __pycache__/
 /.nightly-input
 /craft-i18n
 /craft-fonts
+
+# Plug-ins by other authors, beside the app (see docs/plug-ins.md).
+/plug-ins/

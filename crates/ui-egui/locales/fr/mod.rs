@@ -1209,6 +1209,25 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Le niveau des surrounds, des hauteurs, du centre et du LFE dans un bounce réduit"
         }
         "Ctrl-click: select several faders to move them together" => "Ctrl+clic : sélectionner plusieurs faders pour les bouger ensemble",
+        "Equalization" => "Égalisation",
+        "Parametric EQ" => "EQ paramétrique",
+        "Compressor" => "Compresseur",
+        "Limiter" => "Limiteur",
+        "Multiband Compressor" => "Compresseur multibande",
+        "Transient Shaper" => "Transient Shaper",
+        "Delay and Reverb" => "Délai et réverbe",
+        "Stereo Delay" => "Délai",
+        "Reverberation" => "Réverbe",
+        "Analyzers" => "Analyseurs",
+        "Loudness Meter" => "Mesure de loudness",
+        "Spectrum Analyzer" => "Analyseur de spectre",
+        "Stereo Scope" => "Stéréoscope",
+        "Daft Mug" => "Daft Mug",
+        "The plug-ins are being read. Choose {name} again in a moment." => {
+            "Les plug-ins sont en cours de lecture. Choisissez à nouveau {name} dans un instant."
+        }
+        "{name} isn't installed. It is at {home}" => "{name} n'est pas installé. Il se trouve ici : {home}",
+        "Select a track or audio clips first" => "Sélectionnez d'abord une piste ou des clips audio",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",

@@ -125,8 +125,7 @@ pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec
     let scan_clap = scan && on(Format::Clap);
     let scan_vst3 = scan && on(Format::Vst3);
     let kind = |instrument: bool| if instrument { Kind::Instrument } else { Kind::Effect };
-    let mut out: Vec<PluginEntry> = soundcraft_dsp::plugins()
-        .iter()
+    let mut out: Vec<PluginEntry> = crate::pack::built_ins()
         .map(|p| PluginEntry {
             id: p.id.to_string(),
             name: p.name.to_string(),
@@ -1246,8 +1245,8 @@ impl SaveLock {
 /// Gives the CLAP and VST3 hosts the folders the user added. Nothing is scanned or loaded: the next scan reads them.
 pub fn sync_hosts(marks: &SavedMarks) {
     guard_hosts();
-    soundcraft_clap_host::set_search_dirs(marks.folders(Format::Clap));
-    soundcraft_vst3_host::set_search_dirs(marks.folders(Format::Vst3));
+    soundcraft_clap_host::set_search_dirs(crate::pack::folders().chain(marks.folders(Format::Clap)).collect());
+    soundcraft_vst3_host::set_search_dirs(crate::pack::folders().chain(marks.folders(Format::Vst3)).collect());
 }
 
 /// Has the hosts' scans of the user's folders (and of each plugin file in them, links followed) take the automation
