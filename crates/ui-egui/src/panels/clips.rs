@@ -7,12 +7,25 @@ enum ClipRow {
     Clip { track: usize, clip: usize },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Kinds {
+    files: bool,
+    clips: bool,
+}
+
+impl Kinds {
+    fn of(ui: &crate::UiState) -> Kinds {
+        Kinds { files: ui.clip_list_files, clips: ui.clip_list_clips }
+    }
+}
+
 /// The clip list's rows for one document revision and filter. A drum edit holds tens of thousands
 /// of clips: the rows are listed (and filtered) when either changes, not every frame.
 #[derive(Clone)]
 struct ClipRows {
     revision: u64,
     filter: String,
+    kinds: Kinds,
     /// The numbers' format is translated, so a language change can change which number a name needs.
     language: crate::localization::Language,
     rows: std::sync::Arc<Vec<ClipRow>>,
@@ -42,9 +55,9 @@ fn repeated_name_numbers(s: &soundcraft_model::Session) -> std::collections::Has
 }
 
 impl ClipRows {
-    /// Whether these rows still describe the session at `revision`, filtered by `filter`, in `language`.
-    fn fresh(&self, revision: u64, filter: &str, language: crate::localization::Language) -> bool {
-        self.revision == revision && self.filter == filter && self.language == language
+    /// Whether these rows still describe the session at `revision`, filtered by `filter` and `kinds`, in `language`.
+    fn fresh(&self, revision: u64, filter: &str, kinds: Kinds, language: crate::localization::Language) -> bool {
+        self.revision == revision && self.filter == filter && self.kinds == kinds && self.language == language
     }
 }
 
@@ -56,13 +69,17 @@ fn row_name(name: &str, number: Option<usize>) -> String {
     }
 }
 
-/// The rows whose shown name holds `needle` (lower case): a numbered clip matches by its number too.
-fn clip_rows(s: &soundcraft_model::Session, needle: &str, numbers: &std::collections::HashMap<u64, usize>) -> Vec<ClipRow> {
+/// The rows of these kinds whose shown name holds `needle` (lower case): a numbered clip matches by its number too.
+fn clip_rows(s: &soundcraft_model::Session, needle: &str, kinds: Kinds, numbers: &std::collections::HashMap<u64, usize>) -> Vec<ClipRow> {
     let shown = |name: &str| soundcraft_engine::cmd::name_holds(name, needle);
     // Whole files first (bold), then clips on tracks.
-    let sources =
-        s.sources.iter().enumerate().filter(|(_, src)| shown(&format!("{} ({}ch)", src.name, src.channels))).map(|(i, _)| ClipRow::Source(i));
-    let clips = s.tracks.iter().enumerate().flat_map(|(track, tr)| {
+    let sources = s
+        .sources
+        .iter()
+        .enumerate()
+        .filter(|(_, src)| kinds.files && shown(&format!("{} ({}ch)", src.name, src.channels)))
+        .map(|(i, _)| ClipRow::Source(i));
+    let clips = s.tracks.iter().enumerate().filter(|_| kinds.clips).flat_map(|(track, tr)| {
         tr.clips()
             .iter()
             .enumerate()
@@ -77,17 +94,37 @@ fn clip_rows(s: &soundcraft_model::Session, needle: &str, numbers: &std::collect
 pub(super) fn select_by_name(app: &mut SoundApp, ctx: &egui::Context, text: &str) -> Option<String> {
     let filter: String = ctx.data(|d| d.get_temp(egui::Id::unique("clip_filter"))).unwrap_or_default();
     let s = app.engine.session();
-    let rows = clip_rows(s, &filter.to_lowercase(), &repeated_name_numbers(s));
-    let (row, name, params) = rows.iter().enumerate().find_map(|(i, row)| {
-        let (name, params) = match *row {
-            ClipRow::Source(at) => s.sources.get(at).map(|x| (&x.name, json!({"sources": [x.id.0]})))?,
-            ClipRow::Clip { track, clip } => s.tracks.get(track)?.clips().get(clip).map(|c| (&c.name, json!({"clips": [c.id.0]})))?,
+    let rows = clip_rows(s, &filter.to_lowercase(), Kinds::of(&app.ui), &repeated_name_numbers(s));
+    let (target, name, params) = rows.iter().find_map(|row| {
+        let (name, params, target) = match *row {
+            ClipRow::Source(at) => s.sources.get(at).map(|x| (&x.name, json!({"sources": [x.id.0]}), ScrollTarget::Source(x.id.0)))?,
+            ClipRow::Clip { track, clip } => {
+                s.tracks.get(track)?.clips().get(clip).map(|c| (&c.name, json!({"clips": [c.id.0]}), ScrollTarget::Clip(c.id.0)))?
+            }
         };
-        name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>().starts_with(text).then(|| (i, name.clone(), params))
+        name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>().starts_with(text).then(|| (target, name.clone(), params))
     })?;
     app.run("edit.select", params).ok()?;
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clip_scroll_to_row"), row));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clip_scroll_to"), Some(target)));
     Some(name)
+}
+
+/// The row a name key selected, kept by identity: the list may be rebuilt (a switch, the search) before it is drawn.
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Source(u64),
+    Clip(u64),
+}
+
+/// The position of `target` among `rows`, as the list is now; `None` when its row is no longer listed.
+fn row_of(s: &soundcraft_model::Session, rows: &[ClipRow], target: ScrollTarget) -> Option<usize> {
+    rows.iter().position(|row| match (*row, target) {
+        (ClipRow::Source(at), ScrollTarget::Source(id)) => s.sources.get(at).is_some_and(|x| x.id.0 == id),
+        (ClipRow::Clip { track, clip }, ScrollTarget::Clip(id)) => {
+            s.tracks.get(track).and_then(|tr| tr.clips().get(clip)).is_some_and(|c| c.id.0 == id)
+        }
+        _ => false,
+    })
 }
 
 /// Clips panel with a filter and a revision-cached list of audio sources and clips.
@@ -104,25 +141,33 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     crate::widgets::named_text_field(field, hint.strip_prefix('🔍').unwrap_or(hint).trim_start());
     ui.ctx().memory_mut(|m| m.data.insert_temp(fkey, filter.clone()));
     let needle = filter.to_lowercase();
+    kind_switches(app, ui);
+    let kinds = Kinds::of(&app.ui);
     #[cfg(any(unix, windows))]
     crate::media_catalog::panel(app, ui, &needle);
     let rkey = egui::Id::unique("clip_rows");
     let revision = app.engine.revision;
     let language = crate::localization::current_language();
-    let cached = ui.ctx().memory(|m| m.data.get_temp::<ClipRows>(rkey)).filter(|c| c.fresh(revision, &needle, language));
+    let cached = ui.ctx().memory(|m| m.data.get_temp::<ClipRows>(rkey)).filter(|c| c.fresh(revision, &needle, kinds, language));
     let (rows, numbers) = match cached {
         Some(c) => (c.rows, c.numbers),
         None => {
             let numbers = std::sync::Arc::new(repeated_name_numbers(app.engine.session()));
-            let rows = std::sync::Arc::new(clip_rows(app.engine.session(), &needle, &numbers));
-            let cache = ClipRows { revision, filter: needle, language, rows: rows.clone(), numbers: numbers.clone() };
+            let rows = std::sync::Arc::new(clip_rows(app.engine.session(), &needle, kinds, &numbers));
+            let cache = ClipRows { revision, filter: needle, kinds, language, rows: rows.clone(), numbers: numbers.clone() };
             ui.ctx().memory_mut(|m| m.data.insert_temp(rkey, cache));
             (rows, numbers)
         }
     };
+    let session = app.engine.session();
+    if rows.is_empty() && (!session.sources.is_empty() || session.tracks.iter().any(|t| !t.clips().is_empty())) {
+        ui.label(crate::localization::text("Nothing to show with this search and these switches."));
+    }
     let row_h = 17.0;
     let mut clips_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("clips_scroll"), ui, "clips_scroll");
-    if let Some(row) = ui.data_mut(|d| d.remove_temp::<usize>(egui::Id::unique("clip_scroll_to_row"))) {
+    if let Some(target) = ui.data_mut(|d| d.remove_temp::<Option<ScrollTarget>>(egui::Id::unique("clip_scroll_to")).flatten())
+        && let Some(row) = row_of(app.engine.session(), &rows, target)
+    {
         clips_area = clips_area.vertical_scroll_offset(row as f32 * (row_h + ui.spacing().item_spacing.y));
     }
     clips_area.auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, shown| {
@@ -210,6 +255,53 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     });
 }
 
+fn kind_switches(app: &mut SoundApp, ui: &mut Ui) {
+    let t = Tokens::current();
+    ui.horizontal(|ui| {
+        let size = vec2(((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(24.0), 20.0);
+        // The tip is also the button's name for screen readers, so it starts with the translated label the button shows.
+        let files = crate::localization::text("Files");
+        let clips = crate::localization::text("Clips");
+        for (on, label, tip) in [
+            (&mut app.ui.clip_list_files, files, crate::localized_format!("{label}: show whole audio files in the Clip List", label = files)),
+            (&mut app.ui.clip_list_clips, clips, crate::localized_format!("{label}: show the clips on tracks in the Clip List", label = clips)),
+        ] {
+            let resp = crate::widgets::text_toggle(ui, size, label, *on, t.accent, &tip);
+            if *on {
+                // Colour must not be the only signal. The bar takes the ink the label has, which reads on the accent.
+                let bar = Rect::from_center_size(resp.rect.center_bottom() - vec2(0.0, 2.5), vec2(size.x - 8.0, 2.0));
+                ui.painter().rect_filled(bar, 0.0, t.text_on(crate::theme::composite(t.accent, t.panel_bg)));
+            }
+            if resp.clicked() {
+                *on = !*on;
+            }
+        }
+    });
+}
+
+/// `view.clip_list_files` and `view.clip_list_clips`: `value` sets the switch, without it the command flips it.
+/// A `value` that is not `true` or `false` is refused and leaves the switch as it was.
+pub(crate) fn switch_clip_list_kind(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let files = id == "view.clip_list_files";
+    let set = match p.get("value") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| format!("{id}: value must be true or false, not {v}"))?),
+    };
+    let on = if files { &mut app.ui.clip_list_files } else { &mut app.ui.clip_list_clips };
+    *on = set.unwrap_or(!*on);
+    let on = *on;
+    app.ui.say(
+        crate::localization::text(match (files, on) {
+            (true, true) => "The Clip List shows files",
+            (true, false) => "The Clip List hides files",
+            (false, true) => "The Clip List shows clips",
+            (false, false) => "The Clip List hides clips",
+        })
+        .to_owned(),
+    );
+    Ok(json!({"value": on}))
+}
+
 /// A row's text laid out in `room` points: the clip's own name, shortened with "…" when it doesn't fit, then what the
 /// shown name adds after it (the number of a repeated name), which always stays whole so rows of one name never look
 /// the same. A shown name that doesn't start with the clip's name (a translation that puts the number first) is
@@ -237,6 +329,8 @@ mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, Clip, Session, TrackKind};
 
+    const ALL: Kinds = Kinds { files: true, clips: true };
+
     #[test]
     fn clip_rows_list_every_clip_in_track_order_and_filter_by_name() {
         let mut s = Session::default();
@@ -256,9 +350,9 @@ mod tests {
                 .collect()
         };
         let none = std::collections::HashMap::new();
-        assert_eq!(names(clip_rows(&s, "", &none)), ["Kick 1", "Snare 1", "Kick 2", "Tom"]);
-        assert_eq!(names(clip_rows(&s, "kick", &none)), ["Kick 1", "Kick 2"]);
-        assert!(clip_rows(&s, "cowbell", &none).is_empty());
+        assert_eq!(names(clip_rows(&s, "", ALL, &none)), ["Kick 1", "Snare 1", "Kick 2", "Tom"]);
+        assert_eq!(names(clip_rows(&s, "kick", ALL, &none)), ["Kick 1", "Kick 2"]);
+        assert!(clip_rows(&s, "cowbell", ALL, &none).is_empty());
     }
 
     #[test]
@@ -327,11 +421,17 @@ mod tests {
     #[test]
     fn cached_rows_go_stale_when_the_language_changes() {
         use crate::localization::Language;
-        let rows =
-            ClipRows { revision: 3, filter: "kick".into(), language: Language::default(), rows: Default::default(), numbers: Default::default() };
-        assert!(rows.fresh(3, "kick", Language::default()));
-        assert!(!rows.fresh(3, "kick", Language::SimplifiedChinese), "a new language can need other numbers");
-        assert!(!rows.fresh(4, "kick", Language::default()));
+        let rows = ClipRows {
+            revision: 3,
+            filter: "kick".into(),
+            kinds: ALL,
+            language: Language::default(),
+            rows: Default::default(),
+            numbers: Default::default(),
+        };
+        assert!(rows.fresh(3, "kick", ALL, Language::default()));
+        assert!(!rows.fresh(3, "kick", ALL, Language::SimplifiedChinese), "a new language can need other numbers");
+        assert!(!rows.fresh(4, "kick", ALL, Language::default()));
     }
 
     #[test]
@@ -339,7 +439,7 @@ mod tests {
         let (s, ids) = session_of(&["Kick", "Kick", "Snare"]);
         let numbers = repeated_name_numbers(&s);
         let second = row_name("Kick", numbers.get(&ids[1]).copied()).to_lowercase();
-        let found: Vec<usize> = clip_rows(&s, &second, &numbers)
+        let found: Vec<usize> = clip_rows(&s, &second, ALL, &numbers)
             .into_iter()
             .filter_map(|r| match r {
                 ClipRow::Clip { clip, .. } => Some(clip),

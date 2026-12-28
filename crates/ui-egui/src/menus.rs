@@ -109,6 +109,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.clip_list_files", "Show Files in Clip List", "", None),
+    ("view.clip_list_clips", "Show Clips in Clip List", "", None),
     ("view.mix_find", "Find Mix Strips", "", None),
     ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
@@ -1091,6 +1093,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             shown
         }
         "window.clip_list" | "window.clip_list_view" => toggle(&mut app.ui.show_clip_list),
+        "view.clip_list_files" | "view.clip_list_clips" => match crate::panels::switch_clip_list_kind(app, id, p) {
+            Ok(shown) => shown,
+            Err(error) => return Some(Err(error)),
+        },
         "window.track_list" => toggle(&mut app.ui.show_tracks_list),
         "window.narrow_mix" => toggle(&mut app.ui.narrow_mix),
         "file.import_audio.cancel" => {

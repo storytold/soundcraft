@@ -28,6 +28,7 @@ mod transport;
 
 use about::{about, session_info};
 pub use clips::clip_list;
+pub(crate) use clips::switch_clip_list_kind;
 pub use color_palette::PaletteTarget;
 pub(crate) use color_palette::{retarget as palette_retarget, target_color as palette_target_color};
 pub(crate) use history::undo_history;
