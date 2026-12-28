@@ -245,3 +245,34 @@ fn the_panels_have_nothing_to_scroll() {
         assert_eq!(knobs(&h), before, "{look:?}");
     }
 }
+
+/// Picking the look Preferences shows saves it, also where it only stands in for one this version doesn't know.
+#[test]
+fn preferences_save_the_look_they_already_show() {
+    let (mut h, _) = harness(Look::Stock);
+    h.state_mut().run("ui.set", json!({"plugin_skins": {"all": "from_later", "kinds": {}}})).unwrap();
+    h.state_mut().run("setup.preferences", json!({"value": true})).unwrap();
+    h.run_steps(6);
+    h.get_by_role_and_label(Role::ComboBox, "Plugin Skin").click();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Metal").click();
+    h.run_steps(4);
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    assert_eq!(serde_json::to_value(&h.state().ui.plugin_skins).unwrap()["all"], "metal");
+}
+
+#[test]
+fn escape_closes_the_skin_menu_and_gives_its_button_the_focus() {
+    let (mut h, _) = harness(Look::Stock);
+    h.get_by_label("Skin: Stock").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    h.get_by_label("Hardware").focus();
+    h.run_steps(2);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Hardware").is_none());
+    assert!(h.get_by_label("Skin: Stock").is_focused());
+}

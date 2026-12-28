@@ -253,7 +253,6 @@ impl PreferencesDraft {
     /// Remembers which values the user changed during the current UI frame.
     fn remember_user_edits(&mut self, before: Self) {
         self.theme_edited |= self.theme != before.theme;
-        self.plugin_skin_edited |= self.plugin_skin != before.plugin_skin;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.midi_note_compensation_edited |= self.midi_note_compensation != before.midi_note_compensation;
@@ -1244,7 +1243,9 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         Control::PluginSkin => {
             egui::ComboBox::new(id, label("Plugin Skin")).selected_text(crate::localization::text(draft.plugin_skin.label())).show_ui(ui, |ui| {
                 for look in Look::ALL {
-                    ui.selectable_value(&mut draft.plugin_skin, look, crate::localization::text(look.label()));
+                    // The one shown counts as a pick too: it may stand in for a look only a later version knows.
+                    let entry = ui.selectable_value(&mut draft.plugin_skin, look, crate::localization::text(look.label()));
+                    draft.plugin_skin_edited |= entry.clicked();
                 }
             });
         }

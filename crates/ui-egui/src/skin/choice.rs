@@ -157,9 +157,12 @@ pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str) -> Option<Laye
     if let Some(pick) = chosen {
         let _ = app.run("ui.plugin_skin", json!({"plugin": plugin, "skin": pick.map_or(PREFERENCES, Look::id)}));
     }
-    let (layer, closing) = shown?.inner;
-    if closing {
-        // The entry that closed the menu had the focus: it goes back to the menu's button.
+    let shown = shown?;
+    let (layer, picked) = shown.inner;
+    // The menu takes Escape only after its entries are drawn.
+    let escaped = shown.response.should_close() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if picked || escaped {
+        // The entry had the focus: it goes back to the menu's button. A click elsewhere keeps what it focused.
         response.request_focus();
     }
     Some(layer)
