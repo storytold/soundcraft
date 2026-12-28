@@ -1382,7 +1382,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // it out after the switch. Only when the last block ended on that input: after a pre-roll,
     // post-roll or punch-out the lines hold clip audio, which plays out.
     if strip.listening && !listens(s, t, live) {
-        strip.forget_delay();
+        strip.forget_all_delay();
     }
     // Whether this block ends on live input, set by the arm that feeds it.
     let mut ends_on_input = false;

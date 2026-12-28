@@ -1413,11 +1413,11 @@ impl MixEngine {
     /// of an aux it feeds comes later by the slowest aux return's latency. Only for a track that
     /// may hear its input (`on_main` is `None` for any other), and the same while it plays its
     /// clips, so its lines do not jump at a punch edge.
-    fn kept_wait(&self, s: &Session, t: &Track, on_main: Option<usize>, route: &Route) -> usize {
+    fn kept_wait(&self, s: &Session, t: &Track, silenced: bool, on_main: Option<usize>, route: &Route) -> usize {
         let shares_main = match route {
             // The main mix's own path, by name, is the main mix as `Route::Main` is: its copy
             // there is the one that waits for nothing here.
-            Route::Hardware(name) => output_index(s, name).is_some_and(|i| i != 0 && self.links_to_main_by(s, t, i)),
+            Route::Hardware(name) => output_index(s, name).is_some_and(|i| i != 0 && self.links_to_main_by(s, t, silenced, i)),
             _ => false,
         };
         match on_main {
@@ -1432,7 +1432,7 @@ impl MixEngine {
     /// only through paths the track does not play on gets no such copy. The channels that the main
     /// mix and the paths the track plays on that overlap it cover are one run, so it is kept as a
     /// range; no allocation.
-    fn links_to_main_by(&self, s: &Session, t: &Track, path: usize) -> bool {
+    fn links_to_main_by(&self, s: &Session, t: &Track, silenced: bool, path: usize) -> bool {
         let channels = self.device_channels;
         let main_first = main_first_channel(s, channels);
         let Some(mut run) = path_channels(s, 0, main_first, channels) else { return false };
@@ -1444,7 +1444,7 @@ impl MixEngine {
         // Each pass takes in the played paths that touch the run; at most one pass per route.
         for _ in 0..=t.mixer.sends.len() {
             let mut grown = false;
-            for r in audible_routes(s, t).filter_map(range) {
+            for r in audible_routes(s, t, silenced).filter_map(|(r, _)| range(r)) {
                 if !r.is_empty() && touches(&r, &run) && (r.start < run.start || r.end > run.end) {
                     run = run.start.min(r.start)..run.end.max(r.end);
                     grown = true;
@@ -1469,26 +1469,44 @@ impl MixEngine {
             Route::Hardware(name) => output_index(s, name) == Some(0),
             _ => false,
         };
-        // What an aux adds on the way: its own latency and its alignment with the other auxes.
-        let own = |t: &Track| if is_aux(t) { self.aux_latency } else { 0 };
+        // What an aux adds on the way: its own latency and its alignment with the other auxes
+        // for what it plays after its fader; a pre-fader send is tapped before the alignment, so
+        // it has only the aux's own latency.
+        let own = |t: &Track, pre_fader: bool| match (is_aux(t), pre_fader) {
+            (false, _) => 0,
+            (true, false) => self.aux_latency,
+            (true, true) => self.strips.get(&t.id).map_or(0, |st| st.latency),
+        };
+        // Whether nothing of the track plays after its fader: its mute, its VCA master's, or the solo.
+        let silenced = |i: usize, t: &Track| {
+            t.mixer.mute || self.solo_muted.get(i).copied().unwrap_or(false) || active_vca(s, t).is_some_and(|vca| vca.mixer.mute)
+        };
         let mut at = std::mem::take(&mut self.on_main);
-        for (at, t) in at.iter_mut().zip(&s.tracks) {
-            *at = (is_live(t) && audible_routes(s, t).any(main_like)).then(|| own(t));
+        for (i, (at, t)) in at.iter_mut().zip(&s.tracks).enumerate() {
+            *at =
+                if is_live(t) { audible_routes(s, t, silenced(i, t)).filter(|(r, _)| main_like(r)).map(|(_, pre)| own(t, pre)).min() } else { None };
         }
         for _ in 0..s.tracks.len() {
             let mut changed = false;
             for i in 0..at.len().min(s.tracks.len()) {
                 // A track that plays on the main mix directly keeps its own time.
-                let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !audible_routes(s, t).any(main_like)) else { continue };
-                let via = audible_routes(s, t)
-                    .filter_map(|r| match r {
-                        Route::Bus(b) => Some(*b),
+                let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !audible_routes(s, t, silenced(i, t)).any(|(r, _)| main_like(r))) else {
+                    continue;
+                };
+                let via = audible_routes(s, t, silenced(i, t))
+                    .filter_map(|(r, pre)| match r {
+                        Route::Bus(b) => Some((*b, pre)),
                         _ => None,
                     })
-                    .flat_map(|b| s.tracks.iter().zip(&at).filter(move |(a, _)| is_aux(a) && is_live(a) && a.mixer.input == Route::Bus(b)))
-                    .filter_map(|(_, x)| *x)
+                    .flat_map(|(b, pre)| {
+                        s.tracks
+                            .iter()
+                            .zip(&at)
+                            .filter(move |(a, _)| is_aux(a) && is_live(a) && a.mixer.input == Route::Bus(b))
+                            .filter_map(move |(_, x)| x.map(|x| x + own(t, pre)))
+                    })
                     .min();
-                let Some(via) = via.map(|x| x + own(t)) else { continue };
+                let Some(via) = via else { continue };
                 if let Some(slot) = at.get_mut(i)
                     && slot.is_none_or(|x| x > via)
                 {
@@ -1543,7 +1561,7 @@ impl MixEngine {
         self.route_sends(s, t, strip, blk, &spans, hears);
         let routed = matches!(t.mixer.output, Route::Main | Route::Bus(_) | Route::Hardware(_));
         let (wait, kept) = if routed {
-            (self.route_wait(s, t, &t.mixer.output), if hears { self.kept_wait(s, t, strip.on_main, &t.mixer.output) } else { 0 })
+            (self.route_wait(s, t, &t.mixer.output), if hears { self.kept_wait(s, t, strip.muted, strip.on_main, &t.mixer.output) } else { 0 })
         } else {
             (0, 0)
         };
@@ -1678,7 +1696,7 @@ impl MixEngine {
             // the track output below refills.
             let (wait, kept) = match &snd.target {
                 Route::Main | Route::Hardware(_) => {
-                    (self.route_wait(s, t, &snd.target), if hears { self.kept_wait(s, t, strip.on_main, &snd.target) } else { 0 })
+                    (self.route_wait(s, t, &snd.target), if hears { self.kept_wait(s, t, strip.muted, strip.on_main, &snd.target) } else { 0 })
                 }
                 _ => (0, 0),
             };
@@ -1991,15 +2009,14 @@ impl Overlaps {
     }
 }
 
-/// Where track `t` plays: its output, and each send its static controls do not keep silent. A
-/// muted send plays only where its mute automation is read (bus sends, as `route_sends` reads it),
-/// and one at the silent floor only with level automation read. A muted track (its own mute, or
-/// that of its active VCA master; automation only adds mutes) plays nowhere but by its pre-fader
-/// sends.
-fn audible_routes<'a>(s: &'a Session, t: &'a Track) -> impl Iterator<Item = &'a Route> {
-    let muted = t.mixer.mute || active_vca(s, t).is_some_and(|vca| vca.mixer.mute);
+/// Where track `t` plays, each with whether it is a pre-fader send: its output, and each send its
+/// static controls do not keep silent. A muted send plays only where its mute automation is read
+/// (bus sends, as `route_sends` reads it), and one at the silent floor only with level automation
+/// read. A `silenced` track (its own mute, its active VCA master's, or the solo; automation only
+/// adds mutes) plays nowhere but by its pre-fader sends.
+fn audible_routes<'a>(s: &'a Session, t: &'a Track, silenced: bool) -> impl Iterator<Item = (&'a Route, bool)> {
     let sends = t.mixer.sends.iter().enumerate().filter_map(move |(i, snd)| {
-        let snd = snd.as_ref().filter(|snd| !muted || snd.pre_fader)?;
+        let snd = snd.as_ref().filter(|snd| !silenced || snd.pre_fader)?;
         let ordinary = match &snd.target {
             Route::Bus(b) => !t.format.is_ambisonic() && !s.busses.iter().any(|x| x.id == *b && x.format.is_ambisonic()),
             _ => false,
@@ -2007,9 +2024,9 @@ fn audible_routes<'a>(s: &'a Session, t: &'a Track) -> impl Iterator<Item = &'a 
         let unmutes = ordinary && send_automation::Reader::for_send(t, AutoParam::SendMute, i, 0).is_some();
         let automated =
             t.mixer.automation_mode.reads() && t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).is_some_and(|l| !l.points.is_empty());
-        ((!snd.mute || unmutes) && (automated || snd.level_db > soundcraft_dsp::MIN_DB)).then_some(&snd.target)
+        ((!snd.mute || unmutes) && (automated || snd.level_db > soundcraft_dsp::MIN_DB)).then_some((&snd.target, snd.pre_fader))
     });
-    (!muted).then_some(&t.mixer.output).into_iter().chain(sends)
+    (!silenced).then_some((&t.mixer.output, false)).into_iter().chain(sends)
 }
 
 fn is_aux(t: &Track) -> bool {
