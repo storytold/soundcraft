@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Loop...",
             ["Clip"],
             Some("Cmd+Alt+L"),
-            "{clips?, count?: n, length?: samples, fill?: bool, fit?: bool}: count is the clip plus its loops; length is the whole looped clip, with the last loop cut short to fit; fill loops up to the next clip on the track, or else to the session end; fit time-stretches each audio clip to a whole number of beats first, so its loops land on the tempo grid",
+            "{clips?, count?: n, length?: samples, fill?: bool, fit?: bool}: count is the clip plus its loops; length is the whole looped clip, with the last loop cut short to fit; fill loops up to the next clip on the track, or else to the session end; fit time-stretches each audio clip to a whole number of beats first, so its loops land on the tempo grid; a clip that cannot be fitted (not audio, locked, or without the room) is left alone and listed in `skipped`, and the command fails only when no selected clip could be fitted",
             has_selection,
             loop_clips
         ),
@@ -392,7 +392,10 @@ fn fit_to_beats(s: &mut Session, t: TrackId, c: &mut Clip, room: Option<Samples>
 
 /// Loop each selected clip: `count` copies, on to `length` after the start with the last copy cut
 /// short, or on to the next clip (or the session end) with `fill`. `fit` time-stretches each audio
-/// clip to a whole number of beats first, within the room the boundary allows.
+/// clip to a whole number of beats first, within the room the boundary allows. A clip that cannot
+/// be fitted (not audio, locked, or without the room) is left as it is and reported in `skipped`,
+/// so it does not stop the rest of the selection; when none of the selected clips could be fitted
+/// the first refusal is returned as the command's error.
 fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let count = i64_or(p, "count", 4).clamp(1, MAX_LOOPS);
@@ -402,6 +405,10 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let session_end = s.content_end();
     let mut made = 0;
+    // The clips `fit` refused, and the first refusal; `reached` counts the clips that got past it.
+    let mut skipped = Vec::new();
+    let mut first_refusal = None;
+    let mut reached = 0;
     for id in ids {
         let Some((tid, mut c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { continue };
         if c.length <= 0 {
@@ -442,8 +449,14 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
             if partner {
                 room = Some(room.map_or(c.length, |r| r.min(c.length)));
             }
-            fit_to_beats(s, tid, &mut c, room, partner)?;
+            // A refusal leaves the clip and the session untouched, so the other clips go on.
+            if let Err(why) = fit_to_beats(s, tid, &mut c, room, partner) {
+                skipped.push(json!({"clip": id, "reason": why.to_string()}));
+                first_refusal.get_or_insert(why);
+                continue;
+            }
         }
+        reached += 1;
         let len = c.length;
         // Each repetition has a span of whole beats on the tempo grid, so a fitted loop keeps
         // landing on grid across a tempo change. Without `fit` copies repeat at the clip's own
@@ -558,7 +571,16 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
             made += 1;
         }
     }
-    Ok(json!({"loops": made}))
+    if reached == 0
+        && let Some(why) = first_refusal
+    {
+        return Err(why);
+    }
+    let mut result = json!({"loops": made});
+    if !skipped.is_empty() {
+        result["skipped"] = Value::Array(skipped);
+    }
+    Ok(result)
 }
 
 fn rename(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -870,6 +892,33 @@ mod tests {
         e.session_mut().find_clip_mut(id).unwrap().edit_locked = true;
         let err = e.execute("clip.loop", &json!({"clips": [id.0], "count": 2, "fit": true})).unwrap_err().to_string();
         assert!(err.contains("locked"), "{err}");
+    }
+
+    /// One clip that cannot be fitted does not stop the rest of the selection: it is left alone
+    /// and reported, and the command fails only when no selected clip could be fitted.
+    #[test]
+    fn a_clip_that_cannot_be_fitted_does_not_stop_the_rest_of_the_selection() {
+        use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+        let (mut e, t, id) = loop_engine(26_000);
+        let src = e.session().find_clip(id).unwrap().1.source().unwrap();
+        let t2 = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Locked"));
+        let locked = e.session_mut().new_clip_id();
+        crate::edit::place_clip(e.session_mut(), t2, Clip::audio(locked, "Locked", src, 0, 0, 26_000));
+        e.session_mut().find_clip_mut(locked).unwrap().edit_locked = true;
+        let t3 = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        let midi = e.session_mut().new_clip_id();
+        crate::edit::place_clip(e.session_mut(), t3, Clip::midi(midi, "m", 0, 100, soundcraft_midi::Sequence::default()));
+
+        let r = e.execute("clip.loop", &json!({"clips": [locked.0, id.0, midi.0], "count": 2, "fit": true})).unwrap();
+        assert_eq!(r["loops"], 1, "only the fittable clip is looped");
+        assert_eq!(r["skipped"].as_array().unwrap().len(), 2, "{r}");
+        let looped = e.session().track(t).unwrap().clips();
+        assert_eq!(looped.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), vec![(0, 24_000), (24_000, 24_000)]);
+        assert_eq!(e.session().track(t2).unwrap().clips().len(), 1, "the locked clip is untouched");
+        assert_eq!(e.session().track(t3).unwrap().clips().len(), 1, "the MIDI clip is untouched");
+
+        let err = e.execute("clip.loop", &json!({"clips": [locked.0, midi.0], "count": 2, "fit": true})).unwrap_err().to_string();
+        assert!(err.contains("locked") || err.contains("audio clip"), "{err}");
     }
 
     #[test]
