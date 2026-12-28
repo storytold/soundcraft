@@ -2108,6 +2108,26 @@ mod tests {
         }
     }
 
+    /// What a Mix window's cancelled touch clears is told by the write: a fader moved in the main window's pass, such as the
+    /// one in Edit, is not the Mix window's, also after one that was.
+    #[test]
+    fn a_fader_write_records_whether_the_separate_mix_window_made_it() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let lead = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let ctx = egui::Context::default();
+        for (window, in_mix) in [(egui::ViewportId::ROOT, false), (super::separate_viewport(), true), (egui::ViewportId::ROOT, false)] {
+            let windows = [egui::ViewportId::ROOT, window].into_iter().map(|id| (id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: window, viewports: windows, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                app.docking_context = Some(ui.ctx().clone());
+                super::move_track_fader(&mut app, lead, 0.0, -4.0);
+            })
+            .textures_delta
+            .clear();
+            assert_eq!(app.fader_gesture_in_mix, in_mix, "a fader moved in {window:?}");
+        }
+    }
+
     #[test]
     fn replacing_session_discards_stopped_fader_override() {
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
