@@ -338,7 +338,10 @@ struct Circuit
         double sum = 0.0, square = 0.0;
         for (int i = 0; i < settle + heard; ++i)
         {
-            const double y = unit->process(level * push * std::sin(6.283185307179586 * (slow ? 220.0 : 1000.0) * i / inner));
+            const auto tone = [&](double hz) { return std::sin(6.283185307179586 * hz * i / inner); };
+            // It also treats low and high sounds unlike: a chord stands for both.
+            const double x = slow ? (tone(110.0) + tone(440.0) + tone(1500.0)) * 0.57735 : tone(1000.0);
+            const double y = unit->process(level * push * x);
             if (i >= settle) { sum += y; square += y * y; }
         }
         const double mean = sum / heard, rms = std::sqrt(std::max(square / heard - mean * mean, 0.0));
