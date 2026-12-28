@@ -1355,6 +1355,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                                 Err(error) => return Some(Err(error.to_string())),
                             }
                             app.media.forget();
+                            app.audio_health_report = None;
                             // Also a drive it learned: saved now, as `media.configure` does.
                             app.recent_changed = true;
                         }

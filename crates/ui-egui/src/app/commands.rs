@@ -610,6 +610,7 @@ impl SoundApp {
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
+                    self.audio_health_report = None;
                     self.media.forget();
                     self.recent_changed = true;
                 } else if id == "file.import_session_data" {
