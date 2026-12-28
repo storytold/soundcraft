@@ -139,6 +139,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Load and edit sounds in the plugin's own editor." => "Carregue e edite sons no editor próprio do plugin.",
         "Load Sample…" => "Carregar amostra…",
         "Fit to Grid" => "Encaixar na grade",
+        "{n} clip(s) were not looped: {reason}" => "{n} clipe(s) não foram repetidos: {reason}",
         "Loop Length" => "Duração do loop",
         "Loop Until End of Session or Next Clip" => "Repetir até o fim da sessão ou o próximo clipe",
         "Main output" => "Saída principal",

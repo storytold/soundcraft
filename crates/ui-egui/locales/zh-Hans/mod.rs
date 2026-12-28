@@ -406,6 +406,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "First clip: {name}" => "首个片段：{name}",
         "First clip: {}" => "首个片段：{}",
         "Fit to Grid" => "适应网格",
+        "{n} clip(s) were not looped: {reason}" => "有 {n} 个片段未被循环：{reason}",
         "Flatten" => "展平",
         "Flatten Performance..." => "展平演奏...",
         "Folder Lines" => "文件夹连线",
