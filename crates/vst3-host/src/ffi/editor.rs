@@ -102,6 +102,13 @@ impl IPlugFrameTrait for PlugFrame {
         self.sizer.holding(|| {
             let window = self.window.load(Ordering::Relaxed);
             let (pw, ph) = self.sizer.last();
+            // The monitor the editor is on before it grows: the grown window may lie mostly on
+            // a neighbouring one, which must not pull it over.
+            #[cfg(windows)]
+            let work = window::work_area(window);
+            #[cfg(windows)]
+            window::resize_without_moving(window, w, h);
+            #[cfg(not(windows))]
             window::resize(window, w, h);
             // Resizing the window runs its procedure synchronously, which may close the editor: a
             // view taken away meanwhile is not told the size.
@@ -115,9 +122,17 @@ impl IPlugFrameTrait for PlugFrame {
             // Remembered only once the view took it (as for user resizes): a size it refused is
             // offered again by the next user resize to it.
             if answer != sb::kResultOk {
-                // The window goes back to the size the view last took.
+                // The window goes back to the size the view last took. Windows never moved it for
+                // the refused proposal, so the whole bounds stay unchanged.
+                #[cfg(windows)]
+                window::resize_without_moving(window, pw, ph);
+                #[cfg(not(windows))]
                 window::resize(window, pw, ph);
                 return sb::kResultFalse;
+            }
+            #[cfg(windows)]
+            if let Some(work) = work {
+                window::correct_resize_position(window, w, h, work);
             }
             self.sizer.set_last(w, h);
             sb::kResultOk
