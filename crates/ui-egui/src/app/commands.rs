@@ -401,7 +401,8 @@ impl SoundApp {
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
-    /// notes and moves its selection itself, so [`Self::run`]'s general follow-up is left out.
+    /// notes and moves its selection itself, so [`Self::run`]'s follow-up of the selection is left out; the note the
+    /// piano roll's keyboard is on follows either way.
     /// An Erase drag still ends when the edit changed the notes: an arrow key pressed during the
     /// drag could otherwise put a note in its path (#2919).
     pub(crate) fn run_note_edit(&mut self, id: &str, params: Value) -> Result<Value, String> {
@@ -525,6 +526,7 @@ impl SoundApp {
         // and wherever it came from (a menu, a shortcut, another client), the editor has to
         // follow the notes if the command changes them (#2836).
         let notes_before = follow_notes.then(|| midi_editor::notes_in_use(self)).flatten();
+        let focus_before = midi_editor::notes_under_focus(self);
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
@@ -578,6 +580,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
+                midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
                 if id == "app.quit" {

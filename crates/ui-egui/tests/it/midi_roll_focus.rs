@@ -509,3 +509,64 @@ fn a_request_for_a_note_that_has_since_moved_reaches_no_other_note() {
     h.run_steps(2);
     assert_eq!(h.state().midi.note_cursor, 0, "the request was for the note that moved");
 }
+
+/// egui knows a note it has focused before by id, and would move its focus there for a request the roll refuses.
+#[test]
+fn a_refused_request_for_a_note_visited_before_moves_no_focus() {
+    for focused_roll in [true, false] {
+        let (mut h, clip) = harness(&[60, 64, 67]);
+        focus_roll(&mut h);
+        press_with(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+        press_with(&mut h, Key::ArrowLeft, Modifiers::COMMAND);
+        h.state_mut().midi.selected.clear();
+        h.run_steps(2);
+        let second = published(&h)[1].0.clone();
+        if !focused_roll {
+            press(&mut h, Key::Tab);
+            assert!(focused(&h).is_none(), "Tab left the roll");
+        }
+        h.get_by_role_and_label(Role::ListBoxOption, &second).focus();
+        if focused_roll {
+            h.state_mut().run("midi.notes_move", json!({"clip": clip, "indices": [1], "ticks": 0, "semitones": 12})).unwrap();
+        } else {
+            // The current note takes the place the request names.
+            h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 40, "start_ticks": 0, "length_ticks": STEP / 4})).unwrap();
+        }
+        h.run_steps(3);
+        let now = focused(&h);
+        if focused_roll {
+            assert!(now.as_ref().is_some_and(|n| n.starts_with(&soundcraft_midi::note_name(60))), "the focus left its note: {now:?}");
+        } else {
+            assert_eq!(now, None, "a refused request brought the focus to a note");
+        }
+    }
+}
+
+/// The request names the current note, which is gone by the time it is read: it brings the focus to no other note.
+#[test]
+fn a_request_for_a_deleted_current_note_focuses_no_note() {
+    let (mut h, clip) = harness(&[60, 64]);
+    focus_roll(&mut h);
+    let first = published(&h)[0].0.clone();
+    h.state_mut().midi.selected.clear();
+    press(&mut h, Key::Tab);
+    h.get_by_role_and_label(Role::ListBoxOption, &first).focus();
+    h.state_mut().run("midi.note_delete", json!({"clip": clip, "indices": [0]})).unwrap();
+    h.run_steps(3);
+    assert_eq!(focused(&h), None);
+}
+
+/// Alike notes can't be told apart by value: the focus goes where the command says its note went.
+#[test]
+fn the_focus_keeps_its_note_when_an_alike_one_takes_its_place() {
+    let (mut h, clip) = harness(&[60, 60]);
+    focus_roll(&mut h);
+    press_with(&mut h, Key::ArrowRight, Modifiers::COMMAND);
+    h.state_mut().midi.selected.clear();
+    h.run_steps(2);
+    let before = focused(&h).unwrap();
+    h.state_mut().run("midi.notes_move", json!({"clip": clip, "indices": [0, 1], "ticks": STEP, "semitones": 0})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().midi.note_cursor, 1, "the focus went to the note that took the old place");
+    assert_ne!(focused(&h).unwrap(), before, "the focused note moved");
+}

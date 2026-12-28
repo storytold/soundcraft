@@ -8,7 +8,7 @@ use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::accesskit::{self, Action};
 use egui::{EventFilter, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui};
-use serde_json::json;
+use serde_json::{Value, json};
 use soundcraft_midi::{Note, note_name};
 use soundcraft_model::{ClipId, Session};
 use soundcraft_time::TICKS_PER_QUARTER;
@@ -62,7 +62,23 @@ impl MidiEditorState {
         self.published.1.get(index.checked_sub(self.published.0)?)
     }
 
-    /// Keep the current note the same note after anything else changed the clip's: Undo, the mouse, a command.
+    /// Take the current note through a command that says where it put each note of clip `id` (`note_map`), which tells
+    /// apart notes that values can't. `before` and `now` are the clip's notes around it, `reply` its answer. Without a
+    /// usable map this leaves the note to [`Self::follow_notes`].
+    pub(super) fn follow_command(&mut self, id: ClipId, before: &[Note], now: &[Note], reply: &Value) {
+        if self.clip != Some(id) {
+            return;
+        }
+        let Some(new_of) = super::note_map_for(reply, id, before.len(), now.len()) else { return };
+        self.follow_notes(before);
+        // A deleted note gives way to the next one left, or else to the last.
+        let at = self.note_cursor;
+        let to = new_of.iter().skip(at).find_map(|&to| to).or_else(|| new_of.iter().take(at).rev().find_map(|&to| to));
+        self.note_cursor = to.unwrap_or(0);
+        self.seen_notes = now.to_vec();
+    }
+
+    /// Keep the current note the same note after a change that doesn't say where the notes went: Undo, say.
     fn follow_notes(&mut self, notes: &[Note]) {
         if self.seen_notes != notes {
             self.note_cursor = followed(&self.seen_notes, notes, self.note_cursor);
@@ -141,8 +157,20 @@ fn alike(a: &Note, b: &Note) -> bool {
 /// another index, was deleted, or gave way to another clip's. Assistive technology may ask for any note published.
 pub(super) fn settle(app: &mut SoundApp, ui: &Ui, clip: ClipId, notes: &[Note]) {
     app.midi.follow_notes(notes);
+    let last_stop = ui.data(|d| d.get_temp::<Id>(stop_key()));
     let mut had = has_keyboard(ui.ctx());
     let assisted = ui.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::AccessKitActionRequest(_))));
+    // egui acts on a Focus request for the stop before the roll reads it. If that brought the keyboard here and the note
+    // asked for is no longer the current one, give it up; a request the roll accepts below takes it again.
+    if had
+        && let Some((id, note)) = app.midi.stop_note
+        && ui.input(|input| input.has_accesskit_action_request(id, Action::Focus))
+        && !ui.memory(|m| m.had_focus_last_frame(id))
+        && app.midi.current_note(notes.len()).and_then(|i| notes.get(i)) != Some(&note)
+    {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        had = false;
+    }
     if let Some(current) = app.midi.current_note(notes.len()).filter(|_| assisted) {
         let asked = nearby(current, notes.len()).find_map(|i| {
             let id = note_id(ui, clip, i);
@@ -166,6 +194,11 @@ pub(super) fn settle(app: &mut SoundApp, ui: &Ui, clip: ClipId, notes: &[Note]) 
         }
     }
     let stop = app.midi.current_note(notes.len()).map_or_else(|| roll_id(ui, clip), |i| note_id(ui, clip, i));
+    // egui moves its focus to any widget it knows that a screen reader asks for, also when the roll refuses the request:
+    // it forgets the notes that are no longer the stop, so only an accepted request focuses one of them.
+    for old in [last_stop, app.midi.stop_note.map(|(id, _)| id)].into_iter().flatten().filter(|&old| old != stop) {
+        ui.memory_mut(|m| m.ignore_focus(old));
+    }
     ui.data_mut(|d| d.insert_temp(stop_key(), stop));
     if had {
         // With its filter, or an arrow held through the change of note would take the focus out of the roll.
@@ -257,7 +290,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, clip: ClipId, 
     }
     // The one Tab stop. It takes no pointer input: the roll under it does.
     let n = &notes[current];
-    let resp = child.interact(rect_of(n), note_id(ui, clip, current), Sense::focusable_noninteractive());
+    let id = note_id(ui, clip, current);
+    app.midi.stop_note = Some((id, *n));
+    let resp = child.interact(rect_of(n), id, Sense::focusable_noninteractive());
     // `interact` gave its node the whole rectangle.
     ui.ctx().accesskit_node_builder(resp.id, |node| set_place(node, resp.rect, g.roll));
     // Also when another note took the focused one's place, or its pitch changed.
@@ -353,11 +388,6 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
     }
     if let Some((ticks, semitones)) = super::nudge_pressed(ui, g.grid_ticks) {
         let edited = app.midi.edited_notes(notes.len());
-        // The current one keeps its place among those of the moved notes that are like it.
-        let like = |all: &[Note], of: &[usize]| -> Vec<usize> {
-            of.iter().copied().filter(|&i| all.get(i).is_some_and(|n| alike(n, &notes[current]))).collect()
-        };
-        let place = like(notes, &edited).iter().position(|&i| i == current).unwrap_or(0);
         let reply = match super::move_notes(app, clip, &edited, ticks, semitones) {
             Ok(reply) => reply,
             Err(e) => {
@@ -365,10 +395,9 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
                 return;
             }
         };
-        app.midi.seen_notes = super::clip_notes(app.engine.session(), clip).unwrap_or_default().to_vec();
-        if let Some(&at) = like(&app.midi.seen_notes, &app.midi.selected).get(place) {
-            app.midi.note_cursor = at;
-        }
+        // The command's map has already taken the cursor along; without one it follows by value.
+        let now = super::clip_notes(app.engine.session(), clip).unwrap_or_default().to_vec();
+        app.midi.follow_notes(&now);
         let words = {
             let s = app.engine.session();
             super::clip_notes(s, clip).and_then(|now| now.get(app.midi.note_cursor)).map(|n| {
@@ -392,7 +421,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, clip: ClipId, base
     if super::delete_pressed(ui) {
         let edited = app.midi.edited_notes(notes.len());
         if let Ok(done) = app.run_note_edit("midi.note_delete", json!({"clip": clip.0, "indices": edited})) {
-            // The focus goes to the note after the current one (see `followed`).
+            // The focus goes to the note after the current one (see `follow_command`).
             app.midi.selected.clear();
             // What the engine removed, not what was asked for: a selection can name notes a command took away.
             let deleted = done["deleted"].as_u64().unwrap_or(0);

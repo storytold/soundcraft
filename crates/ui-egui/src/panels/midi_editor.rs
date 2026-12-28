@@ -41,6 +41,9 @@ pub struct MidiEditorState {
     /// The notes published to assistive technology the last time the roll was drawn, and the index of the first: a
     /// request names a note by the place it had in that list.
     pub(crate) published: (usize, Vec<Note>),
+    /// The note widget last registered as the roll's Tab stop, and its note. It stays through a change of clip, so egui
+    /// can still be told to forget it.
+    pub(crate) stop_note: Option<(egui::Id, Note)>,
     /// The pitch of the focused note when the roll last scrolled to it.
     pub(crate) revealed: Option<u8>,
     pub drag: Option<NoteDrag>,
@@ -287,6 +290,22 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
 pub(crate) fn notes_in_use(app: &SoundApp) -> Option<(ClipId, Option<Vec<Note>>)> {
     let id = app.midi.clip.filter(|_| app.midi.has_note_interaction())?;
     Some((id, clip_notes(app.engine.session(), id).map(<[Note]>::to_vec)))
+}
+
+/// The notes of the editor's clip, when the piano roll has been on one of them: what [`follow_focused_note`] compares
+/// with after a command ran.
+pub(crate) fn notes_under_focus(app: &SoundApp) -> Option<(ClipId, Vec<Note>)> {
+    let id = app.midi.clip.filter(|_| !app.midi.seen_notes.is_empty())?;
+    Some((id, clip_notes(app.engine.session(), id)?.to_vec()))
+}
+
+/// Keep the piano roll's keyboard on the same note after any command, the editor's own included. `before` is what
+/// [`notes_under_focus`] gave before the command ran, `reply` the command's answer.
+pub(crate) fn follow_focused_note(app: &mut SoundApp, before: Option<(ClipId, Vec<Note>)>, reply: &Value) {
+    let Some((id, before)) = before else { return };
+    if let Some(now) = clip_notes(app.engine.session(), id) {
+        app.midi.follow_command(id, &before, now, reply);
+    }
 }
 
 /// Keep the selection on the same notes after a command that did not come from the editor.
