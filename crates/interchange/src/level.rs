@@ -63,7 +63,9 @@ fn draw_near(mut points: impl Iterator<Item = (i64, f64)>, linear: bool, near: f
         out.push((to.0, db(to.1)))?;
         from = Some(to);
     }
-    Some(Drawn { line: out.finish(), coarse: false, limited })
+    // Points at one sample can still take the place of the last point, so the count is checked once they have.
+    let line = out.finish();
+    (line.len() <= MAX_POINTS).then_some(Drawn { line, coarse: false, limited })
 }
 
 /// The points between two (sample, amplitude) points that cut the straight line joining them into
@@ -112,7 +114,8 @@ impl Thinned {
         Self { near, kept: Vec::new(), held: None, slopes: None }
     }
 
-    /// `None` once the line has too many points.
+    /// `None` once the line has more points than [`MAX_POINTS`] already, whatever is still to come. One more may follow
+    /// from the point held back, or take the place of the last.
     fn push(&mut self, p: (i64, f64)) -> Option<()> {
         let Some(&(x, y)) = self.kept.last() else {
             self.kept.push(p);
@@ -130,7 +133,7 @@ impl Thinned {
         }
         self.slopes = None;
         self.keep(held);
-        (self.kept.len() < MAX_POINTS).then_some(())
+        (self.kept.len() <= MAX_POINTS).then_some(())
     }
 
     /// Makes each step a sample wide, as a gain line has one level at each sample.
@@ -138,6 +141,9 @@ impl Thinned {
         match self.kept.as_mut_slice() {
             // The level before the step moves a sample earlier, if there is one free.
             [.., (before, _), (last, _)] if *last == p.0 && *before < p.0 - 1 => *last -= 1,
+            // The line's first point has nothing before it, but a line holds its first level before it: the level moves
+            // a sample earlier too, unless it is at the first sample.
+            [(last, _)] if *last == p.0 && p.0 > 0 => *last -= 1,
             [.., last] if last.0 == p.0 => {
                 *last = p;
                 return;

@@ -266,6 +266,9 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
 /// Give `clip` the gain line `level`. One level throughout is the clip's gain; a line that
 /// changes is its gain envelope.
 fn gain_line(clip: &mut Clip, level: &[LevelPoint], hz: u32) -> Result<()> {
+    if level.len() > level::MAX_POINTS {
+        return Err(invalid("clip level has more points than a gain line can have"));
+    }
     let mut line: Vec<(i64, f32)> = Vec::with_capacity(level.len());
     for point in level {
         let at = point.at.samples(hz)?;
@@ -437,5 +440,9 @@ mod tests {
         assert!(with_level(&[((1, 1), 0.0), ((1, 1), -6.0)]).is_err());
         assert!(with_level(&[((0, 1), 0.0), ((1, 1), 40.0)]).is_err());
         assert!(with_level(&[((0, 1), 0.0), ((1, 1), f32::NAN)]).is_err());
+        // As many points as a gain line can have are taken, one more is not.
+        let points = |n: i64| (0..n).map(|i| ((i, 1_000), if i % 2 == 0 { 0.0 } else { -6.0 })).collect::<Vec<_>>();
+        assert!(with_level(&points(level::MAX_POINTS as i64)).is_ok());
+        assert!(with_level(&points(level::MAX_POINTS as i64 + 1)).is_err());
     }
 }

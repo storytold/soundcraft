@@ -649,9 +649,11 @@ impl Levels {
         let sample = |at: Q| Q::int(start).add(at)?.div(rr).and_then(|at| crate::sample(at.n, at.d, at.d / 2, hz));
         let begins = sample(Q::int(0))?;
         let mut line: Vec<(i64, f64)> = Vec::with_capacity(points.len());
-        for &(at, gain) in &points {
-            let at = sample(at)? - begins;
-            if line.last().is_some_and(|(before, _)| at < *before) {
+        for (i, &(time, gain)) in points.iter().enumerate() {
+            let at = sample(time)? - begins;
+            // The order is the file's, not the samples': points that round to one sample can still be out of order.
+            let unordered = i.checked_sub(1).and_then(|before| points.get(before)).is_some_and(|(before, _)| time.lt(*before));
+            if unordered || line.last().is_some_and(|(before, _)| at < *before) {
                 self.left_out += 1;
                 return Ok(Vec::new());
             }
@@ -930,8 +932,9 @@ impl<F: Read + Seek> Builder<'_, F> {
         }
         let mut level = EditLevel::Source;
         for parameter in self.store.set(&item, PID_OPERATION_PARAMETERS, "operation parameters")? {
-            // An envelope without points is no level at all; a constant has no point list.
-            let points = self.store.vector_len(&parameter, PID_VARYING_POINTS, "control points")?;
+            // An envelope without points is no level at all; a constant has no point list. A list that can't be read
+            // is a level that is not carried, like one whose points can't be read.
+            let points = self.store.vector_len(&parameter, PID_VARYING_POINTS, "control points").ok().flatten();
             if points == Some(0) {
                 continue;
             }
@@ -1561,9 +1564,53 @@ mod tests {
         // Half a frame into the edit is where it says, not at a frame.
         let step = line(0, 24, 48_000, &[((0, 1), 1.0), ((1, 2), 1.0), ((1, 2), 0.5), ((24, 1), 0.5)]);
         assert!(step.iter().any(|p| p.0 == 1000 && p.1 < -6.0) && step.iter().any(|p| p.0 == 999 && p.1 == 0.0), "{step:?}");
+        // A step at the first point keeps the level before it: an edit of 1000 samples, -6 dB until sample 250, then 0 dB.
+        let first = line(0, 1000, 1000, &[((250, 1), 0.5), ((250, 1), 1.0), ((1000, 1), 1.0)]);
+        assert_eq!(first.len(), 3, "{first:?}");
+        assert!(first[0].0 == 249 && (first[0].1 + 6.0206).abs() < 1e-3, "{first:?}");
+        assert!(first[1] == (250, 0.0) && first[2] == (1000, 0.0), "{first:?}");
+        // At the first sample there is nothing before the step.
+        assert_eq!(line(0, 1000, 1000, &[((0, 1), 0.5), ((0, 1), 1.0), ((1000, 1), 1.0)]), [(0, 0.0), (1000, 0.0)]);
         // Points closer together than the recording's samples.
         let dense = line(0, 96_000, 48_000, &[((0, 1), 0.5), ((1, 1), 1.0), ((2, 1), 0.5), ((96, 1), 0.5)]);
         assert!(dense.is_sorted_by(|a, b| a.0 < b.0) && dense.last().unwrap().0 == 48, "{dense:?}");
+    }
+
+    /// A point at each sample from 0 that jumps by 20 dB: none can be left out.
+    fn jumps(count: i64) -> impl Iterator<Item = (i64, f64)> + Clone {
+        (0..count).map(|i| (i, if i % 2 == 0 { 1.0 } else { 0.1 }))
+    }
+
+    #[test]
+    fn a_line_of_exactly_the_most_points_is_drawn_whole() {
+        let most = level::MAX_POINTS;
+        let exact = level::draw(jumps(most as i64), true, &mut 0);
+        assert!(exact.is_some_and(|d| !d.coarse && d.line.len() == most));
+        assert!(level::draw(jumps(most as i64 + 1), true, &mut 0).is_none());
+    }
+
+    #[test]
+    fn a_point_at_the_last_sample_takes_its_place_before_the_count() {
+        // 2,000 samples, and a second level at the last: the line has 2,000 points, not 2,001.
+        let most = level::MAX_POINTS as i64;
+        let drawn = level::draw(jumps(most).chain([(most - 1, 0.5)]), true, &mut 0);
+        assert!(drawn.is_some_and(|d| !d.coarse && d.line.len() as i64 == most && d.line.last().is_some_and(|p| p.0 == most - 1)));
+    }
+
+    #[test]
+    fn a_step_at_the_first_point_keeps_the_level_before_it() {
+        let drawn = level::draw([(250, 0.5), (250, 1.0), (1_000, 1.0)].into_iter(), true, &mut 0);
+        assert_eq!(drawn.map(|d| d.line.into_iter().map(|p| p.0).collect::<Vec<_>>()), Some(vec![249, 250, 1_000]));
+    }
+
+    #[test]
+    fn points_out_of_order_are_left_out_even_when_they_round_to_one_sample() {
+        // Both are sample 0 of a clip at 48 kHz, but the second is before the first.
+        let points = vec![(Q::new(1, 100_000).unwrap(), 0.5), (Q::int(0), 0.25)];
+        let (mut levels, mut notes) = (Levels::default(), Vec::new());
+        assert!(levels.line(EditLevel::Envelope(points), 0, Q::int(48_000), 48_000).unwrap().is_empty());
+        levels.notes(&mut notes);
+        assert!(matches!(notes.as_slice(), [n] if n.starts_with("Clip levels are not transferred: 1 edit(s)")), "{notes:?}");
     }
 
     #[test]
