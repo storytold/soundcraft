@@ -131,6 +131,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -1032,7 +1033,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Ok(json!({"language": app.ui.language.id()})));
             };
             let Some(language) = crate::localization::Language::parse(tag) else {
-                return Some(Err(format!("unknown language `{tag}` (en, pt-BR or fi)")));
+                let known = crate::localization::Language::ALL.map(crate::localization::Language::id).join(", ");
+                return Some(Err(format!("unknown language `{tag}` ({known})")));
             };
             app.ui.language = language;
             json!({"language": language.id()})
@@ -1340,6 +1342,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.sends_default = level;
             json!({"level": level.id()})
+        }
+        "ui.loop_record_new_playlists" => {
+            // No `value` reads the setting back; a `value` that is not a boolean is an error.
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => app.ui.loop_record_new_playlists = *value,
+                Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
+            }
+            json!({"value": app.ui.loop_record_new_playlists})
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
