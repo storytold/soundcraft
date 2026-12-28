@@ -328,6 +328,24 @@ fn a_volume_with_nothing_to_move_leaves_the_bypassed_gain() {
 }
 
 #[test]
+fn a_volume_that_does_not_play_replaces_no_bypassed_gain() {
+    for command in ["automation.volume_to_clip_gain", "edit.automation_coalesce_volume_to_clip_gain"] {
+        let (mut e, track, clip) = quiet();
+        bypass(&mut e, clip);
+        let tr = e.session_mut().track_mut(track).unwrap();
+        tr.lane_mut(&AutoParam::Volume).set_point(0, -6.0);
+        tr.mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+        let before = e.session().clone();
+        let convert = json!({"tracks": [track], "start": 0, "end": 48_000});
+        assert!(e.execute(command, &convert).is_err(), "{command}");
+        assert_eq!(*e.session(), before, "{command}: the refused conversion changes nothing");
+        // The volume that isn't heard can still go to a gain that is.
+        e.execute("clip.gain_bypass", &json!({"clips": [clip], "value": false})).unwrap();
+        e.execute(command, &convert).unwrap();
+    }
+}
+
+#[test]
 fn cutting_a_crossfade_puts_no_fade_on_a_bypassed_gain_line() {
     let (mut e, track, bypassed) = beside_bypassed(&[(90_000, 48_000, 0.0)]);
     e.session_mut().find_clip_mut(bypassed).unwrap().fade_out.len = 6_000;

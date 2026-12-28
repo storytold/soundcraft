@@ -2783,10 +2783,42 @@ pub(super) fn moves_volume(range: Option<soundcraft_time::Range>, lane: Option<&
     [r.start, r.end - 1].into_iter().map(|at| lane.value_at(at, fader)).chain(inside).any(|v| v != at_rest)
 }
 
+/// Refuses to move the volume line of a track that doesn't play it into a clip with a bypassed gain in `range`: that
+/// would throw the gain away for a volume nobody heard. `at_rest` gives the volume that leaves a clip as it is.
+pub(super) fn refuse_unheard_volume(
+    s: &Session,
+    cmd: &str,
+    tracks: &[TrackId],
+    range: soundcraft_time::Range,
+    at_rest: impl Fn(&soundcraft_model::Track) -> f32,
+) -> Result<()> {
+    let replaces = |t: &&soundcraft_model::Track| {
+        let lane = t.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty());
+        let moves = |c: &soundcraft_model::Clip| moves_volume(c.range().intersect(&range), lane, t.mixer.volume_db, at_rest(t));
+        lane.is_some() && t.clips().iter().any(|c| c.is_audio() && soundcraft_mix::clip_gain_bypassed(s, c.id) && moves(c))
+    };
+    match tracks.iter().filter_map(|t| s.track(*t)).filter(|t| !plays_volume_line(t)).find(replaces) {
+        Some(t) => Err(bad(
+            cmd,
+            format!(
+                "the volume automation of `{}` is not playing, and it would replace a bypassed clip gain: set the track to Read or end the bypass first",
+                t.name
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether the mode of `t` lets its volume line play.
+fn plays_volume_line(t: &soundcraft_model::Track) -> bool {
+    !matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write)
+}
+
 fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.volume_to_clip_gain", p)?;
     let r = range_param(e, "automation.volume_to_clip_gain", p)?;
     let tracks = tracks_with_clip_gain(e.session(), "automation.volume_to_clip_gain", tracks)?;
+    refuse_unheard_volume(e.session(), "automation.volume_to_clip_gain", &tracks, r, |t| t.mixer.volume_db)?;
     let s = e.session_mut();
     let bypassed = crate::clip_effects::bypassed_gains(s);
     let mut heard = Vec::new();
@@ -2894,8 +2926,7 @@ pub(super) const CLIP_GAIN_SET_MAX_DB: f32 = 36.0;
 pub(super) fn require_volume_line_plays(s: &Session, cmd: &str, tracks: &[TrackId], range: soundcraft_time::Range) -> Result<()> {
     let has_gain = |c: &soundcraft_model::Clip| (c.gain_db != 0.0 || !c.gain_env.is_empty()) && !soundcraft_mix::clip_gain_bypassed(s, c.id);
     let gains = |c: &soundcraft_model::Clip| c.is_audio() && c.range().overlaps(&range) && has_gain(c);
-    let silent = |t: &&soundcraft_model::Track| matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write);
-    match tracks.iter().filter_map(|t| s.track(*t)).filter(silent).find(|t| t.clips().iter().any(gains)) {
+    match tracks.iter().filter_map(|t| s.track(*t)).filter(|t| !plays_volume_line(t)).find(|t| t.clips().iter().any(gains)) {
         Some(t) => Err(bad(
             cmd,
             format!("the volume automation of `{}` is not playing, so it cannot take in the clip gain: set the track to Read first", t.name),
