@@ -64,12 +64,11 @@ fn main() {
     assert!(report > 0.5, "the offline idle did not deliver on the UI thread (the fixture reported {report})");
 
     // From its second offline block the fixture rewrites one reusable host message and posts it
-    // twice before this idle. Both deliveries must observe the newest payload: deferred delivery
-    // preserves order and storage lifetime, but is not a send-time snapshot. The controller's
-    // report stays over the boolean threshold only when that pair arrives with the newest data.
+    // twice before this idle. Each delivery must bring the payload of its own post, in order. The
+    // controller's report stays over the boolean threshold only when that pair arrives so.
     p.process(&mut io, 256);
     soundcraft_dsp::Plugin::idle(&mut p);
     let repeated = conn_report(&mut p);
-    assert!(repeated > 0.5, "a reused message did not deliver its newest contents (the fixture reported {repeated})");
+    assert!(repeated > 0.5, "a reused message was not delivered as it was at each post (the fixture reported {repeated})");
     println!("conn_offline_main_thread: ok");
 }

@@ -44,7 +44,7 @@ pub fn fixture_dir() -> &'static Path {
             dir.join("vendor/Fixture.clap")
         };
         install::build_and_copy(&manifest, &target, lib, &destination);
-        assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 8);
+        assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 11);
         dir
     })
 }

@@ -354,6 +354,11 @@ fn hosted_param_menu_lists_only_automatable_params() {
     let gain = h.get_by_label("Gain").rect().center();
     click(&mut h, gain);
     assert_eq!(kick(&h).view, "plugin:a:7");
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let shown = h.get_by_role_and_label(Role::ComboBox, "Track view for Kick").value();
+    assert!(shown.as_deref().is_some_and(|v| v.starts_with("Gain") && v.contains("Insert A")), "the selector names the knob, not its id: {shown:?}");
 }
 
 #[test]

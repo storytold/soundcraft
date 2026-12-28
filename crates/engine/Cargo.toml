@@ -42,8 +42,9 @@ tempfile = "3"
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
 # Unix: inspect native publication errors; Linux also preserves access lists and security labels.
+# The account SoundCraft runs as decides which kept copies it trusts and which files it may replace.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = "3"
