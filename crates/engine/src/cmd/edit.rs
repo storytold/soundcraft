@@ -1679,7 +1679,9 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
         .filter(|&(x, st, en)| ops::trim_clip(e.session_mut(), x, start.filter(|_| st), end.filter(|_| en), sh).is_some())
         .map(|(x, ..)| x)
         .collect();
-    if let Some(trimmed) = follows {
+    if let Some(selected) = follows {
+        // The selected clips the trim moved: an edit-locked partner stays where it was.
+        let trimmed: Vec<ClipId> = selected.into_iter().filter(|x| *x == id || grouped.contains(x)).collect();
         let s = e.session_mut();
         if let Some((r, _)) = clips_span(s, &trimmed) {
             s.edit.selection = r;
@@ -2680,7 +2682,7 @@ mod tests {
     /// new range, in Slip and Shuffle, also when Room's clip reaches past that range. A Clear on the
     /// selection then leaves Kick's next clip whole, in Shuffle too where it rippled into the old range.
     #[test]
-    fn a_grouped_trim_moves_the_selection_when_a_member_has_no_aligned_clip() {
+    fn a_grouped_trim_moves_the_selection_to_the_trimmed_clip_and_a_clear_keeps_the_next_clip() {
         use soundcraft_model::{ChannelFormat, Clip, TrackKind};
         let range = soundcraft_time::Range::new;
         for mode in ["slip", "shuffle"] {
@@ -2746,6 +2748,62 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [ids[0].0, ids[1].0], "exact": true})).unwrap();
         e.execute("edit.trim_clip", &json!({"clip": ids[0].0, "end": 12_000, "exact": true})).unwrap();
         assert_eq!(e.session().edit.selection, range(0, 40_000), "two clips on one track");
+    }
+
+    /// A click on a clip also selects the group's shown members as tracks, whether or not they hold
+    /// a clip in its span or an aligned one: a member with no clip there, or a shorter inner clip.
+    /// The selection (and a linked timeline selection) still follows a trim of the clicked clip, in
+    /// Slip and in Shuffle, to the union of the selected clips' new ranges.
+    #[test]
+    fn a_grouped_trim_moves_the_selection_when_a_member_has_no_aligned_clip() {
+        let range = soundcraft_time::Range::new;
+        for shuffle in [false, true] {
+            for inner in [false, true] {
+                let kick: &[(Samples, Samples, Samples, usize)] = &[(0, 24_000, 0, 60_000), (24_000, 10_000, 24_000, 60_000)];
+                let room: &[(Samples, Samples, Samples, usize)] = if inner { &[(4_000, 16_000, 4_000, 60_000)] } else { &[] };
+                let (mut e, t, ids) = group_of(&[kick, room]);
+                e.execute("edit.mode", &json!({"mode": if shuffle { "shuffle" } else { "slip" }})).unwrap();
+                e.session_mut().edit.link_timeline_edit = true;
+                e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+                let ed = &e.session().edit;
+                assert_eq!(ed.selected_tracks, [t[0], t[1]], "the member is selected as a track (shuffle {shuffle}, inner {inner})");
+                assert_eq!(ed.selected_clips.len(), if inner { 2 } else { 1 });
+                let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "end": 20_000})).unwrap();
+                assert_eq!(r["grouped"], json!([]), "nothing is aligned");
+                let ed = &e.session().edit;
+                assert_eq!(ed.selection, range(0, 20_000), "shuffle {shuffle}, inner {inner}");
+                assert_eq!(ed.timeline_selection, range(0, 20_000), "shuffle {shuffle}, inner {inner}: the linked timeline selection follows");
+                assert_eq!(ed.selected_tracks, [t[0], t[1]]);
+            }
+        }
+        // The trim names a clip that isn't selected, and trims the selected clip as its partner.
+        for exact in [false, true] {
+            let (mut e, t, ids) = group_of(&[&[(10_000, 14_000, 10_000, 60_000), (24_000, 10_000, 24_000, 60_000)], &[(0, 24_000, 0, 60_000)]]);
+            e.session_mut().edit.link_timeline_edit = true;
+            e.execute("edit.select", &json!({"clips": [ids[0][0].0], "exact": exact})).unwrap();
+            assert_eq!(e.session().edit.selected_clips, [ids[0][0]], "b is not in a's span");
+            assert_eq!(e.session().edit.selected_tracks, if exact { vec![t[0]] } else { vec![t[0], t[1]] });
+            let r = e.execute("edit.trim_clip", &json!({"clip": ids[1][0].0, "end": 20_000})).unwrap();
+            assert_eq!(r["grouped"], json!([ids[0][0].0]), "exact {exact}");
+            let ed = &e.session().edit;
+            assert_eq!(ed.selection, range(10_000, 20_000), "the selected partner moved: exact {exact}");
+            assert_eq!(ed.timeline_selection, range(10_000, 20_000), "exact {exact}");
+        }
+        // A trim that moves none of the selected clips leaves the selection.
+        let (mut e, _, ids) = group_of(&[&[(0, 24_000, 0, 60_000)], &[(30_000, 10_000, 30_000, 60_000)]]);
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": ids[1][0].0, "end": 36_000})).unwrap();
+        assert_eq!(e.session().edit.selection, range(0, 24_000), "an unrelated clip's trim");
+        // A start trim follows as well.
+        let (mut e, _, ids) = group_of(&[&[(0, 24_000, 0, 60_000)], &[(8_000, 8_000, 8_000, 60_000)]]);
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 4_000})).unwrap();
+        assert_eq!(e.session().edit.selection, range(4_000, 24_000), "a start trim");
+        // A time selection of its own on the same tracks stays.
+        let (mut e, t, ids) = group_of(&[&[(0, 24_000, 0, 60_000)], &[]]);
+        e.execute("edit.select", &json!({"tracks": [t[0].0, t[1].0], "start": 0, "end": 30_000})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "end": 20_000})).unwrap();
+        assert_eq!(e.session().edit.selection, range(0, 30_000), "a time selection of its own stays");
     }
 
     /// The members' aligned edges go to one place every one of them can reach, so a neighbouring
