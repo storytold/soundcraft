@@ -238,6 +238,10 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Loop Record also copies each take but the last to a new playlist (Preferences › Operation › Create New
+    /// Playlists when Loop Recording). Off by default: the takes stay in the Clip List, with only
+    /// the last on the track.
+    pub loop_record_new_playlists: bool,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
@@ -405,6 +409,7 @@ impl Default for UiState {
             insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
