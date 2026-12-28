@@ -51,12 +51,13 @@ fn the_tracks_gutter_pages_a_long_list() {
     for _ in 0..6 {
         step(&mut h);
     }
+    let thumb_fill = Tokens::DARK.scroll_thumb(Tokens::DARK.list_gutter(), false);
     let thumb = h
         .output()
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
-            Shape::Rect(rect) if rect.fill == Tokens::DARK.button_hi && rect.rect.width() == 6.0 => Some(rect.rect),
+            Shape::Rect(rect) if rect.fill == thumb_fill && rect.rect.width() == 6.0 => Some(rect.rect),
             _ => None,
         })
         .expect("a list longer than its space shows a thumb");

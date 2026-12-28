@@ -201,6 +201,40 @@ fn typing_in_the_comments_box_saves_the_track_comments() {
     assert!(h.get_by_label("Comments for Keys").is_focused(), "focus stays in the box");
 }
 
+#[test]
+fn a_text_pasted_into_the_comments_box_ends_where_a_comment_does_and_the_status_line_says_so() {
+    let mut h = mix(Views::Comments);
+    h.get_by_label("Comments for Keys").focus();
+    h.run_steps(2);
+    let text = "Verse, softly é\n".repeat(400);
+    h.event(egui::Event::Paste(text.clone()));
+    h.run_steps(2);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.comments.clone()).unwrap();
+    assert_eq!(keys.chars().count(), soundcraft_model::MAX_COMMENT_CHARS);
+    assert!(text.starts_with(&keys));
+    assert!(h.query_by_role_and_label(Role::Status, "Comments can hold 4096 characters").is_some());
+}
+
+/// The box counts the key as a change, but there is nothing to undo, and what was undone can still be redone.
+#[test]
+fn a_key_typed_into_a_full_comments_box_is_not_an_edit() {
+    let mut h = mix(Views::Comments);
+    h.get_by_label("Comments for Keys").focus();
+    h.run_steps(2);
+    h.event(egui::Event::Paste("é".repeat(soundcraft_model::MAX_COMMENT_CHARS)));
+    h.run_steps(2);
+    let app = h.state_mut();
+    app.run("track.rename", json!({"track": "Kick", "name": "Kick In"})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let steps = app.engine.undo_history();
+    app.ui.status.clear();
+    h.event(egui::Event::Text("x".into()));
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::Status, "Comments can hold 4096 characters").is_some(), "the key reached the box");
+    let engine = &h.state().engine;
+    assert_eq!((engine.undo_history(), engine.can_redo()), (steps, true));
+}
+
 /// The rect of the focused node, if any.
 fn focused(h: &Harness<'_, SoundApp>) -> Option<Rect> {
     h.query_by(|n| n.is_focused()).map(|n| n.rect())
