@@ -514,6 +514,9 @@ pub struct SoundApp {
     /// starts as a pass from stop (the selection's punch range, pre-roll and loop record), also
     /// when a Play has started the transport meanwhile.
     record_arming_from_stop: bool,
+    /// The audio tracks, with their inputs and widths, that the takes in `record_arming` were
+    /// planned from: a change while they wait plans the pass again.
+    record_arming_inputs: Vec<(TrackId, soundcraft_model::Route, usize)>,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
