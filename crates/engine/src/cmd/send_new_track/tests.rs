@@ -199,10 +199,11 @@ fn an_existing_send_moves_to_the_new_track_with_its_settings() {
     let mut e = engine();
     e.execute("mix.new_bus", &json!({"name": "Old"})).unwrap();
     e.execute("mix.send", &json!({"track": "Gtr", "slot": 0, "bus": "Old", "level_db": -9.0, "pre_fader": true})).unwrap();
+    e.execute("mix.send_level", &json!({"track": "Gtr", "slot": 0, "pan": 0.5, "mute": true})).unwrap();
     e.execute(CMD, &json!({"track": "Gtr", "slot": 0, "name": "New"})).unwrap();
     let send = track(&e, "Gtr").mixer.sends[0].clone().unwrap();
     assert_eq!(Some(send.target), e.session().bus_by_name("New").map(|b| Route::Bus(b.id)));
-    assert_eq!((send.level_db, send.pre_fader), (-9.0, true));
+    assert_eq!((send.level_db, send.pan, send.mute, send.pre_fader), (-9.0, 0.5, true, true));
 }
 
 #[test]
