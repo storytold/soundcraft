@@ -262,15 +262,15 @@ impl SoundApp {
         Err(message)
     }
 
-    /// Before the session is replaced: whether it is work a command recovered and nobody saved. Its
-    /// autosave is the only copy, so it is brought up to date and stays.
+    /// Keep a recovered session's only copy across a switch. A scoped save
+    /// can mark the session clean before the new location is confirmed.
     pub(super) fn keep_recovered(&mut self) -> bool {
-        let keep = self.recovered_by_command && self.has_unsaved_changes();
-        if keep {
+        if self.recovered_by_command && self.has_unsaved_changes() {
             self.capture_plugin_states();
             self.write_autosave();
+            return true;
         }
-        keep
+        !self.engine.is_dirty() && self.engine.needs_recovery_copy()
     }
 
     /// Done with this session's autosave folder: keep it for the next launch, or delete it.
@@ -303,16 +303,14 @@ impl SoundApp {
         }
         self.settle_take_tail();
         let asked_to_drop = self.quit_requested && !self.quit_keeps_work && !self.recovered_by_command;
-        let keep = self.take_plan.is_some()
-            || (self.has_unsaved_changes() && (recording || !asked_to_drop))
-            || (!self.engine.is_dirty() && self.engine.needs_recovery_copy());
-        if keep {
+        let write = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !asked_to_drop));
+        if write {
             self.editor_poll_due = true;
             self.apply_editor_edits();
             self.capture_plugin_states();
             self.write_autosave();
         }
-        self.release_autosave(keep);
+        self.release_autosave(write || (!self.engine.is_dirty() && self.engine.needs_recovery_copy()));
         if let Some(w) = &self.autosaver {
             let _ = w.flush();
         }

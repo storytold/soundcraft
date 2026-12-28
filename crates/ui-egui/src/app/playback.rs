@@ -1240,13 +1240,13 @@ impl SoundApp {
     }
 
     /// Writes the autosave without the plan of the take and waits for it (for [`WAITING_TAKE_SAVE_LIMIT`] at most), so the
-    /// plan is off the disk when this returns. A session with nothing unsaved keeps no autosave folder, as
+    /// plan is off the disk when this returns. A fully confirmed save needs no autosave folder, as
     /// [`Self::autosave_changes`] has it. False when that failed or took longer, and the plan may still be on disk.
     fn clear_plan_from_autosave(&mut self) -> bool {
         if self.autosave_dir.is_none() || self.autosaver.is_none() {
             return true;
         }
-        if self.engine.is_dirty() {
+        if self.engine.is_dirty() || self.engine.needs_recovery_copy() {
             return self.write_autosave_within(WAITING_TAKE_SAVE_LIMIT);
         }
         self.release_autosave(false);
@@ -4710,6 +4710,44 @@ mod tests {
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default())
+    }
+
+    #[test]
+    fn a_scoped_save_keeps_recovery_across_take_cancellation_and_session_close() {
+        use soundcraft_engine::autosave::leftovers;
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Autosave");
+            let mut first = app();
+            first.autosave_dir = Some(root.clone());
+            first.run("track.new", json!({"name":"Vocal", "format":"mono"})).unwrap();
+            first.close_autosave();
+            let mut next = app();
+            next.autosave_dir = Some(root.clone());
+            next.recover(&leftovers(&root)[0]);
+            assert!(next.engine.needs_recovery_copy());
+            let project = dir.path().join("New/Song.scraft");
+            confine(Some(&AutomationRoots::local()), || next.run("session.save_as", json!({"path":project}))).unwrap();
+            assert!(!next.engine.is_dirty() && next.engine.needs_recovery_copy());
+            if cancel {
+                let take = dir.path().join("New/Audio Files/Vocal_01.wav");
+                write_wav(&take, 48_000);
+                let track = next.engine.session().tracks[0].id;
+                next.begin_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }], None);
+                next.autosaver.as_ref().unwrap().flush().unwrap();
+                next.cancel_take_requested();
+                assert!(!take.exists() && !next.engine.is_dirty());
+            }
+            next.run("session.close", json!({})).unwrap();
+            next.close_autosave();
+            let kept = leftovers(&root);
+            assert_eq!(kept.len(), 1, "cancel={cancel}");
+            assert!(!kept[0].recording);
+            let mut restarted = app();
+            restarted.recover(&kept[0]);
+            assert!(restarted.engine.session().track_by_name("Vocal").is_some());
+        }
     }
 
     /// A take is started with Record, then Play. Refused on a lost output, the Play that follows a
