@@ -102,6 +102,12 @@ fn a_bounce_renders_across_frames_with_progress_until_its_file_is_written() {
     assert!(h.state().bounce.is_none());
     assert!(h.state().ui.status.starts_with("Bounced Mix.wav (peak"), "{}", h.state().ui.status);
     let (_, file) = craft_audio::decode(&std::fs::read(dir.join("Mix.wav")).unwrap(), None).unwrap();
+    // The true peak too, which a 0 dBFS sample peak can hide: the number shown is the written
+    // audio's true peak, not its sample peak.
+    let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(h.state().engine.session().sample_rate.as_f64() as f32, file.channels.len());
+    meter.process(&file.channels, file.frames());
+    let status = &h.state().ui.status;
+    assert!(status.ends_with(&format!("true peak {:.1} dBTP)", meter.true_peak_db())), "{status}");
     assert_eq!(file.frames() as i64, frames);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     let _ = std::fs::remove_dir_all(&dir);

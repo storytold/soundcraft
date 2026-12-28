@@ -320,11 +320,32 @@ impl SoundApp {
     /// replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
         let refused = matches!(e, soundcraft_engine::EngineError::Disabled(_, why) if why == soundcraft_engine::record_safe::REFUSAL);
-        self.ui.say(if refused { crate::solo_mute::record_safe_refusal().to_string() } else { crate::localization::error_text(&e.to_string()) });
+        let text = if refused { crate::solo_mute::record_safe_refusal().to_string() } else { crate::localization::error_text(&e.to_string()) };
+        self.show_command_error_text(id, text);
         // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
+    }
+
+    /// Shows `text`, why the command `id` failed, in the status line, where screen readers hear it, until another
+    /// message replaces it or `id` next succeeds: an error that outlived the cause would say the command still fails.
+    pub(crate) fn show_command_error_text(&mut self, id: &str, text: String) {
+        self.ui.say(text.clone());
+        self.ui.status_error = Some((id.to_owned(), text));
+    }
+
+    /// The command `id` succeeded: takes its error off the status line if the line still shows it.
+    /// Any other message stays.
+    fn clear_command_error(&mut self, id: &str) {
+        if let Some((failed, text)) = &self.ui.status_error
+            && failed == id
+        {
+            if *text == self.ui.status {
+                self.ui.status.clear();
+            }
+            self.ui.status_error = None;
+        }
     }
 
     /// Why `id` can't run while a session is being opened, if it can't.
@@ -435,7 +456,8 @@ impl SoundApp {
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
-    /// notes and moves its selection itself, so [`Self::run`]'s general follow-up is left out.
+    /// notes and moves its selection itself, so [`Self::run`]'s follow-up of the selection is left out; the note the
+    /// piano roll's keyboard is on follows either way.
     /// An Erase drag still ends when the edit changed the notes: an arrow key pressed during the
     /// drag could otherwise put a note in its path (#2919).
     pub(crate) fn run_note_edit(&mut self, id: &str, params: Value) -> Result<Value, String> {
@@ -474,7 +496,7 @@ impl SoundApp {
     /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
     /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
     /// be read or stored, as those made for the new width would go back to older settings.
-    fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
+    pub(crate) fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
         // An edit made in a plugin's editor that the next poll would commit becomes the newest step, which is the one
         // Undo takes back: settle it before the slots are chosen, or they would be those of another step.
         if id == "edit.undo" {
@@ -584,11 +606,13 @@ impl SoundApp {
         // and wherever it came from (a menu, a shortcut, another client), the editor has to
         // follow the notes if the command changes them (#2836).
         let notes_before = follow_notes.then(|| midi_editor::notes_in_use(self)).flatten();
+        let focus_before = midi_editor::notes_under_focus(self);
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
+                self.clear_command_error(id);
                 self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
@@ -609,6 +633,7 @@ impl SoundApp {
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
+                    self.audio_health_report = None;
                     self.media.forget();
                     self.recent_changed = true;
                 } else if id == "file.import_session_data" {
@@ -637,6 +662,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
+                midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
                 if id == "app.quit" {
@@ -748,7 +774,8 @@ impl SoundApp {
         }
     }
 
-    /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.
+    /// The zoom commands centre the playhead while playing, else the insertion point, on the timeline, whose width
+    /// only the window knows.
     fn add_timeline_width(&self, id: &str, params: &mut Value) {
         let [x0, _, x1, _] = self.edit_layout.timeline;
         if matches!(id, "view.zoom_in" | "view.zoom_out" | "view.zoom_by")

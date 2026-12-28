@@ -3,12 +3,14 @@
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
+mod basic_folder;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod big_session_memory;
 mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
 mod clip_effects;
+mod clip_gain_bypass;
 mod clip_group_round_trip;
 mod clip_width;
 mod coalesce_vca;
@@ -19,6 +21,7 @@ mod crossfade_handles;
 mod current_feet_frames_position;
 mod edit_modes;
 mod fader_merge_full_history;
+mod find_by_name;
 mod float_source_preservation;
 mod folder_moves;
 mod freeze;

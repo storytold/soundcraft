@@ -19,6 +19,8 @@ mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
+pub(crate) use instrument_drag::{drop_instrument, instrument_targets};
+pub(crate) use plugin_menu::instrument_choices;
 mod route_context;
 mod routing;
 mod send_drag;
@@ -101,7 +103,9 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if ui.ctx().viewport_id() == id && ui.input(|i| i.pointer.any_pressed()) {
             app.end_plugin_turn();
         }
+        app.drawing_separate_mix = true;
         show(app, ui);
+        app.drawing_separate_mix = false;
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
@@ -119,6 +123,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // This window's own bypass gesture: its pointer and pass are not the main window's. Shown
         // inside the main window instead, the main window's pass runs it.
         if ui.ctx().viewport_id() == id {
+            app.end_mix_pass(ui.ctx());
             finish_bypass_gesture(app, &ui.ctx().clone());
         }
         crate::app::status_live_region(ui, &mut app.ui, true);
@@ -136,6 +141,14 @@ fn dialog_in_main(app: &SoundApp) -> bool {
 /// The Mix window's own native window, while Mix is in a separate window.
 pub(crate) fn separate_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("soundcraft.mix")
+}
+
+/// The input of any window just before its pass, for eframe's `ViewportHooks::raw_input`: eframe doesn't call the app's
+/// `raw_input_hook` for the Mix window of its own, which is an immediate viewport. Leaves the input of other windows alone.
+pub fn separate_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if raw.viewport_id == separate_viewport() {
+        crate::app::mix_raw_input(ctx, raw);
+    }
 }
 
 /// Whether the pass under way is that of a Mix window of its own: a key pressed in it is Mix's.
@@ -213,7 +226,8 @@ pub(super) fn keep_in_view(entry: &egui::Response) {
 /// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
 /// less video tracks, which have no mixer.
 pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
-    t.kind != TrackKind::Video && s.track_shown(t)
+    // Picture tracks and basic folders have no audio path, so no strip.
+    !matches!(t.kind, TrackKind::Video | TrackKind::BasicFolder) && s.track_shown(t)
 }
 
 /// How much lighter a strip's body is at its top than at its foot: it is a gradient between the two.
@@ -1461,11 +1475,16 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         meter_scale(ui.painter(), mr, mr.min.x - 1.0);
     }
     let strip_fmt = if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format };
-    let all_chans = strip_fmt.channels().min(soundcraft_mix::MAX_CHANNELS);
+    let all_chans = strip_fmt.channels().min(crate::METER_BARS);
     let chans = if track.kind == TrackKind::Master { 2 } else { track.channels().min(2) };
     if all_chans > 2 {
-        // One bar per channel, labelled (L R C LFE …).
-        let labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
+        // One bar per channel, labelled (L R C LFE …). The last of a wider strip is for the channels left too.
+        let mut labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
+        if strip_fmt.channels() > all_chans
+            && let Some(last) = labels.last_mut()
+        {
+            last.push('+');
+        }
         let level = md.level.get(..all_chans).unwrap_or_default();
         let hold = md.hold.get(..all_chans).unwrap_or_default();
         multi_meter(ui, mr, level, hold, &labels, md.clip);
@@ -1635,6 +1654,7 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
         }
     }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    app.fader_gesture_in_mix = pass_is_separate(app);
 }
 
 /// Mix, Output and Edit controls use the same group movement and undo key. While stopped,
@@ -1705,7 +1725,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Midi => "midi",
         TrackKind::Instrument => "inst",
         TrackKind::Vca => "vca",
-        TrackKind::Folder => "folder",
+        TrackKind::Folder | TrackKind::BasicFolder => "folder",
         TrackKind::Video => "video",
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
@@ -2165,6 +2185,26 @@ mod tests {
                 app.run("edit.undo", json!({})).unwrap();
                 assert_eq!((stored(&app), shown(&app)), (by_hand, by_hand));
             }
+        }
+    }
+
+    /// What a Mix window's cancelled touch clears is told by the write: a fader moved in the main window's pass, such as the
+    /// one in Edit, is not the Mix window's, also after one that was.
+    #[test]
+    fn a_fader_write_records_whether_the_separate_mix_window_made_it() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let lead = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let ctx = egui::Context::default();
+        for (window, in_mix) in [(egui::ViewportId::ROOT, false), (super::separate_viewport(), true), (egui::ViewportId::ROOT, false)] {
+            let windows = [egui::ViewportId::ROOT, window].into_iter().map(|id| (id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: window, viewports: windows, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                app.docking_context = Some(ui.ctx().clone());
+                super::move_track_fader(&mut app, lead, 0.0, -4.0);
+            })
+            .textures_delta
+            .clear();
+            assert_eq!(app.fader_gesture_in_mix, in_mix, "a fader moved in {window:?}");
         }
     }
 

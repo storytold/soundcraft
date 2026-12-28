@@ -4,7 +4,7 @@ use super::{Clip, Engine, Range, Samples, Session, TrackId, TrackKind};
 use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence, SysExEvent};
 use soundcraft_model::{ClipId, MidiInput, Route};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
 /// [`MidiTakeEvent::LOST`], the point where the input queues dropped events; or, with
@@ -116,6 +116,10 @@ fn recorded_sequence(s: &Session, input: &MidiRecordInput, range: Range, pass: M
     let held = b.held(s, pass);
     let mut seq = b.seq;
     seq.notes.extend(held);
+    // Everything played before the transport starts is at the start of the pass. A key tapped there
+    // and pressed again would end its own longer note a tick later: that one stands for both.
+    let longer: HashSet<_> = seq.notes.iter().filter(|n| n.length > 1).map(|n| (n.channel, n.pitch, n.start)).collect();
+    seq.notes.retain(|n| n.length > 1 || !longer.contains(&(n.channel, n.pitch, n.start)));
     seq.sort();
     seq
 }
@@ -913,6 +917,24 @@ mod tests {
         assert!(add_midi_recording(&mut e, Range::new(5, 5), &events, &devices, false).clips.is_empty());
     }
 
+    #[test]
+    fn a_control_port_is_recorded_only_on_a_track_that_chose_it() {
+        let mut e = Engine::default();
+        let all = armed(&mut e, "Keys", "none");
+        let control = armed(&mut e, "Control", "MIDI:*:Pro Mackie/HUI");
+        let range = Range::new(0, 48_000);
+        let events = [
+            ev(1_000, 0, 0x90, 60, 100),
+            ev(2_000, 1, 0xB0, 64, 65), // a knob; on an instrument, the sustain pedal
+            ev(3_000, 0, 0x80, 60, 0),
+        ];
+        add_midi_recording(&mut e, range, &events, &["Pro USB MIDI".to_string(), "Pro Mackie/HUI".to_string()], false);
+        let keys = sequence(&e, all, range);
+        assert_eq!((keys.notes.len(), keys.ctrls.len()), (1, 0));
+        let chosen = sequence(&e, control, range);
+        assert_eq!((chosen.notes.len(), chosen.ctrls.len()), (0, 1));
+    }
+
     /// The pass starts a sixteenth off the beat: the grid is the session's, not one that starts with the clip.
     #[test]
     fn input_quantize_puts_recorded_notes_on_the_session_grid_and_restore_performance_takes_them_off() {
@@ -1115,7 +1137,12 @@ mod tests {
         let s = Session::default();
         let range = Range::new(0, 96_000);
         let q = 24_000;
-        let cases: [(&str, Vec<MidiTakeEvent>, Vec<(u8, u8, i64, i64, u8, u8)>); 7] = [
+        let cases: [(&str, Vec<MidiTakeEvent>, Vec<(u8, u8, i64, i64, u8, u8)>); 8] = [
+            (
+                "tapped and then held before the transport starts: the held note, which the tap would cut off",
+                vec![ev(0, 0, 0x90, 60, 90), ev(0, 0, 0x80, 60, 0), ev(0, 0, 0x90, 60, 100), ev(q, 0, 0x80, 60, 10)],
+                vec![(0, 60, 0, 960, 100, 10)],
+            ),
             (
                 "the same key again without a release: the first note ends where the second starts",
                 vec![ev(0, 0, 0x90, 60, 100), ev(q, 0, 0x90, 60, 90), ev(2 * q, 0, 0x80, 60, 0)],

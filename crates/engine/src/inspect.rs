@@ -29,6 +29,9 @@ fn clip_json(e: &Engine, c: &Clip) -> Value {
     if !c.gain_env.is_empty() {
         v["gain_envelope"] = json!(c.gain_env);
     }
+    if soundcraft_mix::clip_gain_bypassed(s, c.id) {
+        v["gain_bypassed"] = json!(true);
+    }
     v
 }
 
@@ -39,7 +42,7 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
         .iter()
         .enumerate()
         .filter_map(|(i, x)| {
-            x.as_ref().map(|x| json!({"slot": i, "plugin": x.plugin, "bypass": x.bypass, "params": if full { json!(x.params) } else { Value::Null }}))
+            x.as_ref().map(|x| json!({"slot": i, "plugin": x.plugin, "bypass": x.bypass, "active": x.active, "params": if full { json!(x.params) } else { Value::Null }}))
         })
         .collect();
     let sends: Vec<Value> = t
@@ -72,9 +75,13 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
 
 pub fn session(e: &Engine, full: bool) -> Value {
     let s = e.session();
+    // Files can list key changes in a different order than the timeline.
+    let mut key_signatures = s.key_signatures.iter().collect::<Vec<_>>();
+    key_signatures.sort_by_key(|(at, _)| *at);
     json!({
         "name": s.name, "path": e.path, "dirty": e.is_dirty(), "autosave_error": e.recovery.error(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
         "frame_rate": s.frame_rate.label(), "tempo": s.tempo.tempos(), "meter": s.tempo.meters(), "main_format": s.main_format().label(),
+        "key_signatures": key_signatures.into_iter().map(|(at, key)| json!({"at": at, "key": key})).collect::<Vec<_>>(),
         "length_samples": s.content_end(), "comments": s.comments,
         "tracks": s.tracks.iter().map(|t| track_json(e, t, full)).collect::<Vec<_>>(),
         "busses": s.busses.iter().map(|b| json!({"id": b.id, "name": b.name, "format": b.format.label()})).collect::<Vec<_>>(),
@@ -155,6 +162,17 @@ pub fn session_text(e: &Engine) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_orders_imported_key_signatures_without_reordering_the_document() {
+        let mut e = Engine::default();
+        let stored = vec![(48000, "E minor".to_string()), (0, "A minor".to_string())];
+        e.session_mut().key_signatures = stored.clone();
+        for full in [false, true] {
+            assert_eq!(session(&e, full)["key_signatures"], json!([{"at": 0, "key": "A minor"}, {"at": 48000, "key": "E minor"}]));
+        }
+        assert_eq!(e.session().key_signatures, stored);
+    }
 
     #[test]
     fn session_text_counts_only_audio_track_clips() {

@@ -196,10 +196,10 @@ fn same_sound(a: &Session, x: &Track, b: &Session, y: &Track) -> bool {
         && settings(a, x) == settings(b, y)
 }
 
-/// The Clip Effects of a track's clips and its real-time properties: what the session keeps by name.
+/// The Clip Effects and clip gain bypasses of a track's clips and its real-time properties: what the session keeps by name.
 fn settings<'a>(s: &'a Session, t: &Track) -> Vec<(&'a str, f64)> {
     let named = s.edit.values.iter().map(|(k, v)| (k.as_str(), *v)).chain(s.edit.flags.iter().map(|k| (k.as_str(), 1.0)));
-    let mut kept: Vec<_> = named.filter(|(k, _)| ["rtp.", "midi.offset.", "clip_fx."].iter().any(|p| k.starts_with(p))).collect();
+    let mut kept: Vec<_> = named.filter(|(k, _)| ["rtp.", "midi.offset.", "clip_fx.", "clip_gain."].iter().any(|p| k.starts_with(p))).collect();
     if kept.is_empty() {
         return kept;
     }
@@ -450,14 +450,20 @@ pub fn feeds(s: &Session, track: TrackId) -> Vec<TrackId> {
     heard_through(s, track).iter().skip(1).map(|t| t.id).collect()
 }
 
-/// Whether a strip plays its frozen audio in this block. A track that hears its input, and an aux
-/// while a solo or a feeder's live input may change what reaches it, play live; so does everything
-/// while the transport is stopped, when only live input is heard.
-pub(crate) fn plays_frozen(s: &Session, t: &Track, strip: &Strip, stopped: bool, any_solo: bool) -> bool {
+/// Whether a frozen `t` plays live all the same while the transport runs: a track that hears its input does, and an aux
+/// while a solo or a live input among its `feeds` may change what reaches it.
+fn plays_live(s: &Session, t: &Track, feeds: &[TrackId], any_solo: bool) -> bool {
     let hears_input = |t: &Track| t.mixer.record_arm || t.mixer.input_monitor || crate::plays_live_input(t);
-    strip.frozen.is_some()
-        && !stopped
-        && !hears_input(t)
-        && !(reads_bus(t) && any_solo)
-        && !strip.frozen_feeds.iter().any(|id| s.track(*id).is_some_and(hears_input))
+    hears_input(t) || (reads_bus(t) && any_solo) || feeds.iter().any(|id| s.track(*id).is_some_and(hears_input))
+}
+
+/// Whether `track` is heard by its render while the transport runs, and not by its plugins.
+pub fn plays_render(s: &Session, track: &Track) -> bool {
+    has_render(s, track) && !plays_live(s, track, &feeds(s, track.id), crate::routing::any_solo(s))
+}
+
+/// Whether a strip plays its frozen audio in this block. While the transport is stopped, everything plays live: only live
+/// input is heard then.
+pub(crate) fn plays_frozen(s: &Session, t: &Track, strip: &Strip, stopped: bool, any_solo: bool) -> bool {
+    strip.frozen.is_some() && !stopped && !plays_live(s, t, &strip.frozen_feeds, any_solo)
 }

@@ -227,7 +227,7 @@ pub fn stream_cache_default() -> u64 {
 /// lets the app use of it.
 fn installed_memory() -> Option<u64> {
     use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
-    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).ok()?;
     let total = system.total_memory();
     // The limits on the app's own cgroup and those above it, else the one at the root it sees,
     // which is a container's when its own path can't be followed.
@@ -390,7 +390,8 @@ impl StreamedAudio {
         &self.overview.peaks
     }
 
-    /// Whether the overview was loaded from a file ([`OverviewStore`]) instead of built by reading
+    /// Whether the overview was loaded from a file ([`OverviewStore`]) or summed up while the take
+    /// was recorded ([`RecordedOverview`](crate::RecordedOverview)), instead of built by reading
     /// the whole take.
     pub fn overview_loaded(&self) -> bool {
         self.overview_loaded
@@ -1308,7 +1309,7 @@ fn open_streamed_file(
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
     let source: Arc<dyn craft_audio::ByteSource + Send + Sync> = Arc::clone(&file) as _;
     let keep = store.map(|store| Keep { audio: &file, store });
-    open_streamed_audio(path, rate, min_samples, source, ext, dec, Scan { stop, keep })
+    open_streamed_audio(path, rate, min_samples, source, ext, dec, Scan { stop, keep, recorded: Some(&file) })
 }
 
 /// How a take's overview is made.
@@ -1318,6 +1319,9 @@ pub struct Scan<'a> {
     pub stop: &'a dyn Fn() -> bool,
     /// Where the overview is kept, as [`open_streamed_kept`] does.
     pub keep: Option<Keep<'a>>,
+    /// The take's file, when it may be one just recorded: its overview summed up while recording
+    /// is then used if there is no `keep`.
+    pub recorded: Option<&'a std::fs::File>,
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
@@ -1346,7 +1350,7 @@ pub fn open_streamed_mono(
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
     keep: Option<Keep<'_>>,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep })?
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, Scan { stop: &|| false, keep, recorded: None })?
         .ok_or_else(|| "could not start playback from disk".to_string())
 }
 
@@ -1406,7 +1410,10 @@ fn register(
         return Ok(None);
     }
     let kept = scan.keep.and_then(|keep| Kept::new(keep, rate, channels, length));
-    let loaded = kept.as_ref().and_then(Kept::load);
+    // With a store, a miss builds the overview and hands it over, as before: the one summed up
+    // while recording isn't in a form the store takes, so it is left for a take opened without one.
+    let recorded = || if scan.keep.is_some() { None } else { overview::take_recorded(path, scan.recorded?, rate, channels, length) };
+    let loaded = kept.as_ref().and_then(Kept::load).or_else(recorded);
     let overview_loaded = loaded.is_some();
     let (overview, frames) = match loaded {
         Some(overview) => (overview, length),

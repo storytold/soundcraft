@@ -736,14 +736,14 @@ fn import_surround_creates_a_matching_track() {
 /// that some aren't heard.
 #[test]
 fn no_channel_of_an_imported_file_is_left_out_silently() {
-    for channels in 1..=20 {
+    for channels in 1..=65 {
         let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channels] };
         let unnamed = craft_audio::ChannelLayout::from_mask_and_channels(0, u16::try_from(channels).unwrap());
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default().with_layout(unnamed)).unwrap();
         let mut e = Engine::default();
         let r = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
         let format = e.session().tracks[0].format;
-        if channels <= soundcraft_mix::MAX_CHANNELS {
+        if ChannelFormat::ALL.iter().any(|f| f.channels() == channels) {
             assert_eq!(format.channels(), channels, "{}", format.label());
             assert!(r["warning"].is_null(), "{r}");
         } else {

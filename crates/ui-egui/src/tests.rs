@@ -1946,14 +1946,15 @@ fn a_hidden_logic_tick_after_the_hook_keeps_the_held_key_and_pending_batch() {
     app.run("track.new", json!({"count": 1, "format": "stereo"})).unwrap();
     let depth = app.engine.undo_history().len();
     assert!(depth > 0, "the test needs an undoable edit");
-    // Alt+Z keeps Z physically down without firing the plain-Z Commands Focus undo.
+    // Alt+Shift+Z keeps Z physically down without firing the plain-Z Commands Focus undo. (Alt+Z alone is the menu
+    // bar's access key on Windows and Linux.)
     let mut held = raw(visible.clone());
     held.events.push(egui::Event::Key {
         key: egui::Key::Z,
         physical_key: Some(egui::Key::Z),
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers { alt: true, ..egui::Modifiers::NONE },
+        modifiers: egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE },
     });
     let mut out = ctx.run_ui(held, |ui| {
         app.logic(ui.ctx());
@@ -1961,7 +1962,7 @@ fn a_hidden_logic_tick_after_the_hook_keeps_the_held_key_and_pending_batch() {
     });
     out.textures_delta.clear();
     assert!(ctx.input(|i| i.key_down(egui::Key::Z)));
-    assert_eq!(app.engine.undo_history().len(), depth, "holding Alt+Z is not a command");
+    assert_eq!(app.engine.undo_history().len(), depth, "holding Alt+Shift+Z is not a command");
     let modifiers = egui::Modifiers { command: true, ..egui::Modifiers::NONE };
     for pressed in [true, false] {
         app.synthetic.push(egui::Event::Key { key: egui::Key::Z, physical_key: Some(egui::Key::Z), pressed, repeat: false, modifiers });
@@ -2015,7 +2016,7 @@ fn a_multi_pass_frame_keeps_the_held_key_and_applies_the_scripted_press_once() {
         physical_key: Some(egui::Key::Z),
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers { alt: true, ..egui::Modifiers::NONE },
+        modifiers: egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE },
     });
     let mut out = ctx.run_ui(held, |ui| {
         app.logic(ui.ctx());
@@ -2073,7 +2074,7 @@ fn a_focus_loss_clears_a_held_key_with_a_pending_scripted_press() {
         physical_key: Some(egui::Key::Z),
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers { alt: true, ..egui::Modifiers::NONE },
+        modifiers: egui::Modifiers { alt: true, shift: true, ..egui::Modifiers::NONE },
     });
     let mut out = ctx.run_ui(held, |ui| {
         app.logic(ui.ctx());
@@ -2674,6 +2675,35 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history().len(), undo);
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
+}
+
+/// A command's error leaves the status line when that command next succeeds, also after a settings
+/// change. Another command's success, or a message that has replaced the error, leaves the line as
+/// it is.
+#[test]
+fn a_commands_error_leaves_the_status_line_when_that_command_succeeds() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Keys", "kind": "midi"})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+    app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 10, "length_ticks": 120})).unwrap();
+    let refuse = |app: &mut SoundApp| {
+        app.run("edit.select", json!({"clips": [], "tracks": []})).unwrap();
+        assert!(app.run("event.quantize", json!({})).is_err());
+        app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    };
+    refuse(&mut app);
+    let error = app.ui.status.clone();
+    assert!(!error.is_empty(), "the refusal isn't shown");
+    app.run("ui.set", json!({"show_automation": true})).unwrap();
+    app.run("event.transpose", json!({"semitones": 1})).unwrap();
+    assert_eq!(app.ui.status, error, "another command's success took the error away");
+    app.run("event.quantize", json!({})).unwrap();
+    assert!(app.ui.status.is_empty(), "the error stayed after the command succeeded: {}", app.ui.status);
+
+    refuse(&mut app);
+    app.ui.status = "Imported loop.wav".into();
+    app.run("event.quantize", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Imported loop.wav", "a later message went with the error");
 }
 
 /// The whole window in a headless harness. `hold` moves the app's clock and egui's input time on
