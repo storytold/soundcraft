@@ -1,6 +1,7 @@
 //! CleanQ: a 24-band dynamic parametric EQ.
 //!
-//! Author @s0lidr0ck; ported from s0lidr0ck/FreeDAWm at fbe3471 (`crates/dsp/src/plugins/fs/cleanq/`),
+//! Author @s0lidr0ck. CleanQ is their own work: they wrote it in their own repository and bring it
+//! here from there (s0lidr0ck/FreeDAWm at fbe3471, `crates/dsp/src/plugins/fs/cleanq/`), under
 //! Apache-2.0 OR MIT.
 //!
 //! Each band is a bell, low or high shelf, low or high cut (6 to 96 dB/oct), notch or band pass,
@@ -16,7 +17,7 @@
 //!
 //! A fresh instance filters from sample zero: its first block with audio first seats the current
 //! settings through the live reset, so the bands, output, invert, solo and auto gain start at
-//! their targets. This is an intentional departure from the original, where a fresh instance
+//! their targets. This is an intentional departure from CleanQ's FreeDAWm version, where a fresh instance
 //! passes its first 15 samples dry (until the first control step) and glides its smoothed values
 //! from their defaults. Later blocks are unchanged: parameter changes reach the engine before the
 //! block and take effect at its control steps, every 16 samples.
@@ -71,7 +72,7 @@ const SOLO_CHOICES: [&str; 25] = [
 
 /// The table: the globals, then bands 1..24 × ten fields. Frequency, Q and the times use log
 /// tapers over exactly the ranges the engine's knob maps cover, so a control moves the sound as
-/// the original's knobs do.
+/// the knobs of CleanQ's FreeDAWm version do.
 macro_rules! cleanq_params {
     ($( ($tag:literal, $num:literal) ),* $(,)?) => {
         [
@@ -359,11 +360,23 @@ impl Plugin for CleanQ {
         if nc == 0 {
             return;
         }
-        let has_audio = frames > 0 && io.iter().take(nc).any(|ch| !ch.is_empty());
-        if has_audio && !self.processed {
+        if frames == 0 || io.iter().take(nc).all(Vec::is_empty) {
+            // No audio: nothing changes, not even the topology. An empty callback with another
+            // channel count between two blocks must not reset the live filters' tails.
+            return;
+        }
+        let mono = nc == 1;
+        if !self.processed {
             // The first block with audio: every value pushed and seated at its target, so the
-            // bands filter from sample zero (the original passes its first 15 samples dry).
+            // bands filter from sample zero (the FreeDAWm version passes its first 15 samples dry).
             self.processed = true;
+            self.dsp.set_mono(mono);
+            self.live();
+        } else if self.dsp.mono() != mono {
+            // A played insert now given one channel, or two again (prepared anew for them, or a
+            // shorter `io`): its bands are decoded for that and seated before this block, as on a
+            // fresh insert, rather than a control step later.
+            self.dsp.set_mono(mono);
             self.live();
         } else {
             self.push_params();
