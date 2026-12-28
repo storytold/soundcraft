@@ -674,12 +674,29 @@ impl MidiFeed {
     /// message the connection left unfinished is dropped and counted: the port's next connection
     /// does not continue it.
     pub fn close_port(&self, open: &AtomicBool, port: u8) {
+        self.shut_off(open, port, true);
+    }
+
+    /// As [`Self::close_port`], for a connection that is closed only to be opened again at once
+    /// under the same name (`close_all_for_new`): the keys held through it stay held, and its next
+    /// connection releases them ([`Reopening`] releases them itself when that is not soon). A
+    /// SysEx message it left unfinished is dropped and counted all the same.
+    #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn shut_off_to_reopen(&self, open: &AtomicBool, port: u8) {
+        self.shut_off(open, port, false);
+    }
+
+    /// Shut the connection off, drop the SysEx message it left unfinished and, when `lost`,
+    /// mark its port as having lost its input.
+    fn shut_off(&self, open: &AtomicBool, port: u8, lost: bool) {
         // The store first (device threads take it before `writers`): a piece the connection
         // delivers is either put together before the close or discarded.
         let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         open.store(false, Ordering::Release);
-        self.port_lost(port);
+        if lost {
+            self.port_lost(port);
+        }
         self.sysex_arriving.fetch_and(!midi_port_bit(port), Ordering::Relaxed);
         let from = connection(Some(open));
         if let Some(i) = st.open.iter().position(|o| o.port == port && o.from == from) {
@@ -1469,6 +1486,7 @@ fn close_all_for_new<C, H>(
     seen: &[String],
     listed: &[(String, String)],
     wanted: impl Fn(usize) -> bool,
+    feed: &MidiFeed,
     hold_outputs: impl FnOnce() -> H,
 ) -> (bool, Option<H>) {
     let new = listed.iter().enumerate().any(|(i, (id, _))| !seen.contains(id) && !open.iter().any(|(o, ..)| o == id) && wanted(i));
@@ -1482,7 +1500,11 @@ fn close_all_for_new<C, H>(
     if open.is_empty() {
         return (false, Some(held));
     }
-    // Every connection is dropped (closed): none is open when the new port is opened.
+    // Every connection is shut off first (its unfinished SysEx goes, its held keys stay), then
+    // all are dropped (closed): none is open when the new port is opened.
+    for (_, name, gate, _) in open.iter() {
+        feed.shut_off_to_reopen(gate, feed.ports().assign(name));
+    }
     open.clear();
     (true, Some(held))
 }
@@ -1706,7 +1728,7 @@ mod backend {
                 let wanted = |i: usize| names.get(i).is_some_and(|n| !disabled.contains(n)) && found.get(i).is_some_and(|p| !sys::is_stuck(p));
                 let began = std::time::Instant::now();
                 let closing: Vec<(String, String)> = self.open.iter().map(|(identity, name, ..)| (identity.clone(), name.clone())).collect();
-                let (closed, held) = super::close_all_for_new(&mut self.open, &self.seen, &listed, wanted, sys::hold_outputs);
+                let (closed, held) = super::close_all_for_new(&mut self.open, &self.seen, &listed, wanted, feed, sys::hold_outputs);
                 outputs = held;
                 if closed {
                     log::info!("MIDI input: a port was added; every input is opened again so that it is heard");
@@ -1839,7 +1861,8 @@ mod backend {
 
         /// A port the system lists, with what tells it apart from another with the same name:
         /// its device interface path (or, for a driver that gives none, its place among the ports
-        /// of its name without one and how many those are), with its name.
+        /// of its name without one and a generation of that name; see `soundcraft_winmm_midi::Port`),
+        /// with its name.
         pub(super) struct Port {
             pub(super) identity: String,
             pub(super) raw: String,
@@ -2665,33 +2688,33 @@ mod tests {
         let seen = ["syn-path".to_string()];
         // KB is back. It is listed after SYN now: its place in the system's list moved.
         let listed = [id("syn-path", "SYN"), id("kb-path", "KB")];
-        assert!(close_all_for_new(&mut open, &seen, &listed, |_| true, || ()).0);
+        assert!(close_all_for_new(&mut open, &seen, &listed, |_| true, &feed, || ()).0);
         assert!(open.is_empty(), "no connection is left open when KB is opened");
         // SYN is opened again under its name, so its port keeps its index and the keys held on
         // it are released by its new connection: plugging KB in cuts nothing off.
         assert_eq!(feed.take_lost(), 0, "SYN ({syn}) keeps its notes; KB ({kb}) was released when it went");
-        assert!(syn_gate.load(Ordering::Acquire), "SYN's connection delivers until it is dropped");
+        assert!(!syn_gate.load(Ordering::Acquire), "SYN's old connection is shut off before it is dropped");
         // The next scan lists the same ports: nothing is new, nothing is closed.
         let mut open = vec![("syn-path".to_string(), "SYN".to_string(), gate(), ()), ("kb-path".to_string(), "KB".to_string(), gate(), ())];
         let seen: Vec<String> = listed.iter().map(|(i, _)| i.clone()).collect();
-        assert!(!close_all_for_new(&mut open, &seen, &listed, |_| true, || ()).0);
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |_| true, &feed, || ()).0);
         assert_eq!(open.len(), 2);
         // A port listed before that failed to open is not new: the others are not reopened for it
         // at every scan.
         let mut open = vec![("syn-path".to_string(), "SYN".to_string(), gate(), ())];
-        assert!(!close_all_for_new(&mut open, &seen, &listed, |_| true, || ()).0);
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |_| true, &feed, || ()).0);
         // A new port that is switched off (or cannot be used) is not opened: nothing to close for.
         let seen = ["syn-path".to_string()];
-        assert!(!close_all_for_new(&mut open, &seen, &listed, |i| i == 0, || ()).0);
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |i| i == 0, &feed, || ()).0);
         assert_eq!(open.len(), 1);
         // Nothing open: nothing to close (the first scan).
         let mut none: Vec<(String, String, Gate, ())> = Vec::new();
-        let (closed, held) = close_all_for_new(&mut none, &[], &listed, |_| true, || "held");
+        let (closed, held) = close_all_for_new(&mut none, &[], &listed, |_| true, &feed, || "held");
         assert!(!closed);
         assert_eq!(held, Some("held"), "the MIDI outputs are closed for a new port all the same");
         // Nothing new: the outputs are not touched.
         let seen: Vec<String> = listed.iter().map(|(i, _)| i.clone()).collect();
-        assert_eq!(close_all_for_new(&mut none, &seen, &listed, |_| true, || "held"), (false, None));
+        assert_eq!(close_all_for_new(&mut none, &seen, &listed, |_| true, &feed, || "held"), (false, None));
     }
 
     #[test]
@@ -2719,21 +2742,46 @@ mod tests {
     }
 
     #[test]
+    fn a_sysex_left_unfinished_by_an_input_closed_to_reopen_is_dropped_and_not_continued() {
+        let feed = MidiFeed::default();
+        feed.begin_pass();
+        let syn = feed.ports().assign("SYN");
+        let id = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // SYN is sending a dump when KB comes back: every input is closed to open again.
+        let old = Arc::new(AtomicBool::new(true));
+        feed.receive_while_open(&old, syn, &[0xF0, 0x41, 0x01]);
+        let mut open = vec![("syn-path".to_string(), "SYN".to_string(), Arc::clone(&old), ())];
+        let listed = [id("syn-path", "SYN"), id("kb-path", "KB")];
+        assert!(close_all_for_new(&mut open, &["syn-path".to_string()], &listed, |_| true, &feed, || ()).0);
+        assert_eq!(feed.take_sysex_dropped(), 1, "the unfinished dump is dropped and counted at once");
+        assert_eq!(feed.take_lost(), 0, "SYN keeps its notes: it opens again at once");
+        // The rest of the dump comes on SYN's new connection: it does not complete the old one,
+        // and a late piece of the old connection changes nothing.
+        let new = Arc::new(AtomicBool::new(true));
+        feed.receive_while_open(&old, syn, &[0x02]);
+        feed.receive_while_open(&new, syn, &[0x03, 0xF7]);
+        feed.receive_while_open(&new, syn, &[0xF0, 0x7E, 0xF7]);
+        let (_, sysex) = record_all(&feed);
+        assert_eq!(sysex.messages, [vec![0xF0, 0x7E, 0xF7]]);
+    }
+
+    #[test]
     fn a_port_that_comes_back_switched_off_still_reopens_the_others_when_switched_on() {
+        let feed = MidiFeed::default();
         let id = |a: &str, b: &str| (a.to_string(), b.to_string());
         let gate = || Arc::new(AtomicBool::new(true));
         // SYN stays open; KB was removed and is back, switched off: nothing is opened for it.
         let mut open = vec![("syn-path".to_string(), "SYN".to_string(), gate(), ())];
         let listed = [id("syn-path", "SYN"), id("kb-path", "KB")];
         let seen = ["syn-path".to_string()];
-        assert!(!close_all_for_new(&mut open, &seen, &listed, |i| i == 0, || ()).0);
+        assert!(!close_all_for_new(&mut open, &seen, &listed, |i| i == 0, &feed, || ()).0);
         let seen = settled(&seen, &listed, &open, true);
         assert_eq!(seen, ["syn-path"], "KB came back while SYN's older connection stayed open");
         // A later scan, KB still off: it stays out.
         let seen = settled(&seen, &listed, &open, true);
         assert_eq!(seen, ["syn-path"]);
         // KB is switched on: SYN's connection is closed before KB is opened.
-        assert!(close_all_for_new(&mut open, &seen, &listed, |_| true, || ()).0);
+        assert!(close_all_for_new(&mut open, &seen, &listed, |_| true, &feed, || ()).0);
         assert!(open.is_empty());
         // Every connection opened from here on is newer than KB: both are seen.
         assert_eq!(settled(&seen, &listed, &open, true), ["syn-path", "kb-path"]);
@@ -2828,7 +2876,7 @@ mod tests {
             retire(&mut s.open, &listed, &self.off, feed);
             let off = self.off.clone();
             let wanted = |i: usize| listed.get(i).is_some_and(|(id, _)| !off.contains(id));
-            let (_, held) = close_all_for_new(&mut s.open, &s.seen, &listed, wanted, || ());
+            let (_, held) = close_all_for_new(&mut s.open, &s.seen, &listed, wanted, feed, || ());
             let closed_outputs = if held.is_some() { std::mem::take(&mut self.outputs) } else { Vec::new() };
             s.seen = settled(&s.seen, &listed, &s.open, held.is_some());
             for (id, name) in &listed {

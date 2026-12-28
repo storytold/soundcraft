@@ -178,6 +178,16 @@ screen, for example when an audio interface with MIDI ports is unplugged. The ho
 anything else is said, and with Play, Record, Apply or Reconnect audio device. A disk problem
 doesn't hold the line.
 
+On Windows a device that is plugged back is heard only when no MIDI connection SoundCraft opened
+before it is still open. So when a device is plugged in or back, or switched on, SoundCraft closes
+every MIDI input and every MIDI output for a moment and opens them again (the log says "every input
+is opened again"). A device unplugged and plugged back faster than SoundCraft looks at the list
+(every two seconds) is noticed too: Windows reports its removal, and its old connection is replaced.
+Keys held on the other devices stay held when their inputs open again within 20 ms; when that takes
+longer, the notes they hold are released, a key released meanwhile would not be heard, and a take
+recording then says that input was dropped. Notes sounding on MIDI outputs end at that moment
+([MIDI output](midi-output.md)).
+
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
 did not answer at the end of the pass (an audio device that stopped): the last notes played may

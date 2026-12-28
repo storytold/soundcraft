@@ -161,7 +161,9 @@ fn interface_path(number: u32) -> Option<Vec<u16>> {
 struct Context {
     /// Set first when the connection closes: the callback then does nothing more.
     closed: AtomicBool,
-    /// The callback got `MIM_CLOSE` after the connection started closing.
+    /// Set just before `midiInClose` is called.
+    close_called: AtomicBool,
+    /// The callback got `MIM_CLOSE` after `midiInClose` was called.
     close_seen: AtomicBool,
     /// The callback got `MIM_CLOSE` before that: the driver closed the handle on its own (its
     /// device went away, or the driver dropped it for another reason; either way it hears
@@ -218,6 +220,7 @@ impl Context {
             .collect();
         Context {
             closed: AtomicBool::new(false),
+            close_called: AtomicBool::new(false),
             close_seen: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             state: Mutex::new(State { on_message: Some(on_message) }),
@@ -279,9 +282,10 @@ unsafe extern "system" fn on_input(_handle: HDRVR, message: u32, instance: usize
     // when that cannot be made sure of, it is never freed.
     let ctx = unsafe { &*(instance as *const Context) };
     match message {
-        // Closing sets `closed` before it closes the handle: a `MIM_CLOSE` before that is the
-        // driver's own, and does not stand for the close that frees the context.
-        MM_MIM_CLOSE if ctx.closed.load(Ordering::Acquire) => ctx.close_seen.store(true, Ordering::Release),
+        // Only a `MIM_CLOSE` after `midiInClose` was called stands for the close that frees the
+        // context: one before it (while the connection is in use, or while closing waits for its
+        // buffers) is the driver's own.
+        MM_MIM_CLOSE if ctx.close_called.load(Ordering::Acquire) => ctx.close_seen.store(true, Ordering::Release),
         MM_MIM_CLOSE => ctx.lost.store(true, Ordering::Release),
         _ if ctx.closed.load(Ordering::Acquire) => {
             // Buffers coming back while closing: note it, do not queue them again.
@@ -600,6 +604,8 @@ impl Handle for Open<'_> {
         unsafe { midiInUnprepareHeader(self.handle, h.get(), HEADER_SIZE) }
     }
     fn close(&mut self) -> u32 {
+        // A `MIM_CLOSE` from here on is this close's (see `on_input`).
+        self.ctx.close_called.store(true, Ordering::Release);
         // SAFETY: the handle is open; after this succeeds it is not used again.
         unsafe { midiInClose(self.handle) }
     }
