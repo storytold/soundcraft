@@ -1195,6 +1195,8 @@ pub struct SoundApp {
     pub(crate) video_drops: monitors::Drops,
     /// The track soloed while its Solo button is held, and whether it was before.
     pub(crate) held_solo: Option<(TrackId, bool)>,
+    /// The faders selected to move together.
+    pub(crate) fader_selection: mix_window::fader_select::FaderSelection,
     /// The external recorder in use.
     pub(crate) machine: machine::Machine,
     /// Window › Transcript.

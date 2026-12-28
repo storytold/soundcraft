@@ -77,6 +77,7 @@ fn a_list_in_a_dialog_can_be_used_from_the_keyboard() {
         format: craft_audio::EncodeFormat::Wav,
         bit_depth: "24".into(),
         sample_rate: 48_000,
+        fold: None,
         normalize: false,
         dither: false,
     };

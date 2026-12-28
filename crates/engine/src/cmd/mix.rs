@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Volume",
             [],
             None,
-            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target, group_levels?: [{track, db: the level a member of its group moves from}] (one target only)}",
+            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target, group_levels?: [{track, db: the level a member of its group moves from}], also?: [track ids that move along, as members of its group do] (one target only)}",
             has_selection,
             volume
         ),
@@ -604,6 +604,28 @@ fn group_levels(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<(TrackId, f32)>>
     Ok(levels)
 }
 
+/// The tracks a `mix.volume` moves along with its one target (`also`).
+fn moved_along(e: &Engine, p: &Value, targets: usize) -> Result<Vec<TrackId>> {
+    let Some(list) = p.get("also").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    if targets != 1 {
+        return Err(bad("mix.volume", "`also` requires one target"));
+    }
+    let ids = list.as_array().and_then(|l| l.iter().map(Value::as_u64).collect::<Option<Vec<_>>>());
+    let ids = ids.ok_or_else(|| bad("mix.volume", "`also` must be an array of track ids"))?;
+    Ok(ids.into_iter().map(TrackId).filter(|t| e.session().track(*t).is_some()).collect())
+}
+
+/// `t` and what moves with its fader: its mix groups' members, and the tracks in `also` with theirs.
+fn volume_followers(s: &Session, t: TrackId, also: &[TrackId]) -> Vec<TrackId> {
+    let mut ids = grouped_ids(s, t, "volume");
+    for id in also.iter().flat_map(|a| grouped_ids(s, *a, "volume")) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "mix.volume", p)?;
     let abs = p.get("db").and_then(Value::as_f64);
@@ -616,6 +638,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.volume", "`group_levels` requires one target"));
     }
     let from = group_origin(p, tracks.len(), abs.is_some())?;
+    let also = moved_along(e, p, tracks.len())?;
     let mut linked = e.linked_moves();
     let s = e.session_mut();
     // The fader stops at -144 and +12 dB. The reply says when a value was held there: +15 dB used
@@ -628,7 +651,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         db.clamp(-144.0, 12.0)
     };
     if let [target] = tracks.as_slice() {
-        let members = grouped_ids(s, *target, "volume");
+        let members = volume_followers(s, *target, &also);
         for (id, db) in levels.into_iter().filter(|(id, _)| id != target && members.contains(id)) {
             if let Some(tr) = s.track_mut(id) {
                 tr.mixer.volume_db = db;
@@ -660,7 +683,7 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
             new
         };
         let d = new - from.unwrap_or(cur);
-        for id in grouped_ids(s, *t, "volume") {
+        for id in volume_followers(s, *t, &also) {
             if done.contains(&id) {
                 continue;
             }

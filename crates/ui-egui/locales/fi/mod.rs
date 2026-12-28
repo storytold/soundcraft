@@ -2283,7 +2283,7 @@ error_templates! {
 "unknown bus `{name}`" => "tuntematon väylä `{name}`",
 "unknown field `{k}`: an instrument's parameters go in `params` ({{id: value}}), or one at a time in mix.instrument_param" => "tuntematon kenttä `{k}`: soittimen parametrit annetaan `params`-kentässä ({{id: value}}) tai yksi kerrallaan komennolla mix.instrument_param",
 "unknown focus `{name}`" => "tuntematon kohdistus `{name}`",
-"unknown fold_down `{name}` (use \"stereo\")" => "tuntematon fold_down `{name}` (käytä \"stereo\")",
+"unknown fold_down `{name}` (use \"stereo\", \"5.1\" or \"7.1\")" => "tuntematon fold_down `{name}` (käytä \"stereo\", \"5.1\" tai \"7.1\")",
 "unknown format" => "tuntematon muoto",
 "unknown format `{name}`" => "tuntematon muoto `{name}`",
 "unknown grid value or format" => "tuntematon ruudukon arvo tai muoto",

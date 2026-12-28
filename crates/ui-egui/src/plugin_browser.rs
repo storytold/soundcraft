@@ -368,6 +368,13 @@ pub(crate) fn drop_target(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, ta
     true
 }
 
+impl Plugin {
+    /// What a drag of its line or tile carries.
+    pub(crate) fn drag(&self) -> PluginDrag {
+        PluginDrag { plugin: self.id.clone(), name: self.name.clone(), instrument: self.instrument() }
+    }
+}
+
 fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     let name = |app: &SoundApp, t: soundcraft_model::TrackId| app.engine.session().track(t).map(|t| t.name.clone()).unwrap_or_default();
     let refused = match (target, drag.instrument) {
@@ -427,6 +434,7 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         Err(e) => crate::localized_format!("{plugin} not inserted: {e}", plugin = drag.name, e = crate::localization::error_text(&e)),
     };
     app.ui.status.clone_from(&note);
+    app.plugin_slot.note.clone_from(&note);
     app.plugin_browser.note = note;
     app.plugin_browser.stale = true;
 }
@@ -476,7 +484,7 @@ pub(crate) fn kept_note(kept: &crate::mix_window::Kept, plugin: &str, track: &st
 }
 
 /// The dragged plugin's name beside the pointer, so it is clear what a drop will insert.
-fn drag_label(ctx: &egui::Context) {
+pub(crate) fn drag_label(ctx: &egui::Context) {
     let Some(drag) = egui::DragAndDrop::payload::<PluginDrag>(ctx) else { return };
     let Some(at) = ctx.pointer_latest_pos() else { return };
     let t = Tokens::current();
@@ -922,7 +930,6 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
         egui::Popup::close_all(ui.ctx());
         ui.memory_mut(egui::Memory::stop_text_input);
     }
-    drag_label(ui.ctx());
 }
 
 /// The left pane: Favorites and Recent, the instruments, the effect categories and the makers, with counts.
@@ -1249,7 +1256,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             let sense = if l.preset.is_none() { Sense::click_and_drag() } else { Sense::click() };
             let resp = ui.interact(r, line_id(&p.id, l.preset.as_deref()), sense);
             if l.preset.is_none() {
-                resp.dnd_set_drag_payload(PluginDrag { plugin: p.id.clone(), name: p.name.clone(), instrument: p.instrument() });
+                resp.dnd_set_drag_payload(p.drag());
             }
             if want == Some(i) {
                 resp.request_focus();

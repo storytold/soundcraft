@@ -8,6 +8,7 @@ use egui::{Align2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
+use soundcraft_mix::downmix::Downmix;
 use soundcraft_model::{BitDepthSetting, BusId, Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
@@ -56,6 +57,8 @@ pub enum Dialog {
         format: EncodeFormat,
         bit_depth: String,
         sample_rate: u32,
+        /// The speakers a surround mix is folded down to; none for all its channels.
+        fold: Option<Downmix>,
         normalize: bool,
         dither: bool,
     },
@@ -753,6 +756,7 @@ impl Dialogs {
                     format: EncodeFormat::Wav,
                     bit_depth: "24".into(),
                     sample_rate: e.session().sample_rate.hz(),
+                    fold: None,
                     normalize: false,
                     dither: false,
                 }
@@ -958,6 +962,36 @@ pub fn bounce_path(path: &str, format: EncodeFormat) -> std::path::PathBuf {
     let p = std::path::Path::new(path);
     let named = p.extension().and_then(std::ffi::OsStr::to_str).and_then(craft_audio::encode_format_for);
     if named == Some(format) { p.to_path_buf() } else { p.with_extension(format.extension()) }
+}
+
+/// The channels a surround mix is bounced in: its own, or fewer. Nothing for a stereo mix.
+fn fold_down_row(app: &mut SoundApp, ui: &mut egui::Ui, fold: &mut Option<Downmix>) {
+    use crate::localization::text;
+    let main = app.engine.session().main_format();
+    if fold.is_some_and(|to| !to.folds(main)) {
+        *fold = None;
+    }
+    if !Downmix::ALL.iter().any(|to| to.folds(main)) {
+        return;
+    }
+    let name = |to: Option<Downmix>| match to {
+        None => crate::localized_format!("Full format ({format})", format = text(main.label())),
+        Some(Downmix::Stereo) => text("Stereo").to_owned(),
+        Some(to) => to.label().to_owned(),
+    };
+    ui.horizontal(|ui| {
+        let label = ui.label(text("Channels"));
+        let combo = egui::ComboBox::from_id_salt("bounce_fold_down").selected_text(name(*fold)).show_ui(ui, |ui| {
+            for to in std::iter::once(None).chain(Downmix::ALL.into_iter().filter(|to| to.folds(main)).map(Some)) {
+                ui.selectable_value(fold, to, name(to));
+            }
+        });
+        combo.response.labelled_by(label.id);
+        let hint = text("How loud the surrounds, heights, center and LFE are in a bounce folded down");
+        if ui.add_enabled(fold.is_some(), egui::Button::new(text("Trim and Downmix…"))).on_hover_text(hint).clicked() {
+            app.ui.show_downmix = true;
+        }
+    });
 }
 
 /// The Bounce form's file row: a path field and a Browse button that also picks the format.
@@ -1467,7 +1501,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("track.new".into(), params));
                     }
                 }
-                Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
+                Dialog::Bounce { path, format, bit_depth, sample_rate, fold, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
@@ -1488,6 +1522,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         let custom = ui.label(crate::localization::text("Custom"));
                         ui.add(egui::DragValue::new(sample_rate).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
                     });
+                    fold_down_row(app, ui, fold);
                     crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
                     // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
                     // scope of its own, so a drag from Normalize still reaches it.
@@ -1515,7 +1550,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     // Enter never replaces a file by itself, so the focus doesn't start on Replace.
                     let (ok, focus) = if replace { ("Replace", DialogFocus::Cancel) } else { ("Bounce", DialogFocus::Ok) };
                     if buttons_with_focus(ui, ok, enter && !replace, true, focus) {
-                        let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
+                        let mut params = json!({"fold_down": fold.map(Downmix::label), "path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
                         if *sample_rate != app.engine.session().sample_rate.hz() {
                             params["sample_rate"] = json!(sample_rate);
                         }

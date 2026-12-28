@@ -612,7 +612,11 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, preset: Option<&str>,
     let (t, s, want) = (cx.t, cx.s, cx.want);
     let id = item_id(&p.id, preset);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if preset.is_some() { PRESET_HEIGHT } else { ROW_HEIGHT }), Sense::hover());
-    let resp = ui.interact(r, id, Sense::click());
+    // A plugin's line also drags out onto a slot or a track; a preset line only clicks.
+    let resp = ui.interact(r, id, if preset.is_none() { Sense::click_and_drag() } else { Sense::click() });
+    if preset.is_none() {
+        resp.dnd_set_drag_payload(p.drag());
+    }
     if want == Some(id) {
         resp.request_focus();
     }
@@ -665,7 +669,8 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     let (t, s, want) = (cx.t, cx.s, cx.want);
     let id = item_id(&p.id, None);
     let (r, _) = ui.allocate_exact_size(vec2(width, TILE_HEIGHT), Sense::hover());
-    let resp = ui.interact(r, id, Sense::click());
+    let resp = ui.interact(r, id, Sense::click_and_drag());
+    resp.dnd_set_drag_payload(p.drag());
     if want == Some(id) {
         resp.request_focus();
     }

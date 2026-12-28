@@ -466,3 +466,30 @@ fn shift_f10_on_a_focused_slot_opens_its_quick_menu() {
     assert!(h.query_by_label("CLAP").is_some(), "the quick menu is open");
     assert!(!h.state().ui.show_plugin_slot, "and the Slot panel isn't");
 }
+
+/// From the panel docked at the right (Clips, Insert a plug-in), in the list and in the tiles, onto a track's lane in the
+/// Edit window; the track needn't be selected.
+#[test]
+fn a_plugin_dragged_from_the_docked_panel_onto_a_lane_goes_on_that_track() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    for view in [soundcraft_ui_egui::plugin_slot::View::List, soundcraft_ui_egui::plugin_slot::View::Grid] {
+        let mut h = harness(engine_with(&[("Voice", "audio"), ("Guitar", "audio")]), MainWindow::Edit);
+        h.state_mut().run("edit.select", json!({"tracks": ["Voice"]})).unwrap();
+        h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+        h.state_mut().plugin_slot.slot = None;
+        h.state_mut().plugin_slot.view = view;
+        let p = built_in(false);
+        h.state_mut().plugin_slot.search = p.name.to_string();
+        h.run_steps(4);
+        let from = centre(&h, &format!("{}, ", p.name));
+        // In the lane, well to the right of the header and left of the panel.
+        let head = h.get_all_by_label("Solo for Guitar").next().unwrap().rect();
+        let to = egui::pos2(head.max.x + 300.0, head.center().y);
+        assert!(to.x < from.x - 100.0);
+        drag(&mut h, from, to);
+        let s = h.state().engine.session();
+        let insert = |name: &str| s.track_by_name(name).unwrap().mixer.inserts[0].as_ref().map(|i| i.plugin.clone());
+        assert_eq!((insert("Voice"), insert("Guitar")), (None, Some(p.id.to_string())), "{view:?}: {}", h.state().ui.status);
+        assert!(h.state().ui.status.contains("Guitar"), "{}", h.state().ui.status);
+    }
+}

@@ -245,6 +245,7 @@ impl SoundApp {
             #[cfg(not(target_arch = "wasm32"))]
             aaf_export: Default::default(),
             machine: Default::default(),
+            fader_selection: Default::default(),
             transcript: Default::default(),
             held_solo: None,
             sync: Default::default(),
@@ -703,6 +704,8 @@ impl SoundApp {
         crate::dashboard::show(self, &ctx);
         crate::track_widths::show(self, &ctx);
         crate::machine::show(self, &ctx);
+        // From the Plugin Browser or the plug-ins docked at the right.
+        crate::plugin_browser::drag_label(&ctx);
         crate::ara::window(self, &ctx);
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);

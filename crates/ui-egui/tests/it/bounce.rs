@@ -783,3 +783,36 @@ fn space_stops_playback_while_the_mix_is_being_written() {
     assert!(path.exists(), "{}", h.state().ui.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A height mix is bounced in the channels chosen in the window; a stereo one has no choice to make.
+#[test]
+fn a_surround_mix_is_bounced_in_the_channels_chosen() {
+    let dir = scratch("bounce-fold-down");
+    let mut h = harness();
+    let app = h.state_mut();
+    assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+    h.run_steps(2);
+    assert!(h.query_by_label("Channels").is_none(), "nothing to fold down in stereo");
+    h.state_mut().dialogs.open = None;
+    h.state_mut().run("setup.main_format", json!({"format": "7.1.4"})).unwrap();
+    for (choice, channels) in [("Full format (7.1.4)", 12), ("7.1", 8), ("5.1", 6), ("Stereo", 2)] {
+        let file = dir.join(format!("{channels}.wav"));
+        let app = h.state_mut();
+        assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+        if let Some(Dialog::Bounce { path, .. }) = &mut app.dialogs.open {
+            *path = file.to_string_lossy().into_owned();
+        }
+        h.run_steps(2);
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Channels").click();
+        h.run_steps(3);
+        h.get_all_by_label(choice).last().unwrap().click();
+        h.run_steps(3);
+        h.get_by_label("Bounce").click();
+        h.run_steps(3);
+        finish_bounce(&mut h);
+        let (_, sound) = craft_audio::decode(&std::fs::read(&file).unwrap(), None).unwrap();
+        assert_eq!(sound.channels.len(), channels, "{choice}: {}", h.state().ui.status);
+        assert!(sound.channels[0].iter().any(|x| x.abs() > 0.01), "{choice} has sound");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

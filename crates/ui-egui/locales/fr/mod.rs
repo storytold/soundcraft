@@ -1202,6 +1202,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Les clips sélectionnés ont des rapports différents. Ils les gardent si vous n'en saisissez pas."
         }
         "Pan Guide" => "Guide de pan",
+        "Full format ({format})" => "Format complet ({format})",
+        "Channels" => "Canaux",
+        "Trim and Downmix…" => "Trim et réduction de canaux…",
+        "How loud the surrounds, heights, center and LFE are in a bounce folded down" => {
+            "Le niveau des surrounds, des hauteurs, du centre et du LFE dans un bounce réduit"
+        }
+        "Ctrl-click: select several faders to move them together" => "Ctrl+clic : sélectionner plusieurs faders pour les bouger ensemble",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
@@ -4790,7 +4797,7 @@ error_templates! {
     "unknown bus `{name}`" => "bus inconnu `{name}`",
     "unknown field `{k}`: an instrument's parameters go in `params` ({{id: value}}), or one at a time in mix.instrument_param" => "champ inconnu `{k}` : les paramètres d'un instrument vont dans `params` ({{id: value}}), ou un par un dans mix.instrument_param",
     "unknown focus `{name}`" => "focus inconnu `{name}`",
-    "unknown fold_down `{name}` (use \"stereo\")" => "fold_down inconnu `{name}` (utilisez \"stereo\")",
+    "unknown fold_down `{name}` (use \"stereo\", \"5.1\" or \"7.1\")" => "fold_down inconnu `{name}` (utilisez \"stereo\", \"5.1\" ou \"7.1\")",
     "unknown format" => "format inconnu",
     "unknown format `{name}`" => "format inconnu `{name}`",
     "unknown grid value or format" => "valeur ou format de grille inconnu",

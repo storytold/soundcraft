@@ -187,6 +187,8 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     {
         ui.painter().rect_stroke(lane, 0.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
     }
+    // A plugin dropped on the track's lane goes to the track, as on its header.
+    crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Track(track.id));
     // Audio files dropped from outside onto an instrument track load its sampler.
     if track.kind == soundcraft_model::TrackKind::Instrument {
         crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), lane, track.id);

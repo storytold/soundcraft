@@ -14,6 +14,7 @@ use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Tr
 mod console;
 mod delays;
 pub(crate) mod drop_notice;
+pub(crate) mod fader_select;
 mod find;
 mod insert_drag;
 mod instrument_drag;
@@ -1458,12 +1459,18 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     let display_db = mixer_display_volume_db(app, track, id);
-    if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
+    let fader_id = ui.scope_id().with(("fader", id.0));
+    let moved = fader(ui, fr, display_db, fader_id, &format!("{} level", track.name));
+    fader_select::follow_click(app, ui, id, fader_id);
+    if let Some(db) = moved {
         move_track_fader(app, id, display_db, db);
     }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     // As tall as the fader's plate.
     let mr = Rect::from_min_max(pos2(fr.max.x + 4.0, fr.min.y), pos2(x0 + inner_w - 2.0, fr.max.y));
+    if app.fader_selection.contains(app.engine.session_serial(), id) {
+        fader_select::highlight(ui, fr.union(mr), fader_id);
+    }
     if app.mix_highlight == Some(id) {
         ui.painter().rect_stroke(fr.union(mr).expand(2.0), 3.0, Stroke::new(2.5, t.accent), StrokeKind::Outside);
     }
@@ -1583,10 +1590,15 @@ fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
 fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
     use soundcraft_model::AutomationMode as M;
     let s = app.engine.session();
-    soundcraft_engine::cmd::group_members(s, lead, send)
-        .into_iter()
-        .filter_map(|id| s.track(id))
-        .filter(|t| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch))
+    // The faders selected with it are ridden along as those of its group, each with its own group.
+    let selected = if send.is_none() { app.fader_selection.along_with(app.engine.session_serial(), lead) } else { Vec::new() };
+    let mut ids = soundcraft_engine::cmd::group_members(s, lead, send);
+    for id in selected.into_iter().flat_map(|t| std::iter::once(t).chain(soundcraft_engine::cmd::group_members(s, t, None))) {
+        if id != lead && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.into_iter().filter_map(|id| s.track(id)).filter(|t| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch))
 }
 
 /// Which control of a member is ridden: its fader, or the send now in the slot.
@@ -1661,7 +1673,8 @@ fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Ve
     let before = app.engine.session_arc();
     let Some(track) = before.track(id) else { return false };
     let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
-    let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
+    let also: Vec<u64> = app.fader_selection.along_with(app.engine.session_serial(), id).iter().map(|t| t.0).collect();
+    let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels, "also": also});
     let moved = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok();
     if moved && !app.is_playing() {
         let step = step_since(app, &before);
@@ -1773,6 +1786,9 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         ui.painter().rect_stroke(nr, CornerRadius::same(2), Stroke::new(FOCUS_RING_W, ring), StrokeKind::Inside);
     }
     if nresp.clicked() {
+        if !ui.input(|i| i.modifiers.any()) {
+            app.fader_selection.clear();
+        }
         // Shift adds only strips on screen, not ones Find or Spill left out between them.
         let shown = find::shown(app.engine.session(), &app.mix_find);
         crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| shown.contains(&t.id));

@@ -2300,7 +2300,7 @@ error_templates! {
     "unknown bus `{name}`" => "bus desconocido `{name}`",
     "unknown field `{k}`: an instrument's parameters go in `params` ({{id: value}}), or one at a time in mix.instrument_param" => "campo desconocido `{k}`: los parámetros de un instrumento van en `params` ({{id: value}}), o de uno en uno en mix.instrument_param",
     "unknown focus `{name}`" => "foco desconocido `{name}`",
-    "unknown fold_down `{name}` (use \"stereo\")" => "fold_down desconocido `{name}` (usa \"stereo\")",
+    "unknown fold_down `{name}` (use \"stereo\", \"5.1\" or \"7.1\")" => "fold_down desconocido `{name}` (usa \"stereo\", \"5.1\" o \"7.1\")",
     "unknown format" => "formato desconocido",
     "unknown format `{name}`" => "formato desconocido `{name}`",
     "unknown grid value or format" => "valor o formato de rejilla desconocido",
