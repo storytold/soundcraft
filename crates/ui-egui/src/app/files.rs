@@ -123,7 +123,7 @@ impl SoundApp {
         // (a plan kept from a Stop that couldn't read a take is autosaved even with nothing else)
         if !self.engine.is_dirty() && self.take_plan.is_none() {
             // (an import Redo can bring back may have its autosave's copy as all that is left of it)
-            if !self.engine.plays_unsaved_original() {
+            if !self.engine.plays_unsaved_original() && !self.engine.needs_recovery_copy() {
                 self.release_autosave(false);
             }
         } else if let Some(root) = self.autosave_dir.clone() {
@@ -303,7 +303,9 @@ impl SoundApp {
         }
         self.settle_take_tail();
         let asked_to_drop = self.quit_requested && !self.quit_keeps_work && !self.recovered_by_command;
-        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !asked_to_drop));
+        let keep = self.take_plan.is_some()
+            || (self.has_unsaved_changes() && (recording || !asked_to_drop))
+            || (!self.engine.is_dirty() && self.engine.needs_recovery_copy());
         if keep {
             self.editor_poll_due = true;
             self.apply_editor_edits();
@@ -418,7 +420,7 @@ impl SoundApp {
                     && !incomplete
                     && missing.is_empty()
                     && ((!left.is_copy() && self.engine.path == left.origin) || (left.recording && left.is_latest()))
-                    && claim.retire_replaced(&self.engine);
+                    && claim.retire_replaced(&mut self.engine, self.autosaver.as_ref().map(|writer| writer.replacement()));
                 let mut answer = soundcraft_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
                 let mut status = match missing.len() {
                     0 if self.engine.path.is_none() => crate::localization::text("Recovered as a copy. Use Save As to keep it.").into(),
@@ -482,9 +484,10 @@ impl SoundApp {
         }
     }
 
-    /// Puts `left` back on the list it was taken off to be recovered, when nothing was recovered.
+    /// An earlier version is already offered with its parent. Keep the whole
+    /// history available when a recovery attempt fails.
     fn offer_again(&mut self, left: &soundcraft_engine::autosave::Leftover) {
-        if !self.leftovers.contains(left) {
+        if !self.leftovers.iter().any(|offer| offer == left || offer.earlier().contains(left)) {
             self.leftovers.insert(0, left.clone());
         }
     }

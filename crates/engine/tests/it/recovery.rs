@@ -65,6 +65,34 @@ fn a_session_that_ends_unsaved_is_recovered_with_its_audio() {
 }
 
 #[test]
+fn scoped_save_keeps_the_replacement_until_an_unscoped_save_confirms_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let mut before = session(&root);
+    run(&mut before, "track.new", json!({"name":"Vocal"}));
+    drop(before);
+    let mut e = session(&root);
+    let left = found(&mut e);
+    let opened = run(&mut e, "session.recovery.open", json!({"dir":left[0]["dir"]}));
+    assert_eq!(opened["removed"], true);
+    let song = dir.path().join("New/Song.scraft");
+    confine(Some(&AutomationRoots::local()), || {
+        run(&mut e, "session.save_as", json!({"path":song}));
+    });
+    assert!(!e.is_dirty() && e.needs_recovery_copy());
+    drop(e);
+    let mut e = session(&root);
+    let left = found(&mut e);
+    assert_eq!(left.len(), 1);
+    let opened = run(&mut e, "session.recovery.open", json!({"dir":left[0]["dir"]}));
+    assert_eq!(opened["removed"], false);
+    assert!(e.session().track_by_name("Vocal").is_some());
+    run(&mut e, "session.save_as", json!({"path":song,"replace":true}));
+    drop(e);
+    assert!(leftovers(&root).is_empty());
+}
+
+#[test]
 fn a_replaced_session_leaves_nothing_and_the_new_one_is_autosaved() {
     let dir = folder("replaced");
     let mut e = session(&dir);

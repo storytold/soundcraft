@@ -874,8 +874,19 @@ fn earlier_version_opens_as_a_copy_and_keeps_newer_work() {
     let version = h.get_by_label_contains("Open version 1");
     let label = version.accesskit_node().label().unwrap();
     assert!(label.contains("ago") && !label.contains("seconds"), "{label}");
+    // Another window has the folder. A failed attempt must leave both
+    // versions in the same offer so either one can be tried again.
+    let offered = h.state().leftovers.clone();
+    let held = soundcraft_engine::autosave::claim(&offered[0]).unwrap();
+    let why = soundcraft_engine::autosave::claim(&offered[0].earlier()[0]).err().unwrap().to_string();
     version.click();
     h.run_steps(3);
+    assert!(h.state().ui.status.contains(&why), "{}", h.state().ui.status);
+    assert_eq!(h.state().leftovers, offered);
+    drop(held);
+    h.get_by_label_contains("Open version 1").click();
+    h.run_steps(3);
+    assert!(h.state().leftovers.is_empty());
     let engine = &h.state().engine;
     assert!(engine.session().track_by_name("Vocal").is_some());
     assert!(engine.session().track_by_name("Bass").is_none());

@@ -2751,7 +2751,14 @@ fn write_session_at(
             let path = Path::new(&src.path);
             !linked(src) && (path.starts_with("Audio Files") || path.starts_with(&audio_dir))
         };
-        if !pending.is_empty() || s.sources.iter().any(local_audio) {
+        // A missing-media recovery may only have references to offline
+        // files. Skip their directory only if it is definitely absent.
+        // Still confirm every new or reused copy, and fail closed on errors.
+        let absent = || audio_dir.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !pending.is_empty()
+            || s.sources.iter().any(|src| local_audio(src) && s.pool.contains(src.id))
+            || s.sources.iter().any(local_audio) && !absent()
+        {
             sync(&audio_dir)?;
         }
     } else if written > 0 {

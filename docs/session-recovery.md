@@ -52,12 +52,22 @@ project, recordings and externally linked media on another device.
 ## What survives an interrupted write
 
 A crash while rotating backups can leave an eleventh version. Recovery
-includes it if it is complete. A version already being removed is never
+includes it if it is complete. If an old version is locked, the next autosave
+retries the cleanup before writing further versions or audio. A version already being removed is never
 offered. Discard still refuses to delete unrecognized files.
+
+When Save As needs to create folders for a recovered project, SoundCraft
+records which parent directories still need confirmation. If the save is
+interrupted, reopening the same checkpoint and saving again checks them
+even if the folders now exist. A failed or incomplete save leaves the
+checkpoint available. If a streamed copy cannot be opened or is shorter
+than the recovered audio, SoundCraft keeps playing the original stream.
 
 The writer syncs new audio before publishing a numbered directory containing
 the session, its original path, the project file length, the base for relative
 media paths and any recording plan. A BLAKE3 checksum covers these fields.
+Each new recording plan keeps the folders for that take, so a later
+recording in another project folder does not change where recovery looks.
 When a recording is in progress, a second checksum also covers the session
 and its references separately. If only the plan is unreadable, SoundCraft
 opens the verified session as a copy, explains where to look for the take

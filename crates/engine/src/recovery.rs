@@ -183,7 +183,7 @@ pub fn keep_changes(e: &mut Engine) {
     let dirty = e.is_dirty();
     if replaced && e.recovery.recovered {
         e.recovery.leave();
-    } else if replaced || !dirty {
+    } else if replaced || (!dirty && !e.needs_recovery_copy()) {
         e.recovery.release();
     }
     if !dirty {
@@ -315,7 +315,8 @@ pub(crate) fn open(e: &mut Engine, left: &Leftover) -> Result<Value> {
     e.recovery.recovered = e.recovery.keeper == Keeper::Commands;
     e.recovery.settle();
     let safe = e.recovery.keeper == Keeper::Commands && e.recovery.error.is_none();
-    let removed = safe && kept.is_none() && missing.is_empty() && claim.retire_replaced(e);
+    let replacement = e.recovery.saver.as_ref().map(|(_, writer)| writer.replacement());
+    let removed = safe && kept.is_none() && missing.is_empty() && claim.retire_replaced(e, replacement);
     let mut answer = opened(e, left, &missing, kept, removed);
     if let Some(why) = e.recovery.error() {
         answer["autosave_error"] = json!(why);

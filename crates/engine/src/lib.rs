@@ -800,8 +800,6 @@ pub struct Engine {
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
     pub(crate) recovered: Option<autosave::Recovery>,
-    /// Project directories created during recovery whose names still need a directory sync.
-    pub(crate) recovery_dirs: std::collections::BTreeSet<std::path::PathBuf>,
     /// What recording placed in the document since the session was opened, saved or not. Undo and
     /// Redo move it with the document.
     takes: Arc<Vec<RecordedTake>>,
@@ -1063,7 +1061,6 @@ impl Engine {
             plugin_crashes: Vec::new(),
             saved: Arc::clone(&doc),
             recovered: None,
-            recovery_dirs: Default::default(),
             takes: Arc::default(),
             saved_takes: Arc::default(),
             next_take: 0,
@@ -1398,7 +1395,6 @@ impl Engine {
     /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
         self.recovered = None;
-        self.recovery_dirs.clear();
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
@@ -1795,6 +1791,12 @@ impl Engine {
     /// last saved, which reopening it brings back.
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
         self.kept_doc_arcs().map(Arc::as_ref)
+    }
+
+    /// A scoped save can leave the document clean without confirming a
+    /// replacement for the only remaining recovery copy in the active writer.
+    pub fn needs_recovery_copy(&self) -> bool {
+        matches!(self.recovered, Some(autosave::Recovery::Replaced(_)))
     }
 
     /// Whether the open session, or one Undo or Redo can bring back, has an import that plays its
