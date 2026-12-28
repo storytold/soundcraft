@@ -405,6 +405,25 @@ fn solo_mutes_some(s: &Session) -> bool {
     any_solo(s) && listen::listen_mode(s).is_none()
 }
 
+/// Room for the listen bus's lines of a live strip: those the path plan's blocks line it up with, and an aux's
+/// pre-fader one (in AFL and PFL its pre-fader signal is lined up with its output, in `outbuf`). True when
+/// any of it had to be made.
+fn reserve_listen(strip: &mut Strip, t: &Track, ch: usize, mb: usize) -> bool {
+    if !is_live(t) {
+        return false;
+    }
+    let mut made = !(strip.listen_post.has_room(ch) && strip.listen_pre.has_room(ch) && strip.listen_buf.len() == ch);
+    strip.listen_post.reserve(ch);
+    strip.listen_pre.reserve(ch);
+    strip.listen_buf.resize_with(ch, || Vec::with_capacity(mb));
+    if is_aux(t) {
+        made |= !strip.listen_align.has_room(ch);
+        strip.listen_align.reserve(ch);
+        strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+    }
+    made
+}
+
 /// Room for the delays that line this strip up with the others, before a plugin asks for
 /// any: the session's latency can then change in a playing block without allocating, and
 /// so can delay compensation and a send's pre-fader switch. A track that is left out of
@@ -982,23 +1001,9 @@ impl MixEngine {
                 cx.offered.lfe(t.id, &mut strip.lfe, t.mixer.sends.len(), mb);
             }
             reserve_delays(strip, t, ch, mb);
-            // The listen bus's own lines, for the blocks the path plan lines up.
-            if is_live(t) {
-                if cx.external && !(strip.listen_post.has_room(ch) && strip.listen_pre.has_room(ch) && strip.listen_buf.len() == ch) {
-                    cx.offered.made_here();
-                }
-                strip.listen_post.reserve(ch);
-                strip.listen_pre.reserve(ch);
-                strip.listen_buf.resize_with(ch, || Vec::with_capacity(mb));
-            }
-            // In AFL and PFL an aux's pre-fader signal is lined up with its output, in `outbuf`. A strip
-            // made ahead has the room already.
-            if is_live(t) && is_aux(t) {
-                if cx.external && !strip.listen_align.has_room(ch) {
-                    cx.offered.made_here();
-                }
-                strip.listen_align.reserve(ch);
-                strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+            // The listen bus's own lines. A strip made ahead has their room already.
+            if reserve_listen(strip, t, ch, mb) && cx.external {
+                cx.offered.made_here();
             }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();

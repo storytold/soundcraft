@@ -605,29 +605,7 @@ impl Listen {
             strip.listen_align.set(planned.unwrap_or(strip.align.len), strip.outbuf.len());
             strip.listen_align.process(&mut strip.outbuf, frames);
         }
-        if let Some(wait) = planned {
-            let (ch, heard) = (strip.buf.len(), strip.heard.clone());
-            // Short of history (back in AFL/PFL, or the path plan just took over, or a longer wait): the
-            // strip's own lines hold what it played, undelayed, and fill the rest.
-            strip.listen_post.set(wait, ch);
-            if strip.listen_post.held() < wait {
-                super::strip::prime_from(&mut strip.listen_post, &strip.align, frames, &mut strip.listen_buf);
-            }
-            super::fill_from(&mut strip.listen_buf, &strip.buf, frames);
-            strip.listen_post.process_around(&mut strip.listen_buf, frames, heard.clone());
-            if !aux && strip.pre.len() == ch && strip.pre.first().is_some_and(|c| c.len() >= frames) {
-                strip.listen_pre.set(wait, ch);
-                if strip.listen_pre.held() < wait {
-                    super::strip::prime_from(&mut strip.listen_pre, &strip.align_pre, frames, &mut strip.outbuf);
-                }
-                super::fill_from(&mut strip.outbuf, &strip.pre, frames);
-                strip.listen_pre.process_around(&mut strip.outbuf, frames, heard);
-            }
-        } else {
-            // Not lined up by them in this block: what they hold is no longer the audio just before.
-            strip.listen_post.clear();
-            strip.listen_pre.clear();
-        }
+        feed_planned(strip, aux, planned, frames);
         if let Some((was, gain)) = old {
             self.add_tap(t, strip, blk, law, was, (gain, 0.0));
             let left = ramp_end(gain, 0.0, frames);
@@ -857,6 +835,34 @@ impl Listen {
                 (self.peaks, self.fresh) = (peaks, false);
             }
         }
+    }
+}
+
+/// Under the path plan, feeds `strip`'s listen lines with its block of `frames`, `wait` long
+/// ([`Strip::listen_post`]); in a block the plan doesn't line up (`None`), forgets what they hold, as it
+/// is no longer the audio just before. `aux`: the strip is an aux, whose pre-fader line is its own.
+fn feed_planned(strip: &mut Strip, aux: bool, planned: Option<usize>, frames: usize) {
+    let Some(wait) = planned else {
+        strip.listen_post.clear();
+        strip.listen_pre.clear();
+        return;
+    };
+    let (ch, heard) = (strip.buf.len(), strip.heard.clone());
+    // Short of history (back in AFL/PFL, or the path plan just took over, or a longer wait): the
+    // strip's own lines hold what it played, undelayed, and fill the rest.
+    strip.listen_post.set(wait, ch);
+    if strip.listen_post.held() < wait {
+        super::strip::prime_from(&mut strip.listen_post, &strip.align, frames, &mut strip.listen_buf);
+    }
+    super::fill_from(&mut strip.listen_buf, &strip.buf, frames);
+    strip.listen_post.process_around(&mut strip.listen_buf, frames, heard.clone());
+    if !aux && strip.pre.len() == ch && strip.pre.first().is_some_and(|c| c.len() >= frames) {
+        strip.listen_pre.set(wait, ch);
+        if strip.listen_pre.held() < wait {
+            super::strip::prime_from(&mut strip.listen_pre, &strip.align_pre, frames, &mut strip.outbuf);
+        }
+        super::fill_from(&mut strip.outbuf, &strip.pre, frames);
+        strip.listen_pre.process_around(&mut strip.outbuf, frames, heard);
     }
 }
 
