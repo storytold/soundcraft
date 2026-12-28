@@ -26,6 +26,8 @@ pub struct Tuner {
     readings: VecDeque<f64>,
     looked: f64,
     heard: f64,
+    /// The input's `Recorder::reroutes` when this began: the sound heard is from the device it was then.
+    moves: u64,
 }
 
 /// The note shown.
@@ -109,9 +111,14 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn listen(app: &mut SoundApp, now: f64) {
     if let Some(r) = &app.recorder {
         let channel = app.ui.tuner_input.min(r.channels.saturating_sub(1));
+        let moves = r.reroutes();
         // Another channel, or an input opened anew: nothing heard before belongs to it.
         if r.tune(Some(channel)) {
-            app.tuner = Tuner::default();
+            app.tuner = Tuner { moves, ..Tuner::default() };
+        } else if app.tuner.moves != moves {
+            // The same stream, moved to another device: the sound still queued and the readings are the old one's.
+            r.take_tuned();
+            app.tuner = Tuner { moves, ..Tuner::default() };
         }
         if now - app.tuner.looked >= EVERY {
             app.tuner.hear(&r.take_tuned(), r.sample_rate, now);
@@ -433,6 +440,26 @@ mod tests {
         (h.state_mut().recorder, h.state_mut().recorder_failed) = (None, true);
         h.step();
         assert!(h.query_by_label("No audio input").is_some());
+    }
+
+    /// The backend moves the running input to another device: the same channel, but not the same sound.
+    #[test]
+    fn an_input_moved_to_another_device_leaves_nothing_of_the_old_one() {
+        let mut h = window();
+        hear(&mut h, 110.0);
+        assert!(h.query_by_label("A · In tune").is_some());
+        // Sound of the old device still queued when the move is reported.
+        h.state().recorder.as_ref().unwrap().feed(&play(110.0, 0.05));
+        h.state().recorder.as_ref().unwrap().reroute_for_test();
+        h.step();
+        assert!(h.query_by_label("Play one note").is_some(), "the old reading is gone");
+        assert!(h.state().tuner.sound.is_empty());
+        // The new device is heard on its own.
+        hear(&mut h, 82.4069);
+        assert!(h.query_by_label("E · In tune").is_some(), "{:?}", h.state().tuner.reading(440.0));
+        // A move seen once is not dropped again.
+        h.step();
+        assert!(h.query_by_label("E · In tune").is_some());
     }
 
     /// The input opened again (a reconnected device) while the window is rolled up is the tuner's too.

@@ -186,6 +186,8 @@ struct Shared {
     /// The device channel the tuner hears, [`NOT_TUNING`] for none, and its sound not yet taken.
     tuning: AtomicUsize,
     tuned: Mutex<std::collections::VecDeque<f32>>,
+    /// Times the backend moved the running stream to another device (see [`Recorder::reroutes`]).
+    reroutes: AtomicU64,
 }
 
 impl Shared {
@@ -207,6 +209,7 @@ impl Shared {
             period: AtomicU64::new(0),
             tuning: AtomicUsize::new(NOT_TUNING),
             tuned: Mutex::new(std::collections::VecDeque::with_capacity(rate as usize / 2)),
+            reroutes: AtomicU64::new(0),
             heard: AtomicBool::new(false),
             silent_frames: AtomicU64::new(0),
             frames: AtomicU64::new(0),
@@ -470,6 +473,7 @@ where
             }
             if crate::latency::rerouted(&e) {
                 moved_by.store(true, Ordering::Relaxed);
+                errors.reroutes.fetch_add(1, Ordering::Release);
             }
             log::warn!("input stream error: {e}");
         },
@@ -814,6 +818,18 @@ impl Recorder {
         self.shared.tuning.store(channel, Ordering::Relaxed);
         tuned.clear();
         true
+    }
+
+    /// How many times the backend has moved the running input stream to another device. The sound
+    /// [`Recorder::take_tuned`] holds from before a change is from the device left, not the one now heard.
+    pub fn reroutes(&self) -> u64 {
+        self.shared.reroutes.load(Ordering::Acquire)
+    }
+
+    /// As the error callback does when the backend moves the stream to another device, for tests.
+    #[doc(hidden)]
+    pub fn reroute_for_test(&self) {
+        self.shared.reroutes.fetch_add(1, Ordering::Release);
     }
 
     /// The tuned channel's sound since the last call, at most its latest half second.
