@@ -188,7 +188,24 @@ pub(crate) fn buffer_size(want: Option<u32>, supported: &cpal::SupportedBufferSi
 
 /// Buffer sizes Core Audio devices ran at before SoundCraft first set one, by device id; `None`
 /// when that size could not be read before the first fixed size.
-static DEFAULT_BUFFERS: std::sync::Mutex<Vec<(String, Option<u32>)>> = std::sync::Mutex::new(Vec::new());
+static DEFAULT_BUFFERS: DefaultBuffers = std::sync::Mutex::new(Vec::new());
+
+/// What is remembered for one device in [`DEFAULT_BUFFERS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remembered {
+    /// The probe is running. `raced` is set when another open at a fixed size went ahead
+    /// meanwhile, so the probe may have read that size.
+    Probing { raced: bool },
+    /// The size read before the first fixed size, or `None` when it could not be read.
+    Known(Option<u32>),
+}
+
+/// The remembered buffer sizes by device id; the lock is never held while a probe runs.
+type DefaultBuffers = std::sync::Mutex<Vec<(String, Remembered)>>;
+
+fn lock_known(known: &DefaultBuffers) -> std::sync::MutexGuard<'_, Vec<(String, Remembered)>> {
+    known.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The device's own default buffer when SoundCraft has to ask for it by size, so that choosing
 /// the default after a fixed size goes back to it; `None` when cpal's `BufferSize::Default` is
@@ -197,11 +214,11 @@ static DEFAULT_BUFFERS: std::sync::Mutex<Vec<(String, Option<u32>)>> = std::sync
 /// Core Audio keeps a buffer size set on a device for the rest of the process, and cpal opens a
 /// `BufferSize::Default` stream without setting one (RustAudio/cpal#1427), so the last fixed size
 /// would stay. Before the first fixed size is set on a Core Audio device, `probe` reads the size
-/// it runs at, which is remembered for this run.
+/// it runs at, which is remembered for this run. The probe builds a device stream, which may never
+/// return, so it runs without the lock held: opens of other devices do not wait for it.
 pub(crate) fn default_buffer(device: &cpal::Device, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32>) -> Option<u32> {
     let id = device.id().ok()?;
-    let mut known = DEFAULT_BUFFERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    remember_for_host(id.host().name(), &mut known, &id.to_string(), want, probe)
+    remember_for_host(id.host().name(), &DEFAULT_BUFFERS, &id.to_string(), want, probe)
 }
 
 /// Whether `host` (a cpal host name, `HostId::name`) keeps a buffer size set on a device for the
@@ -214,13 +231,7 @@ fn keeps_buffer_size(host: &str) -> bool {
 
 /// [`remember_default`] on a host that keeps a buffer size ([`keeps_buffer_size`]); `None`, with
 /// no probe, on any other host.
-fn remember_for_host(
-    host: &str,
-    known: &mut Vec<(String, Option<u32>)>,
-    key: &str,
-    want: cpal::BufferSize,
-    probe: impl FnOnce() -> Option<u32>,
-) -> Option<u32> {
+fn remember_for_host(host: &str, known: &DefaultBuffers, key: &str, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32>) -> Option<u32> {
     if !keeps_buffer_size(host) {
         return None;
     }
@@ -230,13 +241,34 @@ fn remember_for_host(
 /// The default buffer remembered for `key`. Before a fixed size is first set, `probe` reads the
 /// size the device runs at, and that is remembered. A probe that cannot read it is not repeated:
 /// the fixed size is set on the device anyway, so a later probe would read that size instead.
-fn remember_default(known: &mut Vec<(String, Option<u32>)>, key: &str, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32>) -> Option<u32> {
-    if let Some((_, n)) = known.iter().find(|(k, _)| k == key) {
-        return *n;
+///
+/// The lock is held only to look the device up and to store the result, never while `probe` runs.
+/// While it runs the device is marked as being probed: an open of that device at a fixed size
+/// meanwhile gets `None` and marks the probe as raced, since it may read that size; its result is
+/// then dropped and `None` is remembered.
+fn remember_default(known: &DefaultBuffers, key: &str, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    let fixed = matches!(want, cpal::BufferSize::Fixed(_));
+    {
+        let mut entries = lock_known(known);
+        if let Some((_, state)) = entries.iter_mut().find(|(k, _)| k == key) {
+            return match state {
+                Remembered::Known(n) => *n,
+                Remembered::Probing { raced } => {
+                    *raced |= fixed;
+                    None
+                }
+            };
+        }
+        if !fixed {
+            return None;
+        }
+        entries.push((key.to_string(), Remembered::Probing { raced: false }));
     }
-    let cpal::BufferSize::Fixed(_) = want else { return None };
     let n = probe();
-    known.push((key.to_string(), n));
+    let mut entries = lock_known(known);
+    let (_, state) = entries.iter_mut().find(|(k, _)| k == key)?;
+    let n = if *state == (Remembered::Probing { raced: false }) { n } else { None };
+    *state = Remembered::Known(n);
     n
 }
 
@@ -354,12 +386,12 @@ mod tests {
 
     #[test]
     fn the_default_buffer_is_read_before_the_first_fixed_size_and_kept() {
-        let mut known = Vec::new();
+        let known = DefaultBuffers::new(Vec::new());
         let fixed = cpal::BufferSize::Fixed(64);
         // The default alone needs no probe: cpal's default is still the device's.
         let mut probes = 0;
         assert_eq!(
-            remember_default(&mut known, "a", cpal::BufferSize::Default, || {
+            remember_default(&known, "a", cpal::BufferSize::Default, || {
                 probes += 1;
                 Some(64)
             }),
@@ -367,22 +399,22 @@ mod tests {
         );
         assert_eq!(probes, 0);
         // The first fixed size reads the size the device runs at, once.
-        assert_eq!(remember_default(&mut known, "a", fixed, || Some(512)), Some(512));
-        assert_eq!(remember_default(&mut known, "a", fixed, || Some(64)), Some(512));
+        assert_eq!(remember_default(&known, "a", fixed, || Some(512)), Some(512));
+        assert_eq!(remember_default(&known, "a", fixed, || Some(64)), Some(512));
         // The default after a fixed size goes back to the size read before it.
-        assert_eq!(remember_default(&mut known, "a", cpal::BufferSize::Default, || Some(64)), Some(512));
+        assert_eq!(remember_default(&known, "a", cpal::BufferSize::Default, || Some(64)), Some(512));
         // Another device has its own.
-        assert_eq!(remember_default(&mut known, "b", fixed, || Some(256)), Some(256));
+        assert_eq!(remember_default(&known, "b", fixed, || Some(256)), Some(256));
         // A probe that cannot read it is not repeated after the fixed size was set: a later probe
         // would read that fixed size and restore it as the default.
-        assert_eq!(remember_default(&mut known, "c", fixed, || None), None);
+        assert_eq!(remember_default(&known, "c", fixed, || None), None);
         let mut probes = 0;
         let mut later = || {
             probes += 1;
             Some(64)
         };
-        assert_eq!(remember_default(&mut known, "c", cpal::BufferSize::Fixed(128), &mut later), None);
-        assert_eq!(remember_default(&mut known, "c", cpal::BufferSize::Default, &mut later), None);
+        assert_eq!(remember_default(&known, "c", cpal::BufferSize::Fixed(128), &mut later), None);
+        assert_eq!(remember_default(&known, "c", cpal::BufferSize::Default, &mut later), None);
         assert_eq!(probes, 0);
     }
 
@@ -392,11 +424,11 @@ mod tests {
     fn only_core_audio_remembers_a_default_buffer() {
         use cpal::BufferSize::{Default, Fixed};
         for (host, expect) in [("CoreAudio", Some(512)), ("WASAPI", None), ("ASIO", None), ("ALSA", None), ("JACK", None)] {
-            let mut known = Vec::new();
+            let known = DefaultBuffers::new(Vec::new());
             let mut probes = 0;
             let mut got = None;
             for want in [Default, Fixed(64), Default] {
-                got = remember_for_host(host, &mut known, "dev", want, || {
+                got = remember_for_host(host, &known, "dev", want, || {
                     probes += 1;
                     Some(512)
                 });
@@ -404,6 +436,71 @@ mod tests {
             assert_eq!(got, expect, "{host}");
             assert_eq!(probes, usize::from(expect.is_some()), "{host}");
         }
+    }
+
+    /// A probe that never returns must not stop opens of other devices: the lock is free while it
+    /// runs.
+    #[test]
+    fn a_held_probe_does_not_block_another_device() {
+        use std::sync::mpsc::channel;
+        let known = std::sync::Arc::new(DefaultBuffers::new(Vec::new()));
+        let fixed = cpal::BufferSize::Fixed(64);
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let held = {
+            let known = known.clone();
+            std::thread::spawn(move || {
+                remember_for_host("CoreAudio", &known, "a", fixed, || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().ok();
+                    Some(512)
+                })
+            })
+        };
+        started_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the probe started");
+        // Another device, and the same device at the default, return while the probe is held.
+        let other = {
+            let known = known.clone();
+            std::thread::spawn(move || {
+                let b = remember_for_host("CoreAudio", &known, "b", fixed, || Some(256));
+                let a = remember_for_host("CoreAudio", &known, "a", cpal::BufferSize::Default, || Some(1));
+                (b, a)
+            })
+        };
+        // Wait for it with a limit, so a regression fails instead of hanging.
+        let mut waited = 0;
+        while !other.is_finished() && waited < 200 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waited += 1;
+        }
+        let finished = other.is_finished();
+        release_tx.send(()).unwrap();
+        assert!(finished, "an open of another device waited for the held probe");
+        assert_eq!(other.join().unwrap(), (Some(256), None));
+        assert_eq!(held.join().unwrap(), Some(512), "nothing else opened device a at a fixed size");
+        assert_eq!(remember_default(&known, "a", cpal::BufferSize::Default, || None), Some(512));
+    }
+
+    /// A fixed-size open of the same device while its first probe runs may have set that size
+    /// before the probe read it: the late result is not trusted.
+    #[test]
+    fn a_probe_that_raced_a_fixed_open_remembers_no_size() {
+        let known = DefaultBuffers::new(Vec::new());
+        let fixed = cpal::BufferSize::Fixed(64);
+        let got = remember_default(&known, "a", fixed, || {
+            // Another open of the same device, at another fixed size, goes ahead.
+            assert_eq!(remember_default(&known, "a", cpal::BufferSize::Fixed(128), || Some(1)), None);
+            Some(128)
+        });
+        assert_eq!(got, None);
+        assert_eq!(remember_default(&known, "a", cpal::BufferSize::Default, || Some(1)), None);
+        // An open at the default meanwhile sets no size, so the probe stays good.
+        let got = remember_default(&known, "b", fixed, || {
+            assert_eq!(remember_default(&known, "b", cpal::BufferSize::Default, || Some(1)), None);
+            Some(512)
+        });
+        assert_eq!(got, Some(512));
+        assert_eq!(remember_default(&known, "b", cpal::BufferSize::Default, || None), Some(512));
     }
 
     #[test]
