@@ -1,0 +1,43 @@
+name: Platform tests
+
+# The tests on Windows and macOS (`cargo xtask test`), through the suite's shared gate workflow in
+# craft-common-actions. They run on main, and on pull requests that change the plugin hosts, playback,
+# the app's start-up code or the build setup. ci.yml runs every check on Linux.
+# A workflow of its own, so the next Linux run on main doesn't wait for these.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .cargo/**
+      - .config/**
+      - .github/workflows/platform-tests.yml
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain*
+      - xtask/**
+      - apps/soundcraft/**
+      - crates/au-host/**
+      - crates/clap-host/**
+      - crates/playback/**
+      - crates/vst3-host/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a PR branch cancels its older run. The shared gate spaces out the runs on main.
+concurrency:
+  group: platform-tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gate:
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-latest", "macos-15"]'
+      # Long runs: keep them apart on main, whatever the shared default is.
+      main-ci-interval-minutes: 30
+      cache-name: platform
+      command: NEXTEST_PROFILE=platform cargo xtask test

@@ -129,7 +129,11 @@ fn app_frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<egui::Event>) 
 }
 
 fn arrow(key: Key) -> Vec<egui::Event> {
-    [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }).to_vec()
+    key_press(key, Modifiers::NONE)
+}
+
+fn key_press(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
+    [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec()
 }
 
 /// Where `at` is drawn in the Edit window's timeline, and the timeline's middle (#1376).
@@ -179,7 +183,10 @@ fn keyboard_zoom_keeps_the_centred_selection_edge_in_place() {
     let (start, end) = (100_000, 200_000);
     app.run("edit.select", json!({"start": start, "end": end})).unwrap();
     for (edge, endpoint) in [(Key::ArrowRight, end), (Key::ArrowLeft, start)] {
-        for (zoom_key, zoom_in) in [(Key::T, true), (Key::R, false)] {
+        let cmd = Modifiers::COMMAND;
+        for (zoom_key, modifiers, zoom_in) in
+            [(Key::T, Modifiers::NONE, true), (Key::R, Modifiers::NONE, false), (Key::CloseBracket, cmd, true), (Key::OpenBracket, cmd, false)]
+        {
             app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
             app_frame(&ctx, &mut app, arrow(edge));
             let (before_x, middle) = x_and_middle(&app, endpoint);
@@ -189,7 +196,7 @@ fn keyboard_zoom_keeps_the_centred_selection_edge_in_place() {
             }
             let before_zoom = app.engine.session().edit.zoom.samples_per_px;
 
-            let mut events = arrow(zoom_key);
+            let mut events = key_press(zoom_key, modifiers);
             let steps = if edge == Key::ArrowRight {
                 // A second key-down before release arrives as a host auto-repeat.
                 events.insert(1, events[0].clone());
@@ -403,4 +410,54 @@ fn pro_tools_shift_keys_bypass_inserts_and_mute_sends() {
         assert_ne!(after_dyn[1], before[1], "{os:?}: Shift+C flips the compressor");
         assert_eq!(after_dyn[0], after_eq[0], "{os:?}: Shift+C leaves the EQ");
     }
+}
+
+/// #1991: Cmd+Shift+G (Ctrl+Shift+G off macOS) suspends every group, and a second press brings back the ones
+/// that were active.
+#[test]
+fn cmd_shift_g_suspends_all_groups_and_a_second_press_resumes_them() {
+    let pc_ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let mac_cmd = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+    for (os, cmd) in [(OperatingSystem::Mac, mac_cmd), (OperatingSystem::Windows, pc_ctrl), (OperatingSystem::Nix, pc_ctrl)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let drums = app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap()["group"].clone();
+        app.run("track.group", json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        app.run("track.group", json!({"tracks": ["Hats"], "name": "Hats"})).unwrap();
+        app.run("track.group_toggle", json!({"group": drums})).unwrap();
+        let ctx = egui::Context::default();
+        soundcraft_ui_egui::framework::install_headless(&ctx);
+        ctx.set_os(os);
+        for _ in 0..3 {
+            type_in_app(&ctx, &mut app, &[]);
+        }
+        let active = |app: &SoundApp| app.engine.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        assert_eq!(active(&app), [false, true, true], "{os:?}");
+        let chord = Modifiers { shift: true, ..cmd };
+        let said = app.ui.announcements;
+        type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
+        assert_eq!(active(&app), [false, false, false], "{os:?}: {}", app.ui.status);
+        // Each press is announced to screen readers, wherever the focus is.
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Groups suspended", said + 1), "{os:?}");
+        assert_eq!(app.ui.status, app.ui.announcement);
+        type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
+        assert_eq!(active(&app), [false, true, true], "{os:?}: {}", app.ui.status);
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Groups resumed", said + 2), "{os:?}");
+    }
+}
+
+/// Undo and Redo of a group suspension say the state they restore; undoing another edit says nothing of the groups.
+#[test]
+fn undo_and_redo_of_a_group_suspension_announce_the_restored_state() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("track.group", json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+    app.run("track.group_suspend_all", json!({})).unwrap();
+    for (id, says) in [("edit.undo", "Groups resumed"), ("edit.redo", "Groups suspended")] {
+        let said = app.ui.announcements;
+        app.run(id, json!({})).unwrap();
+        assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str(), app.ui.announcements), (says, says, said + 1), "{id}");
+    }
+    app.run("track.new", json!({"name": "Extra"})).unwrap();
+    let said = app.ui.announcements;
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.ui.announcements, said, "the groups are still suspended: {}", app.ui.status);
 }

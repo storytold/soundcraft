@@ -185,7 +185,7 @@ fn a_copied_state_wins_over_the_live_one_it_replaces() {
     let (vox, gtr) = (ids[0], ids[1]);
     let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
     let mut app = SoundApp::new(e, Some(player), Services::default());
-    let live = |app: &SoundApp| app.player.as_ref().unwrap().capture_states().into_iter().find(|s| s.0 == gtr).map(|s| s.2);
+    let live = |app: &SoundApp| app.player().unwrap().capture_states().into_iter().find(|s| s.0 == gtr).map(|s| s.2);
     assert_eq!(live(&app), Some(a.clone()));
 
     app.run("mix.insert_transfer", json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "a", "copy": true})).unwrap();
@@ -193,14 +193,14 @@ fn a_copied_state_wins_over_the_live_one_it_replaces() {
     app.capture_plugin_states();
     assert_eq!(stored(&app, gtr), Some(b.clone()), "the replaced instance's A is not stored over the copy");
     // What the app does each frame after a document change: hand the session to the player.
-    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    app.player().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
     assert_eq!(live(&app), Some(b.clone()), "the live instance holds the copied settings");
     app.capture_plugin_states();
     assert_eq!(stored(&app, gtr), Some(b), "saving keeps the copy");
 
     // Undo brings A back to the slot, and to its live instance.
     app.run("edit.undo", json!({})).unwrap();
-    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    app.player().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
     assert_eq!(live(&app), Some(a.clone()));
     app.capture_plugin_states();
     assert_eq!(stored(&app, gtr), Some(a));
@@ -227,7 +227,7 @@ fn a_state_stored_again_unchanged_still_reaches_the_player() {
         app,
     );
     h.run_steps(2);
-    let gens = |h: &Harness<'_, SoundApp>| (h.state().engine.state_generation(vox, 0), h.state().player.as_ref().unwrap().state_generation(vox, 0));
+    let gens = |h: &Harness<'_, SoundApp>| (h.state().engine.state_generation(vox, 0), h.state().player().unwrap().state_generation(vox, 0));
     let before = gens(&h);
     h.state_mut().run("mix.insert_state", json!({"track": "Vox", "slot": "a", "state": b64::encode(&a)})).unwrap();
     h.run_steps(2);
@@ -281,6 +281,20 @@ fn a_refused_drop_says_why_under_the_slot() {
     let notice = notice_saying(&h, "instrument slot").expect("a notice says why");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= to.bottom(), "the reason shows under the slot it was dropped on");
+}
+
+/// The notice is an alert, so the status line, which shows the reason too, isn't a second voice.
+#[test]
+fn a_refused_drop_is_heard_once() {
+    let mut h = mix();
+    put_synth(&mut h, "Gtr", 0);
+    h.run_steps(3);
+    let (from, to) = (slot(&h, 'A', "Gtr"), slot(&h, 'C', "Vox"));
+    drag(&mut h, from, to);
+    drop(&mut h, to);
+    assert!(h.state().ui.status.contains("instrument slot"), "{}", h.state().ui.status);
+    let live = |n: &egui_kittest::Node<'_>| n.accesskit_node().data().live().is_some_and(|live| live != egui::accesskit::Live::Off);
+    assert_eq!(h.query_all_by_label_contains("instrument slot").filter(live).count(), 1);
 }
 
 /// A move or copy that goes through is said to screen readers: the slots it changes may be away
