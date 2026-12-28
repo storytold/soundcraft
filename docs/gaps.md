@@ -376,6 +376,9 @@ Bounce writes WAV/BWF/RF64, AIFF and FLAC; Pro Tools also writes MP3 and AAC/M4A
 
 Closed 2026-12-28 by owner decision: Orion-Studio has no online services. Collaboration, cloud projects, Sketch,
 Splice, Learn and sign-in are no longer in the menus, nor are the entries that named other makers' products.
+The last entries without a function were made to work the same day: Dashboard, Coalesce Pan Guide Automation (with pan
+guides), Track Widths Shown, Machine Track Arming and its profiles (MIDI Machine Control), ARA Plugins, Send to Back,
+Transcript, Trim and Downmix. The trims act on listening and on bounces folded down; the ADM export does not carry them.
 
 ## Revision history
 

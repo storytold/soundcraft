@@ -1,8 +1,6 @@
 //! The menu bar, built from the incumbent's menu catalog so every item has its place. Items
-//! that map to a command are live; the rest are shown disabled (and listed in the parity report).
-//! A few features we do not have yet keep their catalog place as placeholders
-//! ([`catalog::PLACEHOLDERS`]): they are never interactive and say so on hover, as the Preferences
-//! placeholders do.
+//! runs a command: none is there for show. One added before its feature is listed in
+//! [`catalog::PLACEHOLDERS`], and drawn disabled.
 
 use crate::widgets::show_focus;
 use crate::{MainWindow, SoundApp};
@@ -62,6 +60,14 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.disk_allocation", "Disk Allocation...", "Setup > Disk Allocation...", None),
+    ("window.machine_profiles", "Machine Track Arming Profiles...", "Setup > Machine Track Arming Profiles...", None),
+    ("window.machine_arming", "Machine Track Arming", "Window > Machine Track Arming", None),
+    ("ui.machine_arm", "Arm Machine Track", "", None),
+    ("window.downmix", "Trim and Downmix", "Window > Trim and Downmix", None),
+    ("window.transcript", "Transcript", "Window > Transcript", None),
+    ("window.dashboard", "Dashboard...", "File > Dashboard...", None),
+    ("window.track_widths", "Track Widths Shown", "Track > Change Track Width > Show / Hide...", None),
+    ("window.ara_plugins", "ARA Plug-ins", "Window > ARA Plugins", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("window.export_aaf", "Export AAF/OMF", "File > Export > Selected Tracks as New AAF/OMF...", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
@@ -74,6 +80,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.workspace_presets", "Workspace", "Window > New Workspace > Track Presets", None),
     ("window.workspace_sounds", "Workspace", "Window > New Workspace > Soundbase", None),
     ("window.workspace_front", "Workspaces to Front", "Window > Workspaces > Bring to Front", Some("Alt+J")),
+    ("window.workspace_back", "Workspaces to Back", "Window > Workspaces > Send to Back", None),
     ("window.workspace_close", "Close All Workspaces", "Window > Workspaces > Close All Workspaces", None),
     ("window.configurations", "Window Configuration List", "Window > Configurations > Window Configuration List", Some("Cmd+Alt+J")),
     ("window.config_new", "New Configuration", "Window > Configurations > New Configuration...", None),
@@ -323,6 +330,14 @@ fn display_menu_label(path: &str, fallback: &str) -> String {
         return label.to_string();
     }
     soundcraft_engine::feature_names::display_label(fallback).to_string()
+}
+
+/// The labels of the items right under the menu `path`.
+pub(crate) fn labels_under(path: &str) -> Vec<String> {
+    fn find(nodes: Vec<MenuNode>, path: &str) -> Option<Vec<MenuNode>> {
+        nodes.into_iter().find_map(|n| if n.path == path { Some(n.children) } else { find(n.children, path) })
+    }
+    find(tree(), path).unwrap_or_default().into_iter().map(|n| n.label).collect()
 }
 
 pub fn tree() -> Vec<MenuNode> {
@@ -609,7 +624,7 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
                 if crate::ara::MENUS.contains(&n.path.as_str()) && crate::ara::menu(app, ui) {
                     return;
                 }
-                for c in &n.children {
+                for c in n.children.iter().filter(|c| !crate::track_widths::hidden(app, &c.path)).collect::<Vec<_>>() {
                     menu_node(app, ui, c, extra);
                 }
             });
@@ -854,6 +869,8 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
     ("Setup > I/O...", "window.io_setup"),
     ("Setup > Disk Allocation...", "window.disk_allocation"),
+    ("Track > ARA Plugins > ARA Plug-ins...", "window.ara_plugins"),
+    ("Clip > ARA Plugins > ARA Plug-ins...", "window.ara_plugins"),
     #[cfg(not(target_arch = "wasm32"))]
     ("File > Export > Selected Tracks as New AAF/OMF...", "window.export_aaf"),
     ("Setup > Keyboard Shortcuts...", "window.shortcuts"),
@@ -1154,6 +1171,7 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.unmix" => crate::unmix::command,
         #[cfg(not(target_arch = "wasm32"))]
         "ui.transcribe" => crate::transcribe::command,
+        "ui.machine_arm" => crate::machine::command,
         #[cfg(not(target_arch = "wasm32"))]
         "window.transcribe" => |app, _| {
             app.open_transcribe(None);
@@ -1365,6 +1383,14 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         #[cfg(not(target_arch = "wasm32"))]
         "window.export_aaf" => toggle(&mut app.aaf_export.open),
         "window.disk_allocation" => toggle(&mut app.ui.show_disk_allocation),
+        "window.downmix" => toggle(&mut app.ui.show_downmix),
+        "window.transcript" => toggle(&mut app.ui.show_transcript),
+        "window.dashboard" => toggle(&mut app.ui.show_dashboard),
+        "window.track_widths" => toggle(&mut app.ui.show_track_widths),
+        "window.ara_plugins" => toggle(&mut app.ui.show_ara_plugins),
+        "window.machine_profiles" | "window.machine_arming" => {
+            crate::machine::open(app, id == "window.machine_profiles", p.get("value").and_then(Value::as_bool))
+        }
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
         "window.metadata" => toggle(&mut app.ui.show_metadata),
@@ -1390,6 +1416,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.workspace" | "window.workspace_presets" | "window.workspace_sounds" | "window.workspace_front" => {
             app.ui.show_workspace = true;
             crate::panels::workspace::after_command(app);
+            json!({"value": true})
+        }
+        "window.workspace_back" => {
+            if !app.ui.show_workspace {
+                let why = crate::localization::text("No workspace is open");
+                app.ui.say(why.into());
+                return Some(Err(why.into()));
+            }
+            app.workspace.to_back = true;
             json!({"value": true})
         }
         "window.workspace_close" => {
@@ -2036,34 +2071,6 @@ mod tests {
         assert!(AUDIOSUITE.iter().any(|(path, _)| *path == "AudioSuite > Harmonic > Lo-Fi"));
         assert!(soundcraft_dsp::plugin_info("lofi").is_some());
         assert_eq!(soundcraft_engine::feature_names::display_label("A future descriptive feature"), "A future descriptive feature");
-    }
-
-    /// A placeholder keeps the incumbent's catalog place with an honest label, and is never
-    /// interactive: `item_state` refuses it however enabled its command would be.
-    #[test]
-    fn feature_placeholders_stay_disabled_with_honest_labels() {
-        fn leaf<'a>(nodes: &'a [MenuNode], path: &str) -> Option<&'a MenuNode> {
-            for node in nodes {
-                if node.path == path && node.children.is_empty() {
-                    return Some(node);
-                }
-                if let Some(found) = leaf(&node.children, path) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        let tree = tree();
-        for (path, label) in
-            [("Track > ARA Plugins > No ARA plug-ins", "No ARA plug-ins"), ("Clip > ARA Plugins > No ARA plug-ins", "No ARA plug-ins")]
-        {
-            assert!(catalog::is_placeholder(path), "{path} is not listed as a placeholder");
-            let node = leaf(&tree, path).unwrap_or_else(|| panic!("placeholder missing from the menu: {path}"));
-            assert_eq!(node.label, label, "{path}");
-            let id = command_for_path(path, &ui_aliases());
-            assert!(!item_state(&app, path, id.as_deref()).0, "{path} must stay disabled");
-        }
     }
 
     /// Our own Window leaves resolve to their commands, so they draw enabled and open their windows.

@@ -147,7 +147,7 @@ fn frames_that_wait_for_the_sound_after_a_jump_share_one_pan() {
     let segments = |start: Option<i64>, late: u64| {
         let clock = Block { pos: to, start, frames, soloed_out: false }.clock(SignalAge::Known(late));
         let mut starts = vec![0];
-        while let Some(end) = starts.last().map(|start| pan_segment(t, clock, *start, frames).1).filter(|end| *end < frames) {
+        while let Some(end) = starts.last().map(|start| pan_segment(t, None, clock, *start, frames).1).filter(|end| *end < frames) {
             starts.push(end);
         }
         starts.len()

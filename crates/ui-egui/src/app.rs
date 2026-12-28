@@ -244,6 +244,8 @@ impl SoundApp {
             adm: None,
             #[cfg(not(target_arch = "wasm32"))]
             aaf_export: Default::default(),
+            machine: Default::default(),
+            transcript: Default::default(),
             held_solo: None,
             sync: Default::default(),
             ara_notes: Default::default(),
@@ -696,6 +698,12 @@ impl SoundApp {
         aaf_import::show(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::aaf_export::show(self, &ctx);
+        crate::downmix_window::show(self, &ctx);
+        crate::transcript_window::show(self, &ctx);
+        crate::dashboard::show(self, &ctx);
+        crate::track_widths::show(self, &ctx);
+        crate::machine::show(self, &ctx);
+        crate::ara::window(self, &ctx);
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);

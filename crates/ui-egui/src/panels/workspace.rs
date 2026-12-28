@@ -30,6 +30,8 @@ fn same(a: &Roots, b: &Roots) -> bool {
 /// The Workspace window's choices, kept while the app runs.
 #[derive(Default)]
 pub struct WorkspacePanel {
+    /// Window › Workspaces › Send to Back was chosen: done when it is next drawn.
+    pub(crate) to_back: bool,
     /// Whether the window was open in the last frame.
     open: bool,
     selected: Option<PathBuf>,
@@ -118,6 +120,12 @@ fn adopt(w: &mut WorkspacePanel) {
 pub(super) fn follow_input(app: &mut SoundApp, ctx: &egui::Context) {
     use egui::Event as E;
     let layer = egui::LayerId::new(egui::Order::Middle, window_id());
+    if std::mem::take(&mut app.workspace.to_back) {
+        // The other windows shown go above it, in the order they have.
+        let others: Vec<egui::LayerId> =
+            ctx.memory(|m| m.layer_ids().filter(|l| *l != layer && l.order == egui::Order::Middle && m.areas().is_visible(l)).collect());
+        others.into_iter().for_each(|l| ctx.move_to_top(l));
+    }
     let agent = file_access::current().is_some();
     let (pointer, pointed, keyed) = ctx.input(|i| {
         let pointed = i

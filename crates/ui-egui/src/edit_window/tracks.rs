@@ -775,6 +775,40 @@ fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
     });
 }
 
+/// The track whose pan the tracks in `selection` follow.
+fn pan_guide_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
+    let s = app.engine.session();
+    let pans = |t: &&Track| soundcraft_mix::has_pan_and_sends(t.kind);
+    let followers: Vec<(u64, Option<u64>)> = s
+        .tracks
+        .iter()
+        .filter(pans)
+        .filter(|t| selection.contains(&t.id.0))
+        .map(|t| (t.id.0, soundcraft_mix::pan_guide(s, t).map(|g| g.id.0)))
+        .collect();
+    let guides: Vec<(u64, String)> = s
+        .tracks
+        .iter()
+        .filter(pans)
+        .filter(|t| !selection.contains(&t.id.0) && soundcraft_mix::pan_guide(s, t).is_none())
+        .map(|t| (t.id.0, t.name.clone()))
+        .collect();
+    if followers.is_empty() || guides.is_empty() {
+        return;
+    }
+    ui.menu_button(crate::localization::text("Pan Guide"), |ui| {
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            let none = (None, crate::localization::text("None").to_owned());
+            for (guide, name) in std::iter::once(none).chain(guides.into_iter().map(|(id, name)| (Some(id), name))) {
+                if ui.selectable_label(followers.iter().all(|(_, now)| *now == guide), name).clicked() {
+                    let tracks: Vec<u64> = followers.iter().map(|(track, _)| *track).collect();
+                    let _ = app.run("track.pan_guide", json!({"tracks": tracks, "guide": guide}));
+                }
+            }
+        });
+    });
+}
+
 /// Whether the track right-click menu's item for `cmd` is enabled for `selection`: greyed out, as
 /// in the Track menu, while it waits for the take being recorded, so Delete asks nothing it can't do.
 pub(crate) fn track_menu_item_enabled(app: &SoundApp, cmd: &str, selection: &[u64]) -> bool {
@@ -890,6 +924,7 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
     vca_menu(app, ui, &selection);
+    pan_guide_menu(app, ui, &selection);
     headphone_mix_menu(app, ui, &selection);
     // Only the track clicked: the command has one target, and the selection stays as it is.
     if ui.button(crate::localization::text("Scroll Into View")).clicked() {

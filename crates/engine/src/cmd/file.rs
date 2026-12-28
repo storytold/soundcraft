@@ -167,8 +167,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them; a warning and missing_audio: [{audio, track}] when audio files are missing and the mix was rendered without them", always, bounce),
-        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo} → files; a warning, failed_plugins and missing_audio as file.bounce_mix gives them, each plugin with the files it is missing from", has_tracks, |e, p| {
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo|5.1|7.1, replace?: false} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target; a warning and failed_plugins: [{plugin, track}] when plugins put out invalid audio and the rest was rendered without them; a warning and missing_audio: [{audio, track}] when audio files are missing and the mix was rendered without them", always, bounce),
+        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo|5.1|7.1} → files; a warning, failed_plugins and missing_audio as file.bounce_mix gives them, each plugin with the files it is missing from", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = bounce_range(e, crate::io::BOUNCE_STEMS_ID, p)?;
             let opts = encode_options("file.bounce_stems", p, p.get("format"))?.with_dither(bool_or(p, "dither", true));
@@ -803,12 +803,13 @@ fn bounce_bus(e: &Engine, p: &Value) -> Result<Option<soundcraft_model::BusId>> 
     e.session().bus_by_name(name).map(|b| Some(b.id)).ok_or_else(|| bad("file.bounce_mix", format!("unknown bus `{name}`")))
 }
 
-/// `fold_down: "stereo"` bounces an ITU stereo fold-down of a surround mix.
-fn fold_down_param(p: &Value, id: &str) -> Result<bool> {
+/// `fold_down` bounces a surround mix on fewer channels, with the trims of Window › Trim and Downmix.
+fn fold_down_param(p: &Value, id: &str) -> Result<Option<soundcraft_mix::downmix::Downmix>> {
     match str_param(p, "fold_down").map(str::trim) {
-        None | Some("") | Some("none") => Ok(false),
-        Some(f) if f.eq_ignore_ascii_case("stereo") => Ok(true),
-        Some(f) => Err(bad(id, format!("unknown fold_down `{f}` (use \"stereo\")"))),
+        None | Some("") | Some("none") => Ok(None),
+        Some(f) => soundcraft_mix::downmix::Downmix::from_label(f)
+            .map(Some)
+            .ok_or_else(|| bad(id, format!("unknown fold_down `{f}` (use \"stereo\", \"5.1\" or \"7.1\")"))),
     }
 }
 
@@ -980,14 +981,7 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| bad("file.bounce_mix", "`sample_rate` must be an integer number of Hz"))?;
             let sample_rate = SampleRate::new(hz).map_err(|err| bad("file.bounce_mix", err.to_string()))?;
-            crate::io::Bounce::new_at_rate(
-                e.session_arc(),
-                path,
-                r,
-                &opts,
-                bus,
-                crate::io::BounceDelivery { sample_rate, normalize, fold_stereo: fold },
-            )?
+            crate::io::Bounce::new_at_rate(e.session_arc(), path, r, &opts, bus, crate::io::BounceDelivery { sample_rate, normalize, fold })?
         }
     };
     let job = job.with_replace(replace);

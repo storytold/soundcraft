@@ -266,22 +266,26 @@ fn apart(s: &Session, range: Range) -> (Session, Vec<BusId>, Vec<Object>, Vec<St
             own.automation.retain(|l| !matches!(l.param, AutoParam::Pan(_)));
         }
         busses.push(bus);
-        let path = (0..channels).map(|c| path_of(t, channels, c, range)).collect();
+        let path = (0..channels).map(|c| path_of(s, t, channels, c, range)).collect();
         objects.push(Object { name: t.name.chars().take(NAME_CHARS).collect(), channels, path });
     }
     (session, busses, objects, in_bed)
 }
 
 /// Where channel `c` of `t` is over `range`: a place at each point of its pan automation.
-fn path_of(t: &Track, channels: usize, c: usize, range: Range) -> Vec<Place> {
+fn path_of(s: &Session, t: &Track, channels: usize, c: usize, range: Range) -> Vec<Place> {
     let reads = t.mixer.automation_mode.reads() && t.mixer.surround.is_none();
     let lanes = t.automation.iter().filter(|l| reads && matches!(l.param, AutoParam::Pan(_)));
-    let mut times: Vec<Samples> = lanes.flat_map(|l| &l.points).map(|p| p.at).filter(|at| *at > range.start && *at < range.end).collect();
+    // Those of the track whose pan it follows move it too.
+    let guide = soundcraft_mix::pan_guide(s, t).filter(|g| g.mixer.automation_mode.reads() && g.mixer.surround.is_none());
+    let guided = guide.into_iter().flat_map(|g| &g.automation).filter(|l| matches!(l.param, AutoParam::Pan(_)));
+    let mut times: Vec<Samples> =
+        lanes.chain(guided).flat_map(|l| &l.points).map(|p| p.at).filter(|at| *at > range.start && *at < range.end).collect();
     times.sort_unstable();
     times.dedup();
     // A renderer goes in a straight line from the place of one block to that of the next, and holds the first: that one is
     // short, so that the first move begins with the file.
-    let at = |x: Samples| place_in_room(t, channels, c, x);
+    let at = |x: Samples| place_in_room(s, t, channels, c, x);
     let first = times.first().copied().unwrap_or(range.end);
     let mut path = vec![Place { until: (first - range.start).min(FIRST_BLOCK), at: at(range.start) }];
     for to in waypoints(times, range.start, range.end, &at) {

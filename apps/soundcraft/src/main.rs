@@ -637,6 +637,7 @@ fn main() -> eframe::Result {
         {
             app.services.at_exit = Some(Box::new(finish_at_exit));
         }
+        app.ui.show_dashboard = app.ui.dashboard_at_start && files.is_empty() && app.engine.path.is_none() && app.leftovers.is_empty();
         for f in &files {
             dialogs::open_path(&mut app, f);
         }

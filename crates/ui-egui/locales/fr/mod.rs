@@ -1071,6 +1071,137 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "-6 dB" => "-6 dB",
         "-12 dB" => "-12 dB",
         "-18 dB" => "-18 dB",
+        "The mix is in stereo: there is nothing to fold down. Choose a surround format in Setup › I/O first." => {
+            "Le mixage est en stéréo : il n'y a rien à réduire. Choisissez d'abord un format surround dans Configuration › E/S."
+        }
+        "Listen in" => "Écouter en",
+        "Full format" => "Format complet",
+        "Surround trim" => "Trim surround",
+        "Height trim" => "Trim hauteur",
+        "Heights go to" => "Hauteurs vers",
+        "Front" => "Avant",
+        "Surrounds" => "Surrounds",
+        "LFE" => "LFE",
+        "Lo/Ro" => "Lo/Ro",
+        "Lt/Rt" => "Lt/Rt",
+        "Plain stereo: each surround on its side" => "Stéréo simple : chaque surround de son côté",
+        "The surrounds out of phase, for a matrix decoder to find" => {
+            "Les surrounds en opposition de phase, pour qu'un décodeur matriciel les retrouve"
+        }
+        "A bounce folded down uses these settings; other bounces don't change." => {
+            "Un bounce réduit utilise ces réglages ; les autres bounces ne changent pas."
+        }
+        "Track Widths Shown" => "Largeurs de piste affichées",
+        "The formats Track › Change Track Width lists." => "Les formats proposés dans Piste › Changer la largeur de piste.",
+        "Only Mono and Stereo" => "Mono et stéréo seulement",
+        "BPM" => "BPM",
+        "Choose its MIDI output in the profiles." => "Choisissez sa sortie MIDI dans les profils.",
+        "{port}: {why}" => "{port} : {why}",
+        "Machine {n}" => "Machine {n}",
+        "Machine" => "Machine",
+        "Profiles…" => "Profils…",
+        "Arm track {name} of the machine" => "Armer la piste {name} de la machine",
+        "Arm All" => "Tout armer",
+        "Disarm All" => "Tout désarmer",
+        "Machine Track Arming Profiles" => "Profils d'armement des pistes de machine",
+        "Look for MIDI outputs again" => "Rechercher à nouveau les sorties MIDI",
+        "MIDI output" => "Sortie MIDI",
+        "Device number" => "Numéro d'appareil",
+        "127: any machine" => "127 : toute machine",
+        "Follow the transport: play, stop and record with the session" => "Suivre le transport : lire, arrêter et enregistrer avec la session",
+        "Track names" => "Noms des pistes",
+        "Search the words" => "Rechercher dans les paroles",
+        "Follow playback" => "Suivre la lecture",
+        "The selected clip" => "Le clip sélectionné",
+        "Nothing is transcribed yet. Select an audio clip, then choose Transcribe..." => {
+            "Rien n'est encore transcrit. Sélectionnez un clip audio, puis choisissez Transcrire..."
+        }
+        "Click: go to it. Double-click: correct it" => "Clic : y aller. Double-clic : corriger",
+        "No workspace is open" => "Aucun espace de travail n'est ouvert",
+        "Dashboard" => "Tableau de bord",
+        "Recent sessions" => "Sessions récentes",
+        "Show when Orion-Studio starts" => "Afficher au démarrage d'Orion-Studio",
+        "New Session..." => "Nouvelle session...",
+        "Demo Session" => "Session de démonstration",
+        "Name, sample rate and template" => "Nom, fréquence d'échantillonnage et modèle",
+        "A session on this computer" => "Une session de cet ordinateur",
+        "A few tracks to try things on" => "Quelques pistes pour essayer",
+        "Session changed. Reopen Batch Rename to review the current tracks." => {
+            "La session a changé. Rouvrez le renommage par lot pour revoir les pistes actuelles."
+        }
+        "Batch Rename Tracks" => "Renommer les pistes par lot",
+        "Batch Rename Tracks…" => "Renommer les pistes par lot…",
+        "Name preview" => "Aperçu des noms",
+        "Names must be unique and contain 1–64 Unicode scalars. Apply creates one Undo step." => {
+            "Les noms doivent être uniques et compter de 1 à 64 caractères. Appliquer crée une seule étape d'annulation."
+        }
+        "1. Replace" => "1. Remplacer",
+        "Clear existing name" => "Effacer le nom actuel",
+        "2. Trim" => "2. Raccourcir",
+        "Counts Unicode scalars, including spaces." => "Compte les caractères, espaces compris.",
+        "3. Add" => "3. Ajouter",
+        "4. Numbering" => "4. Numéroter",
+        "Beginning" => "Début",
+        "Places" => "Chiffres",
+        "Current name" => "Nom actuel",
+        "Proposed name" => "Nouveau nom",
+        "ARA Plug-ins" => "Plug-ins ARA",
+        "ARA Plug-ins..." => "Plug-ins ARA...",
+        "They edit the sound of a track or clip in its place. Select one, then choose a plug-in." => {
+            "Ils modifient le son d'une piste ou d'un clip sur place. Sélectionnez-en un, puis choisissez un plug-in."
+        }
+        "No installed plug-in speaks ARA." => "Aucun plug-in ARA n'est installé.",
+        "Every strip is shown" => "Toutes les tranches sont affichées",
+        "Find strips" => "Rechercher des tranches",
+        "Part of a name, or several with commas between. Esc shows every strip." => {
+            "Une partie du nom, ou plusieurs séparées par des virgules. Échap affiche toutes les tranches."
+        }
+        "Show the other strips again (Esc)" => "Réafficher les autres tranches (Échap)",
+        "Show only this strip, the tracks that go into it and the master" => "N'afficher que cette tranche, les pistes qui y arrivent et le master",
+        "level" => "niveau",
+        "solo" => "solo",
+        "polarity" => "polarité",
+        "VCA" => "VCA",
+        "sends" => "départs",
+        "send pan automation" => "automation de pan des départs",
+        "automation mode" => "mode d'automation",
+        "inactive state" => "état inactif",
+        "timebase" => "base de temps",
+        "Merged into stereo without the plug-ins, which stay on the mono tracks" => {
+            "Fusionnées en stéréo sans les plug-ins, qui restent sur les pistes mono"
+        }
+        "Also sets Interface scale to 100 % and Reduce visual effects to Never." => {
+            "Remet aussi l'échelle de l'interface à 100 % et Réduire les effets visuels sur Jamais."
+        }
+        "Search this folder" => "Rechercher dans ce dossier",
+        "Choose an audio file to listen to it before importing it." => "Choisissez un fichier audio pour l'écouter avant de l'importer.",
+        "Preview position" => "Position de l'écoute",
+        "Click to play the file from there without importing it" => "Cliquez pour lire le fichier à partir de là sans l'importer",
+        "Start the file over at its end" => "Reprendre le fichier au début une fois terminé",
+        "Auto Play" => "Lecture auto",
+        "Play a file as soon as it is chosen" => "Lire un fichier dès qu'il est choisi",
+        "Volume" => "Volume",
+        "Preview" => "Écouter",
+        "Listen to the chosen file without importing it" => "Écouter le fichier choisi sans l'importer",
+        "The audio output stopped. Use Reconnect audio device in Setup › Playback Engine." => {
+            "La sortie audio s'est arrêtée. Utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
+        }
+        "There is no audio output to play the file on." => "Il n'y a pas de sortie audio pour lire le fichier.",
+        "This file is kept online. Preview or import it to download it." => {
+            "Ce fichier est conservé en ligne. Écoutez-le ou importez-le pour le télécharger."
+        }
+        "unreadable" => "illisible",
+        "online" => "en ligne",
+        "This folder has no audio, MIDI or session files." => "Ce dossier ne contient aucun fichier audio, MIDI ou de session.",
+        "No file here has that in its name." => "Aucun fichier ici ne contient cela dans son nom.",
+        "Stretch ratio" => "Rapport d'étirement",
+        "A larger ratio is longer and slower: 2 takes twice as long, 0.5 half as long." => {
+            "Un rapport plus grand est plus long et plus lent : 2 dure deux fois plus, 0,5 deux fois moins."
+        }
+        "The selected clips have different ratios. They keep them unless you enter one." => {
+            "Les clips sélectionnés ont des rapports différents. Ils les gardent si vous n'en saisissez pas."
+        }
+        "Pan Guide" => "Guide de pan",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
@@ -4337,6 +4468,15 @@ macro_rules! error_templates {
 }
 
 error_templates! {
+    "none of the selected tracks follows a pan guide" => "aucune des pistes sélectionnées ne suit un guide de pan",
+    "the guide must be a track with a pan" => "le guide doit être une piste avec un pan",
+    "that track follows a pan guide itself" => "cette piste suit elle-même un guide de pan",
+    "a track can't be its own pan guide" => "une piste ne peut pas être son propre guide de pan",
+    "a track that others follow can't follow a pan guide" => "une piste que d'autres suivent ne peut pas suivre un guide de pan",
+    "the surround panner of `{}` can't be automated, so it can't take in the moves of `{}`" => "le panoramique surround de « {} » ne peut pas être automatisé, il ne peut donc pas reprendre les mouvements de « {} »",
+    "the pan automation of `{}` is not playing: set the track to Read first" => "l'automation de pan de « {} » n'est pas lue : mettez d'abord la piste en Read",
+    "no machine profile is chosen" => "aucun profil de machine n'est choisi",
+    "the machine has no such track" => "la machine n'a pas cette piste",
     "{}: only audio tracks are exported" => "{} : seules les pistes audio sont exportées",
     "{}: its audio file is missing" => "{} : son fichier audio est introuvable",
     "cancelled" => "annulé",

@@ -12,7 +12,6 @@ Use short, descriptive names for our own features. Built-in processing menus use
 | x-form | Rendered (High Quality) | serialized `x-form` algorithm value |
 | QuickPunch | Punch Recording | option id and stored field |
 | Pro Tools Search | Search | historical catalog paths |
-| (none installed) | No ARA plug-ins | disabled placeholder, shown when no installed plug-in speaks ARA; the installed ones take its place |
 | HEAT / Activate HEAT | Analog Saturation / Activate Analog Saturation | Console Color, `docs/console-color.md` |
 | Sibelius export/send | MusicXML | command ids; actual export format unchanged |
 
@@ -33,7 +32,7 @@ Their ids, catalog paths, menu rows and saved values were never renamed, so re-a
 
 ## Disabled placeholders
 
-One entry stands in for what is not there: No ARA plug-ins (Track and Clip › ARA Plugins), shown when no installed plug-in speaks ARA. The menu draws it disabled, and `item_state` refuses it. Entries for online services and other makers' products are not placeholders: they were removed from the catalog (owner decision, 2026-12-28).
+None today: every entry of the menus runs a command (`every_menu_entry_has_a_command`). Track and Clip › ARA Plugins list the installed plug-ins that speak ARA, or open Window › ARA Plugins when there are none.
 
 Adding a placeholder means adding its catalog path to `PLACEHOLDERS` in `crates/engine/src/catalog.rs`; an engine test checks that each one is still a catalog entry with a descriptive label, and a UI test opens each one and checks that it is still in the menu and stays disabled. A placeholder becomes a feature by wiring a command and removing its path from that list.
 

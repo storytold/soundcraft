@@ -36,6 +36,10 @@ fn every_input_of_every_window_has_a_name() {
                 continue;
             }
             "ui.theme.color" | "ui.theme.export" | "ui.theme.import" => continue,
+            // It arms a track of a machine that was described.
+            "ui.machine_arm" => continue,
+            // It moves a window that is open.
+            "window.workspace_back" => continue,
             // Only the menu opens these dialogs.
             "ui.clip_gain_dialog" | "ui.new_tracks_dialog" | "ui.bounce_dialog" => {
                 menus::invoke_menu(h.state_mut(), id, "");

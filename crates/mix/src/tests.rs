@@ -7848,3 +7848,36 @@ fn listening_fades_in_and_out() {
     }
     assert!(jump < 0.01, "{jump}");
 }
+
+/// Listening to a 5.1 mix in stereo: the output has the surrounds in it, without a jump when it goes over, and a bounce
+/// doesn't change.
+#[test]
+fn a_surround_mix_is_listened_to_in_stereo_and_bounced_as_it_is() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let source = SourceId(77);
+    s.pool.insert(source, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+    let clip = s.new_clip_id();
+    let track = s.track_mut(t).unwrap();
+    track.playlist_mut().unwrap().clips.push(Clip::audio(clip, "c", source, 0, 0, 48_000));
+    track.mixer.surround = Some(soundcraft_model::SurroundPan { x: -1.0, y: -1.0, z: 0.0, divergence: 0.0, center: 100.0, lfe_db: -144.0 });
+    s.outputs = vec![soundcraft_model::OutputPath { name: "Out 1-6".into(), first_channel: 1, format: ChannelFormat::Surround51 }];
+    s.add_track(TrackKind::Master, ChannelFormat::Surround51, None);
+    assert_eq!(s.main_format(), ChannelFormat::Surround51);
+    let render = |s: &Session, eng: &mut MixEngine, block: i64| {
+        let mut out = vec![vec![0.0; 512]; 2];
+        eng.render(s, block * 512, 512, &mut out);
+        out
+    };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let before = render(&s, &mut eng, 1);
+    assert!(before[0][500].abs() < 1e-3, "the left speaker has nothing of the surround: {}", before[0][500]);
+    s.edit.values.insert(downmix::MONITOR.into(), 2.0);
+    let over = render(&s, &mut eng, 2);
+    let step = over[0].windows(2).map(|w| (w[1] - w[0]).abs()).fold(over[0][0].abs(), f32::max);
+    assert!(step < 2e-3, "it comes up gradually: {step}");
+    let after = render(&s, &mut eng, 3);
+    assert!(after[0][500] > 0.3 && after[1][500].abs() < 1e-3, "the left surround is on the left: {} {}", after[0][500], after[1][500]);
+    let bounced = render_range(&s, Range::new(0, 2048), 512);
+    assert!(bounced.len() == 6 && bounced[0][1000].abs() < 1e-3 && bounced[4][1000] > 0.4);
+}

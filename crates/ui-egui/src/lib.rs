@@ -26,9 +26,10 @@ pub mod bounce;
 pub mod channel_titles;
 mod console_skin;
 pub mod control;
-pub mod credits;
+mod dashboard;
 pub mod dialogs;
 pub mod docking;
+mod downmix_window;
 pub mod edit_window;
 mod export;
 pub mod fonts;
@@ -41,6 +42,7 @@ mod knob;
 pub mod level_panels;
 pub mod localization;
 pub mod look;
+pub mod machine;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
@@ -103,6 +105,8 @@ mod services;
 mod solo_mute;
 mod state;
 mod track_reorder;
+mod track_widths;
+mod transcript_window;
 
 #[cfg(test)]
 mod exit_hook_tests;
@@ -229,6 +233,18 @@ pub struct UiState {
     pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_disk_allocation: bool,
+    pub show_downmix: bool,
+    pub show_transcript: bool,
+    pub show_dashboard: bool,
+    /// File › Dashboard comes up when the app starts without a session.
+    pub dashboard_at_start: bool,
+    pub show_track_widths: bool,
+    pub show_ara_plugins: bool,
+    /// The formats Track › Change Track Width leaves out.
+    pub hidden_widths: Vec<String>,
+    /// The external recorders, and the one in use.
+    pub machines: Vec<machine::Profile>,
+    pub machine: usize,
     /// The Mix window's Delay Compensation view in milliseconds, not samples.
     pub delays_in_ms: bool,
     pub show_system_usage: bool,
@@ -424,6 +440,15 @@ impl Default for UiState {
             color_palette_item: None,
             show_disk_usage: false,
             show_disk_allocation: false,
+            show_downmix: false,
+            show_transcript: false,
+            show_dashboard: false,
+            dashboard_at_start: true,
+            show_track_widths: false,
+            show_ara_plugins: false,
+            hidden_widths: Vec::new(),
+            machines: Vec::new(),
+            machine: 0,
             delays_in_ms: false,
             show_system_usage: false,
             show_frame_time: false,
@@ -1170,6 +1195,10 @@ pub struct SoundApp {
     pub(crate) video_drops: monitors::Drops,
     /// The track soloed while its Solo button is held, and whether it was before.
     pub(crate) held_solo: Option<(TrackId, bool)>,
+    /// The external recorder in use.
+    pub(crate) machine: machine::Machine,
+    /// Window › Transcript.
+    pub(crate) transcript: transcript_window::TranscriptWindow,
     /// Export AAF/OMF.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) aaf_export: aaf_export::AafExport,

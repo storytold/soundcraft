@@ -332,7 +332,7 @@ pub(crate) fn feed_early(s: &Session, strip: &mut Strip, done: &[(usize, Strip)]
             if *source == KeySource::Track(t.id) {
                 fold(&st.pre, strip_format(t, st.pre.len()), frames, scratch);
             } else {
-                add_routed(t, st, busses, law, frames, &clock, scratch, level);
+                add_routed(s, t, st, busses, law, frames, &clock, scratch, level);
             }
             let late = if *align { age.saturating_sub(known(st.send_pre_age).unwrap_or(0)) } else { 0 };
             feed.line.set(usize::try_from(late).unwrap_or(0), KEY_CHANNELS);
@@ -349,6 +349,7 @@ pub(crate) type Clock = send_automation::Clock;
 /// What `t` plays into `busses`, by its output and its sends, in stereo.
 #[allow(clippy::too_many_arguments)]
 fn add_routed(
+    s: &Session,
     t: &Track,
     st: &Strip,
     busses: &[BusId],
@@ -364,7 +365,7 @@ fn add_routed(
     if on(&t.mixer.output) {
         // (a muted strip's sound is silent here already)
         let at = clock(st.send_post_age).at(0);
-        apply_matrix(&st.buf, frames, dst, &matrix(st.buf.len(), super::pan_pair(t, st.buf.len(), at)), 1.0);
+        apply_matrix(&st.buf, frames, dst, &matrix(st.buf.len(), super::pan_pair(t, super::pan_guide(s, t), st.buf.len(), at)), 1.0);
     }
     for (i, snd) in t.mixer.sends.iter().enumerate() {
         let Some(snd) = snd.as_ref().filter(|x| on(&x.target) && (x.pre_fader || !st.muted)) else { continue };

@@ -210,6 +210,27 @@ mod out {
         let _ = to.send(message);
     }
 
+    /// An output port that messages are sent to one at a time.
+    pub struct MidiOut {
+        port: String,
+        to: MidiOutputConnection,
+    }
+
+    impl MidiOut {
+        pub fn open(port: &str) -> Result<MidiOut, String> {
+            Ok(MidiOut { port: port.into(), to: connect(port)? })
+        }
+
+        pub fn port(&self) -> &str {
+            &self.port
+        }
+
+        /// Sends `message`; an error when the device doesn't take it.
+        pub fn send(&mut self, message: &[u8]) -> Result<(), String> {
+            self.to.send(message).map_err(|e| e.to_string())
+        }
+    }
+
     impl BeatClock {
         pub fn open(port: &str) -> Result<BeatClock, String> {
             let mut to = connect(port)?;
@@ -258,7 +279,25 @@ mod out {
     }
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub use out::output_ports;
+pub use out::{MidiOut, output_ports};
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub struct MidiOut;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+impl MidiOut {
+    pub fn open(_port: &str) -> Result<MidiOut, String> {
+        Err("MIDI devices are not supported on this system yet".into())
+    }
+
+    pub fn port(&self) -> &str {
+        ""
+    }
+
+    pub fn send(&mut self, _message: &[u8]) -> Result<(), String> {
+        Err("MIDI devices are not supported on this system yet".into())
+    }
+}
 
 /// Elsewhere there are no MIDI devices.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

@@ -276,7 +276,7 @@ Track > Freeze
 Track > Commit...
 Track > Bounce...
 Track > Extract MIDI to New Track
-Track > ARA Plugins > No ARA plug-ins
+Track > ARA Plugins > ARA Plug-ins...
 Track > Save Track Preset...
 Track > Bypass Inserts > All
 Track > Bypass Inserts > Inserts A-E
@@ -325,7 +325,7 @@ Clip > Clip Gain > Bypass
 Clip > Clip Gain > Render
 Clip > Clip Effects > Bypass
 Clip > Clip Effects > Render
-Clip > ARA Plugins > No ARA plug-ins
+Clip > ARA Plugins > ARA Plug-ins...
 Clip > Elastic Properties
 Clip > Conform to Tempo
 Clip > Remove Warp

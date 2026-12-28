@@ -1,44 +1,20 @@
 use super::{SoundApp, bold, mono, vec2};
 
-/// About window tabs for version information, contributors and models.
+/// The name and version of the app. The licences it is under come with it as files (LICENSE-MIT, LICENSE-APACHE, NOTICE).
 pub(super) fn about(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_about;
     if !open {
         return;
     }
-    let tab_id = egui::Id::unique("about_tab");
     let shown = egui::Window::new(crate::localization::text("About Orion-Studio"))
         .id(egui::Id::unique("About Orion-Studio"))
         .open(&mut open)
-        .default_size(vec2(820.0, 420.0))
+        .default_size(vec2(360.0, 120.0))
         .collapsible(false)
+        .resizable(false)
         .show(ctx, |ui| {
-            let mut tab = ui.data_mut(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
-            ui.horizontal(|ui| {
-                for (i, l) in (0u8..).zip(["About", "Contributors", "Models"]) {
-                    if ui.selectable_label(tab == i, crate::localization::text(l)).clicked() {
-                        tab = i;
-                    }
-                }
-            });
-            ui.data_mut(|d| d.insert_temp(tab_id, tab));
-            ui.separator();
-            match tab {
-                1 => crate::credits::contributors_ui(ui),
-                2 => crate::credits::models_ui(ui),
-                _ => {
-                    let channel = crate::os_window::name_for(crate::os_window::identity());
-                    ui.label(egui::RichText::new(channel).font(bold(22.0)));
-                    ui.label(crate::localized_format!("Version {}", crate::build_version()));
-                    if crate::os_window::identity() == crate::os_window::LaunchIdentity::NightlyV1 {
-                        ui.label(crate::localization::text("Updated by ArtCraft Launcher."));
-                        ui.hyperlink_to(crate::localization::text("Report a problem"), "https://github.com/declic29/ORION-STUDIO/issues");
-                    }
-                    ui.label(crate::localization::text("An open-source digital audio workstation, based on SoundCraft by the ArtCraft team."));
-                    ui.label(crate::localization::text("Dual-licensed MIT OR Apache-2.0. Made with Rust and egui."));
-                    ui.hyperlink_to("github.com/declic29/ORION-STUDIO", "https://github.com/declic29/ORION-STUDIO");
-                }
-            }
+            ui.label(egui::RichText::new("Orion-Studio").font(bold(22.0)));
+            ui.label(crate::localized_format!("Version {}", crate::build_version()));
         });
     super::escape::window(ctx, &shown, &mut open);
     app.ui.show_about = open;

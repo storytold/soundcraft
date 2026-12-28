@@ -11,7 +11,7 @@ use soundcraft_model::{Track, TrackId, TrackKind};
 /// `ui.ara_edit {plugin?, track?}`: puts the plugin on the first insert of the track (default: the tracks of the
 /// selection) unless it is there already, and opens its window.
 pub(crate) const COMMAND: &str = "ui.ara_edit";
-/// The menus' catalog submenus, whose one placeholder leaf shows while no ARA plugin is installed.
+/// The menus' catalog submenus, whose one leaf opens [`window`] while no ARA plugin is installed.
 pub(crate) const MENUS: [&str; 2] = ["Track > ARA Plugins", "Clip > ARA Plugins"];
 
 /// The installed plugins that speak ARA, by name.
@@ -22,7 +22,7 @@ fn installed() -> Vec<(String, String)> {
     all
 }
 
-/// Draws one of [`MENUS`]' contents. False when there is nothing to offer: the caller draws the placeholder.
+/// Draws one of [`MENUS`]' contents. False when there is nothing to offer: the caller says so.
 pub(crate) fn menu(app: &mut SoundApp, ui: &mut egui::Ui) -> bool {
     if soundcraft_vst3_host::cached().is_none() {
         // As in the plugin menus: a first scan loads every plugin, so it runs only when asked.
@@ -44,6 +44,32 @@ pub(crate) fn menu(app: &mut SoundApp, ui: &mut egui::Ui) -> bool {
         }
     }
     true
+}
+
+/// Window › ARA Plugins: the installed plugins that speak ARA, to open on the selected track or clip.
+pub(crate) fn window(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_ara_plugins;
+    if !open {
+        return;
+    }
+    let shown = egui::Window::new(text("ARA Plug-ins"))
+        .id(egui::Id::unique("ARA Plug-ins"))
+        .default_pos(ctx.content_rect().center() - egui::vec2(180.0, 100.0))
+        .open(&mut open)
+        .default_width(360.0)
+        .show(ctx, |ui| {
+            ui.label(text("They edit the sound of a track or clip in its place. Select one, then choose a plug-in."));
+            ui.separator();
+            if !menu(app, ui) {
+                ui.label(text("No installed plug-in speaks ARA."));
+            }
+            ui.separator();
+            if ui.button(text("Plugin Manager")).clicked() {
+                app.ui.show_plugins = true;
+            }
+        });
+    crate::panels::escape_window(ctx, &shown, &mut open);
+    app.ui.show_ara_plugins = open;
 }
 
 /// The audio tracks a menu item works on: those of the selected clips, else the selected ones.

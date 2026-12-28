@@ -77,7 +77,7 @@ const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
 /// disabled with a "Not available yet." hover until the behaviour exists, as Preferences does for
 /// settings without a backend. Naming the place does not claim the protocol, plug-in format or
 /// processor behind it.
-pub const PLACEHOLDERS: &[&str] = &["Track > ARA Plugins > No ARA plug-ins", "Clip > ARA Plugins > No ARA plug-ins"];
+pub const PLACEHOLDERS: &[&str] = &[];
 
 /// Whether `path` is a catalog leaf kept as a placeholder for a feature we do not have.
 pub fn is_placeholder(path: &str) -> bool {
@@ -96,7 +96,6 @@ pub fn is_placeholder(path: &str) -> bool {
 /// that match nothing or only hide a `yes`.
 pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
     ("File > Dashboard...", "no", "window", "the start dialog"),
-    ("Edit > Automation > ", "no", "engine-gap", "automation copies could be commands"),
     ("View > ", "no", "window", "shows or hides part of a desktop window"),
     ("Track > Change Track Width > Show / Hide...", "no", "window", "a desktop dialog"),
     ("Track > ARA Plugins > ", "no", "window", "opens an installed ARA plug-in's window"),

@@ -2,7 +2,7 @@ use super::pan::mono_instrument_pan;
 use super::send_automation::Clock;
 use super::{AutoParam, BusId, Range, Route, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
 use soundcraft_dsp::MIN_DB;
-use soundcraft_model::AutomationLane;
+use soundcraft_model::{AutomationLane, SurroundPan, TrackId};
 
 pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool, cycle: Option<soundcraft_time::Range>) -> Transport {
     let sr = s.sample_rate;
@@ -276,12 +276,44 @@ fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
 }
 
 /// Where the two channels of the track's strip go at `pos`.
-pub(crate) fn pan_pair(t: &Track, strip_channels: usize, pos: Samples) -> [f32; 2] {
-    let pan = pan_at(t, 0, pos);
+pub(crate) fn pan_pair(t: &Track, guide: Option<&Track>, strip_channels: usize, pos: Samples) -> [f32; 2] {
+    let shift = guide.map_or(0.0, |g| guide_shift(g, pos)[0]);
+    let moved = |pan: f32| if shift == 0.0 { pan } else { (pan + shift).clamp(-1.0, 1.0) };
+    let pan = moved(pan_at(t, 0, pos));
     if strip_channels == 2 && t.channels() == 1 {
         return mono_instrument_pan(pan);
     }
-    [pan, pan_at(t, 1, pos)]
+    [pan, moved(pan_at(t, 1, pos))]
+}
+
+/// How far pan guide `guide` takes the tracks that follow it at `pos`: to the right, to the front and up.
+pub fn guide_shift(guide: &Track, pos: Samples) -> [f32; 3] {
+    if let Some(sp) = &guide.mixer.surround {
+        return [sp.x, sp.y - 1.0, sp.z];
+    }
+    let first = pan_at(guide, 0, pos);
+    let x = if guide.mixer.pan.len() < 2 { first } else { (first + pan_at(guide, 1, pos)) * 0.5 };
+    [x, 0.0, 0.0]
+}
+
+/// The surround panner of `t` where its pan guide has it at `pos`.
+pub(crate) fn guided_surround(t: &Track, guide: Option<&Track>, pos: Samples) -> Option<SurroundPan> {
+    let own = t.mixer.surround?;
+    let Some(guide) = guide else { return Some(own) };
+    let [x, y, z] = guide_shift(guide, pos);
+    Some(SurroundPan { x: (own.x + x).clamp(-1.0, 1.0), y: (own.y + y).clamp(-1.0, 1.0), z: (own.z + z).clamp(0.0, 1.0), ..own })
+}
+
+/// The [`EditState`](soundcraft_model::EditState) value with the track whose pan `track` follows.
+pub fn pan_guide_key(track: TrackId) -> String {
+    format!("pan_guide.{}", track.0)
+}
+
+/// The track whose pan `t` follows, added to its own. One step only: what that one follows itself doesn't count.
+pub fn pan_guide<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
+    let key = crate::clips::Key::new(format_args!("pan_guide.{}", t.id.0))?;
+    let guide = *s.edit.values.get(key.as_str())?;
+    s.tracks.iter().find(|g| g.id.0 as f64 == guide && g.id != t.id && !g.inactive && crate::has_pan_and_sends(g.kind))
 }
 
 /// Pan automation is read on a grid of [`PAN_STEP`] timeline samples rather than once per block,
@@ -290,8 +322,10 @@ const PAN_STEP: Samples = 64;
 
 /// The position to read the pan at for the frames from `start` of the block that `clock` reads, and the end
 /// of the frames that share it. Without pan automation the whole block shares one pan.
-pub(crate) fn pan_segment(t: &Track, clock: Clock, start: usize, frames: usize) -> (Samples, usize) {
-    let automated = t.mixer.automation_mode.reads() && t.automation.iter().any(|l| matches!(l.param, AutoParam::Pan(_)) && !l.points.is_empty());
+pub(crate) fn pan_segment(t: &Track, guide: Option<&Track>, clock: Clock, start: usize, frames: usize) -> (Samples, usize) {
+    let moves =
+        |t: &Track| t.mixer.automation_mode.reads() && t.automation.iter().any(|l| matches!(l.param, AutoParam::Pan(_)) && !l.points.is_empty());
+    let automated = moves(t) || guide.is_some_and(moves);
     let here = clock.at(start);
     if !automated {
         return (here, frames);

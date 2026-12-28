@@ -761,7 +761,10 @@ mod tests {
                     visit(&path, found, missing, catalog);
                 } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("localization.rs") {
                     let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                    for marker in ["localization::text(\"", "localized_format!(\""] {
+                    // Files that import `text` call it by its name alone.
+                    let imported = text.lines().any(|l| l.starts_with("use crate::localization::") && l.contains("text"));
+                    let bare: &[&str] = if imported { &[" text(\"", "(text(\""] } else { &[] };
+                    for marker in ["localization::text(\"", "localized_format!(\""].iter().chain(bare) {
                         for (at, _) in text.match_indices(marker) {
                             let start = at + marker.len() - 1;
                             if let Some((source, _)) = literal(&text[start..]) {

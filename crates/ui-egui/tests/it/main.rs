@@ -71,6 +71,7 @@ mod loudness_window;
 mod marker_dialog;
 mod master_and_vca_strips;
 mod media_catalog;
+mod menu_all_live;
 mod menu_search;
 mod menu_wave;
 mod merge_left_out;

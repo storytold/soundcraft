@@ -1071,11 +1071,8 @@ fn cancel_converted_bounce_preserves_destination() {
     let path = dir.join("Mix.wav");
     std::fs::write(&path, b"existing file").unwrap();
     let opts = EncodeOptions::default().with_bit_depth(BitDepth::Float32);
-    let delivery = soundcraft_engine::io::BounceDelivery {
-        sample_rate: soundcraft_time::SampleRate::new(96_000).unwrap(),
-        normalize: false,
-        fold_stereo: false,
-    };
+    let delivery =
+        soundcraft_engine::io::BounceDelivery { sample_rate: soundcraft_time::SampleRate::new(96_000).unwrap(), normalize: false, fold: None };
     let mut job = Bounce::new_at_rate(e.session_arc(), &path, Range::new(0, 12_003), &opts, None, delivery).unwrap();
     while job.progress() <= 0.36 {
         assert!(job.step(|| false).unwrap().is_none());
@@ -1159,8 +1156,11 @@ fn long_converted_bounce_can_start_without_allocating_the_whole_mix() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("long.wav");
     let opts = EncodeOptions::default().with_bit_depth(BitDepth::Float32);
-    let delivery =
-        soundcraft_engine::io::BounceDelivery { sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(), normalize: true, fold_stereo: true };
+    let delivery = soundcraft_engine::io::BounceDelivery {
+        sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(),
+        normalize: true,
+        fold: Some(soundcraft_mix::downmix::Downmix::Stereo),
+    };
     let range = Range::new(0, e.session().sample_rate.samples(3600.0));
     let mut bounce = Bounce::new_at_rate(e.session_arc(), &path, range, &opts, None, delivery).unwrap();
     assert_eq!(bounce.frames(), 44_100 * 3600);

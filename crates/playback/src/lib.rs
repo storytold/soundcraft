@@ -34,6 +34,7 @@ pub mod devices;
 pub mod latency;
 mod load;
 pub mod midi;
+pub mod mmc;
 pub mod record;
 pub mod sync;
 

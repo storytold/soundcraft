@@ -74,6 +74,7 @@ use std::sync::Arc;
 mod ara;
 mod automation;
 mod clips;
+pub mod downmix;
 pub use clips::plays_as_recorded;
 mod instances;
 mod key;
@@ -104,6 +105,7 @@ use automation::{
     Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_fader, send_gain, send_ramp, transport_at, volume_level,
     with_level,
 };
+pub use automation::{guide_shift, pan_guide, pan_guide_key};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
     instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
@@ -262,6 +264,8 @@ pub struct MixEngine {
     listens: bool,
     /// How far the mix has given way to `listen` (0 to 1): it fades over, so that a solo doesn't click.
     listen_share: f32,
+    /// The main output on fewer speakers ([`downmix`]).
+    fold: downmix::MonitorFold,
     /// A stem: a track that the solo mutes puts nothing into the busses, not even by a pre-fader send.
     stem: bool,
     /// When and how late each strip is rendered, worked out with `order`.
@@ -419,6 +423,7 @@ impl MixEngine {
             listening: None,
             listens: false,
             listen_share: 0.0,
+            fold: Default::default(),
             plan: key::Plan::default(),
             targets: Vec::new(),
             latency: 0,
@@ -1487,17 +1492,21 @@ impl MixEngine {
             }
         }
         let (from, step) = (self.listen_share, self.listen_step(self.listens));
-        // Output: min(out.len(), main channels) channels; any further output channels are silent.
-        for (c, o) in out.iter_mut().enumerate() {
-            let (src, solo) = (self.main.get(c), self.listen.get(c));
-            for i in 0..frames {
-                let mut v = src.and_then(|m| m.get(i)).copied().unwrap_or(0.0);
-                let share = (from + step * (i + 1) as f32).clamp(0.0, 1.0);
-                if self.listening.is_some() {
-                    // (the soloed tracks have faded in, or out, themselves)
-                    v = v * (1.0 - share) + solo.and_then(|m| m.get(i)).copied().unwrap_or(0.0);
+        if self.listening.is_some() {
+            // (the soloed tracks have faded in, or out, themselves)
+            for (solo, mix) in self.listen.iter_mut().zip(&self.main) {
+                for (i, (o, v)) in solo.iter_mut().zip(mix).take(frames).enumerate() {
+                    *o += v * (1.0 - (from + step * (i + 1) as f32).clamp(0.0, 1.0));
                 }
-                if let Some(d) = o.get_mut(i) {
+            }
+        }
+        let heard = if self.listening.is_some() { &self.listen } else { &self.main };
+        if self.offline || !self.fold.play(s, heard, frames, out) {
+            // Output: min(out.len(), main channels) channels; any further output channels are silent.
+            for (c, o) in out.iter_mut().enumerate() {
+                let src = heard.get(c);
+                for (i, d) in o.iter_mut().take(frames).enumerate() {
+                    let v = src.and_then(|m| m.get(i)).copied().unwrap_or(0.0);
                     *d = if v.is_finite() { v } else { 0.0 };
                 }
             }
@@ -1579,10 +1588,13 @@ impl MixEngine {
         let to = (from + step * blk.frames as f32).clamp(0.0, 1.0);
         strip.listen_gain = if self.listening.is_some() { to } else { 0.0 };
         let Some(how) = self.listening.filter(|_| from > 0.0 || to > 0.0) else { return };
+        let guide = pan_guide(s, t);
+        let guided;
         let (src, spec) = match how {
             Listen::Afl => {
                 let at = blk.clock(strip.send_post_age).at(0);
-                (&strip.buf, PanSpec { stereo: pan_pair(t, strip.buf.len(), at), surround: t.mixer.surround.as_ref() })
+                guided = automation::guided_surround(t, guide, at);
+                (&strip.buf, PanSpec { stereo: pan_pair(t, guide, strip.buf.len(), at), surround: guided.as_ref() })
             }
             // In the middle, or as wide as it is.
             Listen::Pfl => (&strip.pre, PanSpec { stereo: if strip.buf.len() == 1 { [0.0, 0.0] } else { [-1.0, 1.0] }, surround: None }),
@@ -1670,6 +1682,7 @@ impl MixEngine {
                 .any(|(span, live)| !muted_at(if live { 0 } else { strip.align.len + out_delay }).is_some_and(|muted| span.clone().all(muted)));
             dst_age.include(strip.send_post_age.delayed(out_delay + skipped), strip.resting, open);
         }
+        let guide = pan_guide(s, t);
         let lined_up = blk.clock(strip.send_post_age.delayed(out_delay));
         // The input frames of a split block passed both delays.
         let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len));
@@ -1677,8 +1690,9 @@ impl MixEngine {
             let clock = if live { heard_clock } else { lined_up };
             let mut start = span.start;
             while start < span.end {
-                let (at, end) = pan_segment(t, clock, start, span.end);
-                let spec = PanSpec { stereo: pan_pair(t, src.len(), at), surround: t.mixer.surround.as_ref() };
+                let (at, end) = pan_segment(t, guide, clock, start, span.end);
+                let surround = automation::guided_surround(t, guide, at);
+                let spec = PanSpec { stereo: pan_pair(t, guide, src.len(), at), surround: surround.as_ref() };
                 let lfe_send = (lfe_hz > 0.0).then(|| lfe::split(src_fmt, src.len(), dst_fmt, dst.len(), &spec, law)).flatten();
                 match lfe_send {
                     Some(split) => {

@@ -3,6 +3,7 @@
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use serde_json::{Value, json};
+use soundcraft_mix::downmix::{Downmix, Fold};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, Samples};
@@ -951,7 +952,7 @@ pub struct Bounce {
     conversion: Option<soundcraft_dsp::offline::StreamResampler>,
     delivered_at: usize,
     bus: Option<BusId>,
-    fold: Option<ChannelFormat>,
+    fold: Option<Fold>,
     normalize: bool,
     /// Loudness normalization instead (see [`Bounce::with_loudness`]).
     loudness: Option<LoudnessTarget>,
@@ -1049,18 +1050,34 @@ pub struct Bounced {
     pub missing_audio: Vec<MissingAudio>,
 }
 
+/// What a surround mix is folded down to in a bounce, if anything; `true` stands for stereo.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FoldTo(pub Option<Downmix>);
+
+impl From<bool> for FoldTo {
+    fn from(stereo: bool) -> Self {
+        FoldTo(stereo.then_some(Downmix::Stereo))
+    }
+}
+
+impl From<Option<Downmix>> for FoldTo {
+    fn from(to: Option<Downmix>) -> Self {
+        FoldTo(to)
+    }
+}
+
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
 #[derive(Debug, Clone, Copy)]
 pub struct BounceDelivery {
     pub sample_rate: SampleRate,
     pub normalize: bool,
-    pub fold_stereo: bool,
+    /// The speakers a surround mix is folded down to.
+    pub fold: Option<Downmix>,
 }
 
 impl Bounce {
     /// Starts a bounce of `s`'s main mix, or of `bus`, over `r` to `path`: every channel (SMPTE/WAV
-    /// order, with the WAV speaker mask of its format), or an ITU stereo fold-down when
-    /// `fold_stereo`, peak-normalized to -0.1 dBFS when `normalize` (which renders twice).
+    /// order, with the WAV speaker mask of its format), or folded down to `fold`, peak-normalized to -0.1 dBFS when `normalize` (which renders twice).
     pub fn new(
         s: Arc<Session>,
         path: &Path,
@@ -1068,16 +1085,16 @@ impl Bounce {
         opts: &EncodeOptions,
         bus: Option<BusId>,
         normalize: bool,
-        fold_stereo: bool,
+        fold: impl Into<FoldTo>,
     ) -> Result<Bounce> {
         let sample_rate = s.sample_rate;
-        Self::new_at_rate(s, path, r, opts, bus, BounceDelivery { sample_rate, normalize, fold_stereo })
+        Self::new_at_rate(s, path, r, opts, bus, BounceDelivery { sample_rate, normalize, fold: fold.into().0 })
     }
 
     /// An independently selected delivery rate. Equal rates use the existing incremental path;
     /// differing rates use a bounded planar conversion.
     pub fn new_at_rate(s: Arc<Session>, path: &Path, r: Range, opts: &EncodeOptions, bus: Option<BusId>, delivery: BounceDelivery) -> Result<Bounce> {
-        let BounceDelivery { sample_rate, normalize, fold_stereo } = delivery;
+        let BounceDelivery { sample_rate, normalize, fold: to } = delivery;
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         check_replaceable(path)?;
         let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
@@ -1089,8 +1106,8 @@ impl Bounce {
         if soundcraft_mix::uses_hardware(&s) {
             return Err(bad("RELAY plays through outboard hardware: bounce the mix in real time in the app, or bypass RELAY"));
         }
-        let (source_frames, frames, channels) = bounce_plan(&s, r, fold_stereo, bus, sample_rate)?;
-        let (fmt, layout_channels, fold) = bounce_layout(&s, bus, fold_stereo);
+        let (source_frames, frames, channels) = bounce_plan(&s, r, to, bus, sample_rate)?;
+        let (fmt, layout_channels, fold) = bounce_layout(&s, bus, to);
         if layout_channels != channels {
             return Err(bounce_error("bounce layout differs from its planned channel count"));
         }
@@ -1240,7 +1257,7 @@ impl Bounce {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
-                    fill(&mut self.block, chunk, n, self.fold, if self.conversion.is_some() { 1.0 } else { self.gain });
+                    fill(&mut self.block, chunk, n, self.fold.as_ref(), if self.conversion.is_some() { 1.0 } else { self.gain });
                     if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
                         return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.destination.display())));
                     }
@@ -2001,7 +2018,7 @@ impl std::io::Seek for Out {
 
 const MAX_BOUNCE_SECS: f64 = 4.0 * 3600.0;
 
-fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: SampleRate) -> Result<(usize, usize, usize)> {
+fn bounce_plan(s: &Session, r: Range, fold: Option<Downmix>, bus: Option<BusId>, rate: SampleRate) -> Result<(usize, usize, usize)> {
     if rate == s.sample_rate {
         // The original streaming constructor also permits an empty render. Keep its behavior
         // independent of the stricter, explicitly selected delivery-buffer plan below.
@@ -2034,7 +2051,7 @@ fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: Samp
         return Err(bounce_error("bounce rendering supports at most 16 channels"));
     }
     let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
-    let channels = if fold && render_channels > 2 { 2 } else { render_channels };
+    let channels = fold.map(Downmix::channels).filter(|n| *n < render_channels).unwrap_or(render_channels);
     // The resampler's own length, so the planned count is the one it delivers.
     let frames = soundcraft_dsp::offline::converted_len(source_frames as u64, s.sample_rate.hz(), rate.hz());
     let frames = usize::try_from(frames).map_err(|_| bounce_error("bounce output length exceeds platform limits"))?;
@@ -2045,21 +2062,24 @@ fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: Samp
 }
 
 /// The format, channel count and fold-down source of a bounce of the main mix or `bus`: every
-/// channel (a mono or stereo main mix as stereo), or an ITU stereo fold-down of a surround source
-/// when `fold_stereo`.
-fn bounce_layout(s: &Session, bus: Option<BusId>, fold_stereo: bool) -> (ChannelFormat, usize, Option<ChannelFormat>) {
+/// channel (a mono or stereo main mix as stereo), or a surround source folded down
+/// to `fold`.
+fn bounce_layout(s: &Session, bus: Option<BusId>, fold: Option<Downmix>) -> (ChannelFormat, usize, Option<Fold>) {
     let nch = soundcraft_mix::source_channels(s, bus);
     let fmt = match bus {
         Some(id) => s.bus(id).map_or(ChannelFormat::Stereo, |b| b.format),
         None if nch <= 2 => ChannelFormat::Stereo,
         None => s.main_format(),
     };
-    if fold_stereo && nch > 2 { (ChannelFormat::Stereo, 2, Some(fmt)) } else { (fmt, nch, None) }
+    match fold {
+        Some(to) if nch > to.channels() => (to.format(), to.channels(), Some(Fold::new(s, fmt, to))),
+        _ => (fmt, nch, None),
+    }
 }
 
 /// The first `n` frames of `chunk`, folded down from `fold` when set and scaled by `gain`.
-fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<ChannelFormat>, gain: f32) {
-    let folded = fold.map(|from| soundcraft_mix::fold_down_stereo(from, chunk));
+fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<&Fold>, gain: f32) {
+    let folded = fold.map(|fold| fold.apply(chunk));
     let src = folded.as_deref().unwrap_or(chunk);
     block.resize_with(src.len(), Vec::new);
     for (d, c) in block.iter_mut().zip(src) {
@@ -2146,8 +2166,9 @@ pub struct Stems {
     pub missing_audio: Vec<MissingAudio>,
 }
 
-/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
-pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Stems> {
+/// [`bounce_stems`] in the main format, or folded down.
+pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold: impl Into<FoldTo>) -> Result<Stems> {
+    let fold: FoldTo = fold.into();
     let s = e.session();
     if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
         return Err(EngineError::BadParams("file.bounce_stems".into(), "bounces are limited to 4 hours".into()));
@@ -2208,7 +2229,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         // destination does not require the stronger checks needed to replace existing media.
         let replace = writable_entry_found(&path);
         preflight_bounce_destination(e, &path, replace)?;
-        let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).with_stem().run()?;
+        let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold)?.with_replace(replace).with_stem().run()?;
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         for mut f in done.failed_plugins {
             // An aux is in every stem that feeds it.

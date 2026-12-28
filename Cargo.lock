@@ -7006,7 +7006,6 @@ dependencies = [
  "soundcraft-vst3-host",
  "sys-locale",
  "tempfile",
- "toml",
  "unicode-segmentation",
  "web-time",
  "zbus",
