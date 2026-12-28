@@ -10,7 +10,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use soundcraft_mix::RecordedOverview;
 use soundcraft_model::TrackId;
@@ -455,13 +455,31 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
             && let Some(overview) = t.overview
         {
             unplaced.0.push(t.path.clone());
-            overview.keep(&t.path, t.rate);
+            keep(overview, &t.path, t.rate, t.left);
         }
         problem = problem.or(t.error);
     }
     // Handed over: the caller places them, or lets go of them ([`Recorder::finish`]).
     unplaced.0.clear();
     (done, problem)
+}
+
+/// A file's size and last change.
+type Stamp = (u64, SystemTime);
+
+fn stamp(metadata: std::io::Result<std::fs::Metadata>) -> Option<Stamp> {
+    let m = metadata.ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Keeps `overview` for the take file at `path`, now closed, unless the file isn't as the writer
+/// left it (`left`): the file is then read when it is placed.
+fn keep(overview: RecordedOverview, path: &Path, rate: u32, left: Option<Stamp>) {
+    overview.keep(path, rate);
+    // Looked at after `keep`, which notes what the file holds now to know it again when placed.
+    if left.is_none() || stamp(std::fs::metadata(path)) != left {
+        soundcraft_mix::forget_recorded(&[path.to_path_buf()]);
+    }
 }
 
 /// The files of a take writer whose overviews are kept ([`RecordedOverview::keep`]) and not handed
@@ -497,9 +515,11 @@ struct TakeWriter {
     files: TakeFiles,
     error: Option<String>,
     live: Arc<Mutex<LiveTake>>,
-    /// The waveform overview of `path`, while it can be built. Those of the files in `full` are
-    /// kept as each is closed.
+    /// The waveform overview of `path`, while it can be built and nothing else has written to the
+    /// file. Those of the files in `full` are kept as each is closed.
     overview: Option<RecordedOverview>,
+    /// The size and last change of `path` as the writer's last write left it.
+    left: Option<Stamp>,
     /// The files in `full` whose overviews are kept.
     unplaced: Unplaced,
 }
@@ -517,6 +537,7 @@ impl TakeWriter {
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
         let overview = RecordedOverview::new(inputs.len());
+        let left = stamp(file.metadata());
         let mut take = TakeWriter {
             id,
             inputs,
@@ -531,6 +552,7 @@ impl TakeWriter {
             error: None,
             live,
             overview,
+            left,
             unplaced: Unplaced::default(),
         };
         take.write_header();
@@ -551,7 +573,7 @@ impl TakeWriter {
             let samples: Vec<f32> =
                 now.chunks_exact(channels).flat_map(|f| self.inputs.iter().map(move |&i| f.get(i).copied().unwrap_or(0.0))).collect();
             let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-            match self.file.write_all(&bytes) {
+            match self.write_file(|f| f.write_all(&bytes)) {
                 Ok(()) => {
                     self.overview = self.overview.take().and_then(|o| o.push(&samples));
                     self.summarize(now, channels);
@@ -576,11 +598,12 @@ impl TakeWriter {
                 // The full file is closed here, after its final header: the overview is bound to the
                 // file as it is now, so a change before Stop makes it be read again.
                 self.file = file;
+                let left = std::mem::replace(&mut self.left, stamp(self.file.metadata()));
                 let full = std::mem::replace(&mut self.path, next);
                 let overview = std::mem::replace(&mut self.overview, RecordedOverview::new(self.inputs.len()));
                 if let Some(overview) = overview {
                     self.unplaced.0.push(full.clone());
-                    overview.keep(&full, self.rate);
+                    keep(overview, &full, self.rate, left);
                 }
                 self.full.push(full);
                 self.before += std::mem::take(&mut self.frames);
@@ -613,10 +636,31 @@ impl TakeWriter {
             Ok(h) => h,
             Err(e) => return self.fail(e),
         };
-        let f = &mut self.file;
-        if let Err(e) = f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(&header)).and_then(|()| f.seek(SeekFrom::End(0))) {
+        let written = self.write_file(|f| {
+            f.seek(SeekFrom::Start(0))?;
+            f.write_all(&header)?;
+            f.seek(SeekFrom::End(0))?;
+            // Set by hand, Windows settles the last change now rather than as the file is closed,
+            // and later writes leave it until the next header. If it can't be set and then moves,
+            // the file is only read again when it is placed.
+            let _ = f.set_modified(SystemTime::now());
+            Ok(())
+        });
+        if let Err(e) = written {
             self.fail(e);
         }
+    }
+
+    /// Writes to the file with `write`. The overview is summed up from the samples the writer
+    /// wrote, so it is given up once the file isn't as the last write left it: another program
+    /// wrote to it, which this write's own change of the file would hide.
+    fn write_file(&mut self, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<()> {
+        if self.overview.is_some() && stamp(self.file.metadata()) != self.left {
+            self.overview = None;
+        }
+        let written = write(&mut self.file);
+        self.left = stamp(self.file.metadata());
+        written
     }
 
     fn fail(&mut self, e: impl std::fmt::Display) {
@@ -895,6 +939,37 @@ mod tests {
         assert_eq!((done.len(), problem), (2, None));
         assert!(waveform(&done[0].1).1, "the file changed before Stop is read");
         assert!(!waveform(&done[1].1).1, "the one after it is not");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program that overwrites samples of a file the writer still writes to, keeping its
+    /// length, is not hidden by the writer's next write: the file is read when it is placed.
+    #[test]
+    fn a_file_overwritten_while_it_records_is_read() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-overwritten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let overwrite = |path: &Path| {
+            let mut file = File::options().write(true).open(path).unwrap();
+            let old = file.metadata().unwrap().modified().unwrap();
+            file.seek(SeekFrom::End(-4)).unwrap();
+            file.write_all(&9.0f32.to_le_bytes()).unwrap();
+            // A second later whatever the file system's clock resolves.
+            file.set_modified(old + Duration::from_secs(1)).unwrap();
+        };
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        // The first file is written to again after the change, the second only gets its last header.
+        take.write(&input[..1_000], 1);
+        overwrite(&take.path);
+        take.write(&input[1_000..], 1);
+        overwrite(&take.path);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let (done, problem) = write_takes(&shared, vec![take], 1);
+        assert_eq!((done.len(), problem), (2, None));
+        for (_, path) in &done {
+            assert!(waveform(path).1, "{} was changed, so it is read", path.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
