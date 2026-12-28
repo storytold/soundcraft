@@ -4132,6 +4132,32 @@ fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_le
     }
 }
 
+/// Issue 871: a track named in the command, but outside the edit selection, lost only the points
+/// inside the selection. The one left at its end then set the level of the whole track.
+#[test]
+fn automation_clear_applies_the_edit_selection_only_to_its_own_tracks() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Tone"})).unwrap();
+    e.execute("track.new", &json!({"kind": "master"})).unwrap();
+    e.execute("edit.select", &json!({"tracks": ["Tone"], "start": 0, "end": 96_000})).unwrap();
+    let set = |e: &mut Engine| {
+        for track in ["Tone", "Master 1"] {
+            for (at, value) in [(0, -80.0), (24_000, 0.0), (72_000, 0.0), (96_000, -80.0)] {
+                e.execute("automation.set_point", &json!({"track": track, "param": "volume", "at": at, "value": value})).unwrap();
+            }
+        }
+    };
+    let mut clear = |params: serde_json::Value| {
+        set(&mut e);
+        e.execute("automation.clear", &params).unwrap()["removed"].as_u64().unwrap()
+    };
+    assert_eq!(clear(json!({"track": "Master 1"})), 4, "the selection isn't on the master");
+    assert_eq!(clear(json!({"track": "Tone"})), 3, "the selection is on this track, and ends before its last point");
+    assert_eq!(clear(json!({"tracks": ["Tone", "Master 1"]})), 7);
+    assert_eq!(clear(json!({"track": "Master 1", "start": 0, "end": 48_000})), 2, "a range that is given holds on any track");
+    assert_eq!(clear(json!({"track": "Master 1", "end": 48_000})), 2);
+}
+
 /// Issue 1981: an inactive plugin keeps everything it holds, its bypass state too.
 #[test]
 fn insert_active_flips_or_sets_one_plugin_and_keeps_the_rest_of_it() {

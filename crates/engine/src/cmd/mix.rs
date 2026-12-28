@@ -288,7 +288,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Automation",
             [],
             None,
-            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, length?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). Without start, end or length, a track the edit selection is on is cleared within the selected time, if there is any; otherwise the whole lane is cleared.",
             has_selection,
             clear_lane
         ),
@@ -2543,7 +2543,9 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
     let parsed = if str_param(p, "param").is_some() { Some(parsed_lane(p, cmd)?) } else { None };
     let r = range_param(e, cmd, p)?;
-    let (a, b) = if r.is_empty() { (i64::MIN, i64::MAX) } else { (r.start, r.end) };
+    // The edit selection says nothing about a track it isn't on: that one is cleared whole.
+    let ranged = ["start", "end", "length"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+    let selected = e.session().edit.selected_tracks.clone();
     let lanes: Vec<(TrackId, Option<AutoParam>)> = match &parsed {
         Some(param) => {
             let mut out = Vec::with_capacity(tracks.len());
@@ -2563,6 +2565,7 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut n = 0;
     for (t, param) in &lanes {
+        let (a, b) = if r.is_empty() || !(ranged || selected.contains(t)) { (i64::MIN, i64::MAX) } else { (r.start, r.end) };
         if let Some(tr) = s.track_mut(*t) {
             for l in &mut tr.automation {
                 if param.as_ref().is_none_or(|x| x == &l.param) {
