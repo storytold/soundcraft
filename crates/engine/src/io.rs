@@ -1166,7 +1166,7 @@ impl Bounce {
     /// Keeps the timing of the session `a` was taken from, for one with some of its tracks left out. Call before the
     /// first step.
     fn with_alignment(mut self, a: soundcraft_mix::Alignment) -> Self {
-        self.alignment = a;
+        self.alignment = a.clone();
         self.render.set_alignment(a);
         self
     }
@@ -1280,7 +1280,7 @@ impl Bounce {
                     self.delivered_at = 0;
                     self.measuring = false;
                     self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
-                    self.render.set_alignment(self.alignment);
+                    self.render.set_alignment(self.alignment.clone());
                     if self.conversion.is_some() {
                         self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
                             self.block.len(),
@@ -2268,7 +2268,7 @@ impl StemBounce {
             self.started += 1;
             let solo = stem_session(&self.session, *id, self.range);
             if *muted {
-                let alignment = *self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range));
+                let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
                 if !plays_sound(&solo, self.range, alignment, name, &mut self.out)? {
                     continue;
                 }
@@ -2283,7 +2283,7 @@ impl StemBounce {
         // The plugins of the tracks a stem leaves out are not made for it, but the ones it plays keep their timing: an
         // aux's chorus or an automated knob would otherwise land elsewhere than in the mix, and the stems not add up to
         // it. Measuring that makes every plugin of the session, so it waits until there is a file to write.
-        let alignment = *self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range));
+        let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
         let job = Bounce::new(Arc::new(solo), &path, self.range, &self.opts, None, false, self.fold_stereo)?;
         Ok(Some(job.with_alignment(alignment).with_replace(replace)))
     }

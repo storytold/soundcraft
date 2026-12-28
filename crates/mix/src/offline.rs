@@ -55,11 +55,14 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
     }
 }
 
-/// How long delay compensation makes the tracks of a session wait for the slowest one, and for the slowest aux.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Measured delay-compensation timing of a session before some of its plugins are omitted for a stem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Alignment {
     pub(crate) tracks: usize,
     pub(crate) auxes: usize,
+    // The independent-path solver needs omitted strip latencies and solved join clocks.
+    // Shared by the stems and by the measurement and render passes; never made on the audio thread.
+    pub(crate) path: Option<std::sync::Arc<super::path_pdc::PathTiming>>,
 }
 
 impl Alignment {
@@ -67,7 +70,24 @@ impl Alignment {
     pub fn of(s: &Session, range: Range) -> Self {
         let mut render = RangeRender::new(s, None, range, 1024);
         render.next_block(s);
-        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency }
+        let path = render.eng.path_pdc.as_ref().filter(|_| render.eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
+        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency, path }
+    }
+
+    /// A stem keeps soloed-out strips in its graph, with their plugins and sends removed. Their
+    /// (silent) routes still contribute the measured latency so the waits on audible joins stay
+    /// the same. The active strips always report their own actual measured latency.
+    pub(crate) fn path_latency(&self, t: &soundcraft_model::Track, soloed_out: bool, measured: usize) -> usize {
+        if let Some(path) = &self.path
+            && soloed_out
+            && t.instrument.is_none()
+            && t.mixer.inserts.iter().all(Option::is_none)
+            && t.mixer.sends.iter().all(Option::is_none)
+        {
+            measured.max(path.tracks.get(&t.id).copied().unwrap_or(0))
+        } else {
+            measured
+        }
     }
 }
 
