@@ -8642,6 +8642,35 @@ fn a_replaced_sample_goes_back_with_the_parts() {
     }
 }
 
+/// An aux that is made inactive takes its plugins out of the mix, so the mix no longer waits for them: it is heard as
+/// in a session that was opened with the aux inactive. Made active again, it is waited for again.
+#[test]
+fn an_aux_made_inactive_no_longer_delays_the_mix() {
+    let (mut s, _) = session_with_dc(0.5, 9_600);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mut late = Insert::new("compressor");
+    late.params.insert("lookahead".into(), 5.0);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(late);
+    // What the mix reports, and where its first sound is.
+    let heard = |mixer: &mut MixEngine, s: &Session| {
+        let mut out = vec![vec![0.0; 64]; 2];
+        let mut left = Vec::new();
+        for block in 0..40 {
+            mixer.render(s, block * 64, 64, &mut out);
+            left.extend_from_slice(&out[0]);
+        }
+        (mixer.latency, left.iter().position(|x| x.abs() > 0.01))
+    };
+    let mut mixer = MixEngine::new(48_000.0, 64);
+    let active = heard(&mut mixer, &s);
+    s.track_mut(aux).unwrap().inactive = true;
+    let opened = heard(&mut MixEngine::new(48_000.0, 64), &s);
+    assert!(active.0 > opened.0, "the plugin is waited for while its aux plays: {active:?}, {opened:?}");
+    assert_eq!(heard(&mut mixer, &s), opened);
+    s.track_mut(aux).unwrap().inactive = false;
+    assert_eq!(heard(&mut mixer, &s).0, active.0);
+}
+
 #[test]
 fn direct_monitoring_drops_the_previous_clips_delayed_output() {
     let (mut s, track) = session_with_dc(0.5, 512);
