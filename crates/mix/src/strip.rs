@@ -26,6 +26,8 @@ pub(crate) struct PluginSlot {
     applied: Vec<f32>,
     /// The parameter name of each `applied` entry.
     applied_keys: Vec<String>,
+    /// Whether each `applied` entry was only restored (a plugin may have skipped it), not chosen.
+    applied_restored: Vec<bool>,
     /// The stored params have been given to the plugin once (see `apply_values`).
     started: bool,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
@@ -206,6 +208,7 @@ impl SlotCtx<'_> {
             plugin,
             applied: Vec::new(),
             applied_keys: Vec::new(),
+            applied_restored: Vec::new(),
             started: false,
             lanes: Vec::new(),
             failed: false,
@@ -537,15 +540,20 @@ fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value
         // Keep what was sent for the keys that stay; a new key has sent nothing yet.
         let old_keys = std::mem::take(&mut slot.applied_keys);
         let old = std::mem::take(&mut slot.applied);
+        let old_restored = std::mem::take(&mut slot.applied_restored);
         slot.applied_keys = ins.params.keys().cloned().collect();
-        slot.applied =
-            slot.applied_keys.iter().map(|k| old_keys.binary_search(k).ok().and_then(|j| old.get(j).copied()).unwrap_or(f32::NAN)).collect();
+        let at = |k: &String| old_keys.binary_search(k).ok();
+        slot.applied = slot.applied_keys.iter().map(|k| at(k).and_then(|j| old.get(j).copied()).unwrap_or(f32::NAN)).collect();
+        slot.applied_restored = slot.applied_keys.iter().map(|k| at(k).and_then(|j| old_restored.get(j).copied()).unwrap_or(false)).collect();
     }
     let restoring = !std::mem::replace(&mut slot.started, true);
-    for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
+    for (((k, v), last), restored) in ins.params.iter().zip(slot.applied.iter_mut()).zip(slot.applied_restored.iter_mut()) {
         let (val, chosen) = value(k, *v);
-        if val.to_bits() != last.to_bits() {
-            if restoring && !chosen {
+        // A restored value the plugin may have skipped is not known to be in effect: a choice of
+        // the same number (an automation lane taking over) still has to be sent.
+        if val.to_bits() != last.to_bits() || (chosen && *restored) {
+            *restored = restoring && !chosen;
+            if *restored {
                 slot.plugin.restore_param(k, val);
             } else {
                 slot.plugin.set_param(k, val);
@@ -603,6 +611,7 @@ mod apply_params_tests {
                 plugin,
                 applied: Vec::new(),
                 applied_keys: Vec::new(),
+                applied_restored: Vec::new(),
                 started: false,
                 lanes: Vec::new(),
                 failed: false,
@@ -673,6 +682,25 @@ mod apply_params_tests {
         let got = sets.lock().unwrap().clone();
         assert!(got.contains(&("b".to_string(), 0.0)), "{got:?}");
         assert!(got.contains(&("restore c".to_string(), 0.0)), "{got:?}");
+    }
+
+    #[test]
+    fn a_lane_taking_over_a_restored_value_sends_it_even_when_the_number_is_the_same() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("a".into(), 0.0);
+        ins.params.insert("b".into(), 0.0);
+        let (mut slot, sets) = recorder();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        // A lane for `a` starts reading, at the number that was restored.
+        tr.automation = vec![lane(0, "a", Some(0.0))];
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        let want: Vec<(String, f32)> = [("restore a", 0.0), ("restore b", 0.0), ("a", 0.0)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        assert_eq!(got, want, "sent once, and not again while it stays the same");
     }
 
     #[test]
