@@ -167,7 +167,7 @@ fn response(path: PathBuf, place: Vec<String>) -> Response {
 
 /// The part of a true-stereo response that a file's name ends with (`.L.R`, `_LR`, `-L-R`), and the
 /// name before it.
-fn stereo_part(stem: &str) -> Option<(&str, [char; 2])> {
+pub(super) fn stereo_part(stem: &str) -> Option<(&str, [char; 2])> {
     let between = |c: char| matches!(c, '.' | '_' | '-' | ' ');
     let side = |c: char| Some(c.to_ascii_uppercase()).filter(|c| matches!(c, 'L' | 'R'));
     let mut ends = stem.char_indices().rev();

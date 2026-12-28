@@ -8,10 +8,13 @@ use crate::SoundApp;
 use crate::localization::{error_text, text};
 use crate::theme::{Tokens, bold};
 use egui::Ui;
+use serde_json::Value;
 use serde_json::json;
-use soundcraft_engine::cmd::captures::{Capture, Details, MAX_TYPE_CHARS, TYPES, captures, details};
+use soundcraft_engine::cmd::captures::{Capture, Details, Library as Found, MAX_TYPE_CHARS, TYPES, add_file, details, library};
+use soundcraft_engine::file_access::{self, AutomationRoots};
 use soundcraft_model::TrackId;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -21,7 +24,8 @@ const MOST_SHOWN: usize = 200;
 /// The height of the list. A window too low for it grows.
 const LIST_HEIGHT: f32 = 200.0;
 
-type Read = Result<Arc<Vec<Capture>>, String>;
+type Read = Result<Arc<Found>, String>;
+type Roots = Option<Arc<AutomationRoots>>;
 
 /// A folder as it was last read, and the read that is under way.
 #[derive(Default)]
@@ -37,13 +41,33 @@ pub(crate) struct Captures {
     search: HashMap<(TrackId, usize), String>,
     own_type: String,
     whole_pack: bool,
-    /// The file last loaded into a slot from its list: packs hold files with the same name.
-    loaded: HashMap<(TrackId, usize), PathBuf>,
+    /// The file each amp came from, by [`fingerprint`]: packs hold files with the same name, and Undo and linked
+    /// tracks bring an amp to a slot without its file.
+    loaded: HashMap<u64, PathBuf>,
+    /// The folders of the agent who used a window last; none for a person. What is known was read within them.
+    reader: Roots,
+    /// The pack or file that is being added.
+    adding: Option<Arc<OnceLock<Result<Value, String>>>>,
     /// What is fixed in the captures that were shown, once it is read; none for a file that can't be.
     details: HashMap<PathBuf, Arc<OnceLock<Option<Details>>>>,
 }
 
 impl Captures {
+    /// Notes who uses the windows now: an agent whose input is being applied, or a person who presses or types. What
+    /// was read for the one before is dropped, since the other may not be allowed to read it.
+    fn follow(&mut self, ctx: &egui::Context) {
+        use egui::Event as E;
+        // A script of the person's own reads for the person.
+        let agent = file_access::current().filter(|roots| !roots.is_local());
+        let acts = |e: &E| matches!(e, E::PointerButton { pressed: true, .. } | E::MouseWheel { .. } | E::Key { pressed: true, .. } | E::Text(_));
+        let same = self.reader.as_ref().map(Arc::as_ptr) == agent.as_ref().map(Arc::as_ptr);
+        if !same && (agent.is_some() || ctx.input(|i| i.events.iter().any(acts))) {
+            self.reader = agent;
+            self.folders.clear();
+            self.details.clear();
+        }
+    }
+
     /// What is in `folder`, or none while it is read for the first time.
     fn library(&mut self, ctx: &egui::Context, folder: &str) -> Option<Read> {
         let library = self.folders.entry(folder.to_string()).or_default();
@@ -52,7 +76,7 @@ impl Captures {
             library.reading = None;
         }
         if library.read.is_none() && library.reading.is_none() {
-            library.start(ctx, folder);
+            library.start(ctx, folder, &self.reader);
         }
         library.read.clone()
     }
@@ -65,13 +89,10 @@ impl Captures {
         let slot = Arc::new(OnceLock::new());
         self.details.insert(path.to_path_buf(), Arc::clone(&slot));
         let (path, repaint) = (path.to_path_buf(), ctx.clone());
-        let work = move || {
+        in_background("capture-details", &self.reader, move || {
             let _ = slot.set(details(&path).ok());
             repaint.request_repaint();
-        };
-        if std::thread::Builder::new().name("capture-details".into()).spawn(work.clone()).is_err() {
-            work();
-        }
+        });
         None
     }
 
@@ -79,24 +100,40 @@ impl Captures {
     fn read_again(&mut self, ctx: &egui::Context) {
         self.details.clear();
         for (folder, library) in &mut self.folders {
-            library.start(ctx, folder);
+            library.start(ctx, folder, &self.reader);
         }
     }
 }
 
+/// Runs `work` on a thread of its own that may read and write what `roots` allow. Without a thread to spare it runs here.
+fn in_background(name: &str, roots: &Roots, work: impl FnOnce() + Clone + Send + 'static) {
+    let roots = roots.clone();
+    let work = move || file_access::confine(roots.as_ref(), work);
+    if std::thread::Builder::new().name(name.into()).spawn(work.clone()).is_err() {
+        work();
+    }
+}
+
+/// Tells the amps in inserts apart. Taken from places all over the file, since a window asks for it in every frame.
+fn fingerprint(state: &[u8]) -> u64 {
+    const PIECES: usize = 256;
+    let mut hasher = DefaultHasher::new();
+    state.len().hash(&mut hasher);
+    for piece in state.chunks((state.len() / PIECES).max(64)) {
+        hasher.write(piece.get(..64).unwrap_or(piece));
+    }
+    hasher.finish()
+}
+
 impl Library {
-    fn start(&mut self, ctx: &egui::Context, folder: &str) {
+    fn start(&mut self, ctx: &egui::Context, folder: &str, roots: &Roots) {
         let slot = Arc::new(OnceLock::new());
         self.reading = Some(Arc::clone(&slot));
         let (folder, repaint) = (PathBuf::from(folder), ctx.clone());
-        let work = move || {
-            let _ = slot.set(captures(&folder).map(Arc::new).map_err(|e| e.to_string()));
+        in_background("captures", roots, move || {
+            let _ = slot.set(library(&folder).map(Arc::new).map_err(|e| e.to_string()));
             repaint.request_repaint();
-        };
-        // Without a thread to spare it is read on this one.
-        if std::thread::Builder::new().name("captures".into()).spawn(work.clone()).is_err() {
-            work();
-        }
+        });
     }
 }
 
@@ -109,6 +146,7 @@ fn folder(app: &SoundApp, plugin: &str) -> String {
 /// The captures that `plugin` in `slot` can play. Without a folder chooser (the browser, which has no folders to read)
 /// it is there only once a folder is set.
 pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, plugin: &str) {
+    app.captures.follow(ui.ctx());
     let folder = folder(app, plugin);
     if app.services.pick_folder.is_none() && folder.is_empty() {
         return;
@@ -116,9 +154,10 @@ pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
     ui.push_id(("captures", tid.0, slot), |ui| {
         folder_row(app, ui, plugin, &folder);
         let Some(all) = read(app, ui, &folder) else { return };
+        let all = &all.captures;
         let words = search_words(app, (tid, slot));
         let shown: Vec<&Capture> = all.iter().filter(|c| c.plugin == plugin && c.matches(&words)).collect();
-        let playing = playing(app, tid, slot, &all);
+        let playing = playing(app, tid, slot, all);
         let mut chosen = None;
         ui.horizontal(|ui| {
             chosen = browse_buttons(ui, &shown, playing);
@@ -136,7 +175,7 @@ pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
 
 /// What is in `folder`. Without a folder, while it is read for the first time and when it can't be, there is none, and
 /// the window says so.
-fn read(app: &mut SoundApp, ui: &mut Ui, folder: &str) -> Option<Arc<Vec<Capture>>> {
+fn read(app: &mut SoundApp, ui: &mut Ui, folder: &str) -> Option<Arc<Found>> {
     if folder.is_empty() {
         return None;
     }
@@ -145,7 +184,14 @@ fn read(app: &mut SoundApp, ui: &mut Ui, folder: &str) -> Option<Arc<Vec<Capture
             ui.label(text("Reading the folder…"));
             None
         }
-        Some(Ok(all)) => Some(all),
+        Some(Ok(all)) => {
+            if !all.skipped.is_empty() {
+                let why: Vec<_> = all.skipped.iter().map(|(_, why)| error_text(why)).collect();
+                let line = crate::localized_format!("Folders that can't be read: {n}", n = all.skipped.len());
+                ui.label(egui::RichText::new(line).color(ui.visuals().warn_fg_color)).on_hover_text(why.join("\n"));
+            }
+            Some(all)
+        }
         Some(Err(why)) => {
             ui.label(egui::RichText::new(error_text(&why)).color(ui.visuals().warn_fg_color));
             None
@@ -175,7 +221,10 @@ fn folder_row(app: &mut SoundApp, ui: &mut Ui, plugin: &str, folder: &str) {
             return;
         }
         if let Some(pick) = &app.services.pick_open
-            && ui.button(text("Add Captures…")).on_hover_text(text("Puts a downloaded .zip pack or a single file into the folder")).clicked()
+            && ui
+                .add_enabled(app.captures.adding.is_none(), egui::Button::new(text("Add Captures…")))
+                .on_hover_text(text("Puts a downloaded .zip pack or a single file into the folder"))
+                .clicked()
             && let Some(path) = pick("mix.capture_add", &["zip", "nam", "wav", "aif", "aiff", "flac"])
         {
             add(app, ui.ctx(), folder, &path);
@@ -197,12 +246,20 @@ fn playing<'a>(app: &SoundApp, tid: TrackId, slot: usize, all: &'a [Capture]) ->
     let of = all.iter().filter(|c| c.plugin == insert.plugin);
     if insert.plugin == REVERB {
         let source = session.source(insert.sample?)?;
-        return of.clone().find(|c| c.path == Path::new(&source.path)).or_else(|| of.clone().find(|c| c.name == source.name));
+        let file = Path::new(&source.path);
+        // Once a save has given it a file of the session's own, only the name is left. Until then a file elsewhere
+        // with the same name is another response.
+        return of.clone().find(|c| c.path == file).or_else(|| only(of.filter(|c| !file.is_absolute() && c.name == source.name)));
     }
-    insert.state.as_ref()?;
-    let named = of.filter(|c| c.name == insert.preset);
-    let last = app.captures.loaded.get(&(tid, slot));
-    named.clone().find(|c| last == Some(&c.path)).or_else(|| named.clone().next())
+    match app.captures.loaded.get(&fingerprint(insert.state.as_ref()?.as_ref())) {
+        Some(file) => of.clone().find(|c| c.path == *file),
+        None => only(of.filter(|c| c.name == insert.preset)),
+    }
+}
+
+/// The one there is: of two with the same name, nothing tells which it is.
+fn only<'a>(mut found: impl Iterator<Item = &'a Capture>) -> Option<&'a Capture> {
+    found.next().filter(|_| found.next().is_none())
 }
 
 /// Previous and Next, from the one that plays: the capture to go to.
@@ -344,13 +401,18 @@ fn type_row(app: &mut SoundApp, ui: &mut Ui, folder: &str, playing: &Capture) {
 
 fn load(app: &mut SoundApp, at: (TrackId, usize), c: &Capture) {
     let path = c.path.to_string_lossy();
-    let done = if c.plugin == REVERB {
-        app.run("mix.impulse_load", json!({"track": at.0.0, "slot": at.1, "path": path})).is_ok()
+    if c.plugin == REVERB {
+        let _ = app.run("mix.impulse_load", json!({"track": at.0.0, "slot": at.1, "path": path}));
     } else {
-        super::plugins::load_preset_file(app, at.0, at.1, &path)
-    };
-    if done {
-        app.captures.loaded.insert(at, c.path.clone());
+        super::plugins::load_preset_file(app, at.0, at.1, &path);
+    }
+}
+
+/// Remembers that the amp in `slot` came from `file`, however it was loaded.
+pub(super) fn note_loaded(app: &mut SoundApp, (tid, slot): (TrackId, usize), file: &str) {
+    let state = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.as_ref()?.state.as_ref());
+    if let Some(amp) = state.map(|state| fingerprint(state.as_ref())) {
+        app.captures.loaded.insert(amp, file.into());
     }
 }
 
@@ -358,14 +420,36 @@ fn is_zip(path: &Path) -> bool {
     path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip"))
 }
 
-/// Puts the pack or file at `path` into `folder` and says how that went.
+/// Puts the pack or file at `path` into `folder`, on a thread of its own: a large pack takes a while. [`added`] says how
+/// it went.
 fn add(app: &mut SoundApp, ctx: &egui::Context, folder: &str, path: &Path) {
     let path = match crate::dialogs::unicode(path) {
         Ok(path) => path,
         Err(e) => return app.ui.say(error_text(&e.to_string())),
     };
-    let Ok(done) = app.run("mix.capture_add", json!({"folder": folder, "path": path})) else { return };
+    if app.captures.adding.is_some() {
+        return app.ui.say(text("Other captures are still being added: try again when that is done").to_string());
+    }
+    let slot = Arc::new(OnceLock::new());
+    app.captures.adding = Some(Arc::clone(&slot));
+    let (folder, path, repaint) = (PathBuf::from(folder), PathBuf::from(path), ctx.clone());
+    in_background("capture-add", &file_access::current(), move || {
+        let _ = slot.set(add_file(&folder, &path).map_err(|e| e.to_string()));
+        repaint.request_repaint();
+    });
+    app.ui.say(text("Adding captures…").to_string());
+}
+
+/// Says how adding went, once it is done, and reads the folders again. Called in every frame, as the window it began in
+/// may be closed by then.
+pub(crate) fn added(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(done) = app.captures.adding.as_ref().and_then(|slot| slot.get().cloned()) else { return };
+    app.captures.adding = None;
     app.captures.read_again(ctx);
+    let done = match done {
+        Ok(done) => done,
+        Err(why) => return app.ui.say(error_text(&why)),
+    };
     let count = |of: &str| done[of].as_array().map_or(0, Vec::len);
     app.ui.say(match count("skipped") {
         0 => crate::localized_format!("Added captures: {n}", n = count("added")),

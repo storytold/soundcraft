@@ -638,6 +638,7 @@ impl SoundApp {
         self.sample_drop_targets.clear();
         self.file_drops.begin_frame();
         self.impulse_drop_targets.clear();
+        crate::panels::captures::added(self, &ctx);
         self.sample_drop_fronts.clear();
         self.impulse_drop_fronts.clear();
         if !self.native_menu_bar {

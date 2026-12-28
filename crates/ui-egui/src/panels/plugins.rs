@@ -855,6 +855,7 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
 pub(super) fn load_preset_file(app: &mut SoundApp, tid: soundcraft_model::TrackId, slot: usize, path: &str) -> bool {
     let loaded = app.run("mix.load_plugin_preset", json!({"track": tid.0, "slot": slot, "path": path}));
     if let Ok(loaded) = &loaded {
+        super::captures::note_loaded(app, (tid, slot), path);
         let name = loaded["preset"].as_str().unwrap_or_default();
         app.ui.status = match loaded["linked"].as_array().map_or(0, Vec::len) {
             0 => crate::localized_format!("Loaded preset {name}", name = name),
