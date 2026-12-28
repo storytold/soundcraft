@@ -84,6 +84,7 @@ mod midi_output_fallback;
 mod midi_panel;
 mod midi_quantize;
 mod midi_reference;
+mod midi_roll_focus;
 mod midi_tools;
 mod midi_track_offsets;
 mod midi_view_switch;

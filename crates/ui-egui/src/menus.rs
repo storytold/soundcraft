@@ -225,6 +225,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "event.add_key_change",
     "setup.current_timecode",
     "setup.current_feet_frames",
     "setup.video_sync_offset",
@@ -694,6 +695,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     match id {
         Some("window.plugins") => app.ui.show_plugins,
         Some("window.plugin_browser") => app.ui.show_plugin_browser,
+        Some("clip.gain_bypass") => soundcraft_engine::cmd::selected_gain_is_bypassed(&app.engine),
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,

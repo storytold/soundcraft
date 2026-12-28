@@ -393,6 +393,12 @@ pub(crate) struct AudioState {
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
     midi_started: bool,
+    /// Where the transport will start for a pass begun from stop whose start command was read
+    /// and whose Play was not: what is played until then goes there.
+    midi_waiting: Option<Samples>,
+    /// The same for a pass whose start command this callback read, also after its Play: should
+    /// the pass end in this callback too, its last read of the queue still needs it.
+    midi_started_at: Option<Samples>,
     /// Where the transport last started (Play), was moved to (Locate) or went round the loop to:
     /// the first position the player heard since. A recorded event heard before it (in the first
     /// output latency) goes there.
@@ -548,6 +554,8 @@ impl AudioState {
             midi_stopped: None,
             midi_stopped_loop: None,
             midi_started: false,
+            midi_waiting: None,
+            midi_started_at: None,
             heard_from: 0,
             #[cfg(test)]
             before_commands: None,
@@ -641,8 +649,13 @@ impl AudioState {
                         self.midi_reach = Samples::MIN;
                     }
                     self.midi_stopped = None;
+                    self.midi_waiting = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
+                        if feed.begin_pending() {
+                            self.midi_waiting = feed.pass_start();
+                            self.midi_started_at = self.midi_waiting;
+                        }
                         self.midi_started = self.playing && feed.begin_pending();
                         feed.pass_begun();
                     }
@@ -707,6 +720,7 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.midi_rounds = 0;
                     self.midi_stopped = None;
+                    self.midi_waiting = None;
                     self.playing = true;
                     self.drop_waiting();
                     self.mix.reset();
@@ -719,6 +733,7 @@ impl AudioState {
                     self.break_heard();
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
+                    self.midi_waiting = None;
                     self.playing = false;
                     self.end = None;
                     self.looped = None;
@@ -1013,8 +1028,9 @@ impl AudioState {
         // A flag for a loss that was already met at its mark in the queue is not a new loss.
         // Losses are followed whenever a pass runs or may begin while the queue is read (the
         // transport is running): whether one is written to the take is decided for each, like
-        // for an event, by when it happened (`TakeWriter::within`).
-        let record = pass.record || pass.playing;
+        // for an event, by when it happened (`TakeWriter::within`). A pass may also be begun from
+        // stop while the queue is read, so that is asked again below.
+        let record = pass.record || pass.playing || pass.start.is_some();
         // When each flagged port lost its input, by the place of its bit.
         let mut lost_time = [i64::MIN; 64];
         let flagged = input_lost;
@@ -1065,6 +1081,7 @@ impl AudioState {
             running: pass.running,
             playing: pass.playing,
             begun: pass.begun,
+            start: pass.start,
             until: pass.until,
             stopped: pass.stopped,
             rounds: pass.rounds,
@@ -1072,9 +1089,10 @@ impl AudioState {
             read_reach: (i64::from(pass.rounds.saturating_sub(u32::from(pass.wraps))), pass.reach),
         };
         // The lost ports whose mark is not in the take yet. Each goes in where its loss was.
-        let mut marks = if record { input_lost } else { 0 };
+        let mut marks = input_lost;
         let mut unplayed = 0u64;
         while let Some((stamp, e)) = feed.next() {
+            let record = record || take.waiting().is_some();
             let age = frames(stamp);
             let take_age = take_frames(stamp);
             if e.status == midi::RecordedMidi::LOST {
@@ -1147,7 +1165,7 @@ impl AudioState {
                 unplayed |= midi_port_bit(e.port);
             }
         }
-        if record {
+        if record || take.waiting().is_some() {
             // Nothing arrived after these losses: their marks close the callback's events.
             while let Some((bit, at)) = next_mark(&lost_time, marks, i64::MAX) {
                 take.lost(at, take_frames(at).min(callback), bit);
@@ -1564,6 +1582,8 @@ impl AudioState {
             running,
             playing: self.playing,
             begun,
+            // Read after `begun`: a pass seen as begun has its own start.
+            start: if begun { self.midi.as_ref().and_then(|f| f.pass_start()) } else { self.midi_waiting },
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
             pos: self.pos,
@@ -1612,10 +1632,18 @@ impl AudioState {
             // The rounds it still owes are those the first read of the queue left owed: a Play
             // or a new pass read with the end forgets them for what comes next, not for this, and
             // so for how far the take reached.
-            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
+            let pass = Pass {
+                begun: pass.begun || std::mem::take(&mut self.midi_started),
+                start: pass.start.or(self.midi_started_at),
+                wraps: owed,
+                reach,
+                ..pass
+            };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
-                feed.capture_done(ended, heard, pass.pos);
+                // A pass whose transport had not started got no further than its start: the
+                // playhead still stands where an earlier playback left it.
+                feed.capture_done(ended, heard, pass.start.unwrap_or(pass.pos), pass.start.is_some());
             }
             // The pass is over: rounds it rendered but nobody heard are not in its take.
             self.midi_wraps = 0;
@@ -1624,6 +1652,11 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
+        // A pass read together with its Stop has not started: that still holds when its end is read
+        // by a later callback.
+        if self.playing || !self.recording {
+            self.midi_started_at = None;
+        }
         self.finish_publication_sync();
         let next = self.next_heard(speed);
         // A command may have installed a session at another sample rate: the audio is rendered
@@ -1846,6 +1879,9 @@ struct Pass {
     /// A pass was begun for the running transport when the callback started, or by one of its
     /// commands.
     begun: bool,
+    /// Where the transport will start for a pass begun from stop, while it has not started: when
+    /// the callback started, or for a pass that one of its commands began.
+    start: Option<Samples>,
     /// Entries stamped later than this are from after the transport stopped by itself.
     until: i64,
     /// The transport has stopped: the playhead stands where the pass ends.
@@ -1900,6 +1936,9 @@ struct TakeWriter<'a> {
     playing: bool,
     /// A pass was begun for the running transport, as far as the callback saw.
     begun: bool,
+    /// A pass was begun from stop and the transport has not started for it yet, as far as the
+    /// callback saw: where it will start.
+    start: Option<Samples>,
     /// Entries stamped later than this are not part of it either (the transport stopped then).
     until: i64,
     /// The playhead stands where the pass ends.
@@ -1914,12 +1953,21 @@ struct TakeWriter<'a> {
 }
 
 impl TakeWriter<'_> {
+    /// Where the transport will start for a pass begun from stop, while it has not started yet.
+    /// Asked for every entry, as the pass may be begun while the queue is being read.
+    fn waiting(&self) -> Option<Samples> {
+        self.start.or_else(|| if self.feed.begin_pending() { self.feed.pass_start() } else { None })
+    }
+
     /// Whether an entry stamped `stamp` is part of the take: not from before the pass began, nor
     /// from after it was ended. The end is asked for every entry: a Stop may come while the
     /// queue is being read.
     fn within(&self, stamp: i64) -> bool {
         // Whether a pass was begun first, then when: the time is stored before the pass counts
         // as begun, so a pass seen as begun here has its own start time.
+        if self.waiting().is_some() {
+            return stamp >= self.feed.record_from() && stamp <= self.feed.record_until();
+        }
         self.writing() && stamp >= self.feed.record_from() && stamp <= self.until.min(self.feed.record_until())
     }
 
@@ -2033,7 +2081,13 @@ impl TakeWriter<'_> {
     /// would place them all that much early, before what the callback ahead of it placed last.
     /// An entry is never placed before the one written ahead of it, in the same round of the
     /// pass, so the take keeps the order things were played in.
+    ///
+    /// What is played after Record and before the audio thread has started the transport goes to
+    /// where it will start.
     fn at(&mut self, age: i64) -> Samples {
+        if let Some(start) = self.waiting() {
+            return start;
+        }
         let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
         let Some(l) = self.looped else {
             let at = at.max(self.floor).max(self.reach);
@@ -2082,6 +2136,9 @@ impl TakeWriter<'_> {
     /// read, when the output latency was shorter (it grows when the transport speed goes back
     /// up from half speed), may be later than the heard playhead now.
     fn heard(&self) -> Samples {
+        if let Some(start) = self.waiting() {
+            return start;
+        }
         let at = self.pos.saturating_sub(self.lag);
         let heard = match self.looped.map(|l| (l, self.rounds_back(at, l))) {
             Some((l, back)) if back > 0 => at.saturating_add(i64::from(back).saturating_mul(l.len().max(1))).max(l.start),
@@ -2102,6 +2159,10 @@ impl TakeWriter<'_> {
     /// written in. Returns the rounds still owed: the render went round, the player has not
     /// heard it yet, and what arrives meanwhile still belongs to the round before.
     fn flush(&mut self) -> u8 {
+        // Rounds from before a pass whose transport has not started are not its own.
+        if self.waiting().is_some() {
+            return 0;
+        }
         let owed = self.looped.map_or(0, |l| self.rounds_back(self.pos.saturating_sub(self.lag), l));
         if self.wraps > owed {
             self.reach = Samples::MIN;

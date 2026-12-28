@@ -317,6 +317,9 @@ pub struct MidiFeed {
     pass_end: AtomicI64,
     /// When the last record pass was begun ([`Self::begin_pass`]); `i64::MIN` before the first.
     pass_begin: AtomicI64,
+    /// Where the transport starts for the last pass begun, when it was begun from stop
+    /// ([`Self::begin_pass_from`]); `i64::MIN` for one begun while the transport was running.
+    pass_start: AtomicI64,
     /// A pass was begun whose start command the audio thread has not read yet.
     begin_pending: AtomicBool,
     /// Where the player was hearing as a record pass was begun ([`Self::heard_at_begin`]), and
@@ -332,6 +335,8 @@ pub struct MidiFeed {
     stop_at: AtomicI64,
     /// Where the render position stood then: how far the transport had got.
     stop_rendered: AtomicI64,
+    /// The transport had not started for that pass.
+    stop_unstarted: AtomicBool,
     stop_pass: AtomicU64,
     /// SysEx placeholders the audio thread could not write down (the queue to the UI was full),
     /// until the UI asks ([`Self::take_sysex_dropped`]).
@@ -369,12 +374,14 @@ impl Default for MidiFeed {
             passes: AtomicU64::new(0),
             pass_end: AtomicI64::new(i64::MAX),
             pass_begin: AtomicI64::new(i64::MIN),
+            pass_start: AtomicI64::new(i64::MIN),
             begin_pending: AtomicBool::new(false),
             heard_at_begin: AtomicI64::new(0),
             heard_begin_of: AtomicI64::new(i64::MIN),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
             stop_rendered: AtomicI64::new(0),
+            stop_unstarted: AtomicBool::new(false),
             stop_pass: AtomicU64::new(0),
             sysex_unrecorded: AtomicU32::new(0),
             sysex: Mutex::new(SysexStore::default()),
@@ -824,6 +831,17 @@ impl MidiFeed {
     /// While the transport is already running, what arrives from here on belongs to the pass,
     /// also when the audio thread takes it in before it reads that command.
     pub fn begin_pass(&self) {
+        self.begin_pass_at(i64::MIN);
+    }
+
+    /// UI thread: like [`Self::begin_pass`], for a pass that starts the transport at `start`.
+    /// The audio thread may take a while to start it: what is played meanwhile belongs to the
+    /// pass and goes to its start.
+    pub fn begin_pass_from(&self, start: Samples) {
+        self.begin_pass_at(start);
+    }
+
+    fn begin_pass_at(&self, start: i64) {
         {
             // SysEx from here on is kept; what is left of an earlier pass goes.
             let mut st = self.sysex.lock().unwrap_or_else(PoisonError::into_inner);
@@ -832,9 +850,16 @@ impl MidiFeed {
             self.sysex_open.store(0, Ordering::Release);
             self.sysex_unrecorded.store(0, Ordering::Relaxed);
         }
-        // The time first: whoever sees the pass as begun also sees when.
+        // Place and time first: whoever sees the pass as begun also sees where and when.
+        self.pass_start.store(start, Ordering::Release);
         self.pass_begin.store(self.now(), Ordering::Release);
         self.begin_pending.store(true, Ordering::Release);
+    }
+
+    /// UI thread: the pass just begun does not start after all (its audio could not be made
+    /// ready), and the audio thread was not told of it.
+    pub fn cancel_pass(&self) {
+        self.begin_pending.store(false, Ordering::Release);
     }
 
     /// Audio thread: since when arriving events belong to the pass that was last begun. It
@@ -878,6 +903,12 @@ impl MidiFeed {
     #[doc(hidden)]
     pub fn set_heard_at_begin(&self, at: Samples) {
         self.set_heard_begin(self.pass_begin.load(Ordering::Acquire), at);
+    }
+
+    /// Audio thread: where the transport starts for the pass last begun; `None` when it was
+    /// running already.
+    pub(crate) fn pass_start(&self) -> Option<Samples> {
+        Some(self.pass_start.load(Ordering::Acquire)).filter(|at| *at != i64::MIN)
     }
 
     /// Audio thread: the command that starts the pass was read.
@@ -946,9 +977,11 @@ impl MidiFeed {
     /// pass that ran to the end of its range from one stopped just before (the heard position
     /// alone cannot: it is held at the first position heard, and lags by the output latency at the
     /// transport speed of the capture).
-    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples) {
+    /// `unstarted`: the transport had not started for the pass.
+    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples, unstarted: bool) {
         self.stop_at.store(at, Ordering::Release);
         self.stop_rendered.store(rendered, Ordering::Release);
+        self.stop_unstarted.store(unstarted, Ordering::Release);
         self.stop_pass.store(pass, Ordering::Release);
         // The last pass that was ended: its cutoff goes, before the UI can see the answer and
         // begin another pass.
@@ -973,6 +1006,13 @@ impl MidiFeed {
         (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_rendered.load(Ordering::Acquire))
     }
 
+    /// UI thread: whether the last pass, begun from stop ([`Self::begin_pass_from`]), was
+    /// confirmed as ended before the audio thread had started the transport for it.
+    pub fn stopped_before_it_ran(&self) -> bool {
+        let pass = self.passes.load(Ordering::Acquire);
+        self.stopped_rendered_at(pass).is_some() && self.stop_unstarted.load(Ordering::Acquire)
+    }
+
     /// Whether the audio thread has seen the end of `pass` ([`Self::end_pass`]) and has written
     /// down all that was played up to it: collect the take ([`Self::take_recorded`]) once this
     /// is true.
@@ -990,8 +1030,9 @@ impl MidiFeed {
     }
 
     /// The audio engine that owed the passes ended so far is gone (another one takes the feed):
-    /// nothing is owed any more.
+    /// nothing is owed any more, and a pass it never heard of does not begin in the next one.
     pub fn forgive_passes(&self) {
+        self.begin_pending.store(false, Ordering::Release);
         self.pass_end.store(i64::MAX, Ordering::Release);
         self.captures_done.fetch_max(self.passes.load(Ordering::Acquire), Ordering::AcqRel);
     }
