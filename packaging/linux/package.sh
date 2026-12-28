@@ -100,6 +100,9 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$SOUNDCRAFT_BUILD_DATE/g" \
   "$HERE/$APP_ID.metainfo.xml.in" >"$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
 mkdir -p "$STAGE/usr/share/icons"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/usr/share/icons/"
+# The compile-time embedded nightly icon lives in assets/app-icon/hicolor for include_bytes!;
+# exclude it from staged FHS icons so stable and nightly packages never collide on it.
+rm -f "$STAGE/usr/share/icons/hicolor/256x256/apps/$APP_ID-nightly.png"
 mkdir -p "$STAGE/usr/share/doc/soundcraft"
 copy_docs "$STAGE/usr/share/doc/soundcraft"
 # soundcraft-cli's man pages and shell completions, from its clap definition, written by the
@@ -172,11 +175,13 @@ if has deb || has rpm; then
   export NFPM_NAME="soundcraft"
   export NFPM_BIN="soundcraft"
   export NFPM_CLI="soundcraft-cli"
+  export NFPM_APP_ID="$APP_ID"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     NIGHTLY_DESK_ID="$APP_ID.nightly-v1"
     export NFPM_NAME="soundcraft-nightly"
     export NFPM_BIN="soundcraft-nightly"
     export NFPM_CLI="soundcraft-nightly-cli"
+    export NFPM_APP_ID="$NIGHTLY_DESK_ID"
     NFPM_STAGE="$WORK/nfpm-root"
     rm -rf "$NFPM_STAGE"
     cp -R "$STAGE" "$NFPM_STAGE"
@@ -253,8 +258,15 @@ WRAPPER
   [[ -d "$NFPM_STAGE/usr/lib" ]] || DROP_LIB_TREE='\|^  - src: \${STAGE}/usr/lib/|,+2d;'
   DROP_ZSH_LINK=
   [[ -f "$NFPM_STAGE/usr/share/zsh/site-functions/_$NFPM_CLI" ]] || DROP_ZSH_LINK='\|^  - src: /usr/share/zsh/site-functions/|,/packager: deb/d;'
+  # The man pages and completions are named one by one (nfpm.yaml), so their entries go too.
+  DROP_CLI_DOCS=
+  [[ -f "$NFPM_STAGE/usr/share/zsh/site-functions/_$NFPM_CLI" ]] || DROP_CLI_DOCS='/^  # cli-docs:begin/,/^  # cli-docs:end/d;'
+  # The nightly has no MIME package (it doesn't take over SoundCraft's file types).
+  DROP_MIME=
   # shellcheck disable=SC2016
-  sed "${DROP_LIB_TREE}${DROP_ZSH_LINK}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  [[ -f "$NFPM_STAGE/usr/share/mime/packages/$NFPM_APP_ID.xml" ]] || DROP_MIME='\|^  - src: \${STAGE}/usr/share/mime/packages/|,+1d;'
+  # shellcheck disable=SC2016
+  sed "${DROP_LIB_TREE}${DROP_ZSH_LINK}${DROP_CLI_DOCS}${DROP_MIME}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g;s|\${NFPM_APP_ID}|$NFPM_APP_ID|g;s|\${NFPM_NAME}|$NFPM_NAME|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done
@@ -312,7 +324,7 @@ APPRUN
     cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
-    ln -s usr/bin/soundcraft "$APPDIR/AppRun"
+    install -Dm755 "$HERE/stable-apprun.sh" "$APPDIR/AppRun"
     cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
     cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
     ln -s "$APP_ID.png" "$APPDIR/.DirIcon"

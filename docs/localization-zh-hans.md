@@ -2,9 +2,10 @@
 
 SoundCraft's interface can be shown in **简体中文**. The catalog is compiled into the binary
 (`crates/ui-egui/locales/zh-Hans/mod.rs`), so there is nothing to install and no locale files to
-find at run time. It covers **every string the UI looks up literally** — menu items and path
-segments, command labels, dialogs, window titles, tooltips, status-bar and accessibility text and
-the formatted messages — and every reference menu label in `crates/engine/catalog/menus.txt`.
+find at run time. It covers the strings the UI looks up literally — menu items
+and path segments, command labels, dialogs, window titles, tooltips, status-bar and accessibility
+text and the formatted messages — and the reference menu labels in `crates/engine/catalog/menus.txt`.
+A string added after the catalog's last update shows in English until it is translated.
 Engine diagnostics and machine-facing surfaces stay English (see
 [What is translated](#what-is-translated)).
 
@@ -107,8 +108,9 @@ characters.
 
 ## Validation
 
-- every localized source string has a zh-Hans entry (test lists what is missing);
-- placeholders match the English source, keys are unique, every menu label is covered;
+- placeholders match the English source and keys are unique;
+- source strings and menu labels with no zh-Hans entry are listed by the tests, not failed: they show
+  in English until a translation is added (a feature PR adds English only);
 - the bundled web face draws the whole catalog in every family and fits its budget;
 - with a system Han font installed, every family draws 轨道片段混音.
 

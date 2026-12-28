@@ -1,4 +1,4 @@
-//! Subtractive Synth: 16-voice polyphonic, two PolyBLEP oscillators, resonant state-variable
+//! Subtractive Synth: 16-voice polyphonic, two PolyBLEP oscillators (or white/pink noise), resonant state-variable
 //! low-pass (TPT form) with its own ADSR, amp ADSR, optional glide.
 
 use crate::osc::{Osc, Waveform};
@@ -7,6 +7,8 @@ use crate::util::{Smoother, frames_in, ms_to_samples, note_hz, sane_channels, sa
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 pub(crate) const MAX_EVENTS: usize = 512;
+/// Time constant for a retriggered voice's change of velocity.
+const VELOCITY_GLIDE_MS: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum EventKind {
@@ -64,9 +66,19 @@ impl EventQueue {
         }
     }
 
-    pub(crate) fn sorted(&mut self) -> &[Event] {
+    /// Moves the events of the next `frames` samples to `out`, in time order, and returns how many
+    /// there are. Later ones wait for the next call, counted from its start. An empty block takes
+    /// them all: they act at once.
+    pub(crate) fn take(&mut self, frames: usize, out: &mut [Event; MAX_EVENTS]) -> usize {
         sort_events(&mut self.ev, |e| e.offset);
-        &self.ev
+        let due = if frames == 0 { self.ev.len() } else { self.ev.partition_point(|e| e.offset < frames) };
+        for (d, s) in out.iter_mut().zip(self.ev.drain(..due)) {
+            *d = s;
+        }
+        for e in &mut self.ev {
+            e.offset = e.offset.saturating_sub(frames);
+        }
+        due.min(MAX_EVENTS)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -74,18 +86,21 @@ impl EventQueue {
     }
 }
 
-const WAVES: &[&str] = &["Saw", "Square", "Sine", "Triangle"];
+/// Append new waves at the end: saved sessions store the index.
+const WAVES: &[&str] = &["Saw", "Square", "Sine", "Triangle", "White Noise", "Pink Noise"];
 
 fn wave(i: usize) -> Waveform {
     match i {
         1 => Waveform::Square,
         2 => Waveform::Sine,
         3 => Waveform::Triangle,
+        4 => Waveform::WhiteNoise,
+        5 => Waveform::PinkNoise,
         _ => Waveform::Saw,
     }
 }
 
-static SYNTH_PARAMS: [ParamInfo; 19] = [
+static SYNTH_PARAMS: [ParamInfo; 20] = [
     choice("osc1_wave", "Osc 1", WAVES, 0),
     choice("osc2_wave", "Osc 2", WAVES, 0),
     lin("osc2_semitones", "Osc 2 Pitch", -24.0, 24.0, 0.0, Unit::Semitones),
@@ -105,7 +120,30 @@ static SYNTH_PARAMS: [ParamInfo; 19] = [
     lin("glide", "Glide", 0.0, 1000.0, 0.0, Unit::Ms),
     lin("velocity", "Velocity Sens", 0.0, 100.0, 70.0, Unit::Percent),
     lin("level", "Level", -48.0, 6.0, -6.0, Unit::Db),
+    lin("body", "Body Resonance", 0.0, 100.0, 0.0, Unit::Percent),
 ];
+
+/// Acoustic body resonances a plucked note can couple to (Hz): the air
+/// resonance near 100 Hz and the top plate's first mode near 200 Hz.
+const BODY_MODES: [f32; 2] = [100.0, 200.0];
+/// How far from a body mode a note still couples, as a Gaussian width in
+/// octaves (about two semitones).
+const BODY_WIDTH_OCT: f32 = 1.0 / 6.0;
+/// The coupled first stage fades with this time constant (ms) and ramps in
+/// over BODY_ONSET_MS, so it never steps the level.
+const BODY_DECAY_MS: f32 = 120.0;
+const BODY_ONSET_MS: f32 = 2.0;
+
+/// How strongly a note at `freq` couples to the body (0-1).
+fn body_coupling(freq: f32) -> f32 {
+    BODY_MODES
+        .iter()
+        .map(|mode| {
+            let oct = (freq / mode).log2() / BODY_WIDTH_OCT;
+            (-0.5 * oct * oct).exp()
+        })
+        .fold(0.0, f32::max)
+}
 
 pub static SYNTH_INFO: PluginInfo = PluginInfo {
     id: "subtractive_synth",
@@ -227,6 +265,14 @@ impl Svf {
 struct Voice {
     note: u8,
     vel: f32,
+    /// Where `vel` is heading: a retriggered, still-sounding voice glides to
+    /// its new velocity instead of jumping, which would click.
+    vel_target: f32,
+    /// Extra gain from body coupling: a fast first stage of a two-stage
+    /// decay on notes near a body resonance. `body_target` decays, `body`
+    /// follows it smoothly.
+    body: f32,
+    body_target: f32,
     freq: f32,
     target: f32,
     osc1: Osc,
@@ -245,6 +291,9 @@ impl Voice {
         Self {
             note: 0,
             vel: 0.0,
+            vel_target: 0.0,
+            body: 0.0,
+            body_target: 0.0,
             freq: 440.0,
             target: 440.0,
             osc1: Osc::new(seed),
@@ -273,6 +322,10 @@ pub struct SubtractiveSynth {
     amp_rates: AdsrRates,
     filt_rates: AdsrRates,
     glide_coef: f32,
+    /// Per-sample coefficient for a velocity change on a sounding voice.
+    vel_coef: f32,
+    body_decay: f32,
+    body_onset: f32,
     last_freq: Option<f32>,
     counter: u64,
     level: Smoother,
@@ -302,6 +355,9 @@ impl SubtractiveSynth {
             amp_rates: AdsrRates::default(),
             filt_rates: AdsrRates::default(),
             glide_coef: 0.0,
+            vel_coef: 0.0,
+            body_decay: 0.0,
+            body_onset: 0.0,
             last_freq: None,
             counter: 0,
             level: Smoother::new(0.5),
@@ -320,7 +376,10 @@ impl SubtractiveSynth {
         self.filt_rates = AdsrRates::new(v(12), v(13), v(14) / 100.0, v(15), sr);
         let glide = v(16);
         self.glide_coef = if glide < 0.5 { 0.0 } else { crate::util::time_coef(glide / 3.0, sr) };
+        self.vel_coef = crate::util::time_coef(VELOCITY_GLIDE_MS, sr);
         self.level.set(db_to_gain(v(18)));
+        self.body_decay = crate::util::time_coef(BODY_DECAY_MS, sr);
+        self.body_onset = crate::util::time_coef(BODY_ONSET_MS, sr);
         self.cutoff.set(v(5));
     }
 
@@ -356,13 +415,22 @@ impl SubtractiveSynth {
         if let Some(v) = self.voices.get_mut(idx) {
             let was_active = v.active();
             v.note = note;
-            v.vel = (1.0 - sens) + sens * f32::from(vel.min(127)) / 127.0;
+            v.vel_target = (1.0 - sens) + sens * f32::from(vel.min(127)) / 127.0;
+            // A fresh voice starts at its velocity; a sounding one glides there.
+            if !was_active {
+                v.vel = v.vel_target;
+            }
+            // Each strike couples to the body anew (up to +6 dB at first).
+            v.body_target = self.p.v(19) / 100.0 * body_coupling(freq);
             v.target = freq;
             v.freq = if was_active && glide { v.freq } else { start };
             if !was_active {
                 v.osc1.reset();
                 v.osc2.phase = 0.37;
                 v.svf = Svf::default();
+                // A short previous note can idle before its body gain decays;
+                // that residual must not leak into the fresh strike.
+                v.body = 0.0;
             }
             v.amp.gate_on();
             v.filt.gate_on();
@@ -440,6 +508,10 @@ impl SubtractiveSynth {
             } else {
                 v.freq = v.target;
             }
+            v.vel = v.vel_target + (v.vel - v.vel_target) * self.vel_coef;
+            // Flushed so a held note never lingers in denormal arithmetic.
+            v.body_target = crate::util::flush(v.body_target * self.body_decay);
+            v.body = crate::util::flush(v.body_target + (v.body - v.body_target) * self.body_onset);
             let a = v.amp.next(&self.amp_rates);
             let fe = v.filt.next(&self.filt_rates);
             let s1 = v.osc1.next(w1, v.freq * bend / sr);
@@ -448,7 +520,7 @@ impl SubtractiveSynth {
             let fc = (cutoff * 2f32.powf(env_oct * fe)).clamp(20.0, nyq);
             let g = (std::f32::consts::PI * fc / sr).tan();
             let y = v.svf.lowpass(raw, g, k);
-            out += y * a * v.vel;
+            out += y * a * v.vel * (1.0 + v.body);
         }
         out * 0.3
     }
@@ -482,18 +554,11 @@ impl Plugin for SubtractiveSynth {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
         let mut evs = [Event { offset: 0, kind: EventKind::AllOff }; MAX_EVENTS];
-        let count = {
-            let sorted = self.events.sorted();
-            for (d, s) in evs.iter_mut().zip(sorted) {
-                *d = *s;
-            }
-            sorted.len().min(MAX_EVENTS)
-        };
-        self.events.clear();
+        let count = self.events.take(frames, &mut evs);
         let mut next = 0;
         for n in 0..frames {
             while let Some(e) = evs.get(next).filter(|_| next < count) {
-                if e.offset > n && n + 1 < frames {
+                if e.offset > n {
                     break;
                 }
                 let kind = e.kind;

@@ -63,13 +63,7 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
     // Several sources may share one file (native sessions do): decode each path once and share the result.
     let mut decoded: std::collections::HashMap<String, Option<Arc<SourceAudio>>> = std::collections::HashMap::new();
     for src in &s.sources {
-        if let Some(audio) = decoded.get(&src.path) {
-            if let Some(audio) = audio {
-                s.pool.insert(src.id, Arc::clone(audio));
-            }
-            continue;
-        }
-        let audio = match files.remove(&src.path) {
+        let audio = decoded.entry(src.path.clone()).or_insert_with(|| match files.remove(&src.path) {
             Some(bytes) => match decode_source(&bytes, Path::new(&src.path).extension().and_then(OsStr::to_str), s.sample_rate.hz()) {
                 Ok(audio) => Some(audio),
                 Err(err) => {
@@ -81,11 +75,12 @@ pub fn open_session_bytes(e: &mut Engine, name: &str, bytes: &[u8]) -> Result<Ve
                 missing.push(src.path.clone());
                 None
             }
-        };
-        if let Some(audio) = &audio {
+        });
+        if let Some(audio) = audio {
+            // Each source sharing the file has a length of its own to hold it against.
+            missing.extend(super::cut_short(src, audio));
             s.pool.insert(src.id, Arc::clone(audio));
         }
-        decoded.insert(src.path.clone(), audio);
     }
     // Movies are referenced by path, never copied into a session: none can be found here.
     missing.extend(s.videos.iter().map(|v| v.path.clone()));
@@ -154,6 +149,17 @@ mod bundle_tests {
         assert_eq!(r.path.as_deref(), Some("Midnight Groove.scraftz"));
     }
 
+    /// #2920: as from a session folder.
+    #[test]
+    fn opening_a_bundle_names_a_file_with_less_audio_than_its_session_expects() {
+        let mut s = crate::demo::demo_engine().session().clone();
+        s.sources[0].frames += 1;
+        let (bytes, fresh) = session_bundle(&s).unwrap();
+        let missing = open_session_bytes(&mut Engine::default(), "Song.scraftz", &bytes).unwrap();
+        let (file, frames) = (&fresh.sources[0].path, s.sources[0].frames);
+        assert_eq!(missing, [format!("{file}: its audio is shorter than the session expects ({} of {frames} frames)", frames - 1)]);
+    }
+
     #[test]
     fn legacy_zip64_bundle_opens_with_shared_reader() {
         use craft_audio::{AudioBuffer, EncodeFormat, EncodeOptions, encode};
@@ -174,6 +180,9 @@ mod bundle_tests {
             frames: samples.len() as u64,
             sample_rate: 48_000,
             format: FileFormat::Wav,
+            media_identity: None,
+            original_media_identity: None,
+            reference: Default::default(),
             time_reference: 0,
             unsaved: false,
         });
@@ -219,6 +228,31 @@ mod bundle_tests {
         for src in &r.session().sources {
             assert!(r.session().pool.get(src.id).is_some(), "{} has no audio", src.name);
         }
+    }
+
+    /// The source that expects more of a shared file than it holds needn't be the first to use it.
+    #[test]
+    fn a_later_source_sharing_a_cut_off_file_names_it_in_a_bundle() {
+        use std::io::Write as _;
+        let (bytes, _) = session_bundle(crate::demo::demo_engine().session()).unwrap();
+        let (text, files) = read_bundle(&bytes, BUNDLE_LIMITS).unwrap();
+        let mut s = Session::from_json(&text).unwrap();
+        let mut later = s.sources[0].clone();
+        later.id = soundcraft_model::SourceId(s.alloc());
+        later.frames += 1;
+        s.sources.push(later);
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (path, bytes) in &files {
+            w.start_file(path.as_str(), opts).unwrap();
+            w.write_all(bytes).unwrap();
+        }
+        w.start_file("Song.scraft", opts).unwrap();
+        w.write_all(s.to_json().unwrap().as_bytes()).unwrap();
+        let bundle = w.finish().unwrap().into_inner();
+        let missing = open_session_bytes(&mut Engine::default(), "Song.scraftz", &bundle).unwrap();
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].starts_with(&format!("{}: its audio is shorter", s.sources[0].path)), "{missing:?}");
     }
 
     #[test]
