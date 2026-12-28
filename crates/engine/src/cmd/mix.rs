@@ -800,7 +800,8 @@ fn pan(e: &mut Engine, p: &Value) -> Result<Value> {
 /// can't be made Solo Safe; any other track can, for when the mode is SIP again.
 fn solo_safe(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
-    let tracks = tracks_required(e, "mix.solo_safe", p)?;
+    // The tracks it acts on: a basic folder has no audio path, so neither a solo nor Solo Safe.
+    let tracks = audible_tracks(e, "mix.solo_safe", p)?;
     let safe = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo_safe);
     let on = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(safe));
     let soloed = |t: &TrackId| s.track(*t).is_some_and(|t| t.mixer.solo);

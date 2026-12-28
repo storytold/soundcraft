@@ -502,7 +502,9 @@ impl Listen {
             // the old mode and path go on while what is listened fades out and the main mix fades
             // back in ([`Listen::finish`] ends them). Then, on a new path, it fades in there.
             self.leaving.get_or_insert(0);
-            for c in self.wait.iter_mut().chain(self.now.iter_mut()) {
+            // Only the channels the bus plays on are written.
+            let n = self.channels;
+            for c in self.wait.iter_mut().take(n).chain(self.now.iter_mut().take(n)) {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
             return;
@@ -526,8 +528,10 @@ impl Listen {
                 filters.iter_mut().for_each(super::lfe::LfeFeed::reset);
             }
         }
+        // The channels the bus plays on now, and those of a wider layout before it, which may hold its last block.
+        let n = channels.max(self.channels);
         (self.fmt, self.channels) = (fmt, channels);
-        for c in self.wait.iter_mut().chain(self.now.iter_mut()).take(2 * MAX_CHANNELS) {
+        for c in self.wait.iter_mut().take(n).chain(self.now.iter_mut().take(n)) {
             c.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
     }

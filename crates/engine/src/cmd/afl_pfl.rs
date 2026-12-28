@@ -333,6 +333,21 @@ mod tests {
         assert!(e.execute("setup.afl_pfl_path", &json!({"path": "Nowhere"})).is_err());
     }
 
+    /// A basic folder in the selection has no audio path: the Solo Safe refusal judges the other tracks, so
+    /// taking a listened track's Solo Safe off still works with one selected.
+    #[test]
+    fn a_basic_folder_in_the_selection_leaves_solo_safe_to_the_others() {
+        let mut e = engine();
+        let a = e.session().tracks[0].id;
+        e.execute("mix.solo_safe", &json!({"track": a.0, "value": true})).unwrap();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        mode(&mut e, json!({"mode": "afl"})).unwrap();
+        e.execute("mix.solo", &json!({"tracks": [a.0], "value": true})).unwrap();
+        let folder = e.session_mut().add_track(soundcraft_model::TrackKind::BasicFolder, soundcraft_model::ChannelFormat::Stereo, None);
+        e.execute("mix.solo_safe", &json!({"tracks": [folder.0, a.0]})).unwrap();
+        assert!(!e.session().track(a).unwrap().mixer.solo_safe, "the listened track's Solo Safe went off");
+    }
+
     #[test]
     fn a_track_soloed_in_afl_or_pfl_cannot_be_solo_safe() {
         let mut e = engine();

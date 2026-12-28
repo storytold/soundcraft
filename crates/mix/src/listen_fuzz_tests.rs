@@ -272,7 +272,7 @@ impl soundcraft_dsp::Plugin for Latent {
 /// stays finite, and the device's channels are what it has.
 #[test]
 fn random_routing_and_structure_changes_stay_finite() {
-    let formats = [ChannelFormat::Mono, ChannelFormat::Stereo, ChannelFormat::Surround51, ChannelFormat::Atmos916];
+    let formats = [ChannelFormat::Mono, ChannelFormat::Stereo, ChannelFormat::Surround51, ChannelFormat::Atmos916, ChannelFormat::Ambisonics(4)];
     for seed in 1..=60u64 {
         let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let mut s = session(false);
