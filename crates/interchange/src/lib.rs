@@ -1,11 +1,12 @@
 //! Reusable interchange plan -> SoundCraft session. No processes, UI, or filesystem access.
 //! Readers supply rational seconds. Endpoints are rounded independently (nearest, ties away
-//! from zero), so adjacent edits share exactly the same boundary without cumulative drift.
+//! from zero), so adjacent edits share exactly the same boundary without cumulative drift. The
+//! composition's start is rounded up, so it reads as its own timecode.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 pub mod aaf;
 
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, Session, Source, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate};
 use std::collections::HashMap;
 
@@ -21,13 +22,24 @@ fn invalid(s: &str) -> ImportError {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Rational(pub i64, pub i64);
 impl Rational {
+    /// The sample nearest to this time.
     pub fn samples(self, hz: u32) -> Result<i64> {
+        self.sample(hz, i128::from(self.1) / 2)
+    }
+    /// The first sample that is not before this time. For a composition's start, which is a frame:
+    /// the nearest sample can still be in the frame before it (29.97 drop at 01:00:00;00), and
+    /// [`FrameRate::samples_at_frame`] rounds a frame's start up too.
+    pub fn first_sample(self, hz: u32) -> Result<i64> {
+        self.sample(hz, i128::from(self.1) - 1)
+    }
+    /// This time in samples, rounded down after `round` is added to the numerator.
+    fn sample(self, hz: u32, round: i128) -> Result<i64> {
         if self.0 < 0 || self.1 <= 0 {
             return Err(invalid("negative time or invalid denominator"));
         }
         let n = i128::from(self.0) * i128::from(hz);
         let d = i128::from(self.1);
-        let v = (n + d / 2) / d;
+        let v = (n + round) / d;
         if v > i128::from(MAX_POSITION) {
             return Err(invalid("time exceeds SoundCraft limit"));
         }
@@ -55,6 +67,10 @@ pub struct TimecodeRate {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Media {
+    /// The file package and source slot of an MXF recording, which is linked and may be offline.
+    /// `path` is then only where to look first, and may be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_reference: Option<soundcraft_model::MediaIdentity>,
     pub key: String,
     pub name: String,
     pub path: String,
@@ -102,10 +118,44 @@ fn layout(channels: u16) -> Result<ChannelFormat> {
     }
 }
 fn name(s: &str) -> Result<()> {
-    if s.chars().count() > soundcraft_model::MAX_NAME_CHARS || s.is_empty() {
-        return Err(invalid("name empty or too long for SoundCraft"));
+    if s.is_empty() {
+        return Err(invalid("name empty"));
     }
     Ok(())
+}
+/// Shortens `name` when it is longer than a session holds. Whether it was.
+pub fn shorten_name(name: &mut String) -> bool {
+    let long = name.chars().nth(MAX_NAME_CHARS).is_some();
+    if long {
+        soundcraft_model::truncate_chars(name, MAX_NAME_CHARS);
+    }
+    long
+}
+/// Says that `long` names are shortened, when there are any.
+pub fn note_long_names(long: usize, warnings: &mut Vec<String>) {
+    if long > 0 {
+        warnings.push(format!("Names of more than {MAX_NAME_CHARS} characters are shortened ({long} occurrences)"));
+    }
+}
+/// Shortens the names that are longer than a session holds, and says how many. The report's clips are the
+/// session's, so they get the same names.
+pub fn shorten_names(session: &mut Session, report: &mut Report) {
+    let mut long = 0;
+    let mut shorten = |name: &mut String| long += usize::from(shorten_name(name));
+    shorten(&mut session.name);
+    session.sources.iter_mut().for_each(|s| shorten(&mut s.name));
+    for t in &mut session.tracks {
+        shorten(&mut t.name);
+        for p in &mut t.playlists {
+            // It has its track's name, which is counted already.
+            shorten_name(&mut p.name);
+            p.clips.iter_mut().for_each(|c| shorten(&mut c.name));
+        }
+    }
+    for h in &mut report.handles {
+        shorten_name(&mut h.clip);
+    }
+    note_long_names(long, &mut report.warnings);
 }
 fn frame_rate(tc: &TimecodeRate) -> Result<FrameRate> {
     let Rational(n, d) = tc.rate;
@@ -132,7 +182,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     name(&plan.name)?;
     let sr = SampleRate::new(plan.sample_rate).map_err(|e| ImportError(e.to_string()))?;
     let mut s = Session::new(&plan.name, sr);
-    s.timecode_start = plan.timecode_start.samples(sr.hz())?;
+    s.timecode_start = plan.timecode_start.first_sample(sr.hz())?;
     if let Some(tc) = &plan.frame_rate {
         s.frame_rate = frame_rate(tc)?;
     }
@@ -140,7 +190,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     for m in &plan.sources {
         name(&m.name)?;
         layout(m.channels)?;
-        if m.sample_rate != sr.hz() || m.frames == 0 || m.frames > MAX_POSITION as u64 || m.path.is_empty() {
+        if m.sample_rate != sr.hz() || m.frames == 0 || m.frames > MAX_POSITION as u64 || (m.path.is_empty() && m.file_reference.is_none()) {
             return Err(invalid("invalid media metadata or mixed sample rates (resampling unsupported)"));
         }
         let id = SourceId(s.alloc());
@@ -154,7 +204,10 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             channels: m.channels,
             frames: m.frames,
             sample_rate: m.sample_rate,
-            format: soundcraft_model::FileFormat::Wav,
+            format: if m.file_reference.is_some() { soundcraft_model::FileFormat::Mxf } else { soundcraft_model::FileFormat::Wav },
+            media_identity: m.file_reference.clone(),
+            original_media_identity: None,
+            reference: Default::default(),
             time_reference: 0,
             unsaved: false,
         });
@@ -191,6 +244,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         s.tracks.push(track);
     }
     s.comments = "Imported by soundcraft-interchange schema v1; see accompanying import report for limitations.".into();
+    shorten_names(&mut s, &mut report);
     Ok(Imported { session: s, report })
 }
 
@@ -198,6 +252,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use soundcraft_time::{TimeFormat, Timecode};
     fn plan() -> Plan {
         Plan {
             schema_version: 1,
@@ -206,7 +261,15 @@ mod tests {
             timecode_start: Rational(3600, 1),
             frame_rate: Some(TimecodeRate { rate: Rational(25, 1), drop: false }),
             warnings: vec![],
-            sources: vec![Media { key: "s".into(), name: "src".into(), path: "a.wav".into(), channels: 1, frames: 480000, sample_rate: 48000 }],
+            sources: vec![Media {
+                file_reference: None,
+                key: "s".into(),
+                name: "src".into(),
+                path: "a.wav".into(),
+                channels: 1,
+                frames: 480000,
+                sample_rate: 48000,
+            }],
             tracks: vec![ImportTrack {
                 name: "DX".into(),
                 channels: 1,
@@ -238,6 +301,31 @@ mod tests {
             assert_eq!(b - a, 2002);
         }
         assert_eq!(Rational(1, 96000).samples(48000).unwrap(), 1);
+    }
+    /// The start of an empty plan that starts at `start`, with its timecode there.
+    fn start(hz: u32, rate: FrameRate, start: Rational) -> (i64, String) {
+        let (n, d) = rate.rational();
+        let frame_rate = Some(TimecodeRate { rate: Rational(n, d), drop: rate.is_drop() });
+        let plan = Plan { sample_rate: hz, timecode_start: start, frame_rate, sources: vec![], tracks: vec![], ..plan() };
+        let s = build_session(plan).unwrap().session;
+        (s.timecode_start, s.format_position(0, TimeFormat::Timecode))
+    }
+    #[test]
+    fn a_start_on_a_frame_keeps_its_timecode_at_every_rate() {
+        for (hz, rate) in [44100, 48000, 96000].into_iter().flat_map(|hz| FrameRate::ALL.map(|rate| (hz, rate))) {
+            let (n, d) = rate.rational();
+            // Every whole hour, and eight seconds before the first one, where a leader starts.
+            for tc in (0..24).map(|h| format!("{h:02}:00:00:00")).chain(["00:59:52:00".into()]) {
+                let tc = Timecode::parse(&tc).unwrap();
+                let want = (tc.to_samples(rate, SampleRate::new(hz).unwrap()), tc.format(rate));
+                assert_eq!(start(hz, rate, Rational(tc.to_frames(rate) * d, n)), want, "{hz} Hz, {}", rate.label());
+            }
+        }
+    }
+    #[test]
+    fn a_start_between_two_frames_is_not_moved_to_a_frame() {
+        let at = 3600 * 48000 + 700;
+        assert_eq!(start(48000, FrameRate::Fps25, Rational(at, 48000)).0, at);
     }
     #[test]
     fn fractional_sample_boundaries_use_absolute_endpoints() {
