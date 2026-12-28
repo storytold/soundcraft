@@ -109,6 +109,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.clip_list_files", "Show Files in Clip List", "", None),
+    ("view.clip_list_clips", "Show Clips in Clip List", "", None),
     ("view.mix_find", "Find Mix Strips", "", None),
     ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
@@ -1091,6 +1093,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             shown
         }
         "window.clip_list" | "window.clip_list_view" => toggle(&mut app.ui.show_clip_list),
+        "view.clip_list_files" | "view.clip_list_clips" => match crate::panels::switch_clip_list_kind(app, id, p) {
+            Ok(shown) => shown,
+            Err(error) => return Some(Err(error)),
+        },
         "window.track_list" => toggle(&mut app.ui.show_tracks_list),
         "window.narrow_mix" => toggle(&mut app.ui.narrow_mix),
         "file.import_audio.cancel" => {
@@ -1366,7 +1372,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
+                        // Not a setting, so not in `cur`: the command whose error the status line shows.
+                        let status_error = app.ui.status_error.take();
                         crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
+                        app.ui.status_error = status_error;
                         #[cfg(any(unix, windows))]
                         {
                             app.ui.media_catalog = app.engine.media_catalog.clone();

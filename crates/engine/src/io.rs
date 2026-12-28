@@ -2045,15 +2045,12 @@ fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: Samp
     let render_channels = match bus {
         Some(id) => s.bus(id).ok_or_else(|| bounce_error("unknown bounce bus"))?.format.channels(),
         None => {
-            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_CHANNELS) {
-                return Err(bounce_error("bounce rendering supports at most 16 channels"));
+            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_MAIN_CHANNELS) {
+                return Err(bounce_error("the main output carries at most 16 channels; bounce a bus of this format instead"));
             }
             soundcraft_mix::main_channels(s)
         }
     };
-    if !(1..=soundcraft_mix::MAX_CHANNELS).contains(&render_channels) {
-        return Err(bounce_error("bounce rendering supports at most 16 channels"));
-    }
     let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
     let channels = if fold && render_channels > 2 { 2 } else { render_channels };
     // The resampler's own length, so the planned count is the one it delivers.

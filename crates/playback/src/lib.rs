@@ -95,7 +95,9 @@ pub use preview::{PreviewFile, PreviewStatus, Wanted};
 
 use queue::{Sender, channel};
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{Auditions, Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, PreparedPathPdc, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{
+    Auditions, Loudness, MAX_MAIN_CHANNELS, MixEngine, PreparedInstance, PreparedPathPdc, StripMeter, itu_stereo_fold, main_channels,
+};
 use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};

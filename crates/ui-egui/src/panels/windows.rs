@@ -1299,7 +1299,9 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             let main_label = ui.label(crate::localization::text("Main output"));
             let format =
                 egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
-                    for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
+                    for f in
+                        soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
+                    {
                         if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
                             let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
                         }
@@ -1426,7 +1428,9 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     egui::ComboBox::from_id_salt(("output_format", index))
                         .selected_text(crate::localization::text(format.label()))
                         .show_ui(ui, |ui| {
-                            for option in ChannelFormat::ALL.into_iter().filter(|option| (1..=16).contains(&option.channels())) {
+                            for option in
+                                ChannelFormat::ALL.into_iter().filter(|option| (1..=soundcraft_mix::MAX_CHANNELS).contains(&option.channels()))
+                            {
                                 ui.selectable_value(&mut format, option, crate::localization::text(option.label()));
                             }
                         })

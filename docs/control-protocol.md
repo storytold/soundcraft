@@ -222,6 +222,10 @@ shown first (`track.reveal`), as the Groups list's Tracks submenu does. `track.s
 selects the track and then does the same with `"reveal":true`, so showing a hidden track adds an undo step.
 A track nested in 64 or more folders can't be shown: `track.scroll_to` refuses it and leaves the selection as it was.
 
+`view.clip_list_files` and `view.clip_list_clips` turn the Clip List's Files and Clips switches on or off (`{"value":false}` sets
+one, without `value` it flips; a `value` that is not `true` or `false` is refused) and return `{"value"}`. They change only which rows the list shows, together with its search. The
+switches are saved with the window's state, as `clip_list_files` and `clip_list_clips` in `ui.set` and `ui.inspect`.
+
 `view.mix_find {"text":"pad, keys"}` keeps only the Mix window strips whose names contain one of the
 words between the commas; `null` or an empty text ends it, and without `text` the Find strips field in
 the Mix window's TRACKS heading takes the keyboard. `view.mix_spill {"track":"Drums"}` keeps a folder, VCA or aux strip with the tracks that go
