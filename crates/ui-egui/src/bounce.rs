@@ -156,13 +156,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     // Control commands run before this slice, but their transport requests are applied later
     // in the frame. Do not start a publication while a new take is about to be recorded, whether the
     // request is a plain Record or a RecordInto that Return to Zero made of it.
-    if !publishing
-        && app
-            .engine
-            .transport_requests
-            .iter()
-            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
-    {
+    if !publishing && !app.engine.transport.recording && app.engine.records_on() {
         stop(app, "Finish or cancel the bounce before recording");
         return;
     }

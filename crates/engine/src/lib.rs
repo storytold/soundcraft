@@ -2234,18 +2234,33 @@ impl Engine {
         }
     }
 
-    /// Whether a take runs once the requests already waiting for the host have run.
-    pub(crate) fn records_on(&self) -> bool {
+    /// Whether a take runs once the requests already waiting for the host have run. From stop the
+    /// Record buttons (`RecordReady`) only arm the transport (Record Ready), and so do the record
+    /// keys when the pass waits for a note (Wait for Note); Play in Record Ready starts the take.
+    /// A note that starts a waiting pass comes later, from the host.
+    pub fn records_on(&self) -> bool {
         use TransportRequest as R;
-        self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
-            R::Record | R::RecordInto(_) => !recording,
-            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+        let waits = self.session().edit.flag(WAIT_FOR_NOTE) && io::records_midi(self);
+        // (recording, playing, armed)
+        let start = (self.transport.recording, self.transport.playing, self.transport.record_ready);
+        let (recording, ..) = self.transport_requests.iter().fold(start, |(recording, playing, armed), r| match r {
+            // While recording both punch out; while playing both punch in.
+            R::Record | R::RecordInto(_) | R::RecordReady if recording => (false, playing, false),
+            R::Record | R::RecordInto(_) | R::RecordReady if playing => (true, true, false),
+            R::Record | R::RecordInto(_) if !waits => (true, true, false),
+            R::Record | R::RecordInto(_) | R::RecordReady => (false, false, !armed),
+            R::Play | R::PlayFrom(_) if armed && !playing => (true, true, false),
+            R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => (recording, true, false),
+            R::TogglePlay if playing => (false, false, false),
+            R::TogglePlay => (armed, true, false),
+            R::Stop | R::Pause | R::ResetSession => (false, false, false),
             // Destructive Record refuses to cancel, so that take goes on.
-            R::CancelTake => recording && self.session().edit.record_mode == "destructive",
+            R::CancelTake => (recording && self.session().edit.record_mode == "destructive", playing, armed),
             // A jump ends the take. A cue leaves it running.
-            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
-            _ => recording,
-        })
+            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => (false, playing, armed),
+            _ => (recording, playing, armed),
+        });
+        recording
     }
 
     /// Whether a take runs that a request already waiting for the host ends, such as a Stop. Until the host has run

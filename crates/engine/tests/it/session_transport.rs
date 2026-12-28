@@ -28,3 +28,22 @@ fn failed_new_session_keeps_the_current_transport() {
     assert_eq!(engine.transport, status);
     assert_eq!(engine.transport_requests, requests);
 }
+
+/// With Wait for Note on, a Record from stop only arms the transport: a Play from a place queued
+/// after it starts the take there and is not refused as if a take already ran. The Record button
+/// (`transport.record_ready`) while recording punches out, so a take that it ends is ending.
+#[test]
+fn a_record_that_only_arms_lets_play_from_through_and_record_ready_ends_a_take() {
+    let mut engine = Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    engine.execute("mix.record_arm", &json!({"value": true})).unwrap();
+    engine.execute("options.wait_for_note", &json!({"value": true})).unwrap();
+    engine.execute("transport.record", &json!({})).unwrap();
+    assert!(!engine.records_on(), "the Record only arms");
+    engine.execute("transport.play", &json!({"from": 48_000})).expect("Play from a place in Record Ready");
+    assert!(engine.records_on(), "the Play starts the take");
+    engine.transport_requests.clear();
+    engine.transport = TransportStatus { playing: true, recording: true, ..TransportStatus::default() };
+    engine.execute("transport.record_ready", &json!({})).unwrap();
+    assert!(engine.take_is_ending(), "the Record button punches out");
+}
