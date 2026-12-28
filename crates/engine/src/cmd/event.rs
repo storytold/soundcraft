@@ -4,6 +4,7 @@ use super::{
     str_param, track_param,
 };
 
+use crate::keys::Key;
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
@@ -92,14 +93,28 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"removed": n}))
         }),
-        cmd!("event.add_key_change", "Add Key Change...", ["Event"], None, "{key: 'C major', at?}", always, |e, p| {
-            let key = str_param(p, "key").unwrap_or("C major").to_string();
-            let at = position_param(e, "event.add_key_change", p, "at")?.unwrap_or(0);
-            let s = e.session_mut();
-            s.key_signatures.retain(|(t, _)| *t != at);
-            s.key_signatures.push((at, key));
-            s.key_signatures.sort_by_key(|k| k.0);
-            Ok(json!({}))
+        cmd!(
+            "event.add_key_change",
+            "Add Key Change...",
+            ["Event"],
+            None,
+            "{key?: 'F# minor' (default C major), at?: position (default session start)} — replaces a key change already there",
+            always,
+            add_key_change
+        ),
+        cmd!(
+            "event.key_change_edit",
+            "Edit Key Change",
+            [],
+            None,
+            "{at: the key change's position, key?: 'F# minor', to?: new position}",
+            always,
+            edit_key_change
+        ),
+        cmd!("event.key_change_remove", "Remove Key Change", [], None, "{at: the key change's position}", always, |e, p| {
+            let i = key_change_at(e, "event.key_change_remove", p)?;
+            let (_, key) = e.session_mut().key_signatures.remove(i);
+            Ok(json!({"removed": key}))
         }),
         cmd!("event.renumber_bars", "Renumber Bars...", ["Event"], None, "{}", always, |_, _| Ok(json!({"note": "bars start at 1"}))),
         cmd!("event.all_notes_off", "All MIDI Notes Off", ["Event"], Some("Cmd+Shift+."), "{}", always, |e, _| {
@@ -273,6 +288,57 @@ fn meter(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"meter": format!("{num}/{den}")}))
 }
 
+/// The key `p` names, `None` when it names none; an error when the text is not a key.
+fn key_param(cmd: &str, p: &Value) -> Result<Option<Key>> {
+    let Some(v) = p.get("key") else { return Ok(None) };
+    let key = v.as_str().and_then(Key::parse);
+    key.map(Some).ok_or_else(|| bad(cmd, format!("{v} is not a key: give a note and major or minor, like \"F# minor\"")))
+}
+
+/// The index of the key change `p` points at with `at`. A session file may hold several there: the last one is in force.
+fn key_change_at(e: &Engine, cmd: &str, p: &Value) -> Result<usize> {
+    let at = position_param(e, cmd, p, "at")?.ok_or_else(|| bad(cmd, "give `at`, the key change's position"))?;
+    e.session().key_signatures.iter().rposition(|(t, _)| *t == at).ok_or_else(|| bad(cmd, "there is no key change at that position"))
+}
+
+fn add_key_change(e: &mut Engine, p: &Value) -> Result<Value> {
+    let key = key_param("event.add_key_change", p)?.unwrap_or_default().to_string();
+    let at = position_param(e, "event.add_key_change", p, "at")?.unwrap_or(0);
+    if at < 0 {
+        return Err(bad("event.add_key_change", "a key change can't be before the start of the session"));
+    }
+    // The same key at the same place changes nothing, so it leaves no undo step. A session file may hold several
+    // there: then the new one replaces them all.
+    let there: Vec<&String> = e.session().key_signatures.iter().filter(|(t, _)| *t == at).map(|(_, k)| k).collect();
+    if there != [&key] {
+        let keys = &mut e.session_mut().key_signatures;
+        keys.retain(|(t, _)| *t != at);
+        keys.push((at, key.clone()));
+        keys.sort_by_key(|k| k.0);
+    }
+    Ok(json!({"key": key, "at": at}))
+}
+
+fn edit_key_change(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "event.key_change_edit";
+    let i = key_change_at(e, cmd, p)?;
+    let (from, was) = e.session().key_signatures[i].clone();
+    let key = key_param(cmd, p)?.map_or_else(|| was.clone(), |k| k.to_string());
+    let to = position_param(e, cmd, p, "to")?.unwrap_or(from);
+    if to < 0 && to != from {
+        return Err(bad(cmd, "a key change can't be before the start of the session"));
+    }
+    if to != from && e.session().key_signatures.iter().any(|(t, _)| *t == to) {
+        return Err(bad(cmd, "another key change is already there"));
+    }
+    if (to, &key) != (from, &was) {
+        let keys = &mut e.session_mut().key_signatures;
+        keys[i] = (to, key.clone());
+        keys.sort_by_key(|k| k.0);
+    }
+    Ok(json!({"key": key, "at": to}))
+}
+
 /// Runs `edit`, which changes the clips of the playlist `track` shows, on each of its playlists: the takes on the
 /// others stay in time with the song.
 fn on_every_playlist(s: &mut Session, track: TrackId, mut edit: impl FnMut(&mut Session)) {
@@ -332,7 +398,7 @@ fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
 /// the whole number of ticks between `upto` and `to`. The clips move by the exact number of samples: when the edit is
 /// not on a tick, a moved change can be up to about one tick (some 25 samples at 120 bpm and 48 kHz) off the music it
 /// moves with.
-fn move_tempo_and_meter(s: &mut Session, from: Samples, upto: Samples, to: Samples) -> std::result::Result<(), TimeError> {
+pub(super) fn move_tempo_and_meter(s: &mut Session, from: Samples, upto: Samples, to: Samples) -> std::result::Result<(), TimeError> {
     let (map, sr) = (&mut s.tempo, s.sample_rate);
     let (from, upto) = (map.samples_to_ticks(from, sr), map.samples_to_ticks(upto, sr));
     let (bpm, meter) = (map.tempo_at_tick(upto), map.meter_at_tick(upto));
@@ -458,7 +524,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    midi_op_in_clip(e, p, false, |notes, _| f(notes))
+    midi_op_in_clip(e, p, false, |seq, _| f(&mut seq.notes))
 }
 
 /// Where a clip is on the timeline, and the real-time delay its track plays it with, in ticks.
@@ -477,7 +543,7 @@ impl ClipPlace {
 /// [`midi_op`] for an operation that also needs to know where the clip plays. With `louder_last` (Quantize), notes that
 /// only come together through the operation go in the order of the velocity heard at their old places, the louder
 /// last; without it every note keeps its place in the clip's list, as after any other edit.
-fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnMut(&mut [soundcraft_midi::Note], ClipPlace)) -> Result<Value> {
+fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnMut(&mut soundcraft_midi::Sequence, ClipPlace)) -> Result<Value> {
     let mut ids = clip_ids_param(e, p);
     // Each clip once: a clip the selection names twice would otherwise get the operation twice.
     let mut seen = std::collections::HashSet::new();
@@ -491,7 +557,7 @@ fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnM
             && let ClipContent::Midi { sequence } = &mut c.content
         {
             let was: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.pitch)).collect();
-            f(&mut sequence.notes, place);
+            f(sequence, place);
             let new_of = if louder_last { super::midi::sort_moved(sequence, &was) } else { super::midi::sort_tracked(sequence) };
             maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
@@ -550,7 +616,11 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
     let mut stayed = 0;
-    let mut reply = midi_op_in_clip(e, p, true, |notes, clip| stayed += quantize_in_clip(notes, clip, &tempo, sr, &opts))?;
+    let mut reply = midi_op_in_clip(e, p, true, |seq, clip| {
+        let before = seq.notes.clone();
+        stayed += quantize_in_clip(&mut seq.notes, clip, &tempo, sr, &opts);
+        super::midi::pressure_follows(&mut seq.ctrls, &before, &seq.notes, false);
+    })?;
     if stayed > 0 {
         reply["left_in_place"] = json!(stayed);
     }

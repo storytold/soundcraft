@@ -4511,6 +4511,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nam-rs"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c35c98fe1c187378e23a7e0634668fcc8b883184f3f417260258f17ceb06293"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6791,6 +6802,7 @@ version = "0.21.0"
 dependencies = [
  "craft-audio-dsp",
  "log",
+ "nam-rs",
  "proptest",
  "rustfft",
  "serde",
@@ -6811,6 +6823,7 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "icu_normalizer",
  "log",
  "nix",
  "proptest",
@@ -6870,6 +6883,7 @@ dependencies = [
  "craft-audio",
  "log",
  "rayon",
+ "rustix 1.1.6",
  "soundcraft-au-host",
  "soundcraft-clap-host",
  "soundcraft-dsp",
@@ -6878,6 +6892,7 @@ dependencies = [
  "soundcraft-time",
  "soundcraft-vst3-host",
  "sysinfo",
+ "thread-priority",
 ]
 
 [[package]]
@@ -6891,6 +6906,7 @@ dependencies = [
 name = "soundcraft-playback"
 version = "0.21.0"
 dependencies = [
+ "coreaudio-rs",
  "cpal",
  "craft-audio",
  "log",
@@ -6900,9 +6916,13 @@ dependencies = [
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-engine",
+ "soundcraft-midi",
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "soundcraft-winmm-midi",
+ "thread-priority",
+ "web-time",
 ]
 
 [[package]]
@@ -7005,6 +7025,14 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "soundcraft-winmm-midi"
+version = "0.21.0"
+dependencies = [
+ "log",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7430,6 +7458,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "thread-priority"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d2e834949be5111506bb252643498af1514f600d9e1dceedaa42afae155b67f"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
+ "log",
+ "rustversion",
+ "windows",
 ]
 
 [[package]]

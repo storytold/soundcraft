@@ -18,7 +18,7 @@ const CLEAR: &str = "mix.impulse_clear";
 
 /// Largest file decoded for a response (frames × channels): the reverb plays at most its first
 /// thirty seconds, in mono or stereo, and a file is read whole before it is cut.
-const MAX_IMPULSE_VALUES: usize = 192_000 * 120 * 2;
+pub(super) const MAX_IMPULSE_VALUES: usize = 192_000 * 120 * 2;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The track and slot a command names, which must hold the IR Reverb.
-fn reverb_slot(e: &Engine, cmd: &str, p: &Value) -> Result<(TrackId, usize)> {
+pub(super) fn reverb_slot(e: &Engine, cmd: &str, p: &Value) -> Result<(TrackId, usize)> {
     let (t, slot) = super::mix::track_slot(e, p, cmd, INSERT_SLOTS)?;
     let held = e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).map(|i| i.plugin.as_str());
     match held {
@@ -60,19 +60,22 @@ fn reverb_mut<'a>(e: &'a mut Engine, cmd: &str, t: TrackId, slot: usize) -> Resu
 
 fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` required"))?.to_string();
-    let (t, slot) = reverb_slot(e, LOAD, p)?;
-    let bytes = crate::io::read_file(&path)?;
-    let name = Path::new(&path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
+    let at = reverb_slot(e, LOAD, p)?;
+    load_file(e, at, &path, None)
+}
+
+/// Makes the audio file at `path` the response of the IR Reverb in this track and slot, called
+/// `called` in the session (the file's own name without one).
+pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str, called: Option<&str>) -> Result<Value> {
+    let bytes = crate::io::read_file(path)?;
+    let name = Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
     // Everything that can fail comes before the session is touched.
     let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
     let (file, buf) = craft_audio::decode(&bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
     if buf.frames() == 0 || buf.num_channels() == 0 {
         return Err(EngineError::Io(format!("{name}: no audio")));
     }
-    if buf.num_channels() > 2 {
-        let n = buf.num_channels();
-        return Err(EngineError::Io(format!("{name}: {n} channels; the IR Reverb plays a mono or a stereo impulse response")));
-    }
+    check_channels(&name, buf.num_channels())?;
     // Only what the reverb plays counts: it cuts a response at its longest.
     let played = (f64::from(MAX_IMPULSE_SECONDS) * f64::from(buf.sample_rate)) as usize;
     if buf.channels.iter().flat_map(|c| c.iter().take(played)).all(|v| *v == 0.0) {
@@ -84,11 +87,25 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
-    let src = crate::io::add_source(s, &name, buf, Some(&path), soundcraft_model::FileFormat::of(&file));
+    let src = crate::io::add_source(s, &name, buf, Some(path), soundcraft_model::FileFormat::of(&file));
+    if let (Some(called), Some(new)) = (called, s.sources.last_mut()) {
+        new.name = called.to_string();
+    }
     let (frames, rate, stem) = s.source(src).map_or((0, 0, String::new()), |x| (x.frames, x.sample_rate, x.name.clone()));
-    reverb_mut(e, LOAD, t, slot)?.sample = Some(src);
+    let had = reverb_mut(e, LOAD, t, slot)?.sample.replace(src);
     super::track_more::remember_file_audio(e, src, own);
+    if let Some(had) = had {
+        super::impulse_library::drop_tried(e, had);
+    }
     Ok(json!({"track": t, "slot": slot, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
+}
+
+/// Refuses a file with more channels than the reverb plays.
+pub(super) fn check_channels(name: &str, channels: u16) -> Result<()> {
+    if channels > 2 {
+        return Err(EngineError::Io(format!("{name}: {channels} channels; the IR Reverb plays a mono or a stereo impulse response")));
+    }
+    Ok(())
 }
 
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
