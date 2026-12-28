@@ -119,13 +119,16 @@ fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Colo
     ui.painter().add(egui::Shape::closed_line(outline.to_vec(), Stroke::new(1.0, ink)));
 }
 
-/// Pro Tools' track-name click: Shift adds the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
+/// Pro Tools' track-name click: Alt selects every shown track, or none when the clicked one is selected; Shift adds
+/// the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
 pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers, shown: impl Fn(&Session, &Track) -> bool) {
     let s = app.engine.session();
     let order: Vec<TrackId> = s.tracks.iter().filter(|t| shown(s, t)).map(|t| t.id).collect();
     let row = |t: &TrackId| order.iter().position(|o| o == t);
     let mut tracks = s.edit.selected_tracks.clone();
-    if mods.command {
+    if mods.alt {
+        tracks = if tracks.contains(&id) { Vec::new() } else { order.clone() };
+    } else if mods.command {
         if tracks.contains(&id) {
             tracks.retain(|t| *t != id);
         } else {
@@ -141,7 +144,8 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
         tracks = vec![id];
     }
     let ids: Vec<u64> = tracks.iter().map(|t| t.0).collect();
-    let _ = app.run("edit.select", json!({"tracks": ids}));
+    // Alt names the shown tracks outright; the other clicks widen through active edit groups.
+    let _ = app.run("edit.select", json!({"tracks": ids, "exact": mods.alt}));
 }
 
 // ---- track rows ------------------------------------------------------------------------------
