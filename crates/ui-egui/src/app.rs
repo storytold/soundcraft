@@ -56,6 +56,10 @@ impl SoundApp {
             engine,
             player: None,
             recorder: None,
+            tuner: Default::default(),
+            tuner_opened_input: false,
+            tuner_only_input: false,
+            window_hidden: false,
             record_start: 0,
             drawing_separate_mix: false,
             record_heard_lag: 0,
@@ -405,6 +409,7 @@ impl SoundApp {
             self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
         };
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
+        self.window_hidden = hidden;
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
@@ -508,7 +513,12 @@ impl SoundApp {
         // through the audio system that has not answered, and would hold the window up as the
         // output did (#2222). It opens on the first frame after the output is settled.
         let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
-        if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        // Here too and not only where the window is drawn: a hidden SoundCraft draws nothing, and an agent can close it.
+        if !self.ui.show_tuner {
+            self.release_tuner_input();
+        }
+        // Tracks ask even with an input open or failed: one that only the tuner asked for may have to be opened anew.
+        if !output_pending && (audio::wants_audio_input(self.engine.session()) || (self.ui.show_tuner && self.recorder.is_none())) {
             self.ensure_input();
         }
         self.tell_plugin_trouble();

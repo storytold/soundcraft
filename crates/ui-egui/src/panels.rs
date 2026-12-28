@@ -47,6 +47,7 @@ pub mod midi_editor;
 pub(crate) mod more_outputs;
 pub mod sampler_window;
 pub mod score_editor;
+pub mod tuner;
 pub mod video_window;
 pub mod windows;
 pub mod workspace;
