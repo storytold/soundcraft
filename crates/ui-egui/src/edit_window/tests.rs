@@ -489,6 +489,32 @@ fn the_track_height_button_fits_tracks_to_the_window() {
     assert_ne!(h.get_by_label("medium").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
 }
 
+/// Fit to Window with a row left out between two targets leaves room for that row, and the view
+/// scrolls to the first fitted track, so both targets fit the track area together.
+#[test]
+fn fit_to_window_with_a_row_between_the_targets_fits_them_in_the_view() {
+    let mut h = harness(4);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.selected_tracks = vec![s.tracks[1].id, s.tracks[3].id];
+    let (ids, name) = ([s.tracks[0].id, s.tracks[1].id, s.tracks[2].id, s.tracks[3].id], s.tracks[1].name.clone());
+    h.run_steps(4);
+    let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    h.get_by_label("Fit to Window").click();
+    h.run_steps(8);
+    let e = &h.state().engine;
+    let s = e.session();
+    for id in [ids[1], ids[3]] {
+        assert!(matches!(s.track(id).map(|t| t.height), Some(TrackHeight::Fit(_))), "{id:?} is fitted");
+    }
+    let row = |i: usize| super::layout::track_height(e, s.track(ids[i]).unwrap());
+    let span = row(1) + row(2) + row(3) + 2.0 * super::layout::GUTTER;
+    assert!(span <= view_h, "both targets and the row between take {span} of the {view_h} the track area has");
+    assert!(span > view_h - 3.0 * super::layout::GUTTER, "and fill it: {span} of {view_h}");
+    assert_eq!(h.state().edit_layout.scroll_y, row(0) + super::layout::GUTTER, "the first fitted track is at the top of the view");
+}
+
 fn harness(n: usize) -> Harness<'static, SoundApp> {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"count": n})).unwrap();

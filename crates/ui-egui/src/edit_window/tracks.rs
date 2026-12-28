@@ -750,7 +750,7 @@ fn send_views(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
 }
 
 /// Height in points for each track in `targets` to fill the Edit window's track area, leaving
-/// room for gutters, marker lanes and alternate playlists (falling back to Zoom Toggle's default
+/// room for gutters, marker lanes, alternate playlists and the rows left out between targets (falling back to Zoom Toggle's default
 /// height before the Edit window has been laid out).
 fn fit_track_height(app: &SoundApp, targets: &[u64]) -> f32 {
     let e = &app.engine;
@@ -765,14 +765,25 @@ fn fit_track_height(app: &SoundApp, targets: &[u64]) -> f32 {
     };
     let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
     let (above, below) = super::layout::gutters(s, &shown);
-    let first_shown = shown.first().map(|t| t.id);
-    let picked: Vec<(&Track, f32)> = shown.into_iter().zip(below).filter(|(t, _)| targets.contains(&t.id.0)).collect();
-    if picked.is_empty() {
+    let rows: Vec<(&Track, f32)> = shown.into_iter().zip(below).collect();
+    let targeted = |t: &Track| targets.contains(&t.id.0);
+    let (Some(first), Some(last)) = (rows.iter().position(|(t, _)| targeted(t)), rows.iter().rposition(|(t, _)| targeted(t))) else {
         return (view_h - super::layout::GUTTER).floor().clamp(16.0, f32::from(u16::MAX));
-    }
-    let top = if first_shown.is_some_and(|id| targets.contains(&id.0)) { above } else { 0.0 };
-    let overhead: f32 = top + picked.iter().map(|(t, g)| g + (super::layout::track_height(e, t) - e.shown_height(t).points())).sum::<f32>();
-    ((view_h - overhead) / picked.len() as f32).floor().clamp(16.0, f32::from(u16::MAX))
+    };
+    // The fit view starts at the first targeted row (see `height_menu`), so the gutter above the
+    // first shown row counts only when that row is targeted. A row left out between two targets
+    // keeps its height and its gutter, and the targets share what is left.
+    let top = if first == 0 { above } else { 0.0 };
+    let span = &rows[first..=last];
+    let picked = span.iter().filter(|(t, _)| targeted(t)).count();
+    let overhead: f32 = top
+        + span
+            .iter()
+            .map(|(t, g)| {
+                if targeted(t) { g + (super::layout::track_height(e, t) - e.shown_height(t).points()) } else { super::layout::track_height(e, t) + g }
+            })
+            .sum::<f32>();
+    ((view_h - overhead) / picked as f32).floor().clamp(16.0, f32::from(u16::MAX))
 }
 
 /// The track height presets with the track's shown height marked, plus Fit to Window, for `id`
@@ -792,7 +803,12 @@ pub(crate) fn height_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, selected
     if ui.selectable_label(matches!(current, Some(TrackHeight::Fit(_))), crate::localization::text("Fit to Window")).clicked() {
         let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
         let height = fit_track_height(app, &tracks);
-        let _ = app.run("track.height", json!({"tracks": tracks, "height": height, "fit": true}));
+        let s = app.engine.session();
+        let first = s.tracks.iter().find(|t| in_edit_window(s, t) && tracks.contains(&t.id.0)).map(|t| t.id);
+        // The fitted tracks are brought to the top of the view, which is what the height counts on.
+        if app.run("track.height", json!({"tracks": tracks, "height": height, "fit": true})).is_ok() {
+            app.edit_scroll_into_view = first.or(app.edit_scroll_into_view);
+        }
         ui.close();
     }
 }
