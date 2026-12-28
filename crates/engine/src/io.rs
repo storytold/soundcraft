@@ -1071,12 +1071,7 @@ impl Bounce {
         let BounceDelivery { sample_rate, normalize, fold_stereo } = delivery;
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         check_replaceable(path)?;
-        let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
-        // Literal ranges can bypass the command parser. Do not allow an invalid window to
-        // become a zero-length render or leave no headroom for the render's latency tail.
-        if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
-            return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
-        }
+        check_bounce_window("file.bounce_mix", r)?;
         let (source_frames, frames, channels) = bounce_plan(&s, r, fold_stereo, bus, sample_rate)?;
         let (fmt, layout_channels, fold) = bounce_layout(&s, bus, fold_stereo);
         if layout_channels != channels {
@@ -1993,6 +1988,18 @@ impl std::io::Seek for Out {
 
 const MAX_BOUNCE_SECS: f64 = 4.0 * 3600.0;
 
+// A literal range can bypass the command parser. A parsed start plus length
+// can also exceed the timeline even when each value is in bounds.
+fn check_bounce_window(command: &str, r: Range) -> Result<()> {
+    if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
+        return Err(EngineError::BadParams(
+            command.into(),
+            "the bounce range is outside the supported timeline or has its end before its start".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: SampleRate) -> Result<(usize, usize, usize)> {
     if rate == s.sample_rate {
         // The original streaming constructor also permits an empty render. Keep its behavior
@@ -2229,6 +2236,7 @@ impl StemBounce {
     /// One stem per audio, instrument and MIDI track that isn't inactive, into `dir`. A muted one gets a stem only when
     /// the mix still plays its pre-fader sends.
     pub fn new(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Self> {
+        check_bounce_window(BOUNCE_STEMS_ID, r)?;
         let s = e.session();
         if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
             return Err(EngineError::BadParams(BOUNCE_STEMS_ID.into(), "bounces are limited to 4 hours".into()));

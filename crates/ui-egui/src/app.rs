@@ -47,6 +47,8 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            menu_model: None,
+            edit_states: None,
             recent_checking: None,
             recent_opened_since: Vec::new(),
             recent_repaint: Default::default(),
@@ -174,6 +176,8 @@ impl SoundApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             agent_input_roots: None,
+            agent_input_hold: false,
+            gesture_frame: None,
             remote_request: false,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
@@ -341,9 +345,20 @@ impl SoundApp {
         self.agents.as_mut()
     }
 
-    /// Agent input has all been applied: what runs next is the person's again.
+    /// The end of a UI pass: once an agent's input has all been applied, its folders are due for release. They stay
+    /// until the next frame has run the menu bar row that input may have picked (`end_agent_input`), however many
+    /// passes this frame takes.
     pub(crate) fn release_agent_input(&mut self) {
-        if self.agent_input_roots.is_some() && !crate::control::gesture_pending(self) {
+        if !crate::control::gesture_pending(self) {
+            self.agent_input_hold = false;
+        }
+    }
+
+    /// The start of a frame, after `menubar::take_fired` and before the frame's own input: an agent's input applied in
+    /// an earlier frame is over, so what runs next is the person's again. Input not yet through a UI pass keeps its
+    /// folders (`run_request` sets `agent_input_hold` with them).
+    pub(crate) fn end_agent_input(&mut self) {
+        if !self.agent_input_hold && !crate::control::gesture_pending(self) {
             self.agent_input_roots = None;
         }
     }
@@ -739,6 +754,7 @@ impl SoundApp {
                 });
             });
             crate::control::synthetic_delivered(self, delivered);
+            self.gesture_frame = Some(ctx.cumulative_frame_nr());
             // The next control request queued behind this gesture (inspect, engine command or
             // screenshot) needs a logic tick to be drained now that the barrier is gone.
             ctx.request_repaint();
