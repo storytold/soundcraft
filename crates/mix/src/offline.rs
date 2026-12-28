@@ -2,7 +2,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
 use super::send_automation::SignalAge;
 use super::strip::strip_channels;
-use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, WarmUp, main_channels};
+use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, Wait, WarmUp, main_channels};
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
 /// 93 minutes of stereo at 48 kHz. Longer requests are truncated rather than exhausting memory;
@@ -67,7 +67,7 @@ impl Alignment {
     pub fn of(s: &Session, range: Range) -> Self {
         let mut render = RangeRender::new(s, None, range, 1024);
         // Nobody hears this block, so no instrument has to have its sounds.
-        render.load_limit = INSTRUMENT_SETTLE;
+        render.wait.for_files = false;
         while render.done == 0 && render.next_block(s).is_some() {}
         Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency }
     }
@@ -85,9 +85,10 @@ const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
 /// milliseconds after its first block.
 const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The longest a render waits for hosted instruments while files are still being read. EZdrummer reads
-/// 1.8 GB for a kit, 4.4 s from a fast SSD. A plugin that never stops reading costs every render this long.
-const INSTRUMENT_LOAD_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The longest a render waits for its hosted instruments, all its waits together: they are longer while
+/// files are still being read. EZdrummer reads 1.8 GB for a kit, 4.4 s from a fast SSD. A plugin that
+/// never stops reading costs every render this long.
+const INSTRUMENT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long hosted inserts run on silence before a render, in seconds: long enough for a plugin that
 /// glides to a new value to arrive.
@@ -102,10 +103,19 @@ pub struct RangeRender {
     done: usize,
     total: usize,
     latency: usize,
-    /// The warm-up before the first block, once it began, and whether a latency changed since.
-    warming: Option<(Option<WarmUp>, bool)>,
-    /// See [`INSTRUMENT_LOAD_LIMIT`].
-    load_limit: std::time::Duration,
+    /// The start of the render while it goes on, see [`RangeRender::render_first`].
+    starting: Option<Starting>,
+    wait: Wait,
+}
+
+/// One try to render the first block of a [`RangeRender`].
+struct Starting {
+    /// The hosted instruments that warm up for it, if there are any.
+    instruments: Option<WarmUp>,
+    /// Whether a latency changed since it began.
+    changed: bool,
+    /// How many tries there were before.
+    before: usize,
 }
 
 impl RangeRender {
@@ -137,7 +147,17 @@ impl RangeRender {
         eng.set_offline(true);
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
-        RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0, warming: None, load_limit: INSTRUMENT_LOAD_LIMIT }
+        RangeRender {
+            eng,
+            bus,
+            tmp,
+            start: range.start,
+            done: 0,
+            total: len,
+            latency: 0,
+            starting: None,
+            wait: Wait::new(INSTRUMENT_SETTLE, INSTRUMENT_WAIT_LIMIT),
+        }
     }
 
     /// Delay compensation waits at least as long as `a` says, so a session with some tracks left out plays the
@@ -152,6 +172,12 @@ impl RangeRender {
         &mut self.eng
     }
 
+    /// Another longest wait than [`INSTRUMENT_WAIT_LIMIT`], so a test needn't take as long.
+    #[cfg(test)]
+    pub(crate) fn set_wait_limit(&mut self, limit: std::time::Duration) {
+        self.wait = Wait::new(INSTRUMENT_SETTLE, limit);
+    }
+
     fn render(&mut self, s: &Session, pos: Samples, n: usize) {
         match self.bus {
             Some(id) => {
@@ -162,83 +188,72 @@ impl RangeRender {
         }
     }
 
-    /// Warms the instruments up and lets the inserts settle on their first values, then gives the
-    /// plugins main-thread time, so what they queued while processing is delivered before the block
-    /// that follows. True when that changed a latency. `None` while the instruments need more time.
-    fn warm_up(&mut self, s: &Session) -> Option<bool> {
-        let (mut instruments, mut changed) = match self.warming.take() {
+    /// Goes on with the start of the render: warms the instruments up, lets the inserts settle on their
+    /// first values, and renders the first block, of `n` samples. False while that needs more time, so
+    /// the app can draw in between or drop the render: call it again.
+    ///
+    /// No UI idle loop reaches a bounce: before the warm-up or first block renders anything, this syncs
+    /// the fresh engine (its plugins only come into existence here) and flushes each plugin's UI-thread
+    /// work, so a queued VST3 connection message is delivered first (#1358). The warm-up processes
+    /// instruments and inserts, so it flushes again before the first block. Drive the render on the
+    /// host's registered UI thread, as the app's bounce slices and the CLI do: anywhere else the delivery
+    /// stays queued.
+    fn render_first(&mut self, s: &Session, n: usize) -> bool {
+        let mut now = match self.starting.take() {
             Some(begun) => begun,
-            None => (self.eng.start_warm_up(s, self.start, INSTRUMENT_WARM_UP_SECONDS), false),
-        };
-        if let Some(w) = &mut instruments {
-            match self.eng.continue_warm_up(s, w, INSTRUMENT_SETTLE, self.load_limit) {
-                Some(c) => changed |= c,
-                None => {
-                    self.warming = Some((instruments, changed));
-                    return None;
-                }
+            None => {
+                self.eng.ensure_synced(s);
+                let changed = self.eng.idle_plugins();
+                Starting { instruments: self.eng.start_warm_up(s, self.start, INSTRUMENT_WARM_UP_SECONDS), changed, before: 0 }
             }
+        };
+        if let Some(w) = &mut now.instruments {
+            let Some(changed) = self.eng.continue_warm_up(s, w, &mut self.wait) else {
+                self.starting = Some(now);
+                return false;
+            };
+            now.changed |= changed;
         }
         let range = Range::new(self.start, self.start.saturating_add(i64::try_from(self.total).unwrap_or(i64::MAX)));
-        let settled = self.eng.settle_inserts(s, self.bus, range, INSERT_SETTLE_SECONDS);
-        Some(self.eng.idle_plugins() || changed || settled)
+        now.changed |= self.eng.settle_inserts(s, self.bus, range, INSERT_SETTLE_SECONDS);
+        now.changed |= self.eng.idle_plugins();
+        self.render(s, self.start, n);
+        // Hosted plugins may only find their latency once they process, and apply it when they
+        // are restarted. If one did by the end of the first block, start over from a clean state, so that
+        // block and the latency trimmed off it line up too. The head trim is the first block's:
+        // a later change (an automated lookahead) moves the alignment from that block on, as in
+        // playback, since the audio before it has already gone out.
+        now.changed |= self.eng.idle_plugins();
+        if !now.changed {
+            return true;
+        }
+        // A plugin may settle in more than one step: start over until none changes, a few
+        // times at most.
+        if now.before == FIRST_BLOCK_TRIES {
+            log::warn!("a plugin's latency kept changing on the first block; the render may not line up with the timeline");
+            return true;
+        }
+        self.eng.reset_and_reprepare();
+        let instruments = self.eng.start_warm_up(s, self.start, INSTRUMENT_WARM_UP_SECONDS);
+        self.starting = Some(Starting { instruments, changed: false, before: now.before + 1 });
+        false
     }
 
     /// Renders one more block of the mix of `s` (the session given to [`RangeRender::new`]) and
     /// returns it as `(channels, n)`: the next `n` samples of the range lead each channel (none
-    /// while the mix's latency is still being skipped, or hosted instruments load). `None` once the
+    /// while the mix's latency is still being skipped, or the start takes longer). `None` once the
     /// range is done.
     pub fn next_block(&mut self, s: &Session) -> Option<(&[Vec<f32>], usize)> {
         if self.done >= self.total {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
-        // No UI idle loop reaches a bounce: before the warm-up or first block renders anything,
-        // sync the fresh engine (its plugins only come into existence here) and flush each
-        // plugin's UI-thread work, so a queued VST3 connection message is delivered first (#1358).
-        // The warm-up processes instruments and inserts, so flush again before the first block. The
-        // post-block `idle_plugins` below then carries every later block, the last included.
-        // Drive the render on the host's registered UI thread, as the app's bounce slices and
-        // the CLI do: anywhere else the delivery stays queued.
-        let mut warm_up_changed_latency = false;
-        if self.done == 0 {
-            if self.warming.is_none() {
-                self.eng.ensure_synced(s);
-                let changed = self.eng.idle_plugins();
-                self.warming = Some((self.eng.start_warm_up(s, self.start, INSTRUMENT_WARM_UP_SECONDS), changed));
-            }
-            // A piece at a time: an instrument can take seconds, and the app draws in between.
-            match self.warm_up(s) {
-                Some(changed) => warm_up_changed_latency = changed,
-                None => return Some((&self.tmp, 0)),
-            }
-        }
-        self.render(s, self.start + self.done as i64, n);
-        // Hosted plugins may only find their latency once they process, and apply it when they
-        // are restarted. If one did on the first block, start over from a clean state, so that
-        // block and the latency trimmed off it line up too. The head trim is the first block's:
-        // a later change (an automated lookahead) moves the alignment from that block on, as in
-        // playback, since the audio before it has already gone out.
-        if (self.eng.idle_plugins() || warm_up_changed_latency) && self.done == 0 {
-            // A plugin may settle in more than one step: start over until none changes, a few
-            // times at most.
-            let mut settled = false;
-            for _ in 0..FIRST_BLOCK_TRIES {
-                self.eng.reset_and_reprepare();
-                let warm_up_changed_latency = loop {
-                    if let Some(changed) = self.warm_up(s) {
-                        break changed;
-                    }
-                };
-                self.render(s, self.start, n);
-                if !(self.eng.idle_plugins() || warm_up_changed_latency) {
-                    settled = true;
-                    break;
-                }
-            }
-            if !settled {
-                log::warn!("a plugin's latency kept changing on the first block; the render may not line up with the timeline");
-            }
+        if self.done > 0 {
+            self.render(s, self.start + self.done as i64, n);
+            // Main-thread time after every block, the last included, see `render_first`.
+            self.eng.idle_plugins();
+        } else if !self.render_first(s, n) {
+            return Some((&self.tmp, 0));
         }
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.

@@ -164,12 +164,31 @@ pub(crate) struct WarmUp {
     restarted: Vec<TrackId>,
     /// How many waits are over.
     rounds: usize,
-    started: std::time::Instant,
     /// When this wait began.
     round: std::time::Instant,
-    /// How often the process had read from files, and when that last went up.
+    /// How often the process had read from files, and when that last went up since the warm-up began.
     reads: Option<u64>,
-    read: std::time::Instant,
+    read: Option<std::time::Instant>,
+}
+
+/// How long the warm-ups of one render may wait for hosted instruments, see [`MixEngine::continue_warm_up`].
+pub(crate) struct Wait {
+    /// How long each wait is at least.
+    settle: std::time::Duration,
+    /// Whether to wait longer while files are being read.
+    pub(crate) for_files: bool,
+    /// How long all of them may take together, and how long those that are over took, without the
+    /// processing in between. A start that is tried again goes on with what is left.
+    limit: std::time::Duration,
+    waited: std::time::Duration,
+    /// Whether the log says that the limit was reached.
+    warned: bool,
+}
+
+impl Wait {
+    pub(crate) fn new(settle: std::time::Duration, limit: std::time::Duration) -> Self {
+        Wait { settle, for_files: true, limit, waited: std::time::Duration::ZERO, warned: false }
+    }
 }
 
 /// Top of the clip effects gain slider; a stored or wired gain is clamped to it (#884).
@@ -738,25 +757,25 @@ impl MixEngine {
             warmed,
             restarted: Vec::new(),
             rounds: 0,
-            started: now,
             round: now,
             reads: soundcraft_vst3_host::reads_of_process(),
-            read: now,
+            read: None,
         })
     }
 
     /// Waits a moment for the instruments of `w` and gives them main-thread time, where some load their
     /// sounds. `None` while that goes on, so a window can draw in between: call it again. The wait is over
-    /// after `settle`, but not before `settle` has passed without the process reading a file, up to `limit`
-    /// in all. No plugin says when it has loaded, and EZdrummer reads its kit for seconds; what is still
-    /// missing at the first block is missing from the render.
+    /// after `wait.settle`, but not before that long has passed without the process reading a file, and
+    /// always once the waits of the render took `wait.limit` together. No plugin says when it has loaded,
+    /// and EZdrummer reads its kit for seconds; what is still missing at the first block is missing from
+    /// the render.
     ///
     /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
     /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
     /// In the end they are reset, and it's true when an instrument's latency changed meanwhile, in `idle`
     /// or while processing (VST3): it may only delay by it once prepared again. Offline only: it allocates
     /// and sleeps.
-    pub(crate) fn continue_warm_up(&mut self, s: &Session, w: &mut WarmUp, settle: std::time::Duration, limit: std::time::Duration) -> Option<bool> {
+    pub(crate) fn continue_warm_up(&mut self, s: &Session, w: &mut WarmUp, wait: &mut Wait) -> Option<bool> {
         for id in &w.waiting {
             if self.strips.get_mut(id).is_some_and(idle_restarts) && !w.restarted.contains(id) {
                 w.restarted.push(*id);
@@ -764,16 +783,20 @@ impl MixEngine {
         }
         let reads = soundcraft_vst3_host::reads_of_process();
         if reads != w.reads {
-            (w.reads, w.read) = (reads, std::time::Instant::now());
+            (w.reads, w.read) = (reads, Some(std::time::Instant::now()));
         }
-        let loading = w.read.elapsed() < settle;
-        if w.round.elapsed() < settle || (loading && w.started.elapsed() < limit) {
-            std::thread::sleep(WARM_UP_STEP);
-            return None;
+        let loading = wait.for_files && w.read.is_some_and(|read| read.elapsed() < wait.settle);
+        let waited = w.round.elapsed();
+        if loading || waited < wait.settle {
+            if wait.waited.saturating_add(waited) < wait.limit {
+                std::thread::sleep(WARM_UP_STEP);
+                return None;
+            }
+            if !std::mem::replace(&mut wait.warned, true) {
+                log::warn!("hosted instruments had {} s to load: one may miss sounds at the start of the render", wait.limit.as_secs());
+            }
         }
-        if loading && limit > settle {
-            log::warn!("files were still being read after {} s: an instrument may miss sounds at the start of the render", limit.as_secs());
-        }
+        wait.waited = wait.waited.saturating_add(waited);
         let WarmUp { pos, frames, ref restarted, .. } = *w;
         w.waiting.retain(|id| {
             let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
