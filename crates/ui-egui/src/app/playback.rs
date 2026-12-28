@@ -5532,6 +5532,20 @@ mod tests {
     }
 
     #[test]
+    fn a_writer_fault_during_post_roll_settles_the_pending_punch_immediately() {
+        use soundcraft_playback::record::Trouble;
+        for trouble in [Trouble::Disk("disk full".into()), Trouble::Bug("writer failed".into())] {
+            let (mut app, track, path, _) = pending_large_take("writer-post-roll");
+            app.input_failed(trouble);
+            assert!(!app.is_playing() && app.take_tail.is_none());
+            assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1);
+            assert!(app.ui.status.contains("The take is kept"), "{}", app.ui.status);
+            drop(app);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
     fn cancelling_a_deferred_punch_removes_the_pending_file() {
         let (mut app, track, path, _) = pending_large_take("cancel-post-roll");
         app.remote_request = true;
