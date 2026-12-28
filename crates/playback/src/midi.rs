@@ -1910,10 +1910,13 @@ mod backend {
         }
 
         pub(super) fn connect(port: &Port, on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
-            // SysEx is recorded: its buffers are queued, and each piece the driver gives back goes
-            // to the feed, which joins them. Clock and active sensing arrive and are dropped by
-            // the feed.
-            soundcraft_winmm_midi::Input::open(&port.port, true, Box::new(on_message))
+            // No SysEx buffers are queued. A device that goes away (or a virtual MIDI driver that
+            // drops every handle when one of its ports is removed or created) does not give them
+            // back: `midiInClose` then fails with MIDIERR_STILLPLAYING for good, the handle stays
+            // open, and the port is not heard again until SoundCraft restarts, nor, on the same
+            // driver, any port that comes back. So SysEx is not received on Windows, as before
+            // SysEx recording; clock and active sensing arrive and are dropped by the feed.
+            soundcraft_winmm_midi::Input::open(&port.port, false, Box::new(on_message))
         }
     }
 }
@@ -2117,7 +2120,7 @@ mod tests {
         f.begin_pass();
         f.receive(0, &[0x90, 60, 100]);
         f.receive(0, &xg_on);
-        // A long message comes in pieces (WinMM hands over 1 KiB at a time), with a clock byte
+        // A long message comes in pieces (as `soundcraft-winmm-midi` hands it over, 1 KiB at a time), with a clock byte
         // in the middle; a note from another port arrives meanwhile.
         f.receive(2, &[0xF0, 0x41, 0x10]);
         f.receive(1, &[0x90, 62, 100]);

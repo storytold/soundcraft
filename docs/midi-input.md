@@ -24,7 +24,8 @@ window.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
   through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*. A SysEx
-  message (a patch dump) reads *System Exclusive (SysEx)*.
+  message (a patch dump) reads *System Exclusive (SysEx)*; on Windows SysEx is not received for
+  now (see below).
 
 On Windows many MIDI drivers let only one program use a device at a time. While SoundCraft has
 a device open, another program may not be able to use it: untick the device here to give it up.
@@ -123,20 +124,22 @@ as they came. A long message takes time to arrive (a 4 KiB dump over a 5-pin MID
 last one did, as in Pro Tools, where a dump recorded with Wait for Note starts at the insertion
 point (Reference Guide p.1057). In loop recording that is in the round it began in. On macOS
 (CoreMIDI) and Linux (ALSA) the MIDI library hands a message that arrives in several parts over
-only once it is whole, so there such a message is placed where its last part arrived; Windows
-hands over each part as it comes. A SysEx message has no channel, so a track
-takes the SysEx of the device its input listens to (of every device when the input is *All*),
-whatever channel it is set to. A pass that received only SysEx still makes a clip. As in Pro Tools, only what arrives while recording is
-recorded: SysEx sent while the transport is stopped is not kept. A message longer than one
-delivery (Windows hands SysEx over 1 KiB at a time) is put together again. Sending recorded SysEx
-back to an instrument or device on playback is not there yet.
+only once it is whole, so there such a message is placed where its last part arrived. On Windows
+SysEx is not received for now: the buffers it needs are not given back by a driver whose device is
+unplugged, or, on some virtual MIDI drivers, whose other ports are removed or created, and every
+port of that driver could then not be heard again until SoundCraft restarts. A SysEx message has no
+channel, so a track takes the SysEx of the device its input listens to (of every device when the
+input is *All*), whatever channel it is set to. A pass that received only SysEx still makes a clip.
+As in Pro Tools, only what arrives while recording is recorded: SysEx sent while the transport is
+stopped is not kept. A message longer than one delivery is put together again. Sending recorded
+SysEx back to an instrument or device on playback is not there yet.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch, or System
 Exclusive) out of recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
 kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
 with the session. Real-time messages are not recorded, so their filter setting does not
 change a take. To record a SysEx dump alone, as in Pro Tools, choose **Only** and check System
-Exclusive. A filter change during recording applies to the next pass,
+Exclusive (not on Windows for now, see above). A filter change during recording applies to the next pass,
 so it cannot remove notes already played in this one.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.

@@ -29,8 +29,8 @@
 //! the first one arrived. An invalid message (`MIM_LONGERROR`) passes nothing on. The callback
 //! makes no WinMM call, as Microsoft's documentation of `MidiInProc` asks: a buffer that comes
 //! back is queued again by a thread of the connection's (`requeue`). SoundCraft opens its ports
-//! with SysEx (`soundcraft-playback`'s Windows `sys::connect`): its MIDI feed joins the pieces and
-//! applies the budget of the record pass.
+//! without SysEx (`soundcraft-playback`'s Windows `sys::connect`): a handle whose device went away
+//! with buffers queued cannot be closed, as the buffers never come back.
 //!
 //! This is one of SoundCraft's isolated `unsafe` crates: `unsafe` is denied crate-wide and
 //! allowed only in the private `ffi` module (the WinMM calls and the callbacks). The close

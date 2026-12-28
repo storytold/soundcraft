@@ -73,6 +73,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-28 | trivial | SysEx input on Windows is off again: with its buffers queued, a MIDI input whose device went away (or whose virtual driver dropped its handles) could not be closed, and every port of that driver stayed silent until a restart (#1890) |
 | 2026-12-28 | trivial | MIDI input on Windows: a port removed and added again faster than the two-second scan is heard again (a removal notice from Windows, or the driver closing the connection, marks the old connection), and every MIDI output connection is closed while the inputs open again, which an open output kept silent (#1890) |
 | 2026-12-25 | minor | Low Latency Monitoring mutes the software copy of a monitored input when one interface both records and plays |
 | 2026-12-25 | minor | Linux: the audio threads ask for real-time priority too, where the user may have it |
