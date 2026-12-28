@@ -1035,3 +1035,143 @@ fn a_track_deep_in_a_soloed_folder_is_heard() {
         assert!(settled(&physical[2]) > 0.3, "{depth}: heard on the path, {}", settled(&physical[2]));
     }
 }
+
+/// Puts a mono render of `level` in the pool and freezes `t` onto it.
+fn freeze_onto(s: &mut Session, t: TrackId, level: f32, channels: usize) {
+    let audio = SourceId(9_000 + t.0);
+    s.pool.insert(audio, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 48_000]; channels] })));
+    freeze::set_frozen_source(s, t, Some(audio));
+}
+
+/// A frozen track plays its render in place of its clips and inserts; fader, pan and mute still
+/// work. So AFL hears the render after the fader with the track's pan, PFL the render before the
+/// fader, at the neutral centre, as for a live track.
+#[test]
+fn afl_and_pfl_of_a_frozen_track_hear_its_render() {
+    let centre = gains(0.0, PanLaw::Minus3).0;
+    let (left, _) = gains(-1.0, PanLaw::Minus3);
+    for (mode, pan, want_l, want_r) in [
+        ("afl", 0.0, 0.3 * centre * db_to_gain(-6.0), 0.3 * centre * db_to_gain(-6.0)),
+        ("afl", -1.0, 0.3 * left * db_to_gain(-6.0), 0.0),
+        ("pfl", -1.0, 0.3 * centre, 0.3 * centre),
+    ] {
+        let mut s = phones_session(mode);
+        let a = dc_track(&mut s, 0.5, pan);
+        dc_track(&mut s, 0.125, 0.0);
+        freeze_onto(&mut s, a, 0.3, 1);
+        let tr = s.track_mut(a).unwrap();
+        (tr.mixer.volume_db, tr.mixer.solo) = (-6.0, true);
+        let (_, physical) = render(&mut device(4), &s, 0, 4);
+        assert!(
+            close(settled(&physical[2]), want_l) && close(settled(&physical[3]), want_r),
+            "{mode} pan {pan}: {} {} against {want_l} {want_r}",
+            settled(&physical[2]),
+            settled(&physical[3])
+        );
+    }
+    // Muted: silent in AFL, heard in PFL.
+    for (mode, want) in [("afl", 0.0), ("pfl", 0.3 * centre)] {
+        let mut s = phones_session(mode);
+        let a = dc_track(&mut s, 0.5, 0.0);
+        freeze_onto(&mut s, a, 0.3, 1);
+        let tr = s.track_mut(a).unwrap();
+        (tr.mixer.mute, tr.mixer.solo) = (true, true);
+        let (_, physical) = render(&mut device(4), &s, 0, 4);
+        assert!(close(settled(&physical[2]), want), "{mode} muted: {}", settled(&physical[2]));
+    }
+}
+
+/// A frozen routing folder soloed with its member in it: heard once, by the folder's output (the
+/// folder plays live while anything is soloed, as the solo needs).
+#[test]
+fn a_frozen_routing_folder_soloed_is_heard_once() {
+    let centre = gains(0.0, PanLaw::Minus3).0;
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        let bus = s.add_bus("Rf", ChannelFormat::Stereo);
+        let b = dc_track(&mut s, 0.5, 0.0);
+        let rf = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        let f = s.track_mut(rf).unwrap();
+        (f.mixer.input, f.mixer.volume_db, f.mixer.solo) = (Route::Bus(bus), -6.0, true);
+        let m = s.track_mut(b).unwrap();
+        (m.mixer.output, m.folder) = (Route::Bus(bus), Some(rf));
+        freeze_onto(&mut s, rf, 0.05, 2);
+        let (_, physical) = render(&mut device(4), &s, 0, 4);
+        let want = 0.5 * centre * if mode == "afl" { db_to_gain(-6.0) } else { 1.0 };
+        assert!(close(settled(&physical[2]), want), "{mode}: {} against {want}", settled(&physical[2]));
+    }
+}
+
+/// The first solo of a frozen track takes no memory.
+#[test]
+fn the_first_solo_of_a_frozen_track_takes_no_memory() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        let a = dc_track(&mut s, 0.5, 0.0);
+        dc_track(&mut s, 0.25, 0.0);
+        freeze_onto(&mut s, a, 0.3, 1);
+        let mut eng = device(4);
+        render(&mut eng, &s, 0, 3);
+        let before = (super::tests::places(&eng), eng.listen.places());
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let (_, physical) = render(&mut eng, &s, 3 * BLOCK, 3);
+        assert!(settled(&physical[2]) > 0.1, "{mode}: heard");
+        assert_eq!((super::tests::places(&eng), eng.listen.places()), before, "{mode}: the first solo grew a buffer");
+    }
+}
+
+/// Freezing and unfreezing a soloed track while it plays, behind a latent track so its alignment
+/// matters: the path neither steps nor doubles, in AFL and PFL.
+#[test]
+fn freezing_and_unfreezing_a_soloed_track_while_playing_never_steps_or_doubles() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        let a = dc_track(&mut s, 0.5, 0.0);
+        let late = dc_track(&mut s, 0.125, 0.0);
+        s.track_mut(late).unwrap().mixer.inserts[0] = Some(lookahead());
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let mut eng = device(4);
+        let (_, live) = render(&mut eng, &s, 0, 8);
+        let steady = settled(&live[2]);
+        let mut frozen = s.clone();
+        // The render is what the track plays live: the change is inaudible.
+        freeze_onto(&mut frozen, a, 0.5, 1);
+        let mut out = live[2].clone();
+        for (b, now) in [(8, &frozen), (16, &s), (24, &frozen)] {
+            let (_, p) = render(&mut eng, now, b * BLOCK, 8);
+            out.extend_from_slice(&p[2]);
+        }
+        let start = 4 * BLOCK;
+        let worst = out[start..].iter().map(|x| (x - steady).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "{mode}: the path moved by {worst} around a freeze");
+    }
+}
+
+/// A track with a latent insert, soloed and frozen while playing: its render has no latency, so its
+/// alignment grows by that much and is filled from the render. The path goes on along the same ramp
+/// with no gap, in AFL and in PFL (whose pre-fader line is filled too).
+#[test]
+fn a_latent_track_frozen_while_listened_goes_on_without_a_gap() {
+    let ramp: Vec<f32> = (0..48_000).map(|i| i as f32 / 96_000.0).collect();
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let src = SourceId(7_000);
+        s.pool.insert(src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![ramp.clone()] })));
+        let id = s.new_clip_id();
+        let tr = s.track_mut(a).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "ramp", src, 0, 0, 48_000));
+        (tr.mixer.inserts[0], tr.mixer.solo) = (Some(lookahead()), true);
+        let mut eng = device(4);
+        let (_, before) = render(&mut eng, &s, 0, 12);
+        let mut frozen = s.clone();
+        let render_src = SourceId(7_001);
+        frozen.pool.insert(render_src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![ramp.clone()] })));
+        freeze::set_frozen_source(&mut frozen, a, Some(render_src));
+        let (_, after) = render(&mut eng, &frozen, 12 * BLOCK, 12);
+        let path: Vec<f32> = before[2].iter().chain(&after[2]).copied().collect();
+        // Past the start-up: the ramp rises by a step a frame, so the second difference stays tiny.
+        let worst = path[4 * BLOCK..].windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "{mode}: a jump of {worst} when the track froze");
+    }
+}
