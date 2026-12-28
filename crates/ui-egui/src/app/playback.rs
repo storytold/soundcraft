@@ -4062,6 +4062,22 @@ mod tests {
         let _ = std::fs::remove_file(&take);
     }
 
+    /// New, Open and Close Session keep an input opened first with the output (reopened now it
+    /// would monitor a device cycle late), and close any other, as before: on WASAPI, ALSA or two
+    /// devices the microphone does not stay open for the next document.
+    #[test]
+    fn a_new_document_keeps_only_an_input_opened_first_with_the_output() {
+        for first in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let mut r = soundcraft_playback::record::Recorder::detached("Interface", 48_000, 1);
+            r.opened_first = first;
+            app.recorder = Some(r);
+            app.engine.transport_requests.push(TransportRequest::ResetSession);
+            app.handle_transport(0.0);
+            assert_eq!(app.recorder.is_some(), first, "opened first: {first}");
+        }
+    }
+
     #[test]
     fn the_autosaved_take_plan_carries_the_record_offset() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());

@@ -82,13 +82,17 @@ impl SoundApp {
         }
     }
 
-    /// New, Open or Close Session: the old capture ends with its document. The input stream stays
-    /// open: reopened now it would open after the output and, where callbacks run in open order,
-    /// monitor a device cycle late (see `Player::with_input`).
+    /// New, Open or Close Session: the old capture ends with its document. An input opened first
+    /// with the output keeps its stream: reopened now it would open after the output and monitor a
+    /// device cycle late (see `Player::with_input`). Any other input closes, and opens on the next
+    /// record or monitor.
     pub(super) fn close_input_for_new_document(&mut self) {
         match &mut self.recorder {
-            Some(r) => drop(r.finish()),
-            None => self.recorder_failed = false,
+            Some(r) if r.opened_first => drop(r.finish()),
+            _ => {
+                self.recorder = None;
+                self.recorder_failed = false;
+            }
         }
     }
 
