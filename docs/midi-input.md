@@ -76,7 +76,9 @@ clip with what its input received: notes with their velocities, controllers, pit
 program changes. During the pass, a MIDI or instrument track put in record starts recording at
 that moment, and one taken out of record ends its take there (a key still held then ends
 there). A key pressed before the change counts as played before it, also when the audio engine
-takes it in only afterwards.
+takes it in only afterwards. A key or controller played just after a track was put in record
+counts as played at the start of its take even when the audio engine placed it a little before
+(up to one audio buffer), so a short note there is not lost.
 While the audio engine has not yet answered an earlier pass (it may be stalled), a track put in record waits
 for it, the status line says so, and its take starts when the answer comes. A key already held when a track is put in record is recorded from that moment only
 when the track was playing it then (input monitoring on, and its MIDI input took the key from when it was pressed);

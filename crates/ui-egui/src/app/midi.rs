@@ -265,11 +265,17 @@ impl SoundApp {
                     // What arrived after it ended is not its own, wherever that was placed.
                     let to = span.to.map_or(events.len(), |p| p.entry);
                     // A span that started during the pass: a key held into it is recorded from
-                    // its start only when the track was sounding it then.
+                    // its start only when the track was sounding it then. What arrived after it
+                    // started was played while it recorded, but the audio engine stamps it with
+                    // the position it rendered up to less its age and the latency, which can be
+                    // before the span's start (at most one callback): it is taken as played at the
+                    // start, so a short note or a controller there is not left out as "before".
                     let held;
                     let events = match span.from {
                         Some(start) => {
-                            held = [heard_before(&events, &span, &devices), events.get(start.entry..to).unwrap_or_default().to_vec()].concat();
+                            let own =
+                                events.get(start.entry..to).unwrap_or_default().iter().map(|e| MidiTakeEvent { at: e.at.max(part.start), ..*e });
+                            held = [heard_before(&events, &span, &devices), own.collect()].concat();
                             &held[..]
                         }
                         None => events.get(..to).unwrap_or_default(),
@@ -1243,6 +1249,39 @@ mod tests {
             assert_eq!(note_spans(&app, 0), [vec![(47_000, 47_500)]], "looped: {looped}");
             assert!(note_spans(&app, 1).is_empty(), "looped: {looped}: {:?}", note_spans(&app, 1));
         }
+    }
+
+    /// What arrived after a track was put in record is part of its take, though the audio engine
+    /// stamps it with a position before the one the take starts at (it renders ahead of what is
+    /// heard, and stamps an event with the position of its callback): a short note or a
+    /// controller there is not left out as played before the take.
+    #[test]
+    fn a_short_note_stamped_before_the_start_of_a_take_that_began_just_before_it_is_kept() {
+        let mut app = recording(&["A", "B"]);
+        arm(&mut app, 0, true);
+        app.run("transport.record", serde_json::json!({})).unwrap();
+        app.handle_transport(0.0);
+        play_to(&mut app, 48_000);
+        let armed = app.engine.transport.position;
+        arm(&mut app, 1, true);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        entry(&mut app, armed - 500, 0x90, 60);
+        entry(&mut app, armed - 300, 0x80, 60);
+        entry(&mut app, armed - 200, 0xB0, 64);
+        play_to(&mut app, 96_000);
+        stop(&mut app);
+        assert_eq!(note_spans(&app, 1).len(), 1, "{:?}", note_spans(&app, 1));
+        let notes = &note_spans(&app, 1)[0];
+        assert!(notes.len() == 1 && notes[0].0 >= armed && notes[0].0 <= armed + 1_000, "the note starts with the take: {notes:?}");
+        let ctrls: usize = app.engine.session().tracks[1]
+            .clips()
+            .iter()
+            .map(|c| match &c.content {
+                soundcraft_model::ClipContent::Midi { sequence } => sequence.ctrls.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(ctrls, 1, "the controller is kept");
     }
 
     /// An audio track keeps its record enable through the pass: the command refuses the change.
