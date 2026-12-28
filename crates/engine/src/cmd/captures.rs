@@ -575,6 +575,9 @@ pub fn add_file(library: &Path, path: &Path) -> Result<Value> {
         return Err(EngineError::Io(format!("{}: not a .zip pack, a .nam file or an audio file", path.display())));
     }
     let name = path.file_name().ok_or_else(|| bad(ADD, "`path` names no file"))?;
+    if hidden(Path::new(name)) {
+        return Err(EngineError::Io(format!("{}: a hidden file, which the list leaves out: rename it first", path.display())));
+    }
     let to = library.join(name);
     let limit = most(path);
     let data = io::read_file_capped(path, limit)?;
@@ -826,6 +829,8 @@ mod tests {
         put(from.path(), "One.nam", &nam("pedal"));
         assert!(add().unwrap_err().contains("there already"));
         assert_eq!(std::fs::read(d.path().join("One.nam")).unwrap(), nam("amp"));
+        put(from.path(), ".Two.nam", &nam("amp"));
+        assert!(run("mix.capture_add", json!({"folder": d.path(), "path": from.path().join(".Two.nam")})).is_err(), "never listed");
         let set = |kind: &str| run("mix.capture_type", json!({"folder": d.path(), "path": d.path().join("One.nam"), "type": kind})).unwrap();
         set("Boost");
         #[cfg(unix)]
