@@ -62,6 +62,37 @@ fn rows(h: &Harness<'_, SoundApp>) -> (Vec<String>, Vec<String>) {
 }
 
 #[test]
+fn the_subset_name_is_searchable_and_selects_only_the_trimmed_clip() {
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 100]] };
+    let source = soundcraft_engine::io::add_source(&mut s, "Take", audio, None, FileFormat::Wav);
+    let whole = Clip::audio(s.new_clip_id(), "Take", source, 0, 0, 100);
+    let part = Clip::audio(s.new_clip_id(), "Take", source, 25, 100, 75);
+    let id = part.id;
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend([whole, part]);
+    let app = SoundApp::new(soundcraft_engine::Engine::new(s), None, Services::default());
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(300.0, 400.0))
+        .build_ui_state(|ui, app: &mut SoundApp| panels::clip_list(app, ui), app);
+    h.run_steps(3);
+    let (files, clips) = rows(&h);
+    assert_eq!(files.len(), 1);
+    assert!(!files[0].contains("subset"));
+    assert_eq!(clips, ["Take (1)", "Take (subset) (2)"]);
+    h.get_by_role_and_label(Role::TextInput, "Find clips").focus();
+    h.run_steps(1);
+    h.event(egui::Event::Text("subset".into()));
+    h.run_steps(2);
+    assert_eq!(rows(&h), (vec![], vec![clips[1].clone()]));
+    h.get_by_role_and_label(Role::ListBoxOption, &clips[1]).click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().edit.selected_clips, vec![id]);
+    assert_eq!(h.state().engine.session().tracks[0].clips()[1].name, "Take");
+}
+
+#[test]
 fn the_files_and_clips_switches_narrow_the_list_and_nothing_else() {
     let mut s = Session::default();
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
