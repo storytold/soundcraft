@@ -535,8 +535,8 @@ fn maximizer_true_peak_works_at_every_sample_rate() {
         x[300..302].fill(db_to_gain(-1.0));
         let out = run(p.as_mut(), &[x]).remove(0);
         let peak = gain_to_db(peak_between_samples(&padded(&out)));
-        // With room for only ten samples around a peak, at 8 kHz, it is found less exactly.
-        let over = if rate < 11_000.0 { 0.25 } else { 0.1 };
+        // With only six samples around a peak, at 8 kHz, it is found less exactly.
+        let over = if rate < 9_000.0 { 0.5 } else { 0.1 };
         assert!((-2.0..=-1.0 + over).contains(&peak), "{rate} Hz: {peak} dBTP");
     }
 }

@@ -524,7 +524,7 @@ pub static MAX_INFO: PluginInfo = PluginInfo {
 
 const MAX_LOOKAHEAD_MS: f32 = 1.5;
 /// Samples each point between two samples is worked out from, half of them on each side of it.
-/// Fewer at a low sample rate, where the lookahead has no room for as many.
+/// Fewer at a low sample rate, where at most half the lookahead is used for them.
 const PEAK_TAPS: usize = 32;
 /// Points worked out between two samples. With the samples themselves that is 8× oversampling,
 /// which reads a 20 kHz tone at 48 kHz at most 0.12 dB low.
@@ -538,9 +538,10 @@ struct PeakFinder {
 }
 
 impl PeakFinder {
-    /// For a lookahead of `la` samples, which always leaves the gain a sample to come down in.
+    /// For a lookahead of `la` samples, of which it takes at most half, so that at least half is left
+    /// for the gain to come down in.
     fn new(la: usize) -> Self {
-        let half = (PEAK_TAPS / 2).min(la.saturating_sub(1) / 2);
+        let half = (PEAK_TAPS / 2).min(la / 4);
         let (count, half) = (2 * half, half as f64);
         let mut points = [[0.0f32; PEAK_TAPS]; PEAK_POINTS];
         for (k, taps) in points.iter_mut().enumerate() {
@@ -573,9 +574,9 @@ impl PeakFinder {
 ///
 /// With `true_peak` on, it also turns down for the peaks between the samples, as a converter or a
 /// lossy encoder makes them. Those are estimates, so there the ceiling is no absolute guarantee:
-/// sound close to half the sample rate can still go over it. Such a peak is known only
-/// [`PEAK_TAPS`] / 2 samples later, so the average is shorter: the gain is down in time without more
-/// latency, and stays down over every sample the peak was worked out from. Switched during playback,
+/// sound close to half the sample rate can still go over it. Such a peak is known only half of the
+/// samples it is worked out from (up to [`PEAK_TAPS`] / 2) later, so the average is shorter: the gain
+/// is down in time without more latency, and stays down over every sample the peak was worked out from. Switched during playback,
 /// the gain goes over from one average to the other. Switched on, this is for the sound that comes in
 /// from then on: what is already waiting may only have its samples held. Switched off, the change waits
 /// until the sound that came in before is out ([`Self::due`]).
