@@ -411,7 +411,10 @@ proptest! {
         prop_assert!(!matches!(loaded, Err(EngineError::Internal(..))), "{loaded:?}");
         prop_assert!(loaded.is_ok() || !picks.is_empty() || keep < 1000, "the whole file is refused: {loaded:?}");
         if loaded.is_ok() {
-            prop_assert!(renders_finite_for(&e, &clip_ids(&e), 24_000), "{loaded:?}");
+            // From the first clip on the amp's own track too: silence would not try the amp.
+            let first = e.session().track_by_name("Bass").unwrap().clips().first().unwrap().id.0;
+            let others = clip_ids(&e).into_iter().filter(|id| *id != first).collect();
+            prop_assert!(renders_finite_for(&e, &others, 24_000), "{loaded:?}");
         } else {
             prop_assert!(serde_json::to_value(e.session()).unwrap() == session, "refused, but the session changed");
         }
