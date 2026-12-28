@@ -36,10 +36,13 @@ impl<T: Numeric> Widget for Number<'_, T> {
         let old = *self.value;
         let mut shown = Some(old.to_f64());
         let digits = if T::INTEGRAL { 0 } else { 2 };
+        // Match a bounded fractional track's hundredth-of-range increment,
+        // within the field's display precision and ordinary unit step.
+        let step = if T::INTEGRAL { 1.0 } else { ((self.bounds.end() - self.bounds.start()).abs() / 100.0).clamp(0.01, 1.0) };
         let mut field = NumberField::new(self.label.to_owned(), Bind::bound(&mut shown))
             .range(self.bounds)
-            .step(1.0)
-            .scrub_step(1.0)
+            .step(step)
+            .scrub_step(step)
             .max_decimals(digits)
             .whole_only(T::INTEGRAL)
             .unit(self.unit.to_owned())
@@ -72,11 +75,9 @@ pub fn slider<T: Numeric>(ui: &mut Ui, value: &mut T, range: RangeInclusive<T>, 
     let size = egui::vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
     ui.horizontal(|ui| {
         let (id, rect) = ui.allocate_space(size);
-        let mut track = craft_ui::value_drag::Slider::new(Bind::bound(&mut thumb), bounds)
-            .track_press(craft_ui::value_drag::TrackPress::OnPress)
-            .label(label.to_owned())
-            .id(id)
-            .show_at(ui, rect);
+        let slider = craft_ui::value_drag::Slider::new(Bind::bound(&mut thumb), bounds);
+        let slider = if T::INTEGRAL { slider.step(1.0) } else { slider };
+        let mut track = slider.track_press(craft_ui::value_drag::TrackPress::OnPress).label(label.to_owned()).id(id).show_at(ui, rect);
         if track.events.landed().is_some() {
             let next = T::from_f64(if T::INTEGRAL { thumb.round() } else { thumb });
             if *value != next {

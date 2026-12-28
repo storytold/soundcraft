@@ -58,7 +58,7 @@ pub(super) fn session_info(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let text = soundcraft_engine::inspect::session_text(&app.engine);
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.caption(egui::RichText::new(text).font(mono(11.0)));
+                ui.add(egui::Label::new(egui::RichText::new(text).font(mono(11.0))).selectable(true));
             });
         });
     super::escape::window(ctx, &shown, &mut open);

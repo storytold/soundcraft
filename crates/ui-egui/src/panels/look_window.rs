@@ -105,7 +105,9 @@ fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
         for (i, s) in SECTIONS.iter().enumerate() {
-            if ui.choice(i == current, text(s.label)).clicked() {
+            // The sidebar must follow the built-in visuals installed above,
+            // even when the draft Craft theme makes its controls unreadable.
+            if ui.selectable_label(i == current, text(s.label)).clicked() {
                 app.extra.look.section = i;
                 app.extra.look.error = None;
             }
@@ -172,12 +174,12 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.add_space(2.0);
 }
 
-/// A footer button that opens a file chooser: off, and saying `why_not`, where the app has none (the web build).
-// Recovery actions keep the built-in button face even when the draft makes
-// the rest of the interface unreadable. Craft chooses the ink on this face.
+/// Recovery actions keep the built-in button face even when the draft makes
+/// the rest of the interface unreadable. Craft chooses the ink on this face.
 fn recovery_action(ui: &egui::Ui, label: &str) -> crate::controls::Action {
     crate::controls::Action::new(label).fill(ui.visuals().widgets.inactive.bg_fill)
 }
+/// A footer button that opens a file chooser. Shows `why_not` when the platform has none.
 fn file_button(ui: &mut egui::Ui, label: &'static str, can_pick: bool, why_not: &'static str) -> egui::Response {
     ui.add_enabled(can_pick, recovery_action(ui, text(label))).on_disabled_hover_text(text(why_not))
 }

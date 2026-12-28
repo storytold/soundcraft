@@ -116,6 +116,11 @@ impl Widget for Caption {
 
 fn caption(ui: &mut Ui, text: WidgetText, mode: TextWrapMode) -> Response {
     let galley = text.into_galley(ui, Some(mode), ui.available_width(), TextStyle::Body);
+    // DocRun cannot express a background per section. Keep the source
+    // layout intact for badges whose foreground depends on that backing.
+    if galley.job.sections.iter().any(|s| s.format.background != Color32::TRANSPARENT) {
+        return ui.add(egui::Label::new(galley).selectable(false));
+    }
     let (id, rect) = ui.allocate_space(galley.size());
     let rect = ui.layout().align_size_within_rect(galley.size(), rect);
     let how = if mode == TextWrapMode::Truncate { Elide::End } else { Elide::Off };
@@ -197,6 +202,9 @@ impl Widget for Action {
         if self.small {
             pad.y = 0.;
         }
+        // Plain labels use the theme's normal face. A rich label already has
+        // a layout, so let Craft handle the button and paint that layout once.
+        let formatted = ui.is_enabled() && !matches!(&self.label, WidgetText::Text(_));
         let label = self.label.text().to_owned();
         let face = if self.small { TextStyle::Small } else { TextStyle::Button };
         let text = self.label.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, face);
@@ -268,6 +276,14 @@ impl Widget for Action {
                     matches!(event,
                     egui::Event::Key{key:egui::Key::Enter | egui::Key::Space, pressed:true,repeat:false,modifiers,..} if modifiers.is_none())
                 });
+            if formatted {
+                let ink = ui.visuals().text_color();
+                let face = craft_ui::primitives::FacePaint::new(id.value(), move |cx, area| {
+                    let start = egui::pos2(area.left(), rect.center().y - text.size().y * 0.5);
+                    cx.painter.with_clip_rect(rect).galley(start, text.clone(), ink);
+                });
+                item = item.sample(craft_ui::list::ThumbAspect::SQUARE, face).sample_only();
+            }
             let output = item.show_at(ui, rect);
             let mut response = output.response;
             response.rect = rect;
@@ -276,13 +292,17 @@ impl Widget for Action {
             }
             response
         } else if let Some(selected) = self.selected {
-            ToggleButton::new(label, Bind::given(selected))
-                .variant(craft_theme::Variant::GHOST)
-                .active_look(ActiveLook::Solid)
-                .id(id)
-                .show_at(ui, rect)
-                .edit
-                .response
+            let mut button =
+                ToggleButton::new(label, Bind::given(selected)).variant(craft_theme::Variant::GHOST).active_look(ActiveLook::Solid).id(id);
+            if formatted {
+                button = button.painted("");
+            }
+            let response = button.show_at(ui, rect).edit.response;
+            if formatted {
+                let start = rect.center() - text.size() * 0.5;
+                ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact_selectable(&response, selected).fg_stroke.color);
+            }
+            response
         } else {
             let variant = if self.frame { craft_ui::buttons::FILLED } else { craft_theme::Variant::GHOST };
             let mut button = Button::new(label).variant(variant).tight().id(id);
@@ -292,14 +312,21 @@ impl Widget for Action {
             if self.small {
                 button = button.size(craft_theme::ControlSize::Sm);
             }
+            if formatted {
+                button = button.painted("");
+            }
             let mut response = button.show_at(ui, rect).response;
+            if formatted {
+                let start = rect.center() - text.size() * 0.5;
+                ui.painter().with_clip_rect(rect).galley(start, text, ui.style().interact(&response).text_color());
+            }
             response.rect = rect;
             response
         }
     }
 }
-/// The picker face belongs to Craft. The popup shares the host's menu stack so
-/// Escape closes the list before the underlying dialog.
+/// Craft draws the picker. The host popup shares the dialog's input pass,
+/// so the dialog can also handle the Escape that dismisses the list.
 pub struct Picker {
     label: Option<WidgetText>,
     widget_key: egui::IdSalt,

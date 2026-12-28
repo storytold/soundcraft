@@ -81,7 +81,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
                                 ));
                                 ui.caption(crate::localization::text(text("message")));
                                 if let Some(path) = issue["path"].as_str() {
-                                    ui.caption(path);
+                                    ui.add(egui::Label::new(path).selectable(true));
                                 }
                             });
                         }
@@ -165,7 +165,7 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
         let per_min = f64::from(s.sample_rate.hz()) * 60.0 * 3.0 / 1_048_576.0;
         ui.caption(crate::localized_format!("Recording at 24-bit uses {per_min:.1} MB per mono track-minute", per_min = per_min));
         if let Some(p) = &app.engine.path {
-            ui.caption(crate::localized_format!("Session file: {p}", p = p));
+            ui.add(egui::Label::new(crate::localized_format!("Session file: {p}", p = p)).selectable(true));
         }
     });
     app.ui.show_disk_usage = open;
@@ -1370,7 +1370,9 @@ fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
                     row.col(|ui| {
                         let key = egui::Id::unique(("bus_name", name.clone()));
                         let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
-                        let response = ui.add(crate::controls::Input::new(&mut edit).desired_width(f32::INFINITY));
+                        // Rename on blur of the text editor itself. The shared input's
+                        // outer response does not own its text part's keyboard focus.
+                        let response = ui.add(egui::TextEdit::singleline(&mut edit).id(key.with("editor")).desired_width(f32::INFINITY));
                         let response = crate::widgets::named_text_field(response, &crate::localized_format!("Bus name: {name}", name = name));
                         ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
                         if response.lost_focus() && edit != name {
