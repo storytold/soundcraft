@@ -7562,6 +7562,82 @@ fn a_lagging_callback_leaves_one_waiting_plan_not_one_per_publication() {
 }
 
 #[test]
+fn a_callback_that_runs_while_the_next_plan_is_made_keeps_the_reference() {
+    // A changing signal shows any move in time.
+    let signal: Vec<f32> = (0..8192).map(|i| 0.1 + (i % 997) as f32 / 4000.0).collect();
+    let (mut s, _, _, _) = pdc_session(signal.clone());
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let start = Arc::new(s.clone());
+    let state = Arc::new(Mutex::new(AudioState::new(rx, test_shared(), Arc::clone(&start), 48_000.0, gtx)));
+    assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let fill = {
+        let state = Arc::clone(&state);
+        move || {
+            let mut out = vec![0.0f32; 2 * BLOCK];
+            state.lock().unwrap().fill(&mut out, 2);
+            out
+        }
+    };
+    fill();
+    fill();
+    // The reference reaches the output 240 frames late, in every block.
+    let on_time =
+        |out: &[f32], block: usize| out.as_chunks::<2>().0.iter().enumerate().all(|(i, x)| (x[1] - signal[block * BLOCK + i - 240]).abs() < 1e-4);
+
+    s.add_bus("Queued", soundcraft_model::ChannelFormat::Stereo);
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    let between = Arc::new(Mutex::new(Vec::new()));
+    side.before_queue = Some(Box::new({
+        let (between, fill) = (Arc::clone(&between), fill.clone());
+        move || between.lock().unwrap().extend(fill())
+    }));
+    s.add_bus("Next", soundcraft_model::ChannelFormat::Stereo);
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+
+    let between = between.lock().unwrap();
+    assert_eq!(between.len(), 2 * BLOCK, "the callback ran once");
+    assert!(on_time(&between, 2), "the queued edit played with its own plan");
+    assert!(on_time(&fill(), 3), "and the next edit with its own");
+}
+
+/// The next plan can also go into the publication that waits, whole or with new parts.
+#[test]
+fn a_plan_that_joins_the_waiting_publication_takes_the_earlier_one() {
+    for adds_bus in [false, true] {
+        let (mut s, vox, _, _) = pdc_session(vec![0.125; 8192]);
+        let (tx, _rx) = channel();
+        let (_gtx, grx) = channel();
+        let mut side = Side::new(48_000.0, grx);
+        let mut publish = |s: &Session, seal: bool| {
+            assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+            let slot = side.last_publication().unwrap();
+            if seal {
+                side.seal_publication();
+            }
+            slot
+        };
+        let earlier = publish(&s, true);
+        // The same routing: it brings no plan.
+        s.track_mut(vox).unwrap().mixer.volume_db = -6.0;
+        let waiting = publish(&s, false);
+        assert!(earlier.lock().unwrap().waits_with_path());
+        assert!(!waiting.lock().unwrap().waits_with_path());
+
+        if adds_bus {
+            s.add_bus("Next", soundcraft_model::ChannelFormat::Stereo);
+        } else {
+            s.track_mut(vox).unwrap().mixer.output = soundcraft_model::Route::Main;
+        }
+        assert!(Arc::ptr_eq(&waiting, &publish(&s, false)), "adds_bus={adds_bus}");
+        assert!(waiting.lock().unwrap().waits_with_path(), "adds_bus={adds_bus}");
+        assert!(!earlier.lock().unwrap().waits_with_path(), "adds_bus={adds_bus}");
+    }
+}
+
+#[test]
 fn live_path_edits_preserve_pending_and_incoming_transients() {
     use soundcraft_model::{Route, SendSlot, TrackKind};
     for moving in [false, true] {

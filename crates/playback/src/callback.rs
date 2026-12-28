@@ -2218,6 +2218,10 @@ pub(crate) struct Side {
     failed: Vec<(TrackId, usize)>,
     /// The transport runs, as of the last [`super::Player::idle`].
     pub(crate) playing: bool,
+    /// Called once a publication's plan and parts are made and before it is queued, for tests of
+    /// a callback that runs right there.
+    #[cfg(test)]
+    pub(crate) before_queue: Option<Box<dyn FnMut() + Send>>,
 }
 
 /// The longest [`Side::service_windows`] goes on to a next window.
@@ -2312,6 +2316,8 @@ impl Side {
             #[cfg(test)]
             failed: Vec::new(),
             playing: false,
+            #[cfg(test)]
+            before_queue: None,
         }
     }
 
@@ -2727,12 +2733,14 @@ impl Side {
         // coalescing slot. Build replacements before locking that slot.
         let key = PreparedPathPdc::session_key(&session);
         let mut path = (self.path_key != Some(key)).then(|| PathChange(PreparedPathPdc::prepare_reusing(&session, BLOCK, self.spare_path.take())));
-        if path.is_some() {
-            self.withdraw_waiting_plans();
-        }
+        let new_plan = path.is_some();
         // Keep only the last edit in the most recent pending slot. A rate change, new hosted
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
+        #[cfg(test)]
+        if let Some(hook) = &mut self.before_queue {
+            hook();
+        }
         let same_hosted = plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
         if same_hosted
             && ahead.is_none()
@@ -2754,11 +2762,17 @@ impl Side {
             drop(pending);
             drop(old_path);
             drop(old);
+            if new_plan {
+                self.withdraw_waiting_plans();
+            }
             self.path_key = Some(key);
             self.tracks = tracks;
             return true;
         }
         if same_hosted && self.replace_waiting(&session, &tracks, &mut path, auditions) {
+            if new_plan {
+                self.withdraw_waiting_plans();
+            }
             self.path_key = Some(key);
             self.tracks = tracks;
             return true;
@@ -2802,19 +2816,25 @@ impl Side {
         self.sent_format = Some(format);
         self.coalescible = Some(Arc::downgrade(&slot));
         self.publications.push(slot);
+        if new_plan {
+            self.withdraw_waiting_plans();
+        }
         true
     }
 
-    /// Takes the plan out of every earlier publication the callback has not used yet. A new plan
-    /// follows them in the queue and replaces the engine's plan at the first block that renders
-    /// after it, so those plans would only wait for memory: each one holds up to the per-plan
-    /// sample budget. A block that renders between two such publications plays with the plan
-    /// the engine has, or the strip's own delays when that plan is not for the session. A publication
-    /// the callback holds just now keeps its plan; the callback replaces it when it takes the next.
-    /// The plans are dropped after the slots are free again, so the callback never waits for it.
+    /// Takes the plan out of every publication before the newest that the callback has not used yet:
+    /// those plans would only wait for memory, as each one holds up to the per-plan sample budget.
+    /// Call it only once the new plan is in the newest publication, sent or already waiting. The
+    /// callback empties the queue before it renders, so it goes on to that plan before the next
+    /// block. Newest first: where it stops at a slot locked here, the publication it took just
+    /// before still has its plan, unless an earlier call took it. Only a callback that far behind
+    /// renders a session without its plan: with the engine's plan, or the strips' own delays when
+    /// that one is not for the session. A publication the callback holds just now keeps its plan;
+    /// the callback replaces it when it takes the next. The plans are dropped after the slots are
+    /// free again, so the callback never waits for it.
     fn withdraw_waiting_plans(&mut self) {
         let mut withdrawn = Vec::new();
-        for slot in &self.publications {
+        for slot in self.publications.iter().rev().skip(1) {
             if let Some(mut publication) = lock_if_free(slot)
                 && let Some(PathChange(Some(plan))) = publication.path.take()
             {
