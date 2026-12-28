@@ -891,13 +891,33 @@ fn hold_back(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Option<Place>],
 /// It also stays where another event left behind on that key was played over the same note ([`settle_pressure`]), and
 /// where it would go past the release that ends it, or a release past the pressure it ends ([`keep_pressure_order`]).
 pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note], trims_start: bool) {
+    pressure_follows_by(ctrls, before, after, trims_start, before);
+}
+
+/// [`pressure_follows`] for notes whose starts a swing moved, with the ends staying where they are. A note that keeps its
+/// end and starts earlier now was sounding from that earlier start before its swing: the events in the gap before it
+/// were played on it, so they are its own and are not taken for those of the note before.
+pub(super) fn pressure_follows_swung(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note]) {
+    let reach: Vec<Note> = before
+        .iter()
+        .zip(after)
+        .map(|(old, new)| {
+            let earlier = new.start < old.start && (new.channel, new.pitch) == (old.channel, old.pitch) && new.end() == old.end();
+            if earlier { Note { start: new.start, length: old.length.saturating_add(old.start.saturating_sub(new.start)), ..*old } } else { *old }
+        })
+        .collect();
+    pressure_follows_by(ctrls, before, after, false, &reach);
+}
+
+/// [`pressure_follows`], with `reach` as the notes `before` are taken to span when it is told which one an event belongs to.
+fn pressure_follows_by(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note], trims_start: bool, reach: &[Note]) {
     use soundcraft_midi::CtrlKind;
     let change = |i: usize| before.get(i).zip(after.get(i));
     let moved = |i: usize| change(i).is_some_and(|(old, new)| (old.start, old.channel, old.pitch) != (new.start, new.channel, new.pitch));
     if !has_pressure(ctrls) || !(0..before.len()).any(moved) {
         return;
     }
-    let (were, are) = (NotesByKey::new(before), NotesByKey::new(after));
+    let (were, are) = (NotesByKey::new(reach), NotesByKey::new(after));
     let place = |c: &soundcraft_midi::CtrlEvent, key: u8, owner: Option<(&KeyNote, bool)>| -> Option<Place> {
         let at = c.tick;
         let (owner, release) = owner.filter(|(n, _)| moved(n.index))?;

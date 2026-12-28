@@ -1,8 +1,8 @@
 //! Step grid on a MIDI clip: set or clear one step of one pitch, fill or randomize rows, swing the off-beat steps, and
 //! read the grid back.
 //! Turning a step on adds a note at its start, one step long; a swung step's note starts later and ends with the step. A
-//! note belongs to the step whose start is nearest.
-use super::midi::{note_map, pressure_follows, seq_mut, seq_ref};
+//! note belongs to the step whose start is nearest, or the one it starts after by exactly the swing's delay.
+use super::midi::{note_map, pressure_follows_swung, seq_mut, seq_ref};
 use super::{CommandSpec, always, bad, clip_id};
 use crate::clip_effects::step_swing_key;
 
@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Step",
             [],
             None,
-            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps are 0-based and lie on the grid of the song's bars, so step 0 starts at the grid line nearest to the clip start (counted from the bar the clip begins in) and the others follow at even distances, also past a bar the grid doesn't fill, so there two clips can have their steps in different places; a step at either end counts when at least half of it is in the clip; a note belongs to the step whose start is nearest to its own; idempotent: on adds one note of that pitch, one step long (velocity default 100; a step 0 that starts before the clip gets its note at the clip start, shorter by the part before it; an off-beat step of a clip with a swing gets its note later, ending with the step, see midi.step_swing); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch that belong to the step; a call that changes nothing adds no undo step",
+            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps are 0-based and lie on the grid of the song's bars, so step 0 starts at the grid line nearest to the clip start (counted from the bar the clip begins in) and the others follow at even distances, also past a bar the grid doesn't fill, so there two clips can have their steps in different places; a step at either end counts when at least half of it is in the clip; a note belongs to the step whose start is nearest to its own, and one exactly as late as the clip's swing on any step belongs to that step; idempotent: on adds one note of that pitch, one step long (velocity default 100; a step 0 that starts before the clip gets its note at the clip start, shorter by the part before it; an off-beat step of a clip with a swing gets its note later, ending with the step, see midi.step_swing); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch that belong to the step; a call that changes nothing adds no undo step",
             always,
             step_set
         ),
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Step Swing",
             [],
             None,
-            "{clip, amount: 0..100} → {swing, moved, note_map}; delays every second sixteenth, counted from the start of the bar the clip begins in, at 100 by a third of a sixteenth (as `swing` in event.quantize); moves the notes that start on those sixteenths or where the present swing puts them, and steps set later land there too; notes placed elsewhere by hand stay",
+            "{clip, amount: 0..100} → {swing, moved, note_map}; delays every second sixteenth, counted from the start of the bar the clip begins in, at 100 by a third of a sixteenth (as `swing` in event.quantize); moves the notes that start on those sixteenths or where the present swing puts them, and steps set later land there too; works in a clip too short for a step of the grid; a swung note keeps its end when that is on a 1/32 line and its length otherwise, judged from where the note is, so a short note that kept its length and now ends on such a line gets another length when the swing is set again; notes placed elsewhere by hand stay, but one that starts exactly as late as the present swing, also after an on-beat sixteenth, cannot be told from a swung note and moves too",
             always,
             step_swing
         ),
@@ -91,9 +91,14 @@ fn swing_ticks(percent: i64) -> i64 {
 
 impl Layout {
     /// The step whose start is nearest to `tick`, the earlier of two that are equally near, also outside the clip. A note
-    /// where the swing puts an off-beat is that step's, also in a grid so fine that the next step's start is nearer.
+    /// where the swing puts an off-beat is that step's, also in a grid so fine that the next step's start is nearer. So is
+    /// a note exactly as late as the swing on any step: a clip moved or a piece copied by an odd number of sixteenths has
+    /// its swung notes on other steps than the off-beats of its new place, and two of them must not fall into one step.
     fn nearest(&self, tick: i64) -> i64 {
         let at = tick.saturating_sub(self.origin);
+        if self.swing > 0 && at.rem_euclid(self.len) != 0 && at.saturating_sub(self.swing).rem_euclid(self.len) == 0 {
+            return at.saturating_sub(self.swing).div_euclid(self.len);
+        }
         let late = if off_beat(at.saturating_add(self.bar_step * self.len).saturating_sub(self.swing)) { self.swing } else { 0 };
         (at - late).saturating_add((self.len - 1) / 2).div_euclid(self.len)
     }
@@ -238,6 +243,12 @@ fn bool_param(cmd: &str, p: &Value, key: &str, default: bool) -> Result<bool> {
 }
 
 fn layout(e: &Engine, cmd: &str, p: &Value, id: ClipId) -> Result<Layout> {
+    layout_of(e, cmd, p, id, true)
+}
+
+/// The steps of a clip. `needs_step` refuses a clip too short to show a step of the grid; the swing does not need one,
+/// as a clip a sixteenth is too long for can still hold the delayed start of a note.
+fn layout_of(e: &Engine, cmd: &str, p: &Value, id: ClipId, needs_step: bool) -> Result<Layout> {
     let denom: i64 = match p.get("grid") {
         None | Some(Value::Null) => 16,
         Some(v) => v
@@ -267,7 +278,7 @@ fn layout(e: &Engine, cmd: &str, p: &Value, id: ClipId) -> Result<Layout> {
     let steps = (span - origin + len / 2) / len;
     // The clip can also cut its only step at both ends.
     let first = span.min(origin + len) - origin.max(0);
-    if steps <= 0 || first < len / 2 {
+    if needs_step && (steps <= 0 || first < len / 2) {
         return Err(bad(cmd, "the clip is too short for a step of this grid"));
     }
     let percent = s.edit.values.get(&step_swing_key(id)).map_or(0, |v| (*v as i64).clamp(0, 100));
@@ -378,8 +389,8 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.step_swing";
     let id = clip_id(p, CMD)?;
     let percent = int_param(CMD, p, "amount", 0..=100)?.ok_or_else(|| bad(CMD, "`amount` must be 0..100"))?;
-    // The sixteenths, whatever grid the steps were set with.
-    let l = layout(e, CMD, &json!({}), id)?;
+    // The sixteenths, whatever grid the steps were set with, and in a clip too short for one as well.
+    let l = layout_of(e, CMD, &json!({}), id, false)?;
     let new = swing_ticks(percent);
     let (mut before, mut after) = (Vec::new(), Vec::new());
     let (c, _, note_map) = edit_notes(e, CMD, id, |notes| {
@@ -406,8 +417,9 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
     })?;
     if c.updated > 0 {
         let ctrls = &mut seq_mut(e, id, CMD)?.ctrls;
-        // Aftertouch of a note that keeps its end keeps its time, so swinging back restores it.
-        pressure_follows(ctrls, &before, &after, false);
+        // Aftertouch of a note that keeps its end keeps its time, and one in the gap its swing left before it is the note's
+        // again, so swinging back restores it.
+        pressure_follows_swung(ctrls, &before, &after);
         ctrls.sort_by_key(|c| c.tick);
     }
     let key = step_swing_key(id);

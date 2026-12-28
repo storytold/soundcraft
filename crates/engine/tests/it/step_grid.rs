@@ -1002,3 +1002,61 @@ fn swing_still_takes_hold_of_the_notes_of_a_clip_that_was_moved() {
     swing(&mut e, clip, 0);
     assert_eq!(notes(&mut e, clip), straight);
 }
+
+/// Moved by a sixteenth, the clip keeps its swung thirty-seconds as steps of their own, also where the next line is nearer.
+#[test]
+fn swung_thirty_seconds_stay_their_own_steps_after_a_move_by_a_sixteenth() {
+    let (mut e, clip) = fixture();
+    let grid = |e: &mut Engine| {
+        let g = e.execute("midi.step_grid", &json!({"clip": clip, "grid": "1/32"})).unwrap();
+        g["rows"][0]["steps"].as_array().unwrap().iter().map(|s| s["step"].as_i64().unwrap()).collect::<Vec<_>>()
+    };
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 1, "grid": "1/32"})).unwrap();
+    swing(&mut e, clip, 100);
+    let all = grid(&mut e);
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().start = 6_000;
+    assert_eq!(grid(&mut e), all, "no two notes share a step");
+    let r = e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": 3, "on": false, "grid": "1/32"})).unwrap();
+    assert_eq!(r["removed"], 1, "a step clears one note");
+}
+
+/// A clip too short for a sixteenth can still hold the delayed start of a note.
+#[test]
+fn swing_works_in_a_clip_too_short_for_a_sixteenth() {
+    // 2 500 samples are 100 ticks, from the off-beat at tick 240.
+    let (mut e, clip) = fixture_at(6_000, 2_500);
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": 0, "length_ticks": 30})).unwrap();
+    swing(&mut e, clip, 100);
+    assert_eq!(starts(&mut e, clip, 36), [SIXTEENTH / 3]);
+    swing(&mut e, clip, 0);
+    assert_eq!(starts(&mut e, clip, 36), [0]);
+    assert!(e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": 0, "on": true})).is_err(), "a step still needs room");
+}
+
+/// A note that keeps its end starts later with the swing, which leaves aftertouch played on it in the gap before it. That is
+/// still the note's when the swing goes back, also where another note of the key overlaps it.
+#[test]
+fn swinging_back_gives_the_aftertouch_before_a_shortened_note_back_to_it() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
+    let key = CtrlKind::PolyPressure(36);
+    let note = |start, length| Note { pitch: 36, velocity: 100, release_velocity: 64, channel: 0, start, length };
+    let cases = [
+        (87, vec![note(240, 60), note(720, 120)], vec![(244, 70), (300, 0), (758, 60), (840, 0)]),
+        (100, vec![note(240, 700), note(720, 240)], vec![(750, 60)]),
+    ];
+    for (amount, notes, played) in cases {
+        let (mut e, clip) = fixture();
+        let id = soundcraft_model::ClipId(clip);
+        if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+            sequence.notes = notes;
+            sequence.ctrls = played.iter().map(|&(tick, value)| CtrlEvent { tick, channel: 0, kind: key, value }).collect();
+        }
+        swing(&mut e, clip, amount);
+        swing(&mut e, clip, 0);
+        let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session().find_clip(id).map(|(_, c)| &c.content) else {
+            panic!("a MIDI clip")
+        };
+        let ctrls: Vec<(i64, i32)> = sequence.ctrls.iter().map(|c| (c.tick, c.value)).collect();
+        assert_eq!(ctrls, played, "at {amount} %");
+    }
+}
