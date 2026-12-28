@@ -86,3 +86,7 @@ contribute it here under Apache-2.0 OR MIT. It is not taken from another product
 ## FreeBSD audio
 
 The FreeBSD build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/storytold/cpal/tree/46a1628163deed5c3304e042897cf061df6e6ab1) (Apache-2.0) with the [pulseaudio 0.3.2 client](https://crates.io/crates/pulseaudio/0.3.2) (MIT). Its licence is in `NOTICE`.
+
+## Audio thread priority
+
+Linux builds use [thread-priority 3.1.1](https://crates.io/crates/thread-priority/3.1.1) by Victor Polevoy (MIT) to ask for realtime priority. Its licence is in `NOTICE`.

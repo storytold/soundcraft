@@ -221,7 +221,9 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
         crate::localization::text("Groups Menu"),
     );
     menu.ctx.accesskit_node_builder(menu.id, |node| node.set_has_popup(egui::accesskit::HasPopup::Menu));
-    crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), |ui| groups_menu(app, ui, display, menu.id));
+    crate::widgets::button_menu(&menu, app.dialogs.open.is_none(), egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        groups_menu(app, ui, display, menu.id)
+    });
     let keys = crate::keymap::shown("track.group", ui.ctx().os().is_mac());
     let tip =
         if keys.is_empty() { crate::localization::text("New Group…").to_owned() } else { crate::localized_format!("New Group… ({})", keys) };
@@ -380,7 +382,7 @@ fn groups_menu(app: &mut SoundApp, ui: &mut Ui, display: &str, button: egui::Id)
     ui.separator();
     ui.menu_button(text("Display"), |ui| {
         for (show, label) in [("all", "All Groups"), ("edit", "Edit Groups"), ("mix", "Mix Groups")] {
-            if ui.radio(display == show, text(label)).clicked() {
+            if crate::widgets::radio(ui, display == show, text(label)).clicked() {
                 let _ = app.run("view.groups_display", json!({"show": show}));
                 ui.close();
             }

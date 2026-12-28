@@ -171,7 +171,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     }
     let dragged = dragged && app.edit_layout.selected_before.is_some();
     // What the mouse holds stays in the hand, wherever a palm comes down.
-    let by_finger = app.held_press.is_none_or(|(_, finger)| finger.is_some());
+    let by_finger = app.held_press.press.is_none_or(|(_, finger)| finger.is_some());
     let fingers = &mut app.edit_layout.fingers;
     let (near, soon) = ui.ctx().options(|o| (o.input_options.max_click_dist, o.input_options.max_double_click_delay));
     let (mut joined, mut factor, mut middle) = (false, 1.0, 0.0);
@@ -210,7 +210,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     }
     if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| pinched) {
         *taken = true;
-        app.taken_back.get_or_insert_default();
+        app.held_press.waiting.get_or_insert_default();
     }
     if factor != 1.0 && by_finger {
         let x = middle.clamp(tl.min.x, tl.max.x) - tl.min.x;
@@ -230,6 +230,8 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         swipe += delta.abs();
     }
     app.edit_layout.swipe = swipe;
+    // Asked in every pass, so a swipe that began on the tracks is known to be theirs.
+    let list_takes = crate::mix_window::list_takes_wheel(ui);
     // The view stands still in the frame of a press, so what was seen under the pointer is what gets pressed.
     let still = ui.input(|i| i.pointer.any_pressed());
     let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
@@ -241,7 +243,12 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         pan(app, -f64::from(delta.x));
     }
     if !horizontal && delta.y != 0.0 {
-        app.edit_layout.scroll_by(-delta.y, tl.height());
+        if list_takes {
+            // Nor does the scroll area around a low window scroll.
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+        } else {
+            app.edit_layout.scroll_by(-delta.y, tl.height());
+        }
     }
 }
 

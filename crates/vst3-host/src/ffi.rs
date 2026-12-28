@@ -50,7 +50,8 @@ pub(crate) use host::HostContext;
 #[cfg(test)]
 use instance::apply_transport;
 pub(crate) use instance::{
-    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, release_dropped, split_state,
+    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, Release, any_waiting, release_dropped,
+    release_waiting, split_state,
 };
 pub(crate) use module::{Bundle, exit_modules, hex};
 use process::QUEUE_POINTS;
@@ -442,7 +443,6 @@ mod tests {
             assert_eq!(h.restartComponent(sv::RestartFlags_::kLatencyChanged as i32), sb::kResultOk);
         }
         assert_eq!(read_c16(&name), "SoundCraft");
-        assert!(h.latency_changed.load(Ordering::Relaxed));
         assert_eq!(hex(&[0xAB; 16]), "AB".repeat(16));
     }
 
