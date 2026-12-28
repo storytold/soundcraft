@@ -225,6 +225,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "event.add_key_change",
     "setup.current_timecode",
     "setup.current_feet_frames",
     "setup.video_sync_offset",

@@ -1,7 +1,7 @@
 use super::{
     Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
-    Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared, StateGenerations,
-    StripMeter, TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
+    Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, PreparedPathPdc, Range, Receiver, Samples, Sender, Session, Shared,
+    StateGenerations, StripMeter, TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
@@ -159,7 +159,19 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
 /// to send newly retired resources into a second, possibly full, channel.
 pub(crate) type PublicationSlot = Mutex<Publication>;
 
+/// A routing change may also remove a plan.
+struct PathChange(Option<PreparedPathPdc>);
+
+/// Until a block renders, only the latest change needs to be installed. A
+/// contended return slot can defer retirement, never adoption of the next plan.
+enum PathTransfer {
+    Pending(PathChange),
+    Retired(PreparedPathPdc),
+}
+
 pub(crate) struct Publication {
+    path: Option<PathChange>,
+    retired_path: Option<PreparedPathPdc>,
     pub(crate) session: Option<Arc<Session>>,
     /// The number the MIDI outputs know the session by.
     generation: u64,
@@ -187,6 +199,17 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
+    #[cfg(test)]
+    pub(crate) fn retains_path(&self) -> bool {
+        self.retired_path.is_some()
+    }
+
+    /// Whether a path plan waits here for the callback.
+    #[cfg(test)]
+    pub(crate) fn waits_with_path(&self) -> bool {
+        self.path.as_ref().is_some_and(|change| change.0.is_some())
+    }
+
     fn new(
         session: Arc<Session>,
         generation: u64,
@@ -196,8 +219,10 @@ impl Publication {
         auditions: Option<Auditions>,
         ahead: Ahead,
     ) -> Self {
-        let Ahead { output, parts, mix, meters, slots } = ahead;
+        let Ahead { path, output, parts, mix, meters, slots } = ahead;
         Self {
+            path,
+            retired_path: None,
             session: Some(session),
             generation,
             instances,
@@ -226,6 +251,8 @@ type Rendered = (u64, soundcraft_time::SampleRate, usize);
 
 /// What is made ahead for the audio thread.
 struct Ahead {
+    /// When the routing graph changes.
+    path: Option<PathChange>,
     /// When the main format changes.
     output: Option<(Vec<Vec<f32>>, line::Line)>,
     parts: Option<Parts>,
@@ -274,6 +301,8 @@ pub(crate) struct AudioState {
     /// Rounds of the loop the render has begun and the playhead has not.
     rounds_ahead: u8,
     playing: bool,
+    rendered_since_reset: bool,
+    path_transfer: Option<(PathTransfer, Arc<PublicationSlot>)>,
     end: Option<Samples>,
     looped: Option<Range>,
     /// The block just rendered (planar, main channels), before it joins `line`.
@@ -459,6 +488,7 @@ fn new_engine(sr: f32) -> MixEngine {
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.audition = Vec::with_capacity(crate::audition::AUDITIONS);
     m.set_external_instances(true);
+    m.set_path_pdc_controlled();
     m.metronome = true;
     m.measure_loudness(true);
     m
@@ -501,6 +531,8 @@ impl AudioState {
             next: 0,
             rounds_ahead: 0,
             playing: false,
+            rendered_since_reset: false,
+            path_transfer: None,
             end: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             clock: None,
@@ -666,6 +698,9 @@ impl AudioState {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
+                        // Keep even an incompatible graph owned until the control-side return
+                        // slot is available. Rate checks keep its histories out of the render.
+                        self.mix.replace_path_pdc(old.replace_path_pdc(None));
                         self.mix.set_auditions(old.auditions());
                         // The auditions taken for the next block go with it (both hold
                         // `AUDITIONS`: nothing is allocated).
@@ -717,6 +752,7 @@ impl AudioState {
                     self.midi_waiting = None;
                     self.playing = true;
                     self.drop_waiting();
+                    self.rendered_since_reset = false;
                     self.mix.reset();
                     self.pass_started = true;
                 }
@@ -731,6 +767,7 @@ impl AudioState {
                     self.end = None;
                     self.looped = None;
                     self.drop_waiting();
+                    self.rendered_since_reset = false;
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
@@ -751,6 +788,7 @@ impl AudioState {
                     self.pos = at;
                     self.heard_from = at;
                     self.drop_waiting();
+                    self.rendered_since_reset = false;
                     self.mix.reset();
                 }
             }
@@ -789,7 +827,7 @@ impl AudioState {
             Ok(p) => p,
             Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => return false,
         };
-        self.install_publication(&mut publication);
+        self.install_publication(&mut publication, &slot);
         drop(publication);
         self.meters_due.push(Arc::clone(&slot));
         self.forget_meters();
@@ -798,7 +836,7 @@ impl AudioState {
         true
     }
 
-    fn install_publication(&mut self, publication: &mut Publication) {
+    fn install_publication(&mut self, publication: &mut Publication, slot: &Arc<PublicationSlot>) {
         let Some(session) = publication.session.take() else { return };
         self.session_generation = publication.generation;
         let rate_changed = (session.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5;
@@ -816,6 +854,7 @@ impl AudioState {
             });
             publication.old_mix = Some(std::mem::replace(&mut self.mix, mix));
             if let Some(old) = &mut publication.old_mix {
+                self.rendered_since_reset = false;
                 self.mix.take_hardware_channels(old);
                 self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
@@ -831,6 +870,19 @@ impl AudioState {
         // `adopt_from` and `sync` each need room for the plugins they retire, and each hand theirs back.
         self.mix.swap_retired(&mut publication.left_retired);
         self.mix.swap_retired(&mut publication.synced_retired);
+        if layout_changed {
+            self.rendered_since_reset = false;
+        }
+        // Leave the last rendered history in the mixer until the next render,
+        // even across transport boundaries and callbacks that only drain audio.
+        if let Some(path) = publication.path.take()
+            && let Some((previous, _)) = self.path_transfer.replace((PathTransfer::Pending(path), Arc::clone(slot)))
+        {
+            publication.path = Some(match previous {
+                PathTransfer::Pending(change) => change,
+                PathTransfer::Retired(old) => PathChange(Some(old)),
+            });
+        }
         self.mix.adopt_from(&mut publication.instances);
         self.mix.unload_from(&publication.failed);
         let nch = main_channels(&self.session);
@@ -860,6 +912,26 @@ impl AudioState {
         let Publication { gone, meters: [unsent, _], old_meters, .. } = publication;
         self.unsent.forget(gone, old_meters);
         self.unsent.expect(unsent);
+    }
+
+    fn install_render_path(&mut self) {
+        let Some((transfer, slot)) = self.path_transfer.take() else { return };
+        let old = match transfer {
+            PathTransfer::Pending(change) => {
+                let old = self.mix.replace_path_pdc(change.0);
+                if self.playing && self.rendered_since_reset {
+                    self.mix.warm_path_pdc_on_edit();
+                }
+                let Some(old) = old else { return };
+                old
+            }
+            PathTransfer::Retired(old) => old,
+        };
+        if let Ok(mut publication) = slot.try_lock() {
+            publication.retired_path = Some(old);
+        } else {
+            self.path_transfer = Some((PathTransfer::Retired(old), slot));
+        }
     }
 
     /// As on main, only synchronize the final installed document. Confirm a MIDI
@@ -1359,7 +1431,9 @@ impl AudioState {
         self.mix.recording = self.recording;
         self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
         self.mix.punch = self.punch;
+        self.install_render_path();
         self.mix.render(&self.session, self.next, n, &mut self.pending);
+        self.rendered_since_reset = self.playing;
         // The block played the auditions.
         self.mix.audition.clear();
         self.mix.audition_lost = false;
@@ -1614,6 +1688,11 @@ impl AudioState {
         // by a later callback.
         if self.playing || !self.recording {
             self.midi_started_at = None;
+        }
+        // A stopped transport might never ask for a block. Release the
+        // publication now when no uninterrupted playback history is at stake.
+        if !self.playing || !self.rendered_since_reset {
+            self.install_render_path();
         }
         self.finish_publication_sync();
         let next = self.next_heard(speed);
@@ -2298,6 +2377,9 @@ pub(crate) struct Side {
     /// The maker and the tracks from before that one, which brought no hosted plugin. An edit that changes the
     /// structure takes its place with parts made from these, or they would pile up while no callback comes.
     before: Option<(PartsMaker, HashSet<TrackId>)>,
+    path_key: Option<(usize, u32)>,
+    // One bounded set of delay buffers from a completed publication.
+    spare_path: Option<PreparedPathPdc>,
     /// The main format of the session last sent.
     sent_format: Option<ChannelFormat>,
     /// How many of the device's channels the output paths can play on.
@@ -2317,6 +2399,10 @@ pub(crate) struct Side {
     failed: Vec<(TrackId, usize)>,
     /// The transport runs, as of the last [`super::Player::idle`].
     pub(crate) playing: bool,
+    /// Called once a publication's plan and parts are made and before it is queued, for tests of
+    /// a callback that runs right there.
+    #[cfg(test)]
+    pub(crate) before_queue: Option<Box<dyn FnMut() + Send>>,
 }
 
 /// The longest [`Side::service_windows`] goes on to a next window.
@@ -2406,6 +2492,8 @@ impl Side {
             feeds: Vec::new(),
             coalescible: None,
             before: None,
+            path_key: None,
+            spare_path: None,
             sent_format: None,
             hardware: 0,
             tracks: HashSet::new(),
@@ -2415,6 +2503,8 @@ impl Side {
             #[cfg(test)]
             failed: Vec::new(),
             playing: false,
+            #[cfg(test)]
+            before_queue: None,
         }
     }
 
@@ -2448,7 +2538,17 @@ impl Side {
         }
         // The control thread is the final strong owner. It does not release a slot
         // merely because the callback has marked completion while still holding it.
-        self.publications.retain(|p| Arc::strong_count(p) != 1);
+        self.publications.retain(|p| {
+            if Arc::strong_count(p) != 1 {
+                return true;
+            }
+            if let Ok(mut publication) = p.try_lock()
+                && let Some(retired) = publication.retired_path.take()
+            {
+                self.spare_path = Some(retired);
+            }
+            false
+        });
         self.inputs.retain(|r| Arc::strong_count(r) != 1);
         self.feeds.retain(|f| Arc::strong_count(f) != 1);
     }
@@ -2915,9 +3015,18 @@ impl Side {
         self.note_frozen(plan.frozen.clone(), plan.plays_input.clone());
         let tracks = session.tracks.iter().map(|t| t.id).collect();
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
+        // A same-shape edit keeps either the live plan or the plan already in the
+        // coalescing slot. Build replacements before locking that slot.
+        let key = PreparedPathPdc::session_key(&session);
+        let mut path = (self.path_key != Some(key)).then(|| PathChange(PreparedPathPdc::prepare_reusing(&session, BLOCK, self.spare_path.take())));
+        let new_plan = path.is_some();
         // Keep only the last edit in the most recent pending slot. A rate change, new hosted
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
+        #[cfg(test)]
+        if let Some(hook) = &mut self.before_queue {
+            hook();
+        }
         let same_hosted = plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
         if same_hosted
             && ahead.is_none()
@@ -2926,6 +3035,7 @@ impl Side {
             && pending.session.as_ref().is_some_and(|s| s.main_format() == session.main_format())
         {
             let old = pending.session.replace(Arc::clone(&session));
+            let old_path = path.and_then(|change| pending.path.replace(change));
             pending.generation = self.revision;
             if auditions.is_some() {
                 pending.auditions = auditions;
@@ -2936,11 +3046,20 @@ impl Side {
                 }
             }
             drop(pending);
+            drop(old_path);
             drop(old);
+            if new_plan {
+                self.withdraw_waiting_plans();
+            }
+            self.path_key = Some(key);
             self.tracks = tracks;
             return true;
         }
-        if same_hosted && self.replace_waiting(&session, &tracks, auditions) {
+        if same_hosted && self.replace_waiting(&session, &tracks, &mut path, auditions) {
+            if new_plan {
+                self.withdraw_waiting_plans();
+            }
+            self.path_key = Some(key);
             self.tracks = tracks;
             return true;
         }
@@ -2954,6 +3073,7 @@ impl Side {
         let replaceable = plan.handles.is_empty() && plan.rate == self.rate;
         let format = session.main_format();
         let ahead = Ahead {
+            path,
             output: (self.sent_format != Some(format)).then(|| new_output(main_channels(&session), self.hardware)),
             parts,
             mix: ((plan.rate - self.rate).abs() > 0.5).then(|| {
@@ -2978,10 +3098,36 @@ impl Side {
         let maker = maker.unwrap_or_else(|| self.maker.clone());
         let before = (std::mem::replace(&mut self.maker, maker), std::mem::replace(&mut self.tracks, tracks));
         self.before = replaceable.then_some(before);
+        self.path_key = Some(key);
         self.sent_format = Some(format);
         self.coalescible = Some(Arc::downgrade(&slot));
         self.publications.push(slot);
+        if new_plan {
+            self.withdraw_waiting_plans();
+        }
         true
+    }
+
+    /// Takes the plan out of every publication before the newest that the callback has not used yet:
+    /// those plans would only wait for memory, as each one holds up to the per-plan sample budget.
+    /// Call it only once the new plan is in the newest publication, sent or already waiting. The
+    /// callback empties the queue before it renders, so it goes on to that plan before the next
+    /// block. Newest first: where it stops at a slot locked here, the publication it took just
+    /// before still has its plan, unless an earlier call took it. Only a callback that far behind
+    /// renders a session without its plan: with the engine's plan, or the strips' own delays when
+    /// that one is not for the session. A publication the callback holds just now keeps its plan;
+    /// the callback replaces it when it takes the next. The plans are dropped after the slots are
+    /// free again, so the callback never waits for it.
+    fn withdraw_waiting_plans(&mut self) {
+        let mut withdrawn = Vec::new();
+        for slot in self.publications.iter().rev().skip(1) {
+            if let Some(mut publication) = lock_if_free(slot)
+                && let Some(PathChange(Some(plan))) = publication.path.take()
+            {
+                withdrawn.push(plan);
+            }
+        }
+        drop(withdrawn);
     }
 
     /// The engine may have as many offers waiting as it keeps, and refuse the next one with its larger tables.
@@ -2996,7 +3142,13 @@ impl Side {
 
     /// Puts `session`, which brings no hosted plugin, in the place of the waiting publication. False when there is none
     /// it can replace. The parts are made before the slot is taken, so the callback never waits for them.
-    fn replace_waiting(&mut self, session: &Arc<Session>, tracks: &HashSet<TrackId>, auditions: Option<Auditions>) -> bool {
+    fn replace_waiting(
+        &mut self,
+        session: &Arc<Session>,
+        tracks: &HashSet<TrackId>,
+        path: &mut Option<PathChange>,
+        auditions: Option<Auditions>,
+    ) -> bool {
         let Some(slot) = self.coalescible.as_ref().and_then(Weak::upgrade) else { return false };
         let Some((maker, had)) = &self.before else { return false };
         let same = |p: &Publication| p.session.as_ref().is_some_and(|s| s.main_format() == session.main_format());
@@ -3008,11 +3160,13 @@ impl Side {
         let made = made.unwrap_or_else(|| maker.clone());
         let gone = had.difference(tracks).copied().collect();
         let may_retire = self.may_retire.max(self.maker.plugins());
-        let ahead = Ahead { output: None, parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
+        let ahead = Ahead { path: None, output: None, parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
         let mut next = Publication::new(Arc::clone(session), self.revision, Vec::new(), Vec::new(), gone, auditions, ahead);
         // What it replaces is dropped here, once the slot is free again.
         let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };
         next.auditions = next.auditions.or_else(|| pending.auditions.take());
+        // Without a new plan, the one that waits is still the one the engine needs.
+        next.path = path.take().or_else(|| pending.path.take());
         next.output = pending.output.take();
         std::mem::swap(&mut *pending, &mut next);
         drop(pending);
