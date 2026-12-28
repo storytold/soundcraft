@@ -299,9 +299,9 @@ pub struct SoundApp {
     /// A reopen pending after a device reset, done on the next frame: what to report once it is
     /// done (the cause, which side asked, and what the transport was doing).
     reopen_pending: Option<app::PendingReopen>,
-    /// What the transport was doing (recording, playing) when a slow ASIO clock stopped it, for
-    /// the idle recovery of the next frame to keep saying so (see `SoundApp::watch_output`).
-    clock_stop: Option<(bool, bool)>,
+    /// What the transport was doing (recording, playing) when a slow ASIO clock stopped it, and
+    /// when, for the idle recovery's status to keep saying so (see `SoundApp::watch_output`).
+    clock_stop: Option<(bool, bool, std::time::Instant)>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

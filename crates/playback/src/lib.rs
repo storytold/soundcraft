@@ -256,9 +256,12 @@ impl Player {
         record::Recorder::open_with(cfg).map_err(Into::into)
     }
 
-    /// What stopped the audio output, once: a bug in the engine, the device went away or asked
-    /// for a reset, stopped asking for audio while playing, or (ASIO) fell behind its clock. A
-    /// reset is told once more after any other trouble, so it is still reopened automatically.
+    /// What stopped the audio output: a bug in the engine, the device went away or asked for a
+    /// reset, stopped asking for audio while playing, or (ASIO) fell behind its clock. A bug, a
+    /// lost device and a reset are told once; a stall or a slow clock once for each
+    /// [`Player::play`], so a second Play on a stream that is still stalled or slow is stopped
+    /// again. A reset is told once more after any other trouble, so it is still reopened
+    /// automatically.
     pub fn trouble(&self) -> Option<OutputTrouble> {
         #[cfg(not(target_arch = "wasm32"))]
         let clock = {

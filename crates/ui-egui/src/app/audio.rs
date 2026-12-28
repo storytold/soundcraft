@@ -77,10 +77,12 @@ impl SoundApp {
             self.ui.status = reset_reopen_status(&pending, silent);
             return;
         }
-        // What a clock failure stopped last frame: said again if the idle recovery answers it now.
-        let clock_stop = self.clock_stop.take();
+        // What a clock failure stopped, while the idle recovery may still answer it: its status
+        // keeps saying so instead of replacing the stop's notice (and the take kept).
+        let clock_stop = self.clock_stop.filter(|(_, _, at)| at.elapsed() < CLOCK_STOP_NOTICE).map(|(recording, playing, _)| (recording, playing));
+        let mut outcome = soundcraft_playback::IdleRecovery::None;
         if let Some(p) = &mut self.player {
-            let outcome = p.recover_idle_asio(
+            outcome = p.recover_idle_asio(
                 self.engine.transport.playing,
                 self.engine.transport.recording,
                 !self.engine.transport_requests.is_empty(),
@@ -94,6 +96,15 @@ impl SoundApp {
             if let Some(status) = idle_recovery_status(outcome, &p.device_name, clock_stop) {
                 self.ui.status = status;
             }
+        }
+        // The stop is told until the recovery has settled (the stream is open again, or given up),
+        // the transport runs again, or the notice is too old to belong to what the recovery says.
+        let settled = matches!(
+            outcome,
+            soundcraft_playback::IdleRecovery::Reopened | soundcraft_playback::IdleRecovery::ReopenedSlow | soundcraft_playback::IdleRecovery::GaveUp
+        );
+        if settled || clock_stop.is_none() || self.engine.transport.playing || self.engine.transport.recording {
+            self.clock_stop = None;
         }
         let Some(p) = &self.player else { return };
         // While the device is away there is no output stream to run the transport: a Play (or a
@@ -142,7 +153,7 @@ impl SoundApp {
             self.recorder = None;
             self.recorder_failed = true;
             // The idle recovery may answer in the next frame: its status keeps this stop in it.
-            self.clock_stop = Some((recording, playing));
+            self.clock_stop = Some((recording, playing, std::time::Instant::now()));
         }
         self.ui.status = output_status(recording, playing, &cause, then);
     }
@@ -318,20 +329,22 @@ fn reset_reopen_status(pending: &PendingReopen, silent: bool) -> String {
     }
 }
 
+/// How long after a clock failure stopped the transport the idle recovery's status still says so.
+const CLOCK_STOP_NOTICE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The status line for an idle ASIO recovery attempt on device `name`, if it did anything.
-/// `stopped` is what a clock failure stopped just before (recording, playing): a slow stream that
-/// was reopened, or given up, keeps saying so, as the stop's own status line did.
+/// `stopped` is what a clock failure stopped (recording, playing): whatever the recovery found, a
+/// reopen, a device still away or a stream given up, keeps saying so, as the stop's own status
+/// line did.
 fn idle_recovery_status(outcome: soundcraft_playback::IdleRecovery, name: &str, stopped: Option<(bool, bool)>) -> Option<String> {
     use soundcraft_playback::IdleRecovery;
     let slow = crate::localization::text("stopped providing audio at its configured rate");
-    let (cause, then, stopped) = match outcome {
+    let (cause, then) = match outcome {
         IdleRecovery::None => return None,
-        IdleRecovery::Reopened => (crate::localization::text("is available again"), crate::localization::text("SoundCraft reopened it."), None),
-        IdleRecovery::ReopenedSlow => (slow, crate::localization::text("SoundCraft reopened it."), stopped),
-        IdleRecovery::Waiting => {
-            (crate::localization::text("is unavailable"), crate::localization::text("SoundCraft reopens it when it is back."), None)
-        }
-        IdleRecovery::GaveUp => (slow, crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."), stopped),
+        IdleRecovery::Reopened => (crate::localization::text("is available again"), crate::localization::text("SoundCraft reopened it.")),
+        IdleRecovery::ReopenedSlow => (slow, crate::localization::text("SoundCraft reopened it.")),
+        IdleRecovery::Waiting => (crate::localization::text("is unavailable"), crate::localization::text("SoundCraft reopens it when it is back.")),
+        IdleRecovery::GaveUp => (slow, crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.")),
     };
     let (recording, playing) = stopped.unwrap_or((false, false));
     Some(output_status(recording, playing, &format!("“{name}” {cause}"), then))
@@ -457,9 +470,15 @@ mod reset_tests {
         );
         let given_up = idle_recovery_status(IdleRecovery::GaveUp, "Model Mixer ASIO", Some((false, true))).unwrap();
         assert!(given_up.starts_with("Playback stopped: “Model Mixer ASIO” stopped providing audio at its configured rate."), "{given_up}");
-        // A device that was away is not a stop of the transport.
+        // A reopen that fails (the device is gone) or finds the device back does not replace the
+        // notice of the stopped take either.
+        let away = idle_recovery_status(IdleRecovery::Waiting, "Model Mixer ASIO", Some((true, true))).unwrap();
+        assert_eq!(
+            away,
+            "Recording stopped: “Model Mixer ASIO” is unavailable. The take is kept up to there. SoundCraft reopens it when it is back."
+        );
         let back = idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO", Some((true, true))).unwrap();
-        assert!(back.starts_with("Audio output: “Model Mixer ASIO” is available again."), "{back}");
+        assert!(back.starts_with("Recording stopped: “Model Mixer ASIO” is available again. The take is kept up to there."), "{back}");
     }
 
     #[test]
