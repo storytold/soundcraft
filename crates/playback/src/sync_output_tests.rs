@@ -1376,3 +1376,80 @@ fn a_locate_behind_the_loop_end_is_presented_at_the_loop_start() {
     let sample = block.sample_heard_at(at);
     assert!((0.0..frames as f64).contains(&sample), "presented at {sample}, not at the loop start");
 }
+
+/// On Windows the MIDI inputs close every MIDI output connection while they open again (#1890):
+/// a held worker closes its ports at once, ending what they hold, opens none while held, and
+/// opens them again, with a reset, when the hold is let go of.
+#[test]
+fn a_held_worker_closes_its_ports_until_the_hold_is_let_go_of() {
+    struct Link(Sender<(usize, Vec<u8>)>, usize, Arc<AtomicUsize>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send((self.1, bytes.to_vec()));
+            Ok(at)
+        }
+    }
+    impl Drop for Link {
+        fn drop(&mut self) {
+            self.2.fetch_add(1, Relaxed);
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (wire, got) = channel();
+    let (opens, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let stats = Arc::new(Stats::default());
+    let handle = {
+        let (view, stats, opens, closes) = (view.clone(), stats.clone(), opens.clone(), closes.clone());
+        std::thread::spawn(move || {
+            drive(view, Arc::new(Session::default()), rx, Default::default(), stats, move |_| {
+                let n = opens.fetch_add(1, Relaxed) + 1;
+                Ok((Link(wire.clone(), n, closes.clone()), None))
+            })
+        })
+    };
+    let worker = WorkerSender { tx, worker: handle.thread().clone() };
+    worker.send(routes(&[("VOUT", 0)], false)).unwrap();
+    let wait = Duration::from_secs(4);
+    let on = |n: usize| loop {
+        let (link, _) = got.recv_timeout(wait).expect("a message");
+        if link == n {
+            break;
+        }
+    };
+    on(1);
+    let mut workers = vec![worker.clone()];
+    let (held, all) = hold(&mut workers, Duration::from_secs(2));
+    assert!(all, "the worker said its ports are closed");
+    assert_eq!(held.workers(), 1);
+    assert_eq!(closes.load(Relaxed), 1, "VOUT's connection is closed before the hold returns");
+    assert!(!stats.connected().contains("VOUT"));
+    // Nothing is opened while held, though the port's retry comes round, and the worker waits
+    // for the release rather than spinning.
+    let turns = stats.iterations.load(Relaxed);
+    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(opens.load(Relaxed), 1);
+    let spun = stats.iterations.load(Relaxed) - turns;
+    assert!(spun < 50, "the held worker turned {spun} times in 1.3 s");
+    while got.try_recv().is_ok() {}
+    drop(held);
+    // Opened again: its reset encoder starts the pass from the top.
+    loop {
+        let (link, bytes) = got.recv_timeout(wait).expect("a message on the new connection");
+        if link == 2 {
+            assert_eq!(bytes, tick(0).to_vec());
+            break;
+        }
+    }
+    assert!(stats.connected().contains("VOUT"));
+    // A worker that went away is dropped from the list, and the hold still returns.
+    drop(workers);
+    let mut gone = vec![worker];
+    drop(handle);
+    let (dead_tx, _) = channel::<Update>();
+    gone.push(WorkerSender { tx: dead_tx, worker: std::thread::current() });
+    let (held, _) = hold(&mut gone, Duration::from_millis(50));
+    assert_eq!(gone.len(), 1, "the worker whose channel is closed is forgotten");
+    drop(held);
+}
