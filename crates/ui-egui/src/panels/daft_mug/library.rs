@@ -2,9 +2,9 @@
 //! the folder of its impulse responses.
 
 use super::style::{self, DIM, INK, Look};
+use super::word as tr;
 use super::{Cx, View, choose, choose_folder, pad_command, said};
 use crate::SoundApp;
-use crate::localization::text as tr;
 use egui::{Rect, Ui, vec2};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -222,7 +222,10 @@ pub(super) fn entries(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut V
 /// A folder as an address the system opens.
 fn url_of(folder: &Path) -> String {
     let path = folder.to_string_lossy().replace('\\', "/");
-    let path: String = path.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+    let path: String = path
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") })
+        .collect();
     if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") }
 }
 
@@ -291,7 +294,8 @@ fn answer(ui: &Ui, body: Rect, yes: &str) -> Option<bool> {
 }
 
 fn save(app: &mut SoundApp, cx: &Cx<'_>, view: &mut View, ask: &Ask) {
-    let clean = |s: &str| s.trim().chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).collect::<String>().trim().to_owned();
+    let clean =
+        |s: &str| s.trim().chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).collect::<String>().trim().to_owned();
     let Some(mut folder) = ask.kind.folder() else { return };
     let category = clean(&ask.category);
     if !category.is_empty() {

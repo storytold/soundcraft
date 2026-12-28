@@ -2,9 +2,9 @@
 //! ruler and a zoom.
 
 use super::style::{self, CYAN, DIM, INK, VIOLET};
+use super::word as tr;
 use super::{Cx, View, pads};
 use crate::SoundApp;
-use crate::localization::text as tr;
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_dsp::plugins::daft_mug::pad_param;
@@ -229,6 +229,10 @@ fn handle(p: &egui::Painter, wave: Rect, x: f32, start: bool, label: &str) {
 
 fn wheel(ui: &Ui, view: &mut View, resp: &egui::Response, wave: Rect) {
     let Some(at) = resp.hover_pos() else { return };
+    // With all of it on show there is nothing to zoom out of: the wheel goes on down the page.
+    if view.wave.zoom <= 1.0 && ui.input(|i| i.smooth_scroll_delta.y <= 0.0) {
+        return;
+    }
     let (turned, shift) = ui.input_mut(|i| (std::mem::take(&mut i.smooth_scroll_delta), i.modifiers.shift));
     let w = &mut view.wave;
     if shift || turned.x.abs() > turned.y.abs() {

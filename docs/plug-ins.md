@@ -16,6 +16,8 @@ Plugins, in the insert and instrument menus and in the plug-in panels. They are 
 - **Soundshed Guitar** (<https://github.com/webprofusion/soundshed-guitar>, AGPL-3.0, menu Guitar) is installed with its
   own installer, from <https://guitar.soundshed.com/downloads>: its window needs files that the installer puts beside the
   system's. The app finds it as a CLAP or a VST3 plug-in. Its name and logo aren't ours to use for anything else.
+- **Valvra**, the preamp of each mixer strip, is built in: its models are compiled from `crates/valvra` (GPL-3.0; see that
+  crate's README for what this means for a copy of the app that is passed on).
 - **To update:** take `<name>-plugins-windows.zip` (or `-linux.zip`, `-macos-universal.zip`) from the latest release of
   each project and put its `.clap` in the folder.
 - **The built-in effects** they replace are no longer offered, but are still there: sessions that use them sound as they

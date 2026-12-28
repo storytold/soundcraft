@@ -208,7 +208,10 @@ fn open_pad(e: &mut Engine, p: &Value) -> Result<Value> {
     let sample = find(&path, named).map(|f| read_source(e, &f.to_string_lossy())).transpose()?;
     let missing: Vec<&str> = (sample.is_none() && !named.is_empty()).then_some(named).into_iter().collect();
     let bpm = match &sample {
-        Some((source, _)) => super::tempo_of(&super::audio_of(e, PAD_OPEN, *source)?),
+        Some((source, _)) => {
+            let audio = super::audio_of(e, PAD_OPEN, *source)?;
+            super::tempo_of(&audio)
+        }
         None => 0.0,
     };
     let ins = held_mut(e, PAD_OPEN, t)?;

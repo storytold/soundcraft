@@ -1,4 +1,4 @@
-//! Daft Mug's window: pads are chosen, loaded from files dropped on them and swapped by dragging; every tab draws, and
+//! Daft Mug's window: pads are chosen, loaded from files dropped on them and swapped by dragging; every page draws, and
 //! every control in it has a name.
 
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
@@ -123,8 +123,24 @@ fn pads_take_dropped_files_and_change_places() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Where the control `name` is, the one that is lowest in the window if there are more.
+fn place(h: &Harness<'_, SoundApp>, name: &str) -> Pos2 {
+    h.get_all_by_label(name).map(|n| n.rect().center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap()
+}
+
+fn press(h: &mut Harness<'_, SoundApp>, name: &str) {
+    let at = place(h, name);
+    click(h, at);
+    h.run_steps(3);
+}
+
+fn named(h: &Harness<'_, SoundApp>, page: &str) {
+    let unnamed = h.unnamed_widgets();
+    assert!(unnamed.is_empty(), "{page}: {unnamed:?}");
+}
+
 #[test]
-fn every_tab_draws_and_names_its_controls() {
+fn every_page_draws_and_names_its_controls() {
     let d = folder("tabs");
     let one = hits(&d.join("beat.wav"));
     let (mut h, t) = harness();
@@ -132,23 +148,32 @@ fn every_tab_draws_and_names_its_controls() {
     for (id, v) in [("pad01_mode", 3.0), ("pad01_eq1_dyn", 1.0), ("pad01_fadein", 100.0), ("pad01_fadeout", 50.0), ("pad01_rv_type", 5.0)] {
         h.state_mut().run("mix.instrument_param", json!({"track": t.0, "param": id, "value": v})).unwrap();
     }
-    for (tab, holds) in [
-        ("Sound", "MIDI Learn"),
-        ("Envelope", "Fades of the sample"),
-        ("EQ", "Band 3"),
-        ("Effects", "Bitcrusher"),
-        ("Reverb", "Load a Response..."),
-        ("Slices", "Equal parts"),
-        ("Variants", "Variant 7"),
-    ] {
-        let at =
-            h.get_all_by_label(tab).map(|n| n.rect()).max_by(|a, b| a.min.x.total_cmp(&b.min.x).then(b.min.y.total_cmp(&a.min.y))).unwrap().center();
-        let at = h.get_all_by_label(tab).map(|n| n.rect().center()).filter(|c| c.x > 900.0).min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or(at);
-        click(&mut h, at);
-        h.run_steps(3);
-        assert!(h.query_all_by_label(holds).next().is_some(), "{tab} shows {holds}");
-        let unnamed = h.unnamed_widgets();
-        assert!(unnamed.is_empty(), "{tab}: {unnamed:?}");
+    h.run_steps(3);
+    named(&h, "pads");
+    press(&mut h, "Edit This Pad");
+    // Down the page of the editor, card after card.
+    let mut wanted =
+        vec!["Export as WAV...", "Session Tempo", "Zoom to Part", "MIDI Learn", "Fade-out", "Band on", "Bits", "Import a Response..."];
+    let middle = pos2(850.0, 700.0);
+    for _ in 0..60 {
+        named(&h, "editor");
+        wanted.retain(|w| h.query_all_by_label(w).next().is_none());
+        h.event(Event::PointerMoved(middle));
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -80.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(4);
+    }
+    assert!(wanted.is_empty(), "never seen: {wanted:?}");
+    press(&mut h, "Back");
+    for (button, holds) in [("Options", "Limiter ceiling"), ("Terms of Use...", "Back")] {
+        press(&mut h, button);
+        assert!(h.query_all_by_label_contains(holds).next().is_some(), "{button} shows {holds}");
+        named(&h, button);
     }
     let _ = std::fs::remove_dir_all(d);
 }
@@ -160,23 +185,22 @@ fn slices_and_variants_go_to_the_pads() {
     let (mut h, t) = harness();
     h.state_mut().run("mix.pad_load", json!({"track": t.0, "pad": 1, "path": one})).unwrap();
     h.run_steps(3);
-    let tab = |h: &Harness<'_, SoundApp>, name: &str| h.get_all_by_label(name).map(|n| n.rect().center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
-    let at = tab(&h, "Slices");
-    click(&mut h, at);
-    h.run_steps(3);
-    let at = h.get_by_label("Cut into 4 slices, on pads 1 to 4").rect().center();
-    click(&mut h, at);
+    press(&mut h, "Edit This Pad");
+    press(&mut h, "Slice to Pads...");
+    named(&h, "slices");
+    press(&mut h, "Spread over the Pads");
     assert_eq!(pads(&h, t).0.iter().filter(|p| p.source.is_some()).count(), 4);
     assert!((param(&h, t, "pad03_start").unwrap() - 0.5).abs() < 0.01);
+    press(&mut h, "Undo the Slicing");
+    assert_eq!(pads(&h, t).0.iter().filter(|p| p.source.is_some()).count(), 1);
 
-    let at = tab(&h, "Variants");
-    click(&mut h, at);
-    h.run_steps(2);
-    let at = h.get_by_label("Variant 4").rect().center();
-    click(&mut h, at);
+    press(&mut h, "Back");
+    press(&mut h, "Edit This Pad");
+    press(&mut h, "Mutate...");
+    named(&h, "variants");
+    press(&mut h, "Variant 4");
     assert_eq!(param(&h, t, "pad01_pitch"), None, "only listened to");
-    let at = h.get_by_label("Keep This Variant").rect().center();
-    click(&mut h, at);
+    press(&mut h, "Apply the Chosen Variant");
     assert!(param(&h, t, "pad01_pitch").is_some_and(|p| p != 0.0));
     let _ = std::fs::remove_dir_all(d);
 }

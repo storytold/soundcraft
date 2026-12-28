@@ -1,9 +1,9 @@
 //! A pad's editor: its sample and its export, its tempo, its waveform, and all its settings, card under card.
 
 use super::style::{self, DIM, INK, Look};
+use super::word as tr;
 use super::{Cx, Page, View, choose_new, eq, library, pad_command, pads, set, sound, turn_to, wave};
 use crate::SoundApp;
-use crate::localization::text as tr;
 use egui::{Align2, Rect, Ui, pos2, vec2};
 use serde_json::json;
 

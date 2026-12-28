@@ -423,39 +423,6 @@ fn draw_knob(p: &egui::Painter, r: Rect, at: f32, from: f32, lit: Color32) {
     console_skin::knob(p, c, rad, at);
 }
 
-/// A knob turned to `at`, 0 to 1, lit from `from` to there in `lit`.
-pub(crate) fn lit_knob(p: &egui::Painter, r: Rect, at: f32, from: f32, lit: Color32) {
-    draw_knob(p, r, at, from, lit);
-}
-
-/// A knob from nothing to all, 0 to 1. Dragging turns it, Ctrl finely; the arrow keys turn it while it has the focus; a
-/// double-click sets `reset`. Dimmed while what it sets is off.
-pub fn amount_knob(ui: &mut Ui, size: f32, value: &mut f32, reset: f32, on: bool, name: &str) -> Response {
-    let t = Tokens::current();
-    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value * 100.0), name));
-    if resp.dragged() {
-        let d = resp.drag_delta();
-        let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        *value = (*value + (d.x - d.y) * if fine { 0.0005 } else { 0.005 }).clamp(0.0, 1.0);
-    }
-    if resp.has_focus() {
-        let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
-        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
-        for (key, by) in [(egui::Key::ArrowUp, 0.01), (egui::Key::ArrowRight, 0.01), (egui::Key::ArrowDown, -0.01), (egui::Key::ArrowLeft, -0.01)] {
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-                *value = (*value + by).clamp(0.0, 1.0);
-            }
-        }
-    }
-    if resp.double_clicked() {
-        *value = reset;
-    }
-    draw_knob(ui.painter(), r, *value, 0.0, if on { t.solo } else { t.text_dim });
-    show_focus(ui.painter(), r, &resp);
-    resp
-}
-
 /// Format a pan value like a console: "<45", "0", "45>".
 pub fn pan_text(v: f32) -> String {
     let n = (v * 100.0).round() as i32;

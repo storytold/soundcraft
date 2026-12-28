@@ -2,7 +2,7 @@
 
 use super::View;
 use super::style::{self, ENGRAVED, LCD};
-use crate::localization::text as tr;
+use super::word as tr;
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 use soundcraft_dsp::plugins::daft_mug::Live;
 

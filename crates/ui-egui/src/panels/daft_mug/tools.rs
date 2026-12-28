@@ -1,9 +1,9 @@
 //! Cutting the pad's sample into slices, and variants of its sound.
 
 use super::style::{self, CYAN, DIM, GREEN, INK, Look, VIOLET};
+use super::word as tr;
 use super::{Cx, View, pad_command, pads, pages, wave};
 use crate::SoundApp;
-use crate::localization::text as tr;
 use crate::panels::midi_editor::audition;
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
@@ -54,7 +54,8 @@ impl Slices {
         if self.found.as_ref().is_some_and(|(s, k, _)| *s == sample && *k == key) {
             return;
         }
-        let how = if self.even { Slicing::Even(self.parts) } else { Slicing::Hits { sensitivity: self.sensitivity, min_ms: self.min_ms, snap: self.snap } };
+        let how =
+            if self.even { Slicing::Even(self.parts) } else { Slicing::Hits { sensitivity: self.sensitivity, min_ms: self.min_ms, snap: self.snap } };
         let l = audio.channel(0).unwrap_or_default();
         let r = audio.channel(1).unwrap_or(l);
         let starts = soundcraft_dsp::plugins::daft_mug::tools::slices(l, r, f64::from(audio.buffer.sample_rate), how, PADS - first);
@@ -111,7 +112,9 @@ pub(super) fn slices(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut Vi
         ui.painter().text(r.min + vec2(0.0, 20.0), Align2::LEFT_CENTER, tr("Load a sample to cut it."), style::font(13.0), DIM);
         return;
     }
-    let help = tr("Click a slice to hear it. Drag a mark to move it, double-click to add one or take it away. The file is never changed: each pad plays a part of the same sound.");
+    let help = tr(
+        "Click a slice to hear it. Drag a mark to move it, double-click to add one or take it away. The file is never changed: each pad plays a part of the same sound.",
+    );
     style::fit(ui.painter(), Rect::from_min_size(r.min, vec2(r.width(), 34.0)), egui::Align::Min, help, style::font(12.5), DIM, 2);
     let shown = Rect::from_min_size(r.min + vec2(0.0, 44.0), vec2(r.width(), (r.height() - 44.0 - 230.0).max(140.0)));
     draw_slices(app, ui, cx, view, shown);
@@ -132,7 +135,7 @@ pub(super) fn slices(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut Vi
             s.sensitivity = (n / 100.0).clamp(0.0, 1.0);
         }
         let mut at = (s.min_ms - 10.0) / 490.0;
-        let typed = line(ui, part(12.0, 590.0, 350.0), 110.0, (tr("Shortest slice"), &format!("{:.0} ms", s.min_ms)), &mut at);
+        let typed = line(ui, part(12.0, 590.0, 400.0), 160.0, (tr("Shortest slice"), &format!("{:.0} ms", s.min_ms)), &mut at);
         s.min_ms = typed.unwrap_or((10.0 + at * 490.0).round()).clamp(10.0, 500.0);
     }
     let label = part(54.0, 0.0, 100.0);
@@ -290,7 +293,9 @@ pub(super) fn variants(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut 
         ui.painter().text(r.min + vec2(0.0, 20.0), Align2::LEFT_CENTER, tr("Load a sample to vary its sound."), style::font(13.0), DIM);
         return;
     }
-    let help = tr("Click a variant to hear it on this pad, then Apply to keep it. Variant 0 is how the pad is now, to compare. Only settings change, never the sample, and it can be undone.");
+    let help = tr(
+        "Click a variant to hear it on this pad, then Apply to keep it. Variant 0 is how the pad is now, to compare. Only settings change, never the sample, and it can be undone.",
+    );
     style::fit(ui.painter(), Rect::from_min_size(r.min, vec2(r.width(), 34.0)), egui::Align::Min, help, style::font(12.5), DIM, 2);
     let part = |y: f32, x: f32, wide: f32| Rect::from_min_size(r.min + vec2(x, y), vec2(wide, 30.0));
     let v = &mut view.variants;

@@ -19,14 +19,14 @@ mod tools;
 mod wave;
 
 use super::{SoundApp, Ui, json};
-use crate::localization::text as tr;
 use egui::{Align2, Color32, Rect, Vec2, pos2, vec2};
 use soundcraft_dsp::plugins::daft_mug::{INFO, Live, PADS, live, pad_param};
 use soundcraft_mix::pads::Pads;
 use soundcraft_model::{Insert, SourceAudio, TrackId};
 use std::collections::HashMap;
 use std::sync::Arc;
-use style::{CYAN, DIM, INK, Look, tinted};
+use style::{DIM, INK, Look, tinted};
+use word as tr;
 
 /// The room the window's contents take at first, and at least.
 pub(super) const SIZE: Vec2 = vec2(1180.0, 790.0);
@@ -141,6 +141,15 @@ impl Cx<'_> {
 }
 
 /// Sets one of the chosen pad's parameters, as an undo step of its own.
+/// `text` in the interface's language, but for the names the plug-in has the same in every one.
+fn word(text: &str) -> &str {
+    match text {
+        "Pitch" | "Delay" | "DELAY" | "MIDI Learn" | "Gate" | "Retrigger" | "Loop" => text,
+        "One Shot" => "One-shot",
+        _ => crate::localization::text(text),
+    }
+}
+
 fn set(app: &mut SoundApp, cx: &Cx<'_>, what: &str, value: f32) {
     if let Some(p) = pad_param(cx.pad, what) {
         let _ = app.run("mix.instrument_param", json!({"track": cx.tid.0, "param": p.id, "value": value}));
@@ -384,7 +393,6 @@ fn choose_new(app: &SoundApp, title: &str, name: &str, ending: &str) -> Option<S
 fn choose_folder(app: &SoundApp) -> Option<String> {
     app.services.pick_folder.as_ref().and_then(|pick| pick(std::path::Path::new(""))).map(|p| p.to_string_lossy().into_owned())
 }
-
 
 /// Says what a command on files did.
 fn said(app: &mut SoundApp, v: &serde_json::Value) {

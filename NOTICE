@@ -446,3 +446,8 @@ SOFTWARE.
 Transcription: crates/transcribe/assets/tokens.txt is the multilingual vocabulary of Whisper
 (https://github.com/openai/whisper), MIT License, Copyright (c) 2022 OpenAI, as exported by sherpa-onnx
 (https://github.com/k2-fsa/sherpa-onnx, Apache License 2.0). The networks themselves are downloaded by the user.
+
+--------------------------------------------------------------------------------
+Valvra (crates/valvra/cpp/dsp)
+https://github.com/hwangtab/valvra, revision 10bdcb6db0d0cb8f5dd243dbedce74ea73e61393
+GNU General Public License, version 3: crates/valvra/LICENSE. An app built with it is passed on under that licence.

@@ -404,7 +404,7 @@ pub(super) fn value_box(ui: &mut Ui, r: Rect, key: egui::Id, (name, shown): (&st
         .id(key.with("field"))
         .font(type_)
         .text_color(ink)
-        .horizontal_align(egui::Align::Center)
+        .align(egui::Align2([egui::Align::Center, egui::Align::Center]))
         .frame(egui::Frame::NONE)
         .margin(egui::Margin::symmetric(2, 1));
     let resp = crate::widgets::named_text_field(ui.put(r.shrink(1.0), field), name);

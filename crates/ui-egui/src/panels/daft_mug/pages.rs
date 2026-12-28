@@ -1,9 +1,9 @@
 //! The options and the terms.
 
 use super::style::{self, DIM, INK, Look};
+use super::word as tr;
 use super::{Cx, Page, View, sound, turn_to};
 use crate::SoundApp;
-use crate::localization::text as tr;
 use egui::{Align2, Rect, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_dsp::plugins::daft_mug::INFO;

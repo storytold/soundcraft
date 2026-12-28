@@ -1,9 +1,9 @@
 //! The 16 pads, and what is done with one as a whole.
 
 use super::style::{self, CYAN, DIM, GREEN, INK, RED, VIOLET};
+use super::word as tr;
 use super::{Cx, Page, View, choose, library, pad_command, turn_to};
 use crate::SoundApp;
-use crate::localization::text as tr;
 use crate::panels::midi_editor::audition;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -195,7 +195,8 @@ fn paint(app: &SoundApp, ui: &Ui, cx: &Cx<'_>, view: &View, pad: usize, r: Rect,
 fn rename(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut View, pad: usize, r: Rect) {
     let Some((_, text, fresh)) = view.renaming.as_mut().filter(|(of, ..)| *of == pad) else { return };
     let at = Rect::from_center_size(r.center(), vec2(r.width() - 16.0, 28.0));
-    let field = egui::TextEdit::singleline(text).font(style::strong(15.0)).horizontal_align(egui::Align::Center).char_limit(60);
+    let field =
+        egui::TextEdit::singleline(text).font(style::strong(15.0)).align(egui::Align2([egui::Align::Center, egui::Align::Center])).char_limit(60);
     let resp = crate::widgets::named_text_field(ui.put(at, field), tr("Pad name"));
     if std::mem::take(fresh) {
         resp.request_focus();
@@ -246,9 +247,9 @@ fn gear(p: &egui::Painter, c: egui::Pos2, ink: Color32) {
     for i in 0..8 {
         let a = std::f32::consts::TAU * i as f32 / 8.0;
         let d = vec2(a.cos(), a.sin());
-        p.line_segment([c + d * 4.5, c + d * 8.3], Stroke::new(3.0, ink));
+        p.line_segment([c + d * 6.0, c + d * 8.5], Stroke::new(2.8, ink));
     }
-    p.circle_stroke(c, 4.6, Stroke::new(4.0, ink));
+    p.circle_stroke(c, 4.5, Stroke::new(3.8, ink));
 }
 
 /// Has the person choose a file for a pad.

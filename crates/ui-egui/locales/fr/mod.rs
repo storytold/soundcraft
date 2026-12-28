@@ -1484,6 +1484,196 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "50 Hz" => "50 Hz",
         "60 Hz" => "60 Hz",
         "Activate HEAT" => "Activer les préamplis",
+        "Terms of Use" => "Conditions d'utilisation",
+        "16-pad sampler" => "Sampler 16 pads",
+        "Nothing here" => "Rien ici",
+        "MIDI IN" => "MIDI IN",
+        "Voices: {n} / {most}" => "Voix : {n} / {most}",
+        "Pad chosen: {n}" => "Pad choisi : {n}",
+        "MIDI notes {first} → {last} by default" => "Notes MIDI {first} → {last} par défaut",
+        "MB" => "Mo",
+        "Audio CPU: {n} %" => "CPU audio : {n} %",
+        "Samples: {size}" => "Samples : {size}",
+        "Memory: {size}" => "Mémoire : {size}",
+        "Error: file not found ({name})" => "Erreur : fichier introuvable ({name})",
+        "No sample: drop a file on the pad, or use its folder" => "Aucun sample : déposez un fichier sur le pad, ou utilisez son dossier",
+        "Edit This Pad" => "Éditer ce pad",
+        "SAMPLE AND EXPORT" => "SAMPLE ET EXPORT",
+        "TEMPO AND STRETCHING (THE PITCH DOES NOT CHANGE)" => "TEMPO ET ÉTIREMENT (SANS CHANGER LE PITCH)",
+        "WAVEFORM" => "FORME D'ONDE",
+        "TONE, LEVEL AND MIDI" => "TONALITÉ, NIVEAU ET MIDI",
+        "ENVELOPE AND FADES" => "ENVELOPPE ET FONDUS",
+        "4-BAND EQUALIZER" => "ÉGALISEUR 4 BANDES",
+        "EFFECTS: SATURATION, BITCRUSHER, CHORUS, DELAY" => "EFFETS : SATURATION, BITCRUSHER, CHORUS, DELAY",
+        "CONVOLUTION REVERB" => "RÉVERBÉRATION À CONVOLUTION",
+        "Back" => "Retour",
+        "Load a Sample..." => "Charger un sample...",
+        "Mutate..." => "Mutate...",
+        "The exported file is as loud as it can be" => "Le fichier exporté est au niveau maximal",
+        "Zoom out (or the wheel)" => "Zoom arrière (ou la molette)",
+        "Zoom in (or the wheel on the waveform)" => "Zoom avant (ou la molette sur la forme d'onde)",
+        "Shows the whole file" => "Affiche tout le fichier",
+        "Zoom to Part" => "Zoom région",
+        "Shows the part that plays" => "Affiche la région lue",
+        "Reset the Part" => "Réinitialiser la région",
+        "From 0 % to 100 % (the file is never changed)" => "De 0 % à 100 % (le fichier n'est jamais modifié)",
+        "Plays the part backwards (without changing the file)" => "Lit la région à l'envers (sans modifier le fichier)",
+        "EQ on" => "EQ activé",
+        "Turns the pad's whole equalizer on or off, without a click" => "Active ou désactive tout l'égaliseur du pad, sans clic",
+        "Listen to the Band" => "Écouter la bande",
+        "Hears only what is around the chosen band's frequency, to find a sound that disturbs. It is not saved, nor exported." => {
+            "N'écoute que ce qui entoure la fréquence de la bande choisie, pour trouver un son gênant. Ni sauvegardé, ni exporté."
+        }
+        "Band on" => "Bande active",
+        "The middle of the band, or where a filter begins" => "Le centre de la bande, ou le début du filtre",
+        "Makes the band louder or softer" => "Renforce ou atténue la bande",
+        "High is narrow and exact, low is wide and gentle" => "Élevé : étroit et précis ; bas : large et doux",
+        "DYNAMICS OF THE BAND" => "DYNAMIQUE DE LA BANDE",
+        "The level in the band where it begins to act" => "Le niveau dans la bande à partir duquel elle agit",
+        "How strongly it acts: 1 is not at all" => "La force de l'action : 1 = aucune",
+        "How fast it acts" => "La vitesse à laquelle elle agit",
+        "How fast it lets go" => "La vitesse à laquelle elle relâche",
+        "How gently it begins (0 = at once)" => "La douceur du début de l'action (0 = immédiat)",
+        "How far over the threshold the band has its whole gain" => "De combien dépasser le seuil pour que la bande ait tout son gain",
+        "LEVEL" => "NIVEAU",
+        "PEAK" => "CRÊTE",
+        "Output level: lit up to the RMS level, brighter at the peak, which is held. Click to clear the peak and the clip lamp." => {
+            "Niveau de sortie : allumé jusqu'au niveau RMS, plus vif à la crête, qui est maintenue. Cliquez pour effacer la crête et le témoin de saturation."
+        }
+        "(no preset)" => "(aucun préréglage)",
+        "No category" => "Sans catégorie",
+        "Save This Pad's Settings..." => "Enregistrer les réglages de ce pad...",
+        "Save This Kit..." => "Enregistrer ce kit...",
+        "Load into This Pad" => "Charger dans ce pad",
+        "Load a Kit" => "Charger un kit",
+        "Open the Presets Folder" => "Ouvrir le dossier des préréglages",
+        "Load a Preset from a File..." => "Charger un préréglage depuis un fichier...",
+        "Load a Kit from a File..." => "Charger un kit depuis un fichier...",
+        "Collect the Kit's Files in a Folder..." => "Rassembler les fichiers du kit dans un dossier...",
+        "Export All Pads as WAV (24-bit)..." => "Exporter tous les pads en WAV (24 bits)...",
+        "DELETE" => "SUPPRIMER",
+        "Delete “{name}” for good?" => "Supprimer définitivement « {name} » ?",
+        "SAVE A PAD PRESET" => "ENREGISTRER UN PRÉRÉGLAGE DE PAD",
+        "SAVE A KIT" => "ENREGISTRER UN KIT",
+        "Category (Kicks, Snares...)" => "Catégorie (Kicks, Snares...)",
+        "With its sample" => "Avec son sample",
+        "Pad {pad}, file not found" => "Pad {pad}, fichier introuvable",
+        "Error" => "Erreur",
+        "File not found" => "Fichier introuvable",
+        "Empty\ndrop a file or click\nthe folder icon" => "Vide\nglissez un fichier ou cliquez\nsur l'icône dossier",
+        "Edit pad {pad}" => "Éditer le pad {pad}",
+        "Clear the Pad" => "Vider le pad",
+        "Mutate (variants of its settings)..." => "Mutate (variantes de ses réglages)...",
+        "VOICES" => "VOIX",
+        "Most voices" => "Nombre maximal de voix",
+        "How many sounds play at once, of all pads" => "Combien de sons jouent en même temps, tous pads confondus",
+        "How many times one pad sounds at once" => "Combien de fois un même pad sonne en même temps",
+        "Cut the oldest: the voice that has played the longest fades in 4 ms to make room." => {
+            "Couper la plus ancienne : la voix qui joue depuis le plus longtemps s'efface en 4 ms pour laisser la place."
+        }
+        "Cut the quietest: the voice that is heard the least fades." => "Couper la plus faible : la voix la moins audible s'efface.",
+        "Leave out the new note: what plays is never cut." => "Ignorer la nouvelle note : ce qui joue n'est jamais coupé.",
+        "These settings are saved with the session." => "Ces réglages sont sauvegardés avec la session.",
+        "OUTPUT" => "SORTIE",
+        "Master volume" => "Volume général",
+        "The level of all pads, before the limiter" => "Le niveau de tous les pads, avant le limiteur",
+        "Limiter ceiling" => "Plafond du limiteur",
+        "The output never goes over this level" => "La sortie ne dépasse jamais ce niveau",
+        "Output limiter (against clipping)" => "Limiteur de sortie (contre la saturation)",
+        "It looks 1.5 ms ahead, a delay that is always the same." => "Il anticipe de 1,5 ms, un retard toujours identique.",
+        "Terms of Use..." => "Conditions d'utilisation...",
+        "Velocity curve" => "Courbe de vélocité",
+        "Hard asks for more strength to play loud, soft makes soft notes easier to hear." => {
+            "Dure : il faut frapper plus fort pour jouer fort. Douce : les notes faibles s'entendent mieux."
+        }
+        "Loop: start" => "Boucle : début",
+        "In the Loop mode: the sample plays from its start, then goes round from here." => {
+            "En mode Loop : le sample joue depuis son début, puis boucle à partir d'ici."
+        }
+        "Loop: crossfade" => "Boucle : fondu enchaîné",
+        "In the Loop mode: how long the end of the loop fades into its start, which hides the seam." => {
+            "En mode Loop : durée du fondu entre la fin et le début de la boucle, pour masquer le raccord."
+        }
+        "Choke group" => "Groupe de coupure",
+        "This pad plays on every free MIDI note, transposed from its own. The notes of your other loaded pads stay theirs." => {
+            "Ce pad joue sur toutes les notes MIDI libres, transposé à partir de la sienne. Les notes des autres pads chargés leur restent."
+        }
+        "Chromatic mode (the whole keyboard)" => "Mode chromatique (tout le clavier)",
+        "How the volume rises at each hit (0 = at once)" => "La montée du volume à chaque frappe (0 = immédiate)",
+        "How it falls to the sustain level after the attack" => "La descente vers le niveau de sustain après l'attaque",
+        "The level that is held after the decay (100 % = no fall)" => "Le niveau maintenu après le decay (100 % = pas de descente)",
+        "How it ends when the note is let go" => "La fin du son quand la note est relâchée",
+        "Fade-in" => "Fondu d'entrée",
+        "A fade at the START of the part that plays" => "Un fondu au DÉBUT de la région lue",
+        "Fade-out" => "Fondu de sortie",
+        "A fade at the END of the part that plays" => "Un fondu à la FIN de la région lue",
+        "ENVELOPE: at each hit, Attack, Decay, Sustain, Release" => "ENVELOPPE : à chaque frappe, Attack, Decay, Sustain, Release",
+        "PART THAT PLAYS: its fade-in and fade-out, apart from the attack" => {
+            "RÉGION LUE : ses fondus d'entrée et de sortie, indépendants de l'attaque"
+        }
+        "SATURATION" => "SATURATION",
+        "Pushes the sound into the saturation" => "Pousse le son dans la saturation",
+        "Makes up for the level after it" => "Compense le niveau après la saturation",
+        "How much is the saturated sound" => "La part de son saturé",
+        "BITCRUSHER" => "BITCRUSHER",
+        "Bits" => "Bits",
+        "16 is clean, 1 is ruined" => "16 = propre, 1 = détruit",
+        "Fewer samples a second (1 = all, 32 = very rough)" => "Moins d'échantillons par seconde (1 = tous, 32 = très brut)",
+        "0 % is off" => "0 % = désactivé",
+        "CHORUS" => "CHORUS",
+        "How fast it moves" => "La vitesse du mouvement",
+        "How far it moves" => "L'ampleur du mouvement",
+        "The time between two repeats" => "Le temps entre deux répétitions",
+        "How many repeats there are" => "Le nombre de répétitions",
+        "Ping-pong" => "Ping-pong",
+        "The repeats go from side to side" => "Les répétitions passent d'un côté à l'autre",
+        "No reverb" => "Aucune réverbération",
+        "Impulse response" => "Réponse impulsionnelle",
+        "Import a Response..." => "Importer une réponse...",
+        "An audio file with the recorded sound of a room, a plate, a spring. It is copied to the list." => {
+            "Un fichier audio avec le son enregistré d'une salle, d'une plaque ou d'un ressort. Il est copié dans la liste."
+        }
+        "How much reverb is mixed with the sound" => "La part de réverbération mélangée au son",
+        "Load a sample to find its tempo." => "Chargez un sample pour trouver son tempo.",
+        "Tempo not found (a single sound?): type it in." => "Tempo introuvable (un son isolé ?) : saisissez-le.",
+        "Sample tempo: {own} BPM   →   plays at {target} BPM ({ratio} times as long)" => {
+            "Tempo du sample : {own} BPM   →   lu à {target} BPM (durée x {ratio})"
+        }
+        "Sample tempo: {own} BPM" => "Tempo du sample : {own} BPM",
+        "Target tempo" => "Tempo visé",
+        "Finds the sample's tempo. It works on loops, not on single sounds." => {
+            "Trouve le tempo du sample. Fonctionne sur les boucles, pas sur les sons isolés."
+        }
+        "Halves the sample's tempo, when twice the right one was found" => "Divise par deux le tempo du sample, si le double a été trouvé",
+        "Doubles the sample's tempo, when half the right one was found" => "Double le tempo du sample, si la moitié a été trouvée",
+        "Session Tempo" => "Tempo de la session",
+        "Plays the sample at the tempo of the session" => "Lit le sample au tempo de la session",
+        "Works out the sample at the target tempo. The pitch does not change, nor does the file." => {
+            "Calcule le sample au tempo visé. Ni le pitch ni le fichier ne changent."
+        }
+        "Restore Original" => "Rétablir l'original",
+        "Back to the sample's own tempo" => "Revient au tempo d'origine du sample",
+        "From half to double the sample's tempo." => "De la moitié au double du tempo du sample.",
+        "Click a slice to hear it. Drag a mark to move it, double-click to add one or take it away. The file is never changed: each pad plays a part of the same sound." => {
+            "Cliquez sur une tranche pour l'écouter. Glissez un repère pour le déplacer, double-cliquez pour en ajouter ou en retirer un. Le fichier n'est jamais modifié : chaque pad lit une partie du même son."
+        }
+        "First pad" => "Premier pad",
+        "Cut where the sound crosses zero" => "Couper au passage par zéro",
+        "Remove All" => "Tout effacer",
+        "Slices: {n}, on pads {first} to {last}" => "Tranches : {n}, sur les pads {first} à {last}",
+        "pads that lose what they have: {n} (can be undone)" => "pads dont le contenu sera remplacé : {n} (annulable)",
+        "Spread over the Pads" => "Répartir sur les pads",
+        "Undo the Slicing" => "Annuler le découpage",
+        "Click a variant to hear it on this pad, then Apply to keep it. Variant 0 is how the pad is now, to compare. Only settings change, never the sample, and it can be undone." => {
+            "Cliquez sur une variante pour l'écouter sur ce pad, puis sur Appliquer pour la garder. La variante 0 est le pad actuel, pour comparer. Seuls les réglages changent, jamais le sample, et c'est annulable."
+        }
+        "{n} variants" => "{n} variantes",
+        "Apply the Chosen Variant" => "Appliquer la variante choisie",
+        "The variant is on the pad. It can be undone." => "La variante est sur le pad. C'est annulable.",
+        "Undo (back to the settings before)" => "Annuler (réglages précédents)",
+        "0 · Original" => "0 · Original",
+        "No sample loaded" => "Aucun sample chargé",
+        "Part: {part}   |   File: {file}" => "Région : {part}   |   Fichier : {file}",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "About" => "À propos",
@@ -2023,7 +2213,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "List MIDI Notes" => "Lister les notes MIDI",
         "List Plugins" => "Lister les plug-ins",
         "List VST3 Plugins" => "Lister les plug-ins VST3",
-        "Listen" => "Écoute",
+        "Listen" => "Écouter",
         "LMF Freq" => "Fréq LMF",
         "LMF Gain" => "Gain LMF",
         "LMF Q" => "Q LMF",

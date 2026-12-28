@@ -2,9 +2,9 @@
 
 use super::sound::{line, list, row, switch};
 use super::style::{self, CYAN, DIM, INK, Look, PINK, VIOLET};
+use super::word as tr;
 use super::{Cx, View, set, wave};
 use crate::SoundApp;
-use crate::localization::text as tr;
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_dsp::plugins::daft_mug::{BANDS, EqBand, EqType, band_of, pad_param, response_db};
@@ -13,8 +13,12 @@ const LOW: f32 = 20.0;
 const HIGH: f32 = 20_000.0;
 /// How far the graph goes up and down, in dB.
 const TALL: f32 = 18.0;
-const COLOURS: [Color32; 4] =
-    [Color32::from_rgb(0xff, 0x9a, 0x3d), Color32::from_rgb(0x4d, 0xc8, 0xff), Color32::from_rgb(0x8f, 0x7b, 0xff), Color32::from_rgb(0xff, 0x5c, 0x9a)];
+const COLOURS: [Color32; 4] = [
+    Color32::from_rgb(0xff, 0x9a, 0x3d),
+    Color32::from_rgb(0x4d, 0xc8, 0xff),
+    Color32::from_rgb(0x8f, 0x7b, 0xff),
+    Color32::from_rgb(0xff, 0x5c, 0x9a),
+];
 
 fn colour(band: usize) -> Color32 {
     COLOURS.get(band).copied().unwrap_or(CYAN)
@@ -155,7 +159,7 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, view: &mut View, (b, band)
         view.band = b;
     }
     let step = format!("daft_node:{}:{}:{b}", cx.tid.0, cx.pad);
-    let mut give = |app: &mut SoundApp, what: &str, v: f32| {
+    let give = |app: &mut SoundApp, what: &str, v: f32| {
         if let Some(p) = pad_param(cx.pad, &format!("eq{}_{what}", b + 1)) {
             let _ = app.engine.execute_merged("mix.instrument_param", &json!({"track": cx.tid.0, "param": p.id, "value": p.clamp(v)}), &step);
         }

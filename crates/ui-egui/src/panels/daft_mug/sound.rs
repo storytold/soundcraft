@@ -1,9 +1,9 @@
 //! The settings of the chosen pad: knobs on the first page, lines in its editor, with a value beside each that can be typed.
 
 use super::style::{self, CYAN, DIM, INK, Look};
+use super::word as tr;
 use super::{Cx, View, choose, library, pad_command, set};
 use crate::SoundApp;
-use crate::localization::text as tr;
 use crate::panels::plugins::{ParamAt, edit_param};
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
@@ -32,6 +32,7 @@ fn shown(p: &ParamInfo, v: f32) -> String {
         "velcurve" => format!("{} {}", tr(if v > 0.0 { "Hard" } else { "Soft" }), percent(v.abs())),
         "fx_crush_bits" => format!("{v:.1} bits"),
         "fx_crush_rate" => format!("÷ {v:.1}"),
+        w if w.starts_with("global_") && w.contains("voices") => format!("{v:.0}"),
         w if w.ends_with("_q") => format!("{v:.2}"),
         _ => p.format(v),
     }
@@ -131,7 +132,11 @@ pub(super) fn line_of(
     let ink = DIM.gamma_multiply(if enabled { 1.0 } else { 0.4 });
     style::fit(ui.painter(), r.with_max_x(r.left() + label - 6.0), egui::Align::Min, name, style::font(13.0), ink, 1);
     let track = Rect::from_min_max(pos2(r.left() + label + 8.0, r.top() + 4.0), pos2(r.right() - 108.0, r.bottom() - 4.0));
-    let resp = ui.interact(track.expand2(vec2(8.0, 0.0)), ui.scope_id().with(("daft_line", p.id)), if enabled { Sense::click_and_drag() } else { Sense::hover() });
+    let resp = ui.interact(
+        track.expand2(vec2(8.0, 0.0)),
+        ui.scope_id().with(("daft_line", p.id)),
+        if enabled { Sense::click_and_drag() } else { Sense::hover() },
+    );
     let v = cx.ins.params.get(p.id).copied().unwrap_or(p.default);
     let mut x = if enabled { control(ui, p, name, &resp, v, Some(track)) } else { v };
     style::slider(ui.painter(), track, p.to_normalized(x), enabled);
@@ -244,7 +249,14 @@ pub(super) fn tone(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, r: Rect) {
     switch(app, ui, cx, ("chromatic", "Chromatic mode (the whole keyboard)", help), keys.with_min_x(keys.left() + 122.0));
     let last = row(r, 10).shrink2(vec2(0.0, 3.0));
     ui.painter().text(last.left_center(), Align2::LEFT_CENTER, tr("Mode"), style::font(13.0), DIM);
-    list(app, ui, cx, ("mode", "Mode"), Rect::from_min_max(pos2(last.left() + 122.0, last.top()), pos2(last.right() - 118.0, last.bottom())), Look::Glass);
+    list(
+        app,
+        ui,
+        cx,
+        ("mode", "Mode"),
+        Rect::from_min_max(pos2(last.left() + 122.0, last.top()), pos2(last.right() - 118.0, last.bottom())),
+        Look::Glass,
+    );
     learn(ui, cx, last.with_min_x(last.right() - 110.0), Look::Glass);
 }
 
@@ -273,7 +285,13 @@ fn draw_envelope(ui: &Ui, cx: &Cx<'_>, r: Rect) {
     style::glass(p, r, 12.0, INK, 0.0, 0.8);
     let inner = r.shrink2(vec2(16.0, 10.0));
     let split = inner.top() + inner.height() * 0.58;
-    p.text(inner.min + vec2(0.0, 7.0), Align2::LEFT_CENTER, tr("ENVELOPE: at each hit, Attack, Decay, Sustain, Release"), style::strong(11.0), style::VIOLET);
+    p.text(
+        inner.min + vec2(0.0, 7.0),
+        Align2::LEFT_CENTER,
+        tr("ENVELOPE: at each hit, Attack, Decay, Sustain, Release"),
+        style::strong(11.0),
+        style::VIOLET,
+    );
     let plot = Rect::from_min_max(pos2(inner.left(), inner.top() + 20.0), pos2(inner.right(), split - 4.0));
     let (a, d, s, l) = (cx.v("attack"), cx.v("decay"), cx.v("sustain"), cx.v("release"));
     let sum = (a + d + l).max(1.0);
@@ -298,7 +316,13 @@ fn draw_envelope(ui: &Ui, cx: &Cx<'_>, r: Rect) {
     for (i, name) in ["A".to_owned(), "D".into(), format!("S  {:.0} %", s * 100.0), "R".into()].into_iter().enumerate() {
         p.text(pos2((x(i) + x(i + 1)) / 2.0, plot.bottom() - 8.0), Align2::CENTER_CENTER, name, style::font(11.0), DIM);
     }
-    p.text(pos2(inner.left(), split + 17.0), Align2::LEFT_CENTER, tr("PART THAT PLAYS: its fade-in and fade-out, apart from the attack"), style::strong(11.0), CYAN);
+    p.text(
+        pos2(inner.left(), split + 17.0),
+        Align2::LEFT_CENTER,
+        tr("PART THAT PLAYS: its fade-in and fade-out, apart from the attack"),
+        style::strong(11.0),
+        CYAN,
+    );
     let bar = Rect::from_min_max(pos2(inner.left(), split + 29.0), pos2(inner.right(), inner.bottom()));
     let secs = cx.audio.as_ref().map_or(1.0, |a| a.frames() as f32 / a.buffer.sample_rate.max(1) as f32) * (cx.v("end") - cx.v("start")).abs();
     let wide = |ms: f32| bar.width() * (ms * 0.001 / secs.max(0.001)).clamp(0.0, 0.5);
@@ -433,7 +457,16 @@ pub(super) fn tempo(app: &mut SoundApp, ui: &mut Ui, cx: &Cx<'_>, r: Rect) {
     };
     ui.painter().text(r.min + vec2(0.0, 12.0), Align2::LEFT_CENTER, info, style::strong(13.0), CYAN);
     let id = ui.scope_id().with(("daft_tempo", cx.pad));
-    let shown = [if own > 0.0 { own } else { 120.0 }, if target > 0.0 { target } else if own > 0.0 { own } else { 120.0 }];
+    let shown = [
+        if own > 0.0 { own } else { 120.0 },
+        if target > 0.0 {
+            target
+        } else if own > 0.0 {
+            own
+        } else {
+            120.0
+        },
+    ];
     let mut now = ui.data(|d| d.get_temp::<[f64; 2]>(id)).unwrap_or(shown);
     let line = |i: usize| Rect::from_min_size(r.min + vec2(0.0, 32.0 + i as f32 * 44.0), vec2(r.width(), 36.0));
     let mut give = None;
