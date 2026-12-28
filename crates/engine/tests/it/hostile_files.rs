@@ -411,10 +411,12 @@ proptest! {
         prop_assert!(!matches!(loaded, Err(EngineError::Internal(..))), "{loaded:?}");
         prop_assert!(loaded.is_ok() || !picks.is_empty() || keep < 1000, "the whole file is refused: {loaded:?}");
         if loaded.is_ok() {
-            // From the first clip on the amp's own track too: silence would not try the amp.
-            let first = e.session().track_by_name("Bass").unwrap().clips().first().unwrap().id.0;
-            let others = clip_ids(&e).into_iter().filter(|id| *id != first).collect();
-            prop_assert!(renders_finite_for(&e, &others, 24_000), "{loaded:?}");
+            prop_assert!(renders_finite_for(&e, &clip_ids(&e), 24_000), "{loaded:?}");
+            // The mix silences a plugin that fails, so the amp's own track is asked too, where it has sound.
+            let bass = e.session().track_by_name("Bass").unwrap();
+            let start = bass.clips().first().unwrap().start;
+            let alone = soundcraft_mix::render_track_pre_fader(e.session(), bass.id, soundcraft_time::Range::new(start, start + 24_000));
+            prop_assert!(alone.failed.is_empty(), "the amp dropped out: {loaded:?}");
         } else {
             prop_assert!(serde_json::to_value(e.session()).unwrap() == session, "refused, but the session changed");
         }
