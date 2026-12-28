@@ -20,6 +20,8 @@
 //!   its edit controller). No audio input, one stereo output, one event input; every output
 //!   sample is the velocity of the held note (sample-accurate), 0 when none. Poly pressure, and
 //!   MIDI CC 7 through `IMidiMapping` (hidden parameter 1), set it to their value too.
+//! - "Fixture Synth Channel 1" (`Instrument|Synth`): the same instrument, but `IMidiMapping`
+//!   answers for channel 1 only, as many plug-ins do.
 //! - "Fixture Kit Synth" (`Instrument|Synth`): "Fixture Synth", but silent until it has loaded its
 //!   sounds. On Windows a thread reads them from a file piece by piece, and posts each piece to the
 //!   hidden window of the thread that made the plugin; it reads the next one once that arrived.
@@ -70,7 +72,8 @@ const ECHO_CID: TUID = uid(0x5C0A1D07, 0x11112222, 0x33334444, 0x55556666);
 const MONO_IN_CID: TUID = uid(0x5C0A1D08, 0x11112222, 0x33334444, 0x55556666);
 const ANY_LAYOUT_CID: TUID = uid(0x5C0A1D09, 0x11112222, 0x33334444, 0x55556666);
 const CC_SYNTH_CID: TUID = uid(0x5C0A1D0A, 0x11112222, 0x33334444, 0x55556666);
-const KIT_SYNTH_CID: TUID = uid(0x5C0A1D0B, 0x11112222, 0x33334444, 0x55556666);
+const SYNTH_CH1_CID: TUID = uid(0x5C0A1D0B, 0x11112222, 0x33334444, 0x55556666);
+const KIT_SYNTH_CID: TUID = uid(0x5C0A1D0C, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -815,6 +818,10 @@ impl IEditControllerTrait for GainController {
 
 struct Synth {
     level: AtomicU32,
+    /// Packed channel/key of the one test voice, or MAX when no key is held.
+    active_note: AtomicU32,
+    /// `IMidiMapping` answers for channel 1 only.
+    first_channel_only: bool,
     /// The thread that created the instance; edit-controller methods are only legal there.
     thread: AtomicUsize,
     /// The sounds it needs before it plays ("Fixture Kit Synth").
@@ -831,8 +838,9 @@ const VOLUME_PARAM: ParamID = 1;
 
 impl IMidiMappingTrait for Synth {
     unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
-        if bus == 0 && channel == 0 && ctrl == 7 {
-            unsafe { *id = VOLUME_PARAM };
+        let channels = if self.first_channel_only { 0..1 } else { 0..16 };
+        if bus == 0 && channels.contains(&channel) && ctrl == 7 {
+            unsafe { *id = VOLUME_PARAM + channel as u32 };
             kResultOk
         } else {
             kResultFalse
@@ -947,26 +955,37 @@ impl IAudioProcessorTrait for Synth {
         if let Some(changes) = unsafe { ComRef::from_raw(d.inputParameterChanges) } {
             for i in 0..unsafe { changes.getParameterCount() } {
                 let Some(q) = (unsafe { ComRef::from_raw(changes.getParameterData(i)) }) else { continue };
-                if unsafe { q.getParameterId() } != VOLUME_PARAM {
+                let id = unsafe { q.getParameterId() };
+                if !(VOLUME_PARAM..VOLUME_PARAM + 16).contains(&id) {
                     continue;
                 }
+                // Encode the mapped channel in the test signal, so routing a channel-10
+                // controller through channel 1 cannot accidentally pass the integration test.
+                let channel = (id - VOLUME_PARAM) as f32;
                 for k in 0..unsafe { q.getPointCount() } {
                     let (mut at, mut v) = (0i32, 0f64);
                     if unsafe { q.getPoint(k, &mut at, &mut v) } == kResultOk {
-                        volume.push((at.max(0) as usize, v as f32));
+                        volume.push((at.max(0) as usize, v as f32 + channel));
                     }
                 }
             }
         }
         let outs = unsafe { channels(&*d.outputs, frames) };
         let mut level = f32::from_bits(self.level.load(Ordering::Relaxed));
+        let mut active_note = self.active_note.load(Ordering::Relaxed);
         let mut out = vec![0.0f32; frames];
         for (i, o) in out.iter_mut().enumerate() {
             for e in events.iter().filter(|e| e.sampleOffset as usize == i) {
                 if e.r#type == Event_::EventTypes_::kNoteOnEvent as u16 {
-                    level = unsafe { e.__field0.noteOn.velocity };
+                    let on = unsafe { e.__field0.noteOn };
+                    active_note = (u32::from(on.channel as u16) << 8) | u32::from(on.pitch as u16);
+                    level = on.velocity + f32::from(on.channel);
                 } else if e.r#type == Event_::EventTypes_::kNoteOffEvent as u16 {
-                    level = 0.0;
+                    let off = unsafe { e.__field0.noteOff };
+                    if active_note == (u32::from(off.channel as u16) << 8) | u32::from(off.pitch as u16) {
+                        level = 0.0;
+                        active_note = u32::MAX;
+                    }
                 } else if e.r#type == Event_::EventTypes_::kPolyPressureEvent as u16 {
                     level = unsafe { e.__field0.polyPressure.pressure };
                 }
@@ -977,6 +996,7 @@ impl IAudioProcessorTrait for Synth {
             *o = if self.kit.as_ref().is_none_or(messages::Kit::loaded) { level } else { 0.0 };
         }
         self.level.store(level.to_bits(), Ordering::Relaxed);
+        self.active_note.store(active_note, Ordering::Relaxed);
         for ch in outs {
             ch.copy_from_slice(&out);
         }
@@ -1503,7 +1523,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 12] = [
+const CLASSES: [(TUID, &str, &str, &str); 13] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -1515,6 +1535,7 @@ const CLASSES: [(TUID, &str, &str, &str); 12] = [
     (MONO_IN_CID, "Audio Module Class", "Fixture Mono In", "Fx"),
     (ANY_LAYOUT_CID, "Audio Module Class", "Fixture Any Layout", "Fx"),
     (CC_SYNTH_CID, "Audio Module Class", "Fixture CC Synth", "Instrument|Synth"),
+    (SYNTH_CH1_CID, "Audio Module Class", "Fixture Synth Channel 1", "Instrument|Synth"),
     (KIT_SYNTH_CID, "Audio Module Class", "Fixture Kit Synth", "Instrument|Synth"),
 ];
 
@@ -1571,9 +1592,17 @@ impl IPluginFactoryTrait for Factory {
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
-        } else if cid == SYNTH_CID || cid == KIT_SYNTH_CID {
+        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID || cid == KIT_SYNTH_CID {
             let kit = (cid == KIT_SYNTH_CID).then(messages::Kit::load);
-            ComWrapper::new(Synth { level: AtomicU32::new(0), thread: AtomicUsize::new(0), kit, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Synth {
+                level: AtomicU32::new(0),
+                active_note: AtomicU32::new(u32::MAX),
+                first_channel_only: cid == SYNTH_CH1_CID,
+                thread: AtomicUsize::new(0),
+                kit,
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
             ComWrapper::new(Echo {

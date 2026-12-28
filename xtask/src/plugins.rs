@@ -233,8 +233,9 @@ struct Row {
 
 impl Row {
     /// Something here deserves a look.
-    fn suspect(&self) -> bool {
+    fn suspect(&self, plugin: &Plugin) -> bool {
         self.loads != "yes"
+            || (plugin.instrument && self.sound == "silent")
             || !matches!(self.sound.as_str(), "yes" | "silent" | "unchanged")
             || self.setting.starts_with(FAILED)
             || self.setting.starts_with("crashed")
@@ -760,7 +761,7 @@ fn check_all(r: &Runner, o: &Options, table: &Path) -> Result<(), String> {
         let line = line(p, &row);
         println!("{}/{count} {line}", i + 1);
         let _ = writeln!(text, "{line}");
-        if row.suspect() {
+        if row.suspect(p) {
             suspects.push(line);
         }
         // Written as it goes: a run stopped halfway keeps what it has.
@@ -885,11 +886,22 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_instrument_needs_a_listen_even_when_the_bounces_match() {
+        let mut row = Row { loads: "yes".into(), sound: sound(&[vec![0.0; 64]]), repeats: "yes".into(), reopens: "same".into(), ..Row::default() };
+        let instrument = Plugin::read(&json!({"format":"au","kind":"instrument"})).unwrap();
+        let effect = Plugin::read(&json!({"format":"au","kind":"effect"})).unwrap();
+        assert!(!row.suspect(&effect));
+        assert!(row.suspect(&instrument));
+        row.sound = sound(&[vec![0.0002; 64]]);
+        assert!(!row.suspect(&instrument));
+    }
+
+    #[test]
     fn a_row_names_no_folder_and_keeps_its_columns() {
         let p = plugin();
         let why = Ended::Error("mix.insert: /plugins/ours/a.vst3 can't be loaded\nsee above".into(), vec![]);
         let row = Row { loads: problem(&why, &p), ..Row::default() };
-        assert!(row.suspect());
+        assert!(row.suspect(&p));
         assert_eq!(line(&p, &row), "| A \\| B | Us | 1 | vst3 | no: mix.insert: …/a.vst3 can't be loaded see above | – | – | – | – | – |");
         assert_eq!(HEADER.lines().next().unwrap().matches('|').count(), 11);
         assert_eq!(problem(&Ended::TimedOut, &p), "stopped at the time limit");
@@ -916,7 +928,7 @@ mod tests {
         let settling = "a plugin's latency kept changing on the first block; the render may not line up with the timeline";
         assert_eq!(about(settling), None, "it loaded and was rendered");
         assert!(unsettled(settling));
-        assert!(Row { loads: "yes".into(), sound: "yes".into(), reopens: "same".into(), setting: "no: x".into(), ..Row::default() }.suspect());
+        assert!(Row { loads: "yes".into(), sound: "yes".into(), reopens: "same".into(), setting: "no: x".into(), ..Row::default() }.suspect(&p));
     }
 
     #[test]

@@ -481,6 +481,73 @@ fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -
     if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
 }
 
+/// Publish a settled clip under its lane's passive list without adding a pointer or focus target.
+pub(super) fn describe_settled_clip(cl: &ClipLane<'_>, ui: &egui::Ui, list: egui::Id, list_name: Option<&str>, clip: &Clip) {
+    let lane = cl.painter.clip_rect();
+    let bounds = clip_rect(cl.s, cl.tl, cl.lane, clip).intersect(lane);
+    if !ui.is_visible() || !bounds.is_positive() {
+        return;
+    }
+    use crate::localization::text;
+    use egui::accesskit::{Rect as AccessRect, Role};
+    let kind = match &clip.content {
+        ClipContent::Audio { .. } => text("Audio"),
+        ClipContent::Midi { .. } => text("MIDI"),
+        ClipContent::Video { .. } => text("Video"),
+    };
+    let access_bounds = |r: Rect| AccessRect::new(f64::from(r.min.x), f64::from(r.min.y), f64::from(r.max.x), f64::from(r.max.y));
+    let ctx = ui.ctx();
+    if !ctx.has_accesskit_node(list) {
+        ctx.register_accesskit_parent(list, ui.unique_id());
+        if ctx
+            .accesskit_node_builder(list, |node| {
+                node.set_role(Role::List);
+                if let Some(name) = list_name.filter(|name| !name.trim().is_empty()) {
+                    node.set_label(name);
+                }
+                node.set_bounds(access_bounds(lane));
+            })
+            .is_none()
+        {
+            return;
+        }
+    }
+    let id = ui.scope_id().with(("timeline_clip", clip.id.0));
+    ctx.register_accesskit_parent(id, list);
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        let s = cl.s;
+        let format = s.edit.main_counter;
+        let start = s.format_position(clip.start, format);
+        let length = soundcraft_time::format_length(clip.start, clip.length, format, s.sample_rate, &s.tempo, s.frame_rate);
+        let name = if clip.name.trim().is_empty() { text("Clip") } else { &clip.name };
+        node.set_role(Role::ListItem);
+        node.set_label(format!("{name}, {kind}, {}: {start}, {}: {length}", text("Start"), text("Length")));
+        let mut states =
+            [clip.muted.then(|| text("Mute")), clip.edit_locked.then(|| text("Edit locked")), clip.time_locked.then(|| text("Time locked"))]
+                .into_iter()
+                .flatten();
+        if let Some(state) = states.next() {
+            let mut description = state.to_owned();
+            for state in states {
+                description.push_str(", ");
+                description.push_str(state);
+            }
+            node.set_description(description);
+        }
+        node.set_read_only();
+        node.set_selected(clip_selected(s, cl.track, clip));
+        node.set_bounds(access_bounds(bounds));
+    });
+}
+
+fn clip_selected(s: &Session, track: &Track, clip: &Clip) -> bool {
+    s.edit.selected_clips.contains(&clip.id)
+        || (s.edit.selected_tracks.contains(&track.id)
+            && !s.edit.selection.is_empty()
+            && s.edit.selection.start <= clip.start
+            && s.edit.selection.end >= clip.end())
+}
+
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
 pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
     let ClipLane { app, painter, s, track, tl, lane, backdrop, .. } = *cl;
@@ -817,8 +884,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && soundcraft_model::parse_auto_param(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint)
-        {
+        if !dim && s.edit.tool == Tool::Smart && super::automation::lane_automation(track).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
             // Filled and ringed like the part of the clip it sits in. Hovered or dragged, a white
             // ring brightens; the dark ring on a selected body grows and thickens instead.
             let covered = in_covered(midpoint.x);

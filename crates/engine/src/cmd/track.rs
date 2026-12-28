@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Height",
             [],
             None,
-            "{tracks?, height: micro|mini|small|medium|large|jumbo|extreme | points}",
+            "{tracks?, height: micro|mini|small|medium|large|jumbo|extreme | points, fit?: bool}",
             has_selection,
             height
         ),
@@ -349,13 +349,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it, cascade?: bool (`In N`, N up to 1024, on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}); MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|existing bus name|In N[-M] (N >= 1, M >= N)|MIDI:<channel 1-16 or *>:<device or *> (MIDI and instrument tracks), hardware?: true takes a hardware name even if a bus has it, cascade?: bool (`In N`, N up to 1024, on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}), create_bus?: bool (default false)}",
             has_selection,
             |e, p| route(e, p, true)
         ),
-        cmd!("track.output", "Track Output", [], None, "{tracks?, output: main|none|output path or bus name}", has_selection, |e, p| route(
-            e, p, false
-        )),
+        cmd!(
+            "track.output",
+            "Track Output",
+            [],
+            None,
+            "{tracks?, output: main|none|existing bus name|output path name, create_bus?: bool (default false)}",
+            has_selection,
+            |e, p| route(e, p, false)
+        ),
         cmd!(
             "track.midi_output",
             "Track MIDI Output",
@@ -434,6 +440,13 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": ids}))
 }
 
+/// Whether `track.new` (and so the New Tracks dialog) can make a track of this kind. A basic
+/// folder loads, plays its members and saves, but creating one waits for the rest of the
+/// basic-folder feature.
+pub fn can_create_track(kind: TrackKind) -> bool {
+    kind != TrackKind::BasicFolder
+}
+
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
 fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
@@ -441,6 +454,9 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
     };
+    if !can_create_track(kind) {
+        return Err(bad("track.new", format!("creating a {} is not supported yet", kind.label())));
+    }
     let default_fmt = if matches!(kind, TrackKind::Master | TrackKind::Aux | TrackKind::Instrument | TrackKind::Folder) {
         ChannelFormat::Stereo
     } else {
@@ -469,8 +485,9 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
             }
         }
     };
+    let device_inputs = e.device_inputs;
     let s = e.session_mut();
-    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count)).into_iter().flatten();
+    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count, device_inputs)).into_iter().flatten();
     let mut ids = Vec::new();
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
@@ -521,6 +538,7 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
         active: true,
         color,
         attributes: attributes.clone(),
+        use_defaults: false,
     });
     Ok(json!({"group": id, "attributes": attributes}))
 }
@@ -671,9 +689,18 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     gr.mix = bool_or(p, "mix", gr.mix);
     // Omitted, a group keeps its saved attributes, also any this build does not know.
     if let Some(a) = attributes {
-        gr.attributes = a;
+        set_group_attributes(gr, a);
     }
     Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color, "attributes": gr.attributes}))
+}
+
+/// Link the controls `attributes` names. A group that followed the session's default attributes stops
+/// following them once it links others, or saving would put the defaults back.
+fn set_group_attributes(group: &mut Group, attributes: Vec<String>) {
+    if group.attributes != attributes {
+        group.attributes = attributes;
+        group.use_defaults = false;
+    }
 }
 
 /// The `format` of a group attribute preset file.
@@ -837,7 +864,7 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     copy.mix = bool_or(p, "mix", copy.mix);
     // Omitted, the copy keeps the source's attributes, also any this build does not know.
     if let Some(a) = super::mix::attributes_param(p, CMD)? {
-        copy.attributes = a;
+        set_group_attributes(&mut copy, a);
     }
     let s = e.session_mut();
     let id = GroupId(s.alloc());
@@ -1538,8 +1565,10 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let old_bus = s.track(*t).and_then(|track| track.folder).and_then(|parent| folder_bus(s, parent));
         if let Some(tr) = s.track_mut(*t) {
             tr.folder = Some(fid);
-            if tr.mixer.output == Route::Main || Some(&tr.mixer.output) == old_bus.as_ref() {
-                tr.mixer.output = Route::Bus(bus);
+        }
+        for id in summed_with(s, *t) {
+            if let Some(tr) = s.track_mut(id) {
+                follow_folder_bus(tr, old_bus.as_ref(), Some(&Route::Bus(bus)));
             }
         }
     }
@@ -1606,8 +1635,55 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     }
 }
 
+/// The bus the members of `folder` sum through: a routing folder's own. A basic folder has none,
+/// whatever its input says, so its members play into the nearest routing folder around it (walks at
+/// most 64 levels), and through their own outputs when there is none.
 fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
-    s.track(folder).map(|folder| folder.mixer.input.clone()).filter(|route| matches!(route, Route::Bus(_)))
+    let mut folder = s.track(folder)?;
+    for _ in 0..64 {
+        if folder.kind != TrackKind::BasicFolder {
+            break;
+        }
+        folder = s.track(folder.folder?)?;
+    }
+    Some(&folder.mixer.input).filter(|route| folder.kind == TrackKind::Folder && matches!(route, Route::Bus(_))).cloned()
+}
+
+/// `head` and the tracks that play into the same folder bus as it: a basic folder has no bus of
+/// its own, so its members, also through further basic folders, go where it goes.
+fn summed_with(s: &Session, head: TrackId) -> Vec<TrackId> {
+    let basic = |id: TrackId| s.track(id).is_some_and(|track| track.kind == TrackKind::BasicFolder);
+    let mut out = vec![head];
+    if !basic(head) {
+        return out;
+    }
+    let mut members: std::collections::HashMap<TrackId, Vec<TrackId>> = std::collections::HashMap::new();
+    for track in &s.tracks {
+        if let Some(folder) = track.folder {
+            members.entry(folder).or_default().push(track.id);
+        }
+    }
+    let mut open = vec![head];
+    while let Some(folder) = open.pop() {
+        // Taken out, so a folder cycle ends.
+        for id in members.remove(&folder).unwrap_or_default() {
+            if id != head {
+                out.push(id);
+            }
+            if basic(id) {
+                open.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Route a track whose folder bus changed from `old` to `new`: an output on the old bus follows,
+/// to Main without a new one, and one on Main joins the new bus. Any other output is the user's own.
+fn follow_folder_bus(track: &mut Track, old: Option<&Route>, new: Option<&Route>) {
+    if old != new && (old == Some(&track.mixer.output) || track.mixer.output == Route::Main) {
+        track.mixer.output = new.cloned().unwrap_or(Route::Main);
+    }
 }
 
 /// The summing bus owned by a routing folder.
@@ -1656,10 +1732,10 @@ fn move_into_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let old_bus = session.track(*track).and_then(|track| track.folder).and_then(|parent| folder_bus(session, parent));
         if let Some(moved) = session.track_mut(*track) {
             moved.folder = Some(folder);
-            if let Some(bus) = &bus
-                && (moved.mixer.output == Route::Main || Some(&moved.mixer.output) == old_bus.as_ref())
-            {
-                moved.mixer.output = bus.clone();
+        }
+        for id in summed_with(session, *track) {
+            if let Some(moved) = session.track_mut(id) {
+                follow_folder_bus(moved, old_bus.as_ref(), bus.as_ref());
             }
         }
     }
@@ -1679,10 +1755,13 @@ fn remove_from_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         let parent_bus = parent.and_then(|parent| folder_bus(session, parent));
         if let Some(moved) = session.track_mut(*track) {
             moved.folder = parent;
-            if bus.as_ref() == Some(&moved.mixer.output) {
-                moved.mixer.output = parent_bus.unwrap_or(Route::Main);
-            }
             removed += 1;
+        }
+        for id in summed_with(session, *track) {
+            // Only what played into the folder moves up: an output on Main stays there.
+            if let Some(moved) = session.track_mut(id).filter(|moved| bus.as_ref() == Some(&moved.mixer.output)) {
+                follow_folder_bus(moved, bus.as_ref(), parent_bus.as_ref());
+            }
         }
         let moved: Vec<_> =
             session.tracks.iter().filter(|candidate| candidate.id == *track || in_folder(session, candidate.id, *track)).cloned().collect();
@@ -1924,9 +2003,12 @@ fn default_track_color(s: &Session, track: TrackId) -> [u8; 3] {
 
 fn height(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.height", p)?;
-    let h = match p.get("height").and_then(Value::as_f64) {
-        Some(points) => TrackHeight::from_points(points as f32),
-        None => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
+    let fit = p.get("fit").and_then(Value::as_bool).unwrap_or(false);
+    let h = match (fit, p.get("height").and_then(Value::as_f64)) {
+        (true, Some(points)) if points.is_finite() => TrackHeight::Fit(points.clamp(16.0, f64::from(u16::MAX)).round() as u16),
+        (true, _) => return Err(bad("track.height", "fit requires a finite height in points")),
+        (false, Some(points)) => TrackHeight::from_points(points as f32),
+        (false, None) => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
     };
     e.zoom_fit.release(&tracks);
     // Ending a fit alone is a view change: no undo step when no stored height changes.
@@ -1972,12 +2054,20 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
 }
 
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "track.view", p)?;
+    let mut tracks = tracks_required(e, "track.view", p)?;
     let v = str_param(p, "view").ok_or_else(|| bad("track.view", "`view` required"))?.to_string();
     let ok = matches!(v.as_str(), "waveform" | "blocks" | "notes" | "regions" | "clip_gain" | "playlists")
         || soundcraft_model::parse_auto_param(&v).is_some();
     if !ok {
         return Err(bad("track.view", format!("unknown view `{v}`")));
+    }
+    // A basic folder has no audio path, so no automation lane to show or edit.
+    if soundcraft_model::parse_auto_param(&v).is_some() {
+        let all = tracks.len();
+        tracks.retain(|t| e.session().track(*t).is_none_or(|tr| tr.kind != TrackKind::BasicFolder));
+        if tracks.is_empty() && all > 0 {
+            return Err(bad("track.view", "a Basic Folder Track has no audio path to automate"));
+        }
     }
     let views = tracks
         .iter()
@@ -2073,17 +2163,16 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut buses: std::collections::HashMap<TrackId, Option<Route>> = std::collections::HashMap::new();
     let changes: std::collections::HashMap<TrackId, Option<Route>> =
         changes.into_iter().map(|(h, old)| (h, old.and_then(|f| buses.entry(f).or_insert_with(|| folder_bus(s, f)).clone()))).collect();
+    let rerouted: std::collections::HashMap<TrackId, Option<Route>> =
+        changes.iter().flat_map(|(head, old)| summed_with(s, *head).into_iter().map(move |id| (id, old.clone()))).collect();
     let s = e.session_mut();
     crate::folders::apply_order(s, &new_order);
     for moved in &mut s.tracks {
-        let Some(old_bus) = changes.get(&moved.id) else { continue };
-        moved.folder = folder;
-        if old_bus.is_some() && Some(&moved.mixer.output) == old_bus.as_ref() {
-            moved.mixer.output = new_bus.clone().unwrap_or(Route::Main);
-        } else if let Some(bus) = &new_bus
-            && moved.mixer.output == Route::Main
-        {
-            moved.mixer.output = bus.clone();
+        if changes.contains_key(&moved.id) {
+            moved.folder = folder;
+        }
+        if let Some(old_bus) = rerouted.get(&moved.id) {
+            follow_folder_bus(moved, old_bus.as_ref(), new_bus.as_ref());
         }
     }
     // A move that breaks a folder cycle can leave a folder before its new parent: put the order right here, so the
@@ -2290,38 +2379,66 @@ fn midi_tracks_take_midi_inputs(s: &soundcraft_model::Session, tracks: &[TrackId
     }
 }
 
+fn decimal(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = text.parse::<usize>().ok()?;
+    (n.to_string() == text).then_some(n)
+}
+
+/// Whether `name` is a numbered hardware input channel or contiguous channel range ("In 1",
+/// "In 1-2", …). There is no upper bound: the picker lists the first
+/// [`NUMBERED_INPUT_COUNT`](crate::no_input::NUMBERED_INPUT_COUNT), but an interface can have more
+/// inputs and `plan_takes` records whichever channel the route names.
+fn numbered_input(name: &str) -> bool {
+    // The prefix is case-sensitive: `plan_takes` and the input monitor read the channel number
+    // after exactly "In ", so another spelling would silently take channel 1.
+    let Some(rest) = name.strip_prefix("In ") else { return false };
+    let (first, last) = match rest.split_once('-') {
+        Some((first, last)) if !last.contains('-') => (first, last),
+        Some(_) => return false,
+        None => (rest, rest),
+    };
+    let (Some(first), Some(last)) = (decimal(first), decimal(last)) else { return false };
+    first >= 1 && first <= last
+}
+
+/// A route the MIDI input selector can express. Device names are runtime port names rather than
+/// session objects, so validation fixes the selector's channel and wildcard shape; the device
+/// part itself only has to be present (`*` or a name, which may contain further colons).
+fn midi_input(name: &str) -> bool {
+    let Some((channel, device)) = name.strip_prefix("MIDI:").and_then(|rest| rest.split_once(':')) else { return false };
+    !device.is_empty() && (channel == "*" || decimal(channel).is_some_and(|c| (1..=16).contains(&c)))
+}
+
+fn known_hardware_route(s: &soundcraft_model::Session, name: &str, input: bool) -> bool {
+    if input { numbered_input(name) || midi_input(name) } else { s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(name)) }
+}
+
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
+    let id = if input { "track.input" } else { "track.output" };
     let tracks = tracks_required(e, "track.route", p)?;
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
-    let create_bus = bool_or(p, "create_bus", true);
-    let cascade = crate::cmd::flag_param(p, if input { "track.input" } else { "track.output" }, "cascade")?;
+    let create_bus = bool_or(p, "create_bus", false);
+    let cascade = crate::cmd::flag_param(p, id, "cascade")?;
     // `hardware` says the name is a hardware input, so a bus of the same name does not take it.
     let hardware = input && bool_or(p, "hardware", false) && !v.is_empty() && built_in_route(&v).is_none();
+    // Validate against the shared session first: taking `session_mut` copies the document, which
+    // would end an active undo-merge gesture even when the route is then refused.
     let mut r = if hardware { Route::Hardware(v.clone()) } else { parse_route(e.session(), &v) };
     if input {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
     }
-    let s = e.session_mut();
+    let s = e.session();
     if !input
         && matches!(r, Route::Hardware(_) | Route::Bus(_))
         && (!create_bus || !matches!(r, Route::Bus(_)))
         && let Some((index, path)) = s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(&v))
     {
+        // The path's configured spelling is stored, so renaming the path still finds the track.
         r = if index == 0 { Route::Main } else { Route::Hardware(path.name.clone()) };
-    }
-    // A route names a bus or an output path, so no bus is made with an output path's name; an
-    // input cannot come from an output path either. A hardware input ("In 1") or MIDI input name
-    // is an input whatever an output path is called.
-    if let Route::Hardware(name) = &r
-        && input
-        && create_bus
-        && !hardware
-        && !name.to_ascii_lowercase().starts_with("in ")
-        && !name.starts_with("MIDI:")
-        && s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
-    {
-        return Err(bad("track.route", format!("`{name}` is an output path, not an input or a bus")));
     }
     if cascade {
         // Checked before anything changes: a bus or "none" has no next channel.
@@ -2330,14 +2447,12 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
             _ => None,
         };
         let mut next = first.ok_or_else(|| {
-            bad(
-                if input { "track.input" } else { "track.output" },
-                "`cascade` needs a hardware input such as `In 3`: the first track gets it, each next track the channels after it",
-            )
+            bad(id, "`cascade` needs a hardware input such as `In 3`: the first track gets it, each next track the channels after it")
         })?;
         if next > crate::no_input::MAX_HARDWARE_INPUT {
             return Err(bad("track.input", format!("`cascade` can start at `In {}` at most, not `In {next}`", crate::no_input::MAX_HARDWARE_INPUT)));
         }
+        let s = e.session_mut();
         let mut assigned = Vec::new();
         for t in &tracks {
             if let Some(tr) = s.track_mut(*t) {
@@ -2350,19 +2465,33 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
         let first = assigned.first().map(|t| t["input"].clone());
         return Ok(json!({"input": first, "tracks": assigned}));
     }
-    if let Route::Hardware(name) = &r
-        && create_bus
-        && !hardware
-        && !name.to_ascii_lowercase().starts_with("in ")
-        && !s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
-        // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
-        && !name.starts_with("MIDI:")
-    {
+    let mut new_bus = None;
+    if let Route::Hardware(name) = &r {
+        // Only a route the session exposes may be assigned: a numbered input or MIDI selector
+        // input for inputs, an I/O-setup output path for outputs. Anything else is either an
+        // explicitly requested new bus or an error; it is never stored as a dangling route.
+        if !known_hardware_route(s, name, input) {
+            // `hardware` names an input, never a bus; a name that reads as a hardware input or MIDI
+            // selector (`in 9x`, `MIDI:99:*`) must not become a bus that would shadow one.
+            if !create_bus || hardware || name.to_ascii_lowercase().starts_with("in ") || name.starts_with("MIDI:") {
+                return Err(bad(id, format!("no {} or bus named \"{name}\"", if input { "input" } else { "output path" })));
+            }
+            // An input cannot come from an output path, and no bus takes an output path's name.
+            if s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name)) {
+                return Err(bad(id, format!("`{name}` is an output path, not an input or a bus")));
+            }
+            new_bus = Some(name.clone());
+        }
+    }
+    let mut created_bus = None;
+    let s = e.session_mut();
+    if let Some(name) = new_bus {
         let fmt = tracks
             .first()
             .and_then(|t| s.track(*t))
             .map_or(ChannelFormat::Stereo, |t| if t.kind == TrackKind::Aux { t.format } else { ChannelFormat::Stereo });
-        r = Route::Bus(s.add_bus(&name.clone(), fmt));
+        r = Route::Bus(s.add_bus(&name, fmt));
+        created_bus = Some(name);
     }
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
@@ -2373,7 +2502,11 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({key: r}))
+    let mut out = json!({key: r});
+    if let Some(n) = created_bus {
+        out["created_bus"] = json!(n);
+    }
+    Ok(out)
 }
 
 /// Longest MIDI output port label `track.midi_output` accepts.
@@ -2415,6 +2548,86 @@ fn midi_output(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1859: a typo or any name that is not `none`/`main`, a bus or a known input/output path is
+    /// refused, and nothing changes — no route, no bus, no undo step.
+    #[test]
+    fn an_unknown_route_name_is_refused_and_nothing_changes() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let depth = e.undo_history().len();
+        let before = {
+            let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+            (t.mixer.input.clone(), t.mixer.output.clone())
+        };
+        for (cmd, key, name) in [
+            ("track.output", "output", "Mian"),
+            ("track.input", "input", "Inn 3"),
+            ("track.input", "input", "in 9"),
+            ("track.input", "input", "In 0"),
+            ("track.input", "input", "In 3-2"),
+            ("track.input", "input", "MIDI:99:*"),
+            ("track.input", "input", "Mic 1"),
+            ("track.output", "output", "Out 3-4"),
+        ] {
+            let err = e.execute(cmd, &json!({"tracks": [id], key: name, "create_bus": false})).unwrap_err();
+            assert!(err.to_string().contains(name), "{cmd} {name}: {err}");
+            assert!(e.session().busses.is_empty(), "{name}: no bus was made");
+            assert_eq!(e.undo_history().len(), depth, "{name}: no undo step was pushed");
+        }
+        let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+        assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), before, "the routes did not move");
+    }
+
+    /// A refused route leaves the document alone, so it does not end the gesture being merged.
+    #[test]
+    fn a_refused_route_keeps_the_active_undo_merge() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute_merged("track.input", &json!({"tracks": [id], "input": "In 2"}), "route-gesture").unwrap();
+        assert_eq!(e.merge_key(), Some("route-gesture"));
+        let depth = e.undo_history().len();
+        e.execute("track.output", &json!({"tracks": [id], "output": "Mian"})).unwrap_err();
+        assert_eq!(e.merge_key(), Some("route-gesture"), "the gesture is still being merged");
+        assert_eq!(e.undo_history().len(), depth);
+    }
+
+    /// #1859: `create_bus: true` is the explicit opt-in — it makes the bus and the result says so;
+    /// known names (existing bus, In N, an I/O-setup output path) never make one.
+    #[test]
+    fn create_bus_is_opt_in_and_known_names_never_make_one() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.session_mut().outputs.push(soundcraft_model::OutputPath { name: "ADAT 3-4".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        let r = e.execute("track.output", &json!({"tracks": [id], "output": "Mian", "create_bus": true})).unwrap();
+        assert_eq!(r["created_bus"], json!("Mian"), "the result says a bus was made");
+        assert_eq!(e.session().busses.len(), 1);
+        // Now "Mian" exists, it routes without the flag.
+        let r = e.execute("track.output", &json!({"tracks": [id], "output": "Mian"})).unwrap();
+        assert!(r.get("created_bus").is_none_or(|v| v.is_null()), "no second bus is made");
+        assert_eq!(e.session().busses.len(), 1);
+        // An I/O-setup output path stays a hardware route; an In N input stays a hardware input.
+        e.execute("track.output", &json!({"tracks": [id], "output": "ADAT 3-4"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id], "input": "In 3"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id], "input": "In 7-8"})).unwrap();
+        let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
+        assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), (Route::Hardware("In 7-8".into()), Route::Hardware("ADAT 3-4".into())));
+        assert_eq!(e.session().busses.len(), 1, "no extra bus was made");
+    }
+
+    /// An output path typed in another case is stored under its configured name, so a rename of
+    /// the path carries the track along.
+    #[test]
+    fn an_output_path_typed_in_another_case_is_stored_as_configured() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.session_mut().outputs.push(soundcraft_model::OutputPath { name: "ADAT 3-4".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        e.execute("track.output", &json!({"tracks": [id], "output": "adat 3-4"})).unwrap();
+        let out = |e: &Engine| e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.output.clone();
+        assert_eq!(out(&e), Route::Hardware("ADAT 3-4".into()));
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "ADAT 3-4", "new_name": "ADAT 5-6"})).unwrap();
+        assert_eq!(out(&e), Route::Hardware("ADAT 5-6".into()));
+    }
 
     #[test]
     fn midi_output_names_each_bad_value_and_survives_undo_duplicate_delete_and_save() {
@@ -2466,41 +2679,40 @@ mod tests {
         use soundcraft_model::MidiInput;
         let mut e = Engine::default();
         let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
-        let mut set = |input: &str| {
+        fn set(e: &mut Engine, id: u64, input: &str) -> Route {
             e.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
             assert_eq!(e.session().busses.len(), 0, "{input}: no bus is made for a MIDI input");
             e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.input.clone()
-        };
+        }
         // (what is typed, the device and channel the track listens to)
-        let cases: [(&str, Option<&str>, Option<u8>); 12] = [
+        let cases: [(&str, Option<&str>, Option<u8>); 5] = [
             ("MIDI:*:*", None, None),
             ("MIDI:1:*", None, Some(0)),
             ("MIDI:16:Pad", Some("Pad"), Some(15)),
             ("MIDI:*:Keys", Some("Keys"), None),
             // A device name may hold colons (ALSA names do): only the first one after the channel splits.
             ("MIDI:3:Launchkey MK3:MIDI 1", Some("Launchkey MK3:MIDI 1"), Some(2)),
-            // An empty device means every device.
-            ("MIDI:5:", None, Some(4)),
-            ("MIDI:*:", None, None),
-            // Channels outside 1–16 and other junk mean every channel; nothing fails.
-            ("MIDI:0:Pad", Some("Pad"), None),
-            ("MIDI:17:Pad", Some("Pad"), None),
-            ("MIDI:-1:Pad", Some("Pad"), None),
-            ("MIDI:abc:Pad", Some("Pad"), None),
-            // Without the second colon it is not a device choice: everything.
-            ("MIDI:7", None, None),
         ];
         for (typed, device, channel) in cases {
-            let route = set(typed);
+            let route = set(&mut e, id, typed);
             assert_eq!(route, Route::Hardware(typed.to_string()), "kept as typed");
             assert_eq!(MidiInput::of(&route), MidiInput { device, channel }, "{typed}");
+        }
+        // A malformed MIDI route, an empty device or a channel outside 1-16 is not a silent
+        // "all MIDI" choice: the command refuses it and leaves the track where it was.
+        for typed in ["MIDI:5:", "MIDI:*:", "MIDI:0:Pad", "MIDI:17:Pad", "MIDI:-1:Pad", "MIDI:abc:Pad", "MIDI:7"] {
+            let before = set(&mut e, id, "MIDI:2:*");
+            let err = e.execute("track.input", &json!({"tracks": [id], "input": typed})).unwrap_err();
+            assert!(err.to_string().contains(typed), "{typed}: {err}");
+            assert_eq!(e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.input, before, "{typed}");
+            assert_eq!(e.session().busses.len(), 0, "{typed}: no bus is made");
         }
         // The route a choice is stored as reads back as the same choice.
         let stored = MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) }.route();
         let Route::Hardware(text) = &stored else { panic!("not a hardware route") };
-        assert_eq!(MidiInput::of(&set(text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
+        assert_eq!(MidiInput::of(&set(&mut e, id, text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
         // "none" takes the choice away: all devices, all channels.
-        assert_eq!(MidiInput::of(&set("none")), MidiInput::default());
+        assert_eq!(MidiInput::of(&set(&mut e, id, "none")), MidiInput::default());
     }
 
     #[test]
@@ -2541,11 +2753,13 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
         let output = |e: &Engine| e.session().track_by_name("Vox").unwrap().mixer.output.clone();
-        e.execute("track.output", &json!({"track": "Vox", "output": "out 9-10", "create_bus": false})).unwrap();
+        let before = output(&e);
+        e.execute("track.output", &json!({"track": "Vox", "output": "out 9-10"})).unwrap_err();
+        assert_eq!(output(&e), before, "the route did not move");
         assert_eq!(e.session().outputs.len(), 1, "no output path is made");
         assert!(e.session().busses.is_empty());
-        // The protocol's default (`create_bus: true`) makes a bus of an unknown name, as on `main`.
-        e.execute("track.output", &json!({"track": "Vox", "output": "Out 3-4"})).unwrap();
+        // Only `create_bus: true` makes a bus of an unknown name.
+        e.execute("track.output", &json!({"track": "Vox", "output": "Out 3-4", "create_bus": true})).unwrap();
         assert!(matches!(output(&e), Route::Bus(_)));
         assert_eq!(e.session().outputs.len(), 1, "no output path is made");
 
@@ -2591,11 +2805,17 @@ mod tests {
         for (input, hardware, expected) in [
             ("In 4", true, Route::Hardware("In 4".into())),
             ("In 4", false, Route::Bus(bus)),
-            ("Mic", true, Route::Hardware("Mic".into())),
+            ("In 9", true, Route::Hardware("In 9".into())),
             ("none", true, Route::None),
         ] {
             e.execute("track.input", &json!({"tracks": [t], "input": input, "hardware": hardware})).unwrap();
             assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.input, expected, "{input}, hardware: {hardware}");
+        }
+        // `hardware` takes only an input the session exposes: an unknown name is refused, never made a bus.
+        for create_bus in [false, true] {
+            let before = e.session().track(TrackId(t)).unwrap().mixer.input.clone();
+            assert!(e.execute("track.input", &json!({"tracks": [t], "input": "Mic", "hardware": true, "create_bus": create_bus})).is_err());
+            assert_eq!(e.session().track(TrackId(t)).unwrap().mixer.input, before, "create_bus: {create_bus}");
         }
         assert_eq!(e.session().busses.len(), 1, "no bus is made for a hardware input");
     }
@@ -3137,6 +3357,11 @@ mod tests {
         assert_eq!(e.undo_history().len(), steps);
         e.execute("track.height_down", &json!({"tracks": ["Kick"]})).unwrap();
         assert_eq!(height(&e, "Kick"), Some(TrackHeight::Jumbo));
+        e.execute("track.height", &json!({"tracks": ["Kick"], "height": 631, "fit": true})).unwrap();
+        assert_eq!(height(&e, "Kick"), Some(TrackHeight::Fit(631)));
+        assert!(e.execute("track.height", &json!({"tracks": ["Kick"], "height": "large", "fit": true})).is_err());
+        e.execute("track.height_down", &json!({"tracks": ["Kick"]})).unwrap();
+        assert_eq!(height(&e, "Kick"), Some(TrackHeight::Extreme));
     }
 
     #[test]
