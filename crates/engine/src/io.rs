@@ -400,9 +400,14 @@ pub(crate) fn publish_new_file(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// Writes `data` over `path`, a file of the program's own, in one step: it holds the old or the new contents, never a
-/// mix, and a link there is replaced, not followed.
+/// mix, and a link there is replaced, not followed. Who may read the old file may read the new one.
 pub(crate) fn replace_own_file(path: &Path, data: &[u8]) -> Result<()> {
-    replace_file(&unfinished(path), path, data)
+    let made = unfinished(path);
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    crate::file_access::check_write(&made).map_err(EngineError::Io)?;
+    let old = path.symlink_metadata().ok().filter(std::fs::Metadata::is_file);
+    let written = write_synced(&made, data).and_then(|()| old.map_or(Ok(()), |old| std::fs::set_permissions(&made, old.permissions())));
+    replace_with(&made, path, written)
 }
 
 /// Writes a file that isn't there yet, and makes the folders it is in. One that another program puts there meanwhile
