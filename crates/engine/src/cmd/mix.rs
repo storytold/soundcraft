@@ -2428,7 +2428,8 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The automation `param` of `tr` has once its values move by `delta`, between `range`'s ends or everywhere. A lane
-/// without breakpoints gets them from what its control is set to. None for a switch, which has no levels to move.
+/// without breakpoints gets them from what its control is set to. None for a switch, which has no levels to move, and
+/// where a hosted plugin has not told what that control is set to.
 pub fn trimmed_automation(
     tr: &soundcraft_model::Track,
     param: &AutoParam,
@@ -2445,7 +2446,7 @@ pub fn trimmed_automation(
         (lo, hi) = info;
     }
     let mut lane = tr.lane(param).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(param.clone()));
-    let default = current_value(tr, param);
+    let default = if lane.points.is_empty() { stored_current(tr, param)? } else { current_value(tr, param) };
     // A value that is outside the range already doesn't jump into it on the way.
     let moved = |v: f32| (v + delta).clamp(lo.min(v), hi.max(v));
     let Some(r) = range else {
@@ -2473,8 +2474,8 @@ pub fn trimmed_automation(
 }
 
 /// Whether `automation.trim` writes the lane `param` of `track` under that very name. It doesn't for a switch, for a
-/// parameter the plugin there doesn't have or doesn't offer for automation, or for an instrument's lane on a track
-/// without one. A host asks before it shows a trim.
+/// parameter the plugin there doesn't have or doesn't offer for automation, for an instrument's lane on a track
+/// without one, or for a hosted plugin's parameter that has no breakpoints and whose value the session doesn't know. A host asks before it shows a trim.
 pub fn trimmable(e: &Engine, track: TrackId, param: &AutoParam) -> bool {
     let cmd = "automation.trim";
     let Some(tr) = e.session().track(track) else { return false };
@@ -2482,6 +2483,7 @@ pub fn trimmable(e: &Engine, track: TrackId, param: &AutoParam) -> bool {
         && check_instrument_lane(e, cmd, &[track], param).is_ok()
         && resolve_automation_lane(tr, param, cmd).is_ok_and(|lane| lane == *param)
         && validate_automation_target(e, cmd, &[track], param).is_ok()
+        && (tr.lane(param).is_some_and(|lane| !lane.points.is_empty()) || stored_current(tr, param).is_some())
 }
 
 fn trim_lane(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -2500,7 +2502,11 @@ fn trim_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut trimmed = Vec::with_capacity(lanes.len());
     for (t, param) in &lanes {
         let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
-        trimmed.push(trimmed_automation(tr, param, range, delta).ok_or_else(|| bad(cmd, "mute automation has no levels to trim"))?);
+        let why = match param {
+            AutoParam::Mute | AutoParam::SendMute(_) => "mute automation has no levels to trim",
+            _ => "the plugin has not told what this parameter is set to: write automation for it first",
+        };
+        trimmed.push(trimmed_automation(tr, param, range, delta).ok_or_else(|| bad(cmd, why))?);
     }
     let s = e.session_mut();
     for ((t, param), lane) in lanes.iter().zip(trimmed) {
@@ -2531,6 +2537,24 @@ pub fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
                 .unwrap_or(0.0)
         }),
     }
+}
+
+/// The value Write, Trim and Glide to Current take for `param` on `tr`. `None` for a lane on an
+/// empty slot, and for a hosted plugin's parameter the session doesn't store: its current value is
+/// the plugin's own setting, and the default the plugin reports needn't be it, so those commands
+/// leave such a lane alone rather than fill it with a value the user never had (#2917). A built-in
+/// plugin does start from its default. The track trim lane has a slot address of its own (past
+/// the insert slots) and no plugin behind it: it goes to its neutral 0 dB, as it always did.
+pub(crate) fn stored_current(tr: &soundcraft_model::Track, param: &AutoParam) -> Option<f32> {
+    if let AutoParam::Plugin { slot, param: key } = param
+        && *slot != u8::MAX
+    {
+        let ins = tr.plugin_at(*slot)?;
+        if soundcraft_mix::is_third_party(&ins.plugin) && !ins.params.contains_key(key) {
+            return None;
+        }
+    }
+    Some(current_value(tr, param))
 }
 
 fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
