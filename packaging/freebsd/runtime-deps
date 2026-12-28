@@ -1,0 +1,11 @@
+dbus
+libX11
+libXcursor
+libXi
+libxkbcommon
+mesa-dri
+mesa-libs
+pulseaudio
+vulkan-loader
+wayland
+zenity
