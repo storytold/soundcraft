@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Loop...",
             ["Clip"],
             Some("Cmd+Alt+L"),
-            "{clips?, count?: n, length?: samples, fill?: bool, fit?: bool}: count is the clip plus its loops; length is the whole looped clip, with the last loop cut short to fit; fill loops up to the next clip on the track, or else to the session end; fit time-stretches each audio clip to a whole number of beats first, so its loops land on the tempo grid; a clip that cannot be fitted (not audio, locked, or without the room) is left alone and listed in `skipped`, and the command fails only when no selected clip could be fitted",
+            "{clips?, count?: n, length?: samples, fill?: bool, fit?: bool}: count is the clip plus its loops; length is the whole looped clip, with the last loop cut short to fit; fill loops up to the next clip on the track, or else to the session end (with fit, also no further than the end of a crossfade partner that overlaps the clip); fit time-stretches each audio clip to a whole number of beats first, so its loops land on the tempo grid; a clip that cannot be fitted (not audio, locked, or without the room) is left alone and listed in `skipped`, and the command fails only when no selected clip could be fitted",
             has_selection,
             loop_clips
         ),
@@ -416,16 +416,17 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         // Where the looped clip ends: the next clip or the session end, or `length` after the
         // start. Taken before fitting, so a fit cannot move the boundary it is measured against.
-        // Crossfade partners that overlap (and extend beyond) this clip also bound the region:
-        // looping must not overwrite their material.
+        // With `fit`, crossfade partners that overlap (and extend beyond) this clip also bound the
+        // region, so a fitted loop stays within them. Without `fit` a loop runs on to the next
+        // clip or the session end as it always did.
         let boundary = s.track(tid).and_then(|t| {
             let next = t.clips().iter().filter(|x| x.id != c.id && x.start >= c.end()).map(|x| x.start).min();
-            // Partners overlapping this clip constrain the boundary to their end, so loops
-            // do not overwrite the partner's material.
             let mut b = next;
-            for x in t.clips().iter() {
-                if x.id != c.id && x.start < c.end() && x.end() > c.end() {
-                    b = Some(b.map_or(x.end(), |cur| cur.min(x.end())));
+            if fit {
+                for x in t.clips().iter() {
+                    if x.id != c.id && x.start < c.end() && x.end() > c.end() {
+                        b = Some(b.map_or(x.end(), |cur| cur.min(x.end())));
+                    }
                 }
             }
             b
@@ -1189,6 +1190,24 @@ mod tests {
         e.execute("clip.loop", &json!({"clips": [id.0], "count": 2, "fit": true})).unwrap();
         let clips = e.session().track(t).unwrap().clips();
         assert_eq!(clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), vec![(0, 84_000), (84_000, 84_000)]);
+    }
+
+    /// Without `fit`, fill still runs on to the next clip past an overhanging crossfade partner.
+    #[test]
+    fn plain_fill_loop_ignores_the_crossfade_partner_end() {
+        use soundcraft_model::{ChannelFormat, Clip, Session, TrackKind};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Loop"));
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 50_000]] };
+        let src = crate::io::add_source(&mut s, "Loop", buf, None, soundcraft_model::FileFormat::Wav);
+        let clip = Clip::audio(s.new_clip_id(), "Loop", src, 0, 0, 26_000);
+        let partner = Clip::audio(s.new_clip_id(), "Partner", src, 0, 20_000, 30_000);
+        let next = Clip::audio(s.new_clip_id(), "Next", src, 0, 100_000, 10_000);
+        let id = crate::edit::paste(&mut s, t, 0, &[clip, partner, next], 110_000, false).unwrap()[0];
+        let mut e = crate::Engine::new(s);
+        e.execute("clip.loop", &json!({"clips": [id.0], "fill": true})).unwrap();
+        let end = e.session().track(t).unwrap().clips().iter().filter(|c| c.name == "Loop").map(Clip::end).max().unwrap();
+        assert_eq!(end, 100_000, "copies run on to the next clip, past the partner's end");
     }
 
     /// A fill loop stops at a crossfade partner that extends past the clip: copies fill up to

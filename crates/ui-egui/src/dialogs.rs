@@ -920,6 +920,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 Ok(v) if cmd == "file.export_clips" => {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
+                Ok(v) if cmd == "clip.loop" && v["skipped"].as_array().is_some_and(|a| !a.is_empty()) => {
+                    // Fit to Grid left some clips alone: say so, instead of showing a partial result as success.
+                    let skipped = v["skipped"].as_array().map_or(&[][..], Vec::as_slice);
+                    let reason = skipped[0]["reason"].as_str().unwrap_or_default();
+                    app.ui.status = crate::localized_format!("{n} clip(s) were not looped: {reason}", n = skipped.len(), reason = reason);
+                }
                 Ok(_) => {}
                 Err(e) => app.ui.status = e,
             }

@@ -102,3 +102,37 @@ fn clip_looping_fit_to_grid_lands_the_copies_on_the_beat() {
         assert!((beats - beats.round()).abs() < 0.01, "a copy starts {beats} beats after the origin, off the grid");
     }
 }
+
+/// With Fit to Grid, a selected clip that cannot be fitted is left unlooped; the status line says
+/// so, rather than showing the partial result as plain success.
+#[test]
+fn clip_looping_fit_to_grid_says_which_clips_were_not_looped() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap();
+    let (clip, other) = (kick.clips()[0].id, kick.clips()[1].id);
+    app.run("clip.edit_lock", json!({"clips": [other.0]})).unwrap();
+    app.run("edit.select", json!({"clips": [clip.0, other.0]})).unwrap();
+    menus::invoke_menu(&mut app, "clip.loop", "Clip > Loop...");
+    assert_eq!(app.dialogs.open_name(), Some("clip_looping"));
+    app.ui.status.clear();
+
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::CheckBox, "Fit to Grid").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(2);
+
+    assert!(h.state().dialogs.open_name().is_none());
+    let status = &h.state().ui.status;
+    assert!(status.contains("1 clip(s) were not looped"), "status was {status:?}");
+    assert!(status.contains("locked"), "the reason is shown: {status:?}");
+}
