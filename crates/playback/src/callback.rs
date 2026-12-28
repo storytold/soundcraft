@@ -975,7 +975,7 @@ impl TakeWriter<'_> {
     fn event(&mut self, stamp: i64, age: i64, e: &LiveMidi) {
         if self.within(stamp) {
             let at = self.at(age);
-            self.feed.record(at, e);
+            self.feed.record(at, stamp, e);
         }
     }
 
@@ -984,7 +984,7 @@ impl TakeWriter<'_> {
     fn lost(&mut self, stamp: i64, age: i64, bits: u64) {
         if self.within(stamp) {
             let at = self.at(age);
-            self.feed.record_lost(at, bits);
+            self.feed.record_lost(at, stamp, bits);
         }
     }
 

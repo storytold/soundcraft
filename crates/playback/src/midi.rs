@@ -48,6 +48,8 @@ const RECORDED: usize = 16_384;
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
 struct Ring {
     stamps: Vec<AtomicI64>,
+    /// A second time of each entry, for the queue that needs one ([`Ring::push_with`]).
+    extras: Vec<AtomicI64>,
     events: Vec<AtomicU32>,
     write: AtomicUsize,
     read: AtomicUsize,
@@ -58,6 +60,7 @@ impl Ring {
         let n = capacity.next_power_of_two();
         Ring {
             stamps: (0..n).map(|_| AtomicI64::new(0)).collect(),
+            extras: (0..n).map(|_| AtomicI64::new(0)).collect(),
             events: (0..n).map(|_| AtomicU32::new(0)).collect(),
             write: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
@@ -66,25 +69,40 @@ impl Ring {
 
     /// False when full (the event is dropped).
     fn push(&self, stamp: i64, event: u32) -> bool {
+        self.push_with(stamp, 0, event)
+    }
+
+    /// [`Ring::push`] with a second time, `extra`.
+    fn push_with(&self, stamp: i64, extra: i64, event: u32) -> bool {
         let n = self.events.len();
         let w = self.write.load(Ordering::Relaxed);
         if w.wrapping_sub(self.read.load(Ordering::Acquire)) >= n {
             return false;
         }
-        let (Some(s), Some(e)) = (self.stamps.get(w % n), self.events.get(w % n)) else { return false };
+        let (Some(s), Some(x), Some(e)) = (self.stamps.get(w % n), self.extras.get(w % n), self.events.get(w % n)) else { return false };
         s.store(stamp, Ordering::Relaxed);
+        x.store(extra, Ordering::Relaxed);
         e.store(event, Ordering::Relaxed);
         self.write.store(w.wrapping_add(1), Ordering::Release);
         true
     }
 
     fn pop(&self) -> Option<(i64, u32)> {
+        self.pop_with().map(|(stamp, _, event)| (stamp, event))
+    }
+
+    /// [`Ring::pop`] with the second time the entry was pushed with.
+    fn pop_with(&self) -> Option<(i64, i64, u32)> {
         let n = self.events.len();
         let r = self.read.load(Ordering::Relaxed);
         if r == self.write.load(Ordering::Acquire) {
             return None;
         }
-        let out = (self.stamps.get(r % n)?.load(Ordering::Relaxed), self.events.get(r % n)?.load(Ordering::Relaxed));
+        let out = (
+            self.stamps.get(r % n)?.load(Ordering::Relaxed),
+            self.extras.get(r % n)?.load(Ordering::Relaxed),
+            self.events.get(r % n)?.load(Ordering::Relaxed),
+        );
         self.read.store(r.wrapping_add(1), Ordering::Release);
         Some(out)
     }
@@ -109,6 +127,10 @@ pub struct RecordedMidi {
     pub status: u8,
     pub data1: u8,
     pub data2: u8,
+    /// When it arrived, on the feed's clock ([`MidiFeed::clock`]): for dropped events, when they
+    /// were lost; for a [`RecordedMidi::WRAP`], when the mark was written down. The audio thread
+    /// writes an event down up to a callback after it arrived.
+    pub arrived: i64,
 }
 
 impl RecordedMidi {
@@ -399,43 +421,48 @@ impl MidiFeed {
         self.incoming.pop().map(|(stamp, e)| (stamp, unpack(e)))
     }
 
-    pub(crate) fn clock(&self) -> i64 {
+    /// Now, on the clock of the events' arrival times ([`RecordedMidi::arrived`]):
+    /// microseconds since the feed was made.
+    pub fn clock(&self) -> i64 {
         self.now()
     }
 
-    /// Audio thread: an event played while recording, at timeline position `at`.
-    pub(crate) fn record(&self, at: Samples, e: &LiveMidi) {
-        self.record_entry(at, pack(e));
+    /// Audio thread: an event played while recording, at timeline position `at`, that arrived
+    /// at `arrived`.
+    pub(crate) fn record(&self, at: Samples, arrived: i64, e: &LiveMidi) {
+        self.record_entry(at, arrived, pack(e));
     }
 
-    /// Audio thread: events of the ports in `lost` ([`midi_port_bit`]) were dropped at `at`.
-    pub(crate) fn record_lost(&self, at: Samples, lost: u64) {
+    /// Audio thread: events of the ports in `lost` ([`midi_port_bit`]) were dropped at `at`, at
+    /// the time `arrived`.
+    pub(crate) fn record_lost(&self, at: Samples, arrived: i64, lost: u64) {
         // The top bit stands for the ports without an index: that is any of them.
         if lost >> 63 != 0 {
-            self.record_entry(at, lost_entry(u8::MAX));
+            self.record_entry(at, arrived, lost_entry(u8::MAX));
             return;
         }
         for port in (0..63u8).filter(|p| lost & midi_port_bit(*p) != 0) {
-            self.record_entry(at, lost_entry(port));
+            self.record_entry(at, arrived, lost_entry(port));
         }
     }
 
     /// Audio thread: loop recording went back to the start of the loop, which ends at `at`.
     pub(crate) fn record_wrap(&self, at: Samples) {
-        self.record_entry(at, pack(&LiveMidi { offset: 0, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0 }));
+        let mark = pack(&LiveMidi { offset: 0, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0 });
+        self.record_entry(at, self.now(), mark);
     }
 
     /// Put a recorded entry in the queue to the UI thread. One that does not fit is counted, and
     /// the next that fits is preceded by a [`RecordedMidi::LOST`] for all ports.
-    fn record_entry(&self, at: Samples, entry: u32) {
+    fn record_entry(&self, at: Samples, arrived: i64, entry: u32) {
         if self.record_gap.load(Ordering::Relaxed) {
-            if !self.recorded.push(at, lost_entry(u8::MAX)) {
+            if !self.recorded.push_with(at, arrived, lost_entry(u8::MAX)) {
                 self.recorded_lost.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             self.record_gap.store(false, Ordering::Relaxed);
         }
-        if !self.recorded.push(at, entry) {
+        if !self.recorded.push_with(at, arrived, entry) {
             self.recorded_lost.fetch_add(1, Ordering::Relaxed);
             self.record_gap.store(true, Ordering::Relaxed);
         }
@@ -553,9 +580,9 @@ impl MidiFeed {
 
     /// UI thread: move the recorded events so far to the end of `out`.
     pub fn take_recorded(&self, out: &mut Vec<RecordedMidi>) {
-        while let Some((at, e)) = self.recorded.pop() {
+        while let Some((at, arrived, e)) = self.recorded.pop_with() {
             let e = unpack(e);
-            out.push(RecordedMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2 });
+            out.push(RecordedMidi { at, port: e.port, status: e.status, data1: e.data1, data2: e.data2, arrived });
         }
     }
 }
@@ -1178,21 +1205,21 @@ mod tests {
         let e = LiveMidi { offset: 0, port: 1, status: 0x90, data1: 60, data2: 100 };
         let capacity = RECORDED.next_power_of_two();
         for at in 0..capacity + 3 {
-            f.record(at as i64, &e);
+            f.record(at as i64, 0, &e);
         }
         let mut out = Vec::new();
         f.take_recorded(&mut out);
         assert_eq!((out.len(), f.take_recorded_lost(), f.take_recorded_lost()), (capacity, 3, 0));
         // The next event that fits comes after an entry that ends every held note.
-        f.record(99, &LiveMidi { status: 0x80, ..e });
+        f.record(99, 0, &LiveMidi { status: 0x80, ..e });
         out.clear();
         f.take_recorded(&mut out);
         assert_eq!(out.len(), 2);
         assert!(out[0].is_lost() && out[0].port == u8::MAX && out[0].at == 99);
         assert_eq!((out[1].status, out[1].is_lost()), (0x80, false));
         // Ports that lost input get an entry each; a port without an index means all of them.
-        f.record_lost(7, midi_port_bit(0) | midi_port_bit(4));
-        f.record_lost(8, midi_port_bit(3) | midi_port_bit(u8::MAX));
+        f.record_lost(7, 0, midi_port_bit(0) | midi_port_bit(4));
+        f.record_lost(8, 0, midi_port_bit(3) | midi_port_bit(u8::MAX));
         out.clear();
         f.take_recorded(&mut out);
         assert_eq!(out.iter().map(|e| (e.at, e.port, e.is_lost())).collect::<Vec<_>>(), [(7, 0, true), (7, 4, true), (8, u8::MAX, true)]);
@@ -1201,10 +1228,10 @@ mod tests {
     #[test]
     fn recorded_events_come_back_with_their_position() {
         let f = MidiFeed::default();
-        f.record(48_000, &LiveMidi { offset: 9, port: 2, status: 0x91, data1: 64, data2: 90 });
+        f.record(48_000, 1_234, &LiveMidi { offset: 9, port: 2, status: 0x91, data1: 64, data2: 90 });
         let mut out = Vec::new();
         f.take_recorded(&mut out);
         f.take_recorded(&mut out);
-        assert_eq!(out, [RecordedMidi { at: 48_000, port: 2, status: 0x91, data1: 64, data2: 90 }]);
+        assert_eq!(out, [RecordedMidi { at: 48_000, port: 2, status: 0x91, data1: 64, data2: 90, arrived: 1_234 }]);
     }
 }
