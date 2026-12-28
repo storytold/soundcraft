@@ -461,6 +461,11 @@ impl SoundApp {
         if let Some(left) = self.poll_take_tail() {
             ctx.request_repaint_after(left);
         }
+        // A pass waiting to be armed is tried again each frame: the next one is asked for soon, or
+        // an idle window would start the pass only at the idle tick, up to a second late.
+        if self.record_arming.is_some() {
+            ctx.request_repaint_after(playback::ARMING_RETRY);
+        }
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.update_player_session();

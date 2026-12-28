@@ -979,6 +979,14 @@ impl Recorder {
         self.shared.deliver(block, self.channels);
     }
 
+    /// For tests driving the app with a [`Recorder::without_device`]: an input callback starts, or
+    /// ends, as the input stream counts it. One started and not ended yet is held up: an arming
+    /// that would take its block waits for it.
+    #[doc(hidden)]
+    pub fn input_callback_for_test(&self) {
+        self.shared.inside.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// [`Recorder::feed`] for another thread, or a closure, while this recorder is held elsewhere.
     #[doc(hidden)]
     pub fn test_input(&self) -> TestInput {

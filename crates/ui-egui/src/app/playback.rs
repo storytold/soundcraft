@@ -55,6 +55,10 @@ fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
     }
 }
 
+/// How soon the frame after one that found a pass still waiting to be armed comes
+/// ([`SoundApp::poll_arming`]).
+pub(super) const ARMING_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// How the transport runs in a record pass started from stop ([`SoundApp::pass_from_stop`]).
 struct PassFromStop {
     from: Samples,
@@ -3747,6 +3751,60 @@ mod tests {
         let delay = frame(&mut app);
         assert!(app.take_tail.is_some(), "the Stop started the tail");
         assert!(delay.is_some_and(|d| d <= std::time::Duration::from_millis(10)), "next frame after {delay:?}");
+    }
+
+    /// A recorder whose input callback is held up across the end of its last take: the next
+    /// arming waits for that callback (`input_callback_for_test` ends it).
+    fn recorder_held_up() -> soundcraft_playback::record::Recorder {
+        let mut r = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        assert_eq!(r.arm(Vec::new(), files, &|| 0), Ok(soundcraft_playback::record::Armed::At(0)));
+        r.input_callback_for_test();
+        r.finish();
+        r
+    }
+
+    /// A pass whose input waits to be armed asks for the next frame soon, to be tried again: an
+    /// idle window would otherwise start it only at the idle tick, up to a second after the input
+    /// callback it waits for has ended. Once it is armed, only the idle tick is due again.
+    #[test]
+    fn a_pass_waiting_to_be_armed_asks_for_its_next_frame() {
+        let ctx = egui::Context::default();
+        let frame = |app: &mut SoundApp| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(&ui.ctx().clone()));
+            output.textures_delta.clear();
+            output.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay)
+        };
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut r = recorder_held_up();
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        assert_eq!(r.arm(Vec::new(), files, &|| 0), Ok(soundcraft_playback::record::Armed::Waiting));
+        app.recorder = Some(r);
+        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None });
+        // The first frames of a new context ask for more at once.
+        for _ in 0..3 {
+            frame(&mut app);
+        }
+        let delay = frame(&mut app);
+        assert!(app.record_arming.is_some(), "still waiting: {}", app.ui.status);
+        assert!(delay.is_some_and(|d| d <= ARMING_RETRY), "next frame after {delay:?}");
+        // The callback ends: the next frame arms the input and starts the pass.
+        if let Some(r) = &app.recorder {
+            r.input_callback_for_test();
+        }
+        frame(&mut app);
+        assert!(app.record_arming.is_none() && app.engine.transport.recording, "the pass starts: {}", app.ui.status);
+        app.stop_play();
     }
 
     /// The output or the disk fails while a punch records whose Stop starts a tail: the status goes
