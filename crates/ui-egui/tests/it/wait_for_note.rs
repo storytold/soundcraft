@@ -41,7 +41,12 @@ fn key(h: &mut Harness<'_, SoundApp>, key: Key) {
 }
 
 fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
-    h.get_by_label(label).click();
+    // The Play buttons (the toolbar's and the Transport window's) are named by what they do.
+    if label == "transport.play" {
+        h.query_all_by_label("Play").next().expect("a Play button").click();
+    } else {
+        h.get_by_label(label).click();
+    }
     h.run_steps(3);
 }
 
@@ -178,7 +183,7 @@ fn with_only_audio_tracks_record_does_not_wait_and_says_why() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     h.state_mut().run("session.save_as", json!({"path": dir.join("Song.scraft").to_string_lossy()})).unwrap();
-    h.state_mut().recorder = Some(soundcraft_playback::record::Recorder::without_device("Mic", 48_000, 1));
+    h.state_mut().recorder = Some(soundcraft_playback::record::Recorder::without_device(48_000, 1));
     click(&mut h, "transport.play");
     assert_eq!(state(&mut h), (false, false, true), "recording: {}", h.state().ui.status);
     assert!(!h.state().ui.status.contains("Record Ready"), "{}", h.state().ui.status);
@@ -318,4 +323,21 @@ fn the_record_tooltip_says_the_keys_wait_too_with_wait_for_note_on() {
     h.get_by_label("Record Ready (F12 or Ctrl+Space too, with Wait for Note on)");
     key(&mut h, Key::F12);
     assert_eq!(state(&mut h), (true, true, false), "F12 waits");
+}
+
+/// A MIDI Input Filter that keeps out every kind of message is named as the reason nothing can
+/// start the pass, not the devices.
+#[test]
+fn a_filter_that_keeps_everything_out_is_named_as_the_reason() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.state_mut()
+        .run("setup.midi_input_filter", json!({"filter": ["notes", "poly_aftertouch", "cc", "program", "mono_aftertouch", "pitch_bend"]}))
+        .unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (false, false, false));
+    let status = h.state().ui.status.clone();
+    assert!(status.starts_with("Cannot wait for a note") && status.contains("MIDI Input Filter"), "{status}");
+    assert!(!status.contains("Playback Engine"), "{status}");
 }

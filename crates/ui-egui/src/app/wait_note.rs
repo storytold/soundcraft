@@ -22,6 +22,35 @@ const WAITING: &str = "Wait for Note: recording starts with the first MIDI event
 pub(super) const AUDIO_ONLY: &str =
     "Record Ready: Wait for Note waits only for MIDI, and no MIDI or instrument track is record-enabled. Press Play or Space to record.";
 
+/// Why a wait for a note could not begin, or could not go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoNoteInput {
+    /// No connected MIDI input device is one that a record-enabled track listens to.
+    NoDevice,
+    /// The MIDI Input Filter keeps every kind of message that could start a pass out of the take.
+    AllFiltered,
+}
+
+impl NoNoteInput {
+    /// The status line: the wait was cancelled (`was` waiting), or could not begin.
+    fn status(self, was: bool) -> &'static str {
+        match (self, was) {
+            (NoNoteInput::NoDevice, true) => {
+                "Wait for Note cancelled: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them)."
+            }
+            (NoNoteInput::NoDevice, false) => {
+                "Cannot wait for a note: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them)."
+            }
+            (NoNoteInput::AllFiltered, true) => {
+                "Wait for Note cancelled: the MIDI Input Filter keeps every kind of message out of the take, so nothing played could start the pass (Setup > MIDI > MIDI Input Filter)."
+            }
+            (NoNoteInput::AllFiltered, false) => {
+                "Cannot wait for a note: the MIDI Input Filter keeps every kind of message out of the take, so nothing played could start the pass (Setup > MIDI > MIDI Input Filter)."
+            }
+        }
+    }
+}
+
 impl SoundApp {
     /// Whether Wait for Note is on (`options.wait_for_note`, saved with the session).
     pub fn wait_for_note(&self) -> bool {
@@ -80,25 +109,22 @@ impl SoundApp {
             }
             return;
         }
-        let inputs = feed.as_ref().map(|f| (self.note_inputs(f), f));
-        let Some((Some((ports, kinds)), feed)) = inputs else {
-            self.note_wait = false;
-            self.engine.transport.waiting_for_note = false;
-            self.leave_record_ready();
-            if let Some(feed) = &feed {
-                feed.stop_waiting();
+        let inputs = match &feed {
+            Some(f) => self.note_inputs(f).map(|inputs| (inputs, f)),
+            None => Err(NoNoteInput::NoDevice),
+        };
+        let ((ports, kinds), feed) = match inputs {
+            Ok(inputs) => inputs,
+            Err(why) => {
+                self.note_wait = false;
+                self.engine.transport.waiting_for_note = false;
+                self.leave_record_ready();
+                if let Some(feed) = &feed {
+                    feed.stop_waiting();
+                }
+                self.ui.status = crate::localization::text(why.status(was)).into();
+                return;
             }
-            self.ui.status = if was {
-                crate::localization::text(
-                    "Wait for Note cancelled: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them).",
-                )
-            } else {
-                crate::localization::text(
-                    "Cannot wait for a note: no connected MIDI input device is one that a record-enabled track listens to (Setup > Playback Engine lists them).",
-                )
-            }
-            .into();
-            return;
         };
         feed.wait_for_event(ports, kinds);
         // The transport stands where the pass will start, and says so (`transport.status`): the
@@ -130,14 +156,18 @@ impl SoundApp {
 
     /// The inputs whose events start the pass: for each channel, the open ports
     /// ([`soundcraft_mix::midi_port_bit`]) a record-enabled MIDI or instrument track takes it from,
-    /// and the kinds of message the MIDI Input Filter lets into the take. `None` when no open
-    /// port is one of them.
-    fn note_inputs(&self, feed: &MidiFeed) -> Option<([u64; 16], u32)> {
-        let open: Vec<(String, u8)> =
-            self.midi_inputs.as_ref()?.ports().iter().filter(|p| p.open).map(|p| (p.name.clone(), feed.ports().assign(&p.name))).collect();
-        let mut ports = [0u64; 16];
-        for (_, route) in soundcraft_engine::io::midi_record_inputs(&self.engine) {
-            let input = MidiInput::of(&route);
+    /// and the kinds of message the MIDI Input Filter lets into such a track's take. These are read
+    /// as a pass would take them when it starts ([`soundcraft_engine::io::midi_record_inputs`]).
+    /// Why nothing could start the pass otherwise: no open port is one of them, or the filter
+    /// keeps out every kind of message that could.
+    fn note_inputs(&self, feed: &MidiFeed) -> Result<([u64; 16], u32), NoNoteInput> {
+        let open: Vec<(String, u8)> = match &self.midi_inputs {
+            Some(m) => m.ports().iter().filter(|p| p.open).map(|p| (p.name.clone(), feed.ports().assign(&p.name))).collect(),
+            None => return Err(NoNoteInput::NoDevice),
+        };
+        let (mut ports, mut kinds) = ([0u64; 16], 0u32);
+        for record in soundcraft_engine::io::midi_record_inputs(&self.engine) {
+            let input = MidiInput::of(record.route());
             for (name, port) in &open {
                 for (channel, mask) in (0u8..).zip(ports.iter_mut()) {
                     if input.accepts(Some(name), channel) {
@@ -145,10 +175,16 @@ impl SoundApp {
                     }
                 }
             }
+            // Note-on to pitch bend: a note-off is never the event that starts a pass.
+            kinds |= (0x9u8..=0xE).filter(|k| record.records(k << 4)).fold(0u32, |m, k| m | 1 << (k & 7));
         }
-        let s = self.engine.session();
-        let kinds = (0x9u8..=0xE).filter(|k| !soundcraft_engine::io::midi_filtered(s, k << 4)).fold(0u32, |m, k| m | 1 << (k & 7));
-        (kinds != 0 && ports.iter().any(|p| *p != 0)).then_some((ports, kinds))
+        if ports.iter().all(|p| *p == 0) {
+            Err(NoNoteInput::NoDevice)
+        } else if kinds == 0 {
+            Err(NoNoteInput::AllFiltered)
+        } else {
+            Ok((ports, kinds))
+        }
     }
 
     /// The event that arrived at `at` starts the pass, as Play would. The pre-roll is skipped:
@@ -248,7 +284,8 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.autosave_dir = Some(dir.clone());
         let take = Take { track: soundcraft_model::TrackId(1), path: dir.join("Vox_01.wav"), channels: 1 };
-        app.take_plan = Some(Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        app.take_plan =
+            Some(Recording { start: 48_000, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
         // As `plan_recording` does when the pass starts.
         app.queue_autosave(dir.clone());
         app.place_audio_after(480);
@@ -275,7 +312,7 @@ mod tests {
             let edit = &mut app.engine.session_mut().edit;
             edit.loop_record = looped;
             edit.selection = if looped { Range::new(start, start + pass) } else { Range::point(start) };
-            app.recorder = Some(Recorder::without_device("Mic", 48_000, 1));
+            app.recorder = Some(Recorder::without_device(48_000, 1));
             app.note_start = Some(0);
             app.start_recording(None);
             app.note_start = None;
@@ -294,7 +331,7 @@ mod tests {
             // A pulse 1000 frames into each `pass`, as the input hears it from where the
             // playhead started.
             let heard: Vec<f32> = (first..3 * pass).map(|n| if n % pass == pulse { 1.0 } else { 0.0 }).collect();
-            heard.chunks(256).for_each(|block| app.recorder.as_ref().unwrap().receive(block));
+            heard.chunks(256).for_each(|block| app.recorder.as_ref().unwrap().feed(block));
             let take = app.take_plan.as_ref().unwrap().takes[0].path.clone();
             app.stop_play();
             let want: Vec<(usize, i64)> =
@@ -340,7 +377,7 @@ mod tests {
             let edit = &mut app.engine.session_mut().edit;
             edit.loop_record = looped;
             edit.selection = if looped { Range::new(start, start + pass) } else { Range::point(start) };
-            app.recorder = Some(Recorder::without_device("Mic", 48_000, 1));
+            app.recorder = Some(Recorder::without_device(48_000, 1));
             // As `start_on_note` does, with an input armed `since` after the event.
             app.note_start = note.then_some(0);
             app.start_recording(None);
@@ -355,7 +392,7 @@ mod tests {
             // Three passes of a pulse 1000 frames into the loop, as the input hears them from
             // where it was armed.
             let heard: Vec<f32> = (armed_at..3 * pass).map(|n| if n % pass == pulse { 1.0 } else { 0.0 }).collect();
-            heard.chunks(256).for_each(|block| app.recorder.as_ref().unwrap().receive(block));
+            heard.chunks(256).for_each(|block| app.recorder.as_ref().unwrap().feed(block));
             let take = app.take_plan.as_ref().unwrap().takes[0].path.clone();
             assert_eq!(app.take_plan.as_ref().unwrap().start, if looped || !note { start } else { start + since }, "{what}");
             app.stop_play();
