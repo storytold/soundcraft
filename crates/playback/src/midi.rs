@@ -166,6 +166,9 @@ pub struct MidiFeed {
     /// Ports ([`midi_port_bit`]) whose connections are not heard, whether or not they are closed yet
     /// ([`Self::shut_off`]).
     shut: AtomicU64,
+    /// Ports ([`midi_port_bit`]) that delivered something since a connection of theirs was last closed: only they can
+    /// hold notes or pedals.
+    heard: AtomicU64,
     /// Ports whose last connection was closed, or is being closed ([`midi_port_bit`]).
     closed: AtomicU64,
     recorded: Ring,
@@ -219,6 +222,7 @@ impl Default for MidiFeed {
             incoming: Ring::new(INCOMING),
             writers: Mutex::new(0),
             shut: AtomicU64::new(0),
+            heard: AtomicU64::new(0),
             closed: AtomicU64::new(0),
             recorded: Ring::new(RECORDED),
             #[cfg(not(target_arch = "wasm32"))]
@@ -316,6 +320,7 @@ impl MidiFeed {
             if shut() || open.is_some_and(|o| !o.load(Ordering::Acquire)) {
                 return;
             }
+            self.heard.fetch_or(midi_port_bit(port), Ordering::Release);
             let now = self.now();
             // Losses from a full queue go into the queue first, where they happened: ahead of
             // the first event that fits again. Each mark carries the time its port's events
@@ -354,6 +359,7 @@ impl MidiFeed {
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         open.store(false, Ordering::Release);
         self.closed.fetch_or(midi_port_bit(port), Ordering::Release);
+        self.heard.fetch_and(!midi_port_bit(port), Ordering::Release);
         self.port_lost(port);
     }
 
@@ -365,10 +371,11 @@ impl MidiFeed {
 
     /// From now on nothing from these ports ([`midi_port_bit`]) gets into the queue,
     /// and from all others it does. Those that were heard until now are marked as having lost their input in the same
-    /// step: what they hold has no release coming.
+    /// step: what they hold has no release coming. One that never delivered holds nothing and is not marked, as a take
+    /// would be reported incomplete for it.
     fn shut_off(&self, ports: u64) {
         let _writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = ports & !self.shut.swap(ports, Ordering::AcqRel);
+        let new = ports & !self.shut.swap(ports, Ordering::AcqRel) & self.heard.load(Ordering::Acquire);
         let now = self.now();
         for bit in (0..64u8).filter(|b| new & (1u64 << b) != 0) {
             self.port_lost_at(if bit == 63 { u8::MAX } else { bit }, now);
@@ -784,7 +791,8 @@ impl MidiInputs {
             p.enabled = !self.disabled.contains(&p.name);
             // Without an index of its own it can't be shut off, but what it holds has no release coming either.
             let port = self.feed.ports().index(&p.name).unwrap_or(u8::MAX);
-            if p.open && !p.enabled && lost_bit(port) == 63 {
+            let heard = self.feed.heard.load(Ordering::Acquire) & midi_port_bit(port) != 0;
+            if p.open && !p.enabled && lost_bit(port) == 63 && heard {
                 self.feed.port_lost(port);
             }
             // Switched on again before its connection was closed, it is heard as before.
@@ -1462,6 +1470,21 @@ mod tests {
             m.feed().receive(m.feed().ports().index(name).unwrap(), &[0x90, 60, 100]);
             assert_eq!(m.feed().activity().0, heard, "{name}");
         }
+    }
+
+    /// A port nothing came from holds nothing: shutting it off is no loss, which a take would report as a gap.
+    #[test]
+    fn shutting_off_a_port_that_was_never_heard_is_no_loss() {
+        let mut m = MidiInputs::with_port_names(vec!["Keys".to_string()], vec!["Keys".to_string(), "Pad".to_string()]);
+        assert_eq!(m.feed().take_lost(), 0, "off from the start");
+        m.reconnect();
+        assert_eq!(m.feed().take_lost(), 0, "all shut off to be opened again");
+        let pad = m.feed().ports().index("Pad").unwrap();
+        m.feed().receive(pad, &[0x90, 60, 100]);
+        m.feed().close_port(&AtomicBool::new(true), pad);
+        m.feed().take_lost();
+        m.reconnect();
+        assert_eq!(m.feed().take_lost(), 0, "what it held was let go of when its connection closed");
     }
 
     /// Devices switched off long ago and not here now take no index from the ones that are.
