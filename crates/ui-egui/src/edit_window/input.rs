@@ -275,7 +275,7 @@ fn trim_automation_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(AutoP
     if inp.tool != Tool::Smart || hits.point_hit.is_some() || inp.origin.y > inp.lane.min.y + inp.lane.height() * 0.25 {
         return None;
     }
-    let param = shown_automation(inp.track).filter(|p| !matches!(p, AutoParam::Mute | AutoParam::SendMute(_)))?;
+    let param = shown_automation(inp.track)?;
     let e = &inp.s.edit;
     let within = e.selected_tracks.contains(&inp.track.id) && e.selection.contains(inp.at_origin);
     Some((param, within.then_some(e.selection)))
@@ -583,8 +583,10 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
     // Command adds a breakpoint there instead and Shift extends the selection. A clip's fades and edges take the drag first.
+    // A lane the command would refuse is not offered.
     let trim = trim_automation_at(&inp, &hits)
-        .filter(|_| !mods.command && !mods.shift && !trim_edge && fade_corner.is_none() && hits.curve_handle.is_none());
+        .filter(|_| !mods.command && !mods.shift && !trim_edge && fade_corner.is_none() && hits.curve_handle.is_none())
+        .filter(|(param, _)| soundcraft_engine::cmd::trimmable(&app.engine, track.id, param));
     let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };

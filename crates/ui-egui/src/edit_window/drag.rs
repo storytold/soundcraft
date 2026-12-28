@@ -3,7 +3,7 @@ use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
 use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
-use soundcraft_model::{AutoParam, TrackPlugins};
+use soundcraft_model::{AutoParam, INSTRUMENT_AUTO_SLOT, TrackPlugins};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -132,8 +132,9 @@ fn steer_released_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, r
 pub struct TrimSource {
     document: u64,
     lane: Option<soundcraft_model::AutomationLane>,
-    /// Where the send plays, or the plugin a parameter is of.
-    drives: Option<String>,
+    /// Which send the slot holds and where it plays, or which plugin instance a parameter is of: one set alike that
+    /// takes its place is another.
+    drives: Option<(u64, String)>,
     /// What the control is set to, which is the line as long as it has no breakpoints.
     set_to: Option<f32>,
 }
@@ -143,9 +144,13 @@ pub(super) fn trim_source(app: &SoundApp, track: TrackId, param: &AutoParam) -> 
     let t = app.engine.session().track(track)?;
     let drives = match param {
         AutoParam::SendLevel(slot) | AutoParam::SendPan(slot) | AutoParam::SendMute(slot) => {
-            t.mixer.sends.get(usize::from(*slot)).and_then(Option::as_ref).map(|send| format!("{:?}", send.target))
+            let slot = usize::from(*slot);
+            t.mixer.sends.get(slot).and_then(Option::as_ref).map(|send| (app.engine.send_generation(track, slot), format!("{:?}", send.target)))
         }
-        AutoParam::Plugin { slot, .. } => t.plugin_at(*slot).map(|insert| insert.plugin.clone()),
+        AutoParam::Plugin { slot, .. } => t.plugin_at(*slot).map(|insert| {
+            let at = if *slot == INSTRUMENT_AUTO_SLOT { soundcraft_mix::INSTRUMENT_SLOT } else { usize::from(*slot) };
+            (app.engine.state_generation(track, at), insert.plugin.clone())
+        }),
         AutoParam::Volume | AutoParam::Pan(_) | AutoParam::Mute => None,
     };
     let lane = t.lane(param).filter(|lane| !lane.points.is_empty()).cloned();

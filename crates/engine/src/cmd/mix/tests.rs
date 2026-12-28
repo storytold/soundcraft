@@ -4060,3 +4060,24 @@ fn trimming_an_empty_lane_starts_from_the_control() {
     }
     assert_eq!(volume_curve(&e, t), []);
 }
+
+/// A host shows a trim only where `automation.trim` writes the lane it names.
+#[test]
+fn only_a_lane_the_trim_writes_is_trimmable() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "gain"})).unwrap();
+    let gain = soundcraft_dsp::plugin_info("gain").unwrap().params[0].id;
+    let lanes = [
+        ("volume".to_string(), true),
+        (format!("plugin:a:{gain}"), true),
+        ("plugin:a:gone".to_string(), false),
+        ("plugin:instrument:cutoff".to_string(), false),
+        ("mute".to_string(), false),
+    ];
+    for (name, takes) in lanes {
+        let param = soundcraft_model::parse_auto_param(&name).unwrap();
+        assert_eq!(super::trimmable(&e, t, &param), takes, "{name}");
+        assert_eq!(e.execute("automation.trim", &json!({"track": t.0, "param": name, "delta": 1.0})).is_ok(), takes, "{name}");
+    }
+}

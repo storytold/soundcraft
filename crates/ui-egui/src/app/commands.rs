@@ -399,6 +399,12 @@ impl SoundApp {
         Ok(())
     }
 
+    /// Drops a held automation trim, for Undo and Redo: after them a later track can have the number of the one
+    /// pressed, with a lane that reads the same.
+    fn drop_held_trim(&mut self) {
+        self.gesture.take_if(|g| matches!(g, crate::Gesture::TrimAutomation { .. }));
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -436,6 +442,7 @@ impl SoundApp {
             // Undo can remove a track and a later one take its id: a MIDI Track Offset still being dragged is the
             // old track's.
             self.ops.forget_offset_drag();
+            self.drop_held_trim();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         self.settle_take_tail_for(id, replacing);

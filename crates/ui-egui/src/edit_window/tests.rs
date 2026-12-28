@@ -9955,6 +9955,56 @@ fn another_send_or_plugin_in_the_slot_is_another_thing_to_trim() {
     assert_eq!(seen[0].2, seen[1].2);
 }
 
+/// Undo can take a track away, and the next new one gets its number with a lane that reads the same: a held trim is
+/// dropped, even when no pass sees the track gone.
+#[test]
+fn an_automation_trim_does_not_pass_to_a_track_that_takes_its_number() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    let aux = |app: &mut SoundApp| {
+        app.run("track.new", json!({"kind": "aux", "name": "Held"})).unwrap();
+        app.engine.session().track_by_name("Held").unwrap().id
+    };
+    let first = aux(h.state_mut());
+    h.run_steps(2);
+    let tl = timeline(&h);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == first.0).unwrap();
+    let at = pos2(tl.min.x + 302.0, lane_rect(&s, s.track(first).unwrap(), row(&h, i), tl).min.y + 6.0);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.hover_at(at + vec2(0.0, 12.0));
+    h.run_steps(2);
+    assert!(matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. })), "{:?}", h.state().gesture);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(aux(h.state_mut()), first);
+    h.run_steps(2);
+    h.drop_at(at + vec2(0.0, 12.0));
+    h.run_steps(2);
+    assert!(h.state().engine.session().track(first).unwrap().lane(&AutoParam::Volume).is_none_or(|l| l.points.is_empty()));
+}
+
+/// A send or a plugin set just like the one pressed, put in its slot, is another one.
+#[test]
+fn a_send_or_plugin_set_alike_is_another_thing_to_trim() {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let bus = app.engine.session().busses[0].name.clone();
+    for slot in [5, 6] {
+        app.engine.execute("mix.send", &json!({"track": kick.0, "slot": slot, "bus": bus})).unwrap();
+        app.engine.execute("mix.insert", &json!({"track": kick.0, "slot": slot, "plugin": "gain"})).unwrap();
+    }
+    let params = [AutoParam::SendLevel(5), AutoParam::Plugin { slot: 5, param: "0".into() }];
+    let seen = |app: &SoundApp| params.clone().map(|p| super::drag::trim_source(app, kick, &p).unwrap());
+    let before = seen(&app);
+    app.engine.execute("mix.send_transfer", &json!({"track": kick.0, "slot": 6, "to_slot": 5})).unwrap();
+    app.engine.execute("mix.insert_transfer", &json!({"track": kick.0, "slot": 6, "to_slot": 5})).unwrap();
+    for ((was, now), param) in before.iter().zip(seen(&app)).zip(&params) {
+        assert_ne!(*was, now, "{param:?}");
+    }
+}
+
 /// A lane without breakpoints is drawn at what its control is set to, so another setting is another line; once it has
 /// breakpoints the setting no longer counts.
 #[test]

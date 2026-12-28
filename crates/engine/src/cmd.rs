@@ -72,7 +72,7 @@ pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     mix::plugin_slots_taken(e, id, p)
 }
 
-pub use mix::{current_value, send_level_target, send_slot_target, trimmed_automation};
+pub use mix::{current_value, send_level_target, send_slot_target, trimmable, trimmed_automation};
 
 #[cfg(test)]
 mod panic_probe {

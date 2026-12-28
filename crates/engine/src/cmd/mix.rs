@@ -2472,6 +2472,18 @@ pub fn trimmed_automation(
     Some(lane)
 }
 
+/// Whether `automation.trim` writes the lane `param` of `track` under that very name. It doesn't for a switch, for a
+/// parameter the plugin there doesn't have or doesn't offer for automation, or for an instrument's lane on a track
+/// without one. A host asks before it shows a trim.
+pub fn trimmable(e: &Engine, track: TrackId, param: &AutoParam) -> bool {
+    let cmd = "automation.trim";
+    let Some(tr) = e.session().track(track) else { return false };
+    !matches!(param, AutoParam::Mute | AutoParam::SendMute(_))
+        && check_instrument_lane(e, cmd, &[track], param).is_ok()
+        && resolve_automation_lane(tr, param, cmd).is_ok_and(|lane| lane == *param)
+        && validate_automation_target(e, cmd, &[track], param).is_ok()
+}
+
 fn trim_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let cmd = "automation.trim";
     let tracks = tracks_required(e, cmd, p)?;
