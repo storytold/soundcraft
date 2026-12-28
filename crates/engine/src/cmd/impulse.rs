@@ -236,8 +236,8 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A response converted from another rate keeps its identity in a session that is saved and opened
-    /// again, where it is found by decoding its file once more and converting it as loading it did.
+    /// A response converted from another rate keeps its identity when the file is decoded once more and
+    /// converted as loading it did, and in a session that is saved and opened again.
     #[test]
     fn a_converted_response_is_still_described_by_a_preset_after_its_session_is_opened_again() {
         let d = dir("preset-converted");
@@ -245,6 +245,18 @@ mod tests {
         wav(&room, 44_100, vec![click(22_050, 0, 0.8)]);
         let (mut e, t) = clicked(&d);
         e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+        // While the source still names the file at its own rate: what the load remembered, and what
+        // finding it again by decoding the file gives, which compares it with the converted response.
+        let file = |e: &mut Engine, name: &str| {
+            let preset = d.join(name);
+            let r = e.execute("track.save_preset", &json!({"path": preset.to_string_lossy(), "track": t})).unwrap();
+            assert!(r.get("incomplete_samples").is_none() && r.get("warning").is_none(), "{r}");
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(preset).unwrap()).unwrap()["insert_samples"][0]["file"].clone()
+        };
+        let remembered = file(&mut e, "remembered.json");
+        assert_eq!(remembered["sample_rate"], 44_100, "{remembered}");
+        e.file_audio.borrow_mut().clear();
+        assert_eq!(file(&mut e, "decoded.json"), remembered);
         let path = d.join("s.scraft").to_string_lossy().into_owned();
         e.execute("session.save_as", &json!({"path": path})).unwrap();
         let mut again = Engine::default();
