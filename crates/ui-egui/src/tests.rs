@@ -2699,6 +2699,8 @@ fn merge_markers_status_line_reports_skipped_track_markers() {
     app.run("edit.copy", json!({})).unwrap();
     app.run("edit.paste_merge_markers", json!({"at": 200})).unwrap();
     assert!(app.ui.status.is_empty(), "a paste that skips nothing takes the warning back: {}", app.ui.status);
+}
+
 /// The whole window in a headless harness. `hold` moves the app's clock and egui's input time on
 /// together, so a press can be held as long as a person would.
 fn transport_harness(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
