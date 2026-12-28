@@ -18,7 +18,9 @@
 //! as SoundCraft's own Quit: unsaved changes are asked about first (a take still recording is
 //! stopped). AppKit's handler ended the process at once and left the changes to autosave recovery.
 //! While a Save Changes question waits for its answer, what arrived after it waits too, so a later
-//! open or quit can't take the place of the action the question belongs to.
+//! open or quit can't take the place of the action the question belongs to; when the question is
+//! canceled, what waited behind it is dropped. A minimized window is restored and brought to the
+//! front when a request asks such a question.
 //! A hidden SoundCraft (⌘H) is unhidden when either event arrives, so that it can come to the front
 //! to ask; with nothing unsaved, the window shows for a moment before the app quits.
 
@@ -81,7 +83,13 @@ pub(crate) enum Request {
 
 /// What macOS asked of the app and hasn't run yet, in the order it arrived.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Requests(VecDeque<Request>);
+pub(crate) struct Requests {
+    queue: VecDeque<Request>,
+    /// Set when a request put up a Save Changes question: the number of declined save decisions
+    /// then (`Dialogs::save_declined`). A higher number once the question is gone means it was
+    /// canceled, and the requests that waited behind it are dropped.
+    asked_at: Option<u64>,
+}
 
 impl Requests {
     #[cfg(test)]
@@ -95,8 +103,8 @@ impl Requests {
     fn extend(&mut self, events: Vec<Event>) {
         for event in events {
             match event {
-                Event::Open(paths) => self.0.extend(paths.into_iter().map(Request::Open)),
-                Event::Quit => self.0.push_back(Request::Quit),
+                Event::Open(paths) => self.queue.extend(paths.into_iter().map(Request::Open)),
+                Event::Quit => self.queue.push_back(Request::Quit),
             }
         }
     }
@@ -104,30 +112,42 @@ impl Requests {
 
 /// Runs the waiting requests in the order they arrived. A file opens like a file dropped on the
 /// window (a session replaces the open one, asking first when it has changes; audio and MIDI
-/// import); a quit runs the way the Quit menu item does. When the quit asks to save, the window
-/// comes to the front, so the question isn't left behind other apps. (A hidden SoundCraft was
-/// already unhidden when the request arrived, see [`AppleEvents::connect`].)
+/// import); a quit runs the way the Quit menu item does. When a request asks to save, the window
+/// is restored if minimized and comes to the front, so the question isn't left behind other apps
+/// or out of sight. (A hidden SoundCraft was already unhidden when the request arrived, see
+/// [`AppleEvents::connect`].)
 ///
 /// While a Save Changes question waits for its answer (one a request asked, or one already up),
 /// the rest wait in `requests` for a later frame: the question keeps only one action to carry on
 /// with, and a later request would replace it. After Save or Don't Save they run on the session
-/// that is open then; after Cancel they still run, each asking for itself. Once the app quits,
-/// nothing more runs.
+/// that is open then; when the question a request asked is canceled, they are dropped. Once the
+/// app quits, nothing more runs.
 pub(crate) fn apply(app: &mut SoundApp, ctx: &egui::Context, requests: &mut Requests) {
+    if app.dialogs.deciding_save() {
+        return;
+    }
+    if let Some(asked_at) = requests.asked_at.take()
+        && app.dialogs.save_declined() != asked_at
+    {
+        requests.queue.clear();
+    }
     while !app.quit_requested && !app.dialogs.deciding_save() {
-        let Some(request) = requests.0.pop_front() else { break };
+        let Some(request) = requests.queue.pop_front() else { break };
         match request {
             // A URL without a path.
-            Request::Open(path) if path.as_os_str().is_empty() => {}
+            Request::Open(path) if path.as_os_str().is_empty() => continue,
             Request::Open(path) => dialogs::open_path(app, &path),
             Request::Quit => {
                 if let Err(e) = dialogs::run_or_ask(app, "app.quit", json!({})) {
                     log::warn!("quit: {e}");
                 }
-                if !app.quit_requested {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
             }
+        }
+        if app.dialogs.deciding_save() {
+            requests.asked_at = Some(app.dialogs.save_declined());
+            // `Focus` does nothing for a minimized window, which isn't drawn either.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 }
@@ -156,11 +176,11 @@ mod tests {
             Event::Open(vec![PathBuf::from("/a/kick.wav"), PathBuf::from("/a/groove.mid")]),
         ];
         let mut requests = Requests::from_events(events);
-        assert_eq!(requests.0, [open("/a/Song.scraft"), Request::Quit, open("/a/kick.wav"), open("/a/groove.mid")]);
+        assert_eq!(requests.queue, [open("/a/Song.scraft"), Request::Quit, open("/a/kick.wav"), open("/a/groove.mid")]);
         // What arrives later goes after what is still waiting.
         requests.extend(vec![Event::Open(vec![PathBuf::from("/a/Later.scraft")])]);
-        assert_eq!(requests.0.back(), Some(&open("/a/Later.scraft")));
-        assert_eq!(Requests::from_events(vec![Event::Quit, Event::Quit]).0, [Request::Quit, Request::Quit]);
+        assert_eq!(requests.queue.back(), Some(&open("/a/Later.scraft")));
+        assert_eq!(Requests::from_events(vec![Event::Quit, Event::Quit]).queue, [Request::Quit, Request::Quit]);
         assert_eq!(Requests::from_events(Vec::new()), Requests::default());
     }
 
@@ -195,8 +215,8 @@ mod tests {
         assert!(!app.quit_requested);
     }
 
-    /// Runs `requests` in a frame; whether the window was brought to the front.
-    fn focused(app: &mut SoundApp, requests: &mut Requests) -> bool {
+    /// Runs `requests` in a frame; the viewport commands it sent.
+    fn commands(app: &mut SoundApp, requests: &mut Requests) -> Vec<egui::ViewportCommand> {
         let ctx = egui::Context::default();
         let mut ran = false;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -205,19 +225,48 @@ mod tests {
             }
         });
         out.textures_delta.clear();
-        out.viewport_output.values().flat_map(|v| &v.commands).any(|c| matches!(c, egui::ViewportCommand::Focus))
+        out.viewport_output.values().flat_map(|v| v.commands.clone()).collect()
+    }
+
+    /// Whether `commands` restore the window and then bring it to the front.
+    fn in_front(commands: &[egui::ViewportCommand]) -> bool {
+        let restore = commands.iter().position(|c| matches!(c, egui::ViewportCommand::Minimized(false)));
+        let focus = commands.iter().position(|c| matches!(c, egui::ViewportCommand::Focus));
+        matches!((restore, focus), (Some(r), Some(f)) if r < f)
+    }
+
+    /// Draws the dialog for a few frames, then presses Escape in it: Cancel.
+    fn cancel(app: &mut SoundApp) {
+        let ctx = egui::Context::default();
+        for escape in [false, false, false, true] {
+            let events = if escape {
+                vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]
+            } else {
+                Vec::new()
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| dialogs::show(app, ui.ctx()));
+            out.textures_delta.clear();
+        }
+        assert!(app.dialogs.open.is_none());
     }
 
     /// The Dock's Quit with nothing unsaved quits, like the Quit menu item.
     #[test]
     fn quit_without_changes_quits() {
         let mut app = SoundApp::new(Engine::default(), None, soundcraft_ui_egui::Services::default());
-        assert!(!focused(&mut app, &mut Requests::from_events(vec![Event::Quit])));
+        let sent = commands(&mut app, &mut Requests::from_events(vec![Event::Quit]));
+        assert!(!sent.iter().any(|c| matches!(c, egui::ViewportCommand::Minimized(_) | egui::ViewportCommand::Focus)));
         assert!(app.quit_requested);
         assert!(app.dialogs.open.is_none());
     }
 
-    /// With unsaved changes it asks first, in front, and doesn't quit yet: quitting without the
+    /// With unsaved changes it asks first, with the window restored from the Dock and in front,
+    /// and doesn't quit yet: quitting without the
     /// question would also drop the changes' autosave, which the Quit menu item only does after
     /// "Don't Save".
     #[test]
@@ -226,9 +275,19 @@ mod tests {
         engine.execute("track.new", &json!({"count": 1, "format": "mono"})).unwrap();
         assert!(engine.is_dirty());
         let mut app = SoundApp::new(engine, None, soundcraft_ui_egui::Services::default());
-        assert!(focused(&mut app, &mut Requests::from_events(vec![Event::Quit])));
+        assert!(in_front(&commands(&mut app, &mut Requests::from_events(vec![Event::Quit]))));
         assert!(!app.quit_requested);
         assert_eq!(asked(&app), Some("app.quit"));
+    }
+
+    /// A session opened from Finder over unsaved changes asks the same way, so the question isn't
+    /// left behind a minimized window either.
+    #[test]
+    fn open_with_changes_asks_to_save_in_front() {
+        let (mut app, dir, path) = dirty_app_and_saved_session("open-front");
+        assert!(in_front(&commands(&mut app, &mut Requests::from_events(vec![Event::Open(vec![path])]))));
+        assert_eq!(asked(&app), Some("session.open"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A session with unsaved changes, and a saved three-track session to open from Finder.
@@ -267,11 +326,11 @@ mod tests {
         let mut requests = Requests::from_events(vec![Event::Open(vec![path.clone()]), Event::Quit]);
         apply(&mut app, &egui::Context::default(), &mut requests);
         assert_eq!(asked(&app), Some("session.open"));
-        assert_eq!(requests.0, [Request::Quit]);
+        assert_eq!(requests.queue, [Request::Quit]);
         // Later frames while the question is up change nothing.
         apply(&mut app, &egui::Context::default(), &mut requests);
         assert_eq!(asked(&app), Some("session.open"));
-        assert_eq!(requests.0, [Request::Quit]);
+        assert_eq!(requests.queue, [Request::Quit]);
         assert!(!app.quit_requested);
 
         dont_save(&mut app);
@@ -284,27 +343,87 @@ mod tests {
     }
 
     /// Quit, then Open, with unsaved changes: the question asked for the quit keeps the quit, and
-    /// the open waits for it. After Cancel the open runs and asks for itself; after Don't Save
-    /// on that one, the session opens.
+    /// the open waits for it. Cancel drops the open that waited behind the quit (nothing quits,
+    /// nothing opens); an open that arrives afterwards runs and asks for itself.
     #[test]
     fn quit_then_open_with_changes_keeps_the_quit_and_then_opens() {
         let (mut app, dir, path) = dirty_app_and_saved_session("quit-open");
         let mut requests = Requests::from_events(vec![Event::Quit, Event::Open(vec![path.clone()])]);
-        assert!(focused(&mut app, &mut requests));
+        assert!(in_front(&commands(&mut app, &mut requests)));
         assert_eq!(asked(&app), Some("app.quit"));
-        assert_eq!(requests.0, [Request::Open(path.clone())]);
-        assert!(!focused(&mut app, &mut requests));
+        assert_eq!(requests.queue, [Request::Open(path.clone())]);
+        assert!(!in_front(&commands(&mut app, &mut requests)));
         assert_eq!(asked(&app), Some("app.quit"));
         assert!(app.engine.path.is_none());
 
-        // Cancel closes the question without running the quit.
-        app.dialogs.open = None;
+        cancel(&mut app);
         apply(&mut app, &egui::Context::default(), &mut requests);
         assert!(!app.quit_requested);
-        assert_eq!(asked(&app), Some("session.open"));
+        assert!(app.dialogs.open.is_none());
+        assert!(app.engine.path.is_none());
         assert_eq!(requests, Requests::default());
+
+        requests.extend(vec![Event::Open(vec![path.clone()])]);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        assert_eq!(asked(&app), Some("session.open"));
         dont_save(&mut app);
         assert_eq!(app.engine.path.as_deref(), path.to_str());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Open, then Quit, with unsaved changes, canceled: the session stays and the quit is dropped.
+    #[test]
+    fn open_then_quit_with_changes_is_dropped_by_cancel() {
+        let (mut app, dir, path) = dirty_app_and_saved_session("open-quit-cancel");
+        let mut requests = Requests::from_events(vec![Event::Open(vec![path]), Event::Quit]);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        assert_eq!(asked(&app), Some("session.open"));
+        cancel(&mut app);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        assert!(!app.quit_requested);
+        assert!(app.dialogs.open.is_none());
+        assert!(app.engine.path.is_none());
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        assert_eq!(requests, Requests::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Requests that arrive after a canceled question are not dropped with it.
+    #[test]
+    fn requests_after_a_canceled_question_run() {
+        let (mut app, dir, path) = dirty_app_and_saved_session("after-cancel");
+        let mut requests = Requests::from_events(vec![Event::Quit]);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        cancel(&mut app);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        requests.extend(vec![Event::Open(vec![path])]);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        assert_eq!(asked(&app), Some("session.open"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session and a MIDI file in one event, with unsaved changes: the MIDI file waits for the
+    /// question about the session, then goes into the session that opened, not the old one.
+    #[test]
+    fn a_file_after_a_session_waits_for_the_question() {
+        let (mut app, dir, path) = dirty_app_and_saved_session("session-midi");
+        let midi = dir.join("groove.mid");
+        // Format 0, one track with one note.
+        let smf = [b"MThd".as_slice(), &[0, 0, 0, 6, 0, 0, 0, 1, 0, 96], b"MTrk", &[0, 0, 0, 12, 0, 0x90, 60, 64, 96, 0x80, 60, 0, 0, 0xFF, 0x2F, 0]]
+            .concat();
+        std::fs::write(&midi, smf).unwrap();
+        let mut requests = Requests::from_events(vec![Event::Open(vec![path.clone(), midi.clone()])]);
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        assert_eq!(asked(&app), Some("session.open"));
+        assert_eq!(requests.queue, [Request::Open(midi)]);
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        assert!(app.engine.is_dirty());
+
+        dont_save(&mut app);
+        assert_eq!(app.engine.path.as_deref(), path.to_str());
+        apply(&mut app, &egui::Context::default(), &mut requests);
+        assert_eq!(requests, Requests::default());
+        assert!(app.engine.session().tracks.len() > 3, "the MIDI file is imported into the opened session");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

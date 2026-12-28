@@ -76,6 +76,9 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
+    /// How many Save Changes decisions ended without their action running: canceled, or a Save
+    /// that left the session unsaved.
+    save_declined: u64,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
     pub strip_names: StripNames,
     /// The values Strip Silence last had, which it opens with next time.
@@ -118,6 +121,13 @@ impl Dialogs {
     /// its Save opened for an untitled session. The action it carries on with hasn't run yet.
     pub fn deciding_save(&self) -> bool {
         matches!(self.open, Some(Dialog::SaveChanges { .. })) || (self.after_save.is_some() && self.open.is_some())
+    }
+
+    /// How many Save Changes decisions ended without the action they carried running (Cancel,
+    /// Escape, or a Save that failed). A caller that queued work behind a question compares it
+    /// with the value it saw when the question was asked.
+    pub fn save_declined(&self) -> u64 {
+        self.save_declined
     }
 
     /// Whether a worker thread is finding Strip Silence rectangles.
@@ -803,6 +813,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         action = None;
         bounce_params = None;
         save_first = None;
+        if confirmed || app.dialogs.after_save.is_some() {
+            app.dialogs.save_declined += 1;
+        }
         app.dialogs.after_save = None;
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
@@ -861,12 +874,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    if saving
-        && let Some((then, params)) = app.dialogs.after_save.take()
-        && !app.engine.is_dirty()
-        && let Err(e) = run_then(app, &then, params)
-    {
-        app.ui.status = e;
+    if saving && let Some((then, params)) = app.dialogs.after_save.take() {
+        if app.engine.is_dirty() {
+            // The save did not finish: what it was to carry on with does not run.
+            app.dialogs.save_declined += 1;
+        } else if let Err(e) = run_then(app, &then, params) {
+            app.ui.status = e;
+        }
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -1172,9 +1186,11 @@ mod tests {
         for _ in 0..3 {
             dialog_frame(&ctx, &mut app, vec![]);
         }
+        assert_eq!(app.dialogs.save_declined(), 0);
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
         assert!(app.dialogs.open.is_none());
         assert!(!app.dialogs.deciding_save());
+        assert_eq!(app.dialogs.save_declined(), 1);
     }
 
     /// Windows and Linux chords cover every editable field and row action.
