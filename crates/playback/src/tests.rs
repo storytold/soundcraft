@@ -8671,7 +8671,11 @@ fn the_callback_takes_no_memory_while_it_plays_records_and_is_edited() {
     on_the_audio_thread(|fill| {
         let (mut st, tx, feed, mut s, keys) = keyboard_session();
         let mut side = Side::new(48_000.0, channel().1);
+        // On solo, so the engine works out in every block which tracks it holds.
+        let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        s.track_mut(folder).unwrap().mixer.solo = true;
         let voice = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(voice).unwrap().folder = Some(folder);
         let mixer = &mut s.track_mut(voice).unwrap().mixer;
         mixer.input = Route::Hardware("In 1".into());
         mixer.input_monitor = true;
@@ -8710,6 +8714,7 @@ fn the_callback_takes_no_memory_while_it_plays_records_and_is_edited() {
             edit(&s, "a fader");
             let kind = if n % 2 == 0 { TrackKind::Audio } else { TrackKind::Aux };
             let new = s.add_track(kind, ChannelFormat::Stereo, None);
+            s.track_mut(new).unwrap().folder = Some(folder);
             edit(&s, "a new track");
             s.track_mut(new).unwrap().mixer.inserts[0] = Some(Insert::new(["compressor", "maximizer", "plate_reverb"][n % 3]));
             edit(&s, "a new plugin");
