@@ -364,7 +364,10 @@ fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> O
             let heading = if selected == 0 {
                 crate::localization::text("Humanize all notes in the clip").to_string()
             } else {
-                crate::localized_format!("Humanize {n} selected notes", n = selected)
+                match selected {
+                    1 => crate::localization::text("Humanize 1 selected note").to_string(),
+                    n => crate::localized_format!("Humanize {n} selected notes", n = n),
+                }
             };
             ui.label(egui::RichText::new(heading).strong());
             let first = humanize_controls(ui, &mut app.ops);

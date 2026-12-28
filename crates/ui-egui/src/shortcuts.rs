@@ -97,7 +97,13 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    // An open popup (the MIDI editor's Humanize, say) holds Delete and Backspace even once its widget
+    // has lost the focus: Clear must not remove the clip or its notes behind it.
+    let popup_open = egui::Popup::is_any_open(ctx);
     for (key, physical, mods, repeat) in events {
+        if popup_open && matches!(key, Key::Delete | Key::Backspace) {
+            continue;
+        }
         if repeat {
             if let Some((id, params)) = repeating_command(key, mods, mac) {
                 let _ = app.run(id, params);

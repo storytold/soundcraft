@@ -457,6 +457,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hide automation" => "隐藏自动化",
         "Humanize" => "人性化",
         "Humanize all notes in the clip" => "人性化片段中的所有音符",
+        "Humanize 1 selected note" => "人性化所选的 1 个音符",
         "Humanize {n} selected notes" => "人性化所选的 {n} 个音符",
         "Humanized 1 note." => "已人性化 1 个音符。",
         "Humanized {n} notes." => "已人性化 {n} 个音符。",

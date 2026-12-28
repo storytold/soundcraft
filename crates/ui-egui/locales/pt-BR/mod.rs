@@ -982,6 +982,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Humanize" => "Humanizar",
         "Humanize…" => "Humanizar…",
         "Humanize all notes in the clip" => "Humanizar todas as notas do clipe",
+        "Humanize 1 selected note" => "Humanizar 1 nota selecionada",
         "Humanize {n} selected notes" => "Humanizar {n} notas selecionadas",
         "Humanized 1 note." => "1 nota humanizada.",
         "Humanized {n} notes." => "{n} notas humanizadas.",
