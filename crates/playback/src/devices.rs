@@ -540,6 +540,11 @@ pub(crate) fn chosen_or_default(host: &cpal::Host, cfg: &AudioConfig, output: bo
     }
 }
 
+/// Whether the saved choice `saved` means device `d` ([`find_saved`] with `d` alone).
+pub(crate) fn is_saved(saved: &str, d: &cpal::Device) -> bool {
+    find_saved(saved, std::iter::once(d), |d| ident(d)).is_some()
+}
+
 /// Whether an input opened first as the system default under audio system `system` is compared
 /// with the default of the moment (see [`moved`]): only with no input `chosen`, and only on Core
 /// Audio, where the input opens first and the system default input can change; ASIO has no

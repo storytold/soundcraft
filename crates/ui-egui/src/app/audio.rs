@@ -65,7 +65,8 @@ impl SoundApp {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
-        match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
+        let output = self.player.as_ref().and_then(Player::output_device);
+        match soundcraft_playback::record::Recorder::open_preferring(&self.ui.audio, output) {
             Ok(r) => {
                 if let Some(p) = &self.player {
                     p.set_input(&r);
@@ -352,7 +353,7 @@ impl SoundApp {
         let Some(r) = self.recorder.as_ref().filter(|r| r.opened_first) else { return false };
         let taking = r.holds_take();
         quiet(taking, self.take_tail.is_some(), wants_audio_input(self.engine.session()), || {
-            soundcraft_playback::record::input_listed(&self.ui.audio)
+            soundcraft_playback::record::input_listed(&self.ui.audio, self.player.as_ref().and_then(Player::output_device))
         })
     }
 

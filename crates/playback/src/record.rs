@@ -597,6 +597,23 @@ impl Recorder {
         Recorder::open_from(audio, candidates, is_default, expected)
     }
 
+    /// [`Recorder::open_with`], trying `device` first on ASIO when it is the input `audio` chooses
+    /// (by name, or no input is chosen): the output's own device, which the caller has open.
+    /// While an ASIO output holds its driver, cpal's ASIO host lists no device after the first
+    /// other driver it comes to, so looking the input up by name can miss the very driver that
+    /// plays (it then opened another input, or none). Elsewhere, and when that device does not
+    /// open, the input is looked up as [`Recorder::open_with`] does.
+    pub fn open_preferring(audio: &crate::AudioConfig, device: Option<&cpal::Device>) -> Result<Recorder, String> {
+        let host = crate::devices::host(audio);
+        let named = |d: &&cpal::Device| on_output_device(host.id().name(), audio.input.as_deref(), |want| crate::devices::is_saved(want, d));
+        if let Some(d) = device.filter(named)
+            && let Ok(r) = Recorder::open_from(audio, std::iter::once(d.clone()), false, 1)
+        {
+            return Ok(r);
+        }
+        Recorder::open_with(audio)
+    }
+
     /// Open the input on `device` alone at `rate`, for the input that opens before the output on
     /// the output's device (see `Player::with_input`): at the rate the output is about to open at,
     /// so that the output's open does not change the device's rate under it (on Core Audio that
@@ -977,11 +994,30 @@ pub(crate) fn offers_input_rate(device: &cpal::Device, rate: u32) -> bool {
     pick_input_config(&configs, rate).is_some()
 }
 
-/// Whether the audio input `audio` chooses (none: the default) is listed now. A chosen input that
-/// is not listed would open the default in its place ([`crate::devices::candidates`]), which an
-/// input lost while unused must not do without a word.
-pub fn input_listed(audio: &crate::AudioConfig) -> bool {
-    audio.input.is_none() || crate::devices::chosen_device(&crate::devices::host(audio), audio.input.as_deref(), false).is_some()
+/// Whether the input opens on the output's own device under audio system `host` (see
+/// [`Recorder::open_preferring`]): on ASIO, when no input is `chosen` or the chosen one is that
+/// device (`names`).
+fn on_output_device(host: &str, chosen: Option<&str>, names: impl FnOnce(&str) -> bool) -> bool {
+    host == "ASIO" && chosen.is_none_or(names)
+}
+
+#[test]
+fn an_asio_input_opens_on_the_driver_that_plays() {
+    assert!(on_output_device("ASIO", None, |_| false), "no input chosen: the driver that plays is the one that can open");
+    assert!(on_output_device("ASIO", Some("ASIO4ALL v2"), |want| want == "ASIO4ALL v2"));
+    assert!(!on_output_device("ASIO", Some("Another Driver"), |want| want == "ASIO4ALL v2"), "another driver chosen: looked up as before");
+    assert!(!on_output_device("CoreAudio", None, |_| true), "elsewhere the input is looked up as before");
+}
+
+/// Whether the audio input `audio` chooses (none: the default) is there now: listed, or the device
+/// `output` that plays, which it names. A chosen input that is not there would open the default in
+/// its place ([`crate::devices::candidates`]), which an input lost while unused must not do without
+/// a word. The output's own device counts as there because while an ASIO output holds its driver,
+/// cpal's ASIO host may list no device up to it (see [`Recorder::open_preferring`]).
+pub fn input_listed(audio: &crate::AudioConfig, output: Option<&cpal::Device>) -> bool {
+    let Some(want) = audio.input.as_deref() else { return true };
+    output.is_some_and(|d| crate::devices::is_saved(want, d))
+        || crate::devices::chosen_device(&crate::devices::host(audio), Some(want), false).is_some()
 }
 
 impl Drop for Recorder {
