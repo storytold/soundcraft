@@ -351,8 +351,8 @@ pub(crate) struct AudioState {
     /// `input` is captured on the interface the output opened on, as [`Cmd::Input`] said.
     one_interface: bool,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
-    /// holds may be older than the device period, so the first callback that reads it again keeps
-    /// only the newest input ([`record::InputRing::keep_latest`]).
+    /// holds is from before anyone listened, so the first callback that reads it again drops it
+    /// ([`record::InputRing::clear`]).
     input_unread: bool,
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
@@ -474,8 +474,19 @@ pub(crate) const MIDI_EVENTS: usize = 256;
 
 /// Live MIDI events waiting to be played: all that one callback can find in the queue from the
 /// devices, on top of as many still waiting from the callbacks before. More than that counts as
-/// lost input for the ports concerned (see `capture_midi`).
+/// lost input for the port that has the most in it (see `capture_midi`).
 pub(crate) const MIDI_WAITING: usize = 2 * midi::INCOMING;
+
+/// The bit ([`midi_port_bit`]) of the port with the most events in `waiting`.
+fn busiest_port(waiting: &[(i64, LiveMidi)]) -> u64 {
+    let mut counts = [0usize; 64];
+    for (_, e) in waiting {
+        if let Some(n) = counts.get_mut(midi_port_bit(e.port).trailing_zeros() as usize) {
+            *n += 1;
+        }
+    }
+    (0..64u32).zip(counts).max_by_key(|(_, n)| *n).map_or(0, |(bit, _)| 1u64 << bit)
+}
 
 /// For a main mix of `main` channels, and a line with the device's `hardware` channels, as the output paths play on
 /// them, behind those.
@@ -1200,17 +1211,23 @@ impl AudioState {
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
             }
-            if self.midi_pending.len() < self.midi_pending.capacity() {
-                // Due a callback after it arrived, and not before what arrived ahead of it: the
-                // list is in order of arrival, so its last entry is the latest due.
-                let due = callback.saturating_sub(age).max(0);
-                let due = self.midi_pending.last().map_or(due, |(last, _)| due.max(*last));
-                self.midi_pending.push((due, e));
-            } else {
-                // More than can wait: this event is not played (it is recorded), and its port
-                // lets go of its notes.
-                unplayed |= midi_port_bit(e.port);
+            // More than can wait: the port that fills the list lets go of its notes, and what it has
+            // in this callback is not played (it is recorded). Another port, whose event may be the
+            // one that finds the list full, plays on. A port goes once a callback, so the list is
+            // counted no more often than there are ports.
+            if unplayed & midi_port_bit(e.port) == 0 && self.midi_pending.len() >= self.midi_pending.capacity() {
+                let most = busiest_port(&self.midi_pending);
+                self.midi_pending.retain(|(_, p)| most & midi_port_bit(p.port) == 0);
+                unplayed |= most;
             }
+            if unplayed & midi_port_bit(e.port) != 0 {
+                continue;
+            }
+            // Due a callback after it arrived, and not before what arrived ahead of it: the
+            // list is in order of arrival, so its last entry is the latest due.
+            let due = callback.saturating_sub(age).max(0);
+            let due = self.midi_pending.last().map_or(due, |(last, _)| due.max(*last));
+            self.midi_pending.push((due, e));
         }
         if record || take.waiting().is_some() {
             // Nothing arrived after these losses: their marks close the callback's events.
@@ -1297,8 +1314,8 @@ impl AudioState {
     /// Render until the frame at `read` can be played: it waits, and so do the `ahead` frames after
     /// it that the filter reads. `left` more frames, `step` apart, follow it in this callback;
     /// nothing past what they read is rendered, since a frame rendered early is one whose input
-    /// was monitored late.
-    fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, monitoring: bool) {
+    /// was monitored late. The whole device callback takes `demand` frames.
+    fn render_ahead(&mut self, step: f64, ahead: usize, left: usize, demand: usize, monitoring: bool) {
         while self.read as usize + ahead >= self.pending_len {
             // The frames before the end are all played before the transport stops. The filter reads
             // silence after them.
@@ -1307,7 +1324,7 @@ impl AudioState {
                 break;
             }
             let last = (self.read + step * left as f64) as usize;
-            self.render_next((last + ahead + 1).saturating_sub(self.pending_len));
+            self.render_next((last + ahead + 1).saturating_sub(self.pending_len), demand);
         }
     }
 
@@ -1377,8 +1394,9 @@ impl AudioState {
         self.shared.position.store(self.pos, Ordering::Relaxed);
     }
 
-    /// Render the next block at the session rate, of `quantum` frames at most, for `line`.
-    fn render_next(&mut self, quantum: usize) {
+    /// Render the next block at the session rate, of `quantum` frames at most, for `line`. The whole
+    /// device callback takes `demand` frames.
+    fn render_next(&mut self, quantum: usize, demand: usize) {
         let mut n = quantum.clamp(1, BLOCK);
         if let Some(l) = self.looped
             && self.next >= l.end
@@ -1419,11 +1437,10 @@ impl AudioState {
                 self.mix.input = vec![vec![0.0; BLOCK]; ch];
             }
             if self.input_unread {
-                // Stale input could not be trimmed yet (the device held the lock): silence
-                // rather than old frames, until `keep_latest` succeeds.
+                // Nobody hears the input (a keyboard plays through the stopped engine): leave it.
                 self.mix.input.iter_mut().for_each(|c| c.iter_mut().take(n).for_each(|x| *x = 0.0));
             } else {
-                ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
+                ring.pop_into(&mut self.mix.input, n, demand, self.session.sample_rate.hz());
             }
         }
         self.due_midi(n);
@@ -1590,12 +1607,18 @@ impl AudioState {
 
     /// Fill an interleaved device buffer.
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
-        self.fill_session(out, channels);
+        self.fill_part(out, channels, out.len() / channels.max(1));
+    }
+
+    /// Fill a part of an interleaved device buffer of `device_frames` frames, whose parts are all
+    /// filled in one device callback: no input arrives between them.
+    pub(crate) fn fill_part(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
+        self.fill_session(out, channels, device_frames);
         self.preview.mix(&self.shared.preview, out, channels);
     }
 
     /// The session's part of it: silence while nothing plays or is monitored.
-    fn fill_session(&mut self, out: &mut [f32], channels: usize) {
+    fn fill_session(&mut self, out: &mut [f32], channels: usize, device_frames: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
         // The speed is read once: the callback renders at the speed it keeps for the ages of
@@ -1712,21 +1735,13 @@ impl AudioState {
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
         let audio_monitoring = self.input.is_some() && soundcraft_mix::hears_audio_input(&self.session);
         if !self.playing && !audio_monitoring {
-            // Nothing reads the monitor input now; keep it from piling up into latency.
-            if let Some(ring) = &self.input {
-                ring.clear();
-            }
+            // Nothing reads the monitor input now. It fills the ring and is dropped there.
             self.input_unread = true;
-        } else if self.input_unread {
-            // Reading it again: the input device may have refilled it after the last clear, or
-            // that clear was skipped while the device held the lock. Keep only this callback's
-            // worth of the newest input (in session frames: the callback's device frames at this
-            // step, and what the filter reads ahead), so monitoring starts fresh. If the device
-            // holds the lock now, the input reads as silence (`render_next`) and this is tried
-            // again next time.
-            let session_rate = self.session.sample_rate.hz();
-            let session_frames = (callback_frames as f64 * step).ceil() as usize + ahead;
-            self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(session_frames, session_rate));
+        } else if std::mem::take(&mut self.input_unread)
+            && let Some(ring) = &self.input
+        {
+            // Reading it again: what is queued is from before anyone listened.
+            ring.clear();
         }
         let monitoring = midi_live || auditioning || audio_monitoring;
         if !self.playing && !monitoring {
@@ -1759,6 +1774,9 @@ impl AudioState {
             self.stamp_heard(next, self.waiting_latency());
             return;
         }
+        // Session frames the whole device callback takes, of which this may be a part, and what the
+        // filter reads ahead.
+        let demand = (device_frames as f64 * step).ceil() as usize + ahead;
         let first = main_first_channel(&self.session, channels);
         if !midi_live {
             self.drop_midi();
@@ -1766,7 +1784,7 @@ impl AudioState {
         // The compensation of the block this fill's first frame comes from.
         let mut first_latency = None;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
-            self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), monitoring);
+            self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), demand, monitoring);
             first_latency.get_or_insert(self.waiting_latency());
             let sounding = self.playing || monitoring;
             if sounding {

@@ -12,6 +12,8 @@ use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
 #[serde(default)]
 pub struct OpsState {
     pub beat_sensitivity: f32,
+    /// The note value whose lines keep a hit, as `event.beat_detective` takes it; empty keeps every hit.
+    pub beat_subdivision: String,
     pub beat_separate: bool,
     pub beat_set_tempo: bool,
     pub beat_result: String,
@@ -77,6 +79,7 @@ impl Default for OpsState {
     fn default() -> Self {
         OpsState {
             beat_sensitivity: 0.5,
+            beat_subdivision: String::new(),
             beat_separate: true,
             beat_set_tempo: false,
             beat_result: String::new(),
@@ -322,6 +325,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 ui,
                 egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")),
             );
+            subdivision_menu(ui, &mut app.ops.beat_subdivision);
             crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
             crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
             ui.horizontal(|ui| {
@@ -329,13 +333,14 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 let apply =
                     ui.add_enabled(range.is_some(), egui::Button::new(egui::RichText::new(crate::localization::text("Apply")).strong())).clicked();
                 if let Some((start, end)) = range.filter(|_| analyze || apply) {
-                    let r = app.run(
-                        "event.beat_detective",
-                        json!({
-                            "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
-                            "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
-                        }),
-                    );
+                    let mut p = json!({
+                        "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
+                        "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
+                    });
+                    if !app.ops.beat_subdivision.is_empty() {
+                        p["subdivision"] = json!(app.ops.beat_subdivision);
+                    }
+                    let r = app.run("event.beat_detective", p);
                     app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
                 }
             });
@@ -379,6 +384,33 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_beat_detective = open;
+}
+
+/// Which hits Beat Analysis keeps: every one, or those on a note value, straight, dotted or triplet.
+fn subdivision_menu(ui: &mut egui::Ui, value: &mut String) {
+    use crate::localization::text;
+    use crate::toolbar::{note_value_id, note_value_name};
+    use soundcraft_time::NoteValue;
+    let notes = [NoteValue::Quarter, NoteValue::Eighth, NoteValue::Sixteenth, NoteValue::ThirtySecond];
+    let options = notes.into_iter().flat_map(|note| {
+        let name = note_value_name(note);
+        [
+            (note_value_id(note).to_owned(), name.to_owned()),
+            (format!("{}.", note_value_id(note)), crate::localized_format!("{value}, dotted", value = name)),
+            (format!("{}t", note_value_id(note)), crate::localized_format!("{value}, triplet", value = name)),
+        ]
+    });
+    let options: Vec<(String, String)> = std::iter::once((String::new(), text("Every hit").to_owned())).chain(options).collect();
+    let shown = options.iter().find(|(id, _)| id == value).or(options.first()).map(|(_, name)| name.clone()).unwrap_or_default();
+    ui.horizontal(|ui| {
+        let label = ui.label(text("Subdivision"));
+        let menu = egui::ComboBox::from_id_salt("beat_subdivision").width(140.0).height(320.0).selected_text(shown).show_ui(ui, |ui| {
+            for (id, name) in options {
+                ui.selectable_value(value, id, name);
+            }
+        });
+        menu.response.labelled_by(label.id).on_hover_text(text("Keeps the hit nearest each line of this note value, by the session's tempo"));
+    });
 }
 
 /// Where Identify Beat's span starts, in ticks, and the session meter there. With only a cursor that is the last

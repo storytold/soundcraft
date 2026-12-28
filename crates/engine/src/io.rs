@@ -1071,12 +1071,7 @@ impl Bounce {
         let BounceDelivery { sample_rate, normalize, fold_stereo } = delivery;
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         check_replaceable(path)?;
-        let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
-        // Literal ranges can bypass the command parser. Do not allow an invalid window to
-        // become a zero-length render or leave no headroom for the render's latency tail.
-        if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
-            return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
-        }
+        check_bounce_window("file.bounce_mix", r)?;
         let (source_frames, frames, channels) = bounce_plan(&s, r, fold_stereo, bus, sample_rate)?;
         let (fmt, layout_channels, fold) = bounce_layout(&s, bus, fold_stereo);
         if layout_channels != channels {
@@ -1993,6 +1988,18 @@ impl std::io::Seek for Out {
 
 const MAX_BOUNCE_SECS: f64 = 4.0 * 3600.0;
 
+// A literal range can bypass the command parser. A parsed start plus length
+// can also exceed the timeline even when each value is in bounds.
+fn check_bounce_window(command: &str, r: Range) -> Result<()> {
+    if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
+        return Err(EngineError::BadParams(
+            command.into(),
+            "the bounce range is outside the supported timeline or has its end before its start".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: SampleRate) -> Result<(usize, usize, usize)> {
     if rate == s.sample_rate {
         // The original streaming constructor also permits an empty render. Keep its behavior
@@ -2229,6 +2236,7 @@ impl StemBounce {
     /// One stem per audio, instrument and MIDI track that isn't inactive, into `dir`. A muted one gets a stem only when
     /// the mix still plays its pre-fader sends.
     pub fn new(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Self> {
+        check_bounce_window(BOUNCE_STEMS_ID, r)?;
         let s = e.session();
         if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
             return Err(EngineError::BadParams(BOUNCE_STEMS_ID.into(), "bounces are limited to 4 hours".into()));
@@ -4765,7 +4773,8 @@ fn name_beside(file: &Path, ending: &str) -> PathBuf {
             // The name stays whole in front of the number (the mark is "~" and 16 digits) only when it leaves room for it.
             let whole = name.len().saturating_add(1 + 16) <= room;
             let spelled = match name.to_str() {
-                Some(text) if whole => fold_case(text).into(),
+                // Not `fold_case`: a copy left by an older version is looked for by the name it gave.
+                Some(text) if whole => text.to_lowercase().into(),
                 _ => name.to_os_string(),
             };
             let mark = name_mark(spelled.as_encoded_bytes());
@@ -4969,10 +4978,11 @@ fn file_name(path: &str) -> Option<String> {
     path.rsplit(['/', '\\']).next().map(fold_case)
 }
 
-/// A file name as take names are compared: lowercased on every system, as the folder may be on a
-/// volume that ignores case whatever the system. Where case matters, that only skips a free name.
+/// A file name as take names are compared: lowercased and in its composed Unicode form (NFC) on every system, as the
+/// folder may be on a volume that ignores case, or, as on a Mac, finds a file by either form of its name (`한` as one
+/// character or as its three letters), whatever the system. Where they matter, that only skips a free name.
 fn fold_case(name: &str) -> String {
-    name.to_lowercase()
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&name.to_lowercase()).into_owned()
 }
 
 /// Whether `names` (a folder's file names) hold a later part ([`take_part`]: `Vox_02-2.wav`,

@@ -2334,7 +2334,7 @@ impl Engine {
                 if !Arc::ptr_eq(&before, &self.doc) {
                     // Only these edit an insert where it stands; anything else that changed the
                     // auditioned slot may have replaced it.
-                    let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass");
+                    let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass" | "mix.insert_active");
                     self.follow_auditions(&before, in_place);
                     if in_place {
                         self.log_insert_edits();
@@ -2599,7 +2599,7 @@ impl Engine {
     /// Bumps for `track`'s insert `slot` when Undo or Redo moves through history and changes that
     /// insert, a gesture is cancelled and changes it (see [`Engine::cancel_merge`]), a session is
     /// opened, or a command other than
-    /// `mix.insert_param`, `mix.insert_params` or `mix.insert_bypass` changes or replaces that insert
+    /// `mix.insert_param`, `mix.insert_params`, `mix.insert_bypass` or `mix.insert_active` changes or replaces that insert
     /// (adds, replaces, moves or removes it, even with one set alike). A view can then tell a value
     /// it set was taken back, or that the insert it was working on may not be the same one any more;
     /// other slots' changes leave it alone.

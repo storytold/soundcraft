@@ -4476,6 +4476,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nam-rs"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c35c98fe1c187378e23a7e0634668fcc8b883184f3f417260258f17ceb06293"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6756,6 +6767,7 @@ version = "0.21.0"
 dependencies = [
  "craft-audio-dsp",
  "log",
+ "nam-rs",
  "proptest",
  "rustfft",
  "serde",
@@ -6776,8 +6788,10 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "icu_normalizer",
  "log",
  "nix",
+ "objc2-foundation 0.3.2",
  "proptest",
  "rustix 1.1.6",
  "same-file",
