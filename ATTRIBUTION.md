@@ -90,3 +90,7 @@ The FreeBSD build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/story
 ## Audio thread priority
 
 Linux builds use [thread-priority 3.1.1](https://crates.io/crates/thread-priority/3.1.1) by Victor Polevoy (MIT) to ask for realtime priority. Its licence is in `NOTICE`.
+
+## Captured amps
+
+The Captured Amp (`crates/dsp/src/plugins/captured_amp.rs`) plays `.nam` files with [nam-rs 0.5.1](https://crates.io/crates/nam-rs/0.5.1) (MIT), which ports code from Neural Amp Modeler by Steven Atkinson and NeuralAudio by Mike Oliphant (both MIT). The licence and their notices are in `NOTICE`. No amp files are included: each one a user loads has its own terms.

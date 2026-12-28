@@ -73,13 +73,16 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
     if !known {
         return Err(bad("audiosuite.process", format!("unknown process `{name}`")));
     }
+    if soundcraft_dsp::keeps_file(&name) {
+        return Err(bad("audiosuite.process", format!("`{name}` plays a file, and AudioSuite has none to load into it: use it as an insert")));
+    }
     if soundcraft_dsp::is_generator(&name) && p.get("clips").is_none() && p.get("clip").is_none() {
         let r = range_param(e, "audiosuite.process", p)?;
         if !r.is_empty() {
             return generate(e, p, &name, &params, r);
         }
     }
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "audiosuite.process", p)?;
     if ids.is_empty() {
         return Err(bad("audiosuite.process", "select audio clips first"));
     }

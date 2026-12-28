@@ -40,6 +40,15 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         if ui.button(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         }
+        let insert = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)).and_then(Option::as_ref);
+        let active = insert.is_none_or(|i| i.active);
+        if ui.button(crate::localization::text(if active { "Make Inactive" } else { "Make Active" })).clicked() {
+            match app.run("mix.insert_active", json!({"track": id.0, "slot": slot})) {
+                Ok(_) => super::slots::say_insert_active(app, ui.ctx(), (id, slot)),
+                Err(e) => app.ui.status = crate::localization::error_text(&e),
+            }
+            ui.close();
+        }
         if ui.button(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
@@ -378,12 +387,20 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 }
 
 /// Loads the instrument picked in an insert's menu as the track's instrument, as the Instrument
-/// section does, and shows that section, where it now lives.
+/// section does, and shows that section, where it now lives: in the Edit window, its Instruments column.
 fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str) {
     pick_instrument(app, id, plugin);
     let loaded = app.engine.session().track(id).and_then(|t| t.instrument.as_ref()).is_some_and(|i| i.plugin == plugin);
     if loaded && !app.ui.mix_views.iter().any(|v| v == "instruments") {
         app.ui.mix_views.push("instruments".into());
+    }
+    let in_mix = if app.ui.mix_separate { app.drawing_separate_mix } else { app.ui.window == crate::MainWindow::Mix };
+    if loaded
+        && !in_mix
+        && !crate::edit_window::edit_columns(app.engine.session()).iter().any(|c| c.0 == "instruments")
+        && let Err(e) = app.run("view.edit_instruments", json!({}))
+    {
+        app.ui.status = crate::localization::error_text(&e);
     }
     ui.close();
 }
