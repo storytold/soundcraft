@@ -82,7 +82,7 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     }
 }
 
-/// The strip's round options/folder button and the automation-lane toggle.
+/// The strip's round options/folder button, the track height button and the automation-lane toggle.
 fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let id = track.id;
     let h = head.height();
@@ -103,7 +103,7 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     if h >= 40.0 {
         let hr = at(3.0, 15.0, 9.0, 9.0);
         let hresp = ui.interact(hr, ui.scope_id().with(("height", id.0)), Sense::click());
-        let name = format!("Track height for {}", track.name);
+        let name = crate::localized_format!("Track height for {name}", name = track.name);
         hresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
         ui.painter().rect_filled(hr, 1.5, shade(strip, if hresp.hovered() { 0.6 } else { 0.45 }));
         let (c, stroke) = (hr.center(), Stroke::new(1.0, ink));
@@ -113,7 +113,17 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             ui.painter().line_segment([pos2(c.x - 2.0, back), pos2(c.x, tip)], stroke);
             ui.painter().line_segment([pos2(c.x + 2.0, back), pos2(c.x, tip)], stroke);
         }
-        egui::Popup::menu(&hresp.on_hover_text("Track height")).show(|ui| height_menu(app, ui, id));
+        if hresp.has_focus() {
+            // Ink, not the accent: a blue track's strip would swallow an accent ring.
+            ui.painter().rect_stroke(hr.expand(1.0), 2.0, Stroke::new(1.5, ink), StrokeKind::Inside);
+        }
+        let hresp = hresp.on_hover_text(crate::localization::text("Track height"));
+        egui::Popup::menu(&hresp).show(|ui| height_menu(app, ui, id));
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&hresp));
+        let _ = ui.ctx().accesskit_node_builder(hresp.id, |node| {
+            node.set_has_popup(egui::accesskit::HasPopup::Menu);
+            node.set_expanded(open);
+        });
     }
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
