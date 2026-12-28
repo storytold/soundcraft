@@ -5839,6 +5839,41 @@ fn wait_for_note_puts_the_first_event_at_the_start_and_keeps_what_follows_in_its
     assert!(got[3].2 > got[2].2, "and on from there: {got:?}");
 }
 
+/// The UI turns recording on and starts the transport with two commands, and a callback can run
+/// between them. What arrives meanwhile (the rest of a chord, the first key's release) is still
+/// held for the pass and written at its place after the first key: nothing is lost.
+#[test]
+fn wait_for_note_keeps_what_arrives_between_the_record_and_start_commands() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let at = feed.waited_event().unwrap();
+    // The UI begins the pass and turns recording on; a callback reads that alone.
+    feed.set_clock(5_000);
+    feed.begin_pass_on_event(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    st.fill(&mut out, 2);
+    // Then it stops waiting, a second key goes down and the first comes up, and only then is the
+    // start command read.
+    feed.stop_waiting();
+    feed.set_clock(6_000);
+    feed.receive(0, &[0x90, 64, 100]);
+    feed.set_clock(7_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.set_clock(8_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let got: Vec<(u8, u8, i64)> = rec.iter().map(|e| (e.status, e.data1, e.at)).collect();
+    assert_eq!(got, [(0x90, 60, 48_000), (0x90, 64, 48_000 + 240), (0x80, 60, 48_000 + 288)], "5 ms and 6 ms after the first key");
+}
+
 /// With an output latency, the first live events after a pass that a note started land after
 /// what was held for it, also when the callback that reads them runs late. The playhead starts
 /// the output latency further on, so what the player hears lines up with the note, and the live
