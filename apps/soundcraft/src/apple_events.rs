@@ -19,7 +19,8 @@
 //! stopped). AppKit's handler ended the process at once and left the changes to autosave recovery.
 //! While a Save Changes question waits for its answer, what arrived after it waits too, so a later
 //! open or quit can't take the place of the action the question belongs to; when the question is
-//! canceled, what waited behind it is dropped. A minimized window is restored and brought to the
+//! canceled, what waited behind it is dropped. Requests wait as well while an audio file is still
+//! importing, so it lands in the session it was opened for. A minimized window is restored and brought to the
 //! front when a request asks such a question.
 //! A hidden SoundCraft (⌘H) is unhidden when either event arrives, so that it can come to the front
 //! to ask; with nothing unsaved, the window shows for a moment before the app quits.
@@ -89,6 +90,9 @@ pub(crate) struct Requests {
     /// then (`Dialogs::save_declined`). A higher number once the question is gone means it was
     /// canceled, and the requests that waited behind it are dropped.
     asked_at: Option<u64>,
+    /// How many requests wait behind that question: the count at the last frame it was up. Those
+    /// that arrive after it (such as in the frame it is canceled in) are not dropped with it.
+    behind: usize,
 }
 
 impl Requests {
@@ -120,18 +124,24 @@ impl Requests {
 /// While a Save Changes question waits for its answer (one a request asked, or one already up),
 /// the rest wait in `requests` for a later frame: the question keeps only one action to carry on
 /// with, and a later request would replace it. After Save or Don't Save they run on the session
-/// that is open then; when the question a request asked is canceled, they are dropped. Once the
-/// app quits, nothing more runs.
+/// that is open then; when the question a request asked is canceled, those that waited behind it
+/// are dropped, and ones that arrived since still run. The rest wait as well while an audio file
+/// is still importing (success or failure), so it is placed in the session it was opened for.
+/// Once the app quits, nothing more runs.
 pub(crate) fn apply(app: &mut SoundApp, ctx: &egui::Context, requests: &mut Requests) {
     if app.dialogs.deciding_save() {
+        requests.behind = requests.queue.len();
         return;
     }
-    if let Some(asked_at) = requests.asked_at.take()
-        && app.dialogs.save_declined() != asked_at
-    {
-        requests.queue.clear();
+    if let Some(asked_at) = requests.asked_at.take() {
+        let behind = std::mem::take(&mut requests.behind).min(requests.queue.len());
+        if app.dialogs.save_declined() != asked_at {
+            requests.queue.drain(..behind);
+        }
     }
-    while !app.quit_requested && !app.dialogs.deciding_save() {
+    // A file still importing belongs to the session that is open now: a session opened before it
+    // is placed would receive it, and a quit would drop it.
+    while !app.quit_requested && !app.dialogs.deciding_save() && !app.imports.busy() {
         let Some(request) = requests.queue.pop_front() else { break };
         match request {
             // A URL without a path.
@@ -145,6 +155,7 @@ pub(crate) fn apply(app: &mut SoundApp, ctx: &egui::Context, requests: &mut Requ
         }
         if app.dialogs.deciding_save() {
             requests.asked_at = Some(app.dialogs.save_declined());
+            requests.behind = requests.queue.len();
             // `Focus` does nothing for a minimized window, which isn't drawn either.
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -388,17 +399,49 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Requests that arrive after a canceled question are not dropped with it.
+    /// Requests that arrive after a canceled question, before the next frame runs them, are not
+    /// dropped with the ones that waited behind it.
     #[test]
     fn requests_after_a_canceled_question_run() {
         let (mut app, dir, path) = dirty_app_and_saved_session("after-cancel");
-        let mut requests = Requests::from_events(vec![Event::Quit]);
+        let mut requests = Requests::from_events(vec![Event::Quit, Event::Open(vec![PathBuf::from("/nonexistent/Waited.scraft")])]);
         apply(&mut app, &egui::Context::default(), &mut requests);
         cancel(&mut app);
+        requests.extend(vec![Event::Open(vec![path.clone()])]);
         apply(&mut app, &egui::Context::default(), &mut requests);
-        requests.extend(vec![Event::Open(vec![path])]);
-        apply(&mut app, &egui::Context::default(), &mut requests);
-        assert_eq!(asked(&app), Some("session.open"));
+        assert!(matches!(&app.dialogs.open, Some(Dialog::SaveChanges { then }) if then.0 == "session.open" && then.1["path"] == json!(path)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file still importing holds the requests behind it: a session opened before the import is
+    /// placed would receive it. They go on once it has finished.
+    #[test]
+    fn requests_wait_for_an_import_in_progress() {
+        let dir = scratch("import");
+        let path = dir.join("Finder Song.scraft");
+        let mut saved = Engine::default();
+        saved.execute("track.new", &json!({"count": 3, "format": "mono"})).unwrap();
+        saved.execute("session.save_as", &json!({"path": path})).unwrap();
+        let mut app = SoundApp::new(Engine::default(), None, soundcraft_ui_egui::Services::default());
+        let ctx = egui::Context::default();
+        let mut requests = Requests::from_events(vec![Event::Open(vec![dir.join("kick.wav"), path.clone()]), Event::Quit]);
+        apply(&mut app, &ctx, &mut requests);
+        assert!(app.imports.busy());
+        assert_eq!(requests.queue, [Request::Open(path.clone()), Request::Quit]);
+        assert!(app.engine.path.is_none());
+        // The file isn't there: the import fails, which also lets the requests go on.
+        for _ in 0..500 {
+            if !app.imports.busy() {
+                break;
+            }
+            soundcraft_ui_egui::import::step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.imports.busy());
+        apply(&mut app, &ctx, &mut requests);
+        assert_eq!(app.engine.path.as_deref(), path.to_str());
+        assert!(app.quit_requested);
+        assert_eq!(requests, Requests::default());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
