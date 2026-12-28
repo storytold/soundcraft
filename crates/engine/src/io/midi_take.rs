@@ -479,9 +479,9 @@ fn record_midi(
             };
             let mut changed = false;
             for (tid, name, rounds) in takes {
-                // A track that received nothing is left as it is: taking the session for writing
+                // A track no round writes to is left as it is: taking the session for writing
                 // would mark the document as modified with no undo step to go with it.
-                if rounds.iter().all(|r| !r.fresh && r.seq.notes.is_empty() && r.seq.ctrls.is_empty()) {
+                if !writes_any(&rounds, (range, stop), style) {
                     continue;
                 }
                 let s = e.session_mut();
@@ -498,6 +498,22 @@ fn record_midi(
         e.push_undo("MIDI Recording", before);
     }
     out
+}
+
+/// Whether [`place_round_takes`] or [`write_rounds`] would make or change a clip for `rounds`:
+/// in Loop Record with more than one round, a fresh round makes a take; otherwise a round that
+/// covers something and holds something writes when it merges, is fresh, or the pass did not
+/// loop (a round that only let go of a sustain pedal is not fresh).
+fn writes_any(rounds: &[RoundTake], (range, stop): (Range, Samples), style: &MidiRecordStyle) -> bool {
+    if style.loop_record && rounds.len() > 1 {
+        return rounds.iter().any(|r| r.fresh);
+    }
+    let looped = rounds.len() > 1;
+    rounds.iter().enumerate().any(|(i, r)| {
+        let until = if i + 1 == rounds.len() { stop } else { range.end };
+        let empty = r.seq.notes.is_empty() && r.seq.ctrls.is_empty();
+        until > range.start && !empty && (style.merges(i) || r.fresh || !looped)
+    })
 }
 
 /// Loop Record: a take of the loop's length for every round in which the track received new
@@ -1234,6 +1250,15 @@ mod tests {
                 assert_eq!((e.revision, e.undo_label().map(str::to_string)), (revision, label.clone()));
                 assert!(e.session().track(t).unwrap().clips().is_empty());
             }
+        }
+        // A round that only let go of the sustain pedal is no new material: where nothing is
+        // merged, a looped pass writes nothing for it either.
+        for style in [style(false, &[false], MergeRelease::default()), style(true, &[], MergeRelease::default())] {
+            let take = record(&mut e, LOOP, pass, &[WRAP, ev(Q / 4, 0, 0xB0, 64, 0)], &style);
+            assert!(take.clips.is_empty() && take.merged.is_empty());
+            assert!(!e.dirty, "nothing was written, so nothing is unsaved");
+            assert_eq!((e.revision, e.undo_label().map(str::to_string)), (revision, label.clone()));
+            assert!(e.session().track(t).unwrap().clips().is_empty());
         }
     }
 
