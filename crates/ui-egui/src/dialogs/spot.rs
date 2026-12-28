@@ -297,7 +297,22 @@ fn field_id(field: usize) -> Id {
 fn announce_changes(ui: &Ui, s: &Session, d: &mut Spot, duration: String) {
     let [start, sync, end] = [0, 1, 2].map(|i| s.format_position(d.value(s, i), d.format));
     let now = [start, sync, end, duration];
-    let Some((format, before)) = d.shown.replace((d.format, now.clone())) else { return };
+    let focused = |i: usize| ui.memory(|m| m.has_focus(field_id(i)));
+    let previous = d.shown.take();
+    let mut shown = now.clone();
+    if let Some((format, before)) = &previous
+        && *format == d.format
+    {
+        // A field with the focus keeps the text it had, so a value that changed behind it is not what the screen shows yet:
+        // it stays as it was until the focus leaves and the text is rewritten, and that change is announced then.
+        for (i, shown) in shown.iter_mut().enumerate().take(FIELDS.len()) {
+            if focused(i) && d.has_field(i) && s.parse_position(&d.text[i], d.format).ok() != Some(d.value(s, i)) {
+                shown.clone_from(&before[i]);
+            }
+        }
+    }
+    d.shown = Some((d.format, shown));
+    let Some((format, before)) = previous else { return };
     if format != d.format {
         return;
     }
@@ -306,7 +321,7 @@ fn announce_changes(ui: &Ui, s: &Session, d: &mut Spot, duration: String) {
         .chain(["Duration"])
         .zip(now.iter().zip(&before))
         .enumerate()
-        .filter(|(i, (_, (now, before)))| now != before && d.has_field(*i) && !ui.memory(|m| m.has_focus(field_id(*i))))
+        .filter(|(i, (_, (now, before)))| now != before && d.has_field(*i) && !focused(*i))
         .map(|(_, (label, (now, _)))| format!("{}: {now}", crate::localization::text(label)))
         .collect();
     if !changed.is_empty() {
@@ -509,6 +524,40 @@ mod tests {
         h.state_mut().1.format = TimeFormat::MinSecs;
         h.step();
         assert!(said(&h.ctx).is_empty(), "a new time scale says nothing");
+    }
+
+    #[test]
+    fn spot_announces_a_focused_fields_new_text_once_the_focus_leaves() {
+        let mut e = Engine::default();
+        let sec = e.session().sample_rate.as_f64() as Samples;
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 2 * sec})).unwrap()["clip"].as_u64().unwrap();
+        let clip = ClipId(clip);
+        let mut spot = Spot::clips(e.session(), vec![clip], None, 0).unwrap();
+        spot.format = TimeFormat::Samples;
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui, (e, spot): &mut (Engine, Spot)| {
+                spot.refresh(e.session(), e.revision);
+                fields(ui, e.session(), spot);
+            },
+            (e, spot),
+        );
+        let said = |ctx: &egui::Context| craft_ui::runtime::frame::take_output(ctx).announcements;
+        h.step();
+        h.ctx.memory_mut(|m| m.request_focus(field_id(2)));
+        h.step();
+        said(&h.ctx);
+
+        h.state_mut().0.execute("edit.trim_clip", &json!({"clip": clip.0, "end": sec})).unwrap();
+        h.step();
+        let s = h.state().0.session();
+        let duration = format_length(0, sec, TimeFormat::Samples, s.sample_rate, &s.tempo, s.frame_rate);
+        assert_eq!(said(&h.ctx), [format!("Duration: {duration}")], "End keeps its old text while it has the focus");
+
+        h.ctx.memory_mut(|m| m.request_focus(field_id(0)));
+        h.step();
+        h.step();
+        assert_eq!(said(&h.ctx), [format!("End: {sec}")], "its new text is announced when the focus leaves");
     }
 
     #[test]
