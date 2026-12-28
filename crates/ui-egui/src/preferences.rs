@@ -5,6 +5,10 @@ use crate::theme::{ThemeMode, Tokens};
 use egui::{Key, Modifiers, RichText, Stroke, vec2};
 use serde_json::json;
 
+/// Preferences window positions at or beyond this distance from the origin are ignored: egui's arithmetic on them
+/// can turn NaN and leave a window nobody can see or close.
+pub const MAX_WINDOW_POSITION: f32 = 1.0e6;
+
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
 const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
@@ -185,11 +189,16 @@ struct PreferencesDraft {
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
+    midi_note_compensation: bool,
     sends_default: SendsDefault,
+    /// The open session's global MIDI playback offset, in samples.
+    midi_offset: i64,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
+    midi_note_compensation_edited: bool,
     sends_default_edited: bool,
+    midi_offset_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -199,11 +208,15 @@ impl PreferencesDraft {
             theme: app.ui.theme,
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
+            midi_note_compensation: app.ui.midi_sync.compensation.notes,
             sends_default: app.ui.sends_default,
+            midi_offset: global_midi_offset(app),
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
+            midi_note_compensation_edited: false,
             sends_default_edited: false,
+            midi_offset_edited: false,
         }
     }
 
@@ -218,8 +231,14 @@ impl PreferencesDraft {
         if !self.undo_levels_edited {
             self.undo_levels = app.ui.undo_levels;
         }
+        if !self.midi_note_compensation_edited {
+            self.midi_note_compensation = app.ui.midi_sync.compensation.notes;
+        }
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
+        }
+        if !self.midi_offset_edited {
+            self.midi_offset = global_midi_offset(app);
         }
     }
 
@@ -228,8 +247,16 @@ impl PreferencesDraft {
         self.theme_edited |= self.theme != before.theme;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
+        self.midi_note_compensation_edited |= self.midi_note_compensation != before.midi_note_compensation;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.midi_offset_edited |= self.midi_offset != before.midi_offset;
     }
+}
+
+/// The open session's global MIDI playback offset, in samples (saved with the session, next to
+/// the MIDI Track Offsets it adds to).
+fn global_midi_offset(app: &SoundApp) -> i64 {
+    app.engine.session().edit.value(soundcraft_mix::GLOBAL_MIDI_OFFSET, 0.0) as i64
 }
 
 /// Transient Preferences-window state that is never stored in a session.
@@ -262,6 +289,8 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    GlobalMidiOffset,
+    MidiNoteCompensation,
 }
 
 impl Control {
@@ -278,6 +307,8 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::GlobalMidiOffset => "Global MIDI Playback Offset",
+            Self::MidiNoteCompensation => "MIDI Notes and Controllers",
         }
     }
 
@@ -288,6 +319,12 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            Self::GlobalMidiOffset => {
+                Some("Play every MIDI and instrument track this many samples later (earlier when negative), on top of its own MIDI Track Offset.")
+            }
+            Self::MidiNoteCompensation => Some(
+                "Delay MIDI and instrument tracks' external MIDI output by the audio output latency and the mixer's plug-in delay, so it sounds with the audio.",
+            ),
             _ => None,
         }
     }
@@ -723,7 +760,7 @@ const MIDI: &[Section] = &[
             Control::Check("Automatically Create Click Track in New Sessions"),
             Control::Check("MIDI Input Monitoring Follows Selected Track"),
             Control::Value("Pencil Resolution for Controller Data", "30 ms"),
-            Control::Value("Global MIDI Playback Offset", "0 samples"),
+            Control::GlobalMidiOffset,
             Control::Choice("Double-Clicking a MIDI Clip Opens", "Docked MIDI Editor"),
             Control::Choice("MIDI Merge Release Mode", "Latch Until Next Event"),
         ],
@@ -731,7 +768,7 @@ const MIDI: &[Section] = &[
     Section { title: "Note Display", controls: &[Control::Radios("Middle C", &["C3", "C4", "MIDI Note 60"])] },
     Section {
         title: "Delay Compensation for External Devices",
-        controls: &[Control::Check("MIDI Beat Clock"), Control::Check("MIDI Timecode"), Control::Check("MIDI Notes and Controllers")],
+        controls: &[Control::Check("MIDI Beat Clock"), Control::Check("MIDI Timecode"), Control::MidiNoteCompensation],
     },
     Section { title: "MIDI / Score Editor Display", controls: &[Control::Value("Additional Empty Bars in the Score Editor", "8")] },
 ];
@@ -847,7 +884,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .fixed_size(vec2(PREFERENCES_WINDOW_WIDTH, window_height));
-    if let Some([x, y]) = app.ui.preferences_window_pos {
+    // A damaged settings file can hold a position so far out that egui's arithmetic makes it NaN, and the window
+    // could then not be seen or closed.
+    if let Some([x, y]) = app.ui.preferences_window_pos.filter(|pos| pos.iter().all(|v| v.abs() < MAX_WINDOW_POSITION)) {
         window = window.default_pos(egui::pos2(x, y));
     }
 
@@ -934,7 +973,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
+            let _ = app.run("ui.midi_output_compensation", json!({"value": draft.midi_note_compensation}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            // A session setting: only an actual change is written, so OK alone leaves the session
+            // as it was.
+            if draft.midi_offset != global_midi_offset(app) {
+                let _ = app.run("event.midi_track_offsets", json!({"global": draft.midi_offset}));
+            }
             open = false;
             discard_drafts(app);
         }
@@ -1190,6 +1235,9 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 ui.add(egui::DragValue::new(&mut draft.undo_levels).range(1..=64)).labelled_by(caption.id);
             });
         }
+        Control::MidiNoteCompensation => {
+            ui.checkbox(&mut draft.midi_note_compensation, label("MIDI Notes and Controllers"));
+        }
         Control::SendsDefault => {
             egui::ComboBox::new(id, label("Sends Default to")).selected_text(crate::localization::text(draft.sends_default.label())).show_ui(
                 ui,
@@ -1199,6 +1247,18 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::GlobalMidiOffset => {
+            // Within ±10,000 samples, as `event.midi_track_offsets` keeps it.
+            let limit = soundcraft_mix::GLOBAL_MIDI_OFFSET_LIMIT;
+            ui.horizontal(|ui| {
+                let caption = ui.label(label("Global MIDI Playback Offset"));
+                ui.add(egui::DragValue::new(&mut draft.midi_offset).range(-limit..=limit).suffix(crate::localization::text(" samples")))
+                    .labelled_by(caption.id)
+                    .on_hover_text(crate::localization::text(
+                        "Every MIDI and instrument track plays this many samples later (earlier when negative), on top of its own MIDI Track Offset. Saved with the session; live MIDI input is not delayed.",
+                    ));
+            });
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1321,6 +1381,29 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use soundcraft_engine::Engine;
+
+    #[test]
+    fn external_midi_note_compensation_is_a_working_checkbox_on_the_midi_page() {
+        let app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        let draft = PreferencesDraft::from_live(&app);
+        assert!(draft.midi_note_compensation, "on by default");
+        let mut harness =
+            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1000., 1200.)).build_ui_state(
+                |ui, (app, draft, unavailable): &mut (SoundApp, PreferencesDraft, bool)| {
+                    page_body(app, ui, PreferencesPage::Midi, "", *unavailable, draft);
+                },
+                (app, draft, false),
+            );
+        harness.run_steps(2);
+        let node = harness.get_by_label("MIDI Notes and Controllers");
+        assert!(!node.accesskit_node().is_disabled());
+        node.click();
+        harness.run_steps(2);
+        assert!(!harness.state().1.midi_note_compensation);
+        harness.state_mut().2 = true;
+        harness.run_steps(2);
+        assert!(harness.get_by_label("MIDI Beat Clock").accesskit_node().is_disabled(), "the clock options are not available yet");
+    }
 
     /// Whether a preference value is a plain number or unit amount that needs no translation.
     fn is_numeric(value: &str) -> bool {
@@ -1836,6 +1919,40 @@ mod tests {
         }
     }
 
+    /// The Global MIDI Playback Offset is typed in samples and written to the session on OK only.
+    #[test]
+    fn global_midi_offset_applies_on_ok_and_not_on_cancel() {
+        for (button, expected) in [("OK", 480.0), ("Cancel", 0.0)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Midi;
+            harness.run_steps(4);
+            harness.get_by_label("Global MIDI Playback Offset").click();
+            harness.run_steps(2);
+            harness.event(egui::Event::Text("480".into()));
+            harness.run_steps(1);
+            harness.key_press(Key::Tab);
+            harness.run_steps(2);
+            let offset = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.value(soundcraft_mix::GLOBAL_MIDI_OFFSET, 0.0);
+            assert_eq!(offset(&harness), 0.0, "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(offset(&harness), expected, "after {button}");
+            assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
+    /// OK without a change to the offset leaves the session as it was.
+    #[test]
+    fn ok_without_changing_the_midi_offset_does_not_touch_the_session() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Midi;
+        harness.run_steps(4);
+        harness.get_by_label("OK").click();
+        harness.run_steps(2);
+        assert!(!harness.state().engine.is_dirty());
+        assert!(!harness.state().engine.session().edit.values.contains_key(soundcraft_mix::GLOBAL_MIDI_OFFSET));
+    }
+
     /// Escape closes an open choice popup before it can cancel the complete window.
     #[test]
     fn escape_closes_a_choice_popup_before_preferences() {
@@ -1881,8 +1998,21 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
-        harness.get_by_label("Preferences...").click();
-        harness.run_steps(2);
+        // A pointer press and release in frames of their own, as a mouse gives them; a picked menu row reaches the app
+        // through the runtime's frame output, which `before_input` reads at the start of each frame, as the host does.
+        let at = harness.get_by_label("Preferences...").rect().center();
+        let pressed =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let events = [vec![egui::Event::PointerMoved(at)], vec![pressed(true)], vec![pressed(false)], vec![], vec![], vec![], vec![]];
+        for frame in events {
+            harness.input_mut().events.extend(frame);
+            let mut raw = std::mem::take(harness.input_mut());
+            let ctx = harness.ctx.clone();
+            harness.state_mut().before_input(&ctx, &raw);
+            harness.state_mut().raw_input_hook(&ctx, &mut raw);
+            *harness.input_mut() = raw;
+            harness.step();
+        }
         assert!(harness.state().ui.show_preferences);
     }
 

@@ -9,6 +9,7 @@ mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
 mod clip_effects;
+mod clip_gain_bypass;
 mod clip_group_round_trip;
 mod clip_width;
 mod coalesce_vca;
@@ -21,9 +22,11 @@ mod edit_modes;
 mod fader_merge_full_history;
 mod float_source_preservation;
 mod folder_moves;
+mod freeze;
 mod groups_menu;
 mod heal_safety;
 mod hostile_files;
+mod hostile_media;
 mod hostile_params;
 mod hostile_sessions;
 mod import_midi;
@@ -67,3 +70,6 @@ mod track_palette_color;
 mod trim_to_selection;
 mod undo_midi_settings;
 mod width_pan;
+
+#[cfg(any(unix, windows))]
+mod media_relink;

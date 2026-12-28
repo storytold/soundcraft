@@ -10,8 +10,9 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use soundcraft_mix::RecordedOverview;
 use soundcraft_model::TrackId;
 
 /// What [`Recorder::finish`] returns: the files of the takes that hold audio, a take's files in
@@ -328,6 +329,18 @@ impl Shared {
         self.taken.fetch_add((data.len() / frame.max(1)) as u64, Ordering::Release);
     }
 
+    /// The input callback for one interleaved `block` of a recorder with no device (see [`Recorder::feed`]).
+    fn deliver(&self, block: &[f32], channels: usize) {
+        let frame = channels.max(1);
+        self.period.store((block.len() / frame) as u64, Ordering::Relaxed);
+        self.guarded(|| {
+            self.listen(block, frame);
+            if self.armed.load(Ordering::Acquire) {
+                self.take_in(block, frame, &mut 0);
+            }
+        });
+    }
+
     /// The input callback's work while armed. Samples that don't fit are owed (`owed`) and queued
     /// as silence before the next block, so the take keeps its timing.
     fn capture(&self, data: &[f32], owed: &mut usize) {
@@ -468,6 +481,20 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         })
         .min_by_key(|(rank, channels, _)| (*rank, *channels))
         .map(|(_, _, config)| config)
+}
+
+/// Feeds a [`Recorder::without_device`] while something else holds it, as an input device would.
+#[doc(hidden)]
+pub struct TestInput {
+    shared: Arc<Shared>,
+    channels: usize,
+}
+
+impl TestInput {
+    /// One input callback with this interleaved block, as [`Recorder::feed`].
+    pub fn send(&self, block: &[f32]) {
+        self.shared.deliver(block, self.channels);
+    }
 }
 
 /// The input configuration the recorder opens, which the routing menu also uses for its width:
@@ -814,14 +841,13 @@ impl Recorder {
     /// [`Recorder::without_device`]). Not for a recorder with a device.
     #[doc(hidden)]
     pub fn feed(&self, block: &[f32]) {
-        let frame = self.channels.max(1);
-        self.shared.period.store((block.len() / frame) as u64, Ordering::Relaxed);
-        self.shared.guarded(|| {
-            self.shared.listen(block, frame);
-            if self.shared.armed.load(Ordering::Acquire) {
-                self.shared.take_in(block, frame, &mut 0);
-            }
-        });
+        self.shared.deliver(block, self.channels);
+    }
+
+    /// [`Recorder::feed`] for another thread, or a closure, while this recorder is held elsewhere.
+    #[doc(hidden)]
+    pub fn test_input(&self) -> TestInput {
+        TestInput { shared: Arc::clone(&self.shared), channels: self.channels }
     }
 
     /// Input the current take has lost to a slow disk so far, in milliseconds.
@@ -864,7 +890,10 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.finish();
+        // Nobody places the takes of a recorder dropped while armed: their kept overviews go too.
+        let (takes, _) = self.finish();
+        let paths: Vec<PathBuf> = takes.into_iter().map(|(_, path)| path).collect();
+        soundcraft_mix::forget_recorded(&paths);
     }
 }
 
@@ -895,7 +924,11 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         std::thread::sleep(Duration::from_millis(10));
     }
     let (mut done, mut problem, mut silent, mut heard) = (Vec::new(), None, Vec::new(), Vec::new());
+    // The files whose overviews are kept, until `done` is returned: a writer that panics before
+    // that hands nobody their paths, so they are let go of here.
+    let mut unplaced = Unplaced::default();
     for mut t in takes {
+        unplaced.0.append(&mut t.unplaced.0);
         t.guarded(TakeWriter::write_header);
         if t.frames > 0 || t.before > 0 {
             for (&channel, &was_heard) in t.inputs.iter().zip(&t.heard) {
@@ -904,17 +937,87 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
-            let _ = std::fs::remove_file(&t.path);
+            // Only remove the file this take created: if the pathname now names something else
+            // (a folder above it was swapped for a link, the file was replaced), leave it alone.
+            if still_the_created_file(&t.file, &t.path) {
+                let _ = std::fs::remove_file(&t.path);
+            }
         } else {
-            done.push((t.id, t.path));
+            done.push((t.id, t.path.clone()));
+        }
+        // Closed first: on Windows only that settles when the file was last changed.
+        drop(t.file);
+        if t.frames > 0
+            && let Some(overview) = t.overview
+        {
+            unplaced.0.push(t.path.clone());
+            keep(overview, &t.path, t.rate, t.left);
         }
         problem = problem.or(t.error);
     }
+    // Handed over: the caller places them, or lets go of them ([`Recorder::finish`]).
+    unplaced.0.clear();
     // A channel that any take kept a signal from is not silent, whatever another take of it holds.
     silent.retain(|channel| !heard.contains(channel));
     silent.sort_unstable();
     silent.dedup();
     ((done, problem), silent)
+}
+
+/// A file's size and last change.
+type Stamp = (u64, SystemTime);
+
+fn stamp(metadata: std::io::Result<std::fs::Metadata>) -> Option<Stamp> {
+    let m = metadata.ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Keeps `overview` for the take file at `path`, now closed, unless the file isn't as the writer
+/// left it (`left`): the file is then read when it is placed.
+fn keep(overview: RecordedOverview, path: &Path, rate: u32, left: Option<Stamp>) {
+    overview.keep(path, rate);
+    // Looked at after `keep`, which notes what the file holds now to know it again when placed.
+    if left.is_none() || stamp(std::fs::metadata(path)) != left {
+        soundcraft_mix::forget_recorded(&[path.to_path_buf()]);
+    }
+}
+
+/// The files of a take writer whose overviews are kept ([`RecordedOverview::keep`]) and not handed
+/// over yet. Dropped with paths in it, as when the writer panics, it lets go of those overviews.
+#[derive(Default)]
+struct Unplaced(Vec<PathBuf>);
+
+impl Drop for Unplaced {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            soundcraft_mix::forget_recorded(&self.0);
+        }
+    }
+}
+
+/// Whether `path` still names the regular file `file` is open on. On Unix that compares device
+/// and inode, which also catches a folder above `path` replaced by a link; elsewhere it checks
+/// that the pathname is a regular file that is not a link and that its length and creation time
+/// equal those of the open file. That is a best effort, not a file identity. It catches a link, a
+/// file of another length and a replacement in another folder (a swapped parent folder), but not
+/// a header-sized file put at the same path in the same folder shortly after the take's file was
+/// moved or deleted: Windows can give it the old creation time (file-system tunneling).
+fn still_the_created_file(file: &File, path: &Path) -> bool {
+    let Ok(opened) = file.metadata() else { return false };
+    let Ok(named) = std::fs::symlink_metadata(path) else { return false };
+    if !named.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == named.dev() && opened.ino() == named.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Best effort, not a file identity: an unreadable creation time keeps the file.
+        opened.len() == named.len() && matches!((opened.created(), named.created()), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// The files a take writer made for a take, in order, for [`Recorder::finish`] should the writer be gone.
@@ -944,6 +1047,13 @@ struct TakeWriter {
     /// `error` is a bug, not a failed write.
     bug: bool,
     live: Arc<Mutex<LiveTake>>,
+    /// The waveform overview of `path`, while it can be built and nothing else has written to the
+    /// file. Those of the files in `full` are kept as each is closed.
+    overview: Option<RecordedOverview>,
+    /// The size and last change of `path` as the writer's last write left it.
+    left: Option<Stamp>,
+    /// The files in `full` whose overviews are kept.
+    unplaced: Unplaced,
     /// Per input: whether it delivered a sample that is not exactly zero into this take.
     heard: Vec<bool>,
 }
@@ -961,6 +1071,8 @@ impl TakeWriter {
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let made = Arc::new(Mutex::new(vec![path.clone()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
+        let overview = RecordedOverview::new(inputs.len());
+        let left = stamp(file.metadata());
         let heard = vec![false; inputs.len()];
         let mut take = TakeWriter {
             id,
@@ -978,6 +1090,9 @@ impl TakeWriter {
             bug: false,
             live,
             heard,
+            overview,
+            left,
+            unplaced: Unplaced::default(),
         };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
@@ -1008,12 +1123,12 @@ impl TakeWriter {
             }
             let room = usize::try_from(self.limit - self.frames).unwrap_or(usize::MAX).saturating_mul(channels);
             let (now, rest) = block.split_at(room.min(block.len()));
-            let bytes: Vec<u8> = now
-                .chunks_exact(channels)
-                .flat_map(|f| self.inputs.iter().flat_map(move |&i| f.get(i).copied().unwrap_or(0.0).to_le_bytes()))
-                .collect();
-            match self.file.write_all(&bytes) {
+            let samples: Vec<f32> =
+                now.chunks_exact(channels).flat_map(|f| self.inputs.iter().map(move |&i| f.get(i).copied().unwrap_or(0.0))).collect();
+            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            match self.write_file(|f| f.write_all(&bytes)) {
                 Ok(()) => {
+                    self.overview = self.overview.take().and_then(|o| o.push(&samples));
                     // Counted before anything else can go wrong: a file of no frames is removed.
                     let from = self.frames;
                     self.frames += (now.len() / channels) as u64;
@@ -1039,8 +1154,17 @@ impl TakeWriter {
         match create_take_file(&next, &self.files) {
             Ok(file) => {
                 self.made.lock().unwrap_or_else(PoisonError::into_inner).push(next.clone());
+                // The full file is closed here, after its final header: the overview is bound to the
+                // file as it is now, so a change before Stop makes it be read again.
                 self.file = file;
-                self.full.push(std::mem::replace(&mut self.path, next));
+                let left = std::mem::replace(&mut self.left, stamp(self.file.metadata()));
+                let full = std::mem::replace(&mut self.path, next);
+                let overview = std::mem::replace(&mut self.overview, RecordedOverview::new(self.inputs.len()));
+                if let Some(overview) = overview {
+                    self.unplaced.0.push(full.clone());
+                    keep(overview, &full, self.rate, left);
+                }
+                self.full.push(full);
                 self.before += std::mem::take(&mut self.frames);
                 self.write_header();
             }
@@ -1074,10 +1198,31 @@ impl TakeWriter {
             Ok(h) => h,
             Err(e) => return self.fail(e),
         };
-        let f = &mut self.file;
-        if let Err(e) = f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(&header)).and_then(|()| f.seek(SeekFrom::End(0))) {
+        let written = self.write_file(|f| {
+            f.seek(SeekFrom::Start(0))?;
+            f.write_all(&header)?;
+            f.seek(SeekFrom::End(0))?;
+            // Set by hand, Windows settles the last change now rather than as the file is closed,
+            // and later writes leave it until the next header. If it can't be set and then moves,
+            // the file is only read again when it is placed.
+            let _ = f.set_modified(SystemTime::now());
+            Ok(())
+        });
+        if let Err(e) = written {
             self.fail(e);
         }
+    }
+
+    /// Writes to the file with `write`. The overview is summed up from the samples the writer
+    /// wrote, so it is given up once the file isn't as the last write left it: another program
+    /// wrote to it, which this write's own change of the file would hide.
+    fn write_file(&mut self, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<()> {
+        if self.overview.is_some() && stamp(self.file.metadata()) != self.left {
+            self.overview = None;
+        }
+        let written = write(&mut self.file);
+        self.left = stamp(self.file.metadata());
+        written
     }
 
     fn fail(&mut self, e: impl std::fmt::Display) {
@@ -1105,6 +1250,36 @@ mod tests {
 
     /// Files no take in these tests fills.
     const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, part, header };
+
+    #[test]
+    fn empty_take_cleanup_only_removes_the_file_the_take_created() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-empty-take-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+        assert!(still_the_created_file(&take.file, &path));
+        // The pathname is now a different file with the same name: it is not ours to remove.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"someone else's").unwrap();
+        assert!(!still_the_created_file(&take.file, &path));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(dir.join("elsewhere"), &path).unwrap();
+            assert!(!still_the_created_file(&take.file, &path));
+            // A take's file moved away and a file of the same length put at its path: only the
+            // identity tells them apart. Not armed, the writer stops at once with an empty take.
+            let path = dir.join("moved-take.wav");
+            let moved = TakeWriter::create(TrackId(2), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+            let replacement = vec![0x55; std::fs::read(&path).unwrap().len()];
+            std::fs::rename(&path, dir.join("aside.wav")).unwrap();
+            std::fs::write(&path, &replacement).unwrap();
+            let ((done, problem), _) = write_takes(&Shared::new(CaptureRing::new(64), 1), vec![moved], 1);
+            assert_eq!((done, problem), (Vec::new(), None));
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        }
+        drop(take);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_managed_take_cannot_recreate_a_disconnected_folder() {
@@ -1580,6 +1755,156 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a take's waveform is drawn from, as bits, so two that differ in anything differ, and
+    /// whether opening it read all its audio for that.
+    fn waveform(path: &Path) -> (Vec<Vec<u32>>, bool) {
+        let audio = soundcraft_mix::open_streamed(path, 48_000, 1).unwrap().expect("a take plays from disk");
+        let take = soundcraft_mix::streamed(&audio).unwrap();
+        let peaks = take.overview().iter().map(|c| c.iter().flat_map(|p| [p.0.to_bits(), p.1.to_bits()]).collect());
+        (peaks.chain(take.power().iter().map(|c| c.iter().map(|m| m.to_bits()).collect())).collect(), !take.overview_loaded())
+    }
+
+    /// The waveform is summed up while the take is recorded: placing it doesn't read the take's
+    /// files again, and draws just what reading them would. A file changed since is read.
+    #[test]
+    fn a_recorded_take_opens_without_reading_its_audio_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-overview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Longer than is summed up at once. Gtr's first file is full, which ends it with a whole run, as a
+        // file of the most an import takes does; the others end with a run of an odd length.
+        let files = TakeFiles { samples: 2 * 131_072, ..ONE_FILE };
+        let gtr = TakeWriter::create(TrackId(1), vec![2, 0], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
+        let vox = TakeWriter::create(TrackId(2), vec![1], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20), 3));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![gtr, vox], 3));
+        let input: Vec<f32> = (0..3 * 140_777).map(|i| ((i * 7 + i / 700) % 2_001) as f32 / 700.0 - 1.4).collect();
+        for block in input.chunks(3 * 4_801) {
+            shared.capture(block, &mut 0);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        shared.armed.store(false, Ordering::Release);
+        let ((done, problem), _) = writer.join().unwrap();
+        assert_eq!((done.len(), problem), (3, None));
+        assert_eq!(shared.dropped.load(Ordering::Relaxed), 0);
+        let copies: Vec<PathBuf> = done.iter().map(|(_, path)| path.with_extension("copy.wav")).collect();
+        for ((_, path), copy) in done.iter().zip(&copies) {
+            std::fs::copy(path, copy).unwrap();
+        }
+        // The last file changes in place, as long as it was.
+        let mut changed = File::options().write(true).open(&done[2].1).unwrap();
+        changed.seek(SeekFrom::End(-4)).unwrap();
+        changed.write_all(&9.0f32.to_le_bytes()).unwrap();
+        drop(changed);
+        for ((_, path), copy) in done.iter().zip(&copies).take(2) {
+            let (recorded, read) = waveform(path);
+            assert!(!read, "{} was read again", path.display());
+            assert_eq!((recorded, true), waveform(copy), "{}", path.display());
+        }
+        assert!(waveform(&done[2].1).1, "a changed file is read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full file's waveform belongs to the file as it was closed: one changed while the take
+    /// goes on, to the same length, is read at Stop, though its header and size still match.
+    #[test]
+    fn a_file_changed_before_stop_is_read_though_it_was_full() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-changed-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        take.write(&input, 1);
+        assert_eq!(take.full.len(), 1);
+        let mut changed = File::options().write(true).open(&take.full[0]).unwrap();
+        changed.seek(SeekFrom::End(-4)).unwrap();
+        changed.write_all(&9.0f32.to_le_bytes()).unwrap();
+        drop(changed);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let ((done, problem), _) = write_takes(&shared, vec![take], 1);
+        assert_eq!((done.len(), problem), (2, None));
+        assert!(waveform(&done[0].1).1, "the file changed before Stop is read");
+        assert!(!waveform(&done[1].1).1, "the one after it is not");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program that overwrites samples of a file the writer still writes to, keeping its
+    /// length, is not hidden by the writer's next write: the file is read when it is placed.
+    #[test]
+    fn a_file_overwritten_while_it_records_is_read() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-overwritten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let overwrite = |path: &Path| {
+            let mut file = File::options().write(true).open(path).unwrap();
+            let old = file.metadata().unwrap().modified().unwrap();
+            file.seek(SeekFrom::End(-4)).unwrap();
+            file.write_all(&9.0f32.to_le_bytes()).unwrap();
+            // A second later whatever the file system's clock resolves.
+            file.set_modified(old + Duration::from_secs(1)).unwrap();
+        };
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        // The first file is written to again after the change, the second only gets its last header.
+        take.write(&input[..1_000], 1);
+        overwrite(&take.path);
+        take.write(&input[1_000..], 1);
+        overwrite(&take.path);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let ((done, problem), _) = write_takes(&shared, vec![take], 1);
+        assert_eq!((done.len(), problem), (2, None));
+        for (_, path) in &done {
+            assert!(waveform(path).1, "{} was changed, so it is read", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recorder dropped while armed finishes its takes, and nobody places them: the waveforms
+    /// kept for them go too.
+    #[test]
+    fn a_recorder_dropped_while_armed_keeps_no_waveforms() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-dropped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 20), 1));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let mut owed = 0;
+        for block in (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect::<Vec<f32>>().chunks(4_801) {
+            shared.capture(block, &mut owed);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let mut r = recorder(&shared);
+        r.writer = Some((writer, Vec::new()));
+        drop(r);
+        assert!(waveform(&dir.join("Vox_01.wav")).1, "no waveform is kept for a take nobody places");
+        assert!(waveform(&dir.join("Vox_01-2.wav")).1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take writer that panics outside the steps that are guarded, after a file was kept, hands
+    /// over no paths: the waveform kept for that file goes with it.
+    #[test]
+    fn a_writer_that_panics_keeps_no_waveforms() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-panicked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = TakeFiles { samples: 131_072, ..ONE_FILE };
+        let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
+        let input: Vec<f32> = (0..140_777).map(|i| ((i * 7) % 2_001) as f32 / 700.0 - 1.4).collect();
+        take.write(&input, 1);
+        assert_eq!(take.full.len(), 1);
+        let writer = std::thread::spawn(move || {
+            let _take = take;
+            panic!("a bug in the take writer");
+        });
+        assert!(writer.join().is_err(), "the writer panicked");
+        assert!(waveform(&dir.join("Vox_01.wav")).1, "no waveform is kept for a file nobody is told of");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Files of 100 stereo or 200 mono frames: blocks that straddle a file's end are split there.
     #[test]
     fn a_take_that_fills_its_file_goes_on_in_the_next() {
@@ -1814,9 +2139,16 @@ pub struct InputRing {
     rate: u32,
     /// Most samples kept: half a second of input, or 24 000 frames when the rate is unknown.
     cap: usize,
+    /// The mix's buffers for this input, made ahead, or what they replaced ([`InputRing::swap_block`]).
+    pub(crate) block: Mutex<Vec<Vec<f32>>>,
     /// Tests: `keep_latest` acts as if the input callback held the lock.
     #[cfg(test)]
     pub(crate) busy: std::sync::atomic::AtomicBool,
+}
+
+/// A block of silence in `channels` channels.
+fn new_block(channels: usize) -> Vec<Vec<f32>> {
+    vec![vec![0.0; crate::BLOCK]; channels]
 }
 
 impl InputRing {
@@ -1828,9 +2160,29 @@ impl InputRing {
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
             cap: frames * ch,
+            block: Mutex::new(new_block(ch)),
             #[cfg(test)]
             busy: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Control thread, before a callback gets this ring: makes the buffers again when an earlier callback took them.
+    pub(crate) fn prepare_block(&self) {
+        let mut block = self.block.lock().unwrap_or_else(PoisonError::into_inner);
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        if block.len() != ch {
+            *block = new_block(ch);
+        }
+    }
+
+    /// Audio thread: gives `input` the buffers made for this ring and keeps the ones it had, which the control thread
+    /// frees with the ring. Nothing happens when they are gone already.
+    pub(crate) fn swap_block(&self, input: &mut Vec<Vec<f32>>) {
+        if let Ok(mut block) = self.block.try_lock()
+            && block.len() == self.channels.load(Ordering::Relaxed).max(1)
+        {
+            std::mem::swap(&mut *block, input);
+        }
     }
 
     pub fn push(&self, samples: &[f32]) {

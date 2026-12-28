@@ -30,6 +30,11 @@ pub(super) fn columns() -> impl Iterator<Item = Column> {
     ])
 }
 
+/// Whether column `id` holds insert slots.
+pub(super) fn is_insert_column(id: &str) -> bool {
+    INSERT_SECTIONS.iter().any(|s| s.id == id)
+}
+
 /// Optional Edit-window columns (View › Edit Window Views) that are switched on, left to right.
 pub fn edit_columns(s: &Session) -> Vec<Column> {
     let all = s.edit.flag("edit_view.all");

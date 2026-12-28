@@ -54,6 +54,11 @@ impl SoundApp {
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
     pub(super) fn ensure_input(&mut self) {
+        // A test that stands in for the input opens no real one.
+        #[cfg(test)]
+        if self.arm_in_test.is_some() {
+            return;
+        }
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
@@ -155,6 +160,13 @@ impl SoundApp {
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if recording || playing {
             self.stop_play_unasked();
+        }
+        // The callback no longer renders or publishes, so a Stop (this one, or one pressed just
+        // before the failure was seen) never comes back to the MIDI output worker as a stopped
+        // block. The worker ends held notes on its own half a second after the audio stops
+        // coming; All MIDI Notes Off goes to it directly as well, for a failure seen sooner.
+        if let Some(p) = &self.player {
+            p.midi_output_panic();
         }
         // What is said below goes by the take as it is placed, and stays: a punch's tail ends first.
         self.settle_take_tail();

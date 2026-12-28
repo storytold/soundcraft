@@ -33,7 +33,7 @@ fn the_presets_menu_loads_a_preset_file_and_says_so() {
     let (class, file) = preset_file(dir.path());
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
-    engine.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": format!("vst3:{class}")})).unwrap();
+    engine.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": format!("vst3:{class}"), "params": {"7": 1.0}})).unwrap();
     let services =
         Services { pick_open: Some(Box::new(move |_, extensions| (extensions == ["vstpreset"]).then(|| file.clone()))), ..Services::default() };
     let mut app = SoundApp::new(engine, None, services);

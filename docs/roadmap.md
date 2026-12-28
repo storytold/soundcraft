@@ -1,6 +1,6 @@
 # SoundCraft roadmap: milestones and what's next
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (IR Reverb: 29 built-in processors; previously trivial: AU editors hosted, #501; previously trivial: M14: phase-1 mix-engine verification harness; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-24 · **Change:** minor (G-02: MIDI output to external gear landed; previously trivial: IR Reverb: 29 built-in processors; previously trivial: AU editors hosted, #501; previously trivial: M14: phase-1 mix-engine verification harness; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Forward-looking plan. Status and numbers: [`../ROADMAP.md`](../ROADMAP.md) and
 [`target-app-parity.md`](target-app-parity.md); the ranked work list: [`gaps.md`](gaps.md).
@@ -11,7 +11,7 @@ Hours are Opus 5.5 agent-hours.
 1. **Merge or close the open bug-fix PRs** (#123–#134, #146, #148, #75) and fix the rest of the
    correctness backlog (G-04). ≈ 15–25 h.
 2. **Audio interface basics** (G-01): device selection, buffer size, duplex stream, ASIO. ≈ 25–40 h.
-3. **MIDI devices** (G-02): input to armed tracks and instruments is in; current physical checks on macOS and Windows, output, thru to gear and clock remain. ≈ 12–22 h.
+3. **MIDI devices** (G-02): input to armed tracks and instruments is in, and tracks play to external MIDI ports (checked on macOS with a hardware synth, and on Windows with virtual ports and a TASCAM Model 12 over USB); current physical input checks on macOS and Windows, thru to gear and clock remain. ≈ 8–15 h.
 4. **macOS plugin hosting** (G-05): library-validation entitlement now (#153), then embedded CLAP editors on macOS; AU editors are hosted (#501). ≈ 5–10 h.
 5. **A PR CI that runs `cargo xtask ci`** on Linux, macOS and Windows (G-14). ≈ 5–10 h.
 
@@ -47,7 +47,7 @@ Status: ✅ done · 🟡 in progress · ⬜ not started.
 | M10 | Public releases on all platforms | ✅ v0.3.0 (2026-10-08) and v0.4.0 (2026-10-10) released for every platform | — |
 | M11 | Third-party plugin hosting (CLAP, VST3, AU), video, surround | 🟡 mostly done | 40–60 |
 | M12 | **Hardware**: audio interfaces, MIDI devices, sync, control surfaces | ⬜ | 110–180 |
-| M13 | **Interchange**: AAF/OMF import/export, disk streaming | 🟡 external WAV and selected embedded PCM edits in AAF. AAF export, OMF and disk streaming missing | 65–115 |
+| M13 | **Interchange**: AAF/OMF import/export, disk streaming | 🟡 external WAV and selected embedded PCM edits in AAF. AAF export and OMF missing; long WAV and AIFF files play from disk, compressed and converted ones not yet | 65–115 |
 | M14 | **Fidelity harness** against Pro Tools (null tests, plugin responses) | 🟡 phase-1 verification harness in; Pro Tools comparison and wider cases remain | 15–25 |
 | M15 | **Localization**: catalog, fonts/RTL, the 8 Pro Tools languages first | 🟡 partial (pt-BR and zh-Hans catalogs, zh-Hans with system CJK fallbacks and a web Han subset; Spanish complete; French partial; pt-BR and zh-Hans need native review; Devanagari/Arabic fallback and RTL shaping open, #141) | 45–80 |
 | M16 | Built-in plugin depth, sidechain, ARA | ⬜ | 110–170 |
@@ -88,6 +88,7 @@ There is no `cargo xtask scorecard` in this repo; the measured number is `cargo 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-24 | minor | MIDI output to external gear landed (G-02 shrunk, 8–15 h left) |
 | 2026-12-15 | trivial | 29 built-in processors with the IR Reverb (#1118) |
 | 2026-12-12 | trivial | M14: phase-1 mix-engine verification harness (summing/pan/fader/block-size; f64 oracle, known-bad case); Pro Tools comparison and wider cases remain. Estimate 20–30 → 15–25 h remaining |
 | 2026-12-10 | trivial | AU editors hosted (#501): current focus item 4 and the mix row |

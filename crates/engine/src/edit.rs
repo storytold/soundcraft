@@ -964,9 +964,9 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
 ///
 /// A [`Fade`] always runs from silence to full level over its own length, so it can't say "the rest of a longer
 /// fade": trimmed, one side of the crossfade would start or stop at full level on top of the other. A fade no
-/// other clip overlaps is left as it is.
-pub(crate) fn keep_cut_crossfades(c: &Clip, clips: &[Clip], range: Range) -> Option<Clip> {
-    if !c.is_audio() {
+/// other clip overlaps is left as it is, and so is one of a clip whose gain is bypassed: its line would not be heard.
+pub(crate) fn keep_cut_crossfades(s: &Session, c: &Clip, clips: &[Clip], range: Range) -> Option<Clip> {
+    if !c.is_audio() || soundcraft_mix::clip_gain_bypassed(s, c.id) {
         return None;
     }
     let cut = |span: Range| {
@@ -1060,7 +1060,7 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     let mut out = Vec::new();
     for c in tr.clips() {
         let Some(isect) = c.range().intersect(&range) else { continue };
-        let mut part = keep_cut_crossfades(c, tr.clips(), range).unwrap_or_else(|| c.clone());
+        let mut part = keep_cut_crossfades(s, c, tr.clips(), range).unwrap_or_else(|| c.clone());
         if isect.start > part.start {
             let old = part.start;
             trim_start(&mut part, isect.start);
@@ -1908,17 +1908,26 @@ pub fn delta_to_end_at(s: &Session, track: TrackId, c: &Clip, end: Samples) -> S
         return delta;
     }
     let (t, place) = (TimeCtx::of(s), TickSpan::of(s, c.range(), c.start));
-    delta = t.sample_at(t.tempo.samples_to_ticks_f(end, t.sr) - place.length).saturating_sub(c.start);
-    // Rounding may leave it a sample past `end`.
-    for _ in 0..4 {
+    let lands_at = |delta: Samples| {
         let mut there = c.clone();
         there.start = c.start.saturating_add(delta);
         place.fit(s, track, &mut there, c.start.saturating_add(delta));
-        let past = there.end().saturating_sub(end);
+        there.end()
+    };
+    delta = t.sample_at(t.tempo.samples_to_ticks_f(end, t.sr) - place.length).saturating_sub(c.start);
+    // Rounding may leave it a sample past `end`, or short of it.
+    for _ in 0..4 {
+        let past = lands_at(delta).saturating_sub(end);
         if past <= 0 {
             break;
         }
         delta = delta.saturating_sub(past);
+    }
+    for _ in 0..4 {
+        if lands_at(delta) >= end || lands_at(delta.saturating_add(1)) > end {
+            break;
+        }
+        delta = delta.saturating_add(1);
     }
     delta
 }
@@ -1964,13 +1973,19 @@ fn delta_to_end(t: TimeCtx<'_>, c: Moving, origin: Samples, end: Samples) -> Sam
     } else {
         t.sample_at(ticks(end) - place.length).saturating_sub(c.range.start)
     };
-    // Rounding may leave it a sample past `end`.
+    // Rounding may leave it a sample past `end`, or short of it.
     for _ in 0..4 {
         let past = landing(t, c, origin, delta).end.saturating_sub(end);
         if past <= 0 {
             break;
         }
         delta = delta.saturating_sub(past);
+    }
+    for _ in 0..4 {
+        if landing(t, c, origin, delta).end >= end || landing(t, c, origin, delta.saturating_add(1)).end > end {
+            break;
+        }
+        delta = delta.saturating_add(1);
     }
     delta
 }

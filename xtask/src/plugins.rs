@@ -326,7 +326,7 @@ fn check(r: &Runner, p: &Plugin, dry: &[Vec<f32>]) -> Result<Row, String> {
 /// Whether the saved `session` still sounds like `was` once it is opened again.
 fn reopened(r: &Runner, p: &Plugin, session: &str, was: Option<&Vec<Vec<f32>>>) -> Result<String, String> {
     let path = r.file("reopened.wav");
-    let bounce = json!({"path": path.to_string_lossy(), "start": 0, "end": FRAMES, "bit_depth": "32f", "dither": false});
+    let bounce = json!({"path": path.to_string_lossy(), "start": 0, "end": FRAMES, "bit_depth": "32f", "dither": false, "replace": true});
     if let Some(bad) = trouble(&r.run(Some(session), &[("file.bounce_mix", bounce.clone())], None, r.timeout)?, p) {
         return Ok(bad);
     }

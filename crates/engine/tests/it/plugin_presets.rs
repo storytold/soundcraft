@@ -64,8 +64,9 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     let before = peak(&e);
     let loaded = run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
     assert_eq!(loaded["preset"], "Quiet");
-    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["7"], 0.25, "the values shown are the preset's");
-    assert!(peak(&e) < before * 0.5, "before {before}, with the preset {}", peak(&e));
+    let stored = |e: &Engine| e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params.clone();
+    assert!(stored(&e).is_empty(), "the values stay in the plugin's state: {:?}", stored(&e));
+    assert!(peak(&e) < before * 0.75, "before {before}, with the preset {}", peak(&e));
     for bad in ["Other.vstpreset", "Broken.vstpreset", "Missing.vstpreset", "../../Refused.vstpreset"] {
         let revision = e.revision;
         assert!(run(&mut e, "mix.load_plugin_preset", json!({"path": bank.join(bad)})).is_err(), "{bad}");
@@ -73,6 +74,12 @@ fn a_vst3_preset_is_found_and_changes_the_sound_until_undone() {
     }
     e.execute("edit.undo", &json!({})).unwrap();
     assert!((peak(&e) - before).abs() < 1e-6);
+
+    // A value the session stores is sent after the state, so it has to become the preset's.
+    run(&mut e, "mix.insert_params", json!({"params": {"7": 1.0}})).unwrap();
+    run(&mut e, "mix.load_plugin_preset", json!({"path": found["presets"][0]["path"]})).unwrap();
+    assert_eq!(stored(&e)["7"], 0.25, "the values shown are the preset's");
+    assert!(peak(&e) < before * 0.75, "before {before}, with the preset over a stored value {}", peak(&e));
 }
 
 #[test]
@@ -158,4 +165,60 @@ fn a_linked_folder_is_named_among_the_skipped() {
     std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
     let found = run(&mut e, "mix.plugin_presets", json!({"folder": dir.path()})).unwrap();
     assert_eq!(found["skipped"][0]["path"], json!(link), "{found}");
+}
+
+/// An engine that plays the live instance of the one hosted plugin in `e`, as the app does, its editor and its state.
+fn live(e: &Engine) -> (soundcraft_mix::MixEngine, Box<dyn soundcraft_dsp::PluginEditor>, Box<dyn soundcraft_dsp::PluginStateReader>) {
+    let spec = soundcraft_mix::instance_specs(e.session()).remove(0);
+    let mut plugin = soundcraft_mix::create_spec_instance(&spec, e.session(), 48_000.0, 512).unwrap().plugin;
+    let (editor, state) = (plugin.editor().unwrap(), plugin.state_reader().unwrap());
+    let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
+    mix.set_external_instances(true);
+    mix.adopt(vec![soundcraft_mix::PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin }]);
+    (mix, editor, state)
+}
+
+/// Play from the top: the peak heard.
+fn play(mix: &mut soundcraft_mix::MixEngine, e: &Engine) -> f32 {
+    mix.reset();
+    let mut out = vec![vec![0.0f32; 512]; soundcraft_mix::main_channels(e.session())];
+    (0..8).fold(0.0, |peak, b| {
+        mix.render(e.session(), b * 512, 512, &mut out);
+        if b < 4 { peak } else { out[0].iter().fold(peak, |m: f32, x| m.max(x.abs())) }
+    })
+}
+
+/// Undo of a knob turned in a VST3 insert's own window while stopped is heard at the next Play.
+#[test]
+fn undo_of_an_edit_in_a_stopped_vst3_inserts_own_window_is_heard() {
+    let mut e = engine_with(&format!("vst3:{}", class_of("Fixture Gain")), 200.0);
+    run(&mut e, "mix.insert_param", json!({"param": "7", "value": 1.0})).unwrap();
+    let (mut mix, mut editor, _) = live(&e);
+    let before = play(&mut mix, &e);
+    // The fixture's controller reports an edit of its gain to 1.8 when it is set up.
+    assert_eq!(editor.idle(), [("7".to_string(), 1.8)]);
+    run(&mut e, "mix.insert_param", json!({"param": "7", "value": 1.8})).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    let after = play(&mut mix, &e);
+    assert!((after - before).abs() < 1e-3, "{before} before the edit, {after} after Undo");
+}
+
+/// A stopped instrument gets no block. A knob turned in its own window still has to be in the state that is saved.
+#[test]
+fn an_edit_in_a_stopped_vst3_instruments_own_window_is_in_its_state() {
+    let mut e = Engine::default();
+    let plugin = format!("vst3:{}", class_of("Fixture Gain"));
+    let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    e.session_mut().track_mut(t).unwrap().instrument = Some(soundcraft_model::Insert::new(&plugin));
+    let (mut mix, mut editor, mut state) = live(&e);
+    play(&mut mix, &e);
+    mix.monitor_only = true;
+    assert_eq!(editor.idle(), [("7".to_string(), 1.8)]);
+    // The session doesn't store it, so the app passes it on.
+    editor.pass_on("7", 1.8);
+    mix.render(e.session(), 0, 512, &mut vec![vec![0.0; 512]; 2]);
+    let mut reopened = soundcraft_mix::create_instance(&plugin, state.save_state().as_deref(), 48_000.0, 512, 2).unwrap().plugin;
+    let mut io = vec![vec![0.25f32; 512]; 2];
+    reopened.process(&mut io, 512);
+    assert_eq!(io[0][400], 0.25 * 1.8);
 }

@@ -42,8 +42,8 @@
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! registered UI thread while the instance processes on the audio thread (VST3's own threading
 //! model: the controller and its views live on the UI thread). Parameter edits made in the editor
-//! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
-//! them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
+//! (`IComponentHandler::performEdit`) are passed on to the processor with the next block, and
+//! reported by the handle's `idle` so the host can write them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
 //! and proxies the component and controller connection points: their `notify` calls queue on the
 //! sender's side and are delivered on the registered UI thread, so a processor posting every
 //! block never runs controller work on the audio thread.
@@ -217,11 +217,11 @@ mod api {
         registry::mono_to_stereo(id)
     }
     pub fn release_dropped() {
-        ffi::release_dropped();
+        ffi::release_dropped(ffi::Release::Frame);
     }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
-        ffi::release_dropped();
+        ffi::release_dropped(ffi::Release::All);
         ffi::exit_modules();
     }
     pub fn component_state(state: &[u8]) -> &[u8] {
@@ -498,9 +498,10 @@ pub fn shutdown() {
     api::shutdown()
 }
 
-/// Lets go of the plugins that were dropped on another thread than the UI thread that made them:
-/// VST3 wants that done there, so they wait for this. Call it on the UI thread now and then (a
-/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+/// Lets go of the plugins that were dropped: on another thread than the UI thread that made them (VST3 wants that done
+/// there), or on the UI thread since the call before last (their own windows may still have had messages on the way).
+/// Call it on the UI thread once per frame (a no-op elsewhere). Making a plugin there and [`shutdown`] do it too. A
+/// program that never calls it has no window, and there a plugin dropped on the UI thread goes at once.
 pub fn release_dropped() {
     api::release_dropped();
 }
