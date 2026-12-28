@@ -197,6 +197,7 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
             let painter = ui.painter().with_clip_rect(r);
             painter.galley(pos2(left, r.center().y - head.size().y / 2.0), head.clone(), t.text);
             painter.galley(pos2(left + head.size().x, r.center().y - tail.size().y / 2.0), tail, t.text);
+            crate::widgets::show_focus(ui.painter(), r, &resp);
             if resp.clicked() {
                 let _ = app.run("edit.select", if whole { json!({"sources": [id]}) } else { json!({"clips": [id]}) });
             }

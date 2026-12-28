@@ -76,6 +76,22 @@ fn a_key_with_a_meaning_of_its_own_can_be_given_to_a_command() {
     assert!(!h.state().is_playing(), "and does not play");
 }
 
+/// While the Clip List has the Keyboard Focus a letter is the list's, also one that was given to a command.
+#[test]
+fn a_letter_given_to_a_command_types_into_the_list_that_has_the_keyboard_focus() {
+    let mut app = demo();
+    app.ui.show_clip_list = true;
+    app.run("ui.shortcut", json!({"command": "window.shortcuts", "shortcut": "K"})).unwrap();
+    app.run("options.keyboard_focus", json!({"focus": "clips"})).unwrap();
+    let mut h = harness(app);
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert!(!h.state().ui.show_shortcuts, "K is typed into the list");
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
+    h.run_steps(3);
+    press(&mut h, Modifiers::NONE, Key::K);
+    assert!(h.state().ui.show_shortcuts, "and runs its command once the list lets go");
+}
+
 #[test]
 fn a_cleared_shortcut_runs_nothing() {
     let mut app = demo();
@@ -810,7 +826,11 @@ fn the_row_of_a_command_with_several_keys_follows_the_one_taken_from_it() {
     h.get_all_by_role_and_label(Role::Button, "Undo").last().unwrap().click();
     h.run_steps(4);
     assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default());
-    assert!(h.query_by_label(&all).is_some(), "it has F8 again");
+    assert!(h.query_by_label(&all).is_some() && h.query_by_label(&left).is_none(), "it has F8 again");
+    // With the row in sight, Redo takes F8 from it once more.
+    h.get_all_by_role_and_label(Role::Button, "Redo").last().unwrap().click();
+    h.run_steps(4);
+    assert!(h.query_by_label(&left).is_some() && h.query_by_label(&all).is_none(), "the row is \"{left}\" at once");
 }
 
 /// A key taken from a command that keeps its keys leaves the dialog as it is: its search, and each step of its undo.
@@ -1087,4 +1107,22 @@ fn a_dialog_that_waits_for_the_take_does_not_open_from_the_keys_it_was_given() {
     assert!(h.state().dialogs.open.is_none(), "no dialog opens over the take");
     assert!(h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("record"), "the status line says why: {}", h.state().ui.status);
+}
+
+/// Cut and Clear from the keys they were given keep to the MIDI editor under the pointer, as from their own.
+#[test]
+fn given_keys_of_cut_and_clear_keep_to_the_midi_editor_under_the_pointer() {
+    for command in ["edit.cut", "edit.clear"] {
+        let mut app = demo();
+        app.run("ui.shortcut", json!({"command": command, "shortcut": "Cmd+Alt+K"})).unwrap();
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+        app.run("window.event_list", json!({})).unwrap();
+        let mut h = harness(app);
+        let over = h.get_by_label("Select a MIDI clip.").rect().center();
+        h.event(egui::Event::PointerMoved(over));
+        h.run_steps(2);
+        press(&mut h, CMD_ALT, Key::K);
+        assert!(h.state().engine.session().find_clip(clip).is_some(), "{command}: no MIDI clip is open, so nothing goes");
+    }
 }

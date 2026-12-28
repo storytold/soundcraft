@@ -2,10 +2,11 @@ use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
 use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos_saved_to};
+use super::open::{LoadedSession, OpenProgress, weight};
 use super::overviews::Overviews;
 use super::{
-    Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
-    write_session, write_session_at,
+    Arc, Engine, EngineError, LeftOut, NewFile, NewFiles, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file,
+    read_session_text, stored_path, write_session, write_session_at,
 };
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
@@ -14,31 +15,73 @@ use super::{
 /// In the browser there are no folders: the session and all its audio go out as one bundle file
 /// (`<name>.scraftz`, see [`session_bundle`]) through the host's delivery hook ([`set_deliver`]).
 pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
+    save_session_warned(e, path).map(|(written, _)| written)
+}
+
+/// [`save_session`], with what it could not do, all of it: the engine's messages keep the newest only.
+pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, Vec<String>)> {
     if cfg!(target_arch = "wasm32") {
-        return save_session_bundle(e, path);
+        return save_session_bundle(e, path).map(|written| (written, Vec::new()));
     }
-    separate_clashing_files(e, &super::session_file(path));
-    let gone = gone_files(e, &super::session_file(path));
-    let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let file = super::session_file(path);
+    separate_clashing_files(e, &file);
+    let gone = gone_files(e, &file);
+    let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
+    let saved = write_session(e.session(), path, false, &mut given, Some(&mut left_out));
+    let (mut fresh, written, p) = saved.inspect_err(|_| write_again_where_taken(e, &file, &given))?;
     write_again_after_undo(e, &fresh, &p, &gone);
+    // A source saved as a link to its unreadable original stays an import here, so the next save
+    // tries to copy it again.
+    for (i, _) in &left_out.links {
+        if let (Some(now), Some(was)) = (fresh.sources.get_mut(*i), e.session().sources.get(*i)) {
+            now.clone_from(was);
+        }
+    }
     let held = e.clipboard.held_sources(e.session());
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     let overviews = Overviews::of_session(&p, e);
-    rebind_streams(e.session_mut(), &p, overviews.as_ref());
+    let (moved, stuck) = rebind_streams(e.session_mut(), &p, &left_out.links, overviews.as_ref());
+    // Undo and Redo hold the session as it was: they play the copies too, not files that may go away.
+    let copy_of = |s: &Session, src: &Source| {
+        let audio = s.pool.get(src.id)?;
+        moved.iter().find(|(old, _)| Arc::ptr_eq(old, audio)).map(|(_, new)| (src.id, Arc::clone(new)))
+    };
+    e.update_media(
+        |s| s.sources.iter().any(|src| copy_of(s, src).is_some()),
+        |s| {
+            let copies: Vec<_> = s.sources.iter().filter_map(|src| copy_of(s, src)).collect();
+            copies.into_iter().for_each(|(id, audio)| s.pool.insert(id, audio));
+        },
+    );
     // The session now holds new audio handles for what it played from the old files; the copied
     // sources it held keep being held, so a paste in this session doesn't add them a second time.
     let mut clipboard = std::mem::take(&mut e.clipboard);
     clipboard.rehold(e.session(), &held);
     e.clipboard = clipboard;
     e.path = Some(p.to_string_lossy().into_owned());
-    e.mark_clean();
-    Ok(written)
+    if left_out.links.is_empty() {
+        e.mark_clean();
+    } else {
+        // With audio left out the session still has unsaved work, and keeps its autosave. What was
+        // saved names the links, and plays the copies made: no other original stays open for it.
+        let mut saved = e.session().clone();
+        for (i, link) in left_out.links {
+            if let Some(src) = saved.sources.get_mut(i) {
+                *src = link;
+            }
+        }
+        e.saved = Arc::new(saved);
+        e.file_replaced = false;
+    }
+    let why: Vec<String> = left_out.why.into_iter().chain(stuck).collect();
+    why.iter().for_each(|w| e.message(w.clone()));
+    Ok((written, why))
 }
 
 /// The path from the session's folder `dir` of the saved file `src` has in there, if it has one. A
 /// take names its file by its full path until the next save.
-fn saved_here(src: &Source, dir: &Path) -> Option<String> {
+pub(super) fn saved_here(src: &Source, dir: &Path) -> Option<String> {
     if src.unsaved || linked(src) {
         return None;
     }
@@ -144,47 +187,125 @@ fn write_again_after_undo(e: &mut Engine, saved: &Session, file: &Path, gone: &s
             gone.contains(&path) || named.get(&path).is_some_and(|now| !now.iter().any(same))
         };
         let ids: Vec<_> = doc.sources.iter().filter(|src| again(doc, src)).map(|src| src.id).collect();
-        if !ids.is_empty() {
-            Arc::make_mut(doc).sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
-        }
+        mark_unsaved(doc, &ids);
     }
 }
 
-fn rebind_streams(s: &mut Session, saved: &Path, overviews: Option<&Overviews>) {
+/// A save at `file` that failed, or a copy of the session saved there, can have written the files
+/// `given` under names of audio whose files were gone, and the next save would take them for that
+/// audio's: the session, and those Undo and Redo bring back, have to have it written again. So does the
+/// audio of a file left unfinished. Only those names count: while a drive is away nothing is written,
+/// and its files come back with it. [`still_write_again`] keeps the marks when the command that saved
+/// is undone.
+fn write_again_where_taken(e: &mut Engine, file: &Path, given: &NewFiles) {
+    let Some(dir) = file.parent().filter(|_| !given.is_empty()) else { return };
+    // The same file can have another name on a disk that ignores case, or how an accent is stored.
+    // Where a link leads is only looked up in folders the automation roots let be read. The disk can
+    // be away by now, so names that differ in case count as one without asking it: at worst, audio
+    // that has a file of its own is written once more.
+    let on_disk = |path: &str| Some(dir.join(path)).filter(|p| crate::file_access::check_read(p).is_ok()).map(|p| super::file_key(&p));
+    let found: Vec<_> = given.iter().map(|(path, new)| (path.to_lowercase(), on_disk(path), new)).collect();
+    let now_at = |path: &str| -> Vec<&NewFile> {
+        if let Some(new) = given.get(path) {
+            return vec![new];
+        }
+        let (lower, key) = (path.to_lowercase(), on_disk(path));
+        found.iter().filter(|(name, at, _)| *name == lower || (key.is_some() && *at == key)).map(|(.., new)| *new).collect()
+    };
+    // The versions in the history mostly name the same files: each is looked up on disk once.
+    let mut looked_up = std::collections::HashMap::new();
+    let mut again = |s: &Session| -> Vec<_> {
+        let taken = |src: &&Source| {
+            let Some((audio, path)) = s.pool.get(src.id).zip(saved_here(src, dir)) else { return false };
+            let own = |new: &NewFile| new.whole && (Arc::ptr_eq(&new.audio, audio) || new.sources.contains(&src.id));
+            looked_up.entry(path).or_insert_with_key(|path| now_at(path)).iter().any(|new| !own(new))
+        };
+        s.sources.iter().filter(taken).map(|src| src.id).collect()
+    };
+    for doc in past_sessions_beside(e, file) {
+        mark_unsaved(doc, &again(doc));
+    }
+    let now = beside(e.session(), file).then(|| again(e.session()));
+    if let Some(ids) = now.filter(|ids| !ids.is_empty()) {
+        let s = e.session_mut();
+        s.sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
+    }
+}
+
+/// `before`, the document from before a command that failed and left `now`, with the audio marked that
+/// `now` has to write again: the failed save gave its file to other audio, and that file is still there.
+pub(crate) fn still_write_again(mut before: Arc<Session>, now: &Session) -> Arc<Session> {
+    let again: std::collections::HashSet<_> = now.sources.iter().filter(|src| src.unsaved).map(|src| (src.id, src.path.as_str())).collect();
+    let marked = |src: &&Source| !src.unsaved && again.contains(&(src.id, src.path.as_str()));
+    let ids: Vec<_> = before.sources.iter().filter(marked).map(|src| src.id).collect();
+    mark_unsaved(&mut before, &ids);
+    before
+}
+
+/// Have the audio of the sources `ids` of `doc` written by its next save.
+fn mark_unsaved(doc: &mut Arc<Session>, ids: &[soundcraft_model::SourceId]) {
+    if !ids.is_empty() {
+        Arc::make_mut(doc).sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
+    }
+}
+
+/// Audio replaced, with what plays instead.
+type Moved = Vec<(Arc<SourceAudio>, Arc<SourceAudio>)>;
+
+/// Makes the streamed sources of `s` play the files the save at `saved` names. Returns the audio
+/// replaced, and what to say about the files saved that can't be opened, so that the ones they were
+/// copied from still play. The sources in `left_out` were not saved.
+fn rebind_streams(s: &mut Session, saved: &Path, left_out: &[(usize, Source)], overviews: Option<&Overviews>) -> (Moved, Vec<String>) {
+    let (mut moved, mut stuck) = (Moved::new(), Vec::new());
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
-    for src in s.sources.clone() {
-        if linked(&src) {
+    for (i, src) in s.sources.clone().into_iter().enumerate() {
+        if linked(&src) || left_out.iter().any(|(k, _)| *k == i) {
             continue;
         }
-        let Some(st) = s.pool.get(src.id).and_then(|a| soundcraft_mix::streamed(a)) else { continue };
+        let Some(old) = s.pool.get(src.id).cloned() else { continue };
+        let Some(st) = soundcraft_mix::streamed(&old) else { continue };
         let Ok(abs) = stored_path(&src.path, saved) else { continue };
         // A save that left the media where it was keeps the take that was opened, even when
         // another program has replaced the file since; Save As plays the copy it wrote.
         if super::same_path(st.path(), &abs) {
             continue;
         }
-        if let Ok(audio) = decode_file(&mut files, &abs, rate, false, overviews) {
-            s.pool.insert(src.id, audio);
+        #[cfg(not(target_arch = "wasm32"))]
+        let before = super::stamp(&abs);
+        match decode_file(&mut files, &abs, rate, false, overviews) {
+            Ok(audio) => {
+                s.pool.insert(src.id, Arc::clone(&audio));
+                #[cfg(not(target_arch = "wasm32"))]
+                super::note_saved(&audio, abs, rate, before);
+                moved.push((old, audio));
+            }
+            Err(err) => stuck.push(format!(
+                "{}: saved, but the saved file can't be opened, so it still plays from {} until the session is opened again: {err}",
+                src.name,
+                st.path().display()
+            )),
         }
     }
+    (moved, stuck)
 }
 
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true).map(|(_, n, _)| n)
+    write_session(e.session(), path, true, &mut NewFiles::new(), None).map(|(_, n, _)| n)
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
-/// clean the session that stays open.
-pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
+/// clean the session that stays open. Returns how many audio files were written, and what could
+/// not be copied because its original can't be read any more: the copy links to it, as a save does.
+pub fn save_session_copy(e: &mut Engine, path: &str) -> Result<(usize, Vec<String>)> {
     save_session_copy_to(e, super::session_file(path))
 }
 
 /// Save to the same resolved name checked by the command, including an extensionless file that
 /// may disappear between the replace confirmation and the write.
-pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
+pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<(usize, Vec<String>)> {
     let bad = |message: &str| EngineError::BadParams("session.save_copy".into(), message.into());
     crate::file_access::check_write(&file).map_err(EngineError::Io)?;
     // Traversal under a missing folder may acquire a different meaning when the writer creates
@@ -199,13 +320,32 @@ pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
     {
         return Err(bad("choose a destination other than the open session"));
     }
-    write_session_at(e.session(), file, false).map(|(_, n, _)| n)
+    let mut given = NewFiles::new();
+    let mut left_out = LeftOut::default();
+    let saved = write_session_at(e.session(), file.clone(), false, &mut given, Some(&mut left_out));
+    // Beside the open session, whose own files can be gone from there, the copy can take their names.
+    write_again_where_taken(e, &file, &given);
+    if let Some(kept) = &mut e.saved_copy {
+        *kept = super::SavedCopy { file, given };
+    }
+    saved.map(|(_, n, _)| (n, left_out.why))
+}
+
+/// Tells `open` which files `exporter`, an engine made from its session, wrote for the copy it saved:
+/// the copy can have taken names of the open session's own audio (see [`save_session_copy`]).
+pub fn follow_saved_copy(open: &mut Engine, exporter: &mut Engine) {
+    if let Some(super::SavedCopy { file, given }) = exporter.saved_copy.take() {
+        write_again_where_taken(open, &file, &given);
+    }
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
 /// not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
+    if let Some(opened) = e.open_offered(path) {
+        return opened;
+    }
     open_session_linked(e, path, path, None)
 }
 
@@ -213,19 +353,33 @@ pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String
 /// `links` (crash recovery: the session written beside the autosave, its paths from the original).
 /// `origin` is the session file it is saved to, for the full paths [`followed_from`] takes from it.
 pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, origin: Option<&Path>) -> Result<Vec<String>> {
-    let text = read_session_text(path)?;
-    let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut missing = Vec::new();
-    let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
-    let mut reader = SourceReader::new(e, s.sample_rate.hz());
+    let mut reader = SourceReader::new(e, 0);
     // A recovered session is saved elsewhere, and its autosave folder goes away.
     if path == links {
         reader.overviews = Overviews::of_session(path, e);
     }
+    let loaded = load_session(reader, path, links, origin, &OpenProgress::default())?;
+    Ok(install_session(e, loaded))
+}
+
+/// Read the session at `path` and the audio it names with `reader`, changing nothing.
+pub(super) fn load_session(
+    mut reader: SourceReader,
+    path: &Path,
+    links: &Path,
+    origin: Option<&Path>,
+    progress: &OpenProgress,
+) -> Result<LoadedSession> {
+    let text = read_session_text(path)?;
+    let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
+    let mut missing = Vec::new();
+    let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
+    reader.rate = s.sample_rate.hz();
+    progress.begin(&s);
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
+        progress.check()?;
         let from = followed_from(&src.path, links, origin);
         match reader.read(src, from, samples.contains(&src.id)) {
             Ok(audio) => {
@@ -234,17 +388,25 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, ori
             }
             Err(err) => missing.push(err),
         }
+        progress.read(weight(src));
     }
+    progress.check()?;
     missing.extend(relink_videos_saved_to(&mut s, links, origin));
-    s.folder = Some(dir);
-    e.replace_session(s);
+    s.folder = Some(path.parent().map(Path::to_path_buf).unwrap_or_default());
+    Ok(LoadedSession { session: s, path: path.to_path_buf(), missing })
+}
+
+/// Make a session [`load_session`] read the open one. Returns the media that couldn't be loaded.
+pub(super) fn install_session(e: &mut Engine, loaded: LoadedSession) -> Vec<String> {
+    let LoadedSession { session, path, missing } = loaded;
+    e.replace_session(session);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
     // opens as if never saved, rather than saving to a name with replacement characters.
     e.path = path.to_str().map(str::to_owned);
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
-    Ok(missing)
+    missing
 }
 
 /// The session file to follow the stored path `stored` from: `links`, or `origin` for a full path that
@@ -306,7 +468,7 @@ pub(crate) struct SourceReader {
     rate: u32,
     files: DecodedFiles,
     /// Where the overviews of takes played from disk are kept; `None` builds them each time.
-    overviews: Option<Overviews>,
+    pub(super) overviews: Option<Overviews>,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
     /// This computer's Media Folders, also where `finder` leaves the search for later.
@@ -743,6 +905,170 @@ mod save_tests {
         assert_eq!(level(&reopen(&path)), 0.25, "opened again");
     }
 
+    /// The session's drive is away for a Save, which writes nothing. Once it is back, the clip's file is
+    /// there as before, and the next save works.
+    #[test]
+    fn a_save_works_again_once_the_sessions_drive_is_back() {
+        let dir = Scratch::new("drive-away");
+        let (drive, away) = (dir.0.join("Drive"), dir.0.join("Away"));
+        let path = drive.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path).unwrap();
+        e.execute("mix.volume", &json!({"track": e.session().tracks[0].id.0, "db": -3.0})).unwrap();
+        std::fs::rename(&drive, &away).unwrap();
+        // Nothing can be written where the drive was.
+        std::fs::write(&drive, "").unwrap();
+        assert!(save_session(&mut e, &path).is_err());
+        std::fs::remove_file(&drive).unwrap();
+        std::fs::rename(&away, &drive).unwrap();
+        let unsaved = |e: &Engine| e.session().sources.iter().any(|src| src.unsaved);
+        assert!(!unsaved(&e), "its file is back, and nothing took its name");
+        assert_eq!(save_session(&mut e, &path).unwrap(), 0, "no audio is written again");
+        assert!(e.undo());
+        assert!(!unsaved(&e), "nor after an Undo");
+    }
+
+    /// A save that fails after it wrote audio leaves the file there, under a name an Undo can bring back.
+    #[test]
+    fn undo_past_a_failed_save_into_a_moved_folder_keeps_each_clips_audio() {
+        // On a disk that ignores case, the second pair of names is one file too.
+        for (n, names) in [["Vox", "Vox"], ["vox", "Vox"]].into_iter().enumerate() {
+            undo_past_a_failed_save(&format!("moved-failed-{n}"), names);
+        }
+    }
+
+    fn undo_past_a_failed_save(folder: &str, names: [&str; 2]) {
+        let dir = Scratch::new(folder);
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let (first, second) = (add_clip(&mut e, names[0], 0.25), add_clip(&mut e, names[1], 0.5));
+        save_session(&mut e, &path).unwrap();
+        remove_clip(&mut e, first);
+        std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+        // A folder in the way of the session file: the second clip's audio is written, the session isn't.
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(save_session(&mut e, &path).is_err());
+        assert!(dir.0.join("Song/Audio Files/Vox.wav").is_file(), "the name the first clip's file had");
+        std::fs::remove_dir(&path).unwrap();
+        remove_clip(&mut e, second);
+        save_session(&mut e, &path).unwrap();
+        while e.undo() {}
+        save_session(&mut e, &path).unwrap();
+        assert_eq!(saved_levels(&path), [0.25, 0.5], "{names:?}");
+    }
+
+    /// Save Copy In next to the open session gives the copy's audio the names of files that are gone.
+    #[test]
+    fn a_copy_saved_where_the_moved_session_was_leaves_each_clip_its_audio() {
+        // Undo can come right after the copy, or after the session was saved again.
+        for (copied, saved_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let dir = Scratch::new(&format!("moved-copy-{copied}-{saved_first}"));
+            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let mut e = Engine::default();
+            let first = add_clip(&mut e, "Vox", 0.25);
+            add_clip(&mut e, "Vox", 0.5);
+            add_clip(&mut e, "Vox", 0.75);
+            save_session(&mut e, &path).unwrap();
+            remove_clip(&mut e, first);
+            save_session(&mut e, &path).unwrap();
+            std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+            let copy = dir.0.join("Song/Copy.scraft");
+            if !copied {
+                // A folder in the way of the session file: the audio is written, the copy isn't.
+                std::fs::create_dir_all(&copy).unwrap();
+            }
+            let copy = copy.to_string_lossy().into_owned();
+            assert_eq!(e.execute("session.save_copy", &json!({"path": copy, "replace": true})).is_ok(), copied);
+            if saved_first {
+                save_session(&mut e, &path).unwrap();
+                assert_eq!(saved_levels(&path), [0.5, 0.75], "copied: {copied}");
+            }
+            if copied {
+                assert_eq!(saved_levels(&copy), [0.5, 0.75], "the copy keeps its own files");
+            }
+            while e.undo() {}
+            save_session(&mut e, &path).unwrap();
+            assert_eq!(saved_levels(&path), [0.25, 0.5, 0.75], "after Undo, copied: {copied}, saved first: {saved_first}");
+        }
+    }
+
+    /// A clip `name` of one level on a track of its own: the ids of the track and of the audio.
+    fn add_clip(e: &mut Engine, name: &str, level: f32) -> (u64, u64) {
+        let s = e.session_mut();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+        let src = add_source(s, name, audio, None, FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(s, t, Clip::audio(id, name, src, 0, 0, 4_800));
+        (t.0, src.0)
+    }
+
+    fn remove_clip(e: &mut Engine, (track, source): (u64, u64)) {
+        e.execute("track.delete", &json!({"tracks": [track]})).unwrap();
+        e.execute("clip.clear", &json!({"sources": [source], "with_clips": true})).unwrap();
+    }
+
+    /// The level of each clip of the session saved at `path`.
+    fn saved_levels(path: &str) -> Vec<f32> {
+        let s = reopen(path);
+        let clips = s.session().tracks.iter().flat_map(|t| t.clips());
+        clips.map(|c| s.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0]).collect()
+    }
+
+    /// An import whose original is gone is saved as a link to it: the save made no file for that one.
+    #[test]
+    fn a_save_does_not_count_a_linked_import_as_a_file_it_made() {
+        let dir = Scratch::new("linked-not-made");
+        let _threshold = StreamThreshold::set(1_000);
+        let mut e = Engine::default();
+        for name in ["gone", "here"] {
+            let wav = dir.0.join(format!("{name}.wav"));
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 60_000]] };
+            std::fs::write(&wav, craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+            e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+        }
+        std::fs::write(dir.0.join("gone.wav"), b"gone").unwrap();
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
+        write_session(e.session(), &path, false, &mut given, Some(&mut left_out)).unwrap();
+        assert_eq!(left_out.links.len(), 1);
+        assert_eq!(given.keys().collect::<Vec<_>>(), ["Audio Files/here.wav"]);
+        assert!(given.values().all(|new| new.whole));
+    }
+
+    /// The folder is moved away after the first of two same-named imports is written: the name it had is free in the
+    /// folder made again, and the second import must not be given it.
+    #[test]
+    fn two_long_imports_of_one_name_keep_their_own_files_when_the_folder_is_moved_mid_save() {
+        let dir = Scratch::new("moved-mid-save");
+        let _threshold = StreamThreshold::set(1_000);
+        let mut e = Engine::default();
+        for (folder, level) in [("a", 0.25), ("b", 0.5)] {
+            std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+            let wav = dir.0.join(folder).join("long.wav");
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 60_000]] };
+            std::fs::write(&wav, craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+            e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+        }
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let audio_files = dir.0.join("Song/Audio Files");
+        let away = dir.0.join("Song/Away");
+        let _moved = crate::io::AfterAudio::set({
+            let (from, to) = (audio_files.clone(), away.clone());
+            move || {
+                if !to.exists() {
+                    std::fs::rename(&from, &to).unwrap();
+                }
+            }
+        });
+        let (mut given, mut left_out) = (NewFiles::new(), LeftOut::default());
+        let (saved, ..) = write_session(e.session(), &path, false, &mut given, Some(&mut left_out)).unwrap();
+        let paths: Vec<_> = saved.sources.iter().map(|src| src.path.clone()).collect();
+        assert_eq!(paths.len(), 2);
+        assert_ne!(paths[0], paths[1], "each import has a file of its own");
+        assert!(audio_files.join(paths[1].trim_start_matches("Audio Files/")).is_file());
+    }
+
     /// Two takes in the undo history name one file, and the saved session has neither of them.
     #[test]
     fn two_takes_that_name_one_file_keep_their_own_audio() {
@@ -776,6 +1102,196 @@ mod save_tests {
             assert_eq!(level(&e), 0.25, "before saving ({tag})");
             assert_eq!(level(&reopen(&path)), 0.25, "opened again ({tag})");
         }
+    }
+
+    /// Three clips named "Vox" saved in `Song`, the first one deleted and the folder then moved away: the
+    /// next save gives the names of the last two one down.
+    fn moved_away(dir: &Scratch, names: [&str; 3]) -> (Engine, String) {
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let mut ids = Vec::new();
+        for (name, level) in names.into_iter().zip([0.25, 0.5, 0.75]) {
+            let s = e.session_mut();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+            let src = add_source(s, name, audio, None, FileFormat::Wav);
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, name, src, 0, 0, 4_800));
+            ids.push((t.0, src.0));
+        }
+        save_session(&mut e, &path).unwrap();
+        e.execute("track.delete", &json!({"tracks": [ids[0].0]})).unwrap();
+        e.execute("clip.clear", &json!({"sources": [ids[0].1], "with_clips": true})).unwrap();
+        save_session(&mut e, &path).unwrap();
+        std::fs::rename(dir.0.join("Song"), dir.0.join("Moved")).unwrap();
+        (e, path)
+    }
+
+    fn levels_at(path: &str) -> Vec<f32> {
+        let s = reopen(path);
+        let clips = s.session().tracks.iter().flat_map(|t| t.clips());
+        clips.map(|c| s.session().pool.get(c.source().unwrap()).unwrap().buffer.channels[0][0]).collect()
+    }
+
+    /// A command that fails puts the document back, and the marks of the failed save have to outlast that.
+    #[test]
+    fn the_save_command_repeated_after_it_failed_keeps_each_clips_audio() {
+        for command in ["session.save", "session.save_as"] {
+            let dir = Scratch::new(&format!("failed-{command}"));
+            let (mut e, path) = moved_away(&dir, ["Vox"; 3]);
+            let params = json!({"path": path, "overwrite": true});
+            // A folder in the way of the session file: the audio is written, the session isn't.
+            std::fs::create_dir_all(&path).unwrap();
+            assert!(e.execute(command, &params).is_err());
+            std::fs::remove_dir(&path).unwrap();
+            e.execute(command, &params).unwrap();
+            assert_eq!(levels_at(&path), [0.5, 0.75], "{command}");
+            while e.undo() {}
+            e.execute(command, &params).unwrap();
+            assert_eq!(levels_at(&path), [0.25, 0.5, 0.75], "{command} after Undo");
+        }
+    }
+
+    /// The disk goes away in the middle of a file, which stays there under another clip's name.
+    #[test]
+    fn a_file_left_by_a_disk_that_went_away_is_not_taken_for_a_clips_audio() {
+        for streamed in [false, true] {
+            let dir = Scratch::new(&format!("disk-goes-{streamed}"));
+            let (mut e, path) = moved_away(&dir, ["Vox"; 3]);
+            if streamed {
+                // The clip written first plays from disk.
+                let _threshold = StreamThreshold::set(1);
+                let audio = stream_file(&dir.0.join("Moved/Audio Files/Vox_01.wav"), 48_000, None).unwrap().unwrap();
+                let id = e.session().sources[0].id;
+                e.session_mut().pool.insert(id, audio);
+            }
+            let gone = crate::io::DiskGoes::after(0);
+            assert!(e.execute("session.save", &json!({})).is_err());
+            drop(gone);
+            assert!(dir.0.join("Song/Audio Files/Vox.wav").is_file(), "the file that was left");
+            while e.undo() {}
+            save_session(&mut e, &path).unwrap();
+            assert_eq!(levels_at(&path), [0.25, 0.5, 0.75], "streamed: {streamed}");
+        }
+    }
+
+    /// The disk goes away while a clip's missing file is written again, under the name it had.
+    #[test]
+    fn an_unfinished_file_is_not_taken_for_the_audio_it_was_written_for() {
+        for streamed in [false, true] {
+            let dir = Scratch::new(&format!("disk-goes-own-{streamed}"));
+            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let mut e = with_take(0.5);
+            save_session(&mut e, &path).unwrap();
+            let id = e.session().sources[0].id;
+            let file = dir.0.join("Song").join(&e.session().sources[0].path);
+            let kept = dir.0.join("kept.wav");
+            std::fs::rename(&file, &kept).unwrap();
+            if streamed {
+                let _threshold = StreamThreshold::set(1);
+                e.session_mut().pool.insert(id, stream_file(&kept, 48_000, None).unwrap().unwrap());
+            }
+            let gone = crate::io::DiskGoes::after(0);
+            assert!(e.execute("session.save", &json!({})).is_err());
+            drop(gone);
+            assert!(e.is_dirty(), "the take is still to be written");
+            let left = std::fs::File::options().write(true).open(&file).unwrap();
+            left.set_len(left.metadata().unwrap().len() / 2).unwrap();
+            e.execute("session.save", &json!({})).unwrap();
+            assert!(!e.is_dirty(), "a save settles it");
+            let s = reopen(&path);
+            let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+            assert_eq!(frames(&s), frames(&e), "streamed: {streamed}");
+        }
+    }
+
+    /// The disk is full while a clip's missing file is written again, and the part written is removed: only
+    /// memory has the audio, also when the clip has another name than its file.
+    #[test]
+    fn a_song_whose_audio_found_no_room_counts_as_changed() {
+        for (streamed, renamed) in [(false, false), (true, false), (false, true)] {
+            let dir = Scratch::new(&format!("disk-full-{streamed}-{renamed}"));
+            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let mut e = with_take(0.5);
+            save_session(&mut e, &path).unwrap();
+            if renamed {
+                e.session_mut().sources[0].name = "Lead".into();
+                save_session(&mut e, &path).unwrap();
+            }
+            let id = e.session().sources[0].id;
+            let file = dir.0.join("Song").join(&e.session().sources[0].path);
+            let kept = dir.0.join("kept.wav");
+            std::fs::rename(&file, &kept).unwrap();
+            if streamed {
+                let _threshold = StreamThreshold::set(1);
+                e.session_mut().pool.insert(id, stream_file(&kept, 48_000, None).unwrap().unwrap());
+            }
+            e.mark_clean();
+            let full = crate::io::DiskGoes::full();
+            assert!(e.execute("session.save", &json!({})).is_err());
+            drop(full);
+            assert!(!file.exists() && e.is_dirty(), "streamed: {streamed}, renamed: {renamed}");
+            e.execute("session.save", &json!({})).unwrap();
+            assert!(!e.is_dirty(), "a save settles it");
+            let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+            assert_eq!(frames(&reopen(&path)), frames(&e));
+        }
+    }
+
+    /// The same for a song saved by its bare file name, which goes into the working folder. The test runs again in a
+    /// process of its own for that, as the working folder is the whole process's.
+    #[test]
+    fn a_song_saved_by_a_bare_name_counts_as_changed_when_its_audio_found_no_room() {
+        const CHILD: &str = "SOUNDCRAFT_TEST_BARE_NAME";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = Scratch::new("bare-name");
+            let test = "io::session::save_tests::a_song_saved_by_a_bare_name_counts_as_changed_when_its_audio_found_no_room";
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe).args([test, "--exact"]).env(CHILD, "1").current_dir(&dir.0).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let mut e = with_take(0.5);
+        e.execute("session.save_as", &json!({"path": "Song.scraft"})).unwrap();
+        std::fs::remove_file(&e.session().sources[0].path).unwrap();
+        let full = crate::io::DiskGoes::full();
+        assert!(e.execute("session.save", &json!({})).is_err());
+        drop(full);
+        assert!(e.is_dirty(), "only memory has the audio");
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(!e.is_dirty(), "a save settles it");
+        reopen("Song.scraft");
+    }
+
+    /// With the disk away, nothing tells that `vox.wav` and `Vox.wav` are one file on it.
+    #[test]
+    fn names_that_differ_in_case_count_as_one_file_after_a_failed_save() {
+        let dir = Scratch::new("case-away");
+        let (mut e, path) = moved_away(&dir, ["vox", "Vox", "Lead"]);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(save_session(&mut e, &path).is_err());
+        while e.undo() {}
+        let unsaved: Vec<_> = e.session().sources.iter().map(|src| src.unsaved).collect();
+        assert_eq!(unsaved, [true, false, false], "the audio of vox.wav is written again, the others have their files");
+    }
+
+    /// Where a link in the session's folder leads isn't looked up where automation may not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_looks_up_no_link_the_read_root_hides() {
+        let dir = Scratch::new("hidden-link");
+        let (mut e, path) = moved_away(&dir, ["Old", "Vox", "Lead"]);
+        std::fs::create_dir_all(&path).unwrap();
+        let media = dir.0.join("Song/Audio Files");
+        std::fs::create_dir_all(&media).unwrap();
+        std::os::unix::fs::symlink(media.join("Vox.wav"), media.join("Old.wav")).unwrap();
+        let other = dir.0.join("Other");
+        std::fs::create_dir_all(&other).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&other], &[&dir.0]).unwrap();
+        assert!(crate::file_access::confine(roots.as_ref(), || save_session(&mut e, &path)).is_err());
+        while e.undo() {}
+        assert!(!e.session().sources[0].unsaved, "where Old.wav leads isn't told");
     }
 
     fn long_takes(dir: &Scratch, tracks: usize, frames: usize) -> String {
@@ -824,7 +1340,7 @@ mod save_tests {
         let health = disk.execute("session.audio_health", &json!({})).unwrap();
         assert_eq!(health["healthy"], true, "{health}");
         let copy = dir.0.join("Copy/Long.scraft").to_string_lossy().into_owned();
-        save_session_copy(&disk, &copy).unwrap();
+        save_session_copy(&mut disk, &copy).unwrap();
         drop(_threshold);
         let copied = reopen(&copy);
         assert_eq!(soundcraft_mix::render_range(copied.session(), range, 1_024), soundcraft_mix::render_range(decoded.session(), range, 1_024));
@@ -1138,6 +1654,41 @@ mod save_tests {
         let err = bounce.run().unwrap_err().to_string();
         assert!(err.contains("could not be read"), "{err}");
     }
+    /// The stem of a muted track is left out when its send plays nothing, but not when its audio can't be read.
+    #[test]
+    fn stems_fail_when_the_audio_of_a_muted_tracks_send_cannot_be_read() {
+        let dir = Scratch::new("stream-stems");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let end = frames as i64 - 5_000;
+        let r = Range::new(end - 1_024, end);
+        // Opened anew each time, so nothing of the take is in memory yet.
+        let open = || {
+            let mut e = reopen(&path);
+            let s = e.session_mut();
+            let verb = soundcraft_model::Route::Bus(s.add_bus("Verb", ChannelFormat::Stereo));
+            let ret = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+            s.track_mut(ret).unwrap().mixer.input = verb.clone();
+            let mut send = soundcraft_model::SendSlot::new(verb);
+            (send.pre_fader, send.level_db) = (true, 0.0);
+            let take = s.tracks.iter_mut().find(|t| !t.clips().is_empty()).unwrap();
+            take.mixer.mute = true;
+            take.mixer.sends[0] = Some(send);
+            e
+        };
+        let stems = |e: &Engine, name: &str| {
+            let out = dir.0.join(name);
+            std::fs::create_dir_all(&out).unwrap();
+            crate::io::bounce_stems(e, &out.to_string_lossy(), r, &craft_audio::EncodeOptions::default())
+        };
+        assert_eq!(stems(&open(), "whole").unwrap().len(), 1, "the send is heard");
+        let e = open();
+        let file = dir.0.join("Long").join(&e.session().sources[0].path);
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 16).unwrap();
+        let err = stems(&e, "cut").unwrap_err().to_string();
+        assert!(err.contains("could not be read"), "{err}");
+    }
     #[test]
     fn a_failed_bounce_stays_failed_when_stepped_again() {
         let dir = Scratch::new("stream-bounce-retry");
@@ -1205,7 +1756,7 @@ mod save_tests {
         let mut e = reopen(&path);
         let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
         save_session(&mut e, &moved).unwrap();
-        let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+        let st = &takes(&e)[0];
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
@@ -2366,7 +2917,7 @@ fn save_session_copy_writes_the_exact_checked_extensionless_path() {
     assert_eq!(resolved, extensionless);
     std::fs::remove_file(&extensionless).unwrap();
     assert_eq!(super::session_file(extensionless.to_str().unwrap()), open);
-    save_session_copy_to(&e, resolved).unwrap();
+    save_session_copy_to(&mut e, resolved).unwrap();
     assert!(extensionless.is_file());
     assert_eq!(std::fs::read(&open).unwrap(), before);
     std::fs::remove_dir_all(&dir).unwrap();

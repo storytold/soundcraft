@@ -14,7 +14,7 @@ use craft_media::mxf::{self, SoundFormat, TrackKind};
 use craft_media_catalog::{Availability, Candidate, Catalog, Identity, MediaInfo, MediaKind, ScanMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use soundcraft_model::{FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
+use soundcraft_model::{ChannelFormat, FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
 
 use super::import::{MAX_IMPORT_SAMPLES, at_rate};
 use crate::{Engine, EngineError, Result, file_access};
@@ -284,13 +284,14 @@ impl Finder {
     /// allocating a decoded buffer or building a streamed waveform overview.
     pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate), Some(src.frames))?;
+        let how = How { aaf_frames: Some(src.frames), ..How::default() };
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate), how)?;
         check_source(src, path, rate, loaded)
     }
 
     pub(crate) fn load_candidate(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, want: Want<'_>) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), want, None)?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), want, How::default())?;
         check_source(src, path, want.rate, loaded)
     }
 
@@ -485,8 +486,9 @@ fn paths<'a>(found: impl IntoIterator<Item = &'a Candidate>) -> String {
 pub(crate) struct Loaded {
     pub audio: Arc<SourceAudio>,
     pub digest: [u8; 32],
-    /// The file's format and its time stamp at the session's rate.
-    pub metadata: (FileFormat, u64),
+    /// The file's format, its time stamp at the session's rate, and the format of a new track made
+    /// for it.
+    pub metadata: (FileFormat, u64, ChannelFormat),
 }
 
 /// AAF preflight, in f32 samples. Short mono recordings are decoded in full.
@@ -531,7 +533,28 @@ impl Want<'_> {
 /// even when there is no embedded identity to check or look up in the catalog.
 pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, want: Want<'_>) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    load_open(super::open_regular(path)?, path, identity, expected, want, None)
+    load_open(super::open_regular(path)?, path, identity, expected, want, How::default())
+}
+
+/// [`load`] for a file being imported, giving up (with an error) as soon as `stop` says to: a long
+/// file is read twice, for its digest and for its waveform.
+pub(crate) fn load_until(path: &Path, rate: u32, stop: &dyn Fn() -> bool) -> Result<Loaded> {
+    file_access::check_read(path).map_err(error)?;
+    load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate), How { stop, ..How::default() })
+}
+
+/// How [`load_open`] reads a file, beside what is wanted of it.
+struct How<'a> {
+    /// The length an AAF gives for it.
+    aaf_frames: Option<u64>,
+    /// Asked between blocks: whether to give up.
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Default for How<'_> {
+    fn default() -> Self {
+        How { aaf_frames: None, stop: &|| false }
+    }
 }
 
 fn load_open(
@@ -540,12 +563,12 @@ fn load_open(
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
     Want { rate, whole, overviews }: Want<'_>,
-    aaf_frames: Option<u64>,
+    How { aaf_frames, stop }: How<'_>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
     let store = overviews.and_then(|o| Some((file.try_clone().ok()?, o.file_of(path))));
     let keep = store.as_ref().map(|(audio, store)| soundcraft_mix::Keep { audio, store });
-    let (verified, digest) = verified::Verified::new(file).map_err(|e| fail(&e))?;
+    let (verified, digest) = verified::Verified::new(file, stop).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
         return Err(fail(&"its audio changed since the session was saved"));
     }
@@ -583,13 +606,14 @@ fn load_open(
                     keep,
                 )
                 .map_err(|e| fail(&e))?;
-                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0) });
+                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0, ChannelFormat::Mono) });
             }
             if frames == 0 || frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > MAX_IMPORT_SAMPLES {
                 return Err(fail(&"file is empty or too large to load"));
             }
             let channels = file.read_pcm(&bytes, 0, 0, frames).map_err(|e| fail(&e))?;
-            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0))
+            let format = super::import::new_track_format(channels.len());
+            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0, format))
         }
         Some(MediaIdentity::BroadcastWave(_)) | None => {
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
@@ -610,7 +634,7 @@ fn load_open(
                 && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm
             {
-                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, keep)
+                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, soundcraft_mix::Scan { stop, keep })
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
                 return Ok(Loaded { audio, digest, metadata });

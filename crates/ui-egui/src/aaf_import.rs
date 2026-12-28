@@ -161,18 +161,18 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 state.report = Some(v);
                 state.open = false;
                 let offline = offline(state.report.as_ref()).len();
-                app.ui.status = if offline > 0 {
+                app.ui.say(if offline > 0 {
                     crate::localized_format!("AAF imported, with {n} recording(s) offline.", n = offline)
                 } else {
                     "AAF imported as new editable tracks. Save the session to collect copied media.".into()
-                };
+                });
             }
             Err(e) => state.error = Some(e),
         }
     }
     if state.open {
         let mut open = true;
-        egui::Window::new("Import Session Data — AAF").id(egui::Id::unique("import_aaf")).open(&mut open).default_size([1080.0,690.0]).min_size([850.0,560.0]).show(ctx,|ui| {
+        let shown = egui::Window::new("Import Session Data — AAF").id(egui::Id::unique("import_aaf")).open(&mut open).default_size([1080.0,690.0]).min_size([850.0,560.0]).show(ctx,|ui| {
             ui.horizontal(|ui| {
                 let label=ui.label("AAF file");
                 let before=state.path.clone();
@@ -237,8 +237,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui.group(|ui| {
                         ui.label(RichText::new("Timecode Mapping").strong());
-                        ui.radio_value(&mut state.absolute,true,"Maintain absolute timecode");
-                        ui.radio_value(&mut state.absolute,false,"Relative to session start");
+                        crate::widgets::radio_value(ui, &mut state.absolute,true,"Maintain absolute timecode");
+                        crate::widgets::radio_value(ui, &mut state.absolute,false,"Relative to session start");
                         ui.horizontal(|ui|{let label=ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
                         ui.small(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label()));
                         ui.small("An empty destination adopts the source rate and timecode. No sample-rate conversion.");
@@ -299,15 +299,18 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 if state.pending {ui.spinner();ui.label("Preparing media and new tracks…");}
             });
         });
+        crate::panels::escape_window(ctx, &shown, &mut open);
         if !open {
             state.open = false;
         }
     }
     if let Some(report) = &state.report {
         let mut open = true;
-        egui::Window::new("AAF Import Report").id(egui::Id::unique("aaf_import_report")).open(&mut open).default_size([640.0, 400.0]).show(
-            ctx,
-            |ui| {
+        let shown = egui::Window::new("AAF Import Report")
+            .id(egui::Id::unique("aaf_import_report"))
+            .open(&mut open)
+            .default_size([640.0, 400.0])
+            .show(ctx, |ui| {
                 ui.heading("Session data imported");
                 ui.label(crate::localized_format!(
                     "{tracks} new tracks • {sources} audio sources",
@@ -336,8 +339,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     }
                 });
-            },
-        );
+            });
+        crate::panels::escape_window(ctx, &shown, &mut open);
         if !open {
             state.report = None;
         }

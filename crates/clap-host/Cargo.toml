@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+craft-atomic.workspace = true
 soundcraft-dsp.workspace = true
 serde.workspace = true
 thiserror.workspace = true

@@ -5,8 +5,9 @@ MIDI clips.
 
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
 See [MIDI input verification](#midi-input-verification) for which paths were tested.
-There is no MIDI input on FreeBSD or in the web version. MIDI output, MIDI clock, and loop
-or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
+There is no MIDI input on FreeBSD or in the web version. To play external synths from MIDI
+and instrument tracks, see [midi-output.md](midi-output.md). MIDI Thru to external gear, MIDI
+clock, and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
 
 ## 1. Switch a device on
 
@@ -18,6 +19,8 @@ To see the devices, or to switch one off, open **Setup › Playback Engine…** 
 window.
 
 - Each device has a checkbox with its name. Untick it and SoundCraft stops listening to that device.
+  On Linux the ports SoundCraft itself makes to send MIDI out are not listed: listening to them
+  would bring back everything SoundCraft sends.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
   through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*.
@@ -82,7 +85,13 @@ stopped before its end (Stop, or Record pressed again) replaces only up to the s
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
-One **Undo** removes the take.
+One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
+on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
+A finished part of a long take that the session uses (linked into it while the take went on)
+stays on disk, as after Stop, and a file that can't be deleted is named on the status bar. With
+**Options › Destructive Record** on, the key is refused: recording goes on, the status bar says
+why, and the take is kept when you stop. While only playing the key is Stop, and while stopped it
+does nothing.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
@@ -93,10 +102,19 @@ still starting or the audio input is still being opened; in loop recording, a ke
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
-WASAPI stays where it was rendered, as before. What the instrument plays live is not delayed by
-this. An audio callback that runs late takes what arrived meanwhile as that much older, so it can
-place it up to its lateness early, but never before what was played ahead of it: the take keeps the
-order things were played in.
+WASAPI stays where it was rendered, as before. The same goes for a host that can't be identified
+(the output device does not say which audio system it belongs to). What the instrument plays live
+is not delayed by this. An audio callback that runs late takes what arrived meanwhile as that much
+older, so it can place it up to its lateness early, but never before what was played ahead of it:
+the take keeps the order things were played in.
+
+While the pass records, each of those tracks shows a record clip that grows with the playhead,
+with the notes played so far drawn in it as the take will hold them; a key still held reaches the
+playhead. In Loop Record, or when recording starts while a loop plays, the clip runs from where
+recording started (or from the start of the loop after a pre-roll) to the playhead in the first
+round and covers the whole loop once it has gone round, with the notes of every round. With Input
+Quantize on, the notes show where they were played and go to the grid when the pass ends. In Blocks view the clip is drawn without its notes, as other
+clips are there; another track view shows them. Nothing is in the session until the pass stops.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
@@ -116,10 +134,14 @@ next one starts. Notes of one pitch that sounded together may still share a line
 Operations › Restore Performance…** puts the notes of the take back as they were played; do that
 before you trim or split the clip or record over part of it. As with any clip that keeps its
 performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again. Input Quantize has no window yet
-([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
-`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
-with the session, and a change during recording applies to the next pass.
+doesn't join its pieces again.
+
+Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
+settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
+Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+anywhere. Scripts and agents use
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
+are saved with the session, and a change during recording applies to the next pass.
 
 ## If something is lost
 
@@ -130,7 +152,15 @@ late, by up to about a tenth of a second, as long as no more than about 1,000 me
 during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
 rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
 and then ends every note that device is holding, so nothing is left sounding. Press the keys again
-to go on. The same happens when a device is unplugged with keys down.
+to go on. The same happens when a device is unplugged with keys down. When a device in use is
+unplugged, the status line names it and says the notes held on it were released; when it is plugged
+in again, the status line says so. Switching a device off in Setup › Playback Engine says nothing.
+The exception is a problem with an audio device (a recording that stopped, a device to reconnect,
+an input that didn't open): while the status line still shows it, that line stays and the MIDI news
+goes only to the log, whichever device the news is about. This keeps what to do about the audio on
+screen, for example when an audio interface with MIDI ports is unplugged. The hold ends when
+anything else is said, and with Play, Record, Apply or Reconnect audio device. A disk problem
+doesn't hold the line.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine

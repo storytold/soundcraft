@@ -73,24 +73,43 @@ fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
     std::iter::once(base.clone()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| !taken(name)).unwrap_or(base)
 }
 
-/// `track.route_to_track {track?, destination, slot?, level_db?}`: the destination's input bus
+/// `track.route_to_track {track?, tracks?, destination, slot?, level_db?}`: the destination's input bus
 /// takes the track's output (no `slot`) or the send in `slot`. A send already in `slot` keeps its
 /// level, pan, mute and pre/post; a new one starts at `level_db`. A destination on no input gets a
 /// new bus named after it (changed when that name is taken or routing reads it as something else,
-/// such as `Main` or `In 1`), in its own width. One undo step.
+/// such as `Main` or `In 1`), in its own width. `tracks` routes each of them, or none when one can't go
+/// there. One undo step.
 pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.route_to_track";
-    let source = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
+    let mut sources = tracks_required(e, id, p)?;
+    if !p.get("tracks").is_some_and(Value::is_array) {
+        sources.truncate(1);
+    }
     let destination = track_param(e, id, p, "destination")?.ok_or_else(|| bad(id, "`destination` required"))?;
     let slot = optional_slot(p, id, SEND_SLOTS)?;
     let s = e.session();
-    if let Some(why) = route_to_track_refusal(s, source, destination) {
-        let name = s.track(destination).map_or_else(String::new, |t| t.name.clone());
-        return Err(bad(id, format!("cannot route to `{name}`: {why}")));
+    for &source in &sources {
+        if let Some(why) = route_to_track_refusal(s, source, destination) {
+            let name = s.track(destination).map_or_else(String::new, |t| t.name.clone());
+            return Err(bad(id, format!("cannot route to `{name}`: {why}")));
+        }
+        if slot.is_none() && s.track(source).is_some_and(|t| matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
+            return Err(bad(id, "this track has no output to route"));
+        }
     }
-    if slot.is_none() && s.track(source).is_some_and(|t| matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
-        return Err(bad(id, "this track has no output to route"));
+    let mut result = None;
+    for source in sources {
+        let routed = route_one(e, p, source, destination, slot)?;
+        // The first track may make the bus the others then find.
+        result.get_or_insert(routed);
     }
+    result.ok_or_else(|| bad(id, "no track"))
+}
+
+/// Routes `source`, which [`route_to_track_refusal`] lets through, to `destination`.
+fn route_one(e: &mut Engine, p: &Value, source: TrackId, destination: TrackId, slot: Option<usize>) -> Result<Value> {
+    let id = "track.route_to_track";
+    let s = e.session();
     // Already routed there: change nothing, so it is no edit (no undo step, no lost redo, no unsaved mark).
     if let Some(Route::Bus(bus)) = s.track(destination).map(|t| &t.mixer.input)
         && let Some(found) = s.bus(*bus)
@@ -375,6 +394,32 @@ mod tests {
         assert!(e.execute("track.route_to_track", &json!({"track": keys.0, "destination": verb.0, "slot": 12})).is_err());
         assert_eq!(serde_json::to_value(&e.session().tracks).unwrap(), snapshot);
         assert_eq!(e.session().busses.len(), busses);
+    }
+
+    /// Every track in `tracks` goes there as one undo step, through one new bus; one that can't stops them all.
+    #[test]
+    fn several_tracks_go_to_one_track_in_one_step() {
+        let mut e = engine();
+        let (gtr, keys, verb) = (id(&e, "Gtr"), id(&e, "Keys"), id(&e, "Verb"));
+        e.execute("track.input", &json!({"track": verb.0, "input": "none"})).unwrap();
+        let output = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.output.clone();
+        let (before, steps) = ((output(&e, gtr), output(&e, keys)), e.undo_history().len());
+        assert!(e.execute("track.route_to_track", &json!({"tracks": [gtr.0, verb.0], "destination": verb.0})).is_err());
+        assert_eq!(output(&e, gtr), before.0, "a refused track leaves the others alone");
+        let r = e.execute("track.route_to_track", &json!({"tracks": [gtr.0, keys.0], "destination": verb.0})).unwrap();
+        assert_eq!(r["created"], true);
+        assert!(matches!(output(&e, gtr), Route::Bus(_)));
+        assert_eq!((output(&e, gtr), e.session().track(verb).unwrap().mixer.input.clone()), (output(&e, keys), output(&e, keys)));
+        assert_eq!(e.undo_history().len(), steps + 1);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((output(&e, gtr), output(&e, keys)), before);
+        // Without a list only one selected track goes.
+        e.session_mut().edit.selected_tracks = vec![gtr, keys];
+        for p in [json!({"destination": verb.0}), json!({"tracks": null, "destination": verb.0})] {
+            e.execute("track.route_to_track", &p).unwrap();
+            assert_eq!(output(&e, keys), before.1, "{p}");
+            e.execute("edit.undo", &json!({})).unwrap();
+        }
     }
 
     fn routed(e: &mut Engine, source: TrackId, destination: TrackId) -> [bool; 2] {
