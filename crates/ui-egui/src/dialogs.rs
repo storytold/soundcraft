@@ -1080,13 +1080,24 @@ fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
 }
 
 /// The path prompt's form; the command to run once it is confirmed.
-fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
+fn path_prompt_form(
+    app: &mut SoundApp,
+    ui: &mut egui::Ui,
+    cmd: &str,
+    path: &mut String,
+    key: &str,
+    enter: bool,
+    first_frame: bool,
+) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
     let field = ui.add(crate::controls::Input::new(path).desired_width(420.0));
+    // Craft can route Enter to the field before the dialog sees it. Ignore the key that opened the prompt.
+    let enter =
+        enter || !first_frame && field.has_focus() && crate::widgets::fresh_press(ui.ctx(), |key, mods| key == egui::Key::Enter && mods.is_none());
     // The path takes the focus as the dialog opens: Enter in it follows the dialog's Enter rule (it never replaces
     // another session), where a focused Replace button would take Enter as a click.
     if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
-        field.request_focus();
+        crate::controls::take_input_focus(&field);
     }
     crate::widgets::named_text_field(field, label);
     let mut params = json!({});
@@ -1611,7 +1622,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                     // Enter never replaces a file by itself, so the focus doesn't start on Replace.
                     let (ok, focus) = if replace { ("Replace", DialogFocus::Cancel) } else { ("Bounce", DialogFocus::Ok) };
-                    if buttons_with_focus(ui, ok, enter && !replace, true, focus) {
+                    if buttons_with_focus(ui, ok, enter && !replace, true, focus, ConfirmKeys::Fresh) {
                         let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
                         if *sample_rate != app.engine.session().sample_rate.hz() {
                             params["sample_rate"] = json!(sample_rate);
@@ -1719,7 +1730,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                 }
                 Dialog::PathPrompt { cmd, path, key, .. } => {
-                    if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
+                    if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter, first_frame) {
                         action = Some(c);
                     }
                 }
@@ -1799,7 +1810,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                     let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
-                    if buttons_enabled(ui, "OK", enter && !preset_name_focused(ctx), any) {
+                    if buttons_with_focus(ui, "OK", enter && !preset_name_focused(ctx), any, DialogFocus::Ok, ConfirmKeys::Group) {
                         let duplicate_of = app.dialogs.duplicate_of;
                         let mut params = group_params(id.is_none() && duplicate_of.is_none(), name, *edit, *mix, members, attributes, attributes_were);
                         let cmd = group_dialog_command(*id, duplicate_of, &mut params);
@@ -1844,7 +1855,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         };
                         ui.caption(crate::localized_format!("{question} Your changes will be lost.", question = question));
                         // Enter doesn't press a button that throws work away, and the focus starts on Cancel.
-                        if buttons_with_focus(ui, ok, false, true, DialogFocus::Cancel) {
+                        if buttons_with_focus(ui, ok, false, true, DialogFocus::Cancel, ConfirmKeys::Fresh) {
                             action = Some(discard());
                         }
                     } else {
@@ -2407,7 +2418,7 @@ pub(crate) fn modal(ctx: &egui::Context, window: &egui::Response, role: egui::ac
 
 /// `buttons`, but a greyed-out OK when the dialog's values can't be submitted yet. Cancel always works.
 pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool) -> bool {
-    buttons_with_focus(ui, ok, enter, ready, DialogFocus::Ok)
+    buttons_with_focus(ui, ok, enter, ready, DialogFocus::Ok, ConfirmKeys::Fresh)
 }
 
 /// Makes the window of dialog `d` modal (see `modal`), if `d` keeps the focus.
@@ -2428,10 +2439,10 @@ enum DialogFocus {
 
 /// `buttons_enabled` with the focus on `focus` while nothing in the dialog has it, so a screen reader announces the
 /// dialog and Enter still presses OK, as it did with no focus. While OK is greyed out, Cancel takes the focus.
-fn buttons_with_focus(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: DialogFocus) -> bool {
+fn buttons_with_focus(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: DialogFocus, keys: ConfirmKeys) -> bool {
     let focus = if ready { focus } else { DialogFocus::Cancel };
     let unfocused = !focus_is_in_dialog(ui.ctx(), ui.layer_id());
-    button_row(ui, ok, enter, ready, unfocused.then_some(focus), ConfirmKeys::Fresh)
+    button_row(ui, ok, enter, ready, unfocused.then_some(focus), keys)
 }
 
 /// `buttons` for a question that puts the keyboard focus on OK as it opens (`focus`, its first frame): OK takes
@@ -2446,6 +2457,8 @@ fn buttons_focused(ui: &mut egui::Ui, ok: &str, enter: bool, focus: bool) -> boo
 #[derive(Clone, Copy, PartialEq)]
 enum ConfirmKeys {
     Fresh,
+    /// Group alone accepts a held Enter on its already focused OK.
+    Group,
     Session,
 }
 
@@ -2454,25 +2467,27 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
 }
 
 fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Option<DialogFocus>, keys: ConfirmKeys) -> bool {
-    let fresh_keys_only = matches!(keys, ConfirmKeys::Fresh);
+    let modal = !matches!(keys, ConfirmKeys::Session);
     let mut pressed = enter && ready;
     let mut canceled = false;
     // Craft routes focused key presses before the host sees its remaining
     // events. Inspect the routed events too, including simultaneous assistive
     // actions, so a held key can never confirm a destructive question.
-    let events = if fresh_keys_only { craft_ui::runtime::keys::pass_events(ui.ctx()) } else { Vec::new() };
-    let (held_key_only, fresh_plain) = ui.input(|i| {
+    let events = if modal { craft_ui::runtime::keys::pass_events(ui.ctx()) } else { Vec::new() };
+    let (held_key_only, fresh_plain, repeated_enter) = ui.input(|i| {
         let mut any = false;
         let mut fresh = false;
         let mut plain = false;
+        let mut repeated_enter = false;
         for event in events.iter().map(|(_, event)| event).chain(&i.events) {
             if let egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, modifiers, .. } = event {
                 any = true;
+                repeated_enter |= *repeat && modifiers.is_none() && matches!(event, egui::Event::Key { key: egui::Key::Enter, .. });
                 fresh |= !repeat;
                 plain |= !repeat && modifiers.is_none();
             }
         }
-        (fresh_keys_only && any && !fresh, fresh_keys_only && plain)
+        (modal && any && !fresh, modal && plain, repeated_enter)
     });
     ui.rule();
     ui.horizontal(|ui| {
@@ -2481,7 +2496,7 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
         if focus == Some(DialogFocus::Cancel) {
             cancel.request_focus();
         }
-        // With `fresh_keys_only`, a held key presses neither button. The filter drops keyboard repeats only: a pointer
+        // A held key does not answer a question. The filter drops keyboard repeats only: a pointer
         // click or an assistive-technology click in such a frame still does.
         let pressed_now = |r: &egui::Response| {
             let assistive = r.ctx.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click))
@@ -2519,7 +2534,8 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
         if focus == Some(DialogFocus::Ok) {
             r.request_focus();
         }
-        if pressed_now(&r) {
+        let group_repeat = keys == ConfirmKeys::Group && repeated_enter && r.enabled() && r.has_focus() && !r.gained_focus();
+        if pressed_now(&r) || group_repeat {
             pressed = true;
         }
     });

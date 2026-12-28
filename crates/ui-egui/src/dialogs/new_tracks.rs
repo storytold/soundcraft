@@ -86,6 +86,14 @@ impl Default for NewTracks {
     }
 }
 
+/// Whether `a` and `b` are presses of the same key with the same modifiers, whatever their repeat flag.
+fn same_press(a: &Event, b: &Event) -> bool {
+    match (a, b) {
+        (Event::Key { key: ka, pressed: true, modifiers: ma, .. }, Event::Key { key: kb, pressed: true, modifiers: mb, .. }) => ka == kb && ma == mb,
+        _ => a == b,
+    }
+}
+
 impl NewTracks {
     /// Returns the row currently targeted by keyboard shortcuts.
     pub fn active_row(&self) -> Option<&NewTrackRow> {
@@ -122,52 +130,63 @@ impl NewTracks {
     fn keys(&mut self, ctx: &egui::Context) -> bool {
         let mac = ctx.os() == egui::os::OperatingSystem::Mac;
         let mut row_action = false;
-        ctx.input_mut(|i| {
-            i.events.retain(|event| {
-                let Event::Key { key, pressed: true, modifiers: m, .. } = event else { return true };
-                if !m.command {
-                    return true;
-                }
-                if m.shift {
-                    match key {
-                        Key::ArrowDown => self.insert_after(self.active),
-                        Key::ArrowUp => self.remove(self.active),
-                        _ => return true,
-                    }
-                    row_action = true;
-                    return false;
-                }
-                if m.alt && m.ctrl && mac {
-                    return true;
-                }
-                let Some(row) = self.rows.get_mut(self.active) else { return true };
-                let forward = matches!(key, Key::ArrowRight | Key::ArrowDown);
+        // Returns whether the event stays in the input: a row shortcut is taken, every other event kept.
+        let mut keep = |event: &Event| {
+            let Event::Key { key, pressed: true, modifiers: m, .. } = event else { return true };
+            if !m.command {
+                return true;
+            }
+            if m.shift {
                 match key {
-                    Key::ArrowLeft | Key::ArrowRight if !m.alt => {
-                        if has_format(&row.kind) {
-                            let index = ChannelFormat::ALL.iter().position(|f| f.label() == row.format).unwrap_or(0);
-                            if let Some(next) = ChannelFormat::ALL.get(cycle_index(index, ChannelFormat::ALL.len(), forward)) {
-                                row.format = next.label().to_string();
-                            }
-                        }
-                    }
-                    Key::ArrowUp | Key::ArrowDown if m.alt => {
-                        if has_timebase(&row.kind) {
-                            row.timebase = if row.timebase == "ticks" { "samples" } else { "ticks" }.to_string();
-                        }
-                    }
-                    Key::ArrowUp | Key::ArrowDown => {
-                        let kinds: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
-                        let index = kinds.iter().position(|k| k.id() == row.kind).unwrap_or(0);
-                        if let Some(next) = kinds.get(cycle_index(index, kinds.len(), forward)) {
-                            row.set_kind(*next);
-                        }
-                    }
+                    Key::ArrowDown => self.insert_after(self.active),
+                    Key::ArrowUp => self.remove(self.active),
                     _ => return true,
                 }
-                false
-            });
-        });
+                row_action = true;
+                return false;
+            }
+            if m.alt && m.ctrl && mac {
+                return true;
+            }
+            let Some(row) = self.rows.get_mut(self.active) else { return true };
+            let forward = matches!(key, Key::ArrowRight | Key::ArrowDown);
+            match key {
+                Key::ArrowLeft | Key::ArrowRight if !m.alt => {
+                    if has_format(&row.kind) {
+                        let index = ChannelFormat::ALL.iter().position(|f| f.label() == row.format).unwrap_or(0);
+                        if let Some(next) = ChannelFormat::ALL.get(cycle_index(index, ChannelFormat::ALL.len(), forward)) {
+                            row.format = next.label().to_string();
+                        }
+                    }
+                }
+                Key::ArrowUp | Key::ArrowDown if m.alt => {
+                    if has_timebase(&row.kind) {
+                        row.timebase = if row.timebase == "ticks" { "samples" } else { "ticks" }.to_string();
+                    }
+                }
+                Key::ArrowUp | Key::ArrowDown => {
+                    let kinds: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
+                    let index = kinds.iter().position(|k| k.id() == row.kind).unwrap_or(0);
+                    if let Some(next) = kinds.get(cycle_index(index, kinds.len(), forward)) {
+                        row.set_kind(*next);
+                    }
+                }
+                _ => return true,
+            }
+            false
+        };
+        // Craft's key stage takes a chord it routes to a focused stop out of the raw input before the host reads it, but
+        // it is still the person's row shortcut: act on the routed events the input does not hold, and on the input's own.
+        // Craft also marks a press repeated when its key was not released since the last one, so the flag is not compared.
+        let routed: Vec<Event> = craft_ui::runtime::keys::pass_events(ctx)
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| !ctx.input(|i| i.events.iter().any(|held| same_press(held, event))))
+            .collect();
+        ctx.input_mut(|i| i.events.retain(&mut keep));
+        for event in &routed {
+            keep(event);
+        }
         row_action
     }
 

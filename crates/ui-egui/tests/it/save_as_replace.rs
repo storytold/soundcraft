@@ -122,3 +122,34 @@ fn session_info_as_text_from_the_menu_asks_where_to_save() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), answer["text"].as_str().unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The path has the keyboard as its prompt opens: what is typed goes into it, as it did into production's egui text
+/// edit, which took the focus in the prompt's first frame. Then Enter in the path saves (no file is there to replace).
+#[test]
+fn a_path_prompt_takes_the_typing_as_it_opens() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-prompt-typing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Song.scraft");
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.open =
+        Some(Dialog::PathPrompt { cmd: "session.save_as".into(), title: "Save Session As".into(), path: String::new(), key: "path".into() });
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.event(egui::Event::Text(path.to_string_lossy().into_owned()));
+    h.run_steps(2);
+    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "File path");
+    assert!(field.is_focused(), "the path has the keyboard");
+    assert_eq!(field.value().as_deref(), Some(&*path.to_string_lossy()), "the typing is in the path");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(path.exists(), "Enter in the typed path saves: {:?}", h.state().dialogs.open);
+    let _ = std::fs::remove_dir_all(&dir);
+}
