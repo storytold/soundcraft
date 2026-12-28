@@ -987,15 +987,13 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         if t.frames == 0 {
             empty.push(EmptyTake { file: t.file, path: t.path });
         } else {
-            done.push((t.id, t.path.clone()));
-        }
-        // Closed first: on Windows only that settles when the file was last changed.
-        drop(t.file);
-        if t.frames > 0
-            && let Some(overview) = t.overview
-        {
-            unplaced.0.push(t.path.clone());
-            keep(overview, &t.path, t.rate, t.left);
+            // Closed first: on Windows only that settles when the file was last changed.
+            drop(t.file);
+            if let Some(overview) = t.overview {
+                unplaced.0.push(t.path.clone());
+                keep(overview, &t.path, t.rate, t.left);
+            }
+            done.push((t.id, t.path));
         }
         problem = problem.or(t.error);
     }
