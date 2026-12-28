@@ -1,8 +1,8 @@
 //! Route a track's output, or one of its sends, into another track's input through an internal
 //! bus, in one step (`track.route_to_track`).
 
-use super::{optional_slot, send};
-use crate::cmd::{bad, track_param, tracks_required};
+use super::{audible_tracks, optional_slot, send};
+use crate::cmd::{bad, track_param};
 use crate::{Engine, Result};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, Route, SEND_SLOTS, Session, TrackId, TrackKind};
@@ -81,7 +81,7 @@ fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
 /// there. One undo step.
 pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "track.route_to_track";
-    let mut sources = tracks_required(e, id, p)?;
+    let mut sources = audible_tracks(e, id, p)?;
     if !p.get("tracks").is_some_and(Value::is_array) {
         sources.truncate(1);
     }

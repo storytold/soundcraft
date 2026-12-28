@@ -686,7 +686,7 @@ fn targets(s: &Session, clicked: TrackId, reach: Reach, pick: Pick, count_up: bo
             TrackKind::Aux => pick != Pick::HardwareInput || reach == Reach::Selected,
             TrackKind::Instrument | TrackKind::Folder => !input,
             TrackKind::Midi => !input && t.instrument.is_some(),
-            TrackKind::Master | TrackKind::Vca | TrackKind::Video => false,
+            TrackKind::Master | TrackKind::Vca | TrackKind::Video | TrackKind::BasicFolder => false,
         };
         if !takes {
             reached.unfit += usize::from(reach == Reach::Selected);
