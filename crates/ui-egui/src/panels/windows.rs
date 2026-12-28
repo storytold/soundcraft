@@ -1457,14 +1457,14 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
 }
 
 /// Id of the I/O Setup's last refusal.
-fn io_error_id() -> egui::Id {
+pub(super) fn io_error_id() -> egui::Id {
     egui::Id::unique("io_setup_error")
 }
 
 /// Run an I/O Setup edit. A refusal is said in the window until an edit succeeds, and in the
 /// status line, without the command's name, so the window itself says what to correct. It is
 /// announced as well: focus stays in the field just left, away from the message.
-fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
+pub(super) fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {
         Ok(_) => ctx.data_mut(|data| data.remove::<String>(io_error_id())),

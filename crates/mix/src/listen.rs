@@ -173,21 +173,60 @@ fn feeds_nothing(s: &Session, t: &Track) -> bool {
     nowhere && t.mixer.sends.iter().all(Option::is_none)
 }
 
-/// How [`heard_with`] finds tracks: by id, and the folder that sums a bus.
-struct Find<'a, T, F> {
+/// How [`heard_with`] finds tracks: by id, and what reads each bus (routing folders and auxes, by
+/// index in the session's tracks, sorted by bus).
+struct Find<'a, T> {
     track: T,
-    folder_on: F,
-    _s: std::marker::PhantomData<&'a ()>,
+    readers: &'a [(super::BusId, usize)],
+}
+
+/// The active tracks that read a bus (routing folders and auxes), as [`Find::readers`] keeps them.
+fn bus_readers(s: &Session) -> impl Iterator<Item = (super::BusId, usize)> + '_ {
+    s.tracks.iter().enumerate().filter(|(_, t)| super::routing::reads_bus(t) && !t.inactive).filter_map(|(i, t)| match t.mixer.input {
+        super::Route::Bus(b) => Some((b, i)),
+        _ => None,
+    })
+}
+
+/// Most readers [`goes_into`] keeps to follow at once.
+const WALK_ROOM: usize = 32;
+
+/// Whether `x`'s output reaches a track `hit` takes, through the busses it goes on and the routing
+/// folders and auxes that read them, one behind the other, up to [`FOLDER_DEPTH`] deep. Allocates
+/// nothing.
+fn goes_into<'a>(s: &'a Session, x: &'a Track, readers: &[(super::BusId, usize)], hit: &impl Fn(&'a Track) -> bool) -> bool {
+    let mut stack: [Option<(&'a Track, usize)>; WALK_ROOM] = [None; WALK_ROOM];
+    stack[0] = Some((x, 0));
+    let mut n = 1;
+    while n > 0 {
+        n -= 1;
+        let Some((y, depth)) = stack[n].take() else { continue };
+        let super::Route::Bus(b) = y.mixer.output else { continue };
+        if depth >= FOLDER_DEPTH {
+            continue;
+        }
+        let from = readers.partition_point(|e| e.0 < b);
+        for &(_, i) in readers.get(from..).unwrap_or_default().iter().take_while(|e| e.0 == b) {
+            let Some(r) = s.tracks.get(i) else { continue };
+            if hit(r) {
+                return true;
+            }
+            if let Some(slot) = stack.get_mut(n) {
+                *slot = Some((r, depth + 1));
+                n += 1;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `t` is heard on the listen bus in AFL or PFL, its folders and routing found with `find`
 /// and solos read with `solo`. A track is heard when it, or a folder it is in, is soloed; a MIDI
 /// or Video track and a folder that only holds tracks have no audio to hear. A track whose audio
 /// goes into a heard routing folder is heard there, not again ([`FOLDER_SOLO_HEARS_ITS_OUTPUT`]).
-fn heard_with<'a, T, F>(s: &Session, t: &'a Track, find: &Find<'a, T, F>, solo: &impl Fn(&Track) -> bool) -> bool
+fn heard_with<'a, T>(s: &'a Session, t: &'a Track, find: &Find<'a, T>, solo: &impl Fn(&Track) -> bool) -> bool
 where
     T: Fn(TrackId) -> Option<&'a Track>,
-    F: Fn(super::BusId) -> Option<&'a Track>,
 {
     if !audible(t) || feeds_nothing(s, t) {
         return false;
@@ -204,33 +243,20 @@ where
         }
         false
     };
-    // The folders `x`'s output goes into, one behind the other.
-    let into = |x: &'a Track| {
-        let first = match &x.mixer.output {
-            super::Route::Bus(b) => (find.folder_on)(*b),
-            _ => None,
-        };
-        std::iter::successors(first, |f| match &f.mixer.output {
-            super::Route::Bus(b) => (find.folder_on)(*b),
-            _ => None,
-        })
-        .take(FOLDER_DEPTH)
-    };
+    // The routing folders `t`'s output goes into, directly or through an aux (a subgroup) on the way.
     if FOLDER_SOLO_HEARS_ITS_OUTPUT {
-        in_solo(t) && !into(t).any(|f| audible(f) && in_solo(f))
+        in_solo(t) && !goes_into(s, t, find.readers, &|f| sums(f) && audible(f) && in_solo(f))
     } else {
-        !sums(t) && (in_solo(t) || into(t).any(in_solo))
+        !sums(t) && (in_solo(t) || goes_into(s, t, find.readers, &|f| sums(f) && in_solo(f)))
     }
 }
 
 /// [`heard_with`] for one track, looking the others up in the session (for commands; the mixer
 /// looks them up in tables it makes once a block).
 pub fn listened(s: &Session, t: &Track) -> bool {
-    let find = Find {
-        track: |id: TrackId| s.track(id),
-        folder_on: |b: super::BusId| s.tracks.iter().find(|f| sums(f) && !f.inactive && f.mixer.input == super::Route::Bus(b)),
-        _s: std::marker::PhantomData,
-    };
+    let mut readers: Vec<_> = bus_readers(s).collect();
+    readers.sort_unstable();
+    let find = Find { track: |id: TrackId| s.track(id), readers: &readers };
     let mut folders = super::routing::FolderSolo::default();
     folders.update(s);
     heard_with(s, t, &find, &|x: &Track| super::routing::own_solo_source(s, x, &folders))
@@ -269,7 +295,7 @@ pub(crate) struct Listen {
     lfe_filters: Option<[super::lfe::LfeFeed; 2]>,
     /// The session's LFE low-pass corner for this block, Hz (0: off).
     lfe_hz: f32,
-    /// This block's lookup tables: every track by id, the routing folders by the bus they sum,
+    /// This block's lookup tables: every track by id, the routing folders and auxes by the bus they read,
     /// and the tracks heard, all sorted. Each has room for every track of the session, made when the
     /// strips are ([`Listen::fit_tables`]), so the first solo heard takes no memory.
     pub(crate) by_id: Vec<(TrackId, usize)>,
@@ -298,6 +324,12 @@ pub(crate) struct Listen {
     any: bool,
     /// An aux or a monitored input is listened in this block.
     any_now: bool,
+    /// A monitored input is listened in this block.
+    any_input: bool,
+    /// The engine was reset (a play or a locate) since the last block, and this block is the first after
+    /// it: the solos and the main mix's mute take their targets at once.
+    fresh: bool,
+    fresh_block: bool,
     /// The muting of the main mix for each kind of tap as the last block left it (0: heard, 1: muted).
     mute: f32,
     mute_now: f32,
@@ -373,6 +405,7 @@ impl Listen {
         self.level = self.glide_to;
         self.glide_left = 0;
         self.peaks = [0.0; MAX_CHANNELS];
+        self.fresh = true;
     }
 
     /// Nothing is listened any more: the mode, the path and the main mix's mute start from nothing.
@@ -406,7 +439,8 @@ impl Listen {
         }
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
         let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels));
-        (self.any, self.any_now) = (false, false);
+        (self.any, self.any_now, self.any_input) = (false, false, false);
+        self.fresh_block = std::mem::take(&mut self.fresh);
         if self.mode.is_some() && (mode.is_none() || key != self.path_key) {
             // Back to Solo In Place, the path gone, or moved to other channels or another width:
             // the old mode and path go on while what is listened fades out and the main mix fades
@@ -455,16 +489,12 @@ impl Listen {
         by_id.extend(s.tracks.iter().enumerate().map(|(i, t)| (t.id, i)));
         by_id.sort_unstable();
         folders.clear();
-        folders.extend(s.tracks.iter().enumerate().filter(|(_, f)| sums(f) && !f.inactive).filter_map(|(i, f)| match f.mixer.input {
-            super::Route::Bus(b) => Some((b, i)),
-            _ => None,
-        }));
+        folders.extend(bus_readers(s));
         folders.sort_unstable();
         let (by_id, folders) = (&*by_id, &*folders);
         let find = Find {
             track: |id: TrackId| by_id.binary_search_by_key(&id, |e| e.0).ok().and_then(|k| by_id.get(k)).and_then(|e| s.tracks.get(e.1)),
-            folder_on: |b: super::BusId| folders.binary_search_by_key(&b, |e| e.0).ok().and_then(|k| folders.get(k)).and_then(|e| s.tracks.get(e.1)),
-            _s: std::marker::PhantomData,
+            readers: folders,
         };
         let solo = |x: &Track| super::routing::own_solo_source(s, x, solo_folders);
         heard.extend(s.tracks.iter().filter(|t| heard_with(s, t, &find, &solo)).map(|t| t.id));
@@ -493,7 +523,13 @@ impl Listen {
             strip.listen_align.clear();
             return;
         };
-        let listened = self.leaving.is_none() && !strip.direct_monitor && self.heard.binary_search(&t.id).is_ok();
+        // The interface monitors it: it has no software signal, so nothing goes on the bus, not even a fade
+        // out (that would be its raw input, or an older block).
+        if strip.direct_monitor {
+            strip.forget_listen();
+            return;
+        }
+        let listened = self.leaving.is_none() && self.heard.binary_search(&t.id).is_ok();
         let target = if listened { 1.0 } else { 0.0 };
         let frames = blk.frames;
         // From AFL to PFL or back with the solo held: the tap it was heard by fades out while the
@@ -504,13 +540,19 @@ impl Listen {
             strip.listen_old = strip.listen_mode.filter(|_| strip.listen_gain > 0.0).map(|was| (was, strip.listen_gain));
             (strip.listen_mode, strip.listen_gain) = (Some(mode), back);
         }
+        if self.fresh_block {
+            // After a play or a locate, a solo changed while nothing played is in place at once.
+            (strip.listen_gain, strip.listen_old) = (target, None);
+        }
         let start = strip.listen_gain;
         strip.listen_gain = ramp_end(start, target, frames);
         let aux = matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         // The main mix's mute goes with the taps: those that wait for the aux returns, or not.
         if target > 0.0 {
-            if aux || strip.heard_whole_block() {
+            if aux {
                 self.any_now = true;
+            } else if strip.heard_whole_block() {
+                (self.any_now, self.any_input) = (true, true);
             } else {
                 self.any = true;
             }
@@ -677,13 +719,19 @@ impl Listen {
             let overlap = lanes.as_ref().is_some_and(|l| l.start < main.end && main.start < l.end);
             (lanes, overlap)
         };
-        // The mute of each kind of tap, waiting as long as those taps do. The longer wait covers
-        // both kinds, so a tap that moves from one kind to the other (a punch-out) leaves no gap.
+        // The mute of each kind of tap, waiting as long as those taps do. The longer wait also covers
+        // a monitored input, so one that turns into a waiting track (a punch-out) leaves no gap; an
+        // aux never does, so an aux alone keeps only the short one.
         let on = |any: bool| if overlap && any { 1.0 } else { 0.0 };
-        let (target, target_now) = (on(self.any || self.any_now), on(self.any_now));
+        let (target, target_now) = (on(self.any || self.any_input), on(self.any_now));
         if self.hold.is_none() && !self.any && !self.any_now {
             // Nothing listened after a reset: the main mix is not held muted.
             self.hold_value = 0.0;
+        }
+        if self.fresh_block {
+            // After a play or a locate the main mix's mute is where it is heading, also through the lines.
+            (self.mute, self.mute_now) = (target, target_now);
+            self.hold_value = target.max(target_now);
         }
         let (start, start_now) = (self.mute, self.mute_now);
         (self.mute, self.mute_now) = (ramp_end(start, target, frames), ramp_end(start_now, target_now, frames));
@@ -720,6 +768,10 @@ impl Listen {
             mute_by(physical.get_mut(l).into_iter().flatten(), env, frames);
         }
         (self.lanes, self.overlap) = (lanes.clone(), overlap);
+        if lanes.is_none() {
+            // Heard nowhere (the path isn't on the device): the meter shows nothing either.
+            self.peaks = [0.0; MAX_CHANNELS];
+        }
         if let Some(lanes) = lanes {
             let dst = if path == 0 { Some(out) } else { physical.get_mut(lanes) };
             for (d, c) in dst.into_iter().flatten().zip(wait.iter()) {
@@ -732,8 +784,12 @@ impl Listen {
         if let Some(done) = self.leaving.as_mut() {
             *done += frames;
             if *done >= FADE + aux + master && self.mute == 0.0 && self.mute_now == 0.0 {
+                // The meter still reads this block's fade out.
+                let peaks = self.peaks;
                 self.end_listening();
                 self.reset();
+                // Not a play or a locate: what comes next (the path elsewhere) fades in as usual.
+                (self.peaks, self.fresh) = (peaks, false);
             }
         }
     }

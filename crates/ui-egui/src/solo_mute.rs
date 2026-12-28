@@ -74,6 +74,10 @@ pub(crate) fn solo_press(app: &mut SoundApp, resp: &Response) {
 
 /// A click on `track`'s Solo button, with the modifiers held.
 pub(crate) fn solo_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
+    // The press set the AFL/PFL level: its click changes no solo, whatever keys are still held by now.
+    if app.level_press.is_some_and(|p| p.owns_click()) {
+        return;
+    }
     let soloed = app.engine.session().track(track).is_some_and(|t| t.mixer.solo);
     let _ = if mods.alt {
         let tracks = all_tracks(app);

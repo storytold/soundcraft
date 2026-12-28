@@ -44,7 +44,9 @@ pub(crate) fn afl_pfl_path_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: 
         }
     });
     if let Some(path) = choice {
-        let _ = app.run("setup.afl_pfl_path", json!({"path": path}));
+        // As every I/O Setup edit: a refusal is shown in the window, and success clears an older one.
+        let ctx = ui.ctx().clone();
+        let _ = super::windows::io_run(app, &ctx, "setup.afl_pfl_path", json!({"path": path}));
     }
 }
 
@@ -61,6 +63,16 @@ pub(crate) struct LevelPress {
     viewport: egui::ViewportId,
     /// Let go in an earlier frame: any further press is a new one.
     over: bool,
+    /// The mode and the document the level was read in: a press outlives neither.
+    mode: ListenMode,
+    epoch: u64,
+}
+
+impl LevelPress {
+    /// Its click is still to come: the press is held, or let go in this frame.
+    pub(crate) fn owns_click(&self) -> bool {
+        !self.over
+    }
 }
 
 /// Points the pointer moves before a press counts as a drag.
@@ -77,16 +89,16 @@ pub(crate) fn level_press(app: &mut SoundApp, mods: egui::Modifiers, at: egui::P
     let zero = if mods.mac_cmd { mods.ctrl } else { mods.shift };
     if zero {
         let _ = app.run("mix.afl_pfl_level", json!({"reset": true}));
-        app.level_press = Some(LevelPress { start: None, dragged: false, viewport, over: false });
+        app.level_press = Some(LevelPress { start: None, dragged: false, viewport, over: false, mode, epoch: app.doc_epoch });
     } else if app.ui.show_listen_level || app.listen_level_closed_by_press {
         // Open (or closed by this very press, outside it): this press closes it.
         app.ui.show_listen_level = false;
-        app.level_press = Some(LevelPress { start: None, dragged: false, viewport, over: false });
+        app.level_press = Some(LevelPress { start: None, dragged: false, viewport, over: false, mode, epoch: app.doc_epoch });
     } else {
         app.ui.show_listen_level = true;
         app.listen_level_at = here.then_some(at);
         let db = soundcraft_mix::listen_level_db(app.engine.session(), mode);
-        app.level_press = Some(LevelPress { start: Some((at.y, db)), dragged: false, viewport, over: false });
+        app.level_press = Some(LevelPress { start: Some((at.y, db)), dragged: false, viewport, over: false, mode, epoch: app.doc_epoch });
     }
 }
 
@@ -101,11 +113,17 @@ pub(crate) fn level_follow(app: &mut SoundApp, down: bool, released: bool, at: O
         app.level_press = None;
         return;
     }
+    // The level it began from belongs to its mode and document: another mode, or another session, ends
+    // the drag there, changing nothing.
+    if soundcraft_mix::listen_mode(app.engine.session()) != Some(press.mode) || press.epoch != app.doc_epoch {
+        press.start = None;
+    }
     if let (Some((y, db)), Some(at)) = (press.start, at) {
         let dy = y - at.y;
         press.dragged |= dy.abs() > DRAG_FROM;
+        // Also in the frame it lets go: a last move that came with the release counts.
         if press.dragged
-            && down
+            && (down || released)
             && let Some(mode) = soundcraft_mix::listen_mode(app.engine.session())
         {
             let (low, high) = LISTEN_LEVEL_RANGE_DB;
@@ -144,10 +162,10 @@ pub(crate) fn follow_press(app: &mut SoundApp, ctx: &egui::Context) {
     }
     if app.level_press.is_some_and(|p| p.viewport == here) {
         level_follow(app, down, released, at);
-        // Opened by a click there: the keys go to the main window, where its fader is.
-        if released && here != egui::ViewportId::ROOT && app.focus_listen_level {
-            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
-        }
+    }
+    // Opened by a click there, or from the keyboard: the keys go to the main window, where its fader is.
+    if here != egui::ViewportId::ROOT && app.focus_listen_level {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 }
 
@@ -198,16 +216,48 @@ pub(crate) fn listen_level(app: &mut SoundApp, ctx: &egui::Context) {
         window = window.current_pos(at + vec2(12.0, -40.0));
     }
     let focus = std::mem::take(&mut app.focus_listen_level);
+    let fader_key = egui::Id::unique("afl_pfl_level_fader");
     let shown = window.show(ctx, |ui| {
         ui.horizontal(|ui| {
+            // A screen reader sets the level in dB, not the fader's travel: its request is taken before
+            // the slider reads it as travel. The slider's id is known from the pass before.
+            let mut asked: Option<f32> = None;
+            if let Some(fader_id) = ui.data(|d| d.get_temp::<egui::Id>(fader_key)) {
+                use egui::accesskit::{Action, ActionData};
+                ui.input_mut(|i| {
+                    i.events.retain(|e| match e {
+                        egui::Event::AccessKitActionRequest(r) if r.action == Action::SetValue && r.target_node == fader_id.accesskit_id() => {
+                            if let Some(ActionData::NumericValue(v)) = r.data
+                                && v.is_finite()
+                            {
+                                asked = Some((v as f32).clamp(low, high));
+                            }
+                            false
+                        }
+                        _ => true,
+                    });
+                });
+            }
+            if let Some(db) = asked {
+                pos = soundcraft_model::fader_db_to_pos(db);
+                set = Some(json!({"mode": mode.id(), "db": db}));
+            }
             let fader = ui.add(egui::Slider::new(&mut pos, 0.0..=soundcraft_model::fader_db_to_pos(high)).show_value(false));
+            ui.data_mut(|d| d.insert_temp(fader_key, fader.id));
             let name = crate::localization::text(title);
-            fader.widget_info(|| egui::WidgetInfo::slider(true, f64::from(soundcraft_model::fader_pos_to_db(pos)), name));
+            let level = soundcraft_model::fader_pos_to_db(pos);
+            fader.widget_info(|| egui::WidgetInfo::slider(true, f64::from(level), name));
+            ui.ctx().accesskit_node_builder(fader.id, |n| {
+                n.set_min_numeric_value(f64::from(low));
+                n.set_max_numeric_value(f64::from(high));
+                n.set_numeric_value(f64::from(level));
+                n.clear_numeric_value_step();
+            });
             if focus {
                 fader.request_focus();
             }
             ui.label(shown_db(soundcraft_model::fader_pos_to_db(pos)));
-            if fader.changed() {
+            if fader.changed() && asked.is_none() {
                 set = Some(json!({"mode": mode.id(), "db": soundcraft_model::fader_pos_to_db(pos)}));
             }
             if ui.button(crate::localization::text("0 dB")).clicked() {
@@ -346,7 +396,11 @@ impl SoundApp {
             return;
         };
         let same_place = seen.mode == mode && seen.path == path;
-        if same_place && seen.lacking == lacking && seen.name == name {
+        if seen.mode == mode && seen.lacking == lacking && seen.name == name {
+            // The same path, also when another output went or moved and its place in the list changed.
+            if !same_place {
+                self.take_solo_mode();
+            }
             return;
         }
         // A device gone: what the line said last stays the news, until a device the path fits or not.
@@ -873,5 +927,147 @@ mod tests {
         let track = app.engine.session().tracks[0].id;
         crate::solo_mute::solo_click(&mut app, track, Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE });
         assert!(app.ui.show_listen_level && app.listen_level_at.is_none());
+    }
+
+    /// A Command-press on Solo with Command let go before the mouse: the click that ends it changes
+    /// no solo, whatever keys are held by then.
+    #[test]
+    fn letting_go_of_command_first_still_changes_no_solo() {
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let at = egui::pos2(100.0, 200.0);
+        for released in [Modifiers::NONE, Modifiers { shift: true, ..Modifiers::NONE }] {
+            level_press(&mut app, Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE }, at, egui::ViewportId::ROOT, true);
+            crate::solo_mute::solo_click(&mut app, track, released);
+            assert!(!app.engine.session().tracks[0].mixer.solo, "{released:?}: the solo stays");
+            level_follow(&mut app, false, true, Some(at));
+            level_follow(&mut app, false, false, None);
+            app.ui.show_listen_level = false;
+        }
+        // An ordinary click afterwards solos.
+        crate::solo_mute::solo_click(&mut app, track, Modifiers::NONE);
+        assert!(app.engine.session().tracks[0].mixer.solo);
+    }
+
+    /// The level window's fader: a move that comes with the release counts; a press whose mode or
+    /// session changed under it sets nothing.
+    #[test]
+    fn the_last_move_counts_and_a_press_outlives_neither_its_mode_nor_its_session() {
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        let at = egui::pos2(100.0, 200.0);
+        let cmd = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+        level_press(&mut app, cmd, at, egui::ViewportId::ROOT, true);
+        // Moved and let go in one frame.
+        level_follow(&mut app, false, true, Some(at - vec2(0.0, 60.0)));
+        assert!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Afl) > 0.5, "the last move set the level");
+        level_follow(&mut app, false, false, None);
+        // Another mode under a held press: the press leaves the PFL level alone.
+        app.run("mix.afl_pfl_level", json!({"mode": "afl", "db": -20})).unwrap();
+        app.run("mix.afl_pfl_level", json!({"mode": "pfl", "db": -3})).unwrap();
+        app.ui.show_listen_level = false;
+        level_press(&mut app, cmd, at, egui::ViewportId::ROOT, true);
+        app.run("options.solo_mode", json!({"mode": "pfl"})).unwrap();
+        level_follow(&mut app, true, false, Some(at - vec2(0.0, 60.0)));
+        assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Pfl), -3.0, "PFL's level kept");
+        level_follow(&mut app, false, true, Some(at - vec2(0.0, 60.0)));
+        level_follow(&mut app, false, false, None);
+        // Another session under a held press: nothing is set in it.
+        app.ui.show_listen_level = false;
+        level_press(&mut app, cmd, at, egui::ViewportId::ROOT, true);
+        app.document_replaced();
+        level_follow(&mut app, true, false, Some(at - vec2(0.0, 60.0)));
+        assert_eq!(soundcraft_mix::listen_level_db(app.engine.session(), ListenMode::Pfl), -3.0, "nothing set after the session changed");
+    }
+
+    /// A screen reader sets the level in dB: SetValue -12 is -12 dB, and the fader reports its range in dB.
+    #[test]
+    fn a_screen_reader_sets_the_level_in_db() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.ui.show_listen_level = true;
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(900.0, 600.0))
+            .build_ui_state(|ui, app: &mut SoundApp| listen_level(app, &ui.ctx().clone()), app);
+        h.run_steps(3);
+        let node = h.get_by_role(egui::accesskit::Role::Slider);
+        let (min, max) = (node.accesskit_node().min_numeric_value(), node.accesskit_node().max_numeric_value());
+        assert_eq!((min, max), (Some(-144.0), Some(6.0)), "the range in dB");
+        let (target_node, target_tree) = node.accesskit_node().locate();
+        let set = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target_node,
+            target_tree,
+            data: Some(egui::accesskit::ActionData::NumericValue(-12.0)),
+        };
+        h.input_mut().events.push(egui::Event::AccessKitActionRequest(set));
+        h.run_steps(3);
+        let db = soundcraft_mix::listen_level_db(h.state().engine.session(), ListenMode::Afl);
+        assert!((db + 12.0).abs() < 0.01, "{db}");
+    }
+
+    /// From the keyboard in the Mix window on its own: the main window, where the level fader is,
+    /// is asked to take the keys.
+    #[test]
+    fn a_keyboard_level_click_in_the_mix_window_brings_the_main_window_forward() {
+        let mut app = app();
+        app.run("setup.afl_pfl_path", json!({"path": "Phones"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.ui.mix_separate = true;
+        let ctx = egui::Context::default();
+        let mix = egui::ViewportId::from_hash_of("mix");
+        let windows = [egui::ViewportId::ROOT, mix].into_iter().map(|id| (id, egui::ViewportInfo::default())).collect();
+        let raw = egui::RawInput { viewport_id: mix, viewports: windows, ..Default::default() };
+        let track = app.engine.session().tracks[0].id;
+        let out = ctx.run_ui(raw, |ui| {
+            crate::solo_mute::solo_click(&mut app, track, Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE });
+            follow_press(&mut app, ui.ctx());
+        });
+        let mut out = out;
+        out.textures_delta.clear();
+        let asked = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus));
+        assert!(app.ui.show_listen_level && asked, "the main window is asked to take the keys");
+    }
+
+    /// Another output deleted before the path moves the path in the list, nothing else: nothing is said.
+    #[test]
+    fn deleting_another_output_says_nothing() {
+        let mut app = app();
+        app.run("setup.io", json!({"action": "create_output", "name": "Spare", "first_channel": 4, "format": "stereo"})).unwrap();
+        app.run("setup.io", json!({"action": "create_output", "name": "Cue", "first_channel": 6, "format": "stereo"})).unwrap();
+        app.run("setup.afl_pfl_path", json!({"path": "Cue"})).unwrap();
+        app.run("options.solo_mode", json!({"mode": "afl"})).unwrap();
+        app.ui.say("a newer line".into());
+        app.run("setup.io", json!({"action": "delete_output", "name": "Spare"})).unwrap();
+        assert_eq!(app.ui.status, "a newer line");
+        // A rename after it is still no news.
+        app.run("setup.io", json!({"action": "rename_output", "name": "Cue", "new_name": "Cans"})).unwrap();
+        assert_eq!(app.ui.status, "a newer line");
+    }
+
+    /// The AFL/PFL Path row goes through I/O Setup's own edits: a choice that works clears an older
+    /// refusal shown in the window.
+    #[test]
+    fn the_path_row_clears_an_older_io_setup_error() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(500.0, 300.0))
+            .build_ui_state(|ui, app: &mut SoundApp| afl_pfl_path_row(app, ui, 4), app());
+        harness.run_steps(1);
+        harness.ctx.data_mut(|d| d.insert_temp(super::super::windows::io_error_id(), "an older refusal".to_string()));
+        harness.get_by_role(egui::accesskit::Role::ComboBox).click();
+        harness.run_steps(2);
+        harness.get_by_label("Phones (Stereo)").click();
+        harness.run_steps(2);
+        assert!(harness.ctx.data(|d| d.get_temp::<String>(super::super::windows::io_error_id())).is_none(), "the older refusal goes");
     }
 }

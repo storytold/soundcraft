@@ -346,6 +346,9 @@ pub(crate) struct Strip {
     /// How loud the solo leaves the strip (1 heard, 0 muted by it), and the fade it is on.
     pub(crate) solo_gain: f32,
     pub(crate) solo_ramp: Option<(f32, f32)>,
+    /// After a solo's fade out, the frames its delays still play of it before the solo mutes the
+    /// strip, its post-fader sends included.
+    pub(crate) solo_drain: usize,
     /// The tap `listen_gain` is for, and the one fading out after a switch between AFL and PFL.
     pub(crate) listen_mode: Option<crate::ListenMode>,
     pub(crate) listen_old: Option<(crate::ListenMode, f32)>,
@@ -570,6 +573,12 @@ impl Strip {
         self.send_faders = [None; SEND_SLOTS];
     }
 
+    /// Off the listen bus, with no fade going: a strip left out of the blocks, or one the next block
+    /// takes as it is (after a reset).
+    pub(crate) fn forget_listen(&mut self) {
+        (self.listen_gain, self.listen_mode, self.listen_old) = (0.0, None, None);
+    }
+
     /// The whole last block was live input, so it skipped delay compensation altogether.
     pub(crate) fn heard_whole_block(&self) -> bool {
         self.listening && self.heard.start == 0
@@ -694,6 +703,7 @@ impl Strip {
             listen_old: None,
             solo_gain: 1.0,
             solo_ramp: None,
+            solo_drain: 0,
             frozen: None,
             frozen_age: SignalAge::Known(0),
             plays_frozen: false,
@@ -1497,6 +1507,12 @@ pub(crate) fn refill_alignment(s: &Session, t: &Track, strip: &mut Strip, blk: B
     if !reads_bus(t) && (blk.pre_tap || t.mixer.sends.iter().flatten().any(|x| x.pre_fader)) {
         strip.align_pre.refill(|bufs, n| super::freeze::play(audio, from(n), n, bufs));
     }
+    // In AFL and PFL an aux's pre-fader signal waits in its own line as long as its output does: that
+    // line grows too, and is filled from the render, as late as the bus it reads.
+    if reads_bus(t) && blk.pre_tap {
+        strip.listen_align.set(strip.align.len, strip.buf.len());
+        strip.listen_align.refill(|bufs, n| super::freeze::play(audio, from(n.saturating_add(late)), n, bufs));
+    }
 }
 
 /// The end of [`process_strip`], the same for a frozen track: pre-fader copy, mute and fader.
@@ -1504,7 +1520,19 @@ fn finish_strip(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { frames, soloed_out, .. } = blk;
     // The solo's mute: a step, or a fade when a switch of solo mode brought it.
     let (from, to, step) = solo_gain(strip, soloed_out, blk);
-    let solo_silent = soloed_out && from == 0.0 && to == 0.0;
+    if soloed_out && step > 0.0 && to == 0.0 {
+        // A fade out ended: what the alignment and the sends' waits hold of it plays out first.
+        let sends = strip.send_extra.iter().map(|l| l.len).max().unwrap_or(0);
+        strip.solo_drain = strip.align.len + strip.out_extra.len + sends;
+    }
+    let faded = soloed_out && from == 0.0 && to == 0.0;
+    let draining = faded && strip.solo_drain > 0;
+    if draining {
+        strip.solo_drain = strip.solo_drain.saturating_sub(frames);
+    } else if !soloed_out {
+        strip.solo_drain = 0;
+    }
+    let solo_silent = faded && !draining;
     strip.muted = t.mixer.mute || solo_silent;
     // The pre-fader signal for the pre-fader sends, and for AFL/PFL: a frozen track's is its render.
     if blk.pre_tap || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {

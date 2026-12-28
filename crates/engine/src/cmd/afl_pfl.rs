@@ -97,8 +97,10 @@ fn afl_pfl_path(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => return Err(bad(id, "`path` must be an output path name or null")),
     };
     let current = soundcraft_mix::afl_pfl_path_index(e.session()).and_then(|i| e.session().outputs.get(i)).map(|o| o.name.clone());
-    // Set to what it is, nothing changes: no step to undo, and Redo stays.
-    if current == name && soundcraft_mix::afl_pfl_path(e.session()) == name.as_deref() {
+    // Set to what it is, nothing changes: no step to undo, and Redo stays. Unless it is none while an AFL
+    // or PFL mode is stored: then the mode becomes SIP, as when the path goes.
+    let stored_listen = soundcraft_mix::stored_listen_mode(e.session()).is_some();
+    if current == name && soundcraft_mix::afl_pfl_path(e.session()) == name.as_deref() && !(name.is_none() && stored_listen) {
         return Ok(state(e.session(), channels, &[]));
     }
     let cleared = set_path(e.session_mut(), name.as_deref());
@@ -124,9 +126,18 @@ fn set_path(s: &mut Session, name: Option<&str>) -> Vec<u64> {
 
 /// The output path `old` was renamed to `new`, or deleted (`None`): the AFL/PFL path follows.
 pub(crate) fn follow_output(s: &mut Session, old: &str, new: Option<&str>) {
-    if soundcraft_mix::afl_pfl_path(s).is_some_and(|path| path.eq_ignore_ascii_case(old)) {
-        // A rename keeps the mode in effect, so it clears nothing.
-        let _ = set_path(s, new);
+    if !soundcraft_mix::afl_pfl_path(s).is_some_and(|path| path.eq_ignore_ascii_case(old)) {
+        return;
+    }
+    match new {
+        // A rename keeps the mode in effect, so it clears nothing: only the stored name changes. (The
+        // output already has its new name, so the mode in effect would look like a switch into PFL.)
+        Some(new) => {
+            let prefix = format!("{AFL_PFL_PATH_KEY}=");
+            s.edit.flags.retain(|f| !f.starts_with(&prefix));
+            s.edit.flags.insert(format!("{prefix}{new}"));
+        }
+        None => drop(set_path(s, None)),
     }
 }
 
@@ -191,6 +202,49 @@ mod tests {
     fn solo_all(e: &mut Engine) {
         let ids: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
         e.execute("mix.solo", &json!({"tracks": ids, "value": true, "exclusive": false})).unwrap();
+    }
+
+    /// A rename of the path, by I/O Setup or by a new main format, keeps the PFL solos: the mode in
+    /// effect doesn't change.
+    #[test]
+    fn renaming_the_path_in_pfl_keeps_the_solos() {
+        let mut e = engine();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        mode(&mut e, json!({"mode": "pfl"})).unwrap();
+        solo_all(&mut e);
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Phones", "new_name": "Cue"})).unwrap();
+        assert_eq!((effective(&e), solos(&e)), ("pfl", vec![true, true]));
+        assert_eq!(soundcraft_mix::afl_pfl_path(e.session()), Some("Cue"));
+        e.execute("setup.afl_pfl_path", &json!({"path": "Out 1-2"})).unwrap();
+        solo_all(&mut e);
+        e.execute("setup.main_format", &json!({"format": "5.1"})).unwrap();
+        assert_eq!((effective(&e), solos(&e)), ("pfl", vec![true, true]), "the main path renamed by its format");
+        assert_eq!(soundcraft_mix::afl_pfl_path(e.session()), Some("Out 1-6"));
+        // Deleting it still goes to SIP and keeps the solos.
+        e.execute("setup.afl_pfl_path", &json!({"path": "Cue"})).unwrap();
+        e.execute("setup.io", &json!({"action": "delete_output", "name": "Cue"})).unwrap();
+        assert_eq!(effective(&e), "sip");
+    }
+
+    /// With PFL stored but no path (Undo took the path away), SIP is in effect: X-OR, Latch or an
+    /// empty call keep the solos, and an explicit `path: null` makes the stored mode SIP.
+    #[test]
+    fn a_stored_pfl_without_a_path_clears_no_solos() {
+        let mut e = engine();
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        mode(&mut e, json!({"mode": "pfl"})).unwrap();
+        e.undo();
+        assert!(e.session().edit.solo_mode.starts_with("pfl") && effective(&e) == "sip", "{}", e.session().edit.solo_mode);
+        solo_all(&mut e);
+        for p in [json!({"xor": true}), json!({"xor": false}), json!({})] {
+            mode(&mut e, p.clone()).unwrap();
+            assert_eq!(solos(&e), vec![true, true], "{p}");
+        }
+        e.execute("setup.afl_pfl_path", &json!({"path": null})).unwrap();
+        assert!(e.session().edit.solo_mode.starts_with("sip"), "{}", e.session().edit.solo_mode);
+        // A path chosen later brings SIP, not the old PFL: the solos stay.
+        e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+        assert_eq!((effective(&e), solos(&e)), ("sip", vec![true, true]));
     }
 
     /// An output path's name of any length names the AFL/PFL path whole, through a rename too.

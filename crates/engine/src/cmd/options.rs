@@ -126,7 +126,9 @@ pub(super) fn solo_mode(e: &mut Engine, p: &Value) -> Result<Value> {
     let xor = p.get("xor").and_then(Value::as_bool).unwrap_or(stored.contains("xor"));
     let mode = mode.unwrap_or_else(|| stored.split('+').next().filter(|m| ["afl", "pfl"].contains(m)).unwrap_or("sip"));
     let to = if xor { format!("{mode}+xor") } else { mode.to_string() };
-    let to_pfl = mode == "pfl" && before != Some(soundcraft_mix::ListenMode::Pfl);
+    // Into PFL only with a path: without one, SIP stays in effect and the solos with it.
+    let has_path = soundcraft_mix::afl_pfl_path_index(e.session()).is_some();
+    let to_pfl = mode == "pfl" && has_path && before != Some(soundcraft_mix::ListenMode::Pfl);
     let cleared: Vec<u64> = if to_pfl { e.session().tracks.iter().filter(|t| t.mixer.solo).map(|t| t.id.0).collect() } else { Vec::new() };
     if to != stored || !cleared.is_empty() {
         let s = e.session_mut();

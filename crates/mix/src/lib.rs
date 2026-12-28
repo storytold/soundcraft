@@ -343,6 +343,8 @@ pub struct MixEngine {
     listen: listen::Listen,
     /// The last block listened in AFL or PFL (rather than soloing in place).
     listened_before: bool,
+    /// The engine was reset (a play or a locate): the next block takes the solos' targets at once.
+    fresh: bool,
 }
 
 /// How long a strip takes to fade out, and back in, when its solo mute changes with a switch of
@@ -388,16 +390,17 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
 }
 
-/// Room for the delays that line this strip up with the others, before a plugin asks for
-/// any: the session's latency can then change in a playing block without allocating, and
-/// so can delay compensation and a send's pre-fader switch. A track that is left out of
-/// the blocks forgets what it played before.
 /// A solo mutes some tracks: one is on, in Solo In Place. In AFL and PFL nothing is muted by it, so a
 /// frozen aux or routing folder goes on playing its render (in SIP it plays live while a solo is on:
 /// the solo has to reach what feeds it).
 fn solo_mutes_some(s: &Session) -> bool {
     any_solo(s) && listen::listen_mode(s).is_none()
 }
+
+/// Room for the delays that line this strip up with the others, before a plugin asks for
+/// any: the session's latency can then change in a playing block without allocating, and
+/// so can delay compensation and a send's pre-fader switch. A track that is left out of
+/// the blocks forgets what it played before.
 
 fn reserve_delays(strip: &mut Strip, t: &Track, ch: usize, mb: usize) {
     if !is_live(t) {
@@ -485,6 +488,7 @@ impl MixEngine {
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
             listen: listen::Listen::default(),
             listened_before: false,
+            fresh: false,
         }
     }
 
@@ -659,6 +663,9 @@ impl MixEngine {
             s.forget_faders();
             s.live.clear();
             (s.running, s.joins_frozen, s.held_latency) = (false, false, 0);
+            // A solo changed while nothing played is in place in the next block, not faded into.
+            (s.solo_ramp, s.solo_drain) = (None, 0);
+            s.forget_listen();
             s.forget_delay();
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
@@ -672,6 +679,7 @@ impl MixEngine {
         self.meters.values_mut().for_each(StripMeter::reset_levels);
         self.main_meter.reset_levels();
         self.listen.reset();
+        self.fresh = true;
     }
 
     /// While stopped: lets one hosted plugin that isn't processing start ([`Plugin::start_ahead`]), whether
@@ -931,6 +939,8 @@ impl MixEngine {
             if t.inactive {
                 strip.lfe.reset();
                 strip.forget_faders();
+                // Nor is it on the listen bus: once active again it starts there from nothing.
+                strip.forget_listen();
             } else if lfe_hz > 0.0 {
                 cx.offered.lfe(t.id, &mut strip.lfe, t.mixer.sends.len(), mb);
             }
@@ -1147,8 +1157,11 @@ impl MixEngine {
         let pre_tap = self.listen.wants_pre();
         // A switch into or out of Solo In Place: the strips whose solo mute changes with it fade,
         // muting over ~3 ms and coming back over ~8 ms.
-        let switched = listening.is_some() != std::mem::replace(&mut self.listened_before, listening.is_some());
-        let solo_ramp = switched.then(|| (1.0 / (self.sample_rate * SOLO_MUTE_SECS), 1.0 / (self.sample_rate * SOLO_UNMUTE_SECS)));
+        // Not in the first block after a reset (a play or a locate): what changed while nothing played
+        // is in place at once.
+        let fresh = std::mem::take(&mut self.fresh);
+        let switched = listening.is_some() != std::mem::replace(&mut self.listened_before, listening.is_some()) && !fresh;
+        let solo_ramp = switched.then_some((1.0 / (self.sample_rate * SOLO_MUTE_SECS), 1.0 / (self.sample_rate * SOLO_UNMUTE_SECS)));
         let blk = Block { pos, start, frames, soloed_out: false, pre_tap, solo_ramp };
         let armed_input = self.armed_input(pos, frames);
         self.pick_frozen(s, solo_mutes_some(s), pos);
