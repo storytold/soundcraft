@@ -40,7 +40,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Score Editor"))
+    let shown = egui::Window::new(crate::localization::text("Score Editor"))
         .id(egui::Id::unique("Score Editor"))
         .open(&mut open)
         .default_size(vec2(900.0, 340.0))
@@ -159,6 +159,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     .small(),
             );
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_score = open;
 }
 

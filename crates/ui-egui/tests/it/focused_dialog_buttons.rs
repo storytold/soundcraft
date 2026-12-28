@@ -10,7 +10,7 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, po
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_model::GroupId;
-use soundcraft_ui_egui::dialogs::{Dialog, ask_to_save};
+use soundcraft_ui_egui::dialogs::{Dialog, LoopBy, ask_to_save};
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
@@ -26,6 +26,21 @@ fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     h.run_steps(3);
     h
 }
+
+/// Runs the app until New Session has read its templates folder, which it does off the UI thread.
+fn until_templates_read(h: &mut Harness<'_, SoundApp>) {
+    for _ in 0..1000 {
+        if h.query_by_label_contains(READING).is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+    panic!("New Session did not read its templates folder");
+}
+
+/// New Session's hint while it reads its templates folder.
+const READING: &str = "Reading the templates folder";
 
 /// Gives the button the keyboard focus, then presses Enter.
 fn enter_on(h: &mut Harness<'_, SoundApp>, button: &str) {
@@ -79,6 +94,25 @@ fn enter_on_a_focused_browse_browses_without_pressing_ok() {
 }
 
 #[test]
+fn midi_export_browses_for_a_new_file() {
+    let picked = "picked/New Song.mid";
+    let services = Services {
+        pick_open: Some(Box::new(|_, _| panic!("export opened the input file picker"))),
+        pick_save: Some(Box::new(move |cmd, path| {
+            assert_eq!(cmd, "file.export_midi");
+            assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mid"));
+            Some(PathBuf::from(picked))
+        })),
+        ..Services::default()
+    };
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    assert!(app.dialogs.open_for_command(&app.engine, "file.export_midi"));
+    let mut h = harness(app);
+    enter_on(&mut h, "Browse…");
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::PathPrompt { path, .. }) if path == picked));
+}
+
+#[test]
 fn enter_on_a_focused_browse_in_bounce_mix_does_not_bounce() {
     let picked = "picked/Mix.flac";
     let services = Services { pick_save: Some(Box::new(move |_, _| Some(PathBuf::from(picked)))), ..Services::default() };
@@ -88,6 +122,45 @@ fn enter_on_a_focused_browse_in_bounce_mix_does_not_bounce() {
     enter_on(&mut h, "Browse…");
     assert!(h.state().bounce.is_none(), "Enter on Browse started a bounce");
     assert!(matches!(&h.state().dialogs.open, Some(Dialog::Bounce { path, format, .. }) if path == picked && *format == EncodeFormat::Flac));
+}
+
+#[test]
+fn browse_in_save_as_template_asks_where_to_save() {
+    let picked = "picked/Mine.scraft";
+    let pick_save: Box<dyn Fn(&str, &std::path::Path) -> Option<PathBuf>> =
+        Box::new(move |purpose, _| (purpose == "session.save_template").then(|| PathBuf::from(picked)));
+    // The app sets both pickers: a second Browse that opens files must not show up next to it.
+    let pick_open: Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>> = Box::new(|_, _| panic!("Save As Template opened a file to read"));
+    let services = Services { pick_save: Some(pick_save), pick_open: Some(pick_open), ..Services::default() };
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+    menus::invoke_menu(&mut app, "session.save_template", "File > Save As Template...");
+    let mut h = harness(app);
+    enter_on(&mut h, "Browse…");
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::PathPrompt { path, .. }) if path == picked));
+}
+
+/// An export writes a file: its Browse asks where to save it, and not for a file to open.
+#[test]
+fn browse_in_an_export_asks_where_to_save() {
+    for id in [
+        "file.export_selected_tracks_as_session",
+        "file.export_session_text",
+        "file.export_sibelius",
+        "file.print_score",
+        "file.export_clip_groups",
+        "track.save_preset",
+    ] {
+        let picked = "picked/Mine";
+        let pick_save: Box<dyn Fn(&str, &std::path::Path) -> Option<PathBuf>> =
+            Box::new(move |purpose, _| (purpose == id).then(|| PathBuf::from(picked)));
+        let pick_open: Box<dyn Fn(&str, &[&str]) -> Option<PathBuf>> = Box::new(move |_, _| panic!("{id} asked for a file to open"));
+        let services = Services { pick_save: Some(pick_save), pick_open: Some(pick_open), ..Services::default() };
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
+        assert!(app.dialogs.open_for_command(&app.engine, id), "{id}");
+        let mut h = harness(app);
+        enter_on(&mut h, "Browse…");
+        assert!(matches!(&h.state().dialogs.open, Some(Dialog::PathPrompt { path, .. }) if path == picked), "{id}");
+    }
 }
 
 #[test]
@@ -323,6 +396,51 @@ fn enter_on_a_focused_combo_box_opens_it_and_keeps_the_dialog_open() {
     assert!(h.query_by_label("47.952").is_some(), "the Timecode Rate list is open");
 }
 
+/// A dialog that starts on Cancel stays open through the repeats of an Enter still held from what opened it, or from its
+/// text field; a new press answers it.
+fn a_held_enter_leaves_it_open(app: &mut SoundApp, name: &str) {
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    run_frame(&ctx, app, vec![enter_key(false)]);
+    for _ in 0..3 {
+        run_frame(&ctx, app, vec![enter_key(true)]);
+    }
+    assert_eq!(app.dialogs.open_name(), Some(name), "the held Enter's repeats don't press Cancel");
+    run_frame(&ctx, app, vec![enter_up()]);
+    run_frame(&ctx, app, vec![enter_key(false)]);
+    assert_eq!(app.dialogs.open_name(), None, "a new press of Enter presses Cancel");
+}
+
+#[test]
+fn a_held_enter_leaves_dialogs_that_start_on_cancel_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("session.save_as", json!({"path": dir.path().join("Song.scraft")})).unwrap();
+    app.run("track.new", json!({"kind": "audio"})).unwrap();
+    let tracks = app.engine.session().tracks.len();
+
+    menus::invoke_menu(&mut app, "session.revert", "File > Revert to Saved...");
+    a_held_enter_leaves_it_open(&mut app, "save_changes");
+    assert_eq!(app.engine.session().tracks.len(), tracks, "and keeps the changes");
+
+    // A mix that would replace a file.
+    let mix = dir.path().join("Mix.wav");
+    std::fs::write(&mix, "an older mix").unwrap();
+    menus::invoke_menu(&mut app, "file.bounce_mix", "File > Bounce Mix...");
+    let Some(Dialog::Bounce { path, .. }) = &mut app.dialogs.open else { panic!("Bounce Mix is open") };
+    *path = mix.to_string_lossy().into_owned();
+    a_held_enter_leaves_it_open(&mut app, "bounce");
+    assert_eq!(std::fs::read(&mix).unwrap(), b"an older mix");
+
+    // A length that can't be used greys OK out, so Cancel has the focus.
+    let clip = app.engine.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id;
+    app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    menus::invoke_menu(&mut app, "clip.loop", "Clip > Loop...");
+    let Some(Dialog::Loop { by, length, .. }) = &mut app.dialogs.open else { panic!("Clip Looping is open") };
+    (*by, *length) = (LoopBy::Length, "no length".into());
+    a_held_enter_leaves_it_open(&mut app, "clip_looping");
+}
+
 /// Only the Delete Track question ignores a held Enter on its focused OK (#1978). Every other dialog's OK, such as
 /// Group's, still answers a repeated Enter when it has the focus, as before.
 #[test]
@@ -378,6 +496,112 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
     assert!(s.tracks.iter().all(|t| t.clips().is_empty()), "no clips");
     assert!(h.state().engine.path.is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_arrow_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let file = dir.join("Hard Techno.scraft");
+    let mut maker = soundcraft_engine::Engine::default();
+    maker.execute("event.tempo", &json!({"bpm": 150.0, "at": 0})).unwrap();
+    maker.execute("track.new", &json!({"name": "HT Drums", "kind": "instrument"})).unwrap();
+    maker.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.template_dir = Some(dir.clone());
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    until_templates_read(&mut h);
+    // Blank, Demo, then the folder's template: the arrows move two down from Blank, Enter picks.
+    assert!(h.query_by_label_contains("150  Hard Techno").is_some(), "the template is listed, tempo first");
+    h.get_by_role_and_label(Role::RadioButton, "Blank session").focus();
+    h.run_steps(2);
+    for key in [Key::ArrowDown, Key::ArrowDown, Key::Enter] {
+        h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::NewSession { template, .. }) if *template == file.to_string_lossy()));
+    // What the template starts is said as the pick changes.
+    let said: Vec<String> = h.query_all_by_role(Role::Status).filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label()).collect();
+    assert!(said.iter().any(|l| l.starts_with("Hard Techno:") && l.contains("150 BPM")), "{said:?}");
+    enter_on(&mut h, "Create");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert!(h.state().engine.session().track_by_name("HT Drums").is_some(), "the picked template's tracks");
+}
+
+#[test]
+fn file_new_says_why_the_templates_folder_cannot_be_read_instead_of_calling_it_empty() {
+    // A file where the folder should be cannot be listed on any platform, whoever runs the test.
+    let tmp = tempfile::tempdir().unwrap();
+    let not_a_folder = tmp.path().join("Templates");
+    std::fs::write(&not_a_folder, b"not a folder").unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.template_dir = Some(not_a_folder.clone());
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    until_templates_read(&mut h);
+    assert!(h.query_by_label_contains("are listed here").is_none(), "not the empty-library hint");
+    assert!(h.query_by_label_contains(&not_a_folder.to_string_lossy()).is_some(), "the failure is shown");
+}
+
+#[test]
+fn file_new_opens_at_once_and_a_late_template_list_reaches_only_its_own_form() {
+    // Each listing waits until the test lets it go, as a large library or a slow drive would.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let read = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = read.clone();
+    let list = std::sync::Arc::new(move |_: &str| {
+        let _ = wait.lock().unwrap().recv();
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![json!({"path": "Late.scraft", "name": "Late", "bpm": 99.0, "meter": "4/4", "sample_rate": 48_000, "tracks": [], "busses": []})])
+    });
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services { list_templates: Some(list.clone()), ..Services::default() });
+    // Each reading thread holds a clone of `list` until it has published its result: back at this count, none runs.
+    let idle = std::sync::Arc::strong_count(&list);
+    // Lets the next listing go and runs the app once that listing is published, or fails after a deadline.
+    let release = |h: &mut Harness<'_, SoundApp>, n: usize| {
+        go.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while read.load(Ordering::SeqCst) < n || std::sync::Arc::strong_count(&list) > idle {
+            assert!(std::time::Instant::now() < deadline, "template listing {n} was not published in time");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run_steps(5);
+    };
+    app.dialogs.template_dir = Some(PathBuf::from("Templates"));
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    let late = |h: &Harness<'_, SoundApp>| h.query_by_label_contains("99  Late").is_some();
+
+    // The form is up while the folder is still being read, and Blank creates a session at once.
+    assert!(h.query_by_label_contains(READING).is_some(), "it says the folder is being read");
+    assert!(h.query_by_label("Blank session").is_some() && !late(&h));
+    enter_on(&mut h, "Create");
+    assert_eq!(h.state().dialogs.open_name(), None, "Create did not wait for the list");
+    release(&mut h, 1);
+    assert_eq!(h.state().dialogs.open_name(), None, "the late list opened nothing");
+
+    // A form replaced while its list is read: the late list does not show in the one in its place.
+    menus::invoke_menu(h.state_mut(), "session.new", "File > New...");
+    h.run_steps(3);
+    menus::invoke_menu(h.state_mut(), "setup.session", "Setup > Session");
+    h.run_steps(3);
+    release(&mut h, 2);
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::Session { .. })));
+    assert!(!late(&h) && h.query_by_label_contains(READING).is_none(), "Session Setup shows no templates");
+
+    // A New Session of its own gets its list once it is read.
+    menus::invoke_menu(h.state_mut(), "session.new", "File > New...");
+    h.run_steps(3);
+    assert!(h.query_by_label_contains(READING).is_some() && !late(&h));
+    release(&mut h, 3);
+    until_templates_read(&mut h);
+    assert!(late(&h), "the list comes in once read");
 }
 
 #[test]
