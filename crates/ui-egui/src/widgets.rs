@@ -1784,8 +1784,21 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
     let pass = menu_pass(ctx);
     let drawn = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<(egui::ViewportId, u64)>>(field.id.with("drawn")).replace(pass));
     let opens = !drawn.is_some_and(|drawn| drawn_last_pass(ctx, drawn));
-    if (opens || ctx.memory(|m| m.focused()).is_none()) && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        field.request_focus();
+    if opens {
+        // An Enter still down from opening the menu is not the user's Enter in the field: [`entered`] waits for its release.
+        let down = enter_is_down(ctx);
+        ctx.data_mut(|d| d.insert_temp(field.id.with("enter_held_since_open"), down));
+    }
+    // Escape closes the menu and Tab moves on to its other items: neither takes the keys back to the field.
+    let leaving = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab))
+        || craft_ui::runtime::keys::pass_events(ctx).iter().any(|(_, e)| matches!(e, egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }));
+    // Craft keeps a Tab inside an egui menu on the field's own stop, so the move to the next item is made here: the
+    // first menu item drawn after the field takes the focus (`controls::Action`).
+    if (field.has_focus() || ctx.text_edit_focused()) && fresh_press(ctx, |key, mods| key == egui::Key::Tab && !mods.shift) {
+        crate::controls::hand_focus_to_next_menu_item(ctx);
+    }
+    if (opens || ctx.memory(|m| m.focused()).is_none()) && !leaving {
+        crate::controls::take_input_focus(field);
     }
 }
 
@@ -1793,7 +1806,29 @@ pub(crate) fn menu_field_has_keys(field: &egui::Response) {
 /// held down from opening the menu doesn't.
 pub(crate) fn entered(field: &egui::Response) -> bool {
     let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
-    field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter))
+    let held = enter_is_down(&field.ctx);
+    let still = held && field.ctx.data(|d| d.get_temp::<bool>(field.id.with("enter_held_since_open"))).unwrap_or(false);
+    if !held {
+        field.ctx.data_mut(|d| d.remove_temp::<bool>(field.id.with("enter_held_since_open")));
+    }
+    !still
+        && ((field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter)))
+            || (crate::controls::input_submitted(field) && fresh_press(&field.ctx, |key, _| key == egui::Key::Enter)))
+}
+
+/// Whether this pass has a press of a key `wanted` says yes to that is not a repeat: neither flagged so, nor of a key
+/// Craft's key stage saw pressed again with no release since the last press, which is how a held key arrives when the
+/// platform does not flag it. Reads the stage's record because a press it routes to a focused control is gone from the
+/// raw input.
+pub(crate) fn fresh_press(ctx: &egui::Context, wanted: impl Fn(egui::Key, egui::Modifiers) -> bool) -> bool {
+    craft_ui::runtime::keys::pass_events(ctx).iter().any(|(place, e)| {
+        matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if wanted(*key, *modifiers))
+            && craft_ui::runtime::keys::key_repeat_at(ctx, *place) != Some(true)
+    })
+}
+
+fn enter_is_down(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_down(egui::Key::Enter)) || craft_ui::runtime::keys::key_down(ctx, craft_keymap::Key::Enter)
 }
 
 /// The pass that draws a menu with a name field in it, for [`drawn_last_pass`]. Each viewport counts its own passes.

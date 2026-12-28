@@ -147,6 +147,11 @@ fn paint_text(ui: &mut Ui, galley: &egui::Galley, id: egui::Id, rect: egui::Rect
         })
         .collect();
     let response = Text::spans(&runs).id(id).elide(how).show_at(ui, rect);
+    if galley.job.text.is_empty() {
+        // An empty caption would own no accessibility node, so the live region some callers hang on it (the plugin
+        // browser's note) could not be set. egui's own label registers one for empty text too.
+        ui.interact(rect, id, egui::Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), ""));
+    }
     ui.ctx().accesskit_node_builder(response.id, |node| node.clear_label());
     response
 }
@@ -239,6 +244,9 @@ impl Widget for Action {
                 && let Some(rows) = ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<PickerRows>("picker_rows"))
             {
                 rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((response.clone(), self.selected == Some(true)));
+            }
+            if response.enabled() && ui.data_mut(|data| data.remove_temp::<u64>(next_menu_item_id())) == Some(ui.ctx().cumulative_pass_nr()) {
+                response.request_focus();
             }
             response.widget_info(|| match self.selected {
                 Some(selected) => egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label),
@@ -545,11 +553,44 @@ impl Widget for Input<'_> {
         let width = self.width.unwrap_or(ui.spacing().text_edit_width).min(ui.available_width()).max(ui.spacing().interact_size.x);
         let (auto, rect) = ui.allocate_space(egui::vec2(width, ui.spacing().interact_size.y));
         let id = self.id.unwrap_or(auto);
-        let edit = self.field.id(id).show_at(ui, rect);
+        // A focus asked for from outside ([`take_input_focus`]) goes through Craft's own stop: egui's focus on the field's id
+        // alone is not the text part, which would not take the typing or the Enter.
+        // A sizing pass of the menu around it (drawn invisibly) is not the pass that takes it.
+        let drawn = ui.is_visible() && !craft_ui::runtime::measure::active(ui.ctx());
+        let asked = drawn && ui.ctx().data_mut(|d| d.remove_temp::<bool>(id.with("take_focus"))).unwrap_or(false);
+        let field = if asked { self.field.request_focus(craft_ui::runtime::focus::FocusRequest::Take) } else { self.field };
+        let edit = field.id(id).show_at(ui, rect);
         let mut response = edit.response;
         if edit.events.landed().is_some() {
             response.mark_changed();
         }
+        if edit.submitted {
+            let pass = response.ctx.cumulative_pass_nr();
+            response.ctx.data_mut(|d| d.insert_temp(response.id.with("input_submitted"), pass));
+        }
         response
     }
+}
+
+/// Whether Craft's text field behind `input` took a submitting Enter in this pass. Craft takes that press out of the raw
+/// input and the field keeps the keyboard, so neither `lost_focus` nor the events tell it.
+pub(crate) fn input_submitted(input: &Response) -> bool {
+    let pass = input.ctx.cumulative_pass_nr();
+    input.ctx.data(|d| d.get_temp::<u64>(input.id.with("input_submitted"))) == Some(pass)
+}
+
+/// Gives the keyboard to `input`'s text part in the next pass: what `request_focus` on its response should mean.
+pub(crate) fn take_input_focus(input: &Response) {
+    input.ctx.data_mut(|d| d.insert_temp(input.id.with("take_focus"), true));
+    input.ctx.request_repaint();
+}
+
+fn next_menu_item_id() -> egui::Id {
+    egui::Id::unique("next_menu_item_takes_focus")
+}
+
+/// A forward Tab inside an egui menu moves from Craft's field to the next enabled menu item in this pass.
+pub(crate) fn hand_focus_to_next_menu_item(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(next_menu_item_id(), pass));
 }

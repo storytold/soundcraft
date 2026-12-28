@@ -1423,7 +1423,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                     if ui.action(crate::localization::text("Save")).clicked() || enter {
                         asks.push(Ask::SavePreset(at, b.preset_name.clone()));
                         // The menu closes once the name is taken ([`PluginBrowser::named`]); until then the keys stay here.
-                        field.request_focus();
+                        crate::controls::take_input_focus(&field);
                     }
                 });
                 menu.response.on_disabled_hover_text(crate::localization::text(why_not));
@@ -1454,7 +1454,11 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                 asks.push(Ask::Select(at, Some(name.to_string())));
             }
             if own {
-                let menu = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                let mut menu = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                // Craft's button reports no secondary click through egui's `secondary_clicked`: the pointer says it.
+                if resp.contains_pointer() && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)) {
+                    menu = menu.open_memory(Some(egui::SetOpenCommand::Bool(true)));
+                }
                 menu.show(|ui| {
                     let b = &mut app.plugin_browser;
                     b.name_from(Some(name), ui.ctx(), || name.to_string());
@@ -1467,7 +1471,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                     if ui.action(crate::localization::text("Rename")).clicked() || enter {
                         asks.push(Ask::RenamePreset(at, name.to_string(), b.preset_name.clone()));
                         // The menu closes once the name is taken ([`PluginBrowser::named`]); until then the keys stay here.
-                        field.request_focus();
+                        crate::controls::take_input_focus(&field);
                     }
                     if ui.action(crate::localization::text("Delete")).clicked() {
                         asks.push(Ask::DeletePreset(at, name.to_string()));

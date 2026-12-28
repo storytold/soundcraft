@@ -952,7 +952,7 @@ fn preset_menu(
                 ui.close();
             } else {
                 // The menu stays open for another name, and the keys stay with it.
-                field.request_focus();
+                crate::controls::take_input_focus(&field);
             }
         }
     });

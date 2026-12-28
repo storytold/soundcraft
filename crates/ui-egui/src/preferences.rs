@@ -1296,7 +1296,11 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     let caption = ui.caption(label(text));
                     let mut shown = crate::localization::text(value).to_string();
                     // The value can't be scrolled while it is off, so the field is wide enough to show it.
-                    ui.add(crate::controls::Input::new(&mut shown).desired_width(96.0)).labelled_by(caption.id);
+                    // Wide enough for all of the text and the field's own inset on both sides.
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let text = ui.painter().layout_no_wrap(shown.clone(), font, egui::Color32::PLACEHOLDER).size().x;
+                    let width = 96.0_f32.max(text + 4.0 * ui.spacing().button_padding.x + 4.0);
+                    ui.add(crate::controls::Input::new(&mut shown).desired_width(width)).labelled_by(caption.id);
                 });
             })
             .response

@@ -207,6 +207,7 @@ enum Ask {
     View(View),
     Fold(String),
     FullBrowser,
+    ControlFocused,
     Close,
 }
 
@@ -246,6 +247,14 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
 }
 
+/// The dock holds egui focus on behalf of its Craft controls. Its rectangle covers the whole
+/// workspace, so remember the actual component before Escape releases the keyboard.
+fn note_focus(asks: &mut Vec<Ask>, response: &egui::Response) {
+    if craft_ui::runtime::focus::is_focused(&response.ctx, response.id) {
+        asks.push(Ask::ControlFocused);
+    }
+}
+
 /// Whether something in the panel's `rect` other than the search field has the keyboard.
 fn control_focused(ui: &Ui, rect: Rect) -> bool {
     let focused = ui.ctx().memory(egui::Memory::focused).filter(|&id| id != search_id());
@@ -273,6 +282,7 @@ fn title_bar(app: &SoundApp, ui: &mut Ui, t: &Tokens, aim: Option<(TrackId, usiz
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let close = ui.add(crate::controls::Action::new(egui::RichText::new("×").font(regular(18.0))).frame(false).min_size(vec2(32.0, 32.0)));
             close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Close")));
+            note_focus(asks, &close);
             if close.clicked() {
                 asks.push(Ask::Close);
             }
@@ -362,6 +372,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                 ui.choose(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
             }
         });
+        note_focus(asks, &category.response);
         category.response.accessible_name(crate::localization::text("Category"));
     });
     let (group, view) = (s.group, s.view);
@@ -441,7 +452,8 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Favorite(*i));
         }
     }
-    if esc && (focused.is_some() || app.plugin_slot.item_focused) {
+    let panel_has_keys = focused.is_some() || app.plugin_slot.item_focused;
+    if panel_has_keys && (esc || crate::widgets::fresh_press(ui.ctx(), |key, _| key == Key::Escape)) {
         app.plugin_slot.focus_search.here(ui.ctx());
     }
     app.plugin_slot.item_focused = focused.is_some() || ui.ctx().memory(|m| groups.iter().any(|g| m.has_focus(group_id(&g.title))));
@@ -741,7 +753,10 @@ fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         {
             asks.push(Ask::Insert(i, s.selected_preset.clone()));
         }
-        if ui.add_sized(vec2(full_w, 32.0), full).clicked() {
+        let full = ui.add_sized(vec2(full_w, 32.0), full);
+        note_focus(asks, &insert);
+        note_focus(asks, &full);
+        if full.clicked() {
             asks.push(Ask::FullBrowser);
         }
     });
@@ -819,6 +834,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
             // The floating browser takes over the pick; the docked panel stays where it is.
             app.ui.show_plugin_browser = true;
         }
+        Ask::ControlFocused => app.plugin_slot.item_focused = true,
         Ask::Close => {
             app.plugin_slot.slot = None;
             app.ui.show_plugin_slot = false;
