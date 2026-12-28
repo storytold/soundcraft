@@ -324,6 +324,37 @@ fn add_key_change_asks_for_the_key_and_adds_it_at_the_insertion_point() {
     assert_eq!(h.state().engine.session().key_signatures, expected);
 }
 
+/// The menu item adds even where a change sits at the insertion point: undoing that change while the dialog is open
+/// does not turn OK into a refused edit, and a file's several changes there are all replaced.
+#[test]
+fn add_key_change_at_an_occupied_position_still_adds() {
+    let mut h = harness(|app| {
+        app.run("event.add_key_change", serde_json::json!({"key": "Db major", "at": 96_000})).unwrap();
+        app.run("edit.select", serde_json::json!({"start": 96_000})).unwrap();
+        menus::invoke_menu(app, "event.add_key_change", "Event > Add Key Change...");
+    });
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::KeyChange { edits: false, .. })), "the menu opens an Add");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.session().key_signatures.is_empty());
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.session().key_signatures, [(96_000, "Db major".to_owned())]);
+
+    h.state_mut().engine.session_mut().key_signatures = vec![(96_000, "A major".to_owned()), (96_000, "E major".to_owned())];
+    let app = h.state_mut();
+    app.run("edit.select", serde_json::json!({"start": 96_000})).unwrap();
+    menus::invoke_menu(app, "event.add_key_change", "Event > Add Key Change...");
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "Minor").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(3);
+    let keys = &h.state().engine.session().key_signatures;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(keys[0].1.ends_with("minor"), "{keys:?}");
+}
+
 /// Opens Elastic Properties from its menu item for the first clips of the demo's `tracks`, once `before` has run on them.
 fn elastic_form(tracks: &[&str], before: impl FnOnce(&mut SoundApp, &[ClipId])) -> (AppHarness, Vec<ClipId>) {
     let mut clips = Vec::new();

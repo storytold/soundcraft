@@ -129,7 +129,8 @@ pub enum Dialog {
         at: Samples,
         bpm: f64,
     }, // from double-clicking the tempo ruler
-    /// A key change at `at`: a new one, or with `edits` the one that is there.
+    /// A key change at `at`: a new one that replaces what is there (Event > Add Key Change), or with `edits` the one that
+    /// is there (the Key ruler).
     KeyChange {
         at: Samples,
         key: soundcraft_engine::keys::Key,
@@ -510,10 +511,21 @@ impl Dialogs {
         true
     }
 
-    /// The Key Change dialog for `at`, filled in with the key in force there. OK adds a change, or edits the one at `at`.
+    /// The Key Change dialog the Key ruler opens for `at`, filled in with the key in force there. OK edits the change at
+    /// `at`, or adds one when none is there.
     pub(crate) fn open_key_change(&mut self, e: &Engine, at: Samples) {
-        let key = crate::edit_window::key_at(e.session(), at);
         let edits = e.session().key_signatures.iter().any(|(t, _)| *t == at);
+        self.open_key_change_as(e, at, edits);
+    }
+
+    /// The Key Change dialog Event > Add Key Change opens for `at`. OK always adds: the key it picks replaces what the
+    /// position holds, also when a change there is gone by then.
+    pub(crate) fn open_add_key_change(&mut self, e: &Engine, at: Samples) {
+        self.open_key_change_as(e, at, false);
+    }
+
+    fn open_key_change_as(&mut self, e: &Engine, at: Samples, edits: bool) {
+        let key = crate::edit_window::key_at(e.session(), at);
         self.set(Dialog::KeyChange { at, key, picked: key, edits });
     }
 
@@ -803,7 +815,7 @@ impl Dialogs {
                 Dialog::Number { cmd: id.into(), title: "Quantize strength".into(), key: "strength".into(), value: 100.0, suffix: "%".into() }
             }
             "event.add_key_change" => {
-                self.open_key_change(e, e.session().edit.selection.start.max(0));
+                self.open_add_key_change(e, e.session().edit.selection.start.max(0));
                 return true;
             }
             "edit.fades_create" => Dialog::Fades { shape: "equal power".into() },
