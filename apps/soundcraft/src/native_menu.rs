@@ -166,10 +166,11 @@ impl Default for OtherViewports {
 pub(crate) const KEY_WAIT: Duration = Duration::from_millis(500);
 
 impl eframe::ViewportHooks for OtherViewports {
-    fn raw_input(&self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if raw.viewport_id == egui::ViewportId::ROOT {
             return;
         }
+        soundcraft_ui_egui::mix_window::separate_raw_input(ctx, raw);
         if acts(raw) {
             self.acted.store(true, Ordering::Relaxed);
         }

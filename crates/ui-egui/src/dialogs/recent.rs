@@ -180,43 +180,8 @@ impl SoundApp {
     }
 }
 
-/// The File › Open Recent submenu. During a pass its sessions are greyed out, as Open Session is.
-pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
-    ui.menu_button(crate::localization::text("Open Recent"), |ui| {
-        if app.ui.recent_sessions.is_empty() {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("No Recent Sessions")));
-            return;
-        }
-        let exists = app.recent_exists(Some(ui.ctx()));
-        let waits = app.engine.blocked_while_recording("session.open");
-        let mut open = None;
-        for (i, path) in app.ui.recent_sessions.iter().enumerate() {
-            let here = exists.get(i).copied().unwrap_or(true);
-            let text = if here { label(path) } else { crate::localized_format!("{}  (missing)", label(path)) };
-            let why_not = if here {
-                format!("{path}\n{}", crate::localization::text("Stop recording first"))
-            } else {
-                crate::localized_format!("{path}\nnot found", path = path)
-            };
-            let r = ui.add_enabled(here && !waits, egui::Button::new(text)).on_hover_text(path.as_str()).on_disabled_hover_text(why_not);
-            if r.clicked() {
-                open = Some(path.clone());
-            }
-        }
-        ui.separator();
-        if ui.button(crate::localization::text("Clear Recent")).clicked() {
-            clear(app);
-            ui.close();
-        }
-        if let Some(path) = open {
-            ui.close();
-            open_session(app, &path);
-        }
-    });
-}
-
 /// File › Open Recent as data, for a menu bar the host draws (see `menus::dynamic`): the same
-/// entries as [`menu`].
+/// entries as the in-window bar's Open Recent submenu (`menubar`).
 pub(crate) fn entries(app: &mut SoundApp) -> Vec<crate::menus::dynamic::Entry> {
     use crate::menus::dynamic::{Action, Entry};
     if app.ui.recent_sessions.is_empty() {
