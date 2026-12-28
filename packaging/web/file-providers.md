@@ -3,7 +3,7 @@
 This web capability is **disabled by default**. Installing the WASM API does not register storage,
 show provider recent files, or change local saving. The same-origin embedding host explicitly
 registers one provider and one authenticated account namespace. Desktop and engine/CLI paths,
-Save a Copy and exports retain their existing behavior. There is no bundled server, login,
+Save Session Copy In... and exports retain their existing behavior. There is no bundled server, login,
 filesystem mount or dependency on a private deployment.
 
 The integration is a trusted same-origin capability, not a sandbox for arbitrary JavaScript.
@@ -42,7 +42,7 @@ and accompanying fields (including bytes) from event.detail. The API exposes:
 - snapshot() reports connected/enabled, provider identity, resources, active document and pending work.
 
 Every interactive Save and Save As emits saveDialog with requestId, documentId, revision, name,
-saveAs and the existing resourceId where relevant. Repeated Save while pending is coalesced.
+saveAs and the existing resourceId where relevant. Repeated Save (or repeated Save As) while pending is coalesced; the other kind is refused until the open choice is resolved.
 After the choice, the editor freezes native document state and all supported media. A provider
 save event owns bytes (Uint8Array), bytesLength, destination=provider and the exact captured
 revision. The host MUST acknowledge only after durable persistence. Later edits remain dirty.
@@ -62,7 +62,8 @@ The host must not claim a successful save for a native-project JSON with missing
 
 Disabling stops new provider choices while retaining document bindings and pending work. Interactive
 Save and Save As on a linked document or pending save are explicitly refused while disabled. Re-enable
-the provider to save it, or use Save a Copy for a device download. This refusal does not deliver bytes,
+the provider to save it, or use Save Session Copy In... to write a copy to this device (it
+does not produce the `.scraftz` bundle that Save downloads on the web). This refusal does not deliver bytes,
 clear dirty state or acknowledge a provider checkpoint. Unlinked documents keep their original local
 save behavior.
 

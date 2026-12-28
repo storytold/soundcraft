@@ -174,8 +174,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No parameters." => "Nenhum parâmetro.",
         "No Recent Sessions" => "Nenhuma sessão recente",
-        "Re-enable the provider before saving this linked or pending project; use Save a Copy for a device download" => {
-            "Reative o provedor antes de salvar este projeto vinculado ou pendente. Use Salvar uma cópia para baixar no dispositivo"
+        "Re-enable the provider before saving this linked or pending project, or use Save Session Copy In... to write a copy to this device" => {
+            "Reative o provedor antes de salvar este projeto vinculado ou pendente, ou use Salvar cópia da sessão em... para gravar uma cópia neste dispositivo"
         }
         "Finish or cancel the pending provider operation before replacing the session" => {
             "Conclua ou cancele a operação pendente do provedor antes de substituir a sessão"
@@ -196,6 +196,16 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Recent — {label}" => "Recentes — {label}",
         "No recent provider files." => "Nenhum arquivo recente do provedor.",
         "Recent on this device" => "Recentes neste dispositivo",
+        "Saved to the provider. The close, open or quit that followed was cancelled; repeat it to continue." => {
+            "Salvo no provedor. O fechamento, a abertura ou a saída que viria em seguida foi cancelado; repita a ação para continuar."
+        }
+        "Finish or cancel the open save choice first" => "Conclua ou cancele a escolha de salvamento aberta primeiro",
+        "{name} was not imported because the session changed" => "{name} não foi importado porque a sessão mudou",
+        "unknown or unavailable provider resource" => "Recurso do provedor desconhecido ou indisponível",
+        "too many pending provider reads" => "Há leituras do provedor pendentes demais",
+        "file provider event queue is full; consume events before retrying" => {
+            "A fila de eventos do provedor de arquivos está cheia; consuma os eventos antes de tentar novamente"
+        }
         "Non-destructive, applied at playback to the selected MIDI tracks." => {
             "Não destrutivo; aplicado durante a reprodução às faixas MIDI selecionadas."
         }

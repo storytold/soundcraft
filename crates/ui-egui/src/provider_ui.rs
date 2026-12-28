@@ -11,9 +11,10 @@ pub fn choose(app: &mut SoundApp, id: &str) -> Option<Result<Value, String>> {
     let doc = document_id(app);
     if !host.enabled() {
         if matches!(id, "session.save" | "session.save_as") && (host.bound(doc) || host.pending_for(doc)) {
-            return Some(Err(
-                text("Re-enable the provider before saving this linked or pending project; use Save a Copy for a device download").into()
-            ));
+            return Some(Err(text(
+                "Re-enable the provider before saving this linked or pending project, or use Save Session Copy In... to write a copy to this device",
+            )
+            .into()));
         }
         return None;
     }
@@ -99,6 +100,10 @@ pub fn finish_close_capture(app: &mut SoundApp, capture: &crate::file_providers:
     let ready = durable && document_id(app) == after.doc && app.engine.revision == capture.revision && can_replace_session(app, ctx);
     if !ready {
         crate::dialogs::discard_provider_close(app);
+        if durable {
+            app.ui.status =
+                app.ui.language.text("Saved to the provider. The close, open or quit that followed was cancelled; repeat it to continue.").into();
+        }
         return;
     }
     if let Err(error) = crate::dialogs::resume_provider_close(app, &after.next.0, after.next.1) {
@@ -130,8 +135,10 @@ pub fn publish(app: &SoundApp) {
 }
 
 /// Provider recent files are separate from device paths and remain account-scoped.
-pub fn recent(app: &SoundApp, ui: &mut egui::Ui) {
-    app.services.file_providers.recent_ui(ui);
+pub fn recent(app: &mut SoundApp, ui: &mut egui::Ui) {
+    if let Some(error) = app.services.file_providers.recent_ui(ui) {
+        app.ui.status = app.ui.language.text(&error).into();
+    }
 }
 
 /// Install a fully decoded provider session after every asset has been validated.
@@ -152,12 +159,18 @@ pub fn can_replace_session(app: &SoundApp, ctx: &egui::Context) -> bool {
         && app.gesture.is_none()
         && !app.pointer_down
         // Logic receives provider replies before widgets apply this pass's raw input.
-        && !ctx.input(|input| !input.events.is_empty() || !input.raw.dropped_files.is_empty() || input.pointer.any_down())
+        && !ctx.input(|input| input.events.iter().any(can_edit) || !input.raw.dropped_files.is_empty() || input.pointer.any_down())
         && !app.engine.transport.recording
         && !app.imports.busy()
         && app.bounce.is_none()
         && app.dialogs.open.is_none()
         && !app.services.file_providers.pending_for(document_id(app))
+}
+
+/// Whether an input event may still change the document when this pass's widgets apply it.
+/// Hover movement and focus changes never do, so they cannot block a replacement.
+fn can_edit(event: &egui::Event) -> bool {
+    !matches!(event, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone | egui::Event::WindowFocused(_))
 }
 
 /// Safe suggested filename; project names may contain path separators or be long UTF-8.
@@ -191,6 +204,7 @@ mod tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod provider_routing_tests {
     use super::*;
+    use crate::file_providers::{Capture, Command};
 
     #[test]
     fn disabled_linked_or_pending_save_cannot_fall_through_to_device_saving() {
@@ -259,6 +273,39 @@ mod provider_routing_tests {
         assert_eq!(repeated["requestId"], chosen["requestId"]);
         assert!(host.take_events().is_empty(), "an existing chooser must not emit a second dialog");
         assert_eq!(app.engine.revision, before, "a choice must not mutate document state");
+    }
+
+    #[test]
+    fn save_as_and_save_never_share_one_open_chooser() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let host = app.services.file_providers.clone();
+        host.set_session("0123456789abcdef0123456789abcdef".into()).unwrap();
+        host.connect("test".into(), "Provider".into(), "account".into()).unwrap();
+        let doc = document_id(&app);
+        host.bind(&crate::file_providers::Capture { doc, revision: 1, name: "Linked.scraftz".into(), save_as: false }, "linked".into());
+
+        let save = choose(&mut app, "session.save").unwrap().unwrap();
+        let save = save["requestId"].as_str().unwrap().to_owned();
+        assert_eq!(host.take_events()[0].metadata["resourceId"], "linked");
+        assert!(choose(&mut app, "session.save_as").unwrap().is_err(), "Save As must not be absorbed by the open Save chooser");
+        assert!(host.take_events().is_empty());
+        host.resolve_dialog(&save, "cancel", "").unwrap();
+
+        let save_as = choose(&mut app, "session.save_as").unwrap().unwrap();
+        let save_as = save_as["requestId"].as_str().unwrap().to_owned();
+        assert_ne!(save_as, save);
+        let events = host.take_events();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].metadata["resourceId"].is_null(), "Save As asks for a new file");
+        assert!(choose(&mut app, "session.save").unwrap().is_err(), "Save must not be absorbed by the open Save As chooser");
+        assert!(host.take_events().is_empty());
+
+        host.resolve_dialog(&save_as, "provider", "").unwrap();
+        let mut commands = host.take_commands();
+        let Command::Save { request, doc, name, save_as, .. } = commands.remove(0) else { panic!("expected Save command") };
+        assert!(save_as);
+        host.capture(&request, Capture { doc, revision: app.engine.revision, name, save_as }, vec![1]).unwrap();
+        assert!(host.take_events()[0].metadata["resourceId"].is_null(), "the default name must not overwrite the linked file");
     }
 
     #[test]
@@ -386,6 +433,27 @@ mod provider_routing_tests {
             drop(app);
             std::fs::remove_dir(directory).unwrap();
         }
+    }
+
+    #[test]
+    fn hover_movement_and_focus_do_not_refuse_a_provider_open() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        let epoch = app.doc_epoch;
+        let events =
+            vec![egui::Event::PointerMoved(egui::pos2(4.0, 5.0)), egui::Event::MouseMoved(egui::vec2(1.0, 1.0)), egui::Event::WindowFocused(true)];
+        let mut checked = false;
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            if checked {
+                return;
+            }
+            checked = true;
+            assert!(can_replace_session(&app, ui.ctx()), "a hover is not an edit");
+            install_session(&mut app, soundcraft_model::Session::default(), ui.ctx()).unwrap();
+        })
+        .drop_without_applying_deltas();
+        assert!(checked);
+        assert_ne!(app.doc_epoch, epoch);
     }
 
     #[test]

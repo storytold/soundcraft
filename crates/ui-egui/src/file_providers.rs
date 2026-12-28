@@ -262,7 +262,8 @@ impl Host {
         self.choose_request(doc, revision, name, save_as).map(|_| ())
     }
 
-    /// The live chooser's ID, never the ID of an already captured or acknowledged snapshot.
+    /// The live chooser's ID (a repeated Save or Save As shares it; the other kind is refused),
+    /// never the ID of an already captured or acknowledged snapshot.
     pub(crate) fn choose_request(&self, doc: u64, revision: u64, name: String, save_as: bool) -> Result<Option<String>, String> {
         if !valid_name(&name) {
             return Err("invalid provider filename".into());
@@ -271,8 +272,14 @@ impl Host {
         if s.identity.is_none() || !s.enabled {
             return Err("file provider is disabled".into());
         }
-        if let Some((request, _)) = s.dialogs.iter().find(|(_, dialog)| dialog.doc == doc) {
-            return Ok(Some(request.clone()));
+        if let Some((request, dialog)) = s.dialogs.iter().find(|(_, dialog)| dialog.doc == doc) {
+            // Only the same kind of save shares a chooser: Save As asks for a new file and must
+            // never become an overwrite of the linked one (nor the reverse).
+            return if dialog.save_as == save_as {
+                Ok(Some(request.clone()))
+            } else {
+                Err(crate::localization::text("Finish or cancel the open save choice first").into())
+            };
         }
         if s.pending(doc) {
             return Ok(None);
@@ -582,28 +589,29 @@ impl Host {
             "resources":s.resources, "documents":s.documents, "pending":s.busy()})
     }
 
-    /// Native Home/Open view, separate from paths belonging to this device.
-    pub fn recent_ui(&self, ui: &mut egui::Ui) {
+    /// Native Home/Open view, separate from paths belonging to this device. A refused open is
+    /// returned, not drawn: the click closes the menu, so the caller reports it on the status line.
+    pub fn recent_ui(&self, ui: &mut egui::Ui) -> Option<String> {
         let (label, resources) = {
             let s = self.state();
-            let Some(identity) = s.identity.as_ref().filter(|_| s.enabled) else {
-                return;
-            };
+            let identity = s.identity.as_ref().filter(|_| s.enabled)?;
             (identity.label.clone(), s.resources.clone())
         };
         ui.heading(crate::localized_format!("Recent — {label}", label = label));
         if resources.is_empty() {
             ui.weak(crate::localization::text("No recent provider files."));
         }
+        let mut refused = None;
         for resource in resources {
             if ui.button(&resource.name).on_hover_text(&resource.updated_at).clicked()
                 && let Err(error) = self.request_open(&resource.id)
             {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                refused = Some(error);
             }
         }
         ui.separator();
         ui.weak(crate::localization::text("Recent on this device"));
+        refused
     }
 }
 

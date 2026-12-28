@@ -53,8 +53,10 @@ pub fn start() {
                     let engine = if query().contains("empty") { Engine::default() } else { soundcraft_engine::demo::demo_engine() };
                     let player = soundcraft_playback::Player::new(Arc::new(engine.session().clone()));
                     let app = SoundApp::new(engine, Some(player), Services::default()).with_control(crate::api::install(cc.egui_ctx.clone()));
-                    crate::file_providers::install(app.services.file_providers.clone(), cc.egui_ctx.clone())
-                        .map_err(|e| format!("file providers: {e:?}"))?;
+                    // The provider API is optional: without it the local editor still runs.
+                    if let Err(e) = crate::file_providers::install(app.services.file_providers.clone(), cc.egui_ctx.clone()) {
+                        log::error!("soundcraft-web: file provider API unavailable: {e:?}");
+                    }
                     Ok(Box::new(WebShell { app, providers: Default::default(), inbox: Rc::default(), samples: Rc::default() }))
                 }),
             )
@@ -188,20 +190,30 @@ impl WebShell {
         }
     }
 
-    /// A file picker or dropped-file read can finish after a different session opens.
+    /// A file picker or dropped-file read can finish after a different session opens. Such a read
+    /// is dropped, and the status line says so: the file must be picked or dropped again.
     fn finish_reads(&mut self) {
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
         for (document, purpose, name, bytes) in pending {
             if document == provider_ui::document_id(&self.app) {
                 self.handle(purpose, name, bytes);
+            } else {
+                self.skipped(&name);
             }
         }
         let samples = std::mem::take(&mut *self.samples.borrow_mut());
         for (document, read, bytes) in samples {
             if document == provider_ui::document_id(&self.app) {
                 self.app.load_sample_bytes(&read, bytes);
+            } else {
+                self.skipped(&read.name());
             }
         }
+    }
+
+    fn skipped(&mut self, name: &str) {
+        let _language = localization::enter(self.app.ui.language);
+        self.app.ui.status = localized_format!("{name} was not imported because the session changed", name = name);
     }
 
     fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) {

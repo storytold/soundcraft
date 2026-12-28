@@ -98,6 +98,11 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     let Some((name, bytes)) = app.dialogs.pending_session.take() else {
         return;
     };
+    // A provider chooser or save can start while the Save Changes prompt is open.
+    if app.services.file_providers.busy() {
+        app.ui.status = app.ui.language.text("Finish or cancel the pending provider operation first").into();
+        return;
+    }
     if crate::bounce::refuses_session_switch(app) {
         return;
     }

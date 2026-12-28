@@ -1903,6 +1903,29 @@ fn provider_close_continuation_cannot_follow_a_replaced_document() {
 }
 
 #[test]
+fn dont_save_on_a_browser_read_open_keeps_the_session_while_a_provider_chooser_is_pending() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count":1,"format":"mono"})).unwrap();
+    let host = app.services.file_providers.clone();
+    host.set_session("0123456789abcdef0123456789abcdef".into()).unwrap();
+    host.connect("test".into(), "Provider".into(), "account".into()).unwrap();
+    let incoming = soundcraft_model::Session { name: "Incoming".into(), ..Default::default() };
+    let bytes = soundcraft_engine::io::session_provider_bundle(&incoming).unwrap();
+    crate::dialogs::open_session_bytes(&mut app, "Incoming.scraftz".into(), bytes);
+    assert_eq!(app.dialogs.open_name(), Some("save_changes"), "the dirty session asks before opening the bytes");
+    // The Save Changes prompt is open, and File > Save starts a provider chooser meanwhile.
+    crate::provider_ui::choose(&mut app, "session.save").unwrap().unwrap();
+    let (doc, session) = (app.doc_epoch, app.engine.session_arc());
+
+    crate::dialogs::resume_provider_close(&mut app, "ui.open_pending_session", json!({})).unwrap();
+
+    assert_eq!(app.doc_epoch, doc, "Don't Save must not replace the document under a pending chooser");
+    assert!(std::sync::Arc::ptr_eq(&session, &app.engine.session_arc()));
+    assert!(host.pending_for(doc));
+    assert!(app.ui.status.contains("pending provider operation"), "{}", app.ui.status);
+}
+
+#[test]
 fn provider_ack_with_unconsumed_frame_input_keeps_the_saved_session_open() {
     #[derive(Debug)]
     struct PendingDrop;
