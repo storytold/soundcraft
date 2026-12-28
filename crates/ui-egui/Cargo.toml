@@ -72,5 +72,6 @@ tempfile = "3"
 workspace = true
 
 [build-dependencies]
+craft-fonts-build = { workspace = true }
 serde_json = { workspace = true }
 toml = "1"

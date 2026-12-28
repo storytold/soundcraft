@@ -805,6 +805,9 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// How many channels the audio input of the open player has, probed off the UI thread only when
+    /// `track.new` (or the New Tracks dialog) asks for audio tracks with no recorder open.
+    input_width: app::InputWidth,
     /// What the status line last said about Low Latency Monitoring, while that still holds.
     low_latency_said: Option<app::LowLatency>,
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
@@ -970,6 +973,9 @@ pub struct SoundApp {
     /// next draws, so a window not on screen catches up when it is shown. A window has a request only for a track
     /// it has a row or strip for, and a replaced session drops both.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
+    /// The marker a command just went to and brought into view, until its jump is made: a Stop before it may scroll
+    /// the view back first.
+    pub(crate) marker_shown: Option<soundcraft_time::Samples>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
     /// The strips the Mix window is narrowed to.
     pub(crate) mix_find: mix_window::MixFind,

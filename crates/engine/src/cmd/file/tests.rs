@@ -2241,6 +2241,10 @@ fn a_copy_and_an_export_say_when_an_imports_original_is_gone() {
     for (command, name) in [("session.save_copy", "Copy"), ("file.export_selected_tracks_as_session", "Export"), ("session.save", "Song")] {
         let path = dir.join(name).join("Song.scraft").to_string_lossy().into_owned();
         let saved = e.execute(command, &json!({"path": path, "tracks": tracks})).unwrap();
+        if command == "session.save_copy" {
+            assert_eq!(saved["audio_complete"], false);
+            assert_eq!(saved["linked_audio"], 2);
+        }
         let why = saved["warning"].as_str().unwrap_or_default();
         assert_eq!(why.matches("long.wav").count(), 1, "{command}: {saved}");
         assert_eq!(files_in(&dir.join(name).join("Audio Files")), 1, "{command}: the short take is copied");
