@@ -720,7 +720,11 @@ fn humanize_params(p: &Value) -> Result<HumanizeParams> {
         return Err(bad(HUMANIZE, "nothing to change: give velocity, timing or duration above 0"));
     }
     let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
-    Ok(HumanizeParams { opts, seed, indices: p.get("indices").filter(|v| !v.is_null()).map(|_| super::midi::indices(p)) })
+    let indices = match p.get("indices").filter(|v| !v.is_null()) {
+        Some(_) => Some(super::midi::indices(p, HUMANIZE)?),
+        None => None,
+    };
+    Ok(HumanizeParams { opts, seed, indices })
 }
 
 const HUMANIZE: &str = "event.humanize";
