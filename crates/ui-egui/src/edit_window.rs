@@ -268,7 +268,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     show_stopped(app, ui);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     views_button(app, ui, rulers_rect);
-    column_titles(ui, app.engine.session(), rulers_rect, &cols);
+    column_titles(ui, app.engine.session(), rulers_rect, &cols, app.ui.insert_slots == crate::mix_window::InsertLayout::List);
     if let Some(id) = app.edit_scroll_into_view.take() {
         scroll_into_view(app, id, tl.height());
     }
