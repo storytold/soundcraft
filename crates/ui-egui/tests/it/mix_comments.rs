@@ -256,7 +256,7 @@ fn the_comments_box_follows_the_volume_readout_in_focus_order() {
     let at_readout = order.iter().position(|(_, r)| *r == readout).expect("the volume readout has a node");
     let comments = at("Comments for Kick");
     assert!(at("Output for Kick") < at("Kick level") && at("Kick level") < at_readout && at_readout < comments, "{order:?}");
-    assert!(comments < at("Insert A for Keys"), "the next strip comes after: {order:?}");
+    assert!(comments < at("Preamp of Keys") && at("Preamp of Keys") < at("Insert A for Keys"), "the next strip comes after: {order:?}");
 
     let comments_rect = rect_of(&h, "Comments for Kick");
     h.get_by_label("Comments for Kick").focus();
@@ -269,7 +269,7 @@ fn the_comments_box_follows_the_volume_readout_in_focus_order() {
     press(&mut h, Modifiers::NONE, Key::Tab);
     assert_eq!(focused(&h), Some(comments_rect), "Tab comes back through the name plate into the box");
     press(&mut h, Modifiers::NONE, Key::Tab);
-    assert_eq!(focused(&h), Some(rect_of(&h, "Insert A for Keys")), "Tab leaves the box for the next strip");
+    assert_eq!(focused(&h), Some(rect_of(&h, "Preamp of Keys")), "Tab leaves the box for the next strip");
     let kick = h.state().engine.session().tracks.iter().find(|t| t.name == "Kick").map(|t| t.comments.clone());
     assert_eq!(kick.as_deref(), Some(""), "Tab moves focus rather than typing into the box");
 }
