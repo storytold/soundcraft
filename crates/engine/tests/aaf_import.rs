@@ -2025,7 +2025,8 @@ fn embedded_gain_work_is_shared_across_tracks_in_preview_and_import() {
     let f = DocAaf::new();
     let mut nested = f.source("Inner", 48000, true);
     (nested.embedded, nested.nested) = (None, Some(0));
-    let points = (0..2048).map(|i| (Tick::from_units(i, 2048), 0.5)).collect();
+    // Preparing 400 copies costs 36,864,000 units even before drawing.
+    let points = (0..6144).map(|i| (Tick::from_units(i, 6144), 0.5)).collect();
     let inner = sound_composition("Inner", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 25), Gain::Varying { linear: true, points })]);
     let mut top = sound_composition("Reel", FrameRate::FPS_25, vec![cut(1, 0, 1)]);
     for number in 2..=401 {

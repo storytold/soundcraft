@@ -8,7 +8,9 @@ use soundcraft_interchange::level::{decibels, draw_bounded};
 use std::collections::HashMap;
 
 /// One allowance per preview or import, in point visits and subdivision attempts.
-const MAX_WORK: usize = 10_000_000;
+/// Budget for 60 tracks of 20-second clips over 20 minutes at 30 fps with small frame-by-frame gain moves.
+/// This bounds conversion work across tracks, not elapsed time or decoded audio.
+const MAX_WORK: usize = 36_000_000;
 
 /// The gain line of a clip that an edit plays, wholly or in part.
 pub(super) struct Line<'a> {
@@ -179,10 +181,35 @@ mod tests {
     }
 
     #[test]
+    fn a_dense_reel_fits_in_one_request() {
+        for fps in [25, 30] {
+            for seconds in [4, 20] {
+                let len = seconds * i64::from(RATE);
+                let points: Vec<_> = (0..seconds * fps).map(|i| (Tick::from_units(i, fps), if i % 2 == 0 { 1.0 } else { 0.8 })).collect();
+                // Each clip owns a distinct line. Keep them alive for the track's cache.
+                let lines = vec![points; (1200 / seconds) as usize];
+                let check_track = |levels: &mut Levels| {
+                    levels.begin_track();
+                    for points in &lines {
+                        let line = Line { begins: Tick::ZERO, linear: true, points };
+                        let level = levels.level(1.0, Some(&line), at(len), len, RATE).unwrap();
+                        assert!(!level.line.is_empty());
+                    }
+                };
+                let mut levels = Levels::default();
+                check_track(&mut levels);
+                // Exercise the last track with 59 identical tracks already charged.
+                levels.work *= 59;
+                check_track(&mut levels);
+            }
+        }
+    }
+
+    #[test]
     fn rejected_preparation_leaves_room_for_a_smaller_line() {
         let mut work = 0;
         let mut preview_incomplete = false;
-        assert!(charge(&mut work, preparation(500_000), 0, &mut preview_incomplete).is_err());
+        assert!(charge(&mut work, preparation(2_000_000), 0, &mut preview_incomplete).is_err());
         assert!(!preview_incomplete);
         assert_eq!(work, 0);
         charge(&mut work, preparation(2), 0, &mut preview_incomplete).unwrap();
