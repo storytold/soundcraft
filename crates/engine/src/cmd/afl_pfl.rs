@@ -208,6 +208,22 @@ mod tests {
     /// effect doesn't change.
     #[test]
     fn renaming_the_path_in_pfl_keeps_the_solos() {
+        // Two solos through the rename, its Undo and its Redo, in AFL and PFL, to another name and to the
+        // same name in another case.
+        for (m, new) in [("afl", "Cue"), ("afl", "PHONES"), ("pfl", "Cue"), ("pfl", "PHONES")] {
+            let mut e = engine();
+            e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
+            mode(&mut e, json!({"mode": m})).unwrap();
+            solo_all(&mut e);
+            e.execute("setup.io", &json!({"action": "rename_output", "name": "Phones", "new_name": new})).unwrap();
+            assert_eq!((effective(&e), solos(&e)), (m, vec![true, true]), "{m} to {new}: renamed");
+            assert!(e.undo());
+            assert_eq!((effective(&e), solos(&e)), (m, vec![true, true]), "{m} to {new}: undone");
+            assert_eq!(soundcraft_mix::afl_pfl_path(e.session()), Some("Phones"));
+            assert!(e.redo());
+            assert_eq!((effective(&e), solos(&e)), (m, vec![true, true]), "{m} to {new}: redone");
+            assert_eq!(soundcraft_mix::afl_pfl_path(e.session()), Some(new));
+        }
         let mut e = engine();
         e.execute("setup.afl_pfl_path", &json!({"path": "Phones"})).unwrap();
         mode(&mut e, json!({"mode": "pfl"})).unwrap();
