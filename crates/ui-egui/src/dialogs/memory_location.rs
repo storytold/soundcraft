@@ -43,6 +43,8 @@ pub struct Location {
     pub comments: String,
     /// The marker ruler the location is on.
     pub ruler: u8,
+    /// The track a new marker goes on instead (Options › Marker Target Follows First Selected Track).
+    track: Option<soundcraft_model::TrackId>,
     /// The marker rulers to choose from: those shown, and the location's own.
     rulers: Vec<u8>,
     /// The timeline selection when the dialog opened, if not empty: the range a switch to Selection takes.
@@ -105,6 +107,7 @@ impl Location {
             color: None,
             comments: String::new(),
             ruler: 1,
+            track: None,
             rulers: Vec::new(),
             selection: Some((s.edit.selection.start, s.edit.selection.end)).filter(|(a, b)| b > a && *a >= 0),
             original_color: None,
@@ -170,7 +173,9 @@ impl Location {
         let number = soundcraft_engine::free_marker_number(s);
         let mut d = Location::with(s, None, format!("Marker {number}"), number, kind, (range.0.max(0), range.1.max(range.0).max(0)));
         d.ruler = ruler.clamp(1, 5);
-        d.with_rulers(s)
+        // One asked for on a ruler goes there.
+        d.track = if at.is_none() { soundcraft_engine::cmd::marker_target(s) } else { None };
+        if d.track.is_some() { d } else { d.with_rulers(s) }
     }
 
     /// The existing location `id`'s values; None when it is gone.
@@ -269,8 +274,11 @@ impl Location {
             MarkerKind::None => "none",
         };
         let Some((id, was)) = self.id.zip(self.was.as_ref()) else {
-            let p = json!({"name": self.name, "number": self.number, "kind": kind, "start": start, "end": end,
+            let mut p = json!({"name": self.name, "number": self.number, "kind": kind, "start": start, "end": end,
                 "comments": self.comments, "color": self.color, "ruler": self.ruler});
+            if let Some(track) = self.track {
+                p["track"] = json!(track.0);
+            }
             return Some(("markers.add".into(), p));
         };
         let mut p = json!({"id": id.0});

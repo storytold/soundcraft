@@ -23,6 +23,7 @@ pub mod console_color;
 mod edit;
 mod edit_more;
 mod event;
+pub use event::marker_target;
 pub(crate) mod event_more;
 mod file;
 pub mod folder_block;

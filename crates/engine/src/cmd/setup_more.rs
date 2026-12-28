@@ -27,12 +27,12 @@ pub fn specs() -> Vec<CommandSpec> {
         option!("options.transport_online", "Transport Online", "options.transport_online"),
         option!(unused "options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
         option!(
-            unused "options.marker_target_follows_selection",
+            "options.marker_target_follows_selection",
             "Marker Target Follows First Selected Track",
             "options.marker_target_follows_first_selected_track"
         ),
         option!("options.midi_thru", "MIDI Thru", "options.midi_thru"),
-        option!(unused "options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
+        option!("options.auto_spot_clips", "Auto-Spot Clips", "options.auto_spot_clips"),
         option!("options.keyboard_lock", "Edit/Tool Mode Keyboard Lock", "options.edit_tool_mode_keyboard_lock"),
         option!(unused "options.calibration_mode", "Calibration Mode", "options.calibration_mode"),
         option!(unused "options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),

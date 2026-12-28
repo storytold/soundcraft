@@ -836,9 +836,100 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if !clip.is_video() {
         draw_clip_labels(painter, s, tl, lane, clip);
     }
+    if !clip.is_video() && !matches!(clip.content, ClipContent::Midi { .. }) {
+        draw_channel_labels(cl, clip, r);
+    }
+    if let Some(state) = processing_state(s, clip) {
+        draw_processing(cl, r, &state);
+    }
     if cut.left {
         // The cut's one line, on top of the waveform so it runs the full height.
         painter.rect_filled(Rect::from_min_size(r.min, vec2(1.0, r.height())), 0.0, CLIP_OUTLINE);
+    }
+}
+
+/// What was done to `clip`'s sound while it plays, for View › Clip › Processing State; none when it plays as recorded.
+fn processing_state(s: &Session, clip: &Clip) -> Option<String> {
+    if !s.edit.flag("view.clip.processing_state") {
+        return None;
+    }
+    let mut said = Vec::new();
+    if (clip.stretch - 1.0).abs() > 1e-6 {
+        said.push(crate::localized_format!("Stretched {percent} %", percent = format!("{:.0}", clip.stretch * 100.0)));
+    }
+    let warp = format!("elastic.{}.", clip.id.0);
+    if s.edit.values.range(warp.clone()..).next().is_some_and(|(k, _)| k.starts_with(&warp)) {
+        said.push(crate::localization::text("Warped").to_owned());
+    }
+    if clip.loop_id.is_some() {
+        said.push(crate::localization::text("Looped").to_owned());
+    }
+    if clip.gain_db.abs() > 0.01 || !clip.gain_env.is_empty() {
+        said.push(crate::localization::text("Clip gain").to_owned());
+    }
+    (!said.is_empty()).then(|| said.join(" · "))
+}
+
+/// The processing state on a pill under the name's.
+fn draw_processing(cl: &ClipLane<'_>, r: Rect, state: &str) {
+    if r.height() < 3.0 * PILL_HEIGHT + 8.0 || r.width() < 40.0 {
+        return;
+    }
+    let at = pos2(r.min.x.max(cl.lane.min.x) + PILL_INSET, r.min.y + 2.0 * PILL_INSET + PILL_HEIGHT * 1.5);
+    text_pill(&cl.painter.with_clip_rect(cl.painter.clip_rect().intersect(r)), at, Align2::LEFT_CENTER, state.to_owned(), regular(9.0), FX_MARK);
+}
+
+/// Each channel's part of a clip's height: its name (View › Clip › Channel Name), and the clip's name again on all but the
+/// first (Display on All Channels).
+fn draw_channel_labels(cl: &ClipLane<'_>, clip: &Clip, r: Rect) {
+    let ClipLane { painter, s, track, lane, .. } = *cl;
+    let n = track.channels().max(1);
+    let (names, all) = (s.edit.flag("view.clip.channel_name"), s.edit.flag("view.clip.all_channels") && s.edit.flag("view.clip.name"));
+    let h = r.height() / n as f32;
+    if !(names || all) || h < PILL_HEIGHT + 4.0 || r.width() < 24.0 {
+        return;
+    }
+    let p = painter.with_clip_rect(painter.clip_rect().intersect(r));
+    let left = r.min.x.max(lane.min.x) + PILL_INSET;
+    for c in 0..n {
+        let top = r.min.y + h * c as f32;
+        if all && c > 0 {
+            text_pill(&p, pos2(left, top + PILL_INSET + PILL_HEIGHT * 0.5), Align2::LEFT_CENTER, clip.name.clone(), bold(10.0), Color32::WHITE);
+        }
+        if names && n > 1 {
+            let at = pos2(r.max.x.min(lane.max.x) - PILL_INSET, top + h * 0.5);
+            text_pill(&p, at, Align2::RIGHT_CENTER, track.format.channel_label(c), bold(9.0), Color32::WHITE);
+        }
+    }
+}
+
+/// While clips are dragged to `lane`: what they will cover there (View › Clip › Overwrite Indicator), and whether they move or
+/// are copied (Copy/Move Indicators).
+pub(super) fn draw_drop_marks(cl: &ClipLane<'_>, landing: &[Clip], copy: bool, moving: &std::collections::HashSet<soundcraft_model::ClipId>) {
+    let ClipLane { painter, s, clips, tl, lane, .. } = *cl;
+    // Shuffle pushes clips along instead of covering them.
+    if s.edit.flag("view.clip.overwrite_indicator") && s.edit.edit_mode != soundcraft_model::EditMode::Shuffle {
+        for there in clips.iter().filter(|c| copy || !moving.contains(&c.id)) {
+            for l in landing.iter().filter(|l| l.range().overlaps(&there.range())) {
+                let (a, b) = (l.start.max(there.start), l.end().min(there.end()));
+                let r = Rect::from_min_max(pos2(x_of(s, tl, a), lane.min.y + 1.0), pos2(x_of(s, tl, b).max(x_of(s, tl, a) + 2.0), lane.max.y - 1.0));
+                let p = painter.with_clip_rect(painter.clip_rect().intersect(r));
+                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(220, 40, 40, 90));
+                let mut x = r.min.x.max(lane.min.x - r.height()) - r.height();
+                while x < r.max.x.min(lane.max.x) {
+                    p.line_segment([pos2(x, r.max.y), pos2(x + r.height(), r.min.y)], Stroke::new(1.5, Color32::from_rgb(235, 70, 70)));
+                    x += 10.0;
+                }
+            }
+        }
+    }
+    if s.edit.flag("view.clip.copy_move_indicators") {
+        for l in landing {
+            let r = clip_rect(s, tl, lane, l);
+            let said = format!("{} {}", if copy { "+" } else { "→" }, crate::localization::text(if copy { "Copy" } else { "Move" }));
+            let at = pos2(r.min.x.max(lane.min.x) + PILL_INSET, r.max.y - PILL_INSET - PILL_HEIGHT * 0.5);
+            text_pill(painter, at, Align2::LEFT_CENTER, said, bold(10.0), Color32::WHITE);
+        }
     }
 }
 

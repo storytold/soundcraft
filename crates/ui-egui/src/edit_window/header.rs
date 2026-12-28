@@ -792,6 +792,10 @@ fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
 pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
     match col {
         "io" => io_column(app, ui, track, r),
+        "mic_preamps" => super::track_columns::preamp(app, ui, track, r, head_bg),
+        "realtime_properties" => super::track_columns::realtime(app, ui, track, r, head_bg),
+        "marker_controls" => super::track_columns::markers(app, ui, track, r, head_bg),
+        "track_color" => super::track_columns::color(app, ui, track, r),
         "comments" => {
             ui.painter().rect_filled(r, 0.0, head_bg);
             ui.painter().vline(r.min.x, r.y_range(), Stroke::new(1.0, Tokens::current().border));

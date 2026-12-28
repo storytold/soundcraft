@@ -1,6 +1,7 @@
 use super::automation::draw_automation;
 use super::clips::{
-    ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence, trim_lane_preview,
+    ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_drop_marks, draw_live_midi_take, draw_live_take, draw_strip_silence,
+    trim_lane_preview,
 };
 use super::drag::move_lane_preview;
 use super::header::{header_column, track_header};
@@ -439,6 +440,10 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
             ClipLane { app, painter: &ghost, s: &s, track, clips: &moving_refs, on_top: None, sorted: true, tl, lane, backdrop: lane_bg };
         for clip in &moving {
             draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some());
+        }
+        if let Some(Gesture::MoveClips(drag)) = &app.gesture {
+            let there = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: lane_bg };
+            draw_drop_marks(&there, &moving, drag.copies(), &drag.carried());
         }
     }
     if s.edit.grid_lines {

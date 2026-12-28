@@ -673,7 +673,12 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
             (point, point)
         }
     };
-    let track = marker_track(e, "markers.add", p)?.flatten();
+    let track = match marker_track(e, "markers.add", p)? {
+        Some(track) => track,
+        // Options › Marker Target Follows First Selected Track.
+        None if p.get("ruler").is_none() => marker_target(e.session()),
+        None => None,
+    };
     let s = e.session_mut();
     let n = s.markers.len() + 1;
     let name = str_param(p, "name").map_or_else(|| format!("Marker {n}"), str::to_string);
@@ -698,6 +703,15 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// The `track` a marker belongs to: absent → `None`; `null` → `Some(None)` (a ruler marker);
 /// a track id or name → `Some(Some(id))`. An unknown track is refused.
+/// The track a new marker goes on when none, nor a ruler, was asked for: the first selected one, with Marker Target Follows First
+/// Selected Track on.
+pub fn marker_target(s: &Session) -> Option<soundcraft_model::TrackId> {
+    if !s.edit.flag("options.marker_target_follows_first_selected_track") {
+        return None;
+    }
+    s.tracks.iter().map(|t| t.id).find(|t| s.edit.selected_tracks.contains(t))
+}
+
 fn marker_track(e: &Engine, cmd: &str, p: &Value) -> Result<Option<Option<soundcraft_model::TrackId>>> {
     match p.get("track") {
         None => Ok(None),

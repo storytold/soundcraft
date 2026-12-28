@@ -26,6 +26,7 @@ mod overlay;
 mod rulers;
 mod scroll;
 mod start_hint;
+mod track_columns;
 mod track_markers;
 mod tracks;
 mod universe;
@@ -218,17 +219,25 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
     if session.edit.flag("view.ruler.tempo_editor") && session.edit.rulers.iter().any(|ruler| ruler == "tempo") {
         ruler_height_total += ruler_height("tempo_editor");
     }
+    if session.edit.flag("view.ruler.key_staff") && session.edit.rulers.iter().any(|ruler| ruler == "key") {
+        ruler_height_total += ruler_height("key_staff");
+    }
     let minimum = vec2(header_width(session, &edit_columns(session)) + 64.0, ruler_height_total + 100.0);
     crate::docking::minimum_body(ui, minimum, |ui| main_area_content(app, ui));
 }
 
-/// The rulers shown, in order, with the tempo editor under the tempo ruler when it is open.
+/// The rulers shown, in order, with the tempo editor under the tempo ruler when it is open, and the staff under the key ruler.
 fn edit_rulers(s: &soundcraft_model::Session) -> Vec<String> {
     let mut rulers = s.edit.rulers.clone();
     if s.edit.flag("view.ruler.tempo_editor")
         && let Some(i) = rulers.iter().position(|r| r == "tempo")
     {
         rulers.insert(i + 1, "tempo_editor".into());
+    }
+    if s.edit.flag("view.ruler.key_staff")
+        && let Some(i) = rulers.iter().position(|r| r == "key")
+    {
+        rulers.insert(i + 1, "key_staff".into());
     }
     rulers
 }

@@ -418,8 +418,13 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                 if let Some(c) = &hit {
                     let mut ids = if mods.shift { s.edit.selected_clips.iter().map(|x| x.0).collect::<Vec<_>>() } else { Vec::new() };
                     ids.push(c.id.0);
+                    // Selecting the clip takes the playhead to it.
+                    let playhead = app.position();
                     let _ = app.run("edit.select", json!({"clips": ids}));
-                    if s.edit.edit_mode == EditMode::Spot {
+                    if s.edit.edit_mode == EditMode::Spot && s.edit.flag("options.auto_spot_clips") {
+                        // Where the playhead was, without the Spot dialog.
+                        let _ = app.run("edit.move_clips", json!({"clips": [c.id.0], "to": playhead}));
+                    } else if s.edit.edit_mode == EditMode::Spot {
                         match Spot::clips(s, vec![c.id], None, 0) {
                             Some(spot) => app.dialogs.set(Dialog::Spot(spot)),
                             None => app.dialogs.open = None,

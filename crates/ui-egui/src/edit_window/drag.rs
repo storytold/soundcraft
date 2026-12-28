@@ -641,6 +641,17 @@ pub(super) fn move_landings(plan: &DragPlan, delta: Samples, copy: bool) -> Vec<
         .collect()
 }
 
+impl ClipDrag {
+    /// Whether the drop leaves the clips and puts copies.
+    pub(super) fn copies(&self) -> bool {
+        self.copy
+    }
+
+    pub(super) fn carried(&self) -> std::collections::HashSet<ClipId> {
+        self.plan.moving.iter().map(|c| c.id).collect()
+    }
+}
+
 /// What the ghost of a clip drag draws: each moving clip with the track and place it lands on
 /// (see [`move_landings`]), leaving out a copy that would land on its own clip, which the drop
 /// doesn't make (see `ops::shuffle_copy`). The lanes and the landing outlines both use it.

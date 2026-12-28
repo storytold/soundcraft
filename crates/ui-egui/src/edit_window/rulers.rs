@@ -31,7 +31,86 @@ fn ruler_label(id: &str) -> &'static str {
 }
 
 pub fn ruler_height(id: &str) -> f32 {
-    if id == "tempo_editor" { 56.0 } else { RULER_H }
+    match id {
+        "tempo_editor" => 56.0,
+        "key_staff" => 44.0,
+        _ => RULER_H,
+    }
+}
+
+/// How many sharps (or, negative, flats) `key` has: "G major", "Bb", "F# minor", "Am".
+fn accidentals(key: &str) -> i32 {
+    let mut chars = key.trim().chars();
+    let step = match chars.next().map(|c| c.to_ascii_uppercase()) {
+        Some('F') => -1,
+        Some('G') => 1,
+        Some('D') => 2,
+        Some('A') => 3,
+        Some('E') => 4,
+        Some('B') => 5,
+        _ => 0,
+    };
+    let rest = chars.as_str();
+    let (shift, rest) = match rest.chars().next() {
+        Some('#' | '♯') => (7, rest.get(rest.chars().next().map_or(0, char::len_utf8)..).unwrap_or_default()),
+        Some('b' | '♭') => (-7, rest.get(rest.chars().next().map_or(0, char::len_utf8)..).unwrap_or_default()),
+        _ => (0, rest),
+    };
+    let rest = rest.trim();
+    let minor = rest.starts_with("min") || rest.starts_with("Min") || rest == "m";
+    let n = step + shift - if minor { 3 } else { 0 };
+    // The one of the same sound with fewer: no staff has more than seven.
+    if n > 7 {
+        n - 12
+    } else if n < -7 {
+        n + 12
+    } else {
+        n
+    }
+}
+
+/// The key signatures on a treble staff, under the key ruler.
+fn key_staff(painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
+    painter.rect_filled(row, 0.0, Color32::from_rgb(242, 239, 230));
+    let ink = Color32::from_gray(25);
+    let gap = 6.0;
+    // Half a gap for each step up from the bottom line, an E.
+    let y = |step: f32| row.max.y - 9.0 - step * gap * 0.5;
+    for line in 0..5 {
+        painter.hline(row.x_range(), y(line as f32 * 2.0), Stroke::new(1.0, Color32::from_gray(120)));
+    }
+    let start = [(0, "C major".to_owned())];
+    let keys = if s.key_signatures.iter().any(|(at, _)| *at <= 0) { &s.key_signatures[..] } else { &[] };
+    let keys = start.iter().filter(|_| keys.is_empty()).chain(s.key_signatures.iter());
+    for (at, key) in keys {
+        let x = x_of(s, tl, *at);
+        painter.vline(x, y(8.0)..=y(0.0), Stroke::new(1.5, ink));
+        let n = accidentals(key);
+        let steps: [f32; 7] = if n > 0 { [8.0, 5.0, 9.0, 6.0, 3.0, 7.0, 4.0] } else { [4.0, 7.0, 3.0, 6.0, 2.0, 5.0, 1.0] };
+        for (k, step) in steps.into_iter().take(n.unsigned_abs() as usize).enumerate() {
+            accidental(painter, pos2(x + 9.0 + k as f32 * 7.0, y(step)), n > 0, ink);
+        }
+    }
+}
+
+/// A sharp or a flat, drawn so as not to depend on a font that has them.
+fn accidental(p: &egui::Painter, at: egui::Pos2, sharp: bool, ink: Color32) {
+    let line = |a: [f32; 2], b: [f32; 2], w: f32| {
+        p.line_segment([at + vec2(a[0], a[1]), at + vec2(b[0], b[1])], Stroke::new(w, ink));
+    };
+    if sharp {
+        for x in [-1.1, 1.1] {
+            line([x, -5.5], [x, 5.5], 1.0);
+        }
+        for y in [-1.8, 1.8] {
+            line([-2.8, y + 0.7], [2.8, y - 0.7], 1.6);
+        }
+    } else {
+        line([-1.6, -8.0], [-1.6, 2.6], 1.0);
+        line([-1.6, -1.2], [1.4, -1.8], 1.2);
+        line([1.4, -1.8], [1.4, 0.0], 1.2);
+        line([1.4, 0.0], [-1.6, 2.6], 1.2);
+    }
 }
 
 /// The tempo editor: a graph of tempo over time. Click adds a change, Alt-click removes the nearest.
@@ -675,6 +754,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     let _ = app.run("event.add_key_change", json!({"at": at, "key": "G major"}));
                 }
             }
+            "key_staff" => key_staff(&painter, &s, tl, row),
             "timecode2" => {
                 // A second timecode ruler at 25 fps when the session runs at another rate (or 30 otherwise).
                 let alt = if s.frame_rate == soundcraft_time::FrameRate::Fps25 {
@@ -1374,4 +1454,10 @@ pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
             let _ = app.run("view.edit_minimal", json!({}));
         }
     });
+}
+#[cfg(test)]
+#[test]
+fn keys_have_the_accidentals_of_the_circle_of_fifths() {
+    let keys = ["C major", "G major", "F# major", "Cb major", "Bb", "Eb major", "A minor", "Am", "F# minor", "C minor", "D♭ major", "G# major"];
+    assert_eq!(keys.map(accidentals), [0, 1, 6, -7, -2, -3, 0, 0, 3, -3, -5, -4]);
 }
