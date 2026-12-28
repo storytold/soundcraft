@@ -144,16 +144,18 @@ impl<T: FromFile> Reader<T> {
     }
 
     /// Reads on for someone who may read more, as `roots` say. What is known stays, but for the
-    /// files that could not be looked at before. A thread that still reads as before is given up.
+    /// files that could not be looked at before and those `roots` don't let be read (their scope
+    /// may refuse a path the earlier one allowed). A thread that still reads as before is given up.
     pub fn hand_over(&mut self, roots: &Roots) {
         self.roots.clone_from(roots);
+        let may_read = |path: &Path| roots.as_ref().is_none_or(|r| r.check(path, file_access::Access::Read).is_ok());
         let shared = Shared::default();
         {
             let (mut s, mut before) = (shared.state(), self.shared.state());
             s.known = std::mem::take(&mut before.known);
-            s.known.retain(|_, (d, _)| d.stamp().is_some());
+            s.known.retain(|path, (d, _)| d.stamp().is_some() && may_read(path));
             s.stamps = std::mem::take(&mut before.stamps);
-            s.stamps.retain(|_, stamp| stamp.is_some());
+            s.stamps.retain(|path, stamp| stamp.is_some() && may_read(path));
             s.retry = std::mem::take(&mut before.retry);
             (s.listing, s.version) = (before.listing, before.version);
         }

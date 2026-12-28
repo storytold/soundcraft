@@ -32,7 +32,8 @@ pub enum Column {
 impl Column {
     /// The ones after the name.
     const REST: [Column; 6] = [Column::Waveform, Column::Length, Column::Format, Column::Rate, Column::Channels, Column::Date];
-    /// The order in which they go where there is no room for all.
+    /// The order in which they go where there is no room for all: the last one is the first to stay.
+    /// A column that doesn't fit beside the name is skipped, and a later one that does is kept.
     const GO: [Column; 6] = [Column::Date, Column::Channels, Column::Rate, Column::Waveform, Column::Format, Column::Length];
 
     fn label(self) -> &'static str {
@@ -202,13 +203,16 @@ fn order(app: &mut SoundApp, entries: &Arc<Vec<Entry>>, ctx: &egui::Context) -> 
 
 /// The columns that fit `width`, each with where it begins and how wide it is.
 fn columns(width: f32) -> Vec<(Column, f32, f32)> {
-    let mut shown: Vec<Column> = Column::REST.to_vec();
-    for gone in Column::GO {
-        if Column::Name.width() + shown.iter().map(|c| c.width()).sum::<f32>() <= width {
-            break;
+    // From the one that goes last: each is kept when it still fits in the room left beside the name.
+    let mut left = width - Column::Name.width();
+    let mut kept: Vec<Column> = Vec::new();
+    for c in Column::GO.into_iter().rev() {
+        if c.width() <= left {
+            left -= c.width();
+            kept.push(c);
         }
-        shown.retain(|c| *c != gone);
     }
+    let shown: Vec<Column> = Column::REST.into_iter().filter(|c| kept.contains(c)).collect();
     let rest: f32 = shown.iter().map(|c| c.width()).sum();
     let mut out = vec![(Column::Name, 0.0, (width - rest).max(0.0))];
     let mut x = (width - rest).max(0.0);
@@ -541,5 +545,8 @@ mod tests {
             assert!(c.windows(2).all(|w| w[0].1 + w[0].2 <= w[1].1 + 0.01), "side by side");
         }
         assert_eq!(columns(0.0).len(), 1);
+        let middle: Vec<Column> = columns(400.0).iter().map(|c| c.0).collect();
+        assert!(middle.contains(&Column::Rate) && !middle.contains(&Column::Waveform), "the rate fits, the waveform doesn't");
+        assert!(columns(450.0).iter().any(|c| c.0 == Column::Waveform));
     }
 }
