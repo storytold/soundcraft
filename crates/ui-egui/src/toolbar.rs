@@ -396,7 +396,8 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
         // The readouts keep their places; the clear-solos key takes a column at the right edge.
         let r = Rect::from_min_max(whole.min, pos2(whole.max.x - SOLO_COLUMN, whole.max.y));
         clear_solos_key(app, ui, Rect::from_min_size(pos2(r.max.x, whole.min.y + 6.0), vec2(SOLO_COLUMN - 6.0, SMALL[1])));
-        let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 178.0, r.min.y + 35.0));
+        // Down to the rule above the sub counter, so the tall bars of `5| 1| 000` have room above and below.
+        let main_r = Rect::from_min_max(r.min, pos2(r.min.x + 178.0, r.max.y - 23.0));
         let txt = fmt_pos(app, pos, main_fmt);
         paint_numerals(ui.painter(), pos2(main_r.max.x - 18.0, main_r.center().y), txt, 26.0, t.counter_text);
         let resp = ui.interact(main_r, ui.scope_id().with("main_counter"), Sense::click());
@@ -412,7 +413,8 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
             ("Length", format_length(sel.start, sel.len(), main_fmt, s.sample_rate, &s.tempo, s.frame_rate)),
         ];
         for (i, (label, val)) in rows.iter().enumerate() {
-            let y = r.min.y + 12.5 + i as f32 * 12.0;
+            // Far enough apart that the bars of one row do not run into the next.
+            let y = r.min.y + 10.0 + i as f32 * 14.0;
             ui.painter().text(pos2(r.min.x + 219.0, y), Align2::RIGHT_CENTER, crate::localization::text(label), regular(11.0), t.counter_label);
             paint_numerals(ui.painter(), pos2(r.max.x - 8.0, y), val, 11.0, t.counter_text);
         }
