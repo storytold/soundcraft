@@ -80,7 +80,11 @@ fn mono_face(dir: &Path) -> Result<Option<String>, String> {
     };
     let file = dir.join(&face.file);
     println!("cargo::rerun-if-changed={}", file.display());
-    let file = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
+    let file = file
+        .canonicalize()
+        // Opened here, so a file that cannot be read is reported like a missing one, not by `include_bytes!`.
+        .and_then(|path| std::fs::File::open(&path).map(|_| path))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     file.to_str().map(|p| Some(p.to_owned())).ok_or_else(|| format!("{}: the path is not UTF-8", file.display()))
 }
 

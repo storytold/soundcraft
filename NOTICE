@@ -22,7 +22,7 @@ The craft-ui dependency embeds subsets of Inter Regular and SemiBold. Builds mad
 checkout that has it also embed JetBrains Mono, unmodified. Both are licensed under the SIL Open Font
 License, Version 1.1; its text is below, under "Noto Emoji font".
 
-Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)
+Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 
 Default egui fonts (dependency assets)
