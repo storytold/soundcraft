@@ -1035,10 +1035,10 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
     }
     refresh_specs(app);
-    // The saved layout counts from the panel area's own corner.
+    // The saved layout counts from the window's corner; the dock counts from the panel area's corner.
     let area = ui.available_rect_before_wrap();
     let corner = area.min.to_vec2();
-    let fitted = fit_floating(&workspace, area.translate(-corner));
+    let fitted = fit_floating(&workspace, area);
     let shown = app.docks.shown(edit, fitted.as_ref().unwrap_or(&workspace), corner);
     // The specs leave the app while its panels borrow it, and come back with their revision.
     let specs = std::mem::take(&mut app.docks.specs);

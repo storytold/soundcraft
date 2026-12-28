@@ -785,7 +785,7 @@ fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
     let s = app.engine.session();
     let has_sound = |t: &Track| match t.kind {
         TrackKind::Midi => t.instrument.is_some(),
-        kind => !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video),
+        kind => !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video | TrackKind::BasicFolder),
     };
     if !s.tracks.iter().any(|t| selection.contains(&t.id.0) && has_sound(t)) {
         return;
