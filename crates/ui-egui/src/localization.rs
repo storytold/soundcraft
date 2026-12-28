@@ -461,15 +461,17 @@ mod tests {
     #[test]
     fn engine_errors_are_translated_with_their_values() {
         assert_eq!(error_text("select a clip"), "select a clip");
-        let _scope = enter(Language::PortugueseBrazil);
-        assert_ne!(error_text("select a clip"), "select a clip");
-        assert_ne!(error_text("no track"), "no track");
-        let wrapped = error_text("bad parameters for `track.new`: `name` required");
-        assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
-        assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
-        let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
-        assert!(ratio.contains("12,500"), "{ratio}");
-        assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        for language in [Language::PortugueseBrazil, Language::German] {
+            let _scope = enter(language);
+            assert_ne!(error_text("select a clip"), "select a clip", "{language:?}");
+            assert_ne!(error_text("no track"), "no track", "{language:?}");
+            let wrapped = error_text("bad parameters for `track.new`: `name` required");
+            assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{language:?}: {wrapped}");
+            assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{language:?}: {wrapped}");
+            let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
+            assert!(ratio.contains("12,500"), "{language:?}: {ratio}");
+            assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        }
     }
 
     #[test]

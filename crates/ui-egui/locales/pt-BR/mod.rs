@@ -1071,8 +1071,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "minute" => "minuto",
         "hour" => "hora",
         "day" => "dia",
-        "{n} {unit} ago" => "há {n} {unit}",
-        "{n} {unit}s ago" => "há {n} {unit}s",
+        "{n} minute ago" => "há {n} minuto",
+        "{n} minutes ago" => "há {n} minutos",
+        "{n} hour ago" => "há {n} hora",
+        "{n} hours ago" => "há {n} horas",
+        "{n} day ago" => "há {n} dia",
+        "{n} days ago" => "há {n} dias",
         // Command, menu and dialog labels. The menus, the command palette and the Keyboard
         // Shortcuts window all read these, so one entry serves every surface.
         "Add Automation Breakpoint" => "Adicionar ponto de automação",
@@ -2125,8 +2129,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
             "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
         }
-        "1 {what}" => "1 {what}",
-        "{n} {what}s" => "{n} {what}s",
+        "1 clip" => "1 clipe",
+        "{n} clips" => "{n} clipes",
+        "1 file" => "1 arquivo",
+        "{n} files" => "{n} arquivos",
         "the clip \"{name}\"" => "o clipe \"{name}\"",
         "the file \"{name}\"" => "o arquivo \"{name}\"",
         "{clips} and {files}" => "{clips} e {files}",
