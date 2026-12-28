@@ -626,13 +626,14 @@ fn plugin_panels_come_in_front_of_mix_when_both_are_asked_for_and_from_a_docked_
         h.run_steps(3);
     }
     let title = h.get_by_label_contains("  Mix").rect().center_top() + vec2(0.0, 12.0);
+    let mix = h.ctx.layer_id_at(title);
     let covered = |h: &mut Harness<'_, SoundApp>| {
         h.run_steps(3);
         let layer = |at| h.ctx.layer_id_at(at);
         // The docked Insert Plugin panel, at the left, has such a field too.
         let fields = ["Search plugins and presets", "Search installed plugins"]
             .map(|field| h.get_all_by_label(field).map(|field| field.rect().center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap());
-        fields.map(|field| layer(field) == layer(title))
+        fields.map(|field| layer(field) == mix)
     };
     let cover = |h: &mut Harness<'_, SoundApp>| {
         h.drag_at(title);
@@ -647,4 +648,13 @@ fn plugin_panels_come_in_front_of_mix_when_both_are_asked_for_and_from_a_docked_
     cover(&mut h);
     h.get_by_label("Full browser").click();
     assert!(!covered(&mut h)[0], "asked for by a panel in the main window");
+    cover(&mut h);
+    for command in ["window.mix", "window.arrange_cascade"] {
+        h.state_mut().run(command, json!({})).unwrap();
+    }
+    h.run_steps(3);
+    for panel in &h.state().ui.docking.layout().floating {
+        // Mix, which comes under the menus, reaches their lower part.
+        assert_ne!(h.ctx.layer_id_at(panel.rect.center_bottom() - vec2(0.0, 10.0)), mix, "arranged from Mix: {panel:?}");
+    }
 }
