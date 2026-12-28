@@ -261,6 +261,37 @@ fn the_wheel_with_alt_held_over_a_list_scrolls_the_tracks() {
     }
 }
 
+/// A swipe that zooms with Option goes on zooming when Option is let go, and its glide too: the list under the pointer
+/// stays where it is, and so do the tracks.
+#[test]
+fn an_option_swipe_over_a_list_leaves_it_alone_after_option_is_let_go() {
+    use egui::{MouseWheelSource as Source, TouchPhase as Phase};
+    let mut h = edit_with_a_long_chain(30, 2);
+    let d = place(&h, 'D', "T2");
+    h.event(egui::Event::PointerMoved(d));
+    h.run_steps(3);
+    let (none, alt) = (egui::Modifiers::NONE, egui::Modifiers::ALT);
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    swipe(&mut h, Source::Trackpad, Phase::Start, 0.0, alt);
+    swipe(&mut h, Source::Trackpad, Phase::Move, -40.0, alt);
+    let zoomed = h.state().engine.session().edit.zoom.samples_per_px;
+    assert!(zoomed > spp, "Option zooms the timeline out: {spp} -> {zoomed}");
+    // Option is let go before the fingers lift, and the glide after them has no key either.
+    for _ in 0..3 {
+        swipe(&mut h, Source::Trackpad, Phase::Move, -40.0, none);
+    }
+    swipe(&mut h, Source::Trackpad, Phase::End, 0.0, none);
+    swipe(&mut h, Source::Momentum, Phase::Start, 0.0, none);
+    for _ in 0..3 {
+        swipe(&mut h, Source::Momentum, Phase::Move, -40.0, none);
+    }
+    swipe(&mut h, Source::Momentum, Phase::End, 0.0, none);
+    h.run_steps(3);
+    assert!(h.state().engine.session().edit.zoom.samples_per_px > zoomed, "the swipe goes on zooming");
+    assert_eq!(h.state().edit_layout.scroll_y, 0.0, "the tracks stay");
+    assert!((d.y - place(&h, 'D', "T2").y).abs() < 0.5, "and the list stays");
+}
+
 /// The wheel turns in the same pass that the pointer comes onto a list, from another one or from beside them.
 #[test]
 fn a_new_scroll_is_the_list_s_the_pointer_just_reached() {

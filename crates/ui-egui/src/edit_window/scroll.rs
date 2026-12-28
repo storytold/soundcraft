@@ -311,6 +311,9 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     let still = ui.input(|i| i.pointer.any_pressed());
     let Some(p) = pointer.filter(|_| !still && tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
     if alt_zoom {
+        // The zoom owns this frame's wheel movement: the insert list under the pointer, drawn after this, moves with
+        // every key-less wheel event, and so would scroll once Option is let go mid-swipe or during the inertia.
+        ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. })));
         if delta.y != 0.0 {
             // In f64 and bounded, so one large frame is a large finite step the engine clamps, not an infinite one.
             let factor = f64::from(zoom_speed * delta.y).clamp(-50.0, 50.0).exp();
