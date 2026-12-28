@@ -325,6 +325,8 @@ impl SoundApp {
             self.applied_midi_output = None;
             if input.is_some() {
                 self.adopt_input(input);
+            } else {
+                self.default_input_unchecked = false;
             }
         }
     }

@@ -961,6 +961,14 @@ impl Recorder {
         crate::devices::moved(Some(self.device_id.as_str()), now.as_deref())
     }
 
+    /// Finish the take and let go of what it recorded, as dropping the recorder does, while the
+    /// input stream stays open (a new document keeps an input opened first with the output).
+    pub fn discard_takes(&mut self) {
+        let (takes, _) = self.finish();
+        let paths: Vec<PathBuf> = takes.into_iter().map(|(_, path)| path).collect();
+        soundcraft_mix::forget_recorded(&paths);
+    }
+
     pub fn finish(&mut self) -> Takes {
         self.stop_capture();
         self.shared.watch(&[]);
@@ -999,14 +1007,6 @@ pub(crate) fn offers_input_rate(device: &cpal::Device, rate: u32) -> bool {
 /// device (`names`).
 fn on_output_device(host: &str, chosen: Option<&str>, names: impl FnOnce(&str) -> bool) -> bool {
     host == "ASIO" && chosen.is_none_or(names)
-}
-
-#[test]
-fn an_asio_input_opens_on_the_driver_that_plays() {
-    assert!(on_output_device("ASIO", None, |_| false), "no input chosen: the driver that plays is the one that can open");
-    assert!(on_output_device("ASIO", Some("ASIO4ALL v2"), |want| want == "ASIO4ALL v2"));
-    assert!(!on_output_device("ASIO", Some("Another Driver"), |want| want == "ASIO4ALL v2"), "another driver chosen: looked up as before");
-    assert!(!on_output_device("CoreAudio", None, |_| true), "elsewhere the input is looked up as before");
 }
 
 /// Whether the audio input `audio` chooses (none: the default) is there now: listed, or the device
@@ -3156,5 +3156,18 @@ mod ring_tests {
         assert!(out[0].iter().all(|v| v.is_finite() && v.abs() <= 0.5), "{:?}", out[0]);
         assert!(out[0].iter().any(|v| *v > 0.25) && out[0].iter().any(|v| *v < -0.25), "{:?}", out[0]);
         assert!(ring.take_peaks().iter().all(|p| *p == 0.5));
+    }
+}
+
+#[cfg(test)]
+mod output_device_tests {
+    use super::on_output_device;
+
+    #[test]
+    fn an_asio_input_opens_on_the_driver_that_plays() {
+        assert!(on_output_device("ASIO", None, |_| false), "no input chosen: the driver that plays is the one that can open");
+        assert!(on_output_device("ASIO", Some("ASIO4ALL v2"), |want| want == "ASIO4ALL v2"));
+        assert!(!on_output_device("ASIO", Some("Another Driver"), |want| want == "ASIO4ALL v2"), "another driver chosen: looked up as before");
+        assert!(!on_output_device("CoreAudio", None, |_| true), "elsewhere the input is looked up as before");
     }
 }

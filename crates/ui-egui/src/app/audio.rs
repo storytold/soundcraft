@@ -89,7 +89,7 @@ impl SoundApp {
     /// record or monitor.
     pub(super) fn close_input_for_new_document(&mut self) {
         match &mut self.recorder {
-            Some(r) if r.opened_first => drop(r.finish()),
+            Some(r) if r.opened_first => r.discard_takes(),
             _ => {
                 self.recorder = None;
                 self.recorder_failed = false;
@@ -1058,6 +1058,13 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
     }
 }
 
+/// Whether an audio input that went away is closed without a word: it writes no take (`taking`)
+/// and finishes none (`tail`), no track needs it (`wanted`), and the input the configuration
+/// chooses is still `listed` (asked last: it lists the devices).
+fn quiet(taking: bool, tail: bool, wanted: bool, listed: impl FnOnce() -> bool) -> bool {
+    !taking && !tail && !wanted && listed()
+}
+
 /// Open the new device of `cfg` with `open` in place of the one in `slot`, and return it; the caller
 /// stores it, which closes the old one if it is still there.
 ///
@@ -1067,13 +1074,6 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
 /// (#1864). Elsewhere (Core Audio, WASAPI, ALSA, JACK) a device opens whatever else is open, and the
 /// old one stays open until the new one is there, as before: closing first there would only make the
 /// new device start cold, which on Core Audio holds Apply on the UI thread for about half a second.
-/// Whether an audio input that went away is closed without a word: it writes no take (`taking`)
-/// and finishes none (`tail`), no track needs it (`wanted`), and the input the configuration
-/// chooses is still `listed` (asked last: it lists the devices).
-fn quiet(taking: bool, tail: bool, wanted: bool, listed: impl FnOnce() -> bool) -> bool {
-    !taking && !tail && !wanted && listed()
-}
-
 fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open: impl FnOnce() -> T) -> T {
     if one_driver_per_process(cfg) {
         drop(slot.take());

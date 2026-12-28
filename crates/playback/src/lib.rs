@@ -478,13 +478,6 @@ enum Tried {
     NoDevice,
 }
 
-#[test]
-fn an_asio_input_whose_buffers_a_failed_output_build_took_is_not_kept() {
-    assert!(input_survives_output_open("ASIO", false));
-    assert!(!input_survives_output_open("ASIO", true), "the failed build took the input's buffers");
-    assert!(input_survives_output_open("CoreAudio", true), "Core Audio streams have buffers of their own");
-}
-
 impl Player {
     /// Open the default output device. Never fails: without a device it runs a silent clock.
     pub fn new(session: Arc<Session>) -> Player {
@@ -1690,9 +1683,6 @@ impl LivePlugins for PlayerLive {
     }
 }
 
-/// Open the output device `cfg` chooses for `session`, trying the requested buffer size before the
-/// device default, and start its stream. When the system default device cannot open or start, the
-/// fallback outputs are tried (see [`devices::fallback_devices`]).
 /// Look up the output and input `cfg` chooses on `host` and, where they are one device the input
 /// opens first on (see [`devices::open_in_order`]), open the input at the rate the output is about
 /// to open at (`want`: the session's, `want_ch`: the main mix's width). `Some` with the output
@@ -1709,7 +1699,10 @@ fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u1
             log::info!("audio input not opened with the output: it does not offer {at} Hz, the rate the output opens at");
             return None;
         };
-        record::Recorder::open_first(cfg, input, rate).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
+        record::Recorder::open_first(cfg, input, rate)
+            .inspect(|r| log::info!("audio input opened first with the output: {} @ {rate} Hz", r.device_name))
+            .inspect_err(|e| log::info!("audio input not opened with the output: {e}"))
+            .ok()
     };
     devices::open_in_order(name, find, set_rate, open)
 }
@@ -1723,15 +1716,6 @@ fn input_first_rate(output: u32, offers: impl Fn(u32) -> bool) -> Option<u32> {
     offers(output).then_some(output)
 }
 
-#[test]
-fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
-    // 96 kHz chosen on another interface; this one runs at 48 kHz and offers 44.1 and 48 kHz; the
-    // session is at 44.1 kHz, which is what the output opens at.
-    let offers = |rate| matches!(rate, 44_100 | 48_000);
-    assert_eq!(input_first_rate(44_100, offers), Some(44_100), "the output's rate, not the chosen 96 kHz nor the device's 48 kHz");
-    assert_eq!(input_first_rate(96_000, offers), None, "an input that lacks the output's rate is not opened first");
-}
-
 /// Whether an input opened first under audio system `host` still captures once the output opened,
 /// `retried` saying whether the output that runs is not the first stream tried (a build or start
 /// failed first). cpal's ASIO host runs both on one set of driver buffers: the output build takes
@@ -1741,6 +1725,9 @@ fn input_survives_output_open(host: &str, retried: bool) -> bool {
     !(host == "ASIO" && retried)
 }
 
+/// Open the output device `cfg` chooses for `session`, trying the requested buffer size before the
+/// device default, and start its stream. When the system default device cannot open or start, the
+/// fallback outputs are tried (see [`devices::fallback_devices`]).
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig, input_first: bool) -> Tried {
     let want = session.sample_rate.hz();
     let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
@@ -1900,3 +1887,24 @@ impl Drop for Player {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod input_first_tests {
+    use super::{input_first_rate, input_survives_output_open};
+
+    #[test]
+    fn an_asio_input_whose_buffers_a_failed_output_build_took_is_not_kept() {
+        assert!(input_survives_output_open("ASIO", false));
+        assert!(!input_survives_output_open("ASIO", true), "the failed build took the input's buffers");
+        assert!(input_survives_output_open("CoreAudio", true), "Core Audio streams have buffers of their own");
+    }
+
+    #[test]
+    fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
+        // 96 kHz chosen on another interface; this one runs at 48 kHz and offers 44.1 and 48 kHz; the
+        // session is at 44.1 kHz, which is what the output opens at.
+        let offers = |rate| matches!(rate, 44_100 | 48_000);
+        assert_eq!(input_first_rate(44_100, offers), Some(44_100), "the output's rate, not the chosen 96 kHz nor the device's 48 kHz");
+        assert_eq!(input_first_rate(96_000, offers), None, "an input that lacks the output's rate is not opened first");
+    }
+}
