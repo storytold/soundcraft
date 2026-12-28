@@ -1870,7 +1870,7 @@ mod messages {
         use std::ffi::c_void;
         use std::io::Read as _;
         use std::sync::atomic::{AtomicU32, Ordering};
-        use std::sync::{Arc, LazyLock, Mutex};
+        use std::sync::{Arc, LazyLock, Mutex, Weak};
 
         type Handle = *mut c_void;
         type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
@@ -1902,7 +1902,8 @@ mod messages {
         }
 
         const WM_APP: u32 = 0x8000;
-        /// A piece of a kit has been read: `l` is an `Arc` of the count, which the message owns.
+        /// A piece of a kit has been read: `l` is a `Weak` of the count, which the message owns. It doesn't
+        /// keep the kit, so one that is never handed out doesn't keep the thread that reads it either.
         const PIECE_READ: u32 = WM_APP + 1;
         const GWLP_WNDPROC: i32 = -4;
 
@@ -1927,7 +1928,10 @@ mod messages {
                 return 0;
             }
             if message == PIECE_READ {
-                unsafe { Arc::from_raw(l as *const AtomicU32) }.fetch_add(1, Ordering::SeqCst);
+                // SAFETY: `l` is from `Weak::into_raw` in `load`, and each message is handled once.
+                if let Some(count) = unsafe { Weak::from_raw(l as *const AtomicU32) }.upgrade() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
                 return 0;
             }
             unsafe { CallWindowProcW(WINDOW.1, window, message, w, l) }
@@ -1947,8 +1951,11 @@ mod messages {
                         exe.and_then(|mut f| f.read(&mut some)).expect("a file to read");
                         std::thread::sleep(PIECE / 20);
                     }
-                    let Some(count) = arrived.upgrade() else { return };
-                    unsafe { PostMessageW(window as Handle, PIECE_READ, 0, Arc::into_raw(count) as isize) };
+                    if arrived.strong_count() == 0 {
+                        return;
+                    }
+                    // SAFETY: accepts any handle. The message owns this `Weak`, and `procedure` takes it back.
+                    unsafe { PostMessageW(window as Handle, PIECE_READ, 0, Weak::into_raw(arrived.clone()) as isize) };
                     // The next piece waits for this one, without holding on to the kit.
                     while arrived.upgrade().is_some_and(|count| count.load(Ordering::SeqCst) <= piece) {
                         std::thread::sleep(PIECE / 20);

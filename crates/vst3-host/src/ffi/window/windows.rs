@@ -671,7 +671,8 @@ pub fn deliver_waiting(code: *const c_void) {
 /// The same between two blocks of an offline render, where no message loop runs: some instruments
 /// load their sounds through these messages and stay silent without them. A render calls it for every
 /// plugin after every block, so it looks for new windows only every [`LOOK_AGAIN`], and hands messages
-/// out for [`DELIVER_BETWEEN_BLOCKS`]; what is left waits for the next block.
+/// out for [`DELIVER_BETWEEN_BLOCKS`]; what is left waits for the next block. Each window gets one
+/// whatever the time, or a slow one could keep those after it from ever getting any.
 pub fn deliver_between_blocks(code: *const c_void) {
     thread_local! {
         static KNOWN: RefCell<Option<(std::time::Instant, Vec<HWND>)>> = const { RefCell::new(None) };
