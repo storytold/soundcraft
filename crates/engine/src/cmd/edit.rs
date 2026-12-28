@@ -2720,7 +2720,7 @@ mod tests {
         let range = soundcraft_time::Range::new;
         for mode in ["slip", "shuffle"] {
             for inner in [None, Some((4_000, 16_000)), Some((4_000, 18_000))] {
-                for trim in [json!({"end": 20_000}), json!({"start": 10_000})] {
+                for trim in [json!({"end": 20_000}), json!({"end": 18_000}), json!({"start": 10_000}), json!({"start": 6_000})] {
                     let mut s = Session::default();
                     let [kick, room] = [0; 2].map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
                     let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 60_000]] };
@@ -2747,10 +2747,10 @@ mod tests {
                     assert_eq!(r["grouped"], json!([]), "{case}: Room has no clip aligned with Kick's");
                     let edges = |e: &Engine, id| e.session().find_clip(id).map(|(_, c)| (c.start, c.end()));
                     let (start, end) = edges(&e, a).unwrap();
-                    let want = match (mode, trim.get("end").is_some()) {
-                        (_, true) => (0, 20_000),
-                        ("shuffle", false) => (0, 14_000),
-                        _ => (10_000, 24_000),
+                    let want = match (mode, trim.get("end").and_then(Value::as_i64), trim.get("start").and_then(Value::as_i64)) {
+                        (_, Some(at), _) => (0, at),
+                        ("shuffle", _, Some(at)) => (0, 24_000 - at),
+                        (_, _, at) => (at.unwrap_or(0), 24_000),
                     };
                     assert_eq!((start, end), want, "{case}");
                     assert_eq!(e.session().edit.selection, range(start, end), "{case}: the edit selection follows the trim");
