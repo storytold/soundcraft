@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Store Plugin State",
         menu: &[],
         shortcut: None,
-        params: "{track, slot: 0..9 | \"a\"..\"j\" | \"instrument\", state?: base64 | null, params?: instrument parameter values} → {bytes}. Not undoable and not journaled (states can be large).",
+        params: "{track, slot: 0..9 | \"a\"..\"j\" | \"instrument\", state?: base64 | null, params?: instrument parameter values} → {bytes}. Not undoable and not journaled (states can be large); Undo and Redo keep the `params` it stored.",
         enabled: has_tracks,
         run: insert_state,
         journal: false,
@@ -90,7 +90,10 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
             None => ins.state = None,
         }
     }
-    ins.params.extend(values);
+    let changes: Vec<(String, Option<f32>, f32)> =
+        values.into_iter().map(|(id, v)| (id.clone(), ins.params.insert(id, v), v)).filter(|(_, old, v)| *old != Some(*v)).collect();
+    let plugin = ins.plugin.clone();
+    e.keep_editor_values(t, &plugin, &changes);
     Ok(json!({"bytes": n}))
 }
 
@@ -149,6 +152,31 @@ mod tests {
         let instrument = reopened.session().track(t).unwrap().instrument.as_ref().unwrap();
         assert_eq!(instrument.params["cutoff"], 300.0, "host values seen by the first block and subsequent relative edits");
         assert_eq!(instrument.state_bytes().as_deref(), Some(&b"native patch"[..]));
+    }
+
+    #[test]
+    fn undo_and_redo_keep_what_the_instrument_editor_stored() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let t = e.session().tracks[0].id;
+        let param = |e: &Engine, id: &str| e.session().track(t).unwrap().instrument.as_ref().unwrap().params.get(id).copied();
+        let editor = |e: &mut Engine, values: serde_json::Value| {
+            e.execute("mix.insert_state", &json!({"track": t.0, "slot": "instrument", "params": values})).unwrap();
+        };
+        e.execute("mix.instrument_param", &json!({"track": t.0, "param": "cutoff", "value": 500.0})).unwrap();
+        e.execute("track.new", &json!({})).unwrap();
+        editor(&mut e, json!({"cutoff": 200.0, "resonance": 40.0}));
+        // Undoing the unrelated step keeps both; undoing the host move takes back only that.
+        assert!(e.undo());
+        assert_eq!((param(&e, "cutoff"), param(&e, "resonance")), (Some(200.0), Some(40.0)));
+        assert!(e.undo());
+        assert_eq!((param(&e, "cutoff"), param(&e, "resonance")), (None, Some(40.0)));
+        // Redo brings back what Undo took, and keeps an edit made with steps left to redo.
+        editor(&mut e, json!({"resonance": 60.0}));
+        assert!(e.redo());
+        assert_eq!((param(&e, "cutoff"), param(&e, "resonance")), (Some(200.0), Some(60.0)));
+        assert!(e.redo());
+        assert_eq!((param(&e, "cutoff"), param(&e, "resonance")), (Some(200.0), Some(60.0)));
     }
 
     #[test]

@@ -63,8 +63,9 @@ fn undoing_the_first_move_of_a_hosted_instrument_parameter_reaches_the_plugin() 
     install_fixture();
     let plugin = "clap:org.soundcraft.test.synth";
     let default = soundcraft_clap_host::plugin_info(plugin).unwrap().param("7").unwrap().default;
-    // What the live plugin holds after the move, and after the move and an Undo.
-    let live_value = |undo: bool| {
+    // What the live plugin holds after the move, and after the move and an Undo, with the
+    // transport running or stopped (the track is then not heard).
+    let live_value = |undo: bool, stopped: bool| {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
         let track = e.session().tracks[0].id;
@@ -77,14 +78,37 @@ fn undoing_the_first_move_of_a_hosted_instrument_parameter_reaches_the_plugin() 
         if undo {
             assert!(e.undo());
             assert!(e.session().track(track).unwrap().instrument.as_ref().unwrap().params.is_empty());
+            mix.monitor_only = stopped;
             mix.render(e.session(), 0, 64, &mut out);
         }
         let plugins = mix.drain_plugins();
         assert_eq!(plugins.len(), 1);
         plugins[0].param("7").unwrap()
     };
-    assert!((live_value(false) - 0.5).abs() < 1e-6, "the move reaches the plugin");
-    assert!((live_value(true) - default as f32).abs() < 1e-6, "Undo puts the plugin's own value back");
+    assert!((live_value(false, false) - 0.5).abs() < 1e-6, "the move reaches the plugin");
+    for stopped in [false, true] {
+        assert!((live_value(true, stopped) - default as f32).abs() < 1e-6, "Undo puts the plugin's own value back (stopped: {stopped})");
+    }
+}
+
+/// What was set in the instrument's own editor is no Undo step: undoing another edit leaves it.
+#[test]
+fn undoing_another_edit_keeps_what_the_instrument_editor_set() {
+    install_fixture();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    let track = e.session().tracks[0].id;
+    e.execute("mix.instrument", &json!({"track": track.0, "plugin": "clap:org.soundcraft.test.synth"})).unwrap();
+    let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 64]; 2];
+    mix.render(e.session(), 0, 64, &mut out);
+    e.execute("track.new", &json!({})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": track.0, "slot": "instrument", "params": {"7": 0.5}})).unwrap();
+    mix.render(e.session(), 0, 64, &mut out);
+    assert!(e.undo());
+    mix.render(e.session(), 0, 64, &mut out);
+    let plugins = mix.drain_plugins();
+    assert!((plugins[0].param("7").unwrap() - 0.5).abs() < 1e-6);
 }
 
 #[test]

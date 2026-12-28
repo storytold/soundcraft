@@ -86,7 +86,8 @@ use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use routing::solo_mutes;
 use routing::{any_solo, processing_order, structure_fingerprint};
 use strip::{
-    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels, strip_format,
+    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, settle_strip, strip_channels,
+    strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -414,6 +415,20 @@ impl MixEngine {
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
+        // Slots this block skipped (bypassed, inactive, not heard) still hold removed values.
+        self.settle_params(s);
+    }
+
+    /// Gives the plugins that are not processing what they held for parameter values that left
+    /// the session (an Undo). [`MixEngine::render`] does it for the slots it skips; a realtime
+    /// host also calls it while it renders nothing.
+    pub fn settle_params(&mut self, s: &Session) {
+        let mb = self.max_block;
+        for t in &s.tracks {
+            if let Some(strip) = self.strips.get_mut(&t.id) {
+                settle_strip(t, strip, mb);
+            }
+        }
     }
 
     /// The live audio and MIDI input of the block.

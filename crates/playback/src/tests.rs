@@ -605,6 +605,67 @@ impl PluginEditor for Knobs {
     }
 }
 
+/// A stand-in hosted instrument that, like a CLAP or VST3 one, takes a parameter it was sent
+/// only when it next processes.
+struct Queued {
+    inner: Box<dyn soundcraft_dsp::Plugin>,
+    sent: Option<f32>,
+    taken: Arc<Mutex<Vec<f32>>>,
+}
+
+impl soundcraft_dsp::Plugin for Queued {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _id: &str, v: f32) -> bool {
+        self.sent = Some(v);
+        true
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {
+        self.taken.lock().unwrap().extend(self.sent.take());
+    }
+}
+
+#[test]
+fn a_stopped_transport_still_gives_an_instrument_the_value_an_undo_sends_back() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut before = soundcraft_model::Session::default();
+    let t = before.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    before.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.fake"));
+    let mut moved = before.clone();
+    moved.track_mut(t).unwrap().instrument.as_mut().unwrap().params.insert("gain".into(), -6.0);
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, shared, Arc::new(soundcraft_model::Session::default()), 48_000.0, channel().0);
+    let inner = soundcraft_dsp::create("gain").unwrap();
+    let held = inner.param("gain").unwrap();
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let plugin = Box::new(Queued { inner, sent: None, taken: Arc::clone(&taken) });
+    let instance = PreparedInstance { track: t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.fake".into(), ch: 2, plugin };
+    let mut out = vec![0.0f32; 256];
+    tx.send(Cmd::Session(Arc::new(moved), vec![instance])).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(taken.lock().unwrap().last(), Some(&-6.0));
+    tx.send(Cmd::Session(Arc::new(before), Vec::new())).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(taken.lock().unwrap().last(), Some(&held));
+}
+
 #[test]
 fn a_hosted_instruments_editor_follows_the_session_through_undo() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

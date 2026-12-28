@@ -27,7 +27,8 @@ pub(crate) struct PluginSlot {
     applied: Vec<f32>,
     /// What the plugin held for a parameter before the host first sent it a value. Sent back
     /// when the parameter leaves the insert's map (an Undo of the first move of a hosted
-    /// instrument's parameter), so the plugin does not keep playing the value the host set.
+    /// instrument's parameter), so the plugin does not keep playing the value the host set;
+    /// also while the slot is not processing (see [`settle_strip`]).
     baseline: HashMap<String, f32>,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
@@ -577,21 +578,69 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     slot.lanes = order;
 }
 
+/// Silent frames a slot that is not processing runs, so its plugin takes a value sent back.
+const SETTLE_FRAMES: usize = 64;
+
+/// Sends the plugins of `t` that did not process what they held for the values that left their
+/// maps: the transport is stopped, or the slot is bypassed, inactive or not heard. A hosted plugin
+/// takes a parameter only when it processes, and a save reads its state, so each then runs a short
+/// block of silence, which is thrown away. Call it between blocks: it uses the strip's buffers.
+pub(crate) fn settle_strip(t: &Track, strip: &mut Strip, max_block: usize) {
+    let frames = max_block.min(SETTLE_FRAMES);
+    if let (Some(slot), Some(ins)) = (strip.instrument.as_mut(), t.instrument.as_ref())
+        && settles(slot, ins)
+    {
+        zero_buf(&mut strip.buf, frames);
+        if strip.buf.len() >= 2 {
+            slot.plugin.process(&mut strip.buf, frames);
+        } else if let Some(c0) = strip.buf.first_mut() {
+            // A mono MIDI track's instrument was prepared in stereo.
+            strip.scratch.resize(strip.scratch.len().max(frames), 0.0);
+            let mut st = [std::mem::take(c0), std::mem::take(&mut strip.scratch)];
+            slot.plugin.process(&mut st, frames);
+            let [a, b] = st;
+            *c0 = a;
+            strip.scratch = b;
+        }
+    }
+    for (slot, ins) in strip.plugins.iter_mut().zip(t.mixer.inserts.iter()) {
+        if let (Some(slot), Some(ins)) = (slot.as_mut(), ins.as_ref())
+            && settles(slot, ins)
+        {
+            zero_buf(&mut strip.buf, frames);
+            slot.plugin.process(&mut strip.buf, frames);
+        }
+    }
+}
+
+/// Whether `slot`, holding the plugin of `ins`, was just sent values back. A failed plugin waits
+/// until it is reset.
+fn settles(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) -> bool {
+    !slot.failed && slot.id == ins.plugin && restore_removed(slot, ins)
+}
+
+/// Sends back what the plugin held for the values that left `ins`'s map. True when any did.
+fn restore_removed(slot: &mut PluginSlot, ins: &soundcraft_model::Insert) -> bool {
+    if slot.baseline.keys().all(|k| ins.params.contains_key(k)) {
+        return false;
+    }
+    let plugin = &mut slot.plugin;
+    slot.baseline.retain(|k, held| {
+        let kept = ins.params.contains_key(k);
+        if !kept {
+            plugin.set_param(k, *held);
+        }
+        kept
+    });
+    // The values that follow a removed one moved up: `applied` no longer lines up, and a
+    // parameter added in its place could look already sent. Send every value again.
+    slot.applied.fill(f32::NAN);
+    true
+}
+
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
-    if slot.baseline.keys().any(|k| !ins.params.contains_key(k)) {
-        let plugin = &mut slot.plugin;
-        slot.baseline.retain(|k, held| {
-            let kept = ins.params.contains_key(k);
-            if !kept {
-                plugin.set_param(k, *held);
-            }
-            kept
-        });
-        // The values that follow a removed one moved up: `applied` no longer lines up, and a
-        // parameter added in its place could look already sent. Send every value again.
-        slot.applied.fill(f32::NAN);
-    }
+    restore_removed(slot, ins);
     if slot.applied.len() != ins.params.len() {
         slot.applied = vec![f32::NAN; ins.params.len()];
     }

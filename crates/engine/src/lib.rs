@@ -394,6 +394,28 @@ impl Engine {
         }
     }
 
+    /// A value changed in an instrument's own editor is no Undo step, so Undo and Redo must keep
+    /// it. Writes `changes` (parameter, what the `plugin` on `track` held, what it holds now) into
+    /// the snapshots that held what it replaces, nearest first. A snapshot that holds something
+    /// else lies beyond a step that changed the parameter itself: it and those past it stay.
+    pub(crate) fn keep_editor_values(&mut self, track: TrackId, plugin: &str, changes: &[(String, Option<f32>, f32)]) {
+        for history in [&mut self.undo, &mut self.redo] {
+            let mut open: Vec<&(String, Option<f32>, f32)> = changes.iter().collect();
+            for entry in history.iter_mut().rev() {
+                let Some(ins) = entry.doc.track(track).and_then(|t| t.instrument.as_ref()).filter(|i| i.plugin == plugin) else {
+                    break;
+                };
+                open.retain(|(id, old, _)| ins.params.get(id) == old.as_ref());
+                if open.is_empty() {
+                    break;
+                }
+                if let Some(ins) = Arc::make_mut(&mut entry.doc).track_mut(track).and_then(|t| t.instrument.as_mut()) {
+                    ins.params.extend(open.iter().map(|(id, _, v)| (id.clone(), *v)));
+                }
+            }
+        }
+    }
+
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
     /// absent from the current document comes back safe rather than inheriting a historical arm.
     fn keep_runtime_track_states(&mut self, from: &Session) {
