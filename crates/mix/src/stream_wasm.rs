@@ -117,3 +117,7 @@ pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Ra
 pub fn registry_misses() -> u64 {
     0
 }
+
+pub fn disk_trouble() -> crate::DiskTrouble {
+    crate::DiskTrouble::default()
+}

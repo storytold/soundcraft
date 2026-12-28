@@ -1,5 +1,6 @@
 //! Memory and disk figures for Window › System Usage and `ui.system_usage`.
 
+use soundcraft_mix::DiskTrouble;
 use soundcraft_model::Session;
 use std::sync::Arc;
 
@@ -15,21 +16,28 @@ pub struct Usage {
     pub disk_cache_bytes: u64,
     /// Sources played from disk.
     pub streamed_files: usize,
-    /// Samples the audio thread wanted from disk before they were read (each played as silence):
-    /// those of the streams the session holds, and the registry's since the session opened.
+    /// Samples the audio thread wanted from disk before they were read (each played as silence)
+    /// since the session opened, those of files removed from it since included.
     pub late_samples: u64,
-    /// Failed reads of files played from disk: read-ahead for playback (a block it cannot read is
-    /// counted once, not on each retry) and reads for exports.
+    /// Failed reads of files played from disk since the session opened, those of files removed
+    /// from it since included: read-ahead for playback (a block it cannot read is counted once,
+    /// not on each retry) and reads for exports.
     pub failed_reads: u64,
 }
 
 /// The figures for `session` now. Takes the streams' cache locks, so call it from the UI thread.
-/// `misses_at_open` is [`soundcraft_mix::registry_misses`] when the session opened
-/// (`Engine::registry_misses_at_open`): that count is for the whole run, and only the misses since
-/// then are shown. Audio that several sources share (one file used by many sources) counts once.
-pub fn usage(session: &Session, misses_at_open: u64) -> Usage {
-    let mut u =
-        Usage { process_bytes: process_memory(), late_samples: soundcraft_mix::registry_misses().saturating_sub(misses_at_open), ..Usage::default() };
+/// `at_open` is [`soundcraft_mix::disk_trouble`] when the session opened
+/// (`Engine::disk_trouble_at_open`): the late samples and failed reads are what has been counted
+/// since, not what the session's files hold now, so clearing a file takes none of them away.
+/// Audio that several sources share (one file used by many sources) counts once.
+pub fn usage(session: &Session, at_open: DiskTrouble) -> Usage {
+    let now = soundcraft_mix::disk_trouble();
+    let mut u = Usage {
+        process_bytes: process_memory(),
+        late_samples: now.late_samples.saturating_sub(at_open.late_samples),
+        failed_reads: now.failed_reads.saturating_sub(at_open.failed_reads),
+        ..Usage::default()
+    };
     let mut seen = std::collections::HashSet::new();
     for id in session.pool.ids() {
         let Some(audio) = session.pool.get(id) else { continue };
@@ -40,8 +48,6 @@ pub fn usage(session: &Session, misses_at_open: u64) -> Usage {
             Some(st) => {
                 u.streamed_files += 1;
                 u.disk_cache_bytes = u.disk_cache_bytes.saturating_add((st.cached_bytes() + st.overview_bytes()) as u64);
-                u.late_samples = u.late_samples.saturating_add(st.misses());
-                u.failed_reads = u.failed_reads.saturating_add(st.read_failures()).saturating_add(st.background_failures());
             }
             None => {
                 let samples: usize = audio.buffer.channels.iter().map(Vec::capacity).sum();
@@ -236,10 +242,11 @@ mod tests {
     #[test]
     fn decoded_audio_counts_as_audio_in_memory() {
         let mut s = Session::default();
-        assert_eq!(usage(&s, 0).audio_bytes, 0);
+        let at_open = soundcraft_mix::disk_trouble();
+        assert_eq!(usage(&s, at_open).audio_bytes, 0);
         let buffer = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 48_000], vec![0.0; 48_000]] };
         s.pool.insert(SourceId(1), Arc::new(SourceAudio::new(buffer)));
-        let u = usage(&s, 0);
+        let u = usage(&s, at_open);
         assert!(u.audio_bytes >= 2 * 48_000 * 4, "{u:?}");
         assert_eq!((u.streamed_files, u.disk_cache_bytes, u.failed_reads), (0, 0, 0));
     }
@@ -254,7 +261,7 @@ mod tests {
         let mut two = Session::default();
         two.pool.insert(SourceId(1), Arc::clone(&audio));
         two.pool.insert(SourceId(2), audio);
-        let (one, two) = (usage(&one, 0), usage(&two, 0));
+        let (one, two) = (usage(&one, DiskTrouble::default()), usage(&two, DiskTrouble::default()));
         assert!(one.audio_bytes > 0);
         assert_eq!((two.audio_bytes, two.streamed_files, two.disk_cache_bytes), (one.audio_bytes, 0, 0));
     }
@@ -263,7 +270,9 @@ mod tests {
     #[test]
     fn late_samples_count_from_the_session_opening() {
         let s = Session::default();
-        assert_eq!(usage(&s, u64::MAX).late_samples, 0, "misses from before the session opened are not shown");
+        let at_open = DiskTrouble { late_samples: u64::MAX, failed_reads: u64::MAX };
+        let u = usage(&s, at_open);
+        assert_eq!((u.late_samples, u.failed_reads), (0, 0), "what happened before the session opened is not shown");
     }
 
     #[test]
@@ -344,13 +353,13 @@ mod tests {
         let mut s = Session::default();
         let audio = soundcraft_mix::open_streamed(&path, 48_000, 0).unwrap().expect("streamed");
         s.pool.insert(SourceId(1), Arc::clone(&audio));
-        let u = usage(&s, 0);
+        let u = usage(&s, DiskTrouble::default());
         assert_eq!(u.streamed_files, 1);
         assert_eq!(u.audio_bytes, 0, "nothing decoded in memory: {u:?}");
         assert!(u.disk_cache_bytes > 0, "its overview at least: {u:?}");
         s.pool.insert(SourceId(2), audio);
-        assert_eq!(usage(&s, 0).streamed_files, 1, "a stream shared by two sources counts once");
-        assert_eq!(usage(&s, 0).disk_cache_bytes, u.disk_cache_bytes);
+        assert_eq!(usage(&s, DiskTrouble::default()).streamed_files, 1, "a stream shared by two sources counts once");
+        assert_eq!(usage(&s, DiskTrouble::default()).disk_cache_bytes, u.disk_cache_bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

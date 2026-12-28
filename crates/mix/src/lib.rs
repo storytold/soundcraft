@@ -92,6 +92,7 @@ pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 use routing::{any_solo, processing_order, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
+pub use stream::disk_trouble;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
 pub use stream::{
@@ -99,6 +100,19 @@ pub use stream::{
     read_failures_by_source, read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures,
     whole,
 };
+
+/// What went wrong in playing and reading files from disk in the whole run ([`disk_trouble`]).
+/// Neither count ever goes down, so what two readings differ by happened between them, whichever
+/// files were opened, released or removed from a session meanwhile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskTrouble {
+    /// Samples the audio thread wanted before they were read, each played as silence: the
+    /// [`StreamedAudio::misses`] of every stream, and the [`registry_misses`].
+    pub late_samples: u64,
+    /// Failed reads: every stream's [`StreamedAudio::background_failures`] and
+    /// [`StreamedAudio::read_failures`] (none on the web, where nothing streams).
+    pub failed_reads: u64,
+}
 use strip::{
     ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
     strip_format,

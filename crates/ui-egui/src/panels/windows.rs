@@ -163,7 +163,7 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
-        let u = crate::system_usage::usage(app.engine.session(), app.engine.registry_misses_at_open());
+        let u = crate::system_usage::usage(app.engine.session(), app.engine.disk_trouble_at_open());
         use crate::system_usage::mib;
         let process =
             u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));

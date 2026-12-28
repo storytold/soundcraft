@@ -187,6 +187,12 @@ impl StreamedAudio {
         self.misses.load(Ordering::Relaxed)
     }
 
+    /// Counts a sample played as silence, on this stream and for [`disk_trouble`].
+    fn miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        STREAM_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A background read failed since this stream opened. Cache misses alone do not set this.
     pub fn playback_error(&self) -> bool {
         self.playback_error.load(Ordering::Relaxed)
@@ -528,7 +534,7 @@ impl Reader<'_> {
                     match found {
                         Some(at) => *last = at,
                         None => {
-                            st.misses.fetch_add(1, Ordering::Relaxed);
+                            st.miss();
                             return 0.0;
                         }
                     }
@@ -537,7 +543,7 @@ impl Reader<'_> {
             }
             Reader::Busy(st) => {
                 if x < st.frames {
-                    st.misses.fetch_add(1, Ordering::Relaxed);
+                    st.miss();
                 }
                 0.0
             }
@@ -549,6 +555,7 @@ impl Reader<'_> {
                     let b = st.load(idx);
                     if b.is_none() {
                         st.failed.fetch_add(1, Ordering::Relaxed);
+                        STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
                     }
                     *cur = Some((idx, b));
                 }
@@ -770,6 +777,7 @@ fn worker_step() {
                 // A block that stays unreadable is tried again on every pass: count it once.
                 if lock(&st.background_failing).insert(idx) {
                     st.background_failed.fetch_add(1, Ordering::Relaxed);
+                    STREAM_FAILURES.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -962,6 +970,19 @@ static REGISTRY_MISSES: AtomicU64 = AtomicU64::new(0);
 /// for the samples each stream missed.
 pub fn registry_misses() -> u64 {
     REGISTRY_MISSES.load(Ordering::Relaxed)
+}
+
+/// Every stream's misses and failed reads in the whole run, kept here as well because a stream's
+/// own counts are out of reach once its file leaves the session.
+static STREAM_MISSES: AtomicU64 = AtomicU64::new(0);
+static STREAM_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// The late samples and failed reads of files played from disk in the whole run so far.
+pub fn disk_trouble() -> crate::DiskTrouble {
+    crate::DiskTrouble {
+        late_samples: STREAM_MISSES.load(Ordering::Relaxed).saturating_add(registry_misses()),
+        failed_reads: STREAM_FAILURES.load(Ordering::Relaxed),
+    }
 }
 
 #[cfg(test)]
@@ -1268,6 +1289,7 @@ mod tests {
         let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
         let (s, t) = session(Arc::clone(&stub));
         assert_eq!(read_failures(&s), 0);
+        let before = disk_trouble().failed_reads;
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(4_096).unwrap();
         let st = streamed(&stub).unwrap();
@@ -1277,6 +1299,8 @@ mod tests {
         assert!(out.iter().flatten().all(|&v| v == 0.0));
         let n = read_failures(&s);
         assert!((1..=2).contains(&n), "a failure per block, not per sample: {n}");
+        drop((s, st, stub));
+        assert!(disk_trouble().failed_reads >= before + n, "kept for the run when the stream is gone");
     }
 
     #[test]
@@ -1289,12 +1313,14 @@ mod tests {
         .unwrap();
         let stream = streamed(&audio).unwrap();
         assert!(!stream.playback_error());
+        let before = disk_trouble().failed_reads;
         broken.store(true, Ordering::Relaxed);
         stream.hint(0, true);
         worker_step();
         assert!(stream.playback_error());
         let counted = stream.background_failures();
         assert!(counted >= 1, "counted for System Usage");
+        assert!(disk_trouble().failed_reads >= before + counted, "and in the run's count");
         assert_eq!(stream.read_failures(), 0);
         worker_step();
         assert_eq!(stream.background_failures(), counted, "the same bad block, tried again, is not counted again");
