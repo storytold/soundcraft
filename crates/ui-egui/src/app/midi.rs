@@ -228,10 +228,11 @@ fn pass_with_known_stop(pass: MidiPass, uncollected: u64) -> MidiPass {
 /// recording was punched in (the playhead goes on round it, so the take is a loop take though
 /// the audio is laid out in a line). `stopped` is where the audio engine said the pass stopped,
 /// with its confirmation: the heard position, and the render position (how far the transport
-/// had got) at that moment. Playback may have gone on since, so `stopped_at`, read later, can be
-/// further on; it is used when the engine gave no answer. Otherwise the pass ran in a line, over
-/// the punch range or from where it started to where it stopped (an event recorded at the stop
-/// position is still kept: [`span_keeping_captured`]).
+/// had got) at that moment. `stopped_at` is the transport's position as the pass was ended or,
+/// for a pass in a line whose transport was moved while it recorded, the furthest it had got (no
+/// `stopped` is given then); it is used when there is no `stopped`. Otherwise the pass ran in a
+/// line, over the punch range or from where it started to where it stopped (an event recorded at
+/// the stop position is still kept: [`span_keeping_captured`]).
 pub(crate) fn midi_take_span(
     looped: Option<Range>,
     punch: Option<Range>,

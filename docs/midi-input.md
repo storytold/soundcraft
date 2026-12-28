@@ -77,7 +77,10 @@ program changes. What a pass records is settled when it starts: a track put in r
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
 that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
-it stay, and a key held at the stop ends there. A key
+it stay, and a key held at the stop ends there. When the transport is moved during a pass (Return
+to Zero, a locate, play from elsewhere) outside loop recording, the take is not cut at the stop:
+the audio is placed within the whole punch range, and the MIDI clip covers up to the furthest point
+the pass had got. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range. Recording from an insertion point with pre-roll on starts at the
 insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the

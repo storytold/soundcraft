@@ -437,6 +437,11 @@ pub struct SoundApp {
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take starts that much earlier: MIDI is placed where it was heard.
     record_heard_lag: Samples,
+    /// How far the current record pass had got when a transport request moved the transport under
+    /// it (Return to Zero, a locate, play from elsewhere), the furthest of them: where the
+    /// transport stands at Stop then no longer says how far the pass recorded. `None`: the pass
+    /// ran straight through.
+    pass_moved: Option<Samples>,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
