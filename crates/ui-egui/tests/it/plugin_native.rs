@@ -26,6 +26,10 @@ thread_local! {
     /// Whether the main window shows an egui modal, and the level the last native window asked for.
     static MODAL: Cell<bool> = const { Cell::new(false) };
     static LEVEL: Cell<Option<egui::WindowLevel>> = const { Cell::new(None) };
+    /// The level the window system has for it, which it takes once the window has drawn, and what that was each time a
+    /// system file dialog opened.
+    static TAKEN: Cell<Option<egui::WindowLevel>> = const { Cell::new(None) };
+    static OPENED_AT: RefCell<Vec<Option<egui::WindowLevel>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn input(window: ViewportId, front: bool, events: Vec<Event>, close: bool) -> RawInput {
@@ -54,6 +58,10 @@ struct Windows {
 
 impl Windows {
     fn new() -> Self {
+        Self::with(Services::default())
+    }
+
+    fn with(services: Services) -> Self {
         let ctx = egui::Context::default();
         soundcraft_ui_egui::framework::install_headless(&ctx);
         ctx.enable_accesskit();
@@ -68,6 +76,7 @@ impl Windows {
             LEVEL.set(viewport.builder.window_level);
             let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
             output.textures_delta.clear();
+            TAKEN.set(viewport.builder.window_level);
             see_main_focus(&output);
             if output.viewport_output.get(&viewport.ids.this).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus)) {
                 PLUGIN_FOCUSED.set(true);
@@ -90,7 +99,7 @@ impl Windows {
             let names = nodes.iter().filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned)).collect();
             DRAWN.with_borrow_mut(|drawn| drawn.push((viewport.ids.this, viewport.builder.title.clone().unwrap_or_default(), names)));
         });
-        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, services);
         let track = app.engine.session().tracks[0].id;
         for (slot, plugin) in [(3, "mod_delay"), (4, "compressor")] {
             app.engine.execute("mix.insert", &json!({"track": track.0, "slot": slot, "plugin": plugin})).unwrap();
@@ -350,6 +359,27 @@ fn a_native_plugin_window_leaves_a_dialog_in_the_main_window_uncovered() {
     w.app.plugin_crash_notices.clear();
     w.frames(2);
     assert_eq!(LEVEL.get(), Some(egui::WindowLevel::AlwaysOnTop));
+}
+
+/// A system file dialog blocks the pass that opens it, so it opens only once the plugin window has the normal level.
+#[test]
+fn a_file_dialog_from_a_native_plugin_window_opens_with_the_window_lowered() {
+    let pick = |_: &str, _: &[&str]| {
+        OPENED_AT.with_borrow_mut(|opened| opened.push(TAKEN.get()));
+        None
+    };
+    let mut w = Windows::with(Services { pick_open: Some(Box::new(pick)), ..Services::default() });
+    w.app.engine.execute("mix.insert", &json!({"track": w.track.0, "slot": 5, "plugin": "ir_reverb"})).unwrap();
+    w.open(5);
+    let at = NODES.with_borrow(|nodes| nodes.iter().find(|(_, name, _)| name == "Load Impulse Response…").map(|(.., r)| r.center())).unwrap();
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+        EVENTS.set(events);
+        w.frames(2);
+    }
+    w.frames(3);
+    assert_eq!(OPENED_AT.take(), [Some(egui::WindowLevel::Normal)], "once, uncovered");
+    assert_eq!(LEVEL.get(), Some(egui::WindowLevel::AlwaysOnTop), "and over the main window again");
 }
 
 /// Showing a plugin window that is open already raises it, but not while a dialog in the main window has the keyboard.

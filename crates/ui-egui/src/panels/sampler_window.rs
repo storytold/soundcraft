@@ -154,7 +154,8 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         let native = app.native_plugins.has(ui.ctx().viewport_id());
         let load =
             if can_pick || native { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
-        if load.clicked()
+        let key = egui::Id::unique(("mix.sampler_load", tid.0));
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, load.clicked())
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("mix.sampler_load", craft_audio::DECODE_EXTENSIONS)
         {

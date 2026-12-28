@@ -46,7 +46,8 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         } else {
             load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a response with the mix.impulse_load command"))
         };
-        if load.clicked()
+        let key = egui::Id::unique(("mix.impulse_load", tid.0, slot));
+        if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, load.clicked())
             && let Some(pick) = &app.services.pick_open
             && let Some(path) = pick("mix.impulse_load", craft_audio::DECODE_EXTENSIONS)
         {
@@ -82,13 +83,17 @@ fn folder_rows(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize) {
         return;
     }
     ui.horizontal(|ui| {
-        if let Some(pick) = &app.services.pick_folder
-            && ui.button(crate::localization::text("Response Folder…")).clicked()
-            && let Some(folder) = pick(Path::new(&app.ui.impulse_folder))
-        {
-            match crate::dialogs::unicode(&folder) {
-                Ok(folder) => app.ui.impulse_folder = folder.to_string(),
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        if app.services.pick_folder.is_some() {
+            let choose = ui.button(crate::localization::text("Response Folder…"));
+            let key = egui::Id::unique(("impulse_folder", tid.0, slot));
+            if crate::panels::plugin_native::file_dialog_due(app, ui.ctx(), key, choose.clicked())
+                && let Some(pick) = &app.services.pick_folder
+                && let Some(folder) = pick(Path::new(&app.ui.impulse_folder))
+            {
+                match crate::dialogs::unicode(&folder) {
+                    Ok(folder) => app.ui.impulse_folder = folder.to_string(),
+                    Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                }
             }
         }
         if let Some(name) = Path::new(&app.ui.impulse_folder).file_name() {

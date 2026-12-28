@@ -872,7 +872,8 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
     } else {
         load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a preset with the mix.load_plugin_preset command"))
     };
-    if !load.clicked() {
+    let key = egui::Id::unique(("mix.load_plugin_preset", tid.0, slot, plugin));
+    if !super::plugin_native::file_dialog_due(app, ui.ctx(), key, load.clicked()) {
         return;
     }
     if let Some(pick) = &app.services.pick_open

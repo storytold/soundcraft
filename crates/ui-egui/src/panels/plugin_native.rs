@@ -1,7 +1,7 @@
 //! Plugin windows in native windows of their own (Window › Plugins in Separate Windows), so they can stand outside the
 //! main window, also on another monitor. They show what they show inside it ([`super::plugins::contents`]).
 
-use egui::{Context, Pos2, Vec2, ViewportId, pos2, vec2};
+use egui::{Context, Id, Pos2, Vec2, ViewportId, pos2, vec2};
 
 use super::SoundApp;
 use super::plugins::{Contents, Popups, contents};
@@ -11,6 +11,8 @@ const MARGIN: f32 = 8.0;
 /// How far a new window stands from the main window's corner, and from the one opened before it.
 const FIRST: Vec2 = vec2(80.0, 90.0);
 const STEP: f32 = 26.0;
+/// The main window's passes from the click that asks for a system file dialog to the one that opens it.
+const DIALOG_WAIT: u64 = 2;
 
 /// The native plugin windows, for as long as the app runs.
 #[derive(Default)]
@@ -21,6 +23,9 @@ pub(crate) struct NativeWindows {
     made: u64,
     /// The connected monitors, in the pass after a window that has just opened asked for them.
     monitors: Option<Vec<egui::Rect>>,
+    /// The button whose system file dialog waits for these windows to come down, and the main window's pass that
+    /// clicked it.
+    file_dialog: Option<(Id, u64)>,
 }
 
 struct Native {
@@ -118,8 +123,43 @@ pub(super) fn on(app: &SoundApp, ctx: &Context) -> bool {
     app.ui.plugins_separate && !ctx.embed_viewports()
 }
 
+/// Whether the system file dialog of the button `key` is to open in this pass. Ask in every pass that draws the button,
+/// with `clicked` on its click.
+///
+/// The dialog blocks the pass that opens it, and a native window takes a new level only once it has drawn. With native
+/// plugin windows open, the dialog therefore waits until they have all drawn at the normal level, so that none of them
+/// covers it. A button that is gone by then, or is about another slot, opens none.
+pub(crate) fn file_dialog_due(app: &mut SoundApp, ctx: &Context, key: Id, clicked: bool) -> bool {
+    let key = key.with(ctx.viewport_id());
+    let now = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    let windows = &mut app.native_plugins;
+    if let Some((waiting, asked)) = windows.file_dialog
+        && waiting == key
+        && now <= asked + DIALOG_WAIT
+    {
+        if now < asked + DIALOG_WAIT {
+            return false;
+        }
+        windows.file_dialog = None;
+    } else if !clicked {
+        return false;
+    } else if !windows.open.is_empty() {
+        windows.file_dialog = Some((key, now));
+        ctx.request_repaint_of(ViewportId::ROOT);
+        return false;
+    }
+    // The windows that were lowered go up again in the pass after the dialog.
+    ctx.request_repaint_of(ViewportId::ROOT);
+    true
+}
+
 /// Before the plugin windows draw.
 pub(super) fn begin(app: &mut SoundApp, ctx: &Context) {
+    let now = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    app.native_plugins.file_dialog.take_if(|(_, asked)| now > *asked + DIALOG_WAIT);
+    if app.native_plugins.file_dialog.is_some() {
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
     if on(app, ctx) {
         app.native_plugins.keep(&app.ui.plugin_windows, app.ui.plugin_window_focus.replaced);
     } else {
@@ -144,10 +184,14 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     };
     // A modal dialog in the main window holds back the shortcuts and the controls here too, as in the separate Mix window.
     let held = app.ui.show_search || crate::framework::modal_open(ctx);
-    // Over the main window while SoundCraft is in use, and out of the way of other programs, and of what is to be
-    // answered in the main window.
+    // Over the main window while SoundCraft is in use, and out of the way of other programs, of what is to be
+    // answered in the main window, and of a system file dialog about to open.
     let in_use = ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)));
-    let level = if in_use && !covered(app, held) { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+    let level = if in_use && !covered(app, held) && app.native_plugins.file_dialog.is_none() {
+        egui::WindowLevel::AlwaysOnTop
+    } else {
+        egui::WindowLevel::Normal
+    };
     let mut builder = crate::os_window::builder()
         .with_title(title)
         .with_inner_size(size + Vec2::splat(2.0 * MARGIN))

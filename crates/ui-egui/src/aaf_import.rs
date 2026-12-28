@@ -178,7 +178,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let before=state.path.clone();
                 let edited=ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width()-200.0).max(200.0))).labelled_by(label.id).changed();
                 if edited { state.path_edited(&before); }
-                if ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…")).clicked()
+                let browse=ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…"));
+                if crate::panels::plugin_native::file_dialog_due(app,ui.ctx(),egui::Id::unique("file.import_aaf"),browse.clicked())
                     && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf","omf"])) {
                     match crate::dialogs::unicode(&path) { Ok(p)=>state.set_path(p.to_string()), Err(e)=>state.error=Some(e.to_string()) }
                 }
@@ -224,7 +225,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         if !embedded {
                         let label=ui.label(if linked>0 {crate::localization::text("Locate source files in:")} else {"Locate source WAV files in:"});
                         if ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.media_dir).desired_width(275.0)).labelled_by(label.id).changed(){state.preview=None;}
-                        if ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…")).clicked()
+                        let choose=ui.add_enabled(state.busy.is_none(),egui::Button::new("Choose media folder…"));
+                        if crate::panels::plugin_native::file_dialog_due(app,ui.ctx(),egui::Id::unique("import_aaf_media"),choose.clicked())
                             && let Some(dir)=app.services.pick_folder.as_ref().and_then(|pick|pick(std::path::Path::new(&state.media_dir))){
                             match crate::dialogs::unicode(&dir) { Ok(d)=>{state.media_dir=d.to_string();state.invalidate();} Err(e)=>state.error=Some(e.to_string()) }
                         }
