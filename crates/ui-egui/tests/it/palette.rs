@@ -29,6 +29,12 @@ fn press(h: &mut AppHarness, modifiers: Modifiers, key: Key) {
     h.run_steps(3);
 }
 
+/// The palette's rows by name. Other lists in the window (the clip list) have options too, so the search starts at
+/// the Search dialog.
+fn palette_rows(h: &AppHarness) -> Vec<String> {
+    h.get_by_role_and_label(Role::Dialog, "Search").query_all_by_role(Role::ListBoxOption).filter_map(|n| n.accesskit_node().label()).collect()
+}
+
 fn open_by_key(h: &mut AppHarness) {
     press(h, Modifiers { ctrl: true, mac_cmd: true, command: true, ..Modifiers::NONE }, Key::S);
     assert!(h.state().ui.show_search, "Cmd+Ctrl+S opens Search");
@@ -43,7 +49,7 @@ fn search_opens_by_key_and_enter_runs_the_chosen_command() {
 
     h.event(Event::Text("Memory Locations".into()));
     h.run_steps(3);
-    let rows: Vec<String> = h.query_all_by_role(Role::ListBoxOption).filter_map(|n| n.accesskit_node().label()).collect();
+    let rows = palette_rows(&h);
     assert!(rows.iter().any(|name| name.starts_with("Memory Locations")), "a row is named by its label: {rows:?}");
 
     let shown = h.state().ui.show_memory_locations;
@@ -71,7 +77,7 @@ fn picking_window_search_in_the_palette_still_closes_it() {
     open_by_key(&mut h);
     h.event(Event::Text("Pro Tools Search".into()));
     h.run_steps(3);
-    let rows: Vec<String> = h.query_all_by_role(Role::ListBoxOption).filter_map(|n| n.accesskit_node().label()).collect();
+    let rows = palette_rows(&h);
     assert!(rows.first().is_some_and(|name| name.starts_with("Search")), "Window › Search is the first row: {rows:?}");
     press(&mut h, Modifiers::NONE, Key::Enter);
     assert!(!h.state().ui.show_search, "picking Window › Search closes the palette, not toggles it back on");

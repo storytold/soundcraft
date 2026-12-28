@@ -31,7 +31,9 @@ English source name the menu draws through the catalog.
   translation keeps the same placeholders (a test enforces that).
 - `localization::error_text(message)` matches an engine error against the catalog's error templates
   and carries the embedded values over, so a low-level library error stays in English rather than
-  turning into a half-translated sentence.
+  turning into a half-translated sentence. Only a wrapped message (`{why}`) is translated too and
+  only a fraction (`{ratio}`, `{secs}`) takes the language's decimal separator; names and paths stay
+  as written.
 - A catalog module exposes `pub(super) fn translate(source: &str) -> Option<&'static str>` and, if
   it translates engine errors, `pub(super) const ERROR_TEMPLATES`.
 
@@ -93,8 +95,10 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
 `cargo test -p soundcraft-ui-egui` covers the catalog and the fonts:
 
 - every catalog entry parses, keys are unique and translations keep the English placeholders;
-- every string passed to `localization::text` / `localized_format!` in `crates/ui-egui/src` has an
-  entry in every shipped catalog, and every reference menu label is translated;
+- the strings passed to `localization::text` / `localized_format!` in `crates/ui-egui/src` and the
+  reference menu labels that a catalog has no entry for are *reported* (with `--nocapture` the
+  test lists them), never a failure: a feature PR adds English only, translations are added in
+  `storytold/craft-i18n` ([AGENTS.md](../AGENTS.md) rule 16), and a missing one shows in English;
 - the bundled web face draws the whole zh-Hans catalog in every family and stays inside its 2 MiB
   budget;
 - with a system Han font installed, every family draws Chinese text.
@@ -107,8 +111,9 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
    translated), plus the `#[path]` module declaration in `localization.rs`.
 2. Add the `Language` variant: `ALL`, `id()`, `native_name()`, `text()`, and the `error_text`
    template arm.
-3. Translate `every_localized_source_string_has_a_catalog_entry`'s set (the test lists what is
-   missing by file and string) and the menu labels.
+3. Translate what `source_strings_without_a_translation_are_reported` and
+   `menu_labels_without_a_translation_are_reported` list as missing (they print it with
+   `--nocapture`); an incomplete first catalog is fine, the rest shows in English.
 4. Add a font fallback for the script, and for the web build either bundle a subset or document the
    gap; extend `ATTRIBUTION.md` when a file is added.
 5. Update [`localization-parity.md`](localization-parity.md), `ROADMAP.md` and `docs/gaps.md`.

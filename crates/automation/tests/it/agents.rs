@@ -103,16 +103,16 @@ fn a_request_too_large_for_the_agents_channel_is_not_sent() {
     assert!(seen.try_recv().is_err(), "the oversized request went out");
 }
 
-fn yes() -> bool {
+fn yes(_: bool) -> bool {
     true
 }
 
-fn no() -> bool {
+fn no(_: bool) -> bool {
     false
 }
 
 /// The live backend for the settings folder `dir`, with the switch `allowed`.
-fn live(dir: &Path, allowed: fn() -> bool, default: Option<PathBuf>) -> Server<agents::Live> {
+fn live(dir: &Path, allowed: fn(bool) -> bool, default: Option<PathBuf>) -> Server<agents::Live> {
     let mut cfg = LiveConfig::new(dir.to_path_buf(), Box::new(|| Ok(Headless::new(Engine::default()))));
     cfg.allowed = allowed;
     cfg.default_folder = default;
@@ -162,7 +162,7 @@ fn a_closed_app_set_to_headless_keeps_agents_in_its_agent_folder() {
     std::fs::create_dir_all(&outside).unwrap();
     let mut settings = AgentSettings::default();
     settings.when_app_closed = WhenAppClosed::Headless;
-    agents::write_settings(&config, &settings).unwrap();
+    agents::write_settings(&config, &settings, false).unwrap();
     let mut server = live(&config, yes, Some(agent_folder.clone()));
     let (_, folders) = tool(&mut server, "agent_folders", json!({}));
     assert!(folders.contains("Agents") && !folders.contains("unrestricted"), "{folders}");
@@ -204,7 +204,7 @@ fn a_headless_agent_reopens_what_it_saved_in_its_write_folder() {
     settings.when_app_closed = WhenAppClosed::Headless;
     settings.read_root = read.to_string_lossy().into_owned();
     settings.write_root = write.to_string_lossy().into_owned();
-    agents::write_settings(&config, &settings).unwrap();
+    agents::write_settings(&config, &settings, false).unwrap();
     let mut server = live(&config, yes, None);
     let saved = write.join("a.scraft");
     let (failed, text) = tool(&mut server, "save_session", json!({"path": saved}));
@@ -233,7 +233,7 @@ fn a_closed_app_set_to_error_says_so() {
     let dir = folder("error");
     let mut settings = AgentSettings::default();
     settings.when_app_closed = WhenAppClosed::Error;
-    agents::write_settings(&dir, &settings).unwrap();
+    agents::write_settings(&dir, &settings, false).unwrap();
     let mut server = live(&dir, yes, None);
     let (failed, text) = tool(&mut server, "inspect_session", json!({}));
     assert!(failed && text.contains("isn't running"), "{text}");

@@ -1,5 +1,5 @@
 use super::{
-    AtomicBool, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_LOG_ERROR, CLAP_LOG_FATAL,
+    AtomicBool, AtomicU8, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_LOG_ERROR, CLAP_LOG_FATAL,
     CLAP_LOG_WARNING, CStr, EDIT_CAP, Mutex, Ordering, c_char, c_void, clap_host, clap_host_gui, clap_host_latency, clap_host_log, clap_host_params,
     clap_host_state, clap_id, clap_log_severity, clap_param_clear_flags, clap_param_rescan_flags, read_cstr,
 };
@@ -8,6 +8,11 @@ use super::{CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_TIMER_SUPPORT, clap_host_posix_f
 
 // ---- host side -----------------------------------------------------------------------------
 
+/// `gui_closed`: the floating window was closed.
+pub(super) const GUI_CLOSED: u8 = 1;
+/// `gui_closed`: the plugin lost its GUI, which is still to be destroyed.
+pub(super) const GUI_DESTROYED: u8 = 2;
+
 /// Flags the plugin raises through the host callbacks (any thread).
 pub(crate) struct HostState {
     pub restart: AtomicBool,
@@ -15,11 +20,13 @@ pub(crate) struct HostState {
     pub callback: AtomicBool,
     pub latency_changed: AtomicBool,
     pub params_rescan: AtomicBool,
+    /// Whether the plugin is active, and whose turn it is to say so.
+    pub activation: super::activation::Activation,
     /// `clap_host_state.mark_dirty`.
     pub dirty: AtomicBool,
     /// `clap_host_gui` requests, serviced by the editor's `idle` on the main thread.
-    pub gui_closed: AtomicBool,
-    pub gui_destroyed: AtomicBool,
+    /// 0, `GUI_CLOSED` or `GUI_DESTROYED`: one value, so a notice from another thread is never seen half done.
+    pub gui_closed: AtomicU8,
     pub gui_show: AtomicBool,
     pub gui_hide: AtomicBool,
     /// A size an embedded editor asked for (`width << 32 | height`; 0 = none pending).
@@ -27,6 +34,8 @@ pub(crate) struct HostState {
     /// Parameter changes the plugin reported (output events: typically edits in its GUI),
     /// waiting for the UI. Bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
     pub edits: Mutex<Vec<(u32, f64)>>,
+    /// How many blocks the plugin has processed.
+    pub blocks: AtomicU64,
     /// The timers and descriptors the plugin registered (`clap.timer-support`,
     /// `clap.posix-fd-support`), serviced by the editor's `idle` on the main thread.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -41,16 +50,51 @@ impl Default for HostState {
             callback: AtomicBool::new(false),
             latency_changed: AtomicBool::new(false),
             params_rescan: AtomicBool::new(false),
+            activation: super::activation::Activation::default(),
             dirty: AtomicBool::new(false),
-            gui_closed: AtomicBool::new(false),
-            gui_destroyed: AtomicBool::new(false),
+            gui_closed: AtomicU8::new(0),
             gui_show: AtomicBool::new(false),
             gui_hide: AtomicBool::new(false),
             gui_resize: AtomicU64::new(0),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            blocks: AtomicU64::new(0),
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: super::run_loop::RunLoop::default(),
         }
+    }
+}
+
+/// `width << 32 | height`, as `gui_resize` holds a size.
+fn packed(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+impl HostState {
+    /// An embedded editor's `request_resize` to `width`×`height`, for the next `idle`.
+    pub(super) fn request_resize(&self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.gui_resize.store(packed(width, height), Ordering::Relaxed);
+        }
+    }
+
+    /// Tells the plugin the size `width`×`height`, through `set_size` (returning its answer). A
+    /// request for that same size made during the call is the plugin echoing the size back (a
+    /// plugin answering `set_size` with `request_resize`): it is dropped, whatever the answer, or
+    /// every `idle` would apply it and ask again. A request for that size already waiting before
+    /// the call is the plugin's own: it is dropped only when the plugin took the size (the request
+    /// is met); when it declined (a plugin that thinks it is already that size), the next `idle`
+    /// still applies it, but only for a `user` resize. When `idle` itself applies a request
+    /// (`user` false), the host has just resized the window to that size, so a matching request
+    /// that arrived in between is met whatever the plugin answers, and is dropped too. A request
+    /// for another size, or one made after the call (a retry), stays.
+    pub(super) fn tell_size(&self, width: u32, height: u32, user: bool, set_size: impl FnOnce() -> bool) -> bool {
+        let size = packed(width, height);
+        let waiting = user && self.gui_resize.load(Ordering::Relaxed) == size;
+        let answer = set_size();
+        if answer || !waiting {
+            let _ = self.gui_resize.compare_exchange(size, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        answer
     }
 }
 
@@ -133,11 +177,8 @@ unsafe extern "C" fn host_gui_request_resize(host: *const clap_host, width: u32,
     // Floating windows belong to the plugin, which resizes them itself; an embedded editor's host
     // window is resized by the editor's `idle` on the main thread.
     // SAFETY: the plugin passes back the host pointer we gave it.
-    if let Some(s) = unsafe { state(host) }
-        && width > 0
-        && height > 0
-    {
-        s.gui_resize.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    if let Some(s) = unsafe { state(host) } {
+        s.request_resize(width, height);
     }
     true
 }
@@ -167,10 +208,8 @@ unsafe extern "C" fn host_gui_request_hide(host: *const clap_host) -> bool {
 unsafe extern "C" fn host_gui_closed(host: *const clap_host, was_destroyed: bool) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
-        if was_destroyed {
-            s.gui_destroyed.store(true, Ordering::Relaxed);
-        }
-        s.gui_closed.store(true, Ordering::Relaxed);
+        // The higher of the two stays: a later plain close doesn't undo a lost GUI.
+        s.gui_closed.fetch_max(if was_destroyed { GUI_DESTROYED } else { GUI_CLOSED }, Ordering::Relaxed);
     }
 }
 
@@ -277,4 +316,55 @@ unsafe extern "C" fn host_modify_fd(host: *const clap_host, fd: i32, flags: u32)
 unsafe extern "C" fn host_unregister_fd(host: *const clap_host, fd: i32) -> bool {
     // SAFETY: the plugin passes back the host pointer we gave it.
     unsafe { state(host) }.is_some_and(|s| s.run_loop.remove_fd(fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plugin answering `set_size` by requesting the same size again has that echo dropped,
+    /// whether it accepted the size or declined it as already applied; so the next `idle` neither
+    /// resizes nor asks again.
+    #[test]
+    fn a_size_echoed_from_set_size_is_dropped() {
+        let host = HostState::default();
+        for answer in [true, false] {
+            let told = host.tell_size(800, 600, true, || {
+                host.request_resize(800, 600);
+                answer
+            });
+            assert_eq!(told, answer);
+            assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "echo with answer {answer}");
+        }
+    }
+
+    /// A request made after `set_size` returned (a retry of a size the plugin refused) or for
+    /// another size during the call is kept for the next `idle`.
+    #[test]
+    fn a_retry_or_another_size_is_kept() {
+        let host = HostState::default();
+        assert!(!host.tell_size(800, 600, true, || false));
+        host.request_resize(800, 600);
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(800, 600), "a retry after the call");
+        host.gui_resize.store(0, Ordering::Relaxed);
+        host.tell_size(800, 600, true, || {
+            host.request_resize(900, 700);
+            true
+        });
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(900, 700), "another size during the call");
+    }
+
+    /// When `idle` applies a request, a matching one that arrived after `idle` took the slot is
+    /// met by that same resize: it is dropped even if the plugin declines, so the next `idle` does
+    /// not resize again. A user resize keeps it on a decline.
+    #[test]
+    fn an_idle_resize_drops_a_matching_request_even_when_declined() {
+        let host = HostState::default();
+        host.request_resize(800, 600);
+        assert!(!host.tell_size(800, 600, false, || false));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "idle: met by the resize just applied");
+        host.request_resize(800, 600);
+        assert!(!host.tell_size(800, 600, true, || false));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(800, 600), "user: kept for the next idle");
+    }
 }

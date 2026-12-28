@@ -272,23 +272,34 @@ fn pre_post_fader_send_level_and_direct_output_are_preserved() {
     }
 }
 #[test]
-fn track_solo_and_vca_suppression_cannot_be_unmuted_by_send_lane() {
-    for suppression in [0, 1, 2] {
-        let (mut s, t, _) = automated();
-        s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = true;
-        match suppression {
-            0 => s.track_mut(t).unwrap().mixer.mute = true,
-            1 => {
-                let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-                s.track_mut(other).unwrap().mixer.solo = true;
+fn track_solo_and_vca_suppression_silence_post_fader_sends_but_not_pre_fader_ones() {
+    for pre in [false, true] {
+        for suppression in [0, 1, 2] {
+            let (mut s, t, bus) = automated();
+            s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = pre;
+            let open = render_bus(&s, bus, Range::new(0, LEN as i64), 100);
+            assert!(open.iter().flatten().any(|v| *v != 0.0));
+            match suppression {
+                0 => s.track_mut(t).unwrap().mixer.mute = true,
+                1 => {
+                    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                    s.track_mut(other).unwrap().mixer.solo = true;
+                }
+                _ => {
+                    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+                    s.track_mut(vca).unwrap().mixer.mute = true;
+                    s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
+                }
             }
-            _ => {
-                let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
-                s.track_mut(vca).unwrap().mixer.mute = true;
-                s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
+            let sent = render_bus(&s, bus, Range::new(0, LEN as i64), 100);
+            if pre {
+                // The pre-fader send still follows its own send lanes, untouched by the suppression.
+                assert_eq!(sent, open, "pre-fader, suppression {suppression}");
+            } else {
+                // The send lane cannot reopen a post-fader send the suppression silenced.
+                assert!(sent.iter().flatten().all(|v| *v == 0.0), "post-fader, suppression {suppression}");
             }
         }
-        assert!(render_range(&s, Range::new(0, LEN as i64), 100).iter().flatten().all(|v| *v == 0.0));
     }
 }
 #[test]
