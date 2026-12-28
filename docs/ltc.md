@@ -68,6 +68,11 @@ and noise produce no frames.
   and the sync word decide.
 - The writer makes mono 24-bit WAV files only, up to one hour; pull-up/pull-down and rates above
   30 fps are not supported.
+- On Unix volumes where a new file cannot be published atomically without replacing an existing
+  name (some FAT-family volumes), a new export is copied into an exclusively created destination
+  instead. If that copy fails, the command reports the error and may leave an incomplete file at
+  the destination; choose another path or remove it before retrying, or replace it explicitly with
+  `replace: true` once no copy is running.
 - There is no live LTC input, output routing or chase yet.
 
 ## Automation

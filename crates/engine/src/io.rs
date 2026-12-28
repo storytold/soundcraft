@@ -1651,19 +1651,28 @@ impl Out {
 /// Prefer an atomic no-replace publish. Some FAT-family filesystems do not support
 /// either exclusive rename or hard links. On those volumes, copy the already-complete
 /// staged bytes into a newly and exclusively created file, never rename over a reservation.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 fn publish_new_file(file: tempfile::NamedTempFile, path: &Path, len: u64, private: bool, what: &str) -> std::io::Result<()> {
-    #[cfg(not(unix))]
-    let _ = (len, private, what);
     match file.persist_noclobber(path) {
         Ok(_) => Ok(()),
-        #[cfg(unix)]
         Err(mut err) if no_replace_unsupported(&err.error) => {
             use std::io::{Seek, SeekFrom};
             // The source is our own private staged output, accessed through its open handle.
             err.file.as_file_mut().seek(SeekFrom::Start(0))?;
             copy_new_file(err.file.as_file_mut(), path, len, private, what)
         }
+        Err(err) => Err(err.error),
+    }
+}
+
+/// On Windows publication renames the staged file, so close its handle first: the staging
+/// handle allows no sharing while it is written. There is no copy fallback on Windows.
+#[cfg(windows)]
+fn publish_new_file(file: tempfile::NamedTempFile, path: &Path, len: u64, private: bool, what: &str) -> std::io::Result<()> {
+    let _ = (len, private, what);
+    let staged = file.into_temp_path();
+    match staged.persist_noclobber(path) {
+        Ok(()) => Ok(()),
         Err(err) => Err(err.error),
     }
 }
@@ -1978,6 +1987,25 @@ mod bounce_publication_tests {
         copy_new_file(&mut &bytes[..], &path, bytes.len() as u64, true, "export").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn exclusive_export_copy_reads_the_staged_handle_used_for_new_exports() {
+        use std::io::{Seek as _, SeekFrom};
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        let (tmp, f) = new_beside(&path).unwrap();
+        let mut staged = tempfile::NamedTempFile::from_parts(f, tempfile::TempPath::try_from_path(tmp).unwrap());
+        std::io::Write::write_all(staged.as_file_mut(), bytes).unwrap();
+        staged.as_file().sync_all().unwrap();
+        staged.as_file_mut().seek(SeekFrom::Start(0)).unwrap();
+        copy_new_file(staged.as_file_mut(), &path, bytes.len() as u64, true, "export").unwrap();
+        drop(staged);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left");
     }
 }
 
@@ -3863,6 +3891,12 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 /// refused, as is another one that takes the name while the bytes are staged. The name is claimed
 /// by an exclusive publication, so no other file is replaced. The new file has the same privacy as
 /// one [`write_file`] creates.
+///
+/// Where the volume has no exclusive publication (some FAT-family volumes on Unix), the staged
+/// bytes are copied into a destination opened exclusively instead. That fallback exposes the final
+/// name while it copies; if the copy fails the command reports the error and the incomplete file is
+/// left there because another writer may have taken the name meanwhile. Choose another destination
+/// or deliberately replace it once no copy is running.
 pub(crate) fn write_file_new(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write_file(path, bytes);
@@ -4061,7 +4095,9 @@ fn new_beside(file: &Path) -> Result<(PathBuf, std::fs::File)> {
     for tmp in temp_names(file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        // Readable as well as writable: the Unix no-replace fallback copies a newly staged export
+        // from this same handle.
+        options.read(true).write(true).create_new(true);
         // The file being replaced may be private: the new one starts private and only takes the
         // old file's permissions before anything is written to it.
         #[cfg(unix)]
