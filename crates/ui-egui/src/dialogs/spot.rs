@@ -50,7 +50,9 @@ impl Spot {
     pub fn clips(s: &Session, clips: Vec<ClipId>, track: Option<TrackId>, delta: Samples) -> Option<Spot> {
         let c = first_movable(s, &clips)?;
         let stamp = stamp_of(s, c);
-        Some(Spot::new(s, Target::Clips { clips, track, copy: false }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
+        // A sync point outside the clip doesn't count, as in Grid mode.
+        let sync = if (0..c.length).contains(&c.sync_point) { c.sync_point } else { 0 };
+        Some(Spot::new(s, Target::Clips { clips, track, copy: false }, c.start.saturating_add(delta), c.length, sync, stamp))
     }
 
     /// Whether OK copies the clips instead of moving them.

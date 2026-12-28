@@ -788,7 +788,7 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipGeom { r, cut, dim, .. } = *g;
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
-    if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 {
+    if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 && clip.sync_point < clip.length {
         let x = x_of(s, tl, clip.start + clip.sync_point);
         painter.add(Shape::convex_polygon(
             vec![pos2(x - 4.0, r.max.y - 1.0), pos2(x + 4.0, r.max.y - 1.0), pos2(x, r.max.y - 7.0)],

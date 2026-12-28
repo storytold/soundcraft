@@ -360,7 +360,6 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         c.clip.fade_in.len = c.clip.fade_in.len.min(c.clip.length);
         c.clip.fade_out.len = c.clip.fade_out.len.min(c.clip.length);
-        c.clip.sync_point = c.clip.sync_point.clamp(0, c.clip.length);
         s.edit.values.insert(format!("clip.conformed_len.{}", c.clip.id.0), c.clip.length as f64);
     }
     put_conformed(s, clips);
@@ -1055,6 +1054,31 @@ mod tests {
         let heard = |r| soundcraft_mix::render_clips(e.session(), t, r).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(heard(Range::new(1_000, 20_000)) > 0.1);
         assert!(heard(Range::new(28_000, 47_000)) < 0.01);
+    }
+
+    /// A slower tempo stops a clip short at the next one. A sync point past that place is kept for a faster one.
+    #[test]
+    fn a_sync_point_past_where_the_next_clip_stops_a_clip_comes_back() {
+        let (mut e, t, id) = steady(96_000);
+        let s = e.session_mut();
+        let source = s.find_clip(id).unwrap().1.source().unwrap();
+        let next = s.new_clip_id();
+        crate::edit::place_clip(s, t, Clip::audio(next, "next", source, 0, 96_000, 96_000));
+        s.find_clip_mut(id).unwrap().sync_point = 60_000;
+        let conform = |e: &mut Engine, bpm: f64| {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clips": [id.0, next.0]})).unwrap();
+            let c = e.session().find_clip(id).unwrap().1;
+            (c.length, c.sync_point)
+        };
+        assert_eq!(conform(&mut e, 120.0), (96_000, 60_000));
+        assert_eq!(conform(&mut e, 60.0), (96_000, 120_000));
+        assert_eq!(conform(&mut e, 120.0), (96_000, 60_000));
+        // Such a clip can still be duplicated.
+        conform(&mut e, 60.0);
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 0, "end": 96_000})).unwrap();
+        let clips = e.session().track(t).unwrap().clips();
+        assert!(clips.iter().any(|c| c.start == 96_000 && c.sync_point == 120_000), "{clips:?}");
     }
 
     /// Three pieces of a clip that was conformed first; the first one still has the clip's own id.
