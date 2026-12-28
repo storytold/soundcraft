@@ -4370,6 +4370,16 @@ pub struct MissingInput {
     pub missing: Vec<usize>,
     /// The channels the open input has.
     pub available: usize,
+    /// The channels the track has.
+    pub width: usize,
+}
+
+impl MissingInput {
+    /// Whether the track is too wide for every input path of the open input, so that choosing another one can't help.
+    /// A one-channel input records on every channel of a track that starts at In 1.
+    pub fn no_input_fits(&self) -> bool {
+        self.available != 1 && self.width > self.available
+    }
 }
 
 impl std::fmt::Display for MissingInput {
@@ -4412,7 +4422,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         };
         let missing: Vec<usize> = inputs.iter().copied().filter(|&i| i >= input_channels && i != crate::no_input::NO_INPUT_CHANNEL).collect();
         if !missing.is_empty() {
-            return Err(EngineError::MissingInput(MissingInput { track: t.name.clone(), missing, available: input_channels }));
+            return Err(EngineError::MissingInput(MissingInput { track: t.name.clone(), missing, available: input_channels, width: t.channels() }));
         }
         // With room for the number of the take's later files too ([`take_part`]), so a long recording can go on.
         let name = sanitize_name(&t.name);

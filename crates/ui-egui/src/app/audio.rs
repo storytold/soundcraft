@@ -1138,8 +1138,18 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
     s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
 }
 
-/// Why a record-enabled track can't record on the input `device`: its input names channels the device lacks.
+/// Why a record-enabled track can't record on the input `device`: its input names channels the device lacks, or the
+/// track has more channels than any input path of the device.
 pub(super) fn missing_input_text(m: &soundcraft_engine::io::MissingInput, device: &str) -> String {
+    if m.no_input_fits() {
+        return crate::localized_format!(
+            "“{track}” has {width} channels, but “{device}” has {n} input channel(s). Turn off the track's record enable, or use an input device with more channels.",
+            track = m.track,
+            width = m.width,
+            device = device,
+            n = m.available
+        );
+    }
     // The channels of one track follow each other.
     let (first, last) = (m.missing.first().map_or(1, |i| i + 1), m.missing.last().map_or(1, |i| i + 1));
     let inputs = if first == last { first.to_string() } else { format!("{first}-{last}") };
@@ -1340,9 +1350,21 @@ mod audio_input_tests {
     /// A track on a channel the input lacks is refused with the reason.
     #[test]
     fn a_track_on_a_missing_channel_is_refused_with_the_reason() {
-        let m = soundcraft_engine::io::MissingInput { track: "Gtr".into(), missing: vec![2, 3], available: 2 };
+        let m = soundcraft_engine::io::MissingInput { track: "Gtr".into(), missing: vec![2, 3], available: 2, width: 2 };
         let text = super::missing_input_text(&m, "UFX");
         assert!(text.starts_with("“Gtr” records In 3-4, but “UFX” has 2 input channel(s)."), "{text}");
+    }
+
+    /// No input of a two-channel device fits a 5.1 track, so the refusal doesn't ask for another one. A one-channel
+    /// input does record such a track, from In 1.
+    #[test]
+    fn a_track_wider_than_the_input_is_not_told_to_choose_another() {
+        let mut m = soundcraft_engine::io::MissingInput { track: "Room".into(), missing: vec![2, 3, 4, 5], available: 2, width: 6 };
+        let text = super::missing_input_text(&m, "UFX");
+        assert!(text.contains("record enable") && !text.contains("Choose another input"), "{text}");
+        m.available = 1;
+        let text = super::missing_input_text(&m, "UFX");
+        assert!(text.contains("Choose another input"), "{text}");
     }
 
     /// Low Latency Monitoring can leave a monitored track silent, or do nothing at all: the status line says which, and

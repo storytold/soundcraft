@@ -391,8 +391,14 @@ impl SoundApp {
     }
 
     /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
-    fn count_device_inputs(&mut self, id: &str) {
-        if id == "track.new" {
+    /// The audio driver is asked only for audio tracks, the only kind that takes a hardware input.
+    fn count_device_inputs(&mut self, id: &str, params: &Value) {
+        let audio = |row: &Value| {
+            row.get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| soundcraft_model::TrackKind::from_id(kind) == Some(soundcraft_model::TrackKind::Audio))
+        };
+        if id == "track.new" && params.get("rows").and_then(Value::as_array).map_or_else(|| audio(params), |rows| rows.iter().any(audio)) {
             let channels = self.available_input_channels();
             self.engine.device_inputs = (channels > 0).then_some(channels);
         }
@@ -427,7 +433,7 @@ impl SoundApp {
             self.settle_take_tail();
             return self.run_detached_export(id, &params);
         }
-        self.count_device_inputs(id);
+        self.count_device_inputs(id, &params);
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {
