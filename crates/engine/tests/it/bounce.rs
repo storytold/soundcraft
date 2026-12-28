@@ -1683,3 +1683,39 @@ fn stems_leave_out_a_return_that_nothing_reaches() {
     assert_eq!(tone_in_stems("First", pre_fader), [true, true], "a pre-fader send of a muted return");
     assert_eq!(tone_in_stems("First", |_| {}), [true, true], "an open send");
 }
+
+#[test]
+fn malformed_stem_windows_are_refused_before_creating_the_folder() {
+    use soundcraft_engine::{Engine, io::StemBounce};
+    use soundcraft_time::MAX_POSITION;
+    let folder = tempfile::tempdir().unwrap();
+    let destination = folder.path().join("Stems");
+    let dir = destination.to_str().unwrap();
+    let mut e = Engine::default();
+    e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, None);
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+    for range in
+        [Range { start: 2, end: 1 }, Range { start: -MAX_POSITION - 1, end: -MAX_POSITION }, Range { start: MAX_POSITION, end: MAX_POSITION + 1 }]
+    {
+        assert!(StemBounce::new(&e, dir, range, &opts, false).is_err(), "{range:?}");
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
+fn stem_job_checks_the_combined_start_and_length_before_creating_the_folder() {
+    use soundcraft_engine::Engine;
+    use soundcraft_time::MAX_POSITION;
+    let folder = tempfile::tempdir().unwrap();
+    let destination = folder.path().join("Stems");
+    let mut e = Engine::default();
+    e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, None);
+    let args = serde_json::json!({"dir": destination,"start": MAX_POSITION,"length":1});
+    assert!(soundcraft_engine::cmd::stems_job(&e, &args).is_err());
+    assert!(!destination.exists());
+    assert!(e.execute("file.bounce_stems", &args).is_err());
+    assert!(!destination.exists());
+    let valid = serde_json::json!({"dir": destination,"start": MAX_POSITION - 1,"length":1});
+    assert!(soundcraft_engine::cmd::stems_job(&e, &valid).is_ok());
+    assert!(destination.is_dir());
+}

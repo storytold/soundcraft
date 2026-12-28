@@ -71,7 +71,7 @@ fn row_name(name: &str, number: Option<usize>) -> String {
 
 /// The rows of these kinds whose shown name holds `needle` (lower case): a numbered clip matches by its number too.
 fn clip_rows(s: &soundcraft_model::Session, needle: &str, kinds: Kinds, numbers: &std::collections::HashMap<u64, usize>) -> Vec<ClipRow> {
-    let shown = |name: &str| needle.is_empty() || name.to_lowercase().contains(needle);
+    let shown = |name: &str| soundcraft_engine::cmd::name_holds(name, needle);
     // Whole files first (bold), then clips on tracks.
     let sources = s
         .sources

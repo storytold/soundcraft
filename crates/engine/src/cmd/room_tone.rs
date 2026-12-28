@@ -98,7 +98,8 @@ fn set(e: &mut Engine, p: &Value) -> Result<Value> {
     let stored = s.source(source).map(|f| f.frames).ok_or_else(|| bad(SET, format!("the audio file of “{}” is missing", clip.name)))?;
     // The stored count isn't refreshed when a session reopens; the decoded audio is what plays.
     let frames = s.pool.get(source).map_or(stored, |a| soundcraft_mix::source_frames(a) as u64);
-    let tone = RoomTone { source, offset, length: window.len(), gain_db: clip.gain_db }
+    let gain_db = if soundcraft_mix::clip_gain_bypassed(s, id) { 0.0 } else { clip.gain_db };
+    let tone = RoomTone { source, offset, length: window.len(), gain_db }
         .sanitized(frames)
         .ok_or_else(|| bad(SET, format!("“{}” plays no audio from its file", clip.name)))?;
     if tone.length < s.sample_rate.samples(MIN_TONE_SECONDS) {

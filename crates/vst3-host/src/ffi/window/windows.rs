@@ -116,6 +116,12 @@ fn app_window(h: HWND) -> Option<HWND> {
     std::iter::successors(owner(&h), owner).last()
 }
 
+/// Whether the app window is minimized.
+fn app_minimized(h: HWND) -> bool {
+    // SAFETY: the app window is a live window of this thread.
+    app_window(h).is_some_and(|app| unsafe { IsIconic(app) } != 0)
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -352,7 +358,7 @@ impl HostWindow {
                 }
                 ShowWindow(h, SW_HIDE);
             }
-        } else if !aside && is_aside(h) && !app_window(h).is_some_and(|app| unsafe { IsIconic(app) } != 0) {
+        } else if !aside && is_aside(h) && !app_minimized(h) {
             mark_aside(h, false);
             // SAFETY: as above.
             unsafe { ShowWindow(h, SW_SHOWNA) };
@@ -1247,6 +1253,7 @@ mod tests {
                 assert!(FIRED.load(Ordering::Relaxed) > 0, "service() did not dispatch WM_TIMER");
                 // SAFETY: `GetUpdateRect` accepts any window; false means the paint was flushed.
                 assert_eq!(unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) }, 0, "the timer's paint is still pending");
+                // SAFETY: `SetTimer` created timer 1 for this still-live window on this thread.
                 unsafe { KillTimer(h, 1) };
                 window.close();
             })
