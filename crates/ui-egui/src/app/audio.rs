@@ -1656,7 +1656,7 @@ mod signal_tests {
         for way in ["apply", "reconnect", "lost"] {
             let mut app = app();
             app.recorder = Some(Recorder::without_device(48_000, 1));
-            app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None });
+            app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true });
             app.ui.status.clear();
             match way {
                 "apply" => app.apply_audio_config(app.ui.audio.clone()).unwrap(),

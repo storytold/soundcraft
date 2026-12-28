@@ -670,6 +670,9 @@ struct WaitingPass {
     takes: Vec<soundcraft_engine::io::Take>,
     /// The selection the Record was asked with (`SoundApp::start_recording`).
     asked: Option<Range>,
+    /// The transport was stopped at the Record press: the pass starts the transport from its
+    /// pre-roll into its punch range (or loop), also when Play was pressed while it waited.
+    from_stop: bool,
 }
 
 /// A punch whose transport stopped while its input still takes in what the output played up to the
