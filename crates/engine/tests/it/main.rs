@@ -3,6 +3,7 @@
 mod armed_input_monitoring;
 mod automation_follows_slip;
 mod autosave_kill;
+mod basic_folder;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod big_session_memory;
 mod bounce;

@@ -48,11 +48,17 @@ pub fn param_text_on_this_thread(id: &str) -> bool {
     }
 }
 
+/// Whether a new instance of plugin `id` starts from the state its insert stores.
+pub(crate) fn has_state(id: &str) -> bool {
+    is_third_party(id) || soundcraft_dsp::keeps_file(id)
+}
+
 /// Whether an insert's instance is made off the audio thread in realtime use: a hosted third-party
 /// plugin, or the IR Reverb, which plans its transforms when it is made and works a response out
-/// when it is given one (far longer than an audio block), and frees all of that when it goes.
+/// when it is given one (far longer than an audio block), and frees all of that when it goes, or the
+/// Captured Amp, which builds a network from its file.
 pub fn made_outside(ins: &Insert) -> bool {
-    is_third_party(&ins.plugin) || ins.plugin == soundcraft_dsp::plugins::convolution::INFO.id
+    has_state(&ins.plugin) || ins.plugin == soundcraft_dsp::plugins::convolution::INFO.id
 }
 
 /// A plugin instance a session needs that is made off the audio thread in realtime use: which
@@ -93,16 +99,16 @@ pub fn instance_channels(t: &soundcraft_model::Track, main_ch: usize, slot: usiz
 pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
     let main_ch = main_channels(s);
     let mut out = Vec::new();
-    for t in &s.tracks {
+    for t in s.tracks.iter().filter(|t| crate::has_strip(t)) {
         let ch = strip_channels(t, main_ch);
         for (i, ins) in t.mixer.inserts.iter().enumerate() {
             if let Some(ins) = ins
                 && made_outside(ins)
             {
-                let third = is_third_party(&ins.plugin);
                 // A response whose audio is missing is not one to play: when the audio comes, the
                 // host sees a spec that changed and makes the instance again.
-                let (state, impulse) = if third { (ins.state_bytes(), None) } else { (None, ins.sample.filter(|id| s.pool.get(*id).is_some())) };
+                let (state, impulse) =
+                    if has_state(&ins.plugin) { (ins.state_bytes(), None) } else { (None, ins.sample.filter(|id| s.pool.get(*id).is_some())) };
                 out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch, state, impulse });
             }
         }
@@ -142,6 +148,8 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
+    }
+    if spec.impulse.is_some() || soundcraft_dsp::keeps_file(&spec.id) {
         // It takes over while the track plays: it starts at its settings. On the way there from the
         // defaults, a reverb at Mix 100 % would let the dry track through.
         if let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref()) {

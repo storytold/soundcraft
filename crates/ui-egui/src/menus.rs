@@ -109,6 +109,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.clip_list_files", "Show Files in Clip List", "", None),
+    ("view.clip_list_clips", "Show Clips in Clip List", "", None),
     ("view.mix_find", "Find Mix Strips", "", None),
     ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
@@ -123,11 +125,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.reset", "Reset Custom Colors", "", None),
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
+    ("ui.theme.look", "Choose Look", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -1029,7 +1033,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Ok(json!({"language": app.ui.language.id()})));
             };
             let Some(language) = crate::localization::Language::parse(tag) else {
-                return Some(Err(format!("unknown language `{tag}` (en, pt-BR or fi)")));
+                let known = crate::localization::Language::ALL.map(crate::localization::Language::id).join(", ");
+                return Some(Err(format!("unknown language `{tag}` ({known})")));
             };
             app.ui.language = language;
             json!({"language": language.id()})
@@ -1090,6 +1095,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             shown
         }
         "window.clip_list" | "window.clip_list_view" => toggle(&mut app.ui.show_clip_list),
+        "view.clip_list_files" | "view.clip_list_clips" => match crate::panels::switch_clip_list_kind(app, id, p) {
+            Ok(shown) => shown,
+            Err(error) => return Some(Err(error)),
+        },
         "window.track_list" => toggle(&mut app.ui.show_tracks_list),
         "window.narrow_mix" => toggle(&mut app.ui.narrow_mix),
         "file.import_audio.cancel" => {
@@ -1334,6 +1343,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.sends_default = level;
             json!({"level": level.id()})
         }
+        "ui.loop_record_new_playlists" => {
+            // No `value` reads the setting back; a `value` that is not a boolean is an error.
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => app.ui.loop_record_new_playlists = *value,
+                Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
+            }
+            json!({"value": app.ui.loop_record_new_playlists})
+        }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
                 if let (Some(obj), Some(patch)) = (cur.as_object_mut(), p.as_object()) {
@@ -1355,15 +1373,20 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                                 Err(error) => return Some(Err(error.to_string())),
                             }
                             app.media.forget();
+                            app.audio_health_report = None;
                             // Also a drive it learned: saved now, as `media.configure` does.
                             app.recent_changed = true;
                         }
+                        crate::look::check_state(app, &mut ns, p.get("look_id").is_some());
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
+                        // Not a setting, so not in `cur`: the command whose error the status line shows.
+                        let status_error = app.ui.status_error.take();
                         crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
+                        app.ui.status_error = status_error;
                         #[cfg(any(unix, windows))]
                         {
                             app.ui.media_catalog = app.engine.media_catalog.clone();
