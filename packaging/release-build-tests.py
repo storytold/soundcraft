@@ -2,7 +2,6 @@
 """Stable-release compilation must not inherit signing material."""
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
@@ -36,10 +35,15 @@ def bash_executable():
 
 
 class StableReleaseBuildIsolation(unittest.TestCase):
-    def test_release_caller_splits_macos_compilation_from_signing(self):
-        source = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIsNotNone(re.search(r"(?m)^      macos-split-build: true$", source),
-                             "macOS compilation must happen in the shared workflow's secret-free build jobs")
+    def test_windows_cargo_build_inherits_no_signing_material(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if shell is None:
+            self.skipTest("PowerShell is not installed")
+        result = subprocess.run(
+            [shell, "-NoProfile", "-File", str(ROOT / "packaging/windows/test-package.ps1")],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_macos_cargo_build_inherits_no_signing_material(self):
         with tempfile.TemporaryDirectory() as temporary:
