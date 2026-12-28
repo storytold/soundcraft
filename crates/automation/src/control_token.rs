@@ -27,22 +27,41 @@ pub fn token_file(settings: Option<&Path>, port: u16) -> PathBuf {
     }
 }
 
+/// Why [`issue`] failed, and whether trying again can help.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IssueError {
+    /// What went wrong, naming the file or folder.
+    pub message: String,
+    /// `false` when the folder can't be made or the old token can't be replaced: that fails the
+    /// same way next time. `true` for the owner-only create, which the helper tool can fail by
+    /// missing its time limit on a loaded machine (#3801); craft-libs doesn't tell that from its
+    /// other failures, so they are tried again too.
+    pub retry: bool,
+}
+
+impl std::fmt::Display for IssueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// A fresh token for the channel on `port`, in a new file only the user can read
 /// ([`token_file`]); a file an earlier run left there is replaced. Returns the file and the token.
-pub fn issue(settings: Option<&Path>, port: u16) -> Result<(PathBuf, String), String> {
+pub fn issue(settings: Option<&Path>, port: u16) -> Result<(PathBuf, String), IssueError> {
     let path = token_file(settings, port);
     // The app's own file, whatever folders a request is confined to.
     file_access::unconfined(|| {
+        let lasting = |message: String| IssueError { message, retry: false };
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| lasting(format!("{}: {e}", dir.display())))?;
         }
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: cannot replace the old control token: {e}", path.display())),
+            Err(e) => return Err(lasting(format!("{}: cannot replace the old control token: {e}", path.display()))),
         }
         // Creates the file owner-only (0600 on Unix, the user and SYSTEM on Windows).
-        let token = security::server_token(None, Some(&path)).map_err(|e| e.to_string())?;
+        let token = security::server_token(None, Some(&path)).map_err(|e| IssueError { message: e.to_string(), retry: true })?;
         Ok((path, token))
     })
 }

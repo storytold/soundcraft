@@ -244,10 +244,12 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
 
 /// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
 /// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
+/// A bypassed clip gain isn't heard, so it stays on the clip, bypassed.
 pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
-    if !c.is_audio() {
+    let bypassed = soundcraft_mix::clip_gain_bypassed(s, id);
+    if !c.is_audio() || (bypassed && !effects) {
         return Ok(false);
     }
     refuse_longer(s, cmd, &c.name, "render", c.length, render_limit(s.track(t).map_or(1, |x| x.channels())))?;
@@ -271,12 +273,15 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     let src = add_rendered(s, folder.as_ref(), &format!("{}_gain", c.name), buf);
     if let Some(cl) = s.find_clip_mut(id) {
         cl.content = ClipContent::Audio { source: src, offset: 0 };
-        cl.gain_db = 0.0;
-        cl.gain_env.clear();
+        if !bypassed {
+            cl.gain_db = 0.0;
+            cl.gain_env.clear();
+        }
         // The new source is the clip as it already sounds, stretch included.
         // Keeping the old ratio would play that audio through the stretch again.
         cl.stretch = 1.0;
     }
+    crate::cmd::more_util::audio_rendered(s, &c, c.length);
     Ok(true)
 }
 
@@ -359,12 +364,6 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Ok(None);
     }
     let fmt = tr.format;
-    if fmt.channels() > soundcraft_mix::MAX_CHANNELS {
-        return Err(EngineError::BadParams(
-            "track.commit".into(),
-            format!("track commit supports at most {} channels; cannot render {}", soundcraft_mix::MAX_CHANNELS, fmt.label()),
-        ));
-    }
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
     let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
     let frames = usize::try_from(end).map_err(|_| too_long())?;
@@ -449,13 +448,24 @@ pub fn sanitize_name(n: &str) -> String {
 
 /// The name of the file for `track`'s stem of `song`, with `ending` after it. `AUX - Vocal` is an ordinary one,
 /// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has. Where the two
-/// names are too long for one file name, each gets half of the room and what the other leaves of its half.
+/// names are too long for one file name, each gets half of the room and what the other leaves of its half. A song's
+/// name that is cut ends in a number made from all of it: a bounce replaces the stems it finds, which must not be
+/// those of another song whose name starts the same.
 pub(crate) fn stem_name(song: &str, track: &str, ending: &str) -> String {
+    let whole = song;
     let (song, track) = (name_part(song), name_part(track));
     let device = craft_docpath::classify(&format!("{song} - {track}")) == craft_docpath::PathKind::Device;
     let (before, between) = if device { ("(", ") - ") } else { ("", " - ") };
     let room = LONGEST_NAME.saturating_sub(before.len() + between.len() + ending.len());
-    let song = cut(&song, room.saturating_sub(track.len()).max(room / 2));
+    let left = room.saturating_sub(track.len()).max(room / 2);
+    // `name_part` already leaves out what comes after its limit.
+    let shorter = song.chars().count() < whole.trim().trim_start_matches('.').chars().count();
+    let song = if shorter || song.len() > left {
+        let mark = super::name_mark(whole.as_bytes());
+        format!("{}{mark}", cut(&song, left.saturating_sub(mark.len())))
+    } else {
+        song
+    };
     let track = cut(&track, room.saturating_sub(song.len()));
     format!("{before}{song}{between}{track}{ending}")
 }
