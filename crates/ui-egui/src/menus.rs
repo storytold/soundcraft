@@ -61,6 +61,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.track_color", "Track Color", "", None),
     ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
+    ("window.disk_allocation", "Disk Allocation...", "Setup > Disk Allocation...", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
     ("window.task_manager", "Task Manager", "Window > Task Manager", Some("Alt+'")),
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
@@ -165,8 +166,8 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
 const RULER_ITEMS: &[(&str, &str)] =
     &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
 
-/// The Mix Window Views leaves the Mix window implements. Object and Delay
-/// Compensation are left out: their menu items stay disabled until the behaviour exists.
+/// The Mix Window Views leaves the Mix window implements. Delay
+/// Compensation is left out: its menu item stays disabled until the behaviour exists.
 /// The insert sections come from [`INSERT_SECTIONS`]; [`mix_view_labels`] lists both.
 const MIX_VIEW_LABELS: &[&str] = &[
     "Sends A-E",
@@ -181,6 +182,7 @@ const MIX_VIEW_LABELS: &[&str] = &[
     "Mic Preamps",
     "Instruments",
     "HEAT",
+    "Object",
 ];
 
 fn mix_view_labels() -> impl Iterator<Item = &'static str> {
@@ -338,6 +340,7 @@ pub fn tree() -> Vec<MenuNode> {
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
+    insert_path(&mut roots, "File > Export > ADM Broadcast Wave...");
     insert_path(&mut roots, "Track > Batch Rename Tracks");
     insert_path(&mut roots, "Track > Track Color...");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
@@ -632,29 +635,13 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
 /// disabled) and `ui.menu.invoke` refuses them, so nothing claims an effect it doesn't have
 /// (AGENTS.md rule 15); engine callers still reach them and are told so in the result. Remove one
 /// when its feature lands.
-pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[
-    ("track.object", "object routing isn't implemented"),
-    // Run from the window, with the id or the menu path, it has no parameters and only reads the
-    // record folders, so nothing would happen (#3039). Engine callers still set them with `{path}`.
-    ("setup.disk_allocation", "there is no window to choose the record folders"),
-    ("view.edit_object", UNUSED),
-    ("view.edit_pinned_tracks", UNUSED),
-    ("view.clip_ara_note_overlay", UNUSED),
-    ("view.automation_trim_playlist", UNUSED),
-    ("view.automation_composite_playlist", UNUSED),
-    ("view.transport_synchronization", UNUSED),
-    ("options.midi_live_mode", UNUSED),
-];
-
-/// What is missing for a switch whose setting no code reads (an `unused` one in the engine's
-/// `view_more.rs` and `setup_more.rs`).
-const UNUSED: &str = "nothing uses this setting yet";
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[];
 
 /// Menu leaves without a command of their own, kept, disabled, for a feature that isn't implemented
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
 /// `ui.menu.invoke` refuses them. Search leaves them out too. (The Solo Mode leaves for AFL, PFL and
 /// Momentary are refused the same way, by `unavailable_solo_mode`.)
-pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[];
 
 /// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
 /// available yet." on hover.
@@ -807,6 +794,7 @@ fn mix_section_id(label: &str) -> &'static str {
         "Mic Preamps" => "mic_preamps",
         "Instruments" => "instruments",
         "HEAT" => "console",
+        "Object" => "object",
         _ => "",
     }
 }
@@ -854,6 +842,7 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
     ("Setup > I/O...", "window.io_setup"),
+    ("Setup > Disk Allocation...", "window.disk_allocation"),
     ("Setup > Keyboard Shortcuts...", "window.shortcuts"),
     #[cfg(not(target_arch = "wasm32"))]
     ("Setup > Transcription Settings...", "window.transcribe"),
@@ -1360,6 +1349,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             r
         }
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),
+        "window.disk_allocation" => toggle(&mut app.ui.show_disk_allocation),
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
         "window.metadata" => toggle(&mut app.ui.show_metadata),
@@ -1451,8 +1441,6 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 }
                 "minimal" => app.ui.mix_views.clear(),
                 "" => return Some(Err("`section` required".into())),
-                // Object routing isn't implemented: the view would show a switch that changes nothing heard.
-                "object" => return Some(Err("the Object view isn't available yet: object routing isn't implemented".into())),
                 s => {
                     if app.ui.mix_views.iter().any(|v| v == s) {
                         app.ui.mix_views.retain(|v| v != s);
@@ -1805,8 +1793,8 @@ mod tests {
         assert!(std::ptr::eq(a, b));
         assert_eq!(
             first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(),
-            12 + INSERT_SECTIONS.len(),
-            "every Mix Window View but the unavailable Object view"
+            13 + INSERT_SECTIONS.len(),
+            "every Mix Window View but the unavailable Delay Compensation"
         );
     }
 
@@ -1863,20 +1851,15 @@ mod tests {
     }
 
     /// A change saved for the engine twin of a window command (the keys were given before they were refused) opens the
-    /// window, as the menu item does; one for a command whose feature is not built says so and runs nothing.
+    /// window, as the menu item does.
     #[test]
-    fn keys_saved_for_a_windows_twin_open_the_window_and_for_an_unbuilt_feature_say_so() {
+    fn keys_saved_for_a_windows_twin_open_the_window() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         assert!(!app.ui.show_playback_engine && !app.ui.show_time_ops && !app.ui.show_beat_detective);
         for id in ["setup.hardware", "event.time_ops_window", "event.beat_detective"] {
             assert!(invoke_shortcut_dialog(&mut app, id), "{id}");
         }
         assert!(app.ui.show_playback_engine && app.ui.show_time_ops && app.ui.show_beat_detective);
-
-        let before = app.engine.session().edit.flag("options.midi_live_mode");
-        assert!(invoke_shortcut_dialog(&mut app, "options.midi_live_mode"));
-        assert!(app.ui.status.contains("isn't available yet"), "{}", app.ui.status);
-        assert_eq!(app.engine.session().edit.flag("options.midi_live_mode"), before, "nothing ran");
     }
 
     #[test]
@@ -2076,26 +2059,9 @@ mod tests {
         assert_eq!(command_for_path(&leaf.path, &ui_aliases()).as_deref(), Some("window.plugins"));
     }
 
-    /// Object routing isn't implemented, so the Object view is not available: its menu item is
-    /// disabled and the command refuses it instead of showing a switch that changes nothing heard.
+    /// Every View and Options switch does something: none is kept in the menu for later.
     #[test]
-    fn object_view_is_not_available() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        let path = "View > Mix Window Views > Object";
-        assert!(!item_state(&app, path, command_for_path(path, &ui_aliases()).as_deref()).0);
-        let comments = "View > Mix Window Views > Comments";
-        assert!(item_state(&app, comments, command_for_path(comments, &ui_aliases()).as_deref()).0, "other views stay available");
-        let before = app.ui.mix_views.clone();
-        assert!(run_ui_command(&mut app, "view.mix_section", &json!({"section": "object"})).is_some_and(|r| r.is_err()));
-        assert_eq!(app.ui.mix_views, before);
-        assert!(says_not_available_yet(path, None), "the disabled Object item says why on hover");
-        assert!(!says_not_available_yet(comments, None));
-    }
-
-    /// A View or Options switch whose setting no code reads keeps its place in the menu, disabled,
-    /// and says on hover that it isn't available yet, instead of taking a click that changes nothing.
-    #[test]
-    fn a_switch_that_nothing_uses_is_disabled_in_the_menu() {
+    fn no_command_in_the_menus_waits_for_its_feature() {
         fn leaves(nodes: &[MenuNode], out: &mut Vec<String>) {
             for n in nodes {
                 if n.children.is_empty() {
@@ -2104,45 +2070,27 @@ mod tests {
                 leaves(&n.children, out);
             }
         }
+        assert!(NOT_IMPLEMENTED.is_empty() && NOT_AVAILABLE_YET.is_empty());
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let mut paths = Vec::new();
         leaves(&tree(), &mut paths);
-        let command = |path: &str| command_for_path(path, &ui_aliases());
-        for (id, _) in NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED) {
-            let path = paths.iter().find(|p| command(p).as_deref() == Some(id)).unwrap_or_else(|| panic!("{id} has lost its menu item"));
-            assert!(!item_state(&app, path, Some(id)).0, "{path} can be chosen");
-            assert!(says_not_available_yet(path, Some(id)), "{path} doesn't say why it is disabled");
+        for path in [
+            "Options > MIDI Live Mode",
+            "Setup > Disk Allocation...",
+            "File > Export > ADM Broadcast Wave...",
+            "View > Transport > Synchronization",
+            "View > Automation > Trim Playlist",
+            "View > Automation > Composite Playlist",
+            "View > Clip > ARA Note Overlay",
+            "View > Edit Window Views > Object",
+            "View > Edit Window Views > Pinned Tracks",
+            "View > Mix Window Views > Object",
+        ] {
+            assert!(paths.iter().any(|p| p == path), "{path} is in the menu");
+            let id = command_for_path(path, &ui_aliases());
+            assert!(item_state(&app, path, id.as_deref()).0, "{path} can be chosen");
+            assert!(!says_not_available_yet(path, id.as_deref()), "{path}");
         }
-        // Named here, not only read from the list (#1895, #1896, #1917, #1918).
-        for path in ["Options > MIDI Live Mode", "View > Transport > Synchronization"] {
-            assert!(paths.iter().any(|p| p == path), "{path}");
-            assert!(!item_state(&app, path, command(path).as_deref()).0, "{path} can be chosen");
-        }
-        assert!(item_state(&app, "View > Transport > Counters", Some("view.transport_counters")).0, "a switch that works stays available");
-    }
-
-    /// The window's list and the engine's help name the same switches, so an agent that reads the
-    /// help and a person who opens the menu are told the same.
-    #[test]
-    fn the_switches_the_window_disables_are_those_whose_help_says_nothing_uses_them() {
-        use std::collections::BTreeSet;
-        let listed: BTreeSet<&str> = NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED).map(|(id, _)| *id).collect();
-        let said: BTreeSet<&str> = soundcraft_engine::command_specs().iter().filter(|c| c.params.contains(UNUSED)).map(|c| c.id).collect();
-        assert_eq!(listed, said);
-    }
-
-    /// There is no Disk Allocation window, and the bare command only reads the folders: the menu
-    /// item is disabled and `ui.menu.invoke` says why, by its command or its menu path, instead of
-    /// doing nothing.
-    #[test]
-    fn disk_allocation_is_not_available() {
-        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        let path = "Setup > Disk Allocation...";
-        let id = command_for_path(path, &ui_aliases()).expect("Disk Allocation has a command");
-        assert!(!item_state(&app, path, Some(&id)).0);
-        assert!(says_not_available_yet(path, Some(&id)), "the disabled item says why on hover");
-        assert!(unavailable(&id, path).is_some_and(|why| why.contains("no window")));
-        assert!(unavailable(&id, "").is_some_and(|why| why.contains("no window")), "the command alone is refused too");
     }
 
     /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and
@@ -2175,7 +2123,7 @@ mod tests {
         app.ui.mix_views.clear();
         let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");
         assert_eq!(reported["mix_views"], json!(shown), "the result lists what the menu's All shows");
-        assert!(!shown.iter().any(|v| v == "object"), "All leaves the unavailable Object view off: {shown:?}");
+        assert!(shown.iter().any(|v| v == "object"), "{shown:?}");
     }
 
     /// If two menu items ran a command with the same parameters, one of them wouldn't do what it says.

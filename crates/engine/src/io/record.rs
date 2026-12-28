@@ -669,9 +669,12 @@ fn place_take(
         let name = file.name;
         // (where the file's first sample belongs, moved like its clips: a clip cut from it counts on from there)
         let stamp = super::time_stamp(s, start.saturating_sub(shift).saturating_add(span.start), s.sample_rate);
+        // Recorded into the folder of Setup › Disk Allocation: it stays there, and saving copies nothing.
+        let stays = !file.unsaved && super::record_dir(s, tid).is_some_and(|folder| file.path.starts_with(folder));
         let src = add_source_audio(s, &name, audio, Some(&file.path.to_string_lossy()), FileFormat::Wav);
         if let Some(x) = s.sources.last_mut() {
             x.unsaved = file.unsaved;
+            x.reference.external = stays;
             x.time_reference = stamp.time_reference;
             if let Some(link) = file.link {
                 x.name.clone_from(&name);
@@ -1280,6 +1283,48 @@ mod record_tests {
         let done = finish_recording(&mut e, &plan(0, &plain), vec![(vox, plain.clone())]);
         assert!(!done.clips.is_empty() && done.kept_for_offset.is_empty() && plain.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Setup › Disk Allocation: takes go into the folder chosen, stay there through a save, and open from there again. A
+    /// folder that isn't there leaves them beside the session.
+    #[test]
+    fn takes_go_into_the_allocated_folder_and_stay_there() {
+        let (dir, disk, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = dir.path().join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let gtr = armed(&mut e, "Gtr", "mono", "In 2");
+        e.execute("session.save_as", &json!({"path": session})).unwrap();
+        e.execute("setup.disk_allocation", &json!({"path": disk.path()})).unwrap();
+        e.execute("setup.disk_allocation", &json!({"path": other.path(), "track": gtr.0})).unwrap();
+        let plan = plan_takes(&e, dir.path(), 2).unwrap();
+        let (vox_file, gtr_file) = (disk.path().join("Song/Audio Files/Vox_01.wav"), other.path().join("Song/Audio Files/Gtr_01.wav"));
+        assert_eq!((&plan[0].2, &plan[1].2), (&vox_file, &gtr_file));
+        assert!(crate::io::missing_record_folders(&e).is_empty());
+        for (_, _, file) in &plan {
+            write_take(file, 4_800);
+        }
+        let clips = add_recording(&mut e, 0, vec![(vox, vox_file.clone()), (gtr, gtr_file.clone())], None);
+        assert_eq!(clips.len(), 2);
+        assert_ne!(plan_takes(&e, dir.path(), 2).unwrap()[0].2, vox_file, "the next take has a name of its own");
+        assert_eq!(save_session(&mut e, &session).unwrap(), 0, "nothing is copied");
+        assert!(vox_file.is_file() && !dir.path().join("Audio Files/Vox_01.wav").exists());
+        let mut again = Engine::default();
+        crate::io::open_session(&mut again, &session).unwrap();
+        let s = again.session();
+        assert!(s.sources.iter().all(|src| s.pool.get(src.id).is_some()), "both are found again");
+        assert_eq!(Path::new(&s.sources[0].path), vox_file);
+        // The drive is away.
+        let gone = disk.path().to_path_buf();
+        drop(disk);
+        assert_eq!(crate::io::missing_record_folders(&e), [gone]);
+        let plan = plan_takes(&e, dir.path(), 2).unwrap();
+        assert_eq!(plan[0].2.parent().unwrap(), dir.path().join("Audio Files"));
+        assert!(plan[1].2.starts_with(other.path()));
+        // Cleared, a track goes with the others again.
+        e.execute("setup.disk_allocation", &json!({"path": "", "track": gtr.0})).unwrap();
+        e.execute("setup.disk_allocation", &json!({"path": ""})).unwrap();
+        assert!(plan_takes(&e, dir.path(), 2).unwrap().iter().all(|(_, _, f)| f.starts_with(dir.path())));
     }
 
     /// A take name with a later part left on disk is not planned again: the recorder couldn't go

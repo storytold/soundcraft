@@ -94,7 +94,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         });
         let phase = (now - since) * 2.0;
         if (phase as i64) % 2 == 0 {
-            for (id, r) in &app.edit_layout.rows {
+            for (id, r) in &app.edit_layout.seen_rows() {
                 if s.edit.selected_tracks.contains(&TrackId(*id)) {
                     painter.line_segment([pos2(x, r[1].max(tl.min.y)), pos2(x, r[3])], Stroke::new(1.0, t.insertion));
                 }

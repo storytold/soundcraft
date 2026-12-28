@@ -46,6 +46,68 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
     true
 }
 
+/// Starts `file.export_adm` for `params` behind a progress window.
+pub(crate) fn start_adm(app: &mut SoundApp, params: &Value) -> Result<Value, String> {
+    if app.bounce.is_some() || app.relay.bounce.is_some() || app.adm.is_some() {
+        return Err("a bounce is already running".into());
+    }
+    if app.engine.transport.recording {
+        return Err("finish recording before bouncing".into());
+    }
+    app.take_editor_edits_for_export();
+    app.adm = Some(soundcraft_engine::cmd::adm_job(&app.export_engine(), params).map_err(|e| e.to_string())?);
+    Ok(serde_json::json!({"started": true}))
+}
+
+/// Goes on with the ADM export for a moment.
+pub(crate) fn step_adm(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(job) = &mut app.adm else { return };
+    let said = match job.step(slice()) {
+        Ok(None) => {
+            ctx.request_repaint();
+            return;
+        }
+        Ok(Some(done)) => {
+            let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
+            let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
+            let in_bed = (!done.in_bed.is_empty())
+                .then(|| crate::localized_format!("In the bed, as they are wider than stereo: {names}.", names = done.in_bed.join(", ")));
+            let name = job.path().file_name().unwrap_or_default().to_string_lossy();
+            let made = crate::localized_format!(
+                "Exported {name}: a {bed}-channel bed and {n} objects",
+                name = name,
+                bed = done.bed_channels,
+                n = done.objects
+            );
+            [missing_audio(&missing), failed_plugins(&failed), in_bed, Some(made)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+        }
+        Err(e) => crate::localization::error_text(&e.to_string()),
+    };
+    app.adm = None;
+    app.ui.say(said);
+}
+
+/// Shows how far the ADM export got, with Cancel (or Esc).
+fn show_adm(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(job) = &app.adm else { return };
+    let mut cancel = crate::framework::escape_pressed(ctx);
+    egui::Modal::new(egui::Id::unique("adm_progress")).show(ctx, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        ui.set_width(320.0);
+        let name = job.path().file_name().unwrap_or_default().to_string_lossy();
+        ui.label(egui::RichText::new(crate::localized_format!("Bouncing {name}", name = name)).font(bold(13.0)));
+        ui.add(egui::ProgressBar::new(job.progress()));
+        ui.horizontal(|ui| {
+            cancel |= ui.button(crate::localization::text("Cancel")).clicked();
+            ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
+        });
+    });
+    if cancel {
+        app.adm = None;
+        app.ui.say(crate::localization::text("Bounce cancelled").into());
+    }
+}
+
 /// Renders the running bounce for a moment. Called from `logic`, which eframe keeps calling while
 /// the window is hidden as long as a repaint is requested, so a bounce doesn't pause then.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
@@ -260,6 +322,7 @@ fn slice() -> impl FnMut() -> bool {
 
 /// Shows how far the running bounce got, with Cancel (or Esc).
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    show_adm(app, ctx);
     if let Some(live) = &mut app.relay.bounce {
         let mut cancel = crate::framework::escape_pressed(ctx);
         egui::Modal::new(egui::Id::unique("bounce_progress")).show(ctx, |ui| {

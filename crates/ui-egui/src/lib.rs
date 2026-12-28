@@ -226,6 +226,7 @@ pub struct UiState {
     #[serde(skip)]
     pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
+    pub show_disk_allocation: bool,
     pub show_system_usage: bool,
     /// The status bar shows the UI frame time, a readout for debugging, at any value (idle gaps between frames count
     /// too); Window › System Usage always shows it. A preference, not part of the layout: recalling a window
@@ -418,6 +419,7 @@ impl Default for UiState {
             color_palette_target: crate::panels::PaletteTarget::Tracks,
             color_palette_item: None,
             show_disk_usage: false,
+            show_disk_allocation: false,
             show_system_usage: false,
             show_frame_time: false,
             show_task_manager: false,
@@ -1161,6 +1163,12 @@ pub struct SoundApp {
     pub(crate) correction: Option<edit_window::Correction>,
     /// The movie frames playback went past without showing.
     pub(crate) video_drops: monitors::Drops,
+    /// The ADM file being exported.
+    pub(crate) adm: Option<soundcraft_engine::io::adm::AdmExport>,
+    /// Timecode being followed, and the MIDI beat clock being sent.
+    pub(crate) sync: app::Sync,
+    /// The notes ARA plugins find in their track's clips, while View › Clip › ARA Note Overlay is on.
+    pub(crate) ara_notes: HashMap<TrackId, soundcraft_dsp::ara::AraNotes>,
     /// The Audio Editor and the clip in it.
     #[cfg(not(target_arch = "wasm32"))]
     pub audio_editor: audio_editor::AudioEditor,

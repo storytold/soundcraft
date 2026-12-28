@@ -28,6 +28,7 @@ mod scroll;
 mod start_hint;
 mod track_columns;
 pub(crate) use track_columns::realtime_line;
+pub(crate) use track_columns::{can_be_object, object_key};
 mod track_markers;
 mod transcription_lane;
 pub use transcription_lane::Correction;
@@ -290,21 +291,27 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         scroll_into_view(app, id, tl.height());
     }
     // Tracks.
-    let mut y = tl.min.y - app.edit_layout.scroll_y;
+    let mut held_y = tl.min.y;
     app.edit_layout.rows.clear();
     let mut content_h = 0.0;
     let s = app.engine.session();
     let shown: Vec<&Track> = s.tracks.iter().filter(|x| in_edit_window(s, x)).collect();
     let (above, below) = gutters(s, &shown);
-    y += above;
+    let pinned = layout::pinned_rows(&app.engine, &shown, tl.height());
+    let pinned_h: f32 =
+        shown.iter().zip(&below).filter(|(t, _)| pinned.contains(&t.id)).map(|(t, gutter)| track_height(&app.engine, t) + gutter).sum();
+    let mut y = tl.min.y + pinned_h - app.edit_layout.scroll_y + above;
     content_h += above;
     for (t, gutter) in shown.iter().zip(below) {
         let h = track_height(&app.engine, t);
-        app.edit_layout.rows.push((t.id.0, [full.min.x, y, tl.max.x, y + h]));
-        y += h + gutter;
+        let top = if pinned.contains(&t.id) { &mut held_y } else { &mut y };
+        app.edit_layout.rows.push((t.id.0, [full.min.x, *top, tl.max.x, *top + h]));
+        *top += h + gutter;
         content_h += h + gutter;
     }
     app.edit_layout.content_h = content_h;
+    app.edit_layout.pinned = pinned.iter().map(|t| t.0).collect();
+    app.edit_layout.pinned_bottom = tl.min.y + pinned_h;
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
     let grid = clips::GridLines::new(app.engine.session(), tl);
     let grid_revision = app.engine.revision;
@@ -313,6 +320,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let rows = app.edit_layout.rows.clone();
     for &(id, r) in &rows {
         let row = rect(r);
+        // The others go under the pinned tracks.
+        let clip_rect = if pinned.contains(&TrackId(id)) { clip_rect } else { clip_rect.with_min_y(clip_rect.min.y + pinned_h) };
         if row.max.y >= clip_rect.min.y && row.min.y <= clip_rect.max.y {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
             child.set_clip_rect(clip_rect);
@@ -327,6 +336,9 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     }
     let scroll = (app.edit_layout.scroll_y, app.edit_layout.max_scroll_y(tl.height()));
     let bounds = Rect::from_min_max(clip_rect.min, tl.max);
+    if pinned_h > 0.0 {
+        ui.painter().with_clip_rect(clip_rect).hline(full.min.x..=tl.max.x, tl.min.y + pinned_h - 1.0, Stroke::new(2.0, t.accent));
+    }
     let gaps = rows.iter().map(|(id, r)| (TrackId(*id), r[1], r[3]));
     if let Some(offset) = crate::track_reorder::update(app, ui.ctx(), crate::track_reorder::View::Edit, bounds, gaps, scroll) {
         app.edit_layout.scroll_y = offset;
@@ -336,7 +348,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         ui.ctx().request_repaint();
     }
     // Below the tracks a click clears the selection and a double-click opens New Tracks.
-    let empty = Rect::from_min_max(pos2(full.min.x, y.max(tl.min.y)), tl.max);
+    let empty = Rect::from_min_max(pos2(full.min.x, y.max(tl.min.y + pinned_h)), tl.max);
     if empty.height() > 4.0 {
         let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::CLICK);
         if resp.double_clicked() {

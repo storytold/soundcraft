@@ -127,11 +127,10 @@ fn a_refusal_of_the_window_itself_is_heard() {
         app.run("edit.select", json!({"tracks": [], "clips": []})).unwrap();
         menus::invoke_menu(app, "ui.clip_gain_dialog", "Clip > Clip Gain > Adjust Clip Gain...");
     };
-    // Refused before it reaches the session: keys saved for a feature that isn't built, and an export, which works on a copy.
-    let unbuilt = |app: &mut SoundApp| assert!(menus::invoke_shortcut_dialog(app, "track.object"));
+    // Refused before it reaches the session: an export, which works on a copy.
     let export = |app: &mut SoundApp| assert!(app.run("file.bounce_mix", json!({})).is_err());
-    let refused: [(&str, &dyn Fn(&mut SoundApp)); 4] =
-        [("Could not open", &open_recent), ("Select an audio clip.", &clip_gain), ("isn't available yet", &unbuilt), ("`file.bounce_mix`", &export)];
+    let refused: [(&str, &dyn Fn(&mut SoundApp)); 3] =
+        [("Could not open", &open_recent), ("Select an audio clip.", &clip_gain), ("`file.bounce_mix`", &export)];
     for (words, act) in refused {
         let mut h = harness(demo_engine(), |_| {});
         act(h.state_mut());

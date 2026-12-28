@@ -1011,6 +1011,44 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "As it plays:" => "À la lecture :",
         "Calibration Reference" => "Référence de calibrage",
         "Play Start Marker" => "Marqueur de début de lecture",
+        "In the bed, as they are wider than stereo: {names}." => "Dans le lit, car plus larges que la stéréo : {names}.",
+        "Exported {name}: a {bed}-channel bed and {n} objects" => "{name} exporté : un lit de {bed} canaux et {n} objets",
+        "{code}: the session runs at {rate}" => "{code} : la session est à {rate}",
+        "Following {code}" => "Suit {code}",
+        "No beat clock to {port}: {why}" => "Pas d'horloge MIDI vers {port} : {why}",
+        "No timecode coming in" => "Aucun timecode reçu",
+        "Online" => "En ligne",
+        "Playback follows the MIDI timecode that comes in" => "La lecture suit le timecode MIDI reçu",
+        "Sends the tempo and the song position to a MIDI output" => "Envoie le tempo et la position du morceau vers une sortie MIDI",
+        "Choose an output" => "Choisir une sortie",
+        "No MIDI output" => "Aucune sortie MIDI",
+        "MIDI beat clock output" => "Sortie de l'horloge MIDI",
+        "{folder} isn't there: recording goes into the session's folder" => {
+            "{folder} est introuvable : l'enregistrement va dans le dossier de la session"
+        }
+        "No object tracks: choose them in the Object column of the Edit window." => {
+            "Aucune piste objet : choisissez-les dans la colonne Objet de la fenêtre Édition."
+        }
+        "Export ADM…" => "Exporter en ADM…",
+        "Composite" => "Composite",
+        "Volume trim" => "Trim de volume",
+        "Pin at the top" => "Épingler en haut",
+        "Bed" => "Lit",
+        "PIN" => "ÉPING.",
+        "Object: kept apart in the ADM file, with its position. Bed: mixed with the others" => {
+            "Objet : gardé à part dans le fichier ADM, avec sa position. Lit : mixé avec les autres"
+        }
+        "Disk Allocation" => "Affectation des disques",
+        "Where new recordings go. They stay there when the session is saved." => {
+            "Où vont les nouveaux enregistrements. Ils y restent quand la session est enregistrée."
+        }
+        "All tracks" => "Toutes les pistes",
+        "As for all tracks" => "Comme toutes les pistes",
+        "This folder isn't there: recording goes into the session's folder" => {
+            "Ce dossier est introuvable : l'enregistrement va dans le dossier de la session"
+        }
+        "Choose…" => "Choisir…",
+        "ADM Broadcast Wave..." => "ADM Broadcast Wave...",
         "A bounce is already running" => "Un bounce est déjà en cours",
         "a clip on the timeline, which is removed too." => "un clip de la timeline, qui est aussi retiré.",
         "Ableton Link" => "Synchro du tempo",
@@ -1295,7 +1333,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Direct Solo" => "Solo direct",
         "Disable" => "Désactiver",
         "Discard" => "Supprimer",
-        "Disk Allocation..." => "Allocation des disques...",
+        "Disk Allocation..." => "Affectation des disques...",
         "Disk Usage" => "Utilisation des disques",
         "Display name" => "Nom affiché",
         "Display on All Channels" => "Afficher sur tous les canaux",
@@ -3292,7 +3330,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Piano keys, {key}: press a key, or use Up, Down and Enter, to hear it" => {
             "Clavier, {key} : appuyez sur une touche, ou utilisez Haut, Bas et Entrée, pour l'entendre"
         }
-        "No object tracks. Object routing isn't available yet." => "Aucune piste objet. Le routage des objets n'est pas encore disponible.",
         "not measured" => "non mesuré",
         "Loudness" => "Loudness",
         "Group {name} is on" => "Le groupe {name} est activé",
@@ -3720,7 +3757,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Export Look" => "Exporter l'apparence",
         "Import Look" => "Importer une apparence",
         "Adjust Clip Gain..." => "Régler le gain de clip...",
-        "object routing isn't implemented" => "le routage des objets n'existe pas encore",
         "there is no window to choose the record folders" => "il n'y a pas de fenêtre pour choisir les dossiers d'enregistrement",
         "nothing uses this setting yet" => "rien n'utilise encore ce réglage",
         "Audition Note" => "Préécouter la note",
@@ -4382,6 +4418,15 @@ error_templates! {
     "the transcription model could not be used: {0}" => "le modèle de transcription n'a pas pu être utilisé : {0}",
     "nothing was transcribed there" => "rien n'a été transcrit ici",
     "no phrase begins there" => "aucune phrase ne commence ici",
+    "this MIDI output isn't there" => "cette sortie MIDI est absente",
+    "the system's MIDI service failed" => "le service MIDI du système a échoué",
+    "MIDI devices are not supported on this system yet" => "les périphériques MIDI ne sont pas encore pris en charge sur ce système",
+    "the range is empty or longer than 4 hours" => "la plage est vide ou dépasse 4 heures",
+    "RELAY plays through outboard hardware: bypass it, or bounce the mix in real time first" => "RELAY passe par du matériel externe : mettez-le en bypass, ou faites d'abord un bounce en temps réel",
+    "the main output needs a loudspeaker format" => "la sortie principale doit avoir un format de haut-parleurs",
+    "the export is over" => "l'export est terminé",
+    "finish recording before bouncing" => "terminez l'enregistrement avant le bounce",
+    "a bounce is already running" => "un bounce est déjà en cours",
     "that insert is empty" => "cet insert est vide",
     "outboard hardware is recorded, not rendered" => "un appareil externe s'enregistre, il ne peut pas être calculé",
     "too much audio to process in one command" => "trop d'audio à traiter en une seule fois",
@@ -4728,7 +4773,6 @@ error_templates! {
     "no group command has changed which tracks are shown" => "aucune commande de groupe n'a changé les pistes affichées",
     "the tracks have no clips to merge" => "les pistes n'ont aucun clip à fusionner",
     "select two mono audio tracks" => "sélectionnez deux pistes audio mono",
-    "object routing isn't implemented yet: the flag is stored but doesn't change what plays or bounces" => "le routage des objets n'existe pas encore : le réglage est mémorisé mais ne change ni la lecture ni le bounce",
     "the range holds a time- or edit-locked clip; unlock it first" => "la plage contient un clip verrouillé ; déverrouillez-le d'abord",
     "not enough room before a locked clip" => "pas assez de place avant un clip verrouillé",
     "can't make room inside a crossfade" => "impossible de faire de la place dans un fondu enchaîné",

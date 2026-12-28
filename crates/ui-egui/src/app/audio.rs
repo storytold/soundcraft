@@ -22,7 +22,13 @@ impl SoundApp {
     pub(crate) fn meters_live(&self) -> bool {
         self.engine.transport.playing
             || (self.recorder.is_some() && soundcraft_mix::hears_audio_input(self.engine.session()))
-            || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+            || (self.midi_connected() && self.plays_live_midi())
+    }
+
+    /// Whether a track plays the live MIDI input.
+    fn plays_live_midi(&self) -> bool {
+        let s = self.engine.session();
+        s.tracks.iter().any(|t| t.kind.is_midi() && (soundcraft_mix::midi_thru(t) || super::playback::plays_live(s, t)))
     }
 
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the

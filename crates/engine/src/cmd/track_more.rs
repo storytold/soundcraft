@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Object / Bed",
             [],
             None,
-            "{tracks?, object?: bool} — stores the tracks' object (true) or bed flag, kept with the session; toggles when `object` is omitted. Object routing isn't implemented yet: the flag doesn't change what plays or bounces",
+            "{tracks?, object?: bool} — stores the tracks' object (true) or bed flag, kept with the session; toggles when `object` is omitted. Playback and Bounce Mix sound the same; `file.export_adm` keeps an object apart, with its position",
             has_selection,
             |e, p| {
                 let tracks = tracks_required(e, "track.object", p)?;
@@ -59,9 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.edit.set_flag(&key, on);
                     out.push(json!({"track": t.0, "object": on}));
                 }
-                Ok(
-                    json!({"tracks": out, "implemented": false, "note": "object routing isn't implemented yet: the flag is stored but doesn't change what plays or bounces"}),
-                )
+                Ok(json!({"tracks": out}))
             }
         ),
         cmd!(

@@ -70,6 +70,21 @@ fn add_gain(m: &mut Matrix, s: usize, d: usize, g: f32) {
     }
 }
 
+/// Where channel `c` of the `strip` channels (1 or 2) of track `t` is placed in the room at `at`, as its panner says: x from
+/// left (-1) to right (1), y from the back (-1) to the front (1), z up to the ceiling (1), and how much of the room it fills.
+pub fn place_in_room(t: &soundcraft_model::Track, strip: usize, c: usize, at: soundcraft_time::Samples) -> [f32; 4] {
+    match &t.mixer.surround {
+        Some(sp) => {
+            let p = surround_params(sp, spread_dx(strip, c));
+            [p.x.clamp(-1.0, 1.0), p.y.clamp(-1.0, 1.0), p.z.clamp(0.0, 1.0), p.divergence.clamp(0.0, 1.0)]
+        }
+        None => {
+            let x = crate::automation::pan_pair(t, strip, at).get(c).copied().unwrap_or(0.0);
+            [x.clamp(-1.0, 1.0), 1.0, 0.0, 0.0]
+        }
+    }
+}
+
 /// Routing gains from a source (`ns` channels of `src_fmt`) into a destination (`nd` channels of
 /// `dst_fmt`). See the crate docs for the rules.
 pub(crate) fn build_matrix(src_fmt: ChannelFormat, ns: usize, dst_fmt: ChannelFormat, nd: usize, pan: &PanSpec<'_>, law: PanLaw) -> Matrix {

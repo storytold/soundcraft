@@ -126,6 +126,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
             (tr.name.clone(), sp.x, sp.y, sp.z)
         })
         .collect();
+    let mut export = false;
     let shown = egui::Window::new(egui::RichText::new(crate::localization::text("Renderer")).font(bold(13.0)))
         .id(egui::Id::unique("Renderer"))
         .open(&mut open)
@@ -164,14 +165,20 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             if objects.is_empty() {
                 ui.label(
-                    egui::RichText::new(crate::localization::text("No object tracks. Object routing isn't available yet.")).small().color(t.text_dim),
+                    egui::RichText::new(crate::localization::text("No object tracks: choose them in the Object column of the Edit window."))
+                        .small()
+                        .color(t.text_dim),
                 );
             } else {
                 ui.label(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
             }
+            export = ui.button(crate::localization::text("Export ADM…")).clicked();
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.extra.show_renderer = open;
+    if export {
+        app.dialogs.open_for_command(&app.engine, "file.export_adm");
+    }
 }
 
 /// A measured level, or `None` while there is nothing to report: the meter reads its floor

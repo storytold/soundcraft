@@ -419,6 +419,10 @@ impl SoundApp {
         }
         if crate::export::is_detached(id) {
             self.settle_take_tail();
+            // Asked for in the window, it goes on behind a progress bar.
+            if id == "file.export_adm" && !self.remote_request {
+                return bounce::start_adm(self, &params);
+            }
             return self.run_detached_export(id, &params);
         }
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the

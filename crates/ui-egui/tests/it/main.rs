@@ -60,6 +60,7 @@ mod insert_sections;
 mod instrument_drag;
 mod io_setup_names;
 mod key_families;
+mod last_entries;
 mod left_out_automation;
 mod level_panels;
 mod lfe_lowpass;

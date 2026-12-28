@@ -122,9 +122,50 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         .color(t.counter_text),
                 );
             }
+            if flags.contains("view.transport.synchronization") {
+                synchronization(app, ui);
+            }
         });
     super::escape::window(ctx, &shown, &mut open);
     app.ui.show_transport = open;
+}
+
+/// View › Transport › Synchronization: following the timecode of another machine, and sending it the beat.
+fn synchronization(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use crate::localization::text;
+    let edit = &app.engine.session().edit;
+    let (online, clock) = (edit.flag("options.transport_online"), edit.flag("midi.beat_clock"));
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        let resp = ui.selectable_label(online, text("Online"));
+        if resp.on_hover_text(text("Playback follows the MIDI timecode that comes in")).clicked() {
+            let _ = app.run("options.transport_online", json!({}));
+        }
+        ui.label(app.sync_status());
+    });
+    ui.horizontal_wrapped(|ui| {
+        let resp = ui.selectable_label(clock, text("MIDI Beat Clock"));
+        if resp.on_hover_text(text("Sends the tempo and the song position to a MIDI output")).clicked() {
+            let _ = app.run("setup.midi_beat_clock", json!({"enabled": !clock}));
+        }
+        let to = app.clock_destination();
+        let shown = to.clone().unwrap_or_else(|| text("Choose an output").into());
+        let combo = egui::ComboBox::from_id_salt("beat_clock_output").width(190.0).selected_text(shown).show_ui(ui, |ui| {
+            let ports = soundcraft_playback::sync::output_ports().unwrap_or_default();
+            if ports.is_empty() {
+                ui.label(text("No MIDI output"));
+            }
+            for port in ports {
+                if ui.selectable_label(to.as_ref() == Some(&port), &port).clicked() {
+                    let _ = app.run("setup.midi_beat_clock", json!({"destination": port}));
+                }
+            }
+        });
+        combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, text("MIDI beat clock output")));
+    });
+    if let Some(why) = app.clock_trouble() {
+        ui.colored_label(Tokens::current().meter_red, why);
+    }
 }
 
 pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {

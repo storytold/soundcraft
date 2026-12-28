@@ -194,10 +194,14 @@ impl Writer {
                 Ok(Job::Write(session, origin, recording)) => {
                     self.received += 1;
                     // Noted for every change handed over, as only the newest of them is written.
-                    if recording.is_some() {
-                        let folder = take_folder(&self.root, &session.name, origin.as_deref());
-                        if !self.take_folders.contains(&folder) {
-                            self.take_folders.push(folder);
+                    if let Some(plan) = &recording {
+                        // And those of Setup › Disk Allocation that this one goes into.
+                        let allocated =
+                            plan.takes.iter().filter_map(|t| crate::io::record_dir(&session, t.track).filter(|d| t.path.parent() == Some(d)));
+                        for folder in std::iter::once(take_folder(&self.root, &session.name, origin.as_deref())).chain(allocated) {
+                            if !self.take_folders.contains(&folder) {
+                                self.take_folders.push(folder);
+                            }
                         }
                     }
                     self.pending = Some((session, origin, recording));
@@ -2591,6 +2595,36 @@ mod tests {
         recover(&mut again, &leftovers(&root)[0]).unwrap();
         assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 352, 128)], 1), "placed once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash while a take goes into a folder of Setup › Disk Allocation: recovery looks there too, and places it linked.
+    #[test]
+    fn a_take_in_an_allocated_folder_is_placed_on_recovery() {
+        let dir = Gone(folder("autosave-allocated-take"));
+        let (root, disk) = (dir.0.join("Autosave"), dir.0.join("Disk"));
+        std::fs::create_dir_all(&disk).unwrap();
+        let mut e = Engine::default();
+        let track = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+        e.execute("setup.disk_allocation", &json!({"path": disk})).unwrap();
+        let (track, _, take) = crate::io::plan_takes(&e, &root, 1).unwrap().remove(0);
+        assert!(take.starts_with(&disk));
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        // The header says less than there is, as a recording that never finished has it.
+        std::fs::write(&take, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
+        let takes = vec![crate::io::Take { track, path: take.clone(), channels: 1 }];
+        let w = Autosaver::new(root.clone());
+        w.write(
+            e.session_arc(),
+            None,
+            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes }),
+        );
+        drop(w);
+        let mut r = Engine::default();
+        let skipped = recover(&mut r, &leftovers(&root)[0]).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| c.length).collect();
+        assert_eq!(clips, [480], "{skipped:?}");
+        assert!(crate::io::linked(&r.session().sources[0]), "it stays where it was recorded");
     }
 
     /// A crash in a version that recorded a session named AUX into a folder called AUX. Windows can't

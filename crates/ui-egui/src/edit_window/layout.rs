@@ -30,6 +30,8 @@ pub(super) fn columns() -> impl Iterator<Item = Column> {
         ("realtime_properties", "Real-Time Properties", "REAL-TIME", 104.0),
         ("marker_controls", "Marker Controls", "MARKERS", 84.0),
         ("track_color", "Track Color", "COLOR", 60.0),
+        ("pinned_tracks", "Pinned Tracks", "PIN", 34.0),
+        ("object", "Object", "OBJECT", 58.0),
         ("comments", "Comments", "COMMENTS", COLUMN_W),
     ])
 }
@@ -79,6 +81,9 @@ pub struct EditLayout {
     pub body: [f32; 4],
     pub timeline: [f32; 4],
     pub rows: Vec<(u64, [f32; 4])>,
+    /// The tracks held at the top (Pinned Tracks), and where the others begin to scroll.
+    pub pinned: Vec<u64>,
+    pub pinned_bottom: f32,
     pub scroll_y: f32,
     pub content_h: f32,
     /// While Zoom Toggle is on: the vertical scroll to go back to.
@@ -156,6 +161,17 @@ impl EditLayout {
             Arc::make_mut(&mut s).edit.zoom = zoom;
         }
         (s, self.scroll_y - scroll_y)
+    }
+
+    /// The rows as they are seen: what scrolled under the pinned tracks is cut off.
+    pub(super) fn seen_rows(&self) -> Vec<(u64, [f32; 4])> {
+        let seen = |&(id, [x0, y0, x1, y1]): &(u64, [f32; 4])| {
+            if self.pinned.contains(&id) {
+                return Some((id, [x0, y0, x1, y1]));
+            }
+            (y1 > self.pinned_bottom).then_some((id, [x0, y0.max(self.pinned_bottom), x1, y1]))
+        };
+        if self.pinned.is_empty() { self.rows.clone() } else { self.rows.iter().filter_map(seen).collect() }
     }
 
     pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {
@@ -245,6 +261,20 @@ pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
 
 fn playlist_lanes_h(t: &Track) -> f32 {
     if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 }
+}
+
+/// The tracks among `shown` that stay at the top while the others scroll (View › Edit Window Views › Pinned Tracks): from the
+/// first pinned one on, as many as leave the others half of `view_h`.
+pub(super) fn pinned_rows(e: &Engine, shown: &[&Track], view_h: f32) -> Vec<TrackId> {
+    if !e.session().edit.flag("edit_view.pinned_tracks") {
+        return Vec::new();
+    }
+    let mut left = view_h * 0.5;
+    let fits = |t: &&&Track| {
+        left -= track_height(e, t) + GUTTER;
+        left >= 0.0
+    };
+    shown.iter().filter(|t| t.pinned).take_while(fits).map(|t| t.id).collect()
 }
 
 /// A track row's full height: its shown track height, marker lane, and alternate playlists.

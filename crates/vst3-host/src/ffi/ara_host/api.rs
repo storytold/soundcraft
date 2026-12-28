@@ -21,6 +21,7 @@ pub const ALL_ROLES: i32 = ROLE_PLAYBACK_RENDERER | ROLE_EDITOR_RENDERER | ROLE_
 
 pub const TRANSFORM_TIMESTRETCH: i32 = 1;
 
+pub const CONTENT_NOTES: i32 = 10;
 pub const CONTENT_TEMPO: i32 = 20;
 pub const CONTENT_BAR_SIGNATURES: i32 = 21;
 pub const GRADE_INITIAL: i32 = 0;
@@ -61,6 +62,10 @@ ara_structs! {
     }
     pub struct ContentTimeRange { pub start: f64, pub duration: f64, }
     pub struct ContentTempoEntry { pub timePosition: f64, pub quarterPosition: f64, }
+    pub struct ContentNote {
+        pub frequency: f32, pub pitchNumber: i32, pub volume: f32,
+        pub startPosition: f64, pub attackDuration: f64, pub noteDuration: f64, pub signalDuration: f64,
+    }
     pub struct ContentBarSignature { pub numerator: i32, pub denominator: i32, pub position: f64, }
 
     pub struct AudioAccessControllerInterface {
@@ -155,7 +160,13 @@ ara_structs! {
         pub isAudioSourceContentAvailable: F<unsafe extern "C" fn(Ref, Ref, i32) -> Bool>,
         pub isAudioSourceContentAnalysisIncomplete: F<unsafe extern "C" fn(Ref, Ref, i32) -> Bool>,
         pub requestAudioSourceContentAnalysis: F<unsafe extern "C" fn(Ref, Ref, usize, *const i32)>,
-        pub _contentReaders: [*const c_void; 11],
+        pub _sourceAndModificationReaders: [*const c_void; 5],
+        pub isPlaybackRegionContentAvailable: F<unsafe extern "C" fn(Ref, Ref, i32) -> Bool>,
+        pub _getPlaybackRegionContentGrade: *const c_void,
+        pub createPlaybackRegionContentReader: F<unsafe extern "C" fn(Ref, Ref, i32, *const ContentTimeRange) -> Ref>,
+        pub getContentReaderEventCount: F<unsafe extern "C" fn(Ref, Ref) -> i32>,
+        pub getContentReaderDataForEvent: F<unsafe extern "C" fn(Ref, Ref, i32) -> *const c_void>,
+        pub destroyContentReader: F<unsafe extern "C" fn(Ref, Ref)>,
         pub createRegionSequence: F<unsafe extern "C" fn(Ref, Ref, *const RegionSequenceProperties) -> Ref>,
         pub updateRegionSequenceProperties: F<unsafe extern "C" fn(Ref, Ref, *const RegionSequenceProperties)>,
         pub destroyRegionSequence: F<unsafe extern "C" fn(Ref, Ref)>,
@@ -231,10 +242,10 @@ pub fn has_field<S, T>(size: usize, field: impl Fn(*const S) -> *const T) -> boo
 mod tests {
     use super::{
         ArchivingControllerInterface, AudioAccessControllerInterface, AudioModificationProperties, AudioSourceProperties,
-        ContentAccessControllerInterface, ContentBarSignature, DocumentControllerHostInstance, DocumentControllerInterface, DocumentProperties,
-        EditorRendererInterface, EditorViewInterface, Factory, InterfaceConfiguration, ModelUpdateControllerInterface, MusicalContextProperties,
-        PlaybackControllerInterface, PlaybackRegionProperties, PlugInExtensionInstance, RegionSequenceProperties, RestoreObjectsFilter,
-        StoreObjectsFilter, ViewSelection,
+        ContentAccessControllerInterface, ContentBarSignature, ContentNote, DocumentControllerHostInstance, DocumentControllerInterface,
+        DocumentProperties, EditorRendererInterface, EditorViewInterface, Factory, InterfaceConfiguration, ModelUpdateControllerInterface,
+        MusicalContextProperties, PlaybackControllerInterface, PlaybackRegionProperties, PlugInExtensionInstance, RegionSequenceProperties,
+        RestoreObjectsFilter, StoreObjectsFilter, ViewSelection,
     };
 
     /// The sizes and offsets a C compiler gives for `ARAInterface.h` (release 2.3.0) on x86-64.
@@ -247,6 +258,8 @@ mod tests {
         assert_eq!(size_of::<AudioModificationProperties>(), 24);
         assert_eq!(size_of::<PlaybackRegionProperties>(), 76);
         assert_eq!(size_of::<ContentBarSignature>(), 16);
+        assert_eq!(size_of::<ContentNote>(), 44);
+        assert_eq!(std::mem::offset_of!(DocumentControllerInterface, isPlaybackRegionContentAvailable), 288);
         assert_eq!(size_of::<AudioAccessControllerInterface>(), 32);
         assert_eq!(size_of::<ArchivingControllerInterface>(), 56);
         assert_eq!(size_of::<ContentAccessControllerInterface>(), 80);

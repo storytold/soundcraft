@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod adm;
 mod bundle;
 mod import;
 #[cfg(any(unix, windows))]
@@ -2778,6 +2779,7 @@ pub fn session_file(path: &str) -> PathBuf {
 pub fn written_file(command: &str, path: &str) -> PathBuf {
     match command {
         "file.export_clip_groups" => crate::clip_group_file::with_extension(path),
+        "file.export_adm" if !Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) => PathBuf::from(format!("{path}.wav")),
         c if c.starts_with("session.") || c == "file.export_selected_tracks_as_session" => session_file(path),
         _ => PathBuf::from(path),
     }
@@ -2794,6 +2796,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         // Nothing is written over a folder, and in a path prompt it is on the way to a file inside.
         "file.export_session_text"
         | "file.export_midi"
+        | "file.export_adm"
         | "file.export_sibelius"
         | "file.send_to_sibelius"
         | "file.print_score"
@@ -4397,6 +4400,20 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         // name is there: an unused first file is deleted while a part kept as a clip's source
         // stays, and the recorder can't go on into a part that exists.
         let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)) || named.contains(&fold_case(n)));
+        if let Some(folder) = record_dir(s, t.id).filter(|_| record_base(s, t.id).is_some_and(|base| usable_base(&base))) {
+            let there: Vec<String> = std::fs::read_dir(&folder)
+                .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+                .unwrap_or_default();
+            let played = |p: &Path| std::iter::once(s).chain(e.kept_docs()).any(|s| s.sources.iter().any(|src| Path::new(&src.path) == p));
+            let elsewhere = |n: usize| file(n).file_name().map(|name| folder.join(name));
+            let path = (take_no..take_no + 1_000)
+                .filter_map(elsewhere)
+                .find(|p| !p.exists() && !has_take_parts(&there, p) && !taken(p) && !played(p))
+                .ok_or_else(|| EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, folder.display())))?;
+            chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
+            plan.push((t.id, inputs, path));
+            continue;
+        }
         let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p) && !taken(p)).ok_or_else(|| {
             EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
         })?;
@@ -4404,6 +4421,33 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         plan.push((t.id, inputs, path));
     }
     Ok(plan)
+}
+
+/// The folder Setup › Disk Allocation gives the takes of `track`: its own, else the one for all; none for the session's.
+fn record_base(s: &soundcraft_model::Session, track: TrackId) -> Option<PathBuf> {
+    let of = |key: &str| crate::cmd::more_util::text(&s.edit, key);
+    of(&format!("disk.track.{}", track.0)).or_else(|| of("disk.root")).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Where in it they go: `Audio Files` in a folder for each session, so that two with a track of the same name stay
+/// apart, and recovery after a crash knows the place.
+pub(crate) fn record_dir(s: &soundcraft_model::Session, track: TrackId) -> Option<PathBuf> {
+    record_base(s, track).map(|base| base.join(sanitize_name(&s.name)).join("Audio Files"))
+}
+
+fn usable_base(base: &Path) -> bool {
+    crate::file_access::check_write(base).is_ok() && base.is_dir()
+}
+
+/// The folders chosen in Setup › Disk Allocation for a record-enabled track that aren't there now (a drive that is away):
+/// those takes go beside the session.
+pub fn missing_record_folders(e: &Engine) -> Vec<PathBuf> {
+    let s = e.session();
+    let armed = s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive);
+    let mut missing: Vec<PathBuf> = armed.filter_map(|t| record_base(s, t.id)).filter(|base| !usable_base(base)).collect();
+    missing.sort();
+    missing.dedup();
+    missing
 }
 
 /// The names of the files that the open session, the one last saved and those Undo and Redo can bring

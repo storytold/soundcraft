@@ -1,4 +1,4 @@
-use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
+use super::automation::{automation_id, breakpoint_at, shown_automation};
 use super::clips::fade_control_position;
 use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, refuse_drop, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
@@ -199,7 +199,7 @@ fn hit_test<'a>(inp: &LaneInput<'a>, command: bool) -> LaneHits<'a> {
     let (track, lane, tl, s, tool, origin, at_origin) = (inp.track, inp.lane, inp.tl, inp.s, inp.tool, inp.origin, inp.at_origin);
     let auto_view = &inp.auto_view;
     let point_hit = if command || matches!(tool, Tool::Smart | Tool::Grabber | Tool::Pencil) {
-        shown_automation(track).and_then(|param| breakpoint_at(s, tl, lane, track, &param, origin).map(|at| (param, at)))
+        shown_automation(s, track).and_then(|param| breakpoint_at(s, tl, lane, track, &param, origin).map(|at| (param, at)))
     } else {
         None
     };
@@ -401,7 +401,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     let (track, lane, s) = (c.inp.track, c.inp.lane, c.inp.s);
     let (point_hit, curve_handle, hit) = (&c.hits.point_hit, c.hits.curve_handle, &c.hits.hit);
     let (mods, p, at, eff, selector_press) = (c.mods, c.p, c.at, c.eff, c.selector_press);
-    let command_view = if c.command_point { shown_automation(track) } else { None };
+    let command_view = if c.command_point { shown_automation(app.engine.session(), track) } else { None };
     let auto_view = command_view.as_ref().or(c.inp.auto_view.as_ref());
     // Command-click inserts a point like the Pencil without changing the active tool or its drags.
     let eff = if c.command_point { Tool::Pencil } else { eff };
@@ -448,14 +448,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
             }
             Tool::Pencil => {
                 if let Some(param) = auto_view {
-                    let (lo, hi, _) = param.range();
-                    let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
-                        (-60.0, 12.0)
-                    } else if matches!(param, AutoParam::Plugin { .. }) {
-                        plugin_range(track, param)
-                    } else {
-                        (lo, hi)
-                    };
+                    let (lo, hi) = super::automation::lane_range(track, param);
                     let k = ((lane.max.y - 4.0 - p.y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
                     let _ = app.run(
                         "automation.set_point",
@@ -554,7 +547,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         return;
     }
     let tool = s.edit.tool;
-    let auto_view = soundcraft_model::parse_auto_param(&track.view);
+    let auto_view = super::automation::viewed(app.engine.session(), track);
     let gain_icons_visible = auto_view.is_none();
     let gain_icon_at = |q: Pos2| {
         let c = clip_at(track, sample_at(&then, tl, q.x).max(0)).filter(|_| gain_icons_visible)?;
@@ -599,7 +592,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let gain_add = mods.command && !gain_blocked && curve_handle.is_none() && gain_line::adds_on_click(&gain_lane, p, gain);
     // Existing points and clip controls keep their normal hit priority over modifier insertion.
     let command_point = mods.command
-        && shown_automation(track).is_some()
+        && shown_automation(app.engine.session(), track).is_some()
         && hits.point_hit.is_none()
         && fade_corner.is_none()
         && curve_handle.is_none()
@@ -607,7 +600,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let selector_press = eff == Tool::Selector && fade_corner.is_none() && curve_handle.is_none() && gain_icon_at(origin).is_none();
     // A Command-click keeps the prior selection; real drags still start their normal selection gesture.
     if selector_press
-        && (!mods.command || (shown_automation(track).is_none() && !gain_add))
+        && (!mods.command || (shown_automation(app.engine.session(), track).is_none() && !gain_add))
         && resp.is_pointer_button_down_on()
         && ui.input(|i| i.pointer.primary_pressed())
     {

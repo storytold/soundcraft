@@ -31,6 +31,7 @@ struct Fake {
     rendering: BTreeSet<usize>,
     selected: Vec<usize>,
     documents: usize,
+    readers: usize,
     violations: Vec<String>,
 }
 
@@ -223,6 +224,50 @@ unsafe extern "C" fn restore(_: Ref, archive: Ref, filter: *const api::RestoreOb
     TRUE
 }
 
+unsafe extern "C" fn has_notes(_: Ref, region: Ref, kind: i32) -> i32 {
+    fake(|f| f.check(f.regions.contains_key(&(region as usize)), "asked about a region that is gone"));
+    if kind == api::CONTENT_NOTES { TRUE } else { FALSE }
+}
+
+unsafe extern "C" fn read_notes(_: Ref, region: Ref, _: i32, _: *const api::ContentTimeRange) -> Ref {
+    fake(|f| f.readers += 1);
+    region
+}
+
+unsafe extern "C" fn count_notes(_: Ref, _: Ref) -> i32 {
+    3
+}
+
+/// A note of A at one second, a drum hit, and one with no sensible time.
+unsafe extern "C" fn note_at(_: Ref, _: Ref, i: i32) -> *const c_void {
+    static NOTES: [api::ContentNote; 3] = [note(440.0, 1.0), note(0.0, 2.0), note(440.0, f64::NAN)];
+    NOTES.get(usize::try_from(i).unwrap_or(9)).map_or(std::ptr::null(), |n| (&raw const *n).cast())
+}
+
+const fn note(frequency: f32, start: f64) -> api::ContentNote {
+    api::ContentNote { frequency, pitchNumber: 69, volume: 0.5, startPosition: start, attackDuration: 0.0, noteDuration: 0.25, signalDuration: 0.5 }
+}
+
+unsafe extern "C" fn end_notes(_: Ref, _: Ref) {
+    fake(|f| f.readers -= 1);
+}
+
+#[test]
+fn the_notes_of_each_clip_are_read_and_the_readers_given_back() {
+    let mut doc = document();
+    doc.update(&track(vec![clip(1, 1, 0, 0, 48_000), clip(2, 1, 0, 96_000, 48_000)]));
+    let before = doc.content();
+    let notes = doc.notes();
+    assert_eq!(notes.len(), 2);
+    let read: Vec<_> = notes[&2].iter().map(|n| (n.start, n.length, n.pitch, n.level)).collect();
+    assert_eq!(read, [(1.0, 0.25, Some(69.0), 0.5), (2.0, 0.25, None, 0.5)]);
+    assert_eq!(fake(|f| f.readers), 0);
+    doc.update(&track(vec![clip(1, 1, 0, 4_800, 48_000)]));
+    assert_ne!(doc.content(), before, "a moved clip plays its notes elsewhere");
+    assert_eq!(doc.notes().len(), 1);
+    fake(|f| assert!(f.violations.is_empty(), "{:?}", f.violations));
+}
+
 fn controller() -> api::DocumentControllerInterface {
     // SAFETY: a table of optional functions and pointers, for all of which zero is `None` or null.
     let empty: api::DocumentControllerInterface = unsafe { std::mem::zeroed() };
@@ -242,6 +287,11 @@ fn controller() -> api::DocumentControllerInterface {
         destroyPlaybackRegion: Some(destroy_region),
         restoreObjectsFromArchive: Some(restore),
         storeObjectsToArchive: Some(store),
+        isPlaybackRegionContentAvailable: Some(has_notes),
+        createPlaybackRegionContentReader: Some(read_notes),
+        getContentReaderEventCount: Some(count_notes),
+        getContentReaderDataForEvent: Some(note_at),
+        destroyContentReader: Some(end_notes),
         ..empty
     }
 }

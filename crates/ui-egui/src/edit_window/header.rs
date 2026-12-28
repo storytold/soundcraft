@@ -796,6 +796,8 @@ pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col:
         "realtime_properties" => super::track_columns::realtime(app, ui, track, r, head_bg),
         "marker_controls" => super::track_columns::markers(app, ui, track, r, head_bg),
         "track_color" => super::track_columns::color(app, ui, track, r),
+        "pinned_tracks" => super::track_columns::pin(app, ui, track, r, head_bg),
+        "object" => super::track_columns::object(app, ui, track, r, head_bg),
         "comments" => {
             ui.painter().rect_filled(r, 0.0, head_bg);
             ui.painter().vline(r.min.x, r.y_range(), Stroke::new(1.0, Tokens::current().border));

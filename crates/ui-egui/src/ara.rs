@@ -117,6 +117,7 @@ impl SoundApp {
             }
             Some((clips, range))
         };
+        self.ara_notes = if s.edit.flag("view.clip.ara_note_overlay") { player.ara_notes().into_iter().collect() } else { Default::default() };
         for r in player.serve_ara(selected) {
             let at = |seconds: f64| ((seconds * rate).round() as i64).max(0);
             let done = match r {
@@ -130,5 +131,47 @@ impl SoundApp {
                 log::debug!("an ARA plugin's request ({r:?}) was not followed: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Services, SoundApp};
+    use soundcraft_dsp::ara::AraNote;
+
+    /// View › Clip › ARA Note Overlay: a bar for each note, higher for a higher one, where it sounds.
+    #[test]
+    fn the_notes_of_a_clip_are_drawn_over_it() {
+        let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1500.0, 950.0))
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(&ui.ctx().clone());
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(4);
+        let bars = |h: &egui_kittest::Harness<'_, SoundApp>| -> Vec<egui::Rect> {
+            let bar = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == egui::Color32::from_rgb(255, 176, 64) => Some(r.rect),
+                _ => None,
+            };
+            h.output().shapes.iter().filter_map(bar).collect()
+        };
+        assert!(bars(&h).is_empty());
+        let s = h.state().engine.session();
+        let t = s.tracks.iter().find(|t| t.kind == soundcraft_model::TrackKind::Audio && !t.clips().is_empty()).unwrap();
+        let (track, clip) = (t.id, t.clips()[0].clone());
+        let start = clip.start as f64 / s.sample_rate.as_f64();
+        let note = |at: f64, pitch: f32| AraNote { start: start + at, length: 0.5, pitch: Some(pitch), level: 1.0 };
+        let notes = std::collections::HashMap::from([(clip.id.0, vec![note(0.0, 60.0), note(0.5, 72.0)])]);
+        h.state_mut().ara_notes.insert(track, std::sync::Arc::new(notes));
+        h.run_steps(2);
+        let drawn = bars(&h);
+        assert_eq!(drawn.len(), 2, "{drawn:?}");
+        assert!(drawn[1].center().y < drawn[0].center().y && (drawn[1].min.x - drawn[0].max.x).abs() < 1.5, "{drawn:?}");
     }
 }

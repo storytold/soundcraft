@@ -93,7 +93,7 @@ fn hit(s: &Session, track: &Track, tl: Rect, lane: Rect, p: Pos2) -> Option<(eng
     if !matches!(tool, Tool::Smart | Tool::Grabber | Tool::Trim) {
         return None;
     }
-    if shown_automation(track).is_some_and(|param| breakpoint_at(s, tl, lane, track, &param, p).is_some()) {
+    if shown_automation(s, track).is_some_and(|param| breakpoint_at(s, tl, lane, track, &param, p).is_some()) {
         return None;
     }
     let at = sample_at(s, tl, p.x).max(0);

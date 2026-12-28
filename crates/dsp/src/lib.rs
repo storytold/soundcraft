@@ -555,6 +555,10 @@ pub trait PluginEditor: Send {
     }
     /// The clips selected on the track, and the selected time in seconds, for the plugin's window to show.
     fn select_ara(&mut self, _clips: &[u64], _range: Option<(f64, f64)>) {}
+    /// The notes an ARA plugin finds in its track's clips; asks it to look for them. Main thread only.
+    fn ara_notes(&mut self) -> Option<ara::AraNotes> {
+        None
+    }
     /// What the plugin's window asked of the transport since the last call.
     fn take_ara_requests(&mut self) -> Vec<ara::AraRequest> {
         Vec::new()

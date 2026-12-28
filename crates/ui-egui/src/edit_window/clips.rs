@@ -844,9 +844,51 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if !said.is_empty() {
         draw_processing(cl, r, &said.join(" · "));
     }
+    if let Some(notes) = cl.app.ara_notes.get(&cl.track.id).and_then(|n| n.get(&clip.id.0)) {
+        draw_notes(cl, r, notes);
+    }
     if cut.left {
         // The cut's one line, on top of the waveform so it runs the full height.
         painter.rect_filled(Rect::from_min_size(r.min, vec2(1.0, r.height())), 0.0, CLIP_OUTLINE);
+    }
+}
+
+const NOTE_COLOR: Color32 = Color32::from_rgb(255, 176, 64);
+
+/// The notes an ARA plugin found in the clip, higher ones higher, over its waveform. Sounds without a pitch are ticks at the
+/// bottom.
+fn draw_notes(cl: &ClipLane<'_>, r: Rect, notes: &[soundcraft_dsp::ara::AraNote]) {
+    let ClipLane { painter, s, tl, .. } = *cl;
+    let seen = painter.clip_rect().intersect(r);
+    if !seen.is_positive() {
+        return;
+    }
+    let painter = painter.with_clip_rect(seen);
+    let pitches = notes.iter().filter_map(|n| n.pitch);
+    let (low, high) = pitches.fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p), h.max(p)));
+    // At least an octave, so that one held note isn't as high as the clip.
+    let (middle, half) = ((low + high) * 0.5, ((high - low) * 0.5).max(6.0) + 1.0);
+    let body = r.shrink2(egui::vec2(0.0, (r.height() * 0.12).min(16.0)));
+    let step = body.height() / (2.0 * half);
+    let rate = s.sample_rate.as_f64();
+    let x = |seconds: f64| x_of(s, tl, (seconds * rate).round() as Samples);
+    for n in notes {
+        let (from, to) = (x(n.start), x(n.start + n.length));
+        if to < seen.min.x || from > seen.max.x {
+            continue;
+        }
+        let color = NOTE_COLOR.gamma_multiply(0.55 + 0.45 * n.level);
+        let Some(pitch) = n.pitch else {
+            painter.vline(from, body.max.y - body.height() * 0.2..=body.max.y, Stroke::new(1.5, color));
+            continue;
+        };
+        let y = body.center().y - (pitch - middle) * step;
+        let bar = Rect::from_min_max(pos2(from, y - step.clamp(2.0, 12.0) * 0.5), pos2(to.max(from + 2.0), y + step.clamp(2.0, 12.0) * 0.5));
+        painter.rect(bar, 1.5, color, Stroke::new(1.0, Color32::from_black_alpha(140)), egui::StrokeKind::Inside);
+        if bar.width() > 26.0 && step > 5.0 {
+            let name = soundcraft_midi::note_name(pitch.round().clamp(0.0, 127.0) as u8);
+            painter.text(pos2(bar.min.x + 3.0, y), Align2::LEFT_CENTER, name, regular(8.5), Color32::BLACK);
+        }
     }
 }
 

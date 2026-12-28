@@ -35,6 +35,7 @@ pub mod latency;
 mod load;
 pub mod midi;
 pub mod record;
+pub mod sync;
 
 pub use devices::AudioConfig;
 pub use load::AudioLoad;
@@ -1034,6 +1035,11 @@ impl Player {
 
     pub fn any_editor_open(&self) -> bool {
         self.side().editors.values().any(|e| e.is_open())
+    }
+
+    /// The notes each ARA plugin finds in the clips of its track. Main thread only.
+    pub fn ara_notes(&self) -> Vec<(TrackId, soundcraft_dsp::ara::AraNotes)> {
+        self.side().editors.iter_mut().filter(|(_, e)| e.is_ara()).filter_map(|((t, _), e)| Some((*t, e.ara_notes()?))).collect()
     }
 
     /// For every ARA plugin: tells its window the clips and time selected on its track, as `selected` gives them, and

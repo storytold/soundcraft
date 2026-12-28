@@ -156,6 +156,8 @@ pub struct MidiFeed {
     /// When the feed was made. Not on the web: there is no MIDI input there, and no clock in std.
     #[cfg(not(target_arch = "wasm32"))]
     epoch: Instant,
+    /// MIDI timecode, as the device threads put it together.
+    timecode: Mutex<crate::sync::TimecodeIn>,
     /// Open input ports.
     connected: AtomicUsize,
     /// Events received so far (low 32 bits: the last one), for the "is my keyboard seen" readout.
@@ -205,6 +207,7 @@ impl Default for MidiFeed {
             recorded: Ring::new(RECORDED),
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
+            timecode: Mutex::default(),
             connected: AtomicUsize::new(0),
             activity: AtomicU64::new(0),
             lost: AtomicU64::new(0),
@@ -231,6 +234,11 @@ impl MidiFeed {
     /// Names of the ports events come from, by [`LiveMidi::port`].
     pub fn ports(&self) -> &Arc<MidiPorts> {
         &self.ports
+    }
+
+    /// The MIDI timecode coming in, if any.
+    pub fn timecode(&self) -> Option<crate::sync::Incoming> {
+        self.timecode.lock().unwrap_or_else(PoisonError::into_inner).incoming(web_time::Instant::now())
     }
 
     /// How many input ports are open.
@@ -265,7 +273,7 @@ impl MidiFeed {
     }
 
     /// A message arrived from `port` (called on a MIDI system thread). Channel messages go on to
-    /// the audio thread; system messages (clock, SysEx, active sensing) are dropped.
+    /// the audio thread, timecode is kept for [`Self::timecode`]; other system messages (clock, SysEx, active sensing) are dropped.
     ///
     /// The bytes come from a device, real or virtual, and are not trusted: a message that does
     /// not start with a channel status byte or is shorter than its kind needs is dropped, data
@@ -282,6 +290,12 @@ impl MidiFeed {
     }
 
     fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
+        if let [0xF1, data, ..] = *bytes {
+            if open.is_none_or(|o| o.load(Ordering::Acquire)) {
+                self.timecode.lock().unwrap_or_else(PoisonError::into_inner).quarter_frame(port, data & 0x7F, web_time::Instant::now());
+            }
+            return;
+        }
         let Some(&status) = bytes.first().filter(|s| (0x80..0xF0).contains(*s)) else { return };
         // Program change and channel pressure have one data byte, the rest two.
         let needs = if matches!(status & 0xF0, 0xC0 | 0xD0) { 2 } else { 3 };
@@ -1039,8 +1053,8 @@ mod backend {
 
     fn connect(name: &str, port: &MidiInputPort, feed: &Arc<MidiFeed>) -> Result<(Gate, MidiInputConnection<()>), String> {
         let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
-        // Clock, SysEx and active sensing are not used; do not wake up for them.
-        input.ignore(Ignore::All);
+        // SysEx and active sensing are not used; do not wake up for them. Timecode is.
+        input.ignore(Ignore::SysexAndActiveSense);
         let index = feed.ports().assign(name);
         let feed = Arc::clone(feed);
         let gate: Gate = Arc::new(AtomicBool::new(true));

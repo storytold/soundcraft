@@ -5,7 +5,7 @@ use super::api::{FALSE, Ref, TRUE};
 use super::c_string;
 use super::host::{Archive, Factory, HostSide, HostSource, lock};
 use crate::ara::archive::{Header, Stored, StoredClip};
-use soundcraft_dsp::ara::{AraClip, AraRequest, AraSource, AraTrack};
+use soundcraft_dsp::ara::{AraClip, AraNote, AraRequest, AraSource, AraTrack};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_void};
 use std::sync::atomic::Ordering;
@@ -54,6 +54,17 @@ type Key = (u64, u64);
 
 fn key(c: &AraClip) -> Key {
     (c.id, c.source.id)
+}
+
+/// More notes than this in one clip are not shown.
+const MAX_NOTES: i32 = 100_000;
+
+/// A note as the plugin gave it, if its times are numbers.
+fn read_note(n: api::ContentNote) -> Option<AraNote> {
+    let (start, length, hz, level) = (n.startPosition, n.noteDuration, n.frequency, n.volume);
+    let sane = start.is_finite() && length.is_finite() && length > 0.0;
+    let pitch = (hz.is_finite() && hz > 0.0).then(|| 69.0 + 12.0 * (hz / 440.0).log2());
+    sane.then(|| AraNote { start, length, pitch, level: if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 } })
 }
 
 /// The name the plugin stores a clip's edits under.
@@ -343,6 +354,7 @@ impl Document {
         self.drop_unused(&mut edit);
         edit.end();
         self.enable_access();
+        self.c.host.content.fetch_add(1, Ordering::AcqRel);
         changed
     }
 
@@ -472,6 +484,37 @@ impl Document {
 
     pub fn take_requests(&self) -> Vec<AraRequest> {
         std::mem::take(&mut *lock(&self.c.host.requests))
+    }
+
+    /// Goes up when the notes of a clip may be others.
+    pub fn content(&self) -> u64 {
+        self.c.host.content.load(Ordering::Acquire)
+    }
+
+    /// The notes the plugin finds in each clip it plays, where the clip plays them. Not within an edit.
+    pub fn notes(&self) -> HashMap<u64, Vec<AraNote>> {
+        let regions: Vec<(u64, Ref)> = {
+            let o = lock(&self.c.objects);
+            self.playing.iter().filter_map(|k| o.regions.get(k).map(|r| (k.0, r.r))).collect()
+        };
+        regions.into_iter().filter_map(|(clip, r)| Some((clip, self.notes_of(r)?))).collect()
+    }
+
+    fn notes_of(&self, region: Ref) -> Option<Vec<AraNote>> {
+        let kind = api::CONTENT_NOTES;
+        if call!(self.c, isPlaybackRegionContentAvailable, region, kind)? == FALSE {
+            return None;
+        }
+        let reader = call!(self.c, createPlaybackRegionContentReader, region, kind, std::ptr::null()).filter(|r| !r.is_null())?;
+        let count = call!(self.c, getContentReaderEventCount, reader).unwrap_or(0).clamp(0, MAX_NOTES);
+        let mut notes = Vec::new();
+        for i in 0..count {
+            let Some(event) = call!(self.c, getContentReaderDataForEvent, reader, i).filter(|e| !e.is_null()) else { break };
+            // SAFETY: for this kind of content an `ARAContentNote`, valid until the next call on the reader.
+            notes.extend(read_note(unsafe { event.cast::<api::ContentNote>().read_unaligned() }));
+        }
+        call!(self.c, destroyContentReader, reader);
+        Some(notes)
     }
 
     /// How far the running analyses are, 0..1 (the slowest); `None` with none running.

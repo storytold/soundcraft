@@ -2,7 +2,7 @@
 //! shortcuts, MIDI setup) and File › Import › Session Data.
 use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
 
-use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
+use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, Group, GroupId, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
@@ -11,9 +11,6 @@ use std::path::Path;
 
 /// An Options toggle; an `unused` one as in `view_more.rs`.
 macro_rules! option {
-    (unused $id:literal, $label:literal, $flag:literal) => {
-        cmd!(noundo $id, $label, ["Options"], None, "{value?: bool} (toggles when omitted) — nothing uses this setting yet: it is only saved with the session", always, |e, p| toggle_flag(e, p, $flag).map(unused))
-    };
     ($id:literal, $label:literal, $flag:literal) => {
         cmd!(noundo $id, $label, ["Options"], None, "{value?: bool} (toggles when omitted)", always, |e, p| toggle_flag(e, p, $flag))
     };
@@ -43,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             store_value(&mut e.session_mut().edit, p, "at", "dynamic_transport.start", 0.0, 1e15);
             Ok(json!({"at": e.session().edit.value("dynamic_transport.start", 0.0)}))
         }),
-        option!(unused "options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
+        option!("options.midi_live_mode", "MIDI Live Mode", "options.midi_live_mode"),
         option!("options.low_latency_monitoring", "Low Latency Monitoring", "options.low_latency_monitoring"),
         // Off by default: arming a track does not feed its input to the outputs (#42). The flag is
         // `soundcraft_mix::MONITOR_ARMED_INPUT`.

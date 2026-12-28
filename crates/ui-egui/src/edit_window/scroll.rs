@@ -6,27 +6,30 @@ use super::{Pos2, Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, js
 /// The tracks the Edit window shows, each with its top in the content and the gutter below it,
 /// and the content's height: the layout the next frame will draw, worked out from the session
 /// rather than from the rows the last frame drew.
-fn content_rows(e: &soundcraft_engine::Engine) -> (Vec<(&Track, f32, f32)>, f32) {
+fn content_rows(e: &soundcraft_engine::Engine, view_h: f32) -> (Vec<(&Track, f32, f32)>, f32) {
     let s = e.session();
     let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
     let (above, below) = gutters(s, &shown);
+    // Pinned tracks take no part in the scrolling: a track's top is what is over it of the others.
+    let pinned = super::layout::pinned_rows(e, &shown, view_h);
     let mut y = above;
+    let mut held = 0.0;
     let rows = shown
         .into_iter()
         .zip(below)
         .map(|(t, gutter)| {
-            let top = y;
-            y += track_height(e, t) + gutter;
+            let (top, h) = (y, track_height(e, t) + gutter);
+            *if pinned.contains(&t.id) { &mut held } else { &mut y } += h;
             (t, top, gutter)
         })
         .collect();
-    (rows, y)
+    (rows, y + held)
 }
 
 /// Scroll Into View: track `id` to the top, as far as the scroll bar reaches. A track the Edit
 /// window doesn't show (hidden, or in a closed folder) leaves the view where it is.
 pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
-    let (rows, total) = content_rows(&app.engine);
+    let (rows, total) = content_rows(&app.engine, view_h);
     if let Some(top) = rows.iter().find(|(t, ..)| t.id == id).map(|(_, top, _)| *top) {
         let l = &mut app.edit_layout;
         l.content_h = total;
@@ -301,7 +304,7 @@ pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
 pub(crate) fn leave_room_for_gutters(e: &soundcraft_engine::Engine, params: &mut serde_json::Value) {
     let Some(height) = params.get("height_px").and_then(serde_json::Value::as_f64) else { return };
     let s = e.session();
-    let (rows, _) = content_rows(e);
+    let (rows, _) = content_rows(e, 0.0);
     let selected = |t: &Track| s.edit.selected_tracks.contains(&t.id);
     let (Some(first), Some(last)) = (rows.iter().position(|(t, ..)| selected(t)), rows.iter().rposition(|(t, ..)| selected(t))) else { return };
     let between = &rows[first..last];
@@ -324,14 +327,14 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
             // last frame drew under rulers a queued command may since have changed. A toggle set on
             // the document directly may list the fitted tracks in `heights`.
             let fitted = |id: TrackId| app.engine.zoom_toggle_tracks().iter().chain(z.heights.iter().map(|(t, _)| t)).any(|t| *t == id);
-            let (rows, _) = content_rows(&app.engine);
+            let (rows, _) = content_rows(&app.engine, l.timeline[3] - l.timeline[1]);
             if let Some((_, top, _)) = rows.iter().find(|(t, ..)| fitted(t.id)) {
                 l.scroll_y = *top;
             }
         }
         (None, Some(y)) => {
             // The tracks may have changed since (another session opened), so stay within them.
-            let (_, content) = content_rows(&app.engine);
+            let (_, content) = content_rows(&app.engine, l.timeline[3] - l.timeline[1]);
             let view_h = l.timeline[3] - l.timeline[1];
             (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
         }

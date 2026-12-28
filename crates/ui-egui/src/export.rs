@@ -6,7 +6,7 @@ use soundcraft_engine::{Engine, io::BOUNCE_STEMS_ID};
 use soundcraft_model::TrackId;
 
 pub(crate) fn is_detached(id: &str) -> bool {
-    matches!(id, "file.bounce_mix" | BOUNCE_STEMS_ID | "session.save_copy")
+    matches!(id, "file.bounce_mix" | "file.export_adm" | BOUNCE_STEMS_ID | "session.save_copy")
 }
 
 pub(crate) struct PendingEdit {

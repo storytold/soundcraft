@@ -14,6 +14,8 @@ mod files;
 mod input;
 mod midi;
 mod playback;
+mod sync;
+pub(crate) use sync::Sync;
 pub(crate) mod plugin_watch;
 mod plugins;
 
@@ -239,6 +241,9 @@ impl SoundApp {
             transcriber: Default::default(),
             correction: None,
             video_drops: Default::default(),
+            adm: None,
+            sync: Default::default(),
+            ara_notes: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             spectral: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -423,6 +428,7 @@ impl SoundApp {
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
+            bounce::step_adm(self, ctx);
             self.follow_relay(ctx);
             self.follow_audio_advice(ctx);
             #[cfg(not(target_arch = "wasm32"))]
@@ -455,6 +461,7 @@ impl SoundApp {
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        self.follow_sync(ctx);
         // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
         // idle or hidden window would finish the take only at the next idle tick, up to a second on.
         if let Some(left) = self.poll_take_tail() {

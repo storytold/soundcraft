@@ -3,8 +3,65 @@ use super::layout::{sample_at, x_of};
 use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
 use soundcraft_model::TrackPlugins;
 
+/// What the lane's line and breakpoints are: its view's, or the volume's trim while View › Automation › Trim Playlist is on.
+pub(super) fn viewed(s: &Session, track: &Track) -> Option<AutoParam> {
+    soundcraft_model::parse_auto_param(&track.view).map(|p| or_trim(s, p))
+}
+
+fn or_trim(s: &Session, p: AutoParam) -> AutoParam {
+    if p == AutoParam::Volume && s.edit.flag("view.automation.trim_playlist") { soundcraft_engine::cmd::trim_param() } else { p }
+}
+
+fn is_trim(p: &AutoParam) -> bool {
+    matches!(p, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim")
+}
+
+/// The lane's automation: the line that is edited over those that explain it, the volume it trims and what both come to (View ›
+/// Automation › Composite Playlist).
 pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) {
     let t = Tokens::current();
+    if is_trim(p) {
+        let volume = line_of(s, track, &AutoParam::Volume, tl, lane);
+        painter.add(Shape::line(volume, Stroke::new(1.0, t.automation_line.gamma_multiply(0.45))));
+        painter.hline(lane.x_range(), auto_y(lane, TRIM_RANGE, 0.0), Stroke::new(1.0, TRIM_COLOR.gamma_multiply(0.3)));
+    }
+    if (is_trim(p) || *p == AutoParam::Volume) && s.edit.flag("view.automation.composite_playlist") {
+        composite(painter, s, track, tl, lane);
+    }
+    draw_line(painter, s, track, p, tl, lane, if is_trim(p) { TRIM_COLOR } else { t.automation_line });
+}
+
+/// dB a trim lane shows either way.
+const TRIM_RANGE: (f32, f32) = (-24.0, 24.0);
+const TRIM_COLOR: Color32 = Color32::from_rgb(255, 214, 64);
+const COMPOSITE_COLOR: Color32 = Color32::from_rgb(110, 220, 255);
+
+/// The volume with its trim, as it is played.
+fn composite(painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
+    let trim = soundcraft_engine::cmd::trim_param();
+    let at = |p: &AutoParam, at: Samples| {
+        let set = set_value(track, p);
+        track.lane(p).filter(|l| !l.points.is_empty()).map_or(set, |l| l.value_at(at, set))
+    };
+    let both = |x: Samples| at(&AutoParam::Volume, x) + at(&trim, x);
+    let (from, to) = (sample_at(s, tl, lane.min.x), sample_at(s, tl, lane.max.x));
+    let points = [&AutoParam::Volume, &trim].into_iter().filter_map(|p| track.lane(p)).flat_map(|l| &l.points).map(|p| p.at);
+    // A step holds up to the sample before it.
+    let mut times: Vec<Samples> = points.flat_map(|x| [x - 1, x]).filter(|x| *x > from && *x < to).chain([from, to]).collect();
+    times.sort_unstable();
+    times.dedup();
+    let line = times.into_iter().map(|x| pos2(x_of(s, tl, x), auto_y(lane, lane_range(track, &AutoParam::Volume), both(x)))).collect();
+    painter.add(Shape::line(line, Stroke::new(2.5, COMPOSITE_COLOR)));
+    painter.text(
+        lane.right_top() + egui::vec2(-6.0, 9.0),
+        Align2::RIGHT_CENTER,
+        crate::localization::text("Composite"),
+        regular(10.0),
+        COMPOSITE_COLOR,
+    );
+}
+
+fn line_of(s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) -> Vec<Pos2> {
     let range = lane_range(track, p);
     let def = set_value(track, p);
     let yv = |v: f32| auto_y(lane, range, v);
@@ -24,13 +81,19 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
         }
         _ => vec![(lane.min.x, yv(def)), (lane.max.x, yv(def))],
     };
-    let line: Vec<Pos2> = pts.iter().map(|(x, y)| pos2(*x, *y)).collect();
-    painter.add(Shape::line(line, Stroke::new(1.5, t.automation_line)));
-    if let Some(l) = lanes {
+    pts.iter().map(|(x, y)| pos2(*x, *y)).collect()
+}
+
+fn draw_line(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect, color: Color32) {
+    let t = Tokens::current();
+    painter.add(Shape::line(line_of(s, track, p, tl, lane), Stroke::new(1.5, color)));
+    if let Some(l) = track.lane(p) {
+        let range = lane_range(track, p);
+        let yv = |v: f32| auto_y(lane, range, v);
         for pt in &l.points {
             let x = x_of(s, tl, pt.at);
             if x > lane.min.x - 4.0 && x < lane.max.x + 4.0 {
-                painter.circle(pos2(x, yv(pt.value)), 3.0, Color32::from_rgb(40, 40, 40), Stroke::new(1.5, t.automation_line));
+                painter.circle(pos2(x, yv(pt.value)), 3.0, Color32::from_rgb(40, 40, 40), Stroke::new(1.5, color));
             }
         }
     }
@@ -61,6 +124,8 @@ fn set_value(track: &Track, p: &AutoParam) -> f32 {
 pub(super) fn lane_range(track: &Track, p: &AutoParam) -> (f32, f32) {
     if matches!(p, AutoParam::Volume | AutoParam::SendLevel(_)) {
         (-60.0, 12.0)
+    } else if is_trim(p) {
+        TRIM_RANGE
     } else if matches!(p, AutoParam::Plugin { .. }) {
         plugin_range(track, p)
     } else {
@@ -86,9 +151,8 @@ pub(super) fn dragged_value(lane: Rect, (lo, hi): (f32, f32), start: f32, up: f3
 }
 
 /// The automation a track's lane draws: its view's, or volume on the tracks that always show it.
-pub(super) fn shown_automation(track: &Track) -> Option<AutoParam> {
-    soundcraft_model::parse_auto_param(&track.view)
-        .or_else(|| matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca).then_some(AutoParam::Volume))
+pub(super) fn shown_automation(s: &Session, track: &Track) -> Option<AutoParam> {
+    viewed(s, track).or_else(|| matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca).then(|| or_trim(s, AutoParam::Volume)))
 }
 
 /// The drawn breakpoint nearest `pos`, within grabbing distance.

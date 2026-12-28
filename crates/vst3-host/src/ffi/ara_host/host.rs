@@ -6,7 +6,7 @@ use super::read_string;
 use soundcraft_dsp::ara::{AraAudio, AraMeter, AraRequest, AraTempo};
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Most samples per channel handed over in one inner step, so a plugin that asks for a whole recording at once doesn't
@@ -226,11 +226,19 @@ pub(super) struct HostSide {
     pub requests: Mutex<Vec<AraRequest>>,
     /// The plugin's edits changed since the state was last stored.
     pub changed: AtomicBool,
+    /// Goes up when what a clip holds may have changed.
+    pub content: AtomicU64,
 }
 
 impl HostSide {
     pub fn new() -> Arc<HostSide> {
-        Arc::new(HostSide { tempo: Mutex::default(), sources: Mutex::default(), requests: Mutex::default(), changed: AtomicBool::new(false) })
+        Arc::new(HostSide {
+            tempo: Mutex::default(),
+            sources: Mutex::default(),
+            requests: Mutex::default(),
+            changed: AtomicBool::new(false),
+            content: AtomicU64::new(0),
+        })
     }
 
     /// The callbacks' tables, with this as every controller's host reference.
@@ -480,22 +488,32 @@ static UPDATES: api::ModelUpdateControllerInterface = api::ModelUpdateController
     notifyDocumentDataChanged: Some(document_changed),
 };
 
-unsafe extern "C" fn analysis_progress(_: Ref, source: Ref, state: i32, value: f32) {
+unsafe extern "C" fn analysis_progress(r: Ref, source: Ref, state: i32, value: f32) {
     // SAFETY: the host reference of a source we made.
     let Some(source) = (unsafe { source.cast::<HostSource>().as_ref() }) else { return };
+    // SAFETY: our host reference.
+    if let Some(s) = unsafe { side(r) }.filter(|_| state == api::ANALYSIS_COMPLETED) {
+        s.content.fetch_add(1, Ordering::AcqRel);
+    }
     *lock(&source.analysis) = (state != api::ANALYSIS_COMPLETED).then(|| if state == api::ANALYSIS_STARTED { 0.0 } else { value.clamp(0.0, 1.0) });
 }
 
 unsafe extern "C" fn content_changed(r: Ref, _: Ref, _: *const api::ContentTimeRange, _: i32) {
     // SAFETY: our host reference.
     if let Some(s) = unsafe { side(r) } {
+        s.content.fetch_add(1, Ordering::AcqRel);
         s.changed.store(true, Ordering::Release);
     }
 }
 
 /// A region also changes when we move it: what the plugin must store changed only if its modification did, which it
 /// says separately.
-unsafe extern "C" fn region_changed(_: Ref, _: Ref, _: *const api::ContentTimeRange, _: i32) {}
+unsafe extern "C" fn region_changed(r: Ref, _: Ref, _: *const api::ContentTimeRange, _: i32) {
+    // SAFETY: our host reference.
+    if let Some(s) = unsafe { side(r) } {
+        s.content.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 unsafe extern "C" fn document_changed(r: Ref) {
     // SAFETY: our host reference.

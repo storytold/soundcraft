@@ -135,6 +135,51 @@ pub(super) fn markers(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, b
     }
 }
 
+/// Pinned Tracks: whether the track stays at the top while the others scroll.
+pub(super) fn pin(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, bg: Color32) {
+    let mut ui = column(ui, r, "pinned_tracks", bg);
+    let key = Rect::from_min_size(r.min + vec2(7.0, 4.0), vec2(20.0, 18.0));
+    let resp = toggle(&mut ui, key, track.pinned, format!("{}, {}", text("Pin at the top"), track.name));
+    let ink = if track.pinned { Color32::BLACK } else { Tokens::current().text };
+    crate::icons::draw(ui.painter(), Rect::from_center_size(key.center(), vec2(12.0, 12.0)), "pin", ink);
+    if resp.on_hover_text(text("Pin at the top")).clicked() {
+        let _ = app.run("track.pin", json!({"tracks": [track.id.0], "value": !track.pinned}));
+    }
+}
+
+/// Object: whether the track is a part of the bed, or an object with a place of its own in the ADM file.
+pub(super) fn object(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, bg: Color32) {
+    let mut ui = column(ui, r, "object", bg);
+    if can_be_object(track) && r.height() >= 20.0 {
+        object_key(app, &mut ui, track, Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(r.width() - 7.0, 18.0)));
+    }
+}
+
+/// Whether `track` has a sound of its own to be an object.
+pub(crate) fn can_be_object(track: &Track) -> bool {
+    track.kind.is_audio_path() && track.kind != TrackKind::Master
+}
+
+/// The Bed/Object button of `track`.
+pub(crate) fn object_key(app: &mut SoundApp, ui: &mut Ui, track: &Track, key: Rect) {
+    let on = app.engine.session().edit.flag(&format!("object.{}", track.id.0));
+    let resp = toggle(ui, key, on, format!("{}, {}", text("Object"), track.name));
+    let ink = if on { Color32::BLACK } else { Tokens::current().text };
+    ui.painter().text(key.center(), egui::Align2::CENTER_CENTER, text(if on { "Object" } else { "Bed" }), regular(10.0), ink);
+    if resp.on_hover_text(text("Object: kept apart in the ADM file, with its position. Bed: mixed with the others")).clicked() {
+        let _ = app.run("track.object", json!({"tracks": [track.id.0], "object": !on}));
+    }
+}
+
+fn toggle(ui: &mut Ui, r: Rect, on: bool, name: String) -> egui::Response {
+    let t = Tokens::current();
+    let resp = ui.interact(r, ui.scope_id().with(("toggle", &name)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &name));
+    ui.painter().rect_filled(r, 3.0, if on { t.accent } else { t.button });
+    show_focus(ui.painter(), r, &resp);
+    resp
+}
+
 /// Track Color: the color, large; a click opens the wheel.
 pub(super) fn color(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let ui = column(ui, r, "track_color", Tokens::current().panel_bg2);

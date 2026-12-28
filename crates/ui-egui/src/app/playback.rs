@@ -505,6 +505,12 @@ impl SoundApp {
         // Takes recorded into a Media Folder don't need a folder for a session never saved, so
         // without an autosave folder no temporary one is made for them.
         let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };
+        if media_folder.is_none()
+            && let Some(folder) = soundcraft_engine::io::missing_record_folders(&self.engine).first()
+        {
+            let folder = folder.display();
+            self.ui.say(crate::localized_format!("{folder} isn't there: recording goes into the session's folder", folder = folder));
+        }
         let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
         // it does not have would record another one, wrapped into its range, and the take could not be
@@ -1235,7 +1241,7 @@ impl SoundApp {
     /// which the document keeps until the ride gets there. The curve before that point stays, for playback to read from
     /// the moment it comes round a loop.
     pub(crate) fn session_to_play(&mut self) -> std::sync::Arc<soundcraft_model::Session> {
-        let mut session = self.engine.session_arc();
+        let mut session = live_midi(self.engine.session_arc());
         // Nothing is written yet since the start or a jump.
         if self.last_write_at == i64::MIN {
             return session;
@@ -1719,7 +1725,7 @@ impl SoundApp {
     /// record start to this moment), and the transport plays on from `at` in a line, without the end or the
     /// loop the pass would have kept. Returns `Some` when it ended a pass: whether the transport
     /// was going round a loop.
-    fn locate(&mut self, at: Samples) -> Option<bool> {
+    pub(super) fn locate(&mut self, at: Samples) -> Option<bool> {
         // As for Play from a place: a punch in its tail is finished before the jump.
         if self.is_playing() {
             self.settle_take_tail();
@@ -2222,6 +2228,23 @@ impl SoundApp {
     }
 }
 
+/// With Options › MIDI Live Mode on, the selected MIDI and instrument tracks play what comes in without being armed: the
+/// player gets them as if their input was monitored. The document stays as it is.
+fn live_midi(mut session: std::sync::Arc<soundcraft_model::Session>) -> std::sync::Arc<soundcraft_model::Session> {
+    let live: Vec<TrackId> = session.tracks.iter().filter(|t| plays_live(&session, t) && !t.mixer.input_monitor).map(|t| t.id).collect();
+    for id in live {
+        if let Some(track) = std::sync::Arc::make_mut(&mut session).track_mut(id) {
+            track.mixer.input_monitor = true;
+        }
+    }
+    session
+}
+
+/// Whether `t` plays the live MIDI input because it is selected ([`live_midi`]).
+pub(crate) fn plays_live(s: &soundcraft_model::Session, t: &soundcraft_model::Track) -> bool {
+    t.kind.is_midi() && !t.inactive && s.edit.flag("options.midi_live_mode") && s.edit.selected_tracks.contains(&t.id)
+}
+
 /// How long the input's callbacks are taken to be before it has run one: 10 ms, WASAPI's shared
 /// mode period.
 const DEFAULT_INPUT_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
@@ -2280,6 +2303,26 @@ fn send_lane(slot: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Options › MIDI Live Mode: the selected instrument track plays what comes in, in the player's copy alone.
+    #[test]
+    fn midi_live_mode_lets_the_selected_midi_tracks_play_unarmed() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        for (name, kind) in [("Keys", "instrument"), ("Pad", "instrument"), ("Vox", "audio")] {
+            app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+        }
+        let ids: Vec<TrackId> = app.engine.session().tracks.iter().take(3).map(|t| t.id).collect();
+        app.engine.session_mut().edit.selected_tracks = [ids[0], ids[2]].into_iter().collect();
+        let live = |app: &mut SoundApp| app.session_to_play().tracks.iter().take(3).map(|t| t.mixer.input_monitor).collect::<Vec<_>>();
+        assert_eq!(live(&mut app), [false; 3]);
+        let before = app.engine.revision;
+        app.run("options.midi_live_mode", json!({"value": true})).unwrap();
+        assert_ne!(app.engine.revision, before, "the player is given the session again");
+        assert_eq!(live(&mut app), [true, false, false], "the selected instrument, not the audio track");
+        assert!(app.engine.session().tracks.iter().all(|t| !t.mixer.input_monitor), "the session is not changed");
+        app.engine.session_mut().edit.selected_tracks = [ids[1]].into_iter().collect();
+        assert_eq!(live(&mut app), [false, true, false]);
+    }
 
     /// Two rounds of a one-second loop, and Stop as the third one starts: both rounds stay whole.
     #[test]

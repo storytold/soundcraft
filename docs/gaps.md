@@ -26,7 +26,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-09 | English-first UI with pt-BR and zh-Hans catalogs (neither native-reviewed); all fixed UI strings covered, CJK fallback ships, no other Pro Tools languages and no RTL/complex-script shaping | Localization | [localization-parity.md](localization-parity.md) | 55–90 |
 | G-10 | No control surfaces (HUI/MCU, EUCON) | Hardware | [hardware-parity.md](hardware-parity.md) | 40–70 |
 | G-11 | No external sync (MTC, LTC, MIDI clock, video reference) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
-| G-12 | Immersive delivery: no Dolby Atmos/ADM BWF, MPEG-H, binaural | Features | [file-format-parity.md](file-format-parity.md) | 50–80 |
+| G-12 | Immersive delivery: ADM BWF export only; no Dolby Atmos, MPEG-H, binaural | Features | [file-format-parity.md](file-format-parity.md) | 50–80 |
 | G-13 | ARA beyond VST3, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
 | G-14 | Windows/Linux/Web exercised only lightly at runtime; tests on Windows and macOS run only for some PRs | Platforms / Stability | this file | 20–40 |
 | G-15 | Elastic Audio depth: one algorithm, no Elastic Pitch | Features | [target-app-parity.md](target-app-parity.md) | 30–45 |
@@ -295,9 +295,9 @@ no video reference or word clock awareness, no Satellite-style linking. ≈ 15�
 
 ### G-12. Immersive delivery
 
-No Dolby Atmos renderer integration, ADM BWF import/export, re-renders, binaural monitoring,
+ADM BWF export is in ([view-entries.md](view-entries.md#objects)). No Dolby Atmos renderer integration, ADM BWF import, re-renders, binaural monitoring,
 MPEG-H (new in Pro Tools 2026.4), surround/object automation. ≈ 50–80 h; Dolby's renderer and
-SDKs are licensed, so we'd write our own ADM and object renderer.
+SDKs are licensed, so we'd write our own object renderer.
 
 ### G-13. Plugin ecosystem depth
 

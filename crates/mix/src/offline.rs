@@ -80,6 +80,16 @@ pub struct RangeRender {
     done: usize,
     total: usize,
     latency: usize,
+    layers: Vec<Layer>,
+}
+
+/// A bus rendered beside the mix ([`RangeRender::with_layers`]).
+struct Layer {
+    bus: BusId,
+    block: Vec<Vec<f32>>,
+    /// Rendered and not taken yet, in line with the timeline from its start on.
+    ready: Vec<Vec<f32>>,
+    latency: usize,
 }
 
 impl RangeRender {
@@ -111,7 +121,43 @@ impl RangeRender {
         eng.set_offline(true);
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
-        RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
+        RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0, layers: Vec::new() }
+    }
+
+    /// Renders these busses as well, in the same pass: [`Self::layer`] has their audio. The blocks of the mix may then go on
+    /// past the range's end, for a bus that is later than the mix.
+    #[must_use]
+    pub fn with_layers(mut self, s: &Session, busses: &[BusId]) -> Self {
+        let empty = |n: usize| vec![Vec::new(); n];
+        self.layers = busses
+            .iter()
+            .map(|b| (*b, source_channels(s, Some(*b))))
+            .map(|(bus, n)| Layer { bus, block: vec![vec![0.0; self.eng.max_block()]; n], ready: empty(n), latency: 0 })
+            .collect();
+        self
+    }
+
+    /// The audio of layer `i` that is not taken yet: take from the front what is written.
+    pub fn layer(&mut self, i: usize) -> Option<&mut Vec<Vec<f32>>> {
+        self.layers.get_mut(i).map(|l| &mut l.ready)
+    }
+
+    /// Keeps the block just rendered, `n` samples of it, of every layer.
+    fn keep_layers(&mut self, n: usize) {
+        for l in &mut self.layers {
+            self.eng.copy_bus(l.bus, n, &mut l.block);
+            if self.done == 0 {
+                l.latency = self.eng.bus_latency(l.bus);
+            }
+            let skip = l.latency.saturating_sub(self.done).min(n);
+            for (ready, block) in l.ready.iter_mut().zip(&l.block) {
+                ready.extend_from_slice(block.get(skip..n).unwrap_or_default());
+            }
+        }
+        if self.done == 0 {
+            let latest = self.layers.iter().map(|l| l.latency).max().unwrap_or(0);
+            self.total = self.total.saturating_add(latest.saturating_sub(self.latency));
+        }
     }
 
     /// Renders a stem: the tracks the solo mutes put nothing into the busses, not even by a pre-fader send, which would
@@ -198,6 +244,7 @@ impl RangeRender {
             };
             self.total = self.total.saturating_add(self.latency);
         }
+        self.keep_layers(n);
         let skip = self.latency.saturating_sub(self.done).min(n);
         self.done += n;
         if skip > 0 && skip < n {

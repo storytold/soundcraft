@@ -12,7 +12,7 @@ use crate::ffi::ara_host::{Bound, Document, Role, collect_documents, lanes};
 use crate::plugin::Vst3Plugin;
 use crate::registry;
 use archive::{is_ara_state, view_state};
-use soundcraft_dsp::ara::{AraRenderer, AraRequest, AraTrack};
+use soundcraft_dsp::ara::{AraNotes, AraRenderer, AraRequest, AraTrack};
 use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, PluginStateReader, Transport};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -45,6 +45,8 @@ struct Shared {
     /// The track as last told, and which clips the last renderers were made to play together.
     track: Option<AraTrack>,
     layout: Vec<Vec<u64>>,
+    /// The notes of the clips, and which state of the document ([`Document::content`]) they are of.
+    notes: Option<(u64, AraNotes)>,
 }
 
 struct View {
@@ -112,6 +114,7 @@ pub fn create(id: &str, track: &AraTrack, state: Option<&[u8]>, setup: Setup) ->
         selection: (Vec::new(), None),
         track: Some(track.clone()),
         layout: Vec::new(),
+        notes: None,
     };
     if setup.offline {
         shared.wait_for_analysis();
@@ -435,6 +438,19 @@ impl PluginEditor for AraEditor {
             s.selection = new;
             s.tell_selection();
         }
+    }
+
+    fn ara_notes(&mut self) -> Option<AraNotes> {
+        let mut s = lock(&self.link);
+        if s.notes.is_none() {
+            s.doc.analyse();
+        }
+        s.doc.idle();
+        let now = s.doc.content();
+        if s.notes.as_ref().is_none_or(|(of, _)| *of != now) {
+            s.notes = Some((now, Arc::new(s.doc.notes())));
+        }
+        s.notes.as_ref().map(|(_, notes)| Arc::clone(notes))
     }
 
     fn take_ara_requests(&mut self) -> Vec<AraRequest> {

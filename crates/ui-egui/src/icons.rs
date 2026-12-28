@@ -14,6 +14,11 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
         "play" => {
             painter.add(Shape::convex_polygon(vec![p(r, 0.28, 0.18), p(r, 0.82, 0.5), p(r, 0.28, 0.82)], c, Stroke::NONE));
         }
+        "pin" => {
+            painter.rect_filled(Rect::from_min_max(p(r, 0.3, 0.05), p(r, 0.7, 0.45)), 1.0, c);
+            painter.rect_filled(Rect::from_min_max(p(r, 0.15, 0.45), p(r, 0.85, 0.6)), 0.5, c);
+            painter.line_segment([p(r, 0.5, 0.6), p(r, 0.5, 1.0)], Stroke::new(1.5, c));
+        }
         // Three faders of a console, their caps at different heights.
         "mixer" => {
             for (x, cap) in [(0.18, 0.62), (0.5, 0.3), (0.82, 0.5)] {

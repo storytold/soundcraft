@@ -383,7 +383,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     // Marker lines go over the lane, a folder's preview included, and under the clips.
     app.edit_layout.marker_lines.draw(&painter, lane);
-    let auto_view = soundcraft_model::parse_auto_param(&track.view);
+    let auto_view = super::automation::viewed(&s, track);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
     let preview = trim_lane_preview(app, &s, track);
@@ -452,8 +452,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     if let Some(p) = &auto_view {
         draw_automation(&painter, &s, track, p, tl, lane);
     }
-    if track.kind == TrackKind::Master || track.kind == TrackKind::Aux || track.kind == TrackKind::Vca {
-        let p = auto_view.clone().unwrap_or(AutoParam::Volume);
+    if matches!(track.kind, TrackKind::Master | TrackKind::Aux | TrackKind::Vca)
+        && let Some(p) = super::automation::shown_automation(&s, track)
+    {
         draw_automation(&painter, &s, track, &p, tl, lane);
     }
     // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
@@ -671,6 +672,9 @@ pub(super) fn view_label(track: &Track, v: &str) -> String {
 /// What a lane automates. A plugin's knob goes by the name its window gives it (a hosted plugin's id for it is only a
 /// number), the name first as the selector cuts off a long one; its id stands in when the plugin isn't there to ask.
 pub(super) fn param_label(track: &Track, p: &AutoParam) -> String {
+    if *p == soundcraft_engine::cmd::trim_param() {
+        return crate::localization::text("Volume trim").to_owned();
+    }
     if let AutoParam::Plugin { slot, param } = p
         && let Some(info) = track.plugin_at(*slot).and_then(|ins| crate::mix_window::plugin_info(&ins.plugin))
         && let Some(knob) = info.param(param)

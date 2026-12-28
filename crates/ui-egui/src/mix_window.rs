@@ -828,6 +828,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y = io_section(app, ui, &cx, y);
     y = group_selector(app, ui, &cx, y);
     y = console::section(app, ui, &cx, y);
+    y = object_section(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
     let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
@@ -840,6 +841,18 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
     let comments = comments_section(app, ui, &cx);
     StripLayout { column, needed, comments }
+}
+
+/// Whether the track is in the bed or an object of the ADM file (View › Mix Window Views › Object).
+fn object_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f32 {
+    if !cx.shows("object") {
+        return y;
+    }
+    if crate::edit_window::can_be_object(cx.track) {
+        let key = Rect::from_min_size(pos2(cx.x0 + 1.0, y + 1.0), vec2(cx.inner_w - 2.0, 18.0));
+        crate::edit_window::object_key(app, ui, cx.track, key);
+    }
+    y + 24.0
 }
 
 /// Input gain stage ahead of the inserts (the track's trim). Only audio tracks have an input to trim:

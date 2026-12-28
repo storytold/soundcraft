@@ -81,6 +81,21 @@ pub struct AraTrack {
     pub meters: Vec<AraMeter>,
 }
 
+/// A note an ARA plugin found in a clip, as it plays it now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AraNote {
+    /// Seconds on the timeline.
+    pub start: f64,
+    pub length: f64,
+    /// As a MIDI note number, with the cents after the point; none for a sound without a pitch.
+    pub pitch: Option<f32>,
+    /// 0 (weak) to 1 (strong).
+    pub level: f32,
+}
+
+/// The notes of a track's clips, by the clip's id.
+pub type AraNotes = Arc<std::collections::HashMap<u64, Vec<AraNote>>>;
+
 /// What an ARA plugin's window asks of the transport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AraRequest {

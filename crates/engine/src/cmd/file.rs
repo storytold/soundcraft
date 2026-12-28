@@ -179,6 +179,9 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::io::report_failed_plugins(&mut reply, &stems.failed_plugins);
             Ok(reply)
         }),
+        cmd!(noundo "file.export_adm", "ADM Broadcast Wave...", ["File", "Export"], None, "{path, start?, end?, replace?: false} — the mix as a bed with the Object tracks beside it, each with its position (24-bit WAV with ADM metadata; BW64 past 4 GB) → bed_channels, objects, in_bed: Object tracks wider than stereo, which are in the bed", always, |e, p| {
+            Ok(json!(adm_job(e, p)?.run()?))
+        }),
         cmd!(noundo "file.export_midi", "MIDI...", ["File", "Export"], None, "{path, tracks?, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("file.export_midi", "`path` required"))?.to_string();
             refuse_replacing(e, "file.export_midi", std::path::Path::new(&path), p)?;
@@ -943,6 +946,14 @@ fn bounce_bit_depth(name: &str, p: &Value) -> Result<craft_audio::BitDepth> {
 }
 
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.
+/// The export `file.export_adm` does for `p`, to be run a step at a time.
+pub fn adm_job(e: &Engine, p: &Value) -> Result<crate::io::adm::AdmExport> {
+    let id = "file.export_adm";
+    let path = str_param(p, "path").ok_or_else(|| bad(id, "`path` required"))?;
+    let path = std::path::absolute(crate::io::written_file(id, path)).map_err(|err| EngineError::Io(err.to_string()))?;
+    crate::io::adm::AdmExport::new(e, &path, bounce_range(e, id, p)?, bool_or(p, "replace", false))
+}
+
 pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let path = str_param(p, "path").ok_or_else(|| bad("file.bounce_mix", "`path` required"))?.to_string();
     let r = bounce_range(e, "file.bounce_mix", p)?;

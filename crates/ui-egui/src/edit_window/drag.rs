@@ -1,10 +1,8 @@
-use super::automation::{automation_id, dragged_value, lane_range, plugin_range};
+use super::automation::{automation_id, dragged_value, lane_range};
 use super::gain_line::SLIDE;
 use super::input::{drawn, drawn_by, new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
-use super::{
-    Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
-};
+use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -157,7 +155,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         // stands only if copying or not lands the clips where the ghost was drawn. A release with
         // no pointer position keeps the last one, and still reads Alt.
         if let Some(Gesture::MoveClips(drag)) = &mut app.gesture {
-            let to_track = p.and_then(|p| track_under(&app.edit_layout.rows, tl, p));
+            let to_track = p.and_then(|p| track_under(&app.edit_layout.seen_rows(), tl, p));
             steer_released_clips(drag, ctx, &s, app.engine.revision, to_track, tl, p);
         } else if let Some(p) = released {
             // Every other drag ends where the button was let go too, in the same undo step.
@@ -206,7 +204,7 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
     }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
     let rows = &app.edit_layout.rows;
-    let to_track = track_under(rows, tl, p);
+    let to_track = track_under(&app.edit_layout.seen_rows(), tl, p);
     let mut invalid_fade = false;
     match &mut app.gesture {
         Some(Gesture::Select { track, tracks, kept, .. }) => {
@@ -292,18 +290,11 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
         }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(t) = s.track(*track)
-                && let Some(param) = soundcraft_model::parse_auto_param(&t.view)
+                && let Some(param) = super::automation::viewed(&s, t)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
                 let lane = lane_rect(&s, t, rect(*row), tl);
-                let (lo, hi, _) = param.range();
-                let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
-                    (-60.0, 12.0)
-                } else if matches!(param, AutoParam::Plugin { .. }) {
-                    plugin_range(t, &param)
-                } else {
-                    (lo, hi)
-                };
+                let (lo, hi) = lane_range(t, &param);
                 let k = ((lane.max.y - 4.0 - p.y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
                 if points.last().is_none_or(|(a, _)| (at - a).abs() as f64 > s.edit.zoom.samples_per_px * 3.0) {
                     points.push((at, lo + (hi - lo) * k));
@@ -387,7 +378,7 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::TrimEnd { clip, to, .. }) => trim_clip(app, clip, to, false),
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
         Some(Gesture::Pencil { track, points }) => {
-            if let Some(param) = s.track(track).and_then(|t| soundcraft_model::parse_auto_param(&t.view)) {
+            if let Some(param) = s.track(track).and_then(|t| super::automation::viewed(s, t)) {
                 write_stroke(app, track, &automation_id(&param), &points);
             }
         }
