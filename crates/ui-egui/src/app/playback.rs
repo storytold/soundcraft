@@ -780,7 +780,8 @@ impl SoundApp {
 
     /// After an Undo or a Redo: a group member whose ride went with it is let go, also with the lead still held, and plays
     /// its curve again. Its fader or send is back at a level that has nothing to do with the ride, so it must not be
-    /// written. The next move takes the member on from its curve. One whose ride is still there goes on.
+    /// written. The next move takes the member on from its curve. One whose ride is still there goes on, also when the
+    /// fader is held over a loop end and nothing is written for it now; so does one whose send is out, as its curve is.
     pub(crate) fn end_undone_rides(&mut self) {
         self.forget_replaced_sends();
         let (lead, held) = match &self.gesture {
@@ -802,10 +803,15 @@ impl SoundApp {
         }
         for key in lanes {
             let Some(param) = soundcraft_model::AutoParam::parse(&key.1) else { continue };
-            // The member's send isn't back yet: another is in its slot, or none, and what the ride wrote went with it.
+            // Its send is out, and its curve with it: the lane says nothing about the ride then, and a later Undo can bring
+            // both back for the pass to go on with.
+            if self.level_now(key.0, &key.1).is_none() {
+                continue;
+            }
+            // The member's send isn't back yet: another is in its slot, and what the ride wrote went with it.
             if let Some(slot) = send.filter(|_| key.1 == held)
                 && let Some(listed) = self.carried.get(&key.0)
-                && (*listed != self.engine.send_generation(key.0, slot) || self.level_now(key.0, &key.1).is_none())
+                && *listed != self.engine.send_generation(key.0, slot)
             {
                 continue;
             }
@@ -814,7 +820,13 @@ impl SoundApp {
             let now = self.engine.session().track(key.0).and_then(|t| t.lane(&param)).map_or(&[][..], |l| &l.points);
             // In a later round of a loop, `before` has the earlier rounds in it, and one Undo can take them all back.
             let untouched = pass.first.get(&key).is_some_and(|lane| lane.points == now);
-            if !untouched && before.is_some_and(|lane| lane.points != now) {
+            // With nothing being written for the lane (the fader was held over a loop end), the pre-pass curve tells whether
+            // an earlier round's ride is still in the song. A lane carried by a move but not written yet has no such curve.
+            let ridden = match before {
+                Some(lane) => lane.points != now,
+                None => pass.first.get(&key).is_some_and(|lane| lane.points != now),
+            };
+            if !untouched && ridden {
                 // Let go by itself (the held send was removed), and the Undo took its glide back out along with that:
                 // it is held again and goes on as if it had never been let go.
                 let glide = pass.returning.iter().position(|r| r.0 == key);

@@ -5167,6 +5167,92 @@ fn undo_of_a_held_group_ride_through_a_loop_end_lets_the_member_go() {
     }
 }
 
+/// An Undo of something newer while the fader is held over a loop end leaves the member's ride from the earlier round
+/// in the song, and with it the member's place in the pass: letting go and grabbing again, an Undo of the whole ride
+/// gives the member back to its curve and writes nothing for it afterwards.
+#[test]
+fn undo_of_something_newer_over_a_loop_end_keeps_the_member_in_the_ride() {
+    let volume = soundcraft_model::AutoParam::Volume;
+    for mode in ["touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("automation.clear", json!({"track": "Snare", "param": "volume"})).unwrap();
+        app.run("mix.volume", json!({"tracks": ["Snare"], "db": 3.0})).unwrap();
+        app.run("automation.set_point", json!({"track": "Snare", "at": 0, "value": -20.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": ["Snare"], "mode": mode})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["volume"]})).unwrap();
+        let curve = |app: &SoundApp| app.engine.session().track(snare).unwrap().lane(&volume).unwrap().clone();
+        let before = curve(&app);
+        let edit = &mut app.engine.session_mut().edit;
+        edit.loop_playback = true;
+        edit.selection = soundcraft_time::Range::new(sec, 3 * sec);
+        app.play_from_selection();
+        play_frames(&mut app, 20);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, kick, -10.0, -15.0);
+        play_frames(&mut app, 30);
+        assert!(app.engine.transport.position < 2 * sec, "the loop is in its next round");
+        // Still held over the loop end: something newer is undone.
+        app.run("mix.mute", json!({"tracks": ["Bass"]})).unwrap();
+        play_frames(&mut app, 2);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_ne!(curve(&app), before, "{mode}: the earlier round's ride is still in the song");
+        let key = (snare, "volume".to_string());
+        assert!(app.write_pass.first.contains_key(&key), "{mode}: the member keeps the curve from before the pass");
+        assert!(app.write_pass.carried.contains(&key) && app.carried.contains_key(&snare), "{mode}: and its place in the ride");
+        let_go(&mut app);
+        play_frames(&mut app, 2);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, kick, -15.0, -18.0);
+        play_frames(&mut app, 5);
+        // Undone while it is held, as far back as the start of the pass.
+        for _ in 0..3 {
+            if curve(&app) != before {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+        }
+        assert_eq!(curve(&app), before, "{mode}: the whole ride is undone");
+        play_frames(&mut app, 10);
+        assert_eq!(curve(&app), before, "{mode}: nothing is written after Undo");
+    }
+}
+
+/// A linked send without a curve, ridden and let go of, then removed and brought back by Undo: its lane keeps what the
+/// ride wrote until Stop, which steps it back to the level it had.
+#[test]
+fn a_removed_linked_send_without_a_curve_steps_back_at_stop_after_undo() {
+    let lane = soundcraft_model::AutoParam::SendLevel(5);
+    for mode in ["latch", "touch"] {
+        let (mut app, kick, sec) = kick_ride("read");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": -20.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": mode})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 20);
+        app.pointer_down = true;
+        crate::mix_window::move_send_fader(&mut app, kick, 5, -8.0);
+        play_frames(&mut app, 10);
+        let_go(&mut app);
+        play_frames(&mut app, 2);
+        let kept = app.engine.send_generation(snare, 5);
+        app.run("mix.send_remove", json!({"track": snare.0, "slot": 5})).unwrap();
+        play_frames(&mut app, 5);
+        let there = |app: &SoundApp| app.engine.session().track(snare).unwrap().mixer.sends[5].is_some();
+        while !there(&app) || app.engine.send_generation(snare, 5) != kept {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        play_frames(&mut app, 5);
+        let stop = stop_pass(&mut app);
+        let after = app.engine.session().track(snare).unwrap().lane(&lane).map_or(-20.0, |l| l.value_at(stop + sec, -20.0));
+        assert!((after - -20.0).abs() < 0.5, "{mode}: after Stop the send plays {after}, not -20");
+    }
+}
+
 /// A send of a linked ride that is removed or replaced while the held one is still down, and brought back by Undo: the
 /// linked send goes on with the ride without a new move, and returns to its curve after it, in Touch as in Latch. With
 /// another send in the held one's place, the next move takes the linked send on from its curve.
