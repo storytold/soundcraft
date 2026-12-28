@@ -487,7 +487,7 @@
 	Decay	ディケイ
 	Decrease Track Height	トラックの高さを小さく
 	Default	既定
-	Default ({default})	デフォルト（{default}）
+	Default ({default})	既定（{default}）
 	Default Automatic Naming to English	自動命名の既定を英語にする
 	Default Clip Color Coding	既定のクリップ色分け
 	Default Crossfade	既定のクロスフェード
@@ -1117,7 +1117,7 @@
 	New clips are named {}, {} and so on.	新しいクリップの名前は {}、{}、… となります。
 	New...	新規...
 	Next	次
-	No Audio Units found	Audio Units が見つかりません
+	No Audio Units found	Audio Unit が見つかりません
 	No CLAP plugins found	CLAP プラグインが見つかりません
 	No Change	変更なし
 	No Files	ファイルなし
@@ -1466,8 +1466,8 @@
 	SESSION NAME:	セッション名:
 	SHUFFLE	シャッフル
 	SIP (Solo In Place)	SIP (ソロインプレース)
-	SLIP	自由移動
-	SPOT	位置指定
+	SLIP	スリップ
+	SPOT	スポット
 	Sample Peak	サンプルピーク
 	Sample Rate	サンプルレート
 	Sample Rate Conversion Quality	サンプルレート変換の品質
