@@ -122,9 +122,10 @@ fn a_settled_timeline_clip_describes_mute_and_both_lock_states() {
         assert_eq!(items.len(), 1, "the localized Kick clip label is unique");
         let item = items.into_iter().next().unwrap();
         let node = item.accesskit_node();
-        let expected = format!("{translated_mute}, Edit locked, Time locked");
+        let expected = format!("{}, {}, {}", language.text("Mute"), language.text("Edit locked"), language.text("Time locked"));
         assert_eq!(node.description().as_deref(), Some(expected.as_str()));
         assert_eq!(node.id(), original);
+        assert_eq!(language.text("Mute"), translated_mute);
         assert_ne!(translated_mute, "Mute");
         assert!(node.is_read_only());
         assert!(!node.is_focused() && !node.data().supports_action(Action::Focus));
