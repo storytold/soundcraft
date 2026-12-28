@@ -800,6 +800,8 @@ mod run_tests {
                 v.freq = v.target;
             }
             v.vel = v.vel_target + (v.vel - v.vel_target) * synth.vel_coef;
+            v.body_target = crate::util::flush(v.body_target * synth.body_decay);
+            v.body = crate::util::flush(v.body_target + (v.body - v.body_target) * synth.body_onset);
             let a = v.amp.next(&synth.amp_rates);
             let fe = v.filt.next(&synth.filt_rates);
             let s1 = v.osc1.next(w1, v.freq * bend / sr);
@@ -808,7 +810,7 @@ mod run_tests {
             let fc = (cutoff * 2f32.powf(env_oct * fe)).clamp(20.0, nyq);
             let g = (std::f32::consts::PI * fc / sr).tan();
             let y = v.svf.step(raw, Svf::coefs(g, k));
-            out += y * a * v.vel;
+            out += y * a * v.vel * (1.0 + v.body);
         }
         out * 0.3
     }
@@ -848,6 +850,8 @@ mod run_tests {
         let (mut a, mut b) = (SubtractiveSynth::new(), SubtractiveSynth::new());
         for s in [&mut a, &mut b] {
             s.prepare(48_000.0, 512, 2);
+            // Off by default, and the draw below may never turn it on.
+            s.set_param("body", 100.0);
         }
         let mut loud = 0;
         for block in 0..4000 {
