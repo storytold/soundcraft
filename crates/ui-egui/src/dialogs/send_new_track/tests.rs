@@ -123,3 +123,15 @@ fn the_dialog_offers_only_aux_input_tracks() {
         json!({"track": kick.0, "slot": 3, "kind": "aux", "format": "Stereo", "timebase": "ticks", "name": "FX", "next_to_track": false})
     );
 }
+
+/// The dialog names a send's track by number: another session must not take it for its own, so replacing the
+/// session closes it and nothing is made there.
+#[test]
+fn replacing_the_session_closes_the_dialog() {
+    let (mut h, kick) = harness(false);
+    h.state_mut().run("session.new", json!({"name": "Other"})).unwrap();
+    h.run_steps(2);
+    let app = h.state();
+    assert!(!matches!(app.dialogs.open, Some(Dialog::SendToNewTrack(_))), "the dialog is closed");
+    assert!(app.engine.session().track(kick).is_none_or(|t| t.mixer.sends.iter().all(Option::is_none)), "no send was made there");
+}

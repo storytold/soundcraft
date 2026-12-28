@@ -9,6 +9,11 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        // A send's New Track dialog holds that send's track and slot, which mean nothing in another session: Create would
+        // act on whatever track has the same number there.
+        if matches!(self.dialogs.open, Some(crate::dialogs::Dialog::SendToNewTrack(_))) {
+            self.dialogs.open = None;
+        }
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
