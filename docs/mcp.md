@@ -30,7 +30,8 @@ working on, and the window's tools (`screenshot`, `click`, `key`, ...) work.
    only by your user account (on Linux and macOS a file of mode `0600`; on Windows a file whose
    access list names only your account and SYSTEM, and a token file other accounts may read is
    refused), and writes where in its settings folder (`agent-connection.json`).
-   Turning *Let AI agents use this window* or *Allow Agent Control* off stops serving at once. The
+   Turning *Let AI agents use this window* or *Allow Agent Control* off stops serving at once,
+   also when the choice can't be saved; the message then says that it doesn't last across a restart. The
    choice is saved as `connectAgents` in `agents.json`; a file without it (also one saved before
    the setting existed, whatever Control Port it names) leaves it off. Where the suite's `AI-MCP`
    flag is on, the ArtCraft Launcher's *Settings › AI agents* switch lets agents in instead, and
