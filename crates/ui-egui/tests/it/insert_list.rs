@@ -236,7 +236,8 @@ fn a_swipe_that_began_on_the_tracks_passes_a_long_list() {
     assert!(place(&h, 'E', "T3").y < at.y, "the list scrolls");
 }
 
-/// The list leaves the wheel with a key held alone, so the tracks take it there too.
+/// The wheel with Alt held over a list zooms the timeline, as it does everywhere in the Edit window: the tracks and the
+/// list stay where they are. (The test keeps its old name.)
 #[test]
 fn the_wheel_with_alt_held_over_a_list_scrolls_the_tracks() {
     // Alt goes down well before the wheel turns, or in the same pass.
@@ -250,10 +251,13 @@ fn the_wheel_with_alt_held_over_a_list_scrolls_the_tracks() {
             h.event(alt.clone());
             h.run_steps(3);
         }
+        let spp = h.state().engine.session().edit.zoom.samples_per_px;
         wheel_in_the_pass_of(&mut h, alt, -40.0, egui::Modifiers::ALT);
         let tracks = h.state().edit_layout.scroll_y;
-        assert!((tracks - 40.0).abs() < 0.5, "held before: {held_before}, the whole movement is the tracks': {tracks}");
-        assert!((d.y - place(&h, 'D', "T2").y - tracks).abs() < 0.5, "held before: {held_before}, the list didn't move");
+        assert_eq!(tracks, 0.0, "held before: {held_before}, the tracks stay");
+        assert!((d.y - place(&h, 'D', "T2").y).abs() < 0.5, "held before: {held_before}, the list didn't move");
+        let after = h.state().engine.session().edit.zoom.samples_per_px;
+        assert!(after > spp, "held before: {held_before}, a turn down zooms out: {spp} -> {after}");
     }
 }
 

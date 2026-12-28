@@ -273,10 +273,10 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     app.edit_layout.in_touch = wheel.in_touch;
     // Latch Option/Alt-zoom for the active finger gesture so releasing Option before lifting fingers
     // cannot leak vertical deltas into track scrolling; explicit Command/Ctrl or Shift overrides the
-    // latch, and a new Start event or gesture end resets it. A mouse wheel sends no Start or End: its
-    // latch holds only through the frames without a wheel event (the smoothing tail of the last notch),
-    // and a frame with wheel events takes its own modifiers. The inertia macOS sends after the fingers
-    // lift keeps what the swipe itself decided, whatever Option does by then.
+    // latch, and a new Start event or gesture end resets it. The Shift pan latch below follows the same
+    // rule. A mouse wheel sends no Start or End: its latch holds only through the frames without a wheel
+    // event (the smoothing tail of the last notch), and a frame with wheel events takes its own modifiers.
+    // The inertia macOS sends after the fingers lift keeps what the swipe itself decided, whatever Option does by then.
     let alt_zoom = if wheel_has_other_mod || zoom != 1.0 {
         false
     } else if momentum {
@@ -292,7 +292,10 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         app.edit_layout.alt_swipe = alt_zoom;
     }
     app.edit_layout.alt_zoom = alt_zoom;
-    let shift_pan = if wheel_start_alt.is_some() || alt_zoom || !scrolling { wheel_has_shift } else { app.edit_layout.shift_pan || wheel_has_shift };
+    // Like the Option latch: held through a finger gesture and through the frames without a wheel event, while a
+    // frame with a mouse wheel's events (no Start) takes its own modifiers.
+    let latched = wheel_start_alt.is_none() && !alt_zoom && scrolling && (wheel.in_gesture || !wheel.any);
+    let shift_pan = if latched { app.edit_layout.shift_pan || wheel_has_shift } else { wheel_has_shift };
     app.edit_layout.shift_pan = shift_pan;
     if !alt_zoom && shift_pan && delta.x == 0.0 && delta.y != 0.0 {
         delta = egui::vec2(delta.y, 0.0);

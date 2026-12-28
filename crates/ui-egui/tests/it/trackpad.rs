@@ -256,6 +256,23 @@ fn a_plain_wheel_notch_after_releasing_option_scrolls_the_tracks() {
 }
 
 #[test]
+fn a_plain_wheel_notch_after_releasing_shift_scrolls_the_tracks() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let (mut r, _, scroll_y) = zoomable();
+    r.app.engine.execute("view.scroll", &json!({"to": 400_000})).unwrap();
+    r.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), wheel(Move, Wheel, 80.0, Modifiers::SHIFT)]);
+    r.frames(10);
+    let panned = r.view().1;
+    assert!(panned < 400_000, "Shift + wheel pans the timeline: {panned}");
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
+    // Shift let go while the wheel is still turning: no Start or End comes, so each notch speaks for itself.
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(Move, Wheel, 80.0, Modifiers::NONE)]);
+    r.frames(10);
+    assert!(r.app.edit_layout.scroll_y < scroll_y, "a plain notch scrolls the tracks");
+    assert_eq!(r.view().1, panned, "and does not pan the timeline");
+}
+
+#[test]
 fn shift_pressed_midway_through_a_vertical_swipe_pans_horizontally() {
     use egui::{
         MouseWheelSource::Trackpad,
