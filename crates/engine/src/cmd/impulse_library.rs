@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Impulse Responses",
             [],
             None,
-            "{track?, slot, folder, by?: 1}: the IR Reverb in that insert slot plays the response `by` places further on in the folder (negative: back), in the order of mix.impulse_list, and stops at its ends. Files that can't be loaded are passed over. Steps in a row are one undo step → {track, slot, source, name, path, place, of, frames, channels, sample_rate, skipped: [reason]} (`place`: its number in the list, `of` how many there are), with `source` null when there was none to go to",
+            "{track?, slot, folder, by?: 1, path?: a response in the folder, to go to that one instead of `by`}: the IR Reverb in that insert slot plays the response `by` places further on in the folder (negative: back), in the order of mix.impulse_list, and stops at its ends. Files that can't be loaded are passed over. Steps in a row are one undo step → {track, slot, source, name, path, place, of, frames, channels, sample_rate, skipped: [reason]} (`place`: its number in the list, `of` how many there are), with `source` null when there was none to go to",
             has_selection,
             step
         ),
@@ -219,10 +219,20 @@ fn step(e: &mut Engine, p: &Value) -> Result<Value> {
         None => 1,
         Some(v) => v.as_i64().filter(|by| *by != 0).ok_or_else(|| bad(STEP, "`by` must be a whole number other than 0"))?,
     };
+    let chosen = match p.get("path") {
+        None => None,
+        Some(_) if p.get("by").is_some() => return Err(bad(STEP, "`by` or `path`, not both")),
+        Some(v) => Some(v.as_str().ok_or_else(|| bad(STEP, "`path` must be text"))?),
+    };
     let (t, slot) = reverb_slot(e, STEP, p)?;
     let library = responses(folder)?;
     if library.is_empty() {
         return Err(EngineError::Io(format!("{}: no audio files", folder.display())));
+    }
+    if let Some(path) = chosen {
+        let found = library.iter().enumerate().find(|(_, r)| r.path == Path::new(path));
+        let (i, r) = found.ok_or_else(|| bad(STEP, format!("`{path}` is no response in `{}`", folder.display())))?;
+        return try_response(e, (t, slot), r, (folder, (i + 1, library.len())), &[]);
     }
     let at = played(e, (t, slot)).and_then(|id| match e.impulse_run.as_ref().filter(|run| run.source == Some(id)) {
         // The last step loaded it, so its file is known, also when its source names none or was saved since.
@@ -236,7 +246,6 @@ fn step(e: &mut Engine, p: &Value) -> Result<Value> {
     // How many to go past, not counting those that are known not to load.
     let loadable = ahead.iter().filter(|(_, r)| r.error.is_none()).count();
     let mut past = usize::try_from(by.unsigned_abs() - 1).unwrap_or(usize::MAX).min(loadable.saturating_sub(1));
-    let before = e.session_arc();
     let mut skipped = Vec::new();
     let (passed, onward): (Vec<_>, Vec<_>) = ahead.into_iter().partition(|(_, r)| {
         let pass = past > 0 && r.error.is_none();
@@ -245,20 +254,30 @@ fn step(e: &mut Engine, p: &Value) -> Result<Value> {
     });
     // If none loads from there to the end, the farthest one before it that does is as far as it goes.
     for (i, r) in onward.into_iter().chain(passed.into_iter().rev()) {
-        match load_response(e, (t, slot), r) {
-            Ok(mut loaded) => {
-                let place = (i + 1, library.len());
-                join_run(e, (t, slot), before, (folder, &r.path, place));
-                loaded["path"] = json!(r.path.to_string_lossy());
-                loaded["place"] = json!(place.0);
-                loaded["of"] = json!(place.1);
-                loaded["skipped"] = json!(skipped);
-                return Ok(loaded);
-            }
+        match try_response(e, (t, slot), r, (folder, (i + 1, library.len())), &skipped) {
+            Ok(loaded) => return Ok(loaded),
             Err(why) => skipped.push(why.to_string()),
         }
     }
     Ok(json!({"track": t, "slot": slot, "source": null, "skipped": skipped}))
+}
+
+/// Loads `r`, which has `place` in `folder`, as a step of the run, or changes nothing and says why.
+fn try_response(
+    e: &mut Engine,
+    reverb: (TrackId, usize),
+    r: &Response,
+    (folder, place): (&Path, (usize, usize)),
+    skipped: &[String],
+) -> Result<Value> {
+    let before = e.session_arc();
+    let mut loaded = load_response(e, reverb, r)?;
+    join_run(e, reverb, before, (folder, &r.path, place));
+    loaded["path"] = json!(r.path.to_string_lossy());
+    loaded["place"] = json!(place.0);
+    loaded["of"] = json!(place.1);
+    loaded["skipped"] = json!(skipped);
+    Ok(loaded)
 }
 
 /// The response the reverb plays.
@@ -737,6 +756,33 @@ mod tests {
         let (mut e, t) = reverb();
         step(&mut e, t, d.path(), 3);
         assert_eq!(playing(&e).as_deref(), Some("Hall/close"));
+        let saved = tempfile::tempdir().unwrap();
+        let path = saved.path().join("film.scraft");
+        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        e.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        step(&mut e, t, d.path(), 1);
+        assert_eq!(playing(&e).as_deref(), Some("Hall/far"));
+    }
+
+    /// A response chosen from the folder is tried like one a step comes to: one stays, in one undo step, and after a save
+    /// a step goes on from it.
+    #[test]
+    fn a_chosen_response_is_only_tried_and_a_step_goes_on_from_it() {
+        let d = library(&["Cellar/close.wav", "Cellar/far.wav", "Hall/close.wav", "Hall/far.wav"]);
+        wav(&d.path().join("quad.wav"), 4);
+        let (mut e, t) = reverb();
+        let choose = |e: &mut Engine, path: std::path::PathBuf| {
+            e.execute("mix.impulse_step", &json!({"track": t, "slot": 0, "folder": d.path().to_string_lossy(), "path": path.to_string_lossy()}))
+        };
+        let (undo, sources) = (e.undo_history().len(), e.session().sources.len());
+        for file in ["Cellar/far.wav", "Hall/far.wav", "Hall/close.wav"] {
+            choose(&mut e, d.path().join(file)).unwrap();
+        }
+        assert_eq!((e.undo_history().len(), e.session().sources.len()), (undo + 1, sources + 1));
+        assert!(choose(&mut e, d.path().join("quad.wav")).is_err());
+        let elsewhere = library(&["close.wav"]);
+        assert!(choose(&mut e, elsewhere.path().join("close.wav")).is_err());
+        assert_eq!(playing(&e).as_deref(), Some("Hall/close"), "a refusal changes nothing");
         let saved = tempfile::tempdir().unwrap();
         let path = saved.path().join("film.scraft");
         e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();

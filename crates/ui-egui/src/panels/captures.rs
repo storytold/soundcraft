@@ -1,7 +1,8 @@
 //! The list of captures in the windows of the Captured Amp and the IR Reverb: a folder of `.nam` files and impulse
 //! responses as they were downloaded, by type, with a search. A click plays one, a pack is added with a button or by
 //! dropping it, and a type that was guessed wrong is set by hand. All of it goes through `mix.capture_list`'s library
-//! and the commands `mix.capture_add`, `mix.capture_type`, `mix.load_plugin_preset` and `mix.impulse_load`.
+//! and the commands `mix.capture_add`, `mix.capture_type`, `mix.load_plugin_preset`, `mix.impulse_load` and
+//! `mix.impulse_step`.
 
 use super::impulse_window::REVERB;
 use crate::SoundApp;
@@ -18,7 +19,8 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-/// The most captures drawn at once. Search and the Previous and Next buttons reach the others.
+/// The most captures drawn at once: those around the one that plays. Search and the Previous and Next buttons reach the
+/// others.
 const MOST_SHOWN: usize = 200;
 
 /// The height of the list. A window too low for it grows.
@@ -40,6 +42,8 @@ pub(crate) struct Captures {
     folders: HashMap<String, Library>,
     search: HashMap<(TrackId, usize), String>,
     own_type: String,
+    /// The capture each window's list was last scrolled to.
+    in_view: HashMap<(TrackId, usize), PathBuf>,
     whole_pack: bool,
     /// The files each amp came from, by [`fingerprint`]: packs hold files with the same name, and Undo and linked
     /// tracks bring an amp to a slot without its file. Of two files that are alike, nothing tells which it is.
@@ -177,14 +181,20 @@ pub(super) fn section(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let words = search_words(app, (tid, slot));
         let shown: Vec<&Capture> = all.iter().filter(|c| c.plugin == plugin && c.matches(&words)).collect();
         let playing = playing(app, tid, slot, all);
-        let mut chosen = None;
+        let mut ahead = Vec::new();
         ui.horizontal(|ui| {
-            chosen = browse_buttons(ui, &shown, playing);
+            ahead = browse_buttons(ui, &shown, playing);
             search_field(app, ui, (tid, slot));
         });
-        if let Some(c) = list(ui, &shown, playing).or(chosen) {
-            load(app, (tid, slot), c);
+        let in_view = playing.map(|p| &p.path).filter(|path| shown.iter().any(|c| c.path == **path));
+        let bring = in_view.is_some() && in_view != app.captures.in_view.get(&(tid, slot));
+        if let Some(c) = list(ui, &shown, playing, bring) {
+            ahead = vec![c];
         }
+        if bring && let Some(path) = in_view {
+            app.captures.in_view.insert((tid, slot), path.clone());
+        }
+        go(app, (tid, slot), &folder, &ahead);
         if let Some(playing) = playing {
             facts_row(app, ui, playing);
             type_row(app, ui, &folder, playing);
@@ -208,6 +218,9 @@ fn read(app: &mut SoundApp, ui: &mut Ui, folder: &str) -> Option<Arc<Found>> {
                 let why: Vec<_> = all.skipped.iter().map(|(_, why)| error_text(why)).collect();
                 let line = crate::localized_format!("Folders that can't be read: {n}", n = all.skipped.len());
                 ui.label(egui::RichText::new(line).color(ui.visuals().warn_fg_color)).on_hover_text(why.join("\n"));
+            }
+            if let Some(why) = &all.types_error {
+                ui.label(egui::RichText::new(error_text(why)).color(ui.visuals().warn_fg_color));
             }
             Some(all)
         }
@@ -268,7 +281,18 @@ fn playing<'a>(app: &SoundApp, tid: TrackId, slot: usize, all: &'a [Capture]) ->
         let file = Path::new(&source.path);
         // Once a save has given it a file of the session's own, only the name is left. Until then a file elsewhere
         // with the same name is another response.
-        return of.clone().find(|c| c.path == file).or_else(|| only(of.filter(|c| !file.is_absolute() && c.name == source.name)));
+        let here = of.clone().find(|c| c.path == file);
+        if here.is_some() || file.is_absolute() {
+            return here;
+        }
+        // `mix.impulse_step` names a response with its folders, or by a folder alone that holds no other.
+        let name = Path::new(&source.name);
+        let whole = |c: &&Capture| Path::new(&c.pack).join(&c.name) == name;
+        return of
+            .clone()
+            .find(whole)
+            .or_else(|| only(of.clone().filter(|c| c.name == source.name)))
+            .or_else(|| only(of.filter(|c| Path::new(&c.pack).starts_with(name) || c.path.ends_with(name))));
     }
     match app.captures.loaded.get(&fingerprint(&insert.preset, insert.state.as_ref()?.as_ref())) {
         // (the other one need not be in the folder that is listed)
@@ -282,17 +306,17 @@ fn only<'a>(mut found: impl Iterator<Item = &'a Capture>) -> Option<&'a Capture>
     found.next().filter(|_| found.next().is_none())
 }
 
-/// Previous and Next, from the one that plays: the capture to go to.
-fn browse_buttons<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>) -> Option<&'a Capture> {
+/// Previous and Next, from the one that plays: the captures to go to, nearest first.
+fn browse_buttons<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>) -> Vec<&'a Capture> {
     let place = playing.and_then(|p| shown.iter().position(|c| c.path == p.path));
-    let playable = |c: &&&'a Capture| c.error.is_none();
+    let playable = |c: &&'a Capture| c.error.is_none();
     // From one that isn't in the list, both go to its start.
-    let previous = place.map_or(shown.iter().find(playable), |at| shown[..at].iter().rev().find(playable));
-    let next = shown[place.map_or(0, |at| at + 1)..].iter().find(playable);
-    let mut chosen = None;
+    let next: Vec<_> = shown[place.map_or(0, |at| at + 1)..].iter().copied().filter(playable).collect();
+    let previous = place.map_or_else(|| next.clone(), |at| shown[..at].iter().rev().copied().filter(playable).collect());
+    let mut chosen = Vec::new();
     for (label, to) in [("Previous Capture", previous), ("Next Capture", next)] {
-        if ui.add_enabled(to.is_some(), egui::Button::new(text(label))).clicked() {
-            chosen = to.copied();
+        if ui.add_enabled(!to.is_empty(), egui::Button::new(text(label))).clicked() {
+            chosen = to;
         }
     }
     chosen
@@ -304,16 +328,19 @@ fn search_field(app: &mut SoundApp, ui: &mut Ui, at: (TrackId, usize)) {
     ui.add(egui::TextEdit::singleline(search).desired_width(120.0)).labelled_by(label.id);
 }
 
-/// The captures by type and pack: the one that is clicked.
-fn list<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>) -> Option<&'a Capture> {
+/// The captures by type and pack: the one that is clicked. `bring` scrolls to the one that plays.
+fn list<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>, bring: bool) -> Option<&'a Capture> {
     if shown.is_empty() {
         ui.label(egui::RichText::new(text("No captures found")).color(Tokens::current().text_dim));
         return None;
     }
+    // The part of a long list that holds the one that plays.
+    let at = playing.and_then(|p| shown.iter().position(|c| c.path == p.path)).unwrap_or(0);
+    let drawn = shown.chunks(MOST_SHOWN).nth(at / MOST_SHOWN).unwrap_or_default();
     let mut chosen = None;
     egui::ScrollArea::vertical().max_height(LIST_HEIGHT).min_scrolled_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
         let (mut kind, mut pack) = ("", None);
-        for c in shown.iter().take(MOST_SHOWN) {
+        for c in drawn {
             if kind != c.kind {
                 (kind, pack) = (&c.kind, None);
                 ui.label(egui::RichText::new(text(kind)).font(bold(12.0)));
@@ -333,7 +360,11 @@ fn list<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>) -> Op
                     (None, Some(gear)) => row.on_hover_text(gear),
                     (None, None) => row,
                 };
-                if row.gained_focus() {
+                // The packs' own lines are not read out with a row, and many packs hold a file of the same name.
+                if !c.pack.is_empty() {
+                    row.ctx.accesskit_node_builder(row.id, |node| node.set_description(c.pack.as_str()));
+                }
+                if row.gained_focus() || (bring && selected) {
                     row.scroll_to_me(None);
                 }
                 if row.clicked() {
@@ -341,7 +372,7 @@ fn list<'a>(ui: &mut Ui, shown: &[&'a Capture], playing: Option<&Capture>) -> Op
                 }
             });
         }
-        if let Some(more) = shown.len().checked_sub(MOST_SHOWN).filter(|more| *more > 0) {
+        if let Some(more) = shown.len().checked_sub(drawn.len()).filter(|more| *more > 0) {
             ui.label(crate::localized_format!("{n} more: search to find them", n = more));
         }
     });
@@ -402,7 +433,7 @@ fn type_row(app: &mut SoundApp, ui: &mut Ui, folder: &str, playing: &Capture) {
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let typed = !app.captures.own_type.trim().is_empty();
         if (ui.add_enabled(typed, egui::Button::new(text("Set Type"))).clicked() || entered) && typed {
-            chosen = Some(Some(std::mem::take(&mut app.captures.own_type)));
+            chosen = Some(Some(app.captures.own_type.clone()));
         }
         if !playing.pack.is_empty() {
             ui.checkbox(&mut app.captures.whole_pack, text("Whole pack"));
@@ -414,17 +445,35 @@ fn type_row(app: &mut SoundApp, ui: &mut Ui, folder: &str, playing: &Capture) {
         && app.run("mix.capture_type", json!({"folder": folder, "path": path, "type": kind})).is_ok()
     {
         app.captures.read_again(ui.ctx());
+        // (kept when it can't be set, to try again)
+        if kind.as_ref() == Some(&app.captures.own_type) {
+            app.captures.own_type.clear();
+        }
         let kind = kind.as_deref().map_or_else(|| text("Go by the File"), text);
         app.ui.say(crate::localized_format!("Type: {kind}", kind = kind));
     }
 }
 
-fn load(app: &mut SoundApp, at: (TrackId, usize), c: &Capture) {
+/// Plays the first of `ahead` that loads. The status line says which were passed over.
+fn go(app: &mut SoundApp, at: (TrackId, usize), folder: &str, ahead: &[&Capture]) {
+    let mut skipped = Vec::new();
+    for c in ahead {
+        match load(app, at, folder, c) {
+            Ok(()) => return super::impulse_window::say_skipped(app, &skipped),
+            Err(why) => skipped.push(why),
+        }
+    }
+}
+
+/// Loads `c`, or says why not. A response is only tried, as with Previous and Next Response.
+fn load(app: &mut SoundApp, at: (TrackId, usize), folder: &str, c: &Capture) -> Result<(), String> {
     let path = c.path.to_string_lossy();
     if c.plugin == REVERB {
-        let _ = app.run("mix.impulse_load", json!({"track": at.0.0, "slot": at.1, "path": path}));
+        app.run("mix.impulse_step", json!({"track": at.0.0, "slot": at.1, "folder": folder, "path": path})).map(|_| ())
+    } else if super::plugins::load_preset_file(app, at.0, at.1, &path) {
+        Ok(())
     } else {
-        super::plugins::load_preset_file(app, at.0, at.1, &path);
+        Err(app.ui.status.clone())
     }
 }
 
