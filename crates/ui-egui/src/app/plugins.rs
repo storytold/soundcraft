@@ -245,9 +245,12 @@ impl SoundApp {
     }
 
     fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
-        if let Some(entry) = self.editor_instrument_param(track, param, value) {
+        if let Some(entry) = self.editor_instrument_param(track, param.clone(), value) {
             self.editor_instrument_params.retain(|e| e.track != track || e.param != entry.param);
             self.editor_instrument_params.push(entry);
+        } else if let Some(p) = &self.player {
+            // The session doesn't send it, so the plugin's window has to.
+            p.editor_pass_on(track, soundcraft_mix::INSTRUMENT_SLOT, &param, value);
         }
     }
 
@@ -376,8 +379,6 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
-        // Here rather than in the player: the one that let go of them may be gone itself.
-        soundcraft_engine::release_dropped_plugins();
         let mut reports = self.take_export_edits();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
