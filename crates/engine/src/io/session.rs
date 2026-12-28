@@ -768,6 +768,29 @@ mod save_tests {
         assert_eq!(r.session().tracks, e.session().tracks);
     }
 
+    /// Revert to Saved reloads the same session: a copied track marker whose track the saved file has can still be
+    /// merged, and one whose track was made since the save is reported as skipped.
+    #[test]
+    fn revert_keeps_the_copied_track_markers_whose_tracks_are_saved() {
+        let dir = Scratch::new("revert-markers");
+        let path = dir.0.join("Song.scraft").to_string_lossy().into_owned();
+        let mut s = Session::default();
+        let saved = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        let mut e = Engine::new(s);
+        save_session(&mut e, &path).unwrap();
+        open_session(&mut e, &path).unwrap();
+        e.execute("track.new", &json!({"count": 1})).unwrap();
+        let added = e.session().tracks.iter().map(|t| t.id).find(|id| *id != saved).unwrap();
+        e.execute("markers.add", &json!({"name": "Saved", "at": 10, "track": saved.0})).unwrap();
+        e.execute("markers.add", &json!({"name": "Added", "at": 10, "track": added.0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [saved.0, added.0], "start": 0, "end": 20})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("session.revert", &json!({})).unwrap();
+        let out = e.execute("edit.paste_merge_markers", &json!({"at": 100})).unwrap();
+        assert_eq!((out["added"].as_u64(), out["skipped"].as_u64()), (Some(1), Some(1)));
+        assert!(e.session().markers.iter().any(|m| m.name == "Saved" && m.start == 110 && m.track == Some(saved)));
+    }
+
     /// #2920: a file that was cut off behind its header opens with the audio it still holds, and is named.
     #[test]
     fn opening_names_a_file_that_was_cut_off() {

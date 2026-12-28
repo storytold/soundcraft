@@ -72,7 +72,10 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "session.revert", "Revert Session to Saved...", ["File"], None, "{}", |e| if e.path.is_some() { Ok(()) } else { Err("the session has not been saved".into()) }, |e, _| {
             let path = e.path.clone().ok_or_else(|| bad("session.revert", "the session has not been saved"))?;
+            // Reloading the saved file keeps the same session's track IDs, so copied track markers stay.
+            let markers = e.clipboard.marker_state();
             let missing = crate::io::open_session(e, &path)?;
+            e.clipboard.restore_track_markers(markers, &e.doc);
             Ok(json!({"missing": missing}))
         }),
         cmd!(query "session.recovery.list", "List Unsaved Work", [], None, "{} → searched (folders), autosaving, autosave_error?, not_searched?, found: [{dir, name, session_file, autosaved_unix, unfinished_recording, session_file_newer}], newest first: work a SoundCraft that crashed or closed left unsaved", always, |e, _| crate::recovery::list(e)),

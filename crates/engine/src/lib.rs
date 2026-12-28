@@ -423,6 +423,24 @@ impl Clipboard {
         self.gone_tracks.clear();
     }
 
+    /// The copied markers with the counts that go with them, for [`restore_track_markers`](Self::restore_track_markers).
+    pub(crate) fn marker_state(&self) -> (Vec<soundcraft_model::MemoryLocation>, usize, Vec<soundcraft_model::TrackId>) {
+        (self.markers.clone(), self.dropped_markers, self.gone_tracks.clone())
+    }
+
+    /// Put back the copied markers `state` held before Revert to Saved reloaded the same session
+    /// ([`marker_state`](Self::marker_state)). The saved session keeps the IDs of the tracks it
+    /// has, so a copied track marker whose track is still there can be pasted; one whose track the
+    /// saved session lacks is left out, as when a track is deleted.
+    pub(crate) fn restore_track_markers(
+        &mut self,
+        state: (Vec<soundcraft_model::MemoryLocation>, usize, Vec<soundcraft_model::TrackId>),
+        now: &Session,
+    ) {
+        (self.markers, self.dropped_markers, self.gone_tracks) = state;
+        self.forget_gone_tracks(now, true);
+    }
+
     /// After the document changed to `now`, by Undo or Redo (`by_history`) or by a command: keep
     /// track of which copied markers' tracks are gone. A track that comes back through Undo or Redo
     /// is the one that left, so its markers can be pasted again. A track that comes back through a

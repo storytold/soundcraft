@@ -64,6 +64,8 @@ pub(crate) fn put_state(app: &mut SoundApp, mut state: crate::UiState, set: bool
     state.announcement = std::mem::take(&mut app.ui.announcement);
     state.announcements = app.ui.announcements;
     state.kept_announcements = std::mem::take(&mut app.ui.kept_announcements);
+    // The status is saved and kept, so the record of which Merge Markers warning it is stays with it.
+    state.merge_markers_warning = std::mem::take(&mut app.ui.merge_markers_warning);
     // The ones in force until now stay for `change` to replace, so that an open dialog opens again with the new ones.
     let shortcuts = std::mem::replace(&mut state.shortcuts, app.ui.shortcuts.clone());
     app.ui = state;
