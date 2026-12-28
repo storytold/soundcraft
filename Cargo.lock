@@ -4471,7 +4471,7 @@ checksum = "5c35c98fe1c187378e23a7e0634668fcc8b883184f3f417260258f17ceb06293"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

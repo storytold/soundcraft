@@ -264,6 +264,10 @@ default; pass `tempo_map: false` to keep the session's. Its result's `tempo_map_
 the session's tempo or meter map was replaced. The tempo and meter changes land at the file's own
 positions, counted from the start of the session, whatever `at` is; only the clips move to `at`.
 
+Use `execute` with `{"command":"event.add_key_change","params":{"key":"A minor","at":48000}}`
+to set or replace a key signature at a position. Both detail levels of `inspect_session` return
+`key_signatures`, with each entry's `at` position in samples and its `key` name.
+
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
