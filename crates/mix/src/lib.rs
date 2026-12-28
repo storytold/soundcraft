@@ -662,7 +662,7 @@ impl MixEngine {
                     i.retried = true;
                 }
             }
-            s.held.clear();
+            s.held.fill(0);
             s.chase = true;
             s.forget_faders();
             s.live.clear();
@@ -974,7 +974,7 @@ impl MixEngine {
                 cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
-                strip.held.clear();
+                strip.held.fill(0);
                 strip.chase = true;
             }
             sync_sample(t.id, strip, want, s, cx.offered);
@@ -1303,7 +1303,7 @@ impl MixEngine {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
                     }
-                    st.held.clear();
+                    st.held.fill(0);
                     st.chase = true;
                     st.live.clear();
                     st.forget_faders();
