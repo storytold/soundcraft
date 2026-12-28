@@ -2229,22 +2229,51 @@ fn a_pinch_takes_its_press_back_in_the_mix_window_too_but_not_in_another_session
             h.state_mut().document_replaced();
         } else {
             h.state_mut().ui.window = MainWindow::Mix;
-            let (to_app, requests) = std::sync::mpsc::channel();
-            to_app.send(crate::control::ControlRequest::new("engine.execute", json!({"id": "edit.select", "params": select})).0).unwrap();
-            h.state_mut().control_rx = Some(requests);
+            send(&mut h, &select);
         }
         let now = tracks(&h);
         assert_ne!(now, before);
         feed(&mut h, vec![]);
-        let lift = [next_finger(false, 2, at, End, at + vec2(60.0, 90.0)), finger(false, 1, End, at + vec2(0.0, 12.0))].concat();
-        for inputs in [vec![], lift, vec![]] {
+        let wide = samples_per_px(&h);
+        let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
+        let lift = [second(End, 140.0), finger(false, 1, End, at + vec2(0.0, 12.0))].concat();
+        for inputs in [vec![], second(Move, 140.0), lift, vec![]] {
             feed(&mut h, inputs);
+            assert!(!another_session || samples_per_px(&h) == wide, "the fingers of the old session zoom the new one");
             assert_eq!(tracks(&h), if another_session { now.clone() } else { before.clone() }, "another session: {another_session}");
             let selection = &h.state().engine.session().edit.selection;
             assert_eq!((selection.start, selection.end), (100, 200), "another session: {another_session}");
             h.state_mut().ui.window = MainWindow::Edit;
         }
     }
+}
+
+#[test]
+fn a_pinch_keeps_what_an_agent_selects_while_it_goes_on() {
+    use egui::TouchPhase::{End, Move, Start};
+    let select = json!({"start": 100, "end": 200});
+    // How many inputs of the pinch come before the frame of the command, which brings the others.
+    for apart in 1..4 {
+        let (mut h, at, _) = drag_for("a clip");
+        let wide = samples_per_px(&h);
+        let second = |phase, x: f32| next_finger(false, 2, at, phase, at + vec2(x, 90.0));
+        let mut pinch =
+            [finger(false, 1, Start, at), second(Start, 60.0), second(Move, 140.0), second(End, 140.0), finger(false, 1, End, at)].concat();
+        let together = pinch.split_off(apart).concat();
+        feed(&mut h, pinch);
+        send(&mut h, &select);
+        feed(&mut h, vec![together]);
+        assert!(samples_per_px(&h) < wide, "{apart}: it zooms in");
+        let selection = &h.state().engine.session().edit.selection;
+        assert_eq!((selection.start, selection.end), (100, 200), "{apart}");
+    }
+}
+
+/// An agent's `edit.select`, which runs in the next frame.
+fn send(h: &mut Harness<SoundApp>, select: &serde_json::Value) {
+    let (to_app, requests) = std::sync::mpsc::channel();
+    to_app.send(crate::control::ControlRequest::new("engine.execute", json!({"id": "edit.select", "params": select})).0).unwrap();
+    h.state_mut().control_rx = Some(requests);
 }
 
 #[test]

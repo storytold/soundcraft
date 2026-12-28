@@ -149,6 +149,17 @@ pub(crate) fn undo_pinched_press(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// Runs the commands of agents. A pinch that takes back the press that goes on keeps what they selected.
+pub(crate) fn drain(app: &mut SoundApp, ctx: &egui::Context) {
+    let before = app.edit_layout.selected_before.is_some().then(|| selected(app.engine.session()));
+    crate::control::drain(app, ctx);
+    let Some(before) = before else { return };
+    let now = selected(app.engine.session());
+    if let Some((kept, _)) = app.edit_layout.selected_before.as_mut().filter(|_| now != before) {
+        *kept = now;
+    }
+}
+
 /// Fingers on a touch screen either drag or zoom. Two or more on the timeline zoom it, around the middle between them, and
 /// what the press of one of them did is taken back. One that comes while another one drags does nothing.
 fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {

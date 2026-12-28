@@ -152,6 +152,12 @@ impl EditLayout {
         self.fingers.clear();
     }
 
+    /// What is held down, and where a stop left the view, belong to the session that was replaced.
+    pub(crate) fn forget_presses(&mut self) {
+        (self.press_view, self.stopped, self.selected_before) = (None, None, None);
+        self.fingers.clear();
+    }
+
     /// Drops the press once no button is held any more: a drag goes on while any button is down, also one pressed
     /// elsewhere, and also after the window lost its focus. The frame of a release counts too: a click on a ruler moves
     /// the playhead only in the next one. A new gesture ends the press.
