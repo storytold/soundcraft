@@ -1712,9 +1712,30 @@ fn copy_new_file(source: &mut impl std::io::Read, path: &Path, len: u64, private
         if written != len {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("staged {what} length changed")));
         }
-        output.sync_all()
+        output.sync_all()?;
+        check_copied_destination(&output, path)
     })();
-    copied.map_err(|err| std::io::Error::new(err.kind(), format!("{what} copy failed; the new destination may be incomplete: {err}")))
+    copied.map_err(|err| std::io::Error::new(err.kind(), format!("{what} copy failed; the new destination may be incomplete or changed: {err}")))
+}
+
+/// The destination path must still name the file the fallback copied into. Another writer with
+/// leave in the folder may have removed or replaced the name while the copy ran; the bytes then
+/// went to an unnamed file and success would point automation at the wrong one.
+#[cfg(unix)]
+fn check_copied_destination(output: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let written = output.metadata()?;
+    let named = match std::fs::symlink_metadata(path) {
+        Ok(named) => named,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(std::io::Error::other("the new destination disappeared while it was being copied"));
+        }
+        Err(err) => return Err(err),
+    };
+    if (named.dev(), named.ino()) != (written.dev(), written.ino()) {
+        return Err(std::io::Error::other("the new destination was replaced while it was being copied"));
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -2006,6 +2027,67 @@ mod bounce_publication_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file is left");
+    }
+
+    #[test]
+    fn exclusive_export_copy_reports_a_destination_replaced_during_copy() {
+        struct Replaced {
+            path: std::path::PathBuf,
+            bytes: &'static [u8],
+            at: usize,
+            replaced: bool,
+        }
+        impl std::io::Read for Replaced {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.replaced {
+                    self.replaced = true;
+                    std::fs::remove_file(&self.path)?;
+                    std::fs::write(&self.path, b"someone else's")?;
+                }
+                let left = &self.bytes[self.at..];
+                let n = left.len().min(buf.len());
+                buf[..n].copy_from_slice(&left[..n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        let mut source = Replaced { path: path.clone(), bytes, at: 0, replaced: false };
+        let err = copy_new_file(&mut source, &path, bytes.len() as u64, true, "export").unwrap_err();
+        assert!(err.to_string().contains("replaced while it was being copied"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn exclusive_export_copy_reports_a_destination_removed_during_copy() {
+        struct Removed {
+            path: std::path::PathBuf,
+            bytes: &'static [u8],
+            at: usize,
+            removed: bool,
+        }
+        impl std::io::Read for Removed {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.removed {
+                    self.removed = true;
+                    std::fs::remove_file(&self.path)?;
+                }
+                let left = &self.bytes[self.at..];
+                let n = left.len().min(buf.len());
+                buf[..n].copy_from_slice(&left[..n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        let mut source = Removed { path: path.clone(), bytes, at: 0, removed: false };
+        let err = copy_new_file(&mut source, &path, bytes.len() as u64, true, "export").unwrap_err();
+        assert!(err.to_string().contains("disappeared while it was being copied"), "{err}");
+        assert!(!path.exists());
     }
 }
 
