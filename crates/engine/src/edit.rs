@@ -677,6 +677,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     }
     let mut schemes = std::mem::take(&mut s.auto_names);
     let mut performances = std::mem::take(&mut s.midi_originals);
+    let mut swing_updates: Vec<(ClipId, crate::clip_effects::SwingState)> = Vec::new();
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else {
         s.auto_names = schemes;
         s.midi_originals = performances;
@@ -684,6 +685,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     };
     let mut out = Vec::with_capacity(pl.clips.len() + ids.len());
     let mut pieces = Vec::with_capacity(ids.len());
+    let mut split_clips = Vec::with_capacity(ids.len());
     for c in pl.clips.drain(..) {
         if at > c.start
             && at < c.end()
@@ -692,6 +694,9 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
             && let Some((l, mut r)) = split_clip(&c, at, id, t)
         {
             split_performance(&mut performances, &c, at, id, t);
+            if matches!(c.content, ClipContent::Midi { .. }) {
+                split_clips.push((l.id, r.id, t.ticks(at) - t.ticks(c.start)));
+            }
             if auto_name(&r) {
                 take_auto_name(&mut schemes, &mut r);
             }
@@ -706,9 +711,18 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     pl.sort();
     s.auto_names = schemes;
     s.midi_originals = performances;
+    for (left, right, boundary) in split_clips {
+        if let Some(state) = crate::clip_effects::swing_state(s, left) {
+            swing_updates.push((left, state.slice(|tick| (tick < boundary).then_some(tick), 0)));
+            swing_updates.push((right, state.slice(|tick| (tick >= boundary).then_some(tick - boundary), boundary)));
+        }
+    }
     let count = pieces.len();
     share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
+    for (clip, state) in swing_updates {
+        crate::clip_effects::set_swing_state(s, clip, &state);
+    }
     count
 }
 
@@ -760,6 +774,13 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     // Pieces that start together sort by id: in playlist order, the clip on top stays on top.
     let mut ids = (0..n_split).map(|_| s.new_clip_id()).collect::<Vec<_>>().into_iter();
     let mut performances = std::mem::take(&mut s.midi_originals);
+    let mut swing_states: std::collections::BTreeMap<ClipId, crate::clip_effects::SwingState> = s
+        .track(track)
+        .into_iter()
+        .flat_map(|tr| tr.clips())
+        .filter(|c| matches!(c.content, ClipContent::Midi { .. }) && !within(c).is_empty())
+        .filter_map(|c| Some((c.id, crate::clip_effects::swing_state(s, c.id)?)))
+        .collect();
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else {
         s.midi_originals = performances;
         return 0;
@@ -773,6 +794,13 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
             match split_clip(&rest, *p, id, t) {
                 Some((l, r)) => {
                     split_performance(&mut performances, &rest, *p, id, t);
+                    if matches!(rest.content, ClipContent::Midi { .. })
+                        && let Some(state) = swing_states.remove(&l.id)
+                    {
+                        let boundary = t.ticks(*p) - t.ticks(rest.start);
+                        swing_states.insert(l.id, state.slice(|tick| (tick < boundary).then_some(tick), 0));
+                        swing_states.insert(r.id, state.slice(|tick| (tick >= boundary).then_some(tick - boundary), boundary));
+                    }
                     pieces.push((l.id, r.id));
                     out.push(l);
                     rest = r;
@@ -787,6 +815,9 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     s.midi_originals = performances;
     share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
+    for (clip, state) in swing_states {
+        crate::clip_effects::set_swing_state(s, clip, &state);
+    }
     n_split
 }
 

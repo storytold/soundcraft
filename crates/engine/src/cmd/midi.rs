@@ -894,19 +894,105 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
     pressure_follows_by(ctrls, before, after, trims_start, before);
 }
 
-/// [`pressure_follows`] for notes whose starts a swing moved, with the ends staying where they are. A note that keeps its
-/// end and starts earlier now was sounding from that earlier start before its swing: the events in the gap before it
-/// were played on it, so they are its own and are not taken for those of the note before.
-pub(super) fn pressure_follows_swung(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note]) {
-    let reach: Vec<Note> = before
-        .iter()
-        .zip(after)
-        .map(|(old, new)| {
-            let earlier = new.start < old.start && (new.channel, new.pitch) == (old.channel, old.pitch) && new.end() == old.end();
-            if earlier { Note { start: new.start, length: old.length.saturating_add(old.start.saturating_sub(new.start)), ..*old } } else { *old }
-        })
-        .collect();
-    pressure_follows_by(ctrls, before, after, false, &reach);
+/// [`pressure_follows`] for Step Swing: `keeps_end[i]` marks notes whose end stays fixed (so their untracked pressure keeps
+/// its time), while `tracked_owners[k]` and `target_ticks[k]` supply the recorded owner note index and destination tick for
+/// events already tracked by Step Swing. Returns, per control event, its owner note index and whether it moved with it.
+pub(super) fn pressure_follows_swing(
+    ctrls: &mut [soundcraft_midi::CtrlEvent],
+    before: &[Note],
+    after: &[Note],
+    keeps_end: &[bool],
+    tracked_owners: &[Option<usize>],
+    target_ticks: &[Option<i64>],
+) -> Vec<Option<(usize, bool)>> {
+    use soundcraft_midi::CtrlKind;
+    if !has_pressure(ctrls) {
+        return vec![None; ctrls.len()];
+    }
+    let change = |i: usize| before.get(i).zip(after.get(i));
+    let moved = |i: usize| change(i).is_some_and(|(old, new)| (old.start, old.channel, old.pitch) != (new.start, new.channel, new.pitch));
+    let has_any_move = (0..before.len()).any(moved);
+    let (were, are) = (NotesByKey::new(before), NotesByKey::new(after));
+    let inferred = were.owners(ctrls);
+    let old_ticks: Vec<i64> = ctrls.iter().map(|c| c.tick).collect();
+    let mut owners_out: Vec<Option<usize>> = vec![None; ctrls.len()];
+    let mut places: Vec<Option<Place>> = Vec::with_capacity(ctrls.len());
+    for (k, c) in ctrls.iter().enumerate() {
+        let CtrlKind::PolyPressure(key) = c.kind else {
+            places.push(None);
+            continue;
+        };
+        if let Some(Some(owner_idx)) = tracked_owners.get(k) {
+            let owner_idx = *owner_idx;
+            if let Some(slot) = owners_out.get_mut(k) {
+                *slot = Some(owner_idx);
+            }
+            let Some((old, new)) = change(owner_idx) else {
+                places.push(None);
+                continue;
+            };
+            let target = target_ticks.get(k).and_then(|t| *t).unwrap_or(c.tick);
+            let (home, spot) = ((c.channel, key, c.tick), (new.channel, new.pitch, target));
+            if spot == home || !has_any_move {
+                places.push(None);
+                continue;
+            }
+            let along = |i: usize| {
+                change(i).is_some_and(|(o, n)| {
+                    o.pitch == old.pitch
+                        && (o.channel == old.channel || new.pitch != old.pitch)
+                        && n.start.saturating_sub(o.start) == new.start.saturating_sub(old.start)
+                })
+            };
+            let release = c.value == 0;
+            let sounds = |n: &Note, tick: i64| tick < n.end() && !(release && n.start == tick);
+            let other = |n: &KeyNote| n.index != owner_idx && !along(n.index) && sounds(&n.note, target);
+            let taken =
+                if new.pitch == key { are.sounding(new.channel, key, target).any(other) } else { are.sounding_key(new.pitch, target).any(other) };
+            places.push(Some(Place { owner: Some(owner_idx), spot: if taken { home } else { spot } }));
+            continue;
+        }
+        let Some((owner, release)) = inferred.get(k).copied().flatten() else {
+            places.push(None);
+            continue;
+        };
+        if let Some(slot) = owners_out.get_mut(k) {
+            *slot = Some(owner.index);
+        }
+        if !has_any_move || !moved(owner.index) || keeps_end.get(owner.index).copied().unwrap_or(false) {
+            places.push(None);
+            continue;
+        }
+        let Some((old, new)) = change(owner.index) else {
+            places.push(None);
+            continue;
+        };
+        let by = new.start.saturating_sub(old.start);
+        let at = c.tick;
+        let tick = at.saturating_add(by);
+        let sounds = |n: &Note, tick: i64| tick < n.end() && !(release && n.start == tick);
+        let along = |i: usize| {
+            change(i).is_some_and(|(o, n)| {
+                o.pitch == old.pitch
+                    && (o.channel == old.channel || new.pitch != old.pitch)
+                    && n.start.saturating_sub(o.start) == new.start.saturating_sub(old.start)
+            })
+        };
+        let both = |n: &Note| sounds(n, at) || (release && n.end() == at && n.start < at);
+        let together = |i: usize| along(i) && change(i).is_some_and(|(_, n)| (n.channel, n.pitch) == (new.channel, new.pitch));
+        let shared = were.sounding(c.channel, key, at).any(|n| n.index != owner.index && !together(n.index) && both(&n.note));
+        let taken = || {
+            let other = |n: &KeyNote| n.index != owner.index && !along(n.index) && sounds(&n.note, tick);
+            if new.pitch == key { are.sounding(new.channel, key, tick).any(other) } else { are.sounding_key(new.pitch, tick).any(other) }
+        };
+        let (home, spot) = ((c.channel, key, at), (new.channel, new.pitch, tick));
+        places.push((spot != home).then(|| Place { owner: Some(owner.index), spot: if shared || taken() { home } else { spot } }));
+    }
+    if has_any_move {
+        keep_pressure_order(ctrls, &mut places, &were, before, after);
+        settle_pressure(ctrls, places, &are);
+    }
+    ctrls.iter().zip(old_ticks).zip(owners_out).map(|((c, was), owner)| owner.map(|idx| (idx, c.tick != was))).collect()
 }
 
 /// [`pressure_follows`], with `reach` as the notes `before` are taken to span when it is told which one an event belongs to.

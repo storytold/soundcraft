@@ -1060,3 +1060,127 @@ fn swinging_back_gives_the_aftertouch_before_a_shortened_note_back_to_it() {
         assert_eq!(ctrls, played, "at {amount} %");
     }
 }
+
+/// Part 13: a note placed by hand exactly one swing delay after a sixteenth (on-beat or off-beat) is left alone.
+#[test]
+fn swing_preserves_hand_placed_notes_at_the_swing_delay() {
+    let (mut e, clip) = fixture();
+    // 75 % swing is 60 ticks.
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 40, "start_ticks": 60, "length_ticks": 30})).unwrap();
+    set(&mut e, clip, 36, 1, true);
+    swing(&mut e, clip, 75);
+    assert_eq!(starts(&mut e, clip, 40), [60]);
+    assert_eq!(starts(&mut e, clip, 36), [SIXTEENTH + 60]);
+    // A hand-placed note at an off-beat plus the present swing delay also stays.
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 42, "start_ticks": 3 * SIXTEENTH + 60, "length_ticks": 30})).unwrap();
+    swing(&mut e, clip, 75);
+    assert_eq!(starts(&mut e, clip, 40), [60]);
+    assert_eq!(starts(&mut e, clip, 42), [3 * SIXTEENTH + 60]);
+    swing(&mut e, clip, 0);
+    assert_eq!(starts(&mut e, clip, 40), [60]);
+    assert_eq!(starts(&mut e, clip, 42), [3 * SIXTEENTH + 60]);
+    assert_eq!(starts(&mut e, clip, 36), [SIXTEENTH]);
+}
+
+/// Part 13: steps added via step_set while swung are still straightened when swing returns to 0.
+#[test]
+fn step_set_off_beat_while_swung_straightens_back_to_zero() {
+    let (mut e, clip) = fixture();
+    swing(&mut e, clip, 75);
+    set(&mut e, clip, 36, 1, true);
+    assert_eq!(starts(&mut e, clip, 36), [SIXTEENTH + 60]);
+    swing(&mut e, clip, 0);
+    assert_eq!(
+        notes(&mut e, clip),
+        vec![json!({"pitch": 36, "start": SIXTEENTH, "length": SIXTEENTH, "velocity": 100, "channel": 0, "release_velocity": 64})]
+    );
+}
+
+/// Part 16: a short note that kept its length keeps its original duration even if its swung end lands on a 1/32 line.
+#[test]
+fn resetting_swing_preserves_length_of_short_swung_notes() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": SIXTEENTH, "length_ticks": 40})).unwrap();
+    swing(&mut e, clip, 100);
+    assert_eq!(
+        notes(&mut e, clip),
+        vec![json!({"pitch": 36, "start": SIXTEENTH + 80, "length": 40, "velocity": 100, "channel": 0, "release_velocity": 64})]
+    );
+    swing(&mut e, clip, 50);
+    assert_eq!(
+        notes(&mut e, clip),
+        vec![json!({"pitch": 36, "start": SIXTEENTH + 40, "length": 40, "velocity": 100, "channel": 0, "release_velocity": 64})]
+    );
+    swing(&mut e, clip, 0);
+    assert_eq!(
+        notes(&mut e, clip),
+        vec![json!({"pitch": 36, "start": SIXTEENTH, "length": 40, "velocity": 100, "channel": 0, "release_velocity": 64})]
+    );
+}
+
+/// Part 14: aftertouch ownership and timing survive swing round-trips, including when a wholly moved note carries pressure
+/// into the gap before the next swung note, or when a single note's swung end lands on a 1/32 line.
+#[test]
+fn swing_round_trips_aftertouch_for_overlapping_gap_and_short_notes() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
+    let key = CtrlKind::PolyPressure(36);
+    let note = |start, length| Note { pitch: 36, velocity: 100, release_velocity: 64, channel: 0, start, length };
+    let cases = [
+        // Wholly moved note carrying aftertouch into the gap before the next swung note (t74891 regression).
+        (100, vec![note(240, 430), note(720, 240)], vec![(650, 60)], vec![(730, 60)]),
+        // Overlapping twin: pressure on the first note moving to tick 750.
+        (100, vec![note(240, 700), note(720, 240)], vec![(670, 60)], vec![(750, 60)]),
+        // Overlapping twin: pressure on the second note staying at tick 750.
+        (100, vec![note(240, 700), note(720, 240)], vec![(750, 60)], vec![(750, 60)]),
+        // Single note whose swung end lands on a 1/32 line (review 6532111971).
+        (100, vec![note(240, 160)], vec![(260, 60)], vec![(340, 60)]),
+        // Two short notes in a row (sanderdewijs case) through an intermediate amount.
+        (87, vec![note(240, 60), note(720, 120)], vec![(244, 70), (300, 0), (758, 60), (840, 0)], vec![(314, 70), (370, 0), (758, 60), (840, 0)]),
+    ];
+    for (amount, initial_notes, played, swung) in cases {
+        let (mut e, clip) = fixture();
+        let id = soundcraft_model::ClipId(clip);
+        if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+            sequence.notes = initial_notes.clone();
+            sequence.ctrls = played.iter().map(|&(tick, value)| CtrlEvent { tick, channel: 0, kind: key, value }).collect();
+        }
+        swing(&mut e, clip, amount);
+        let mid: Vec<(i64, i32)> = match e.session().find_clip(id).map(|(_, c)| &c.content) {
+            Some(soundcraft_model::ClipContent::Midi { sequence }) => sequence.ctrls.iter().map(|c| (c.tick, c.value)).collect(),
+            _ => panic!("a MIDI clip"),
+        };
+        assert_eq!(mid, swung, "swung at {amount} %");
+        swing(&mut e, clip, 50);
+        swing(&mut e, clip, 0);
+        let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session().find_clip(id).map(|(_, c)| &c.content) else {
+            panic!("a MIDI clip")
+        };
+        let ctrls: Vec<(i64, i32)> = sequence.ctrls.iter().map(|c| (c.tick, c.value)).collect();
+        assert_eq!(sequence.notes, initial_notes, "notes restored from {amount} %");
+        assert_eq!(ctrls, played, "ctrls restored from {amount} %");
+    }
+}
+
+/// Split pieces of a swung clip keep rebased provenance so resetting swing restores a short note's length in the right half.
+#[test]
+fn separated_swung_clip_preserves_short_note_length_on_reset() {
+    let (mut e, clip) = fixture();
+    // Split halfway through the clip (beat 3) and place a short off-beat note in the second half.
+    let half = CLIP_LEN / 2;
+    let half_ticks = e.session().tempo.samples_to_ticks(half, e.session().sample_rate);
+    let note_start = half_ticks + SIXTEENTH;
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": note_start, "length_ticks": 40})).unwrap();
+    swing(&mut e, clip, 100);
+    e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+    e.execute("edit.separate", &json!({"at": half})).unwrap();
+    let right = e.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.start == half).unwrap().id.0;
+    assert_eq!(
+        notes(&mut e, right),
+        vec![json!({"pitch": 36, "start": SIXTEENTH + 80, "length": 40, "velocity": 100, "channel": 0, "release_velocity": 64})]
+    );
+    swing(&mut e, right, 0);
+    assert_eq!(
+        notes(&mut e, right),
+        vec![json!({"pitch": 36, "start": SIXTEENTH, "length": 40, "velocity": 100, "channel": 0, "release_velocity": 64})]
+    );
+}

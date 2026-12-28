@@ -73,7 +73,7 @@ impl Budget {
 }
 
 fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
-    for family in ["clip_fx", "elastic"] {
+    for family in PREFIXED_FAMILIES {
         let prefix = format!("{family}.{}.", id.0);
         if let Some(suffix) = key.strip_prefix(&prefix) {
             return Some(format!("{family}.{{id}}.{suffix}"));
@@ -88,7 +88,7 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
 }
 
 /// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
-const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
+const PREFIXED_FAMILIES: [&str; 3] = ["clip_fx", "elastic", "step_swing_state"];
 /// The families whose key is `<family>.<clip>`.
 const EXACT_FAMILIES: [&str; 7] =
     ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass", "clip_gain.bypass", "midi.step_swing"];
@@ -133,7 +133,7 @@ fn metadata_owner(key: &str) -> Option<u64> {
             return rest.parse().ok();
         }
     }
-    for prefix in ["clip_fx.", "elastic."] {
+    for prefix in ["clip_fx.", "elastic.", "step_swing_state."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.split_once('.').and_then(|(id, _)| id.parse().ok());
         }
@@ -260,7 +260,7 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     // tempo of its audio and a bypassed clip gain are the same for every piece, and the lengths that
     // Conform to Tempo recorded only count for a clip that is still that long. The swing of its steps
     // counts from the bar.
-    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip_gain.bypass.", "midi.step_swing."];
+    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip_gain.bypass.", "midi.step_swing.", "step_swing_state."];
     let whole_only = |key: &String| !of_pieces.iter().any(|c| key.starts_with(c));
     let keys = clip_value_keys(s, c.id).into_iter().map(|(key, _)| key).chain(clip_flag_keys(s, c.id));
     if keys.into_iter().any(whole_only) {
@@ -345,6 +345,14 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
             }
             plan.performances.push((id.0, piece));
         }
+        if let Some(state) = crate::clip_effects::swing_state(s, c.id) {
+            let delta = piece_base.saturating_sub(source_base);
+            let sliced = state.slice(in_piece, delta);
+            if let Some(encoded) = sliced.encode() {
+                plan.flags.push(format!("{}{encoded}", crate::clip_effects::step_swing_state_prefix(id)));
+            }
+            plan.rebased_swing.insert(id.0);
+        }
         sequence.notes.retain_mut(|n| {
             let Some(tick) = in_piece(n.start) else { return false };
             n.start = tick;
@@ -418,6 +426,7 @@ struct Plan {
     removed: BTreeSet<ClipId>,
     values: Vec<(String, f64)>,
     flags: Vec<String>,
+    rebased_swing: BTreeSet<u64>,
     performances: Vec<(u64, soundcraft_midi::Sequence)>,
     next_id: u64,
     selection: Range,
@@ -831,7 +840,8 @@ fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
             }
         }
         for key in clip_flag_keys(s, *old) {
-            if let Some(template) = metadata_suffix(key, *old) {
+            let skip_swing = plan.rebased_swing.contains(&new.0) && key.starts_with(crate::clip_effects::STEP_SWING_STATE);
+            if !skip_swing && let Some(template) = metadata_suffix(key, *old) {
                 plan.flags.push(template.replacen("{id}", &new.0.to_string(), 1));
             }
         }
@@ -904,6 +914,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         removed: BTreeSet::new(),
         values: Vec::new(),
         flags: Vec::new(),
+        rebased_swing: BTreeSet::new(),
         performances: Vec::new(),
         next_id: first_id,
         selection: range,

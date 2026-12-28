@@ -45,6 +45,9 @@ struct Beside {
     /// The Step Sequencer's swing, in percent.
     #[serde(default)]
     step_swing: Option<f64>,
+    /// Per-note and aftertouch provenance for Step Swing.
+    #[serde(default)]
+    step_swing_state: Option<String>,
     /// Whether its clip gain is bypassed.
     #[serde(default)]
     gain_bypassed: bool,
@@ -98,6 +101,7 @@ impl Beside {
             effects: effects.collect(),
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
             step_swing: s.edit.values.get(&step_swing_key(c.id)).copied(),
+            step_swing_state: crate::clip_effects::raw_swing_state(s, c.id),
             gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, c.id),
             performance: s.midi_originals.get(&c.id.0).cloned(),
             ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
@@ -121,6 +125,9 @@ impl Beside {
         }
         if let Some(swing) = self.step_swing.filter(|v| (0.0..=100.0).contains(v)) {
             s.edit.values.insert(step_swing_key(clip), swing);
+        }
+        if let Some(state) = self.step_swing_state.and_then(|raw| crate::clip_effects::SwingState::decode(&raw)) {
+            crate::clip_effects::set_swing_state(s, clip, &state);
         }
         if self.gain_bypassed {
             crate::clip_effects::bypass_gain(s, clip, true);
