@@ -19,6 +19,7 @@ mod plugins;
 
 pub(crate) use audio::{LowLatency, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
+pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
@@ -46,6 +47,10 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            recent_checking: None,
+            recent_opened_since: Vec::new(),
+            recent_repaint: Default::default(),
+            start_hint_frame: None,
             engine,
             player: None,
             recorder: None,
@@ -71,13 +76,22 @@ impl SoundApp {
             signal: Default::default(),
             midi_inputs: None,
             midi_scan_at: 0.0,
+            midi_output_ports: None,
+            midi_output_scan_at: 0.0,
+            midi_output_menu_open: false,
+            midi_output_scanner: Default::default(),
+            applied_midi_output: None,
+            last_midi_sync_error: None,
             midi_take: Vec::new(),
+            midi_take_sysex: Default::default(),
             midi_take_lost: 0,
             midi_preview: Default::default(),
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            #[cfg(test)]
+            arm_in_test: None,
             take_tail: None,
             take_unread: false,
             take_notice: None,
@@ -113,6 +127,7 @@ impl SoundApp {
             main_meter: MeterDisplay::default(),
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
+            fader_gesture_in_mix: false,
             stopped_volume_overrides: Default::default(),
             stopped_send_overrides: Default::default(),
             carried: std::collections::HashMap::new(),
@@ -139,8 +154,7 @@ impl SoundApp {
             synthetic_modifiers: None,
             host_modifiers: egui::Modifiers::NONE,
             cancel_synthetic_pointer: false,
-            held_press: None,
-            taken_back: None,
+            held_press: HeldPress::default(),
             injected_acks: VecDeque::new(),
             cancel_synthetic_keys: false,
             cancel_synthetic_scroll: false,
@@ -233,6 +247,8 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            freeze: None,
+            freeze_storing: false,
             stems: None,
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
@@ -301,6 +317,8 @@ impl SoundApp {
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
             self.trim_dirty |= !self.volume_trim.is_empty();
+            // The new player's MIDI output starts with no ports.
+            self.applied_midi_output = None;
         }
     }
 
@@ -421,6 +439,7 @@ impl SoundApp {
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             opening::step(self);
+            crate::freeze::step(self, ctx);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
@@ -476,6 +495,7 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
+        self.service_midi_output(self.uptime);
         self.update_midi_preview();
         // Not while the output device's answer is outstanding: the input opens on this thread,
         // through the audio system that has not answered, and would hold the window up as the
@@ -660,6 +680,8 @@ impl SoundApp {
         status_live_region(ui, &mut self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
+        } else {
+            input::forget_mix_press(&ctx);
         }
         let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
         let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();

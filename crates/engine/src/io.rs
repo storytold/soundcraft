@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod bundle;
 mod import;
 #[cfg(any(unix, windows))]
+pub(crate) fn relink_path(path: &Path) -> Result<&str> {
+    import::Link::storable(path)
+}
+#[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
 mod midi_take;
@@ -46,8 +50,8 @@ pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, p
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeEvent, add_midi_recording, add_midi_recording_from,
-    midi_record_inputs, records_midi,
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeData, MidiTakeEvent, add_midi_recording,
+    add_midi_recording_from, add_midi_take, midi_record_inputs, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
@@ -1162,7 +1166,7 @@ impl Bounce {
     /// Keeps the timing of the session `a` was taken from, for one with some of its tracks left out. Call before the
     /// first step.
     fn with_alignment(mut self, a: soundcraft_mix::Alignment) -> Self {
-        self.alignment = a;
+        self.alignment = a.clone();
         self.render.set_alignment(a);
         self
     }
@@ -1276,7 +1280,7 @@ impl Bounce {
                     self.delivered_at = 0;
                     self.measuring = false;
                     self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
-                    self.render.set_alignment(self.alignment);
+                    self.render.set_alignment(self.alignment.clone());
                     if self.conversion.is_some() {
                         self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
                             self.block.len(),
@@ -2264,7 +2268,7 @@ impl StemBounce {
             self.started += 1;
             let solo = stem_session(&self.session, *id, self.range);
             if *muted {
-                let alignment = *self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range));
+                let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
                 if !plays_sound(&solo, self.range, alignment, name, &mut self.out)? {
                     continue;
                 }
@@ -2279,7 +2283,7 @@ impl StemBounce {
         // The plugins of the tracks a stem leaves out are not made for it, but the ones it plays keep their timing: an
         // aux's chorus or an automated knob would otherwise land elsewhere than in the mix, and the stems not add up to
         // it. Measuring that makes every plugin of the session, so it waits until there is a file to write.
-        let alignment = *self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range));
+        let alignment = self.alignment.get_or_insert_with(|| soundcraft_mix::Alignment::of(&self.session, self.range)).clone();
         let job = Bounce::new(Arc::new(solo), &path, self.range, &self.opts, None, false, self.fold_stereo)?;
         Ok(Some(job.with_alignment(alignment).with_replace(replace)))
     }
@@ -2523,6 +2527,12 @@ fn write_session_at(
                 && let Some(original) = path_from(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?
             {
                 src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
+            }
+            // A live external link with no catalog identity has no fallback
+            // when the new session cannot refer to its share. Keep offline
+            // references and background backups on the existing path.
+            if !overwrite && !same_dir && src.media_identity.is_none() && src.reference.digest.is_some() && s.pool.contains(src.id) {
+                stored_path(&src.path, &p).map_err(|err| EngineError::Io(format!("{}: the new session cannot reopen this link: {err}", src.name)))?;
             }
             continue;
         }

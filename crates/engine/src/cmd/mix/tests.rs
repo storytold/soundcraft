@@ -2079,6 +2079,34 @@ fn overlapping_groups_move_a_shared_member_once() {
     assert_eq!([track(&e, "A").mixer.volume_db, track(&e, "B").mixer.volume_db, track(&e, "C").mixer.volume_db], [-3.0, -3.0, -3.0]);
 }
 
+/// An ordinary grouped move must not alter a relative Trim fader's base.
+#[test]
+fn trim_enabled_group_member_keeps_its_base_volume() {
+    let mut e = Engine::default();
+    for (name, db) in [("A", -10.0), ("B", -8.0), ("C", -6.0)] {
+        e.execute("track.new", &json!({"name":name,"format":"mono"})).unwrap();
+        e.execute("mix.volume", &json!({"track":name,"db":db})).unwrap();
+    }
+    e.execute("track.group", &json!({"tracks":["A","B","C"],"attributes":["volume"]})).unwrap();
+    e.execute("mix.automation_mode", &json!({"track":"B","mode":"latch"})).unwrap();
+    e.execute("mix.volume_trim", &json!({"track":"B","enabled":true})).unwrap();
+    let b = track(&e, "B").id;
+    let c = track(&e, "C").id;
+    e.execute(
+        "mix.volume",
+        &json!({"track":"A","db":-7.0,"group_from_db":-10.0,
+        "group_levels":[{"track":b.0,"db":-20.0},{"track":c.0,"db":-6.0}]}),
+    )
+    .unwrap();
+    assert_eq!(track(&e, "A").mixer.volume_db, -7.0);
+    assert_eq!(track(&e, "B").mixer.volume_db, -8.0);
+    assert_eq!(track(&e, "C").mixer.volume_db, -3.0);
+    assert!(track(&e, "B").lane(&crate::cmd::trim_param()).is_none());
+    // Explicit base-level commands remain available to scripts.
+    e.execute("mix.volume", &json!({"track":"B","db":-9.0})).unwrap();
+    assert_eq!(track(&e, "B").mixer.volume_db, -9.0);
+}
+
 /// Relative links keep each member's offset, stop at the control's end, and leave other slots alone.
 #[test]
 fn relative_links_keep_offsets_clamp_and_stay_in_their_slot() {

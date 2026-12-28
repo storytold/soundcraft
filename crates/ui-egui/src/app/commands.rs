@@ -43,7 +43,16 @@ impl SoundApp {
         let special_clear = clears_trim_special(id);
         let copying = self.is_playing() && matches!(id, "track.split_into_mono" | "track.duplicate" | "track.commit" | "track.bounce");
         let writer = soundcraft_engine::cmd::edits_trim_lane(id, params);
-        if !writer && !matches!(id, "mix.volume_trim" | "mix.automation_mode") && !clear && !fold && !lane_clear && !special_clear && !copying {
+        let indirect_writer = matches!(id, "automation.write_to_current" | "automation.write_to_all");
+        if !writer
+            && !indirect_writer
+            && !matches!(id, "mix.volume_trim" | "mix.automation_mode")
+            && !clear
+            && !fold
+            && !lane_clear
+            && !special_clear
+            && !copying
+        {
             return Ok(Vec::new());
         }
         let mut tracks = soundcraft_engine::cmd::tracks_required(&self.engine, id, params).map_err(|e| e.to_string())?;
@@ -59,6 +68,9 @@ impl SoundApp {
                 return Err(crate::localization::text("Stop playback or leave Write mode before copying this track").into());
             }
             return Ok(Vec::new());
+        }
+        if indirect_writer {
+            tracks.retain(|track| self.engine.session().track(*track).is_some_and(|t| soundcraft_engine::cmd::writes_current_trim(id, t)));
         }
         if id == "mix.automation_mode" {
             tracks = tracks.into_iter().flat_map(|t| soundcraft_engine::cmd::grouped_ids(self.engine.session(), t, "automation_mode")).collect();
@@ -82,7 +94,7 @@ impl SoundApp {
             });
         }
         if tracks.iter().any(|t| {
-            if writer || clear || special_clear || (lane_clear && params["param"].is_string()) {
+            if writer || indirect_writer || clear || special_clear || (lane_clear && params["param"].is_string()) {
                 self.trim_lane_owned(*t)
             } else {
                 (id != "mix.automation_mode" || self.volume_trim.contains_key(t) || params["mode"] == "trim") && self.trim_locked(*t)
@@ -101,6 +113,7 @@ impl SoundApp {
 
     fn refresh_trim_after_command(&mut self, id: &str, params: &Value, targets: Vec<TrackId>) {
         if soundcraft_engine::cmd::edits_trim_lane(id, params)
+            || matches!(id, "automation.write_to_current" | "automation.write_to_all")
             || matches!(id, "automation.clear" | "track.clear_trim_automation" | "track.coalesce_trim")
             || clears_trim_special(id)
         {
@@ -255,6 +268,15 @@ impl SoundApp {
             return;
         }
         let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
+        if self.ui.insert_slots == crate::mix_window::InsertLayout::List {
+            // The lists have every slot: they only have to scroll to it.
+            let one = inserted["track"].as_u64();
+            let many = inserted["inserted"].as_array().into_iter().flatten().filter_map(|t| t["track"].as_u64());
+            for track in one.into_iter().chain(many) {
+                self.extra.insert_reveals.ask(TrackId(track), slot);
+            }
+            return;
+        }
         let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
         let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
         let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
@@ -561,11 +583,36 @@ impl SoundApp {
 
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_following(id, params, true)
+        let revision = self.engine.revision;
+        let result = self.run_following(id, params, true);
+        let result = match result {
+            Ok(result) => {
+                // A control request is told what Cancel Take did, not only that it was queued: with
+                // nothing else waiting for the transport, it is carried out here (a keypress waits for the
+                // frame's transport pass as before). Behind other requests it waits for that pass too, and
+                // the reply says so.
+                if id == "transport.cancel_take" && self.remote_request {
+                    if self.engine.transport_requests == [soundcraft_engine::TransportRequest::CancelTake] {
+                        self.engine.transport_requests.clear();
+                        Ok(self.cancel_take_requested())
+                    } else {
+                        Ok(serde_json::json!({"result": "queued", "reason": "other transport requests were waiting; the cancel runs with them"}))
+                    }
+                } else {
+                    Ok(result)
+                }
+            }
+            err => err,
+        };
+        if revision != self.engine.revision {
+            self.audio_health_report = None;
+        }
+        result
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
-    /// notes and moves its selection itself, so [`Self::run`]'s general follow-up is left out.
+    /// notes and moves its selection itself, so [`Self::run`]'s follow-up of the selection is left out; the note the
+    /// piano roll's keyboard is on follows either way.
     /// An Erase drag still ends when the edit changed the notes: an arrow key pressed during the
     /// drag could otherwise put a note in its path (#2919).
     pub(crate) fn run_note_edit(&mut self, id: &str, params: Value) -> Result<Value, String> {
@@ -575,6 +622,30 @@ impl SoundApp {
             midi_editor::drop_erase_if_changed(self, &before);
         }
         result
+    }
+
+    /// A freeze from a script or an agent, while the window renders another: it would read the
+    /// plugins' states, which the running one no longer compares with.
+    fn refuse_second_freeze(&mut self, id: &str) -> Result<(), String> {
+        if id != "track.freeze" || self.freeze.is_none() || self.freeze_storing {
+            return Ok(());
+        }
+        let refused = crate::localization::text("Finish or cancel the freeze first").to_string();
+        self.ui.say(refused.clone());
+        Err(refused)
+    }
+
+    /// Before a freeze: `params` with the value it sets, and the plugins' states taken.
+    fn ready_to_freeze(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        if id != "track.freeze" || self.freeze_storing {
+            return Ok(params);
+        }
+        let params = soundcraft_engine::freeze::with_value(&self.engine, params);
+        if let Err(e) = self.capture_plugin_states_to_freeze(&params) {
+            self.ui.say(e.clone());
+            return Err(e);
+        }
+        Ok(params)
     }
 
     /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
@@ -616,6 +687,7 @@ impl SoundApp {
         {
             return Err(self.ui.status.clone());
         }
+        self.refuse_second_freeze(id)?;
         if let Some(r) = self.run_recovery(id, &params).or_else(|| menus::run_ui_command(self, id, &params)) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
@@ -652,7 +724,7 @@ impl SoundApp {
         } else {
             self.store_taken_plugin_states(id, &params)?;
         }
-        let mut params = params;
+        let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
@@ -689,6 +761,7 @@ impl SoundApp {
         // and wherever it came from (a menu, a shortcut, another client), the editor has to
         // follow the notes if the command changes them (#2836).
         let notes_before = follow_notes.then(|| midi_editor::notes_in_use(self)).flatten();
+        let focus_before = midi_editor::notes_under_focus(self);
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
@@ -744,6 +817,7 @@ impl SoundApp {
                         midi_editor::follow_notes(self, clip, before.as_deref(), &v);
                     }
                 }
+                midi_editor::follow_focused_note(self, focus_before, &v);
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
                 self.say_warning(id, &v);
                 if id == "app.quit" {

@@ -185,8 +185,8 @@ fn host_message(context: *mut FUnknown) -> Option<ComPtr<IMessage>> {
 }
 
 /// Writes the message's one binary payload and posts it. The caller may rewrite and post the
-/// same object again before the host's delivery idle: deferred delivery is specified to carry
-/// the object's newest contents, not a send-time snapshot.
+/// same object again before the host's delivery idle: each delivery carries what the object held
+/// when it was posted.
 fn post_fixture_sync(peer: &ComPtr<IConnectionPoint>, message: &ComPtr<IMessage>, payload: u32) {
     unsafe {
         let attrs = message.getAttributes();
@@ -440,7 +440,7 @@ impl IAudioProcessorTrait for GainProcessor {
         // Offline renders have no UI idle loop of their own: post the sync message here, like
         // NI's processors do every block, so the tests can check which thread delivers it. From
         // the second block, rewrite the reusable host message and post it twice before the idle:
-        // both deliveries are specified to observe the newest payload, not a send-time snapshot.
+        // each delivery has to bring the payload of its own post.
         if d.processMode == ProcessModes_::kOffline as i32
             && let Some((peer, message)) = &*self.conn.lock().unwrap()
         {
@@ -605,9 +605,9 @@ impl IConnectionPointTrait for GainController {
             return kResultOk;
         }
         // `notify` is a UI-thread call in the VST3 contract. Report the thread it ran on as a
-        // Level edit the host's tests read back. The repeated-send pair must both contain the
-        // odd, newest payload: an even first payload would mean the host snapshotted it before
-        // the rewrite, which is not the deferred-delivery semantics.
+        // Level edit the host's tests read back. Of a repeated-send pair the first must bring the
+        // even payload and the second the odd one after it: the odd one twice means the rewrite
+        // reached the message that was already posted.
         let on_ui_thread = os_thread() == ENTRY_THREAD.load(Ordering::SeqCst);
         let payload = fixture_sync_payload(message);
         let mut check = self.conn_check.lock().unwrap();
@@ -618,8 +618,8 @@ impl IConnectionPointTrait for GainController {
         } else if check.deliveries % 2 == 0 {
             check.pair_payload = payload;
         } else {
-            let repeated_newest = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first == last && last % 2 == 1);
-            if repeated_newest {
+            let each_its_own = matches!((check.pair_payload.take(), payload), (Some(first), Some(last)) if first % 2 == 0 && last == first + 1);
+            if each_its_own {
                 report += 0.5;
             }
         }

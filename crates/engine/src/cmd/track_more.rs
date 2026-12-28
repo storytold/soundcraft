@@ -19,6 +19,14 @@ pub fn trim_param() -> AutoParam {
     AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }
 }
 
+/// A copied track has no held Trim fader. Do not arm Write over an existing
+/// ride; the user can deliberately re-arm it after the copy.
+pub(crate) fn protect_copied_trim(track: &mut Track, trim: bool) {
+    if trim && track.mixer.automation_mode == AutomationMode::Write && track.lane(&trim_param()).is_some_and(|lane| !lane.points.is_empty()) {
+        track.mixer.automation_mode = AutomationMode::Read;
+    }
+}
+
 const PRESET_FORMAT: &str = "soundcraft-track-preset";
 
 /// Bypass Inserts for the insert sections after F-J, as many as the insert slots fill.

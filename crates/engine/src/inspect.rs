@@ -29,6 +29,9 @@ fn clip_json(e: &Engine, c: &Clip) -> Value {
     if !c.gain_env.is_empty() {
         v["gain_envelope"] = json!(c.gain_env);
     }
+    if soundcraft_mix::clip_gain_bypassed(s, c.id) {
+        v["gain_bypassed"] = json!(true);
+    }
     v
 }
 

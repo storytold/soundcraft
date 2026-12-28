@@ -5680,6 +5680,79 @@ fn trim_after_pass_rejects_a_lossy_fold_but_keeps_the_recorded_offset() {
     assert!(app.ui.status.contains("outside the volume lane range"), "{}", app.ui.status);
 }
 
+/// A plugin can give other settings each time it is asked, with nobody touching it.
+#[test]
+fn an_autosave_during_a_freeze_does_not_stop_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-freeze-autosave-{}", std::process::id()));
+    let mut e = soundcraft_engine::demo::demo_engine();
+    e.execute("mix.insert", &json!({"track": "Kick", "slot": "a", "plugin": "gain"})).unwrap();
+    let kick = e.session().track_by_name("Kick").unwrap().id;
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let gives = |app: &SoundApp, state: &'static [u8]| {
+        app.player.as_ref().unwrap().set_state_reader(kick, 0, Box::new(move || Some(state.to_vec())));
+    };
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(dir.clone());
+    gives(&app, b"settings");
+    let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    h.run_steps(1);
+    let app = h.state_mut();
+    crate::freeze::start(app, json!({"tracks": ["Kick"]}));
+    assert!(app.freeze.is_some(), "{}", app.ui.status);
+    gives(app, b"settings, with an automated knob elsewhere");
+    app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+    for _ in 0..100_000 {
+        if h.state().freeze.is_none() {
+            break;
+        }
+        h.step();
+    }
+    let app = h.state();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(app.engine.session().track(kick).unwrap().frozen, "{}", app.ui.status);
+}
+
+/// What a plugin on another track changes by itself during a freeze is stored as soon as the freeze is over.
+#[test]
+fn an_autosave_due_during_a_freeze_follows_it() {
+    for cancel in [false, true] {
+        let dir = std::env::temp_dir().join(format!("soundcraft-freeze-autosave-due-{}-{cancel}", std::process::id()));
+        let mut e = soundcraft_engine::demo::demo_engine();
+        for track in ["Kick", "Snare"] {
+            e.execute("mix.insert", &json!({"track": track, "slot": "a", "plugin": "gain"})).unwrap();
+        }
+        let [kick, snare] = ["Kick", "Snare"].map(|t| e.session().track_by_name(t).unwrap().id);
+        let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+        let mut app = SoundApp::new(e, Some(player), Services::default());
+        app.autosave_dir = Some(dir.clone());
+        let gives = |app: &SoundApp, state: &'static [u8]| {
+            app.player.as_ref().unwrap().set_state_reader(snare, 0, Box::new(move || Some(state.to_vec())));
+        };
+        gives(&app, b"settings");
+        crate::freeze::start(&mut app, json!({"tracks": ["Kick"]}));
+        assert!(app.freeze.is_some(), "{}", app.ui.status);
+        gives(&app, b"another program");
+        app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+        app.autosave();
+        if cancel {
+            app.freeze = None;
+        }
+        let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+        for _ in 0..100_000 {
+            if h.state().freeze.is_none() {
+                break;
+            }
+            h.step();
+        }
+        h.run_steps(1);
+        let s = h.state().engine.session_arc();
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = s.track(snare).unwrap().mixer.inserts[0].as_ref().unwrap().state_bytes();
+        assert_eq!((s.track(kick).unwrap().frozen, kept.as_deref()), (!cancel, Some(&b"another program"[..])));
+    }
+}
+
 /// A knob turned in a plugin's window during playback with a track in Touch, and right after it a control dragged in
 /// SoundCraft's own window with a real press: two steps.
 #[test]
@@ -5951,10 +6024,10 @@ fn trim_ordinary_write_and_latch_can_change_mode_while_playing() {
     }
 }
 
-/// A new track produced from a Write Trim track must not overwrite the source's base ride.
+/// Copies of a Write Trim track preserve both the base ride and the recorded offset.
 #[test]
-fn trim_split_and_commit_keep_write_on_the_relative_lane() {
-    for cmd in ["track.split_into_mono", "track.commit", "track.bounce"] {
+fn trim_track_copies_preserve_both_recorded_rides_on_play() {
+    for cmd in ["track.duplicate", "track.split_into_mono", "track.commit", "track.bounce"] {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         app.run("track.new", json!({"kind":"audio","format":"stereo","name":"Vox"})).unwrap();
         let id = app.engine.session().track_by_name("Vox").unwrap().id;
@@ -5967,12 +6040,16 @@ fn trim_split_and_commit_keep_write_on_the_relative_lane() {
         app.run("automation.set_point", json!({"track":id.0,"at":48_000,"value":-6.0})).unwrap();
         app.run("mix.automation_mode", json!({"track":id.0,"mode":"write"})).unwrap();
         app.set_volume_trim(id, true);
+        app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+        app.run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":48_000,"value":-2.0})).unwrap();
         let known: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).collect();
         app.run(cmd, json!({"tracks":[id.0]})).unwrap();
         let made: Vec<_> = app.engine.session().tracks.iter().filter(|t| !known.contains(&t.id)).map(|t| t.id).collect();
         assert!(!made.is_empty(), "{cmd}");
         for &id in &made {
-            assert!(app.volume_trim_active(app.engine.session().track(id).unwrap()), "{cmd}");
+            let track = app.engine.session().track(id).unwrap();
+            assert!(app.volume_trim_active(track), "{cmd}");
+            assert_eq!(track.mixer.automation_mode, soundcraft_model::AutomationMode::Read, "{cmd}");
         }
         app.run("transport.locate", json!({"at":0})).unwrap();
         app.run("transport.play", json!({})).unwrap();
@@ -5984,8 +6061,39 @@ fn trim_split_and_commit_keep_write_on_the_relative_lane() {
             assert_eq!(lane.value_at(0, 0.0), -10.0, "{cmd}: {}", t.name);
             assert_eq!(lane.value_at(24_000, 0.0), -8.0, "{cmd}: {}", t.name);
             assert_eq!(lane.value_at(48_000, 0.0), -6.0, "{cmd}: {}", t.name);
+            let trim = t.lane(&crate::app::volume_trim_param()).unwrap();
+            assert_eq!(trim.value_at(0, 0.0), 3.0, "{cmd}: {}", t.name);
+            assert_eq!(trim.value_at(24_000, 0.0), 0.5, "{cmd}: {}", t.name);
+            assert_eq!(trim.value_at(48_000, 0.0), -2.0, "{cmd}: {}", t.name);
         }
     }
+}
+
+#[test]
+fn trim_indirect_range_writers_respect_lane_ownership() {
+    let (mut app, id, sec) = kick_ride("write");
+    let other = app.engine.session().track_by_name("Lead").unwrap().id;
+    app.set_volume_trim(id, true);
+    app.adjust_volume_trim(id, 3.0);
+    app.run("transport.locate", json!({"at":0})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 5);
+    assert!(app.trim_lane_owned(id));
+    let param = crate::app::volume_trim_param();
+    let curve =
+        |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().map(|pt| (pt.at, pt.value)).collect::<Vec<_>>();
+    app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, sec);
+    app.run("track.view", json!({"track":id.0,"view":"plugin:255:trim"})).unwrap();
+    let before = curve(&app);
+    for command in ["automation.write_to_all", "automation.write_to_current"] {
+        assert!(app.run(command, json!({"tracks":[id.0]})).is_err(), "{command}");
+        assert_eq!(curve(&app), before, "{command} must not edit the owned lane");
+        app.run(command, json!({"tracks":[other.0]})).unwrap();
+    }
+    app.run("track.view", json!({"track":id.0,"view":"volume"})).unwrap();
+    app.run("automation.write_to_current", json!({"tracks":[id.0]})).unwrap();
+    assert_eq!(curve(&app), before, "writing the displayed base lane does not change Trim");
+    stop_pass(&mut app);
 }
 
 #[test]
