@@ -174,6 +174,10 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// The command whose error `status` was set to, with that error, so the command's next success
+    /// can take the error away. See [`SoundApp::show_command_error`].
+    #[serde(skip)]
+    pub status_error: Option<(String, String)>,
     /// A status message screen readers should hear: published as a live region while the status
     /// line still shows it (see `app::status_live_region`).
     #[serde(skip)]
@@ -367,6 +371,7 @@ impl Default for UiState {
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            status_error: None,
             announcement: String::new(),
             announcements: 0,
             kept_announcements: Vec::new(),

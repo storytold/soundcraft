@@ -1366,7 +1366,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
+                        // Not a setting, so not in `cur`: the command whose error the status line shows.
+                        let status_error = app.ui.status_error.take();
                         crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
+                        app.ui.status_error = status_error;
                         #[cfg(any(unix, windows))]
                         {
                             app.ui.media_catalog = app.engine.media_catalog.clone();
