@@ -13,6 +13,9 @@ Plugins, in the insert and instrument menus and in the plug-in panels. They are 
   same parameters and the same sound (nothing of JUCE is in it), and the window `crates/ui-egui/src/panels/daft_mug`. The
   samples are saved with the session. It reads and writes the plug-in's presets and kits (`.dmpad`, `.dmkit`). The
   plug-in's assistant is not in it. A session that used the VST3 still opens with the VST3.
+- **Soundshed Guitar** (<https://github.com/webprofusion/soundshed-guitar>, AGPL-3.0, menu Guitar) is installed with its
+  own installer, from <https://guitar.soundshed.com/downloads>: its window needs files that the installer puts beside the
+  system's. The app finds it as a CLAP or a VST3 plug-in. Its name and logo aren't ours to use for anything else.
 - **To update:** take `<name>-plugins-windows.zip` (or `-linux.zip`, `-macos-universal.zip`) from the latest release of
   each project and put its `.clap` in the folder.
 - **The built-in effects** they replace are no longer offered, but are still there: sessions that use them sound as they

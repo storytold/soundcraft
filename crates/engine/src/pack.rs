@@ -18,6 +18,8 @@ pub const FOLDER: &str = "plug-ins";
 pub enum Found {
     /// By its CLAP id, which is the same everywhere.
     Clap(&'static str),
+    /// By its CLAP id, or by its name among the VST3 plug-ins: an installer may put only one of the two.
+    ClapOrVst3(&'static str, &'static str),
     /// It is built in, by its id.
     BuiltIn(&'static str),
 }
@@ -98,6 +100,15 @@ pub const MENUS: &[(&str, &[PackPlugin])] = &[
             home: "https://github.com/Tigroufou29/daft_mug",
         }],
     ),
+    (
+        "Guitar",
+        &[PackPlugin {
+            name: "Soundshed Guitar",
+            kind: Kind::Effect,
+            found: Found::ClapOrVst3("clap:com.soundshed.guitar", "Soundshed Guitar"),
+            home: "https://guitar.soundshed.com/downloads",
+        }],
+    ),
 ];
 
 /// The built-in effects they stand in for. What they don't replace stays: RELAY, the utilities, dither, and the
@@ -170,8 +181,13 @@ pub enum Installed {
 impl PackPlugin {
     /// Looks it up in the hosts' last scans. Nothing is scanned or loaded.
     pub fn installed(&self) -> Installed {
+        let clap = |id: &str| soundcraft_clap_host::cached().map(|l| l.iter().any(|d| d.id == id).then(|| id.to_owned()));
         let id = match self.found {
-            Found::Clap(id) => soundcraft_clap_host::cached().map(|l| l.iter().any(|d| d.id == id).then(|| id.to_owned())),
+            Found::Clap(id) => clap(id),
+            Found::ClapOrVst3(id, name) => match clap(id) {
+                Some(None) => soundcraft_vst3_host::cached().map(|l| l.iter().find(|d| d.name == name).map(|d| d.id.clone())),
+                found => found,
+            },
             Found::BuiltIn(id) => Some(Some(id.to_owned())),
         };
         match id {
@@ -193,13 +209,13 @@ mod tests {
             assert!(soundcraft_dsp::plugin_info(id).is_some_and(|p| !p.is_instrument), "{id}");
         }
         let all: Vec<&PackPlugin> = MENUS.iter().flat_map(|(_, l)| *l).collect();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 17);
         let sampler = all.iter().find(|p| p.kind == Kind::Instrument).unwrap();
         assert_eq!(sampler.installed(), Installed::Yes("daft_mug".into()));
         assert!(soundcraft_dsp::plugin_info("daft_mug").is_some_and(|p| p.is_instrument));
         for (i, p) in all.iter().enumerate() {
             assert!(all[..i].iter().all(|o| o.found != p.found && o.name != p.name), "{}", p.name);
-            assert!(p.home.starts_with("https://github.com/"));
+            assert!(p.home.starts_with("https://"));
         }
     }
 

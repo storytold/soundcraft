@@ -19,8 +19,13 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if bg.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
-    // Between its controls a double click goes to the track's strip in the mixer, as its mixer button does.
-    if bg.double_clicked() && track.kind != TrackKind::Video {
+    // On its menus (track view, voice, automation) and between its controls, a double click goes to the track's strip in the
+    // mixer, as its mixer button does.
+    if (bg.double_clicked() || double_clicked_menus(ui, head)) && track.kind != TrackKind::Video {
+        egui::Popup::close_all(ui.ctx());
+        if !app.engine.session().edit.selected_tracks.contains(&id) {
+            click_track(app, id, egui::Modifiers::NONE, in_edit_window);
+        }
         let _ = app.run("window.mix_track", json!({"track": id.0}));
     }
     // What its menu opens gives the focus back to the name plate, because the background can't take it.
@@ -56,6 +61,19 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     }
     // Last, so a slot inside the header takes a drop on it first.
     crate::plugin_browser::drop_target(app, ui, &bg, crate::plugin_browser::DropTarget::Track(id));
+}
+
+/// Whether the rows of menus under the header's buttons were double-clicked: the first click opens the menu there, the second
+/// closes it. The freeze key is left out.
+fn double_clicked_menus(ui: &Ui, head: Rect) -> bool {
+    let twice = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+    let Some(at) = ui.input(|i| i.pointer.interact_pos()).filter(|at| twice && head.contains(*at) && ui.clip_rect().contains(*at)) else {
+        return false;
+    };
+    let d = at - head.min;
+    let menus = (37.0..76.0).contains(&d.y) && d.x >= 15.0 && d.x < HEADER_W - METER_W;
+    let freeze = d.y >= 57.0 && d.x < 30.0;
+    menus && !freeze && ui.ctx().layer_id_at(at) == Some(ui.layer_id())
 }
 
 /// The colour strip: a click selects the track as the header does and opens its colour wheel, a double click opens the Color

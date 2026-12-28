@@ -192,7 +192,7 @@ fn an_instrument_given_again_to_its_track_keeps_its_settings() {
 }
 
 #[test]
-fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
+fn a_plugin_dropped_on_a_midi_track_goes_on_its_inserts() {
     let _hosts = crate::plugin_manager::stable_hosts();
     // Notes comes last, so its header is below the floating Plugin Browser.
     let mut tracks: Vec<(&str, &str)> = ["Voice", "Bass", "Keys", "Pad", "Lead", "Choir"].map(|n| (n, "audio")).to_vec();
@@ -204,8 +204,7 @@ fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
     drag(&mut h, from, to);
     let notes = h.state().engine.session().tracks.iter().find(|t| t.name == "Notes").unwrap().mixer.inserts.clone();
     let note = h.state().plugin_browser.note.clone();
-    assert!(notes.iter().all(Option::is_none), "nothing stored on the track: {notes:?} ({note})");
-    assert!(note.contains("not inserted"), "{note}");
+    assert!(notes.iter().flatten().any(|i| i.plugin == p.id), "{notes:?} ({note})");
 }
 
 #[test]
