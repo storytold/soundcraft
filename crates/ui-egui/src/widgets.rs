@@ -490,8 +490,8 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
 }
 
 /// A track's volume [`fader`]; `record` draws its cap red, as a record-enabled audio track's
-/// fader is while it shows and sets the record level (Pro Tools p.776, p.784), and gives it the
-/// accessible description "Record level".
+/// fader is while it shows and sets the record level (Pro Tools p.776, p.784), marks it with an
+/// "R", and gives it the accessible description "Record level".
 pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, record: bool) -> Option<f32> {
     let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
@@ -528,6 +528,8 @@ pub fn track_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, reco
     if record {
         rounded_vgradient(p, face, 2.0, t.rec.lerp_to_gamma(Color32::WHITE, 0.35), t.rec.lerp_to_gamma(Color32::BLACK, 0.3));
         p.rect_filled(lower, 0.0, t.rec);
+        // An "R" on the cap, so the mode shows without the colour.
+        p.text(pos2(face.center().x, face.min.y + 9.0), Align2::CENTER_CENTER, "R", bold(10.0), Color32::BLACK);
     } else {
         rounded_vgradient(p, face, 2.0, g(236), g(104));
         vgradient(p, lower, g(214), g(150));

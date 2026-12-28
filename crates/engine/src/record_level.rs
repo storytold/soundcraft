@@ -24,7 +24,7 @@ pub fn record_level_key(track: TrackId) -> String {
 
 /// `tr`'s record level in dB: the saved one, or its play level when it has none.
 pub fn record_volume_db(s: &Session, tr: &Track) -> f32 {
-    s.edit.values.get(&record_level_key(tr.id)).map(|&v| v as f32).filter(|v| v.is_finite()).map_or(tr.mixer.volume_db, |v| v.clamp(-144.0, 12.0))
+    s.edit.values.get(&record_level_key(tr.id)).copied().filter(|v| v.is_finite()).map_or(tr.mixer.volume_db, |v| v.clamp(-144.0, 12.0) as f32)
 }
 
 /// Stores `tr`'s record level. Only audio tracks have one.
@@ -197,6 +197,14 @@ mod tests {
         e.session_mut().edit.values.insert(record_level_key(t), 99.0);
         let tr = e.session().track(t).unwrap();
         assert_eq!(record_volume_db(e.session(), tr), 12.0);
+        for (huge, clamped) in [(1e39, 12.0), (-1e39, -144.0), (f64::MAX, 12.0), (f64::MIN, -144.0)] {
+            e.session_mut().edit.values.insert(record_level_key(t), huge);
+            let tr = e.session().track(t).unwrap();
+            assert_eq!(record_volume_db(e.session(), tr), clamped, "{huge} is clamped, not ignored");
+        }
+        e.session_mut().edit.values.insert(record_level_key(t), f64::INFINITY);
+        let tr = e.session().track(t).unwrap();
+        assert_eq!(record_volume_db(e.session(), tr), -6.0);
         e.session_mut().edit.values.insert(record_level_key(t), f64::NAN);
         let tr = e.session().track(t).unwrap();
         assert_eq!(record_volume_db(e.session(), tr), -6.0);
