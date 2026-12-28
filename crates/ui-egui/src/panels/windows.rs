@@ -149,6 +149,8 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
 fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
     win(ctx, &mut open, "System Usage", vec2(320.0, 140.0), |ui| {
+        // The figures change without input: look again when the memory sampler has a new reading.
+        ui.ctx().request_repaint_after(crate::system_usage::SAMPLE_EVERY);
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         ui.label(crate::localized_format!(
             "Audio: {}",

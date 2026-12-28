@@ -15,10 +15,11 @@ pub struct Usage {
     pub disk_cache_bytes: u64,
     /// Sources played from disk.
     pub streamed_files: usize,
-    /// Samples the audio thread wanted from disk before they were read (each played as silence),
-    /// since the session opened.
+    /// Samples the audio thread wanted from disk before they were read (each played as silence):
+    /// those of the streams the session holds, and the registry's since the session opened.
     pub late_samples: u64,
-    /// Failed reads of files played from disk: read-ahead for playback and reads for exports.
+    /// Failed reads of files played from disk: read-ahead for playback (a block it cannot read is
+    /// counted once, not on each retry) and reads for exports.
     pub failed_reads: u64,
 }
 
@@ -57,8 +58,10 @@ pub fn mib(bytes: u64) -> f64 {
 }
 
 /// The process's resident memory (working set) in bytes, as last sampled; `None` where the system
-/// does not say, before the first sample, after a failed one, and when the last sample is older
-/// than [`STALE_AFTER_MS`] (the system's tool did not answer). The first call starts a background
+/// does not say (the web has no clock or tool to ask), before the first sample, after a failed one,
+/// and when the last sample is older than [`STALE_AFTER_MS`] (the system's tool did not answer). A
+/// sample left from before the sampler paused counts as that old only from the call that wakes the
+/// sampler, so it stays until the woken sampler replaces it. The first call starts a background
 /// thread that asks the system at once and then every two seconds while this function is being
 /// called; it pauses after [`PAUSE_AFTER_MS`] without a call and the next call wakes it. No call
 /// waits for the system (this crate keeps to safe code, so it reads what the system's own tools
@@ -67,8 +70,17 @@ pub fn process_memory() -> Option<u64> {
     use std::sync::atomic::Ordering;
     static STARTED: std::sync::Once = std::sync::Once::new();
     static SAMPLER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+    // `std::time::Instant::now` panics on the web, where there is nothing to sample either.
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    let now = now_ms();
+    // Whether the sampler has paused (or is about to), so a sample it left behind is not old yet.
+    if is_idle(now, LAST_ASKED_MS.load(Ordering::Relaxed)) {
+        WOKEN_MS.store(now, Ordering::Relaxed);
+    }
     // Before waking the sampler, so it never sees this call as idle time.
-    LAST_ASKED_MS.store(now_ms(), Ordering::Relaxed);
+    LAST_ASKED_MS.store(now, Ordering::Relaxed);
     STARTED.call_once(|| {
         let sampler = std::thread::Builder::new().name("memory usage".into()).spawn(|| {
             loop {
@@ -87,12 +99,12 @@ pub fn process_memory() -> Option<u64> {
     if let Some(sampler) = SAMPLER.get() {
         sampler.unpark();
     }
-    let fresh = is_fresh(now_ms(), PROCESS_SAMPLED_MS.load(Ordering::Relaxed));
+    let fresh = is_fresh(now_ms(), PROCESS_SAMPLED_MS.load(Ordering::Relaxed), WOKEN_MS.load(Ordering::Relaxed));
     Some(PROCESS_BYTES.load(Ordering::Relaxed)).filter(|b| *b > 0 && fresh)
 }
 
 /// How often the sampler asks the system.
-const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+pub const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 /// The sampler pauses when nobody has asked for the figure for longer than this.
 const PAUSE_AFTER_MS: u64 = 10_000;
 /// A sample older than this is not shown.
@@ -109,9 +121,11 @@ fn is_idle(now_ms: u64, last_asked_ms: u64) -> bool {
     now_ms.saturating_sub(last_asked_ms) > PAUSE_AFTER_MS
 }
 
-/// A sample was taken (`sampled_ms` is not 0) and is no older than [`STALE_AFTER_MS`].
-fn is_fresh(now_ms: u64, sampled_ms: u64) -> bool {
-    sampled_ms != 0 && now_ms.saturating_sub(sampled_ms) <= STALE_AFTER_MS
+/// A sample was taken (`sampled_ms` is not 0) and is no older than [`STALE_AFTER_MS`], its age
+/// counted from `woken_ms` (when a call last found the sampler paused) if that is later than the
+/// sample: the sampler has not had the time to replace it yet.
+fn is_fresh(now_ms: u64, sampled_ms: u64, woken_ms: u64) -> bool {
+    sampled_ms != 0 && now_ms.saturating_sub(sampled_ms.max(woken_ms)) <= STALE_AFTER_MS
 }
 
 /// The last sampled resident memory in bytes; 0 means not reported.
@@ -120,6 +134,8 @@ static PROCESS_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static PROCESS_SAMPLED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When [`process_memory`] was last called ([`now_ms`]).
 static LAST_ASKED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When a call last found the sampler paused ([`now_ms`]); 0 if none has.
+static WOKEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Keeps `sample` as the figure; a failed sample (`None`) clears it to "not reported".
 fn store_sample(bytes: &std::sync::atomic::AtomicU64, sample: Option<u64>) {
@@ -215,9 +231,16 @@ mod tests {
         assert!(!is_idle(PAUSE_AFTER_MS + 1, 1), "exactly at the limit is not idle");
         assert!(is_idle(PAUSE_AFTER_MS + 2, 1));
         assert!(!is_idle(1, 5), "a clock that went back is not idle");
-        assert!(!is_fresh(100, 0), "no sample yet");
-        assert!(is_fresh(STALE_AFTER_MS + 1, 1));
-        assert!(!is_fresh(STALE_AFTER_MS + 2, 1));
+        assert!(!is_fresh(100, 0, 0), "no sample yet");
+        assert!(is_fresh(STALE_AFTER_MS + 1, 1, 0));
+        assert!(!is_fresh(STALE_AFTER_MS + 2, 1, 0));
+        // The sampler paused after the sample, and a call woke it much later: the sample stays
+        // until the woken sampler replaces it, then a hung tool lets it age out again.
+        let woken = 5 * PAUSE_AFTER_MS;
+        assert!(is_fresh(woken, 1, woken), "the call that wakes the sampler still gets the figure");
+        assert!(is_fresh(woken + STALE_AFTER_MS, 1, woken));
+        assert!(!is_fresh(woken + STALE_AFTER_MS + 1, 1, woken), "a tool that never answers clears it");
+        assert!(is_fresh(woken + 1, woken, woken - 1), "a sample taken after the wake counts from itself");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
