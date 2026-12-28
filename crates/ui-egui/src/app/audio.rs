@@ -77,8 +77,9 @@ impl SoundApp {
             self.ui.status = reset_reopen_status(&pending, silent);
             return;
         }
-        // What a clock failure stopped, while the idle recovery may still answer it: its status
-        // keeps saying so instead of replacing the stop's notice (and the take kept).
+        // What a clock failure, stall or lost device stopped, while the idle recovery may still
+        // answer it: its status keeps saying so instead of replacing the stop's notice (and the
+        // take kept).
         let clock_stop = self.clock_stop.filter(|(_, _, at)| at.elapsed() < CLOCK_STOP_NOTICE).map(|(recording, playing, _)| (recording, playing));
         let mut outcome = soundcraft_playback::IdleRecovery::None;
         if let Some(p) = &mut self.player {
@@ -152,10 +153,23 @@ impl SoundApp {
             // recovery has reopened the output, or with Reconnect.
             self.recorder = None;
             self.recorder_failed = true;
-            // The idle recovery may answer in the next frame: its status keeps this stop in it.
-            self.clock_stop = Some((recording, playing, std::time::Instant::now()));
         }
-        self.ui.status = output_status(recording, playing, &cause, then);
+        let (note_recording, note_playing) = self.note_output_stop(trouble, recording, playing);
+        self.ui.status = output_status(note_recording, note_playing, &cause, then);
+    }
+
+    /// Record an output fault stop for a following idle recovery, and return the `(recording,
+    /// playing)` state the status line should report. A loss or stall right after a fault stopped
+    /// a take keeps saying the take is kept until recovery settles or expires.
+    fn note_output_stop(&mut self, trouble: OutputTrouble, recording: bool, playing: bool) -> (bool, bool) {
+        if keeps_stop_for_idle_recovery(trouble, recording, playing) {
+            self.clock_stop = Some((recording, playing, std::time::Instant::now()));
+            (recording, playing)
+        } else if matches!(trouble, OutputTrouble::Gone | OutputTrouble::Stalled) {
+            self.clock_stop.map_or((recording, playing), |(r, p, _)| (r, p))
+        } else {
+            (recording, playing)
+        }
     }
 
     /// The device asked for its stream to be rebuilt (cpal's `StreamInvalidated` on any audio
@@ -208,7 +222,10 @@ impl SoundApp {
             Trouble::Reset(what) => self.reopen_after_reset(what, ResetSide::Input),
             Trouble::Device(_) => {
                 if recording {
+                    let playing = self.engine.transport.playing;
                     self.stop_play();
+                    // A shared ASIO output may run idle recovery next frame: keep this stop in it.
+                    self.clock_stop = Some((true, playing, std::time::Instant::now()));
                 }
                 self.recorder = None;
                 self.recorder_failed = true;
@@ -329,13 +346,21 @@ fn reset_reopen_status(pending: &PendingReopen, silent: bool) -> String {
     }
 }
 
-/// How long after a clock failure stopped the transport the idle recovery's status still says so.
+/// How long after a clock failure, stall or lost device stopped the transport the idle recovery's
+/// status still says so.
 const CLOCK_STOP_NOTICE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Whether an output trouble that stopped the transport must keep its notice across an idle ASIO
+/// recovery that follows, so the recovery does not replace "Recording stopped: … The take is kept
+/// up to there." (or "Playback stopped: …") with "Audio output: …".
+fn keeps_stop_for_idle_recovery(trouble: OutputTrouble, recording: bool, playing: bool) -> bool {
+    (recording || playing) && matches!(trouble, OutputTrouble::ClockTooSlow | OutputTrouble::Stalled | OutputTrouble::Gone)
+}
+
 /// The status line for an idle ASIO recovery attempt on device `name`, if it did anything.
-/// `stopped` is what a clock failure stopped (recording, playing): whatever the recovery found, a
-/// reopen, a device still away or a stream given up, keeps saying so, as the stop's own status
-/// line did.
+/// `stopped` is what a clock failure, stall or lost device stopped (recording, playing): whatever
+/// the recovery found, a reopen, a device still away or a stream given up, keeps saying so, as the
+/// stop's own status line did.
 fn idle_recovery_status(outcome: soundcraft_playback::IdleRecovery, name: &str, stopped: Option<(bool, bool)>) -> Option<String> {
     use soundcraft_playback::IdleRecovery;
     let slow = crate::localization::text("stopped providing audio at its configured rate");
@@ -395,7 +420,10 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 
 #[cfg(test)]
 mod reset_tests {
-    use super::{AUTO_REOPEN_GAP, PendingReopen, ResetSide, idle_recovery_status, input_status, may_reopen, output_status, reset_reopen_status};
+    use super::{
+        AUTO_REOPEN_GAP, CLOCK_STOP_NOTICE, OutputTrouble, PendingReopen, ResetSide, idle_recovery_status, input_status,
+        keeps_stop_for_idle_recovery, may_reopen, output_status, reset_reopen_status,
+    };
     use soundcraft_playback::IdleRecovery;
     use std::time::{Duration, Instant};
 
@@ -479,6 +507,44 @@ mod reset_tests {
         );
         let back = idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO", Some((true, true))).unwrap();
         assert!(back.starts_with("Recording stopped: “Model Mixer ASIO” is available again. The take is kept up to there."), "{back}");
+    }
+
+    #[test]
+    fn a_take_stopped_by_a_stall_or_lost_device_keeps_its_notice_for_idle_recovery() {
+        for trouble in [OutputTrouble::ClockTooSlow, OutputTrouble::Stalled, OutputTrouble::Gone] {
+            assert!(keeps_stop_for_idle_recovery(trouble, true, true), "recording stopped by {trouble:?}");
+            assert!(keeps_stop_for_idle_recovery(trouble, false, true), "playback stopped by {trouble:?}");
+            assert!(!keeps_stop_for_idle_recovery(trouble, false, false), "idle {trouble:?} stopped nothing");
+        }
+        assert!(!keeps_stop_for_idle_recovery(OutputTrouble::Bug, true, true));
+        assert!(!keeps_stop_for_idle_recovery(OutputTrouble::Reset, true, true));
+
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        assert_eq!(app.note_output_stop(OutputTrouble::Gone, false, false), (false, false));
+        assert!(app.clock_stop.is_none());
+        assert_eq!(app.note_output_stop(OutputTrouble::Bug, true, true), (true, true));
+        assert!(app.clock_stop.is_none());
+        for trouble in [OutputTrouble::ClockTooSlow, OutputTrouble::Stalled, OutputTrouble::Gone] {
+            app.clock_stop = None;
+            assert_eq!(app.note_output_stop(trouble, true, true), (true, true), "{trouble:?}");
+            assert!(app.clock_stop.is_some(), "{trouble:?} records the stopped take");
+        }
+        // A follow-up loss or stall while idle keeps saying the take was kept.
+        assert_eq!(app.note_output_stop(OutputTrouble::Gone, false, false), (true, true));
+        assert_eq!(app.note_output_stop(OutputTrouble::Stalled, false, false), (true, true));
+        app.watch_output();
+        assert!(app.clock_stop.is_some(), "recent stop notice stays while recovery has not settled");
+        app.engine.transport.playing = true;
+        app.watch_output();
+        assert!(app.clock_stop.is_none(), "starting playback again clears the old stop notice");
+        app.engine.transport.playing = false;
+
+        if let Some(old) = Instant::now().checked_sub(CLOCK_STOP_NOTICE + Duration::from_secs(1)) {
+            app.clock_stop = Some((true, true, old));
+            app.watch_output();
+            assert!(app.clock_stop.is_none(), "expired stop notice is cleared");
+        }
+        close(&mut app);
     }
 
     #[test]
