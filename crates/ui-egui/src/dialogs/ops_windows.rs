@@ -371,7 +371,11 @@ pub(crate) fn apply_humanize(app: &mut SoundApp, ctx: &egui::Context, target: Op
     let r = app.run("event.humanize", p);
     if let Ok(v) = &r {
         app.ops.humanize_seed = app.ops.humanize_seed.wrapping_add(1);
-        let done = crate::localized_format!("Humanized {n} notes.", n = v["notes"]);
+        let done = if v["notes"] == 1 {
+            crate::localization::text("Humanized 1 note.").to_string()
+        } else {
+            crate::localized_format!("Humanized {n} notes.", n = v["notes"])
+        };
         craft_ui::runtime::access::announce(ctx, done, craft_ui::runtime::access::Politeness::Polite);
     }
     r

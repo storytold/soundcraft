@@ -315,7 +315,7 @@ fn humanize_params(p: &Value) -> Result<HumanizeParams> {
         return Err(bad(HUMANIZE, "nothing to change: give velocity, timing or duration above 0"));
     }
     let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
-    Ok(HumanizeParams { opts, seed, indices: p.get("indices").map(|_| super::midi::indices(p)) })
+    Ok(HumanizeParams { opts, seed, indices: p.get("indices").filter(|v| !v.is_null()).map(|_| super::midi::indices(p)) })
 }
 
 const HUMANIZE: &str = "event.humanize";
@@ -365,7 +365,7 @@ pub fn humanize_preview(s: &soundcraft_model::Session, clip: ClipId, p: &Value) 
 fn humanize(e: &mut Engine, p: &Value) -> Result<Value> {
     let hp = humanize_params(p)?;
     let ids = match (&hp.indices, p.get("clip").and_then(Value::as_u64)) {
-        (Some(_), Some(clip)) if p.get("clips").is_none() => vec![ClipId(clip)],
+        (Some(_), Some(clip)) if p.get("clips").is_none_or(Value::is_null) => vec![ClipId(clip)],
         (Some(_), _) => return Err(bad(HUMANIZE, "`indices` needs a single `clip`")),
         (None, _) => clip_ids_param(e, p),
     };
@@ -936,6 +936,18 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [], "tracks": [track], "start": 200_000, "end": 300_000})).unwrap();
         let r = e.execute("event.humanize", &json!({"velocity": 10}));
         assert!(matches!(r, Err(crate::EngineError::Disabled(..))), "{r:?}");
+    }
+
+    /// A null `indices` or `clips` is a missing one: the whole clip is humanized.
+    #[test]
+    fn humanize_reads_null_indices_as_missing() {
+        let mut e = crate::Engine::default();
+        let clip = humanize_rig(&mut e);
+        let r = e.execute("event.humanize", &json!({"clip": clip, "indices": null, "clips": null, "velocity": 10})).unwrap();
+        assert!(r["notes"].as_u64().unwrap() > 0, "{r}");
+        assert!(r.get("indices").is_none(), "{r}");
+        let r = e.execute("event.humanize", &json!({"clips": [clip], "indices": null, "velocity": 10})).unwrap();
+        assert!(r["notes"].as_u64().unwrap() > 0, "{r}");
     }
 
     /// A Humanize whose amounts change no note says so, and leaves the undo history alone.

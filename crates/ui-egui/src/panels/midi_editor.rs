@@ -655,11 +655,13 @@ fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
     painter.add(Shape::line(points, Stroke::new(2.0, t.text)));
 }
 
-/// Keyboard: select all, move and delete notes.
+/// Keyboard: select all, move and delete notes. Not while a popup is open (the Humanize popup,
+/// say, whose preview is showing): its keys are the popup's, even once its slider has lost focus.
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
-    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) {
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    if ui.rect_contains_pointer(roll) && !popup_open && !crate::framework::widget_has_keyboard(ui.ctx()) {
         let (all, up, down, left, right, shift) = ui.input(|i| {
             let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
             (
@@ -696,6 +698,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         }
     }
     if !app.midi.selected.is_empty()
+        && !popup_open
         && !crate::framework::widget_has_keyboard(ui.ctx())
         && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
     {

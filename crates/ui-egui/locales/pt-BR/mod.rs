@@ -983,6 +983,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Humanize…" => "Humanizar…",
         "Humanize all notes in the clip" => "Humanizar todas as notas do clipe",
         "Humanize {n} selected notes" => "Humanizar {n} notas selecionadas",
+        "Humanized 1 note." => "1 nota humanizada.",
         "Humanized {n} notes." => "{n} notas humanizadas.",
         "New Variation" => "Nova variação",
         "Try another random pattern with the same amounts" => "Experimentar outro padrão aleatório com as mesmas quantidades",
