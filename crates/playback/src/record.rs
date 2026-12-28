@@ -328,6 +328,18 @@ impl Shared {
         self.taken.fetch_add((data.len() / frame.max(1)) as u64, Ordering::Release);
     }
 
+    /// The input callback for one interleaved `block` of a recorder with no device (see [`Recorder::feed`]).
+    fn deliver(&self, block: &[f32], channels: usize) {
+        let frame = channels.max(1);
+        self.period.store((block.len() / frame) as u64, Ordering::Relaxed);
+        self.guarded(|| {
+            self.listen(block, frame);
+            if self.armed.load(Ordering::Acquire) {
+                self.take_in(block, frame, &mut 0);
+            }
+        });
+    }
+
     /// The input callback's work while armed. Samples that don't fit are owed (`owed`) and queued
     /// as silence before the next block, so the take keeps its timing.
     fn capture(&self, data: &[f32], owed: &mut usize) {
@@ -468,6 +480,20 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         })
         .min_by_key(|(rank, channels, _)| (*rank, *channels))
         .map(|(_, _, config)| config)
+}
+
+/// Feeds a [`Recorder::without_device`] while something else holds it, as an input device would.
+#[doc(hidden)]
+pub struct TestInput {
+    shared: Arc<Shared>,
+    channels: usize,
+}
+
+impl TestInput {
+    /// One input callback with this interleaved block, as [`Recorder::feed`].
+    pub fn send(&self, block: &[f32]) {
+        self.shared.deliver(block, self.channels);
+    }
 }
 
 /// The input configuration the recorder opens, which the routing menu also uses for its width:
@@ -814,14 +840,13 @@ impl Recorder {
     /// [`Recorder::without_device`]). Not for a recorder with a device.
     #[doc(hidden)]
     pub fn feed(&self, block: &[f32]) {
-        let frame = self.channels.max(1);
-        self.shared.period.store((block.len() / frame) as u64, Ordering::Relaxed);
-        self.shared.guarded(|| {
-            self.shared.listen(block, frame);
-            if self.shared.armed.load(Ordering::Acquire) {
-                self.shared.take_in(block, frame, &mut 0);
-            }
-        });
+        self.shared.deliver(block, self.channels);
+    }
+
+    /// [`Recorder::feed`] for another thread, or a closure, while this recorder is held elsewhere.
+    #[doc(hidden)]
+    pub fn test_input(&self) -> TestInput {
+        TestInput { shared: Arc::clone(&self.shared), channels: self.channels }
     }
 
     /// Input the current take has lost to a slow disk so far, in milliseconds.

@@ -2,14 +2,15 @@
 
 use super::{Clip, Engine, Range, Samples, Session, TrackId, TrackKind};
 use soundcraft_midi::ops::QuantizeOptions;
-use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence, SysExEvent};
 use soundcraft_model::{ClipId, MidiInput, Route};
 use std::collections::HashMap;
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
 /// [`MidiTakeEvent::LOST`], the point where the input queues dropped events; or, with
-/// [`MidiTakeEvent::WRAP`], the point where loop recording went back to the start of the loop.
-/// Entries are in the order they were played.
+/// [`MidiTakeEvent::WRAP`], the point where loop recording went back to the start of the loop;
+/// or, with [`MidiTakeEvent::SYSEX`], a System Exclusive message. Entries are in the order they
+/// were played.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MidiTakeEvent {
     pub at: Samples,
@@ -30,6 +31,20 @@ impl MidiTakeEvent {
     /// played in the next round of the loop. A key held across it sounds to the end of the loop
     /// and on from its start, also when its release is later on the timeline than its press.
     pub const WRAP: u8 = 0xFE;
+
+    /// The `status` of a System Exclusive message: `data1 | data2 << 8` is the place of its bytes
+    /// (`F0` … `F7`) in [`MidiTakeData::sysex`].
+    pub const SYSEX: u8 = 0xF0;
+}
+
+/// What was played during a record pass: its entries, and the bytes of the SysEx messages
+/// among them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MidiTakeData<'a> {
+    pub events: &'a [MidiTakeEvent],
+    /// Each SysEx message from its `F0` to its `F7`, by the place a [`MidiTakeEvent::SYSEX`]
+    /// entry names.
+    pub sysex: &'a [Vec<u8>],
 }
 
 /// How a record pass went over its range.
@@ -77,6 +92,8 @@ fn midi_filter(s: &Session) -> [bool; 16] {
         0xC => s.edit.flag("midi.filter.program"),
         0xD => s.edit.flag("midi.filter.mono_aftertouch"),
         0xE => s.edit.flag("midi.filter.pitch_bend"),
+        // What is played as 0xF0 in a take: System Exclusive (the other kinds never reach one).
+        0xF => s.edit.flag("midi.filter.sysex"),
         _ => true,
     })
 }
@@ -93,9 +110,9 @@ fn lost_covers(lost: u8, device: u8) -> bool {
 /// goes round ([`MidiTakeEvent::WRAP`]) is two notes: to the end of the loop, and from its start;
 /// that holds for a key still down when the pass stops too ([`MidiPass::Loop`]). In a pass that
 /// did not loop ([`MidiPass::Linear`]) nothing is read as the loop going round.
-fn recorded_sequence(s: &Session, input: &MidiRecordInput, range: Range, pass: MidiPass, events: &[MidiTakeEvent], devices: &[String]) -> Sequence {
+fn recorded_sequence(s: &Session, input: &MidiRecordInput, range: Range, pass: MidiPass, take: MidiTakeData<'_>, devices: &[String]) -> Sequence {
     let mut b = MidiTakeBuilder::new(s, input, range, pass);
-    b.read(s, events, devices);
+    b.read_take(s, take, devices);
     let held = b.held(s, pass);
     let mut seq = b.seq;
     seq.notes.extend(held);
@@ -214,6 +231,16 @@ impl MidiTakeBuilder {
     /// Read `events`, the entries of the take that follow those read so far. `devices` names the
     /// devices by [`MidiTakeEvent::device`].
     pub fn read(&mut self, s: &Session, events: &[MidiTakeEvent], devices: &[String]) {
+        self.read_take(s, MidiTakeData { events, sysex: &[] }, devices);
+    }
+
+    /// [`Self::read`] for entries that may be System Exclusive messages: `take` has the entries
+    /// that follow those read so far, and the bytes of the messages they name. A message has no
+    /// channel: the track keeps those of the device its input listens to (of every device, when it
+    /// listens to all), whatever channel it is set to, unless the Input Filter keeps SysEx out.
+    /// A message inside the last samples of the range stays where it plays, as a controller does.
+    pub fn read_take(&mut self, s: &Session, take: MidiTakeData<'_>, devices: &[String]) {
+        let events = take.events;
         let room = MAX_MIDI_TAKE_EVENTS.saturating_sub(self.entries);
         self.entries = self.entries.saturating_add(events.len());
         let range = self.range;
@@ -227,6 +254,19 @@ impl MidiTakeBuilder {
             // The mark sits at the end of the loop, which is the end of the range.
             if e.status == MidiTakeEvent::WRAP {
                 self.round = self.round.saturating_add(1);
+                continue;
+            }
+            if e.status == MidiTakeEvent::SYSEX {
+                if !filter[usize::from(e.status >> 4)]
+                    && e.at >= range.start
+                    && e.at < range.end
+                    && input.device.is_none_or(|d| devices.get(usize::from(e.device)).is_some_and(|name| name == d))
+                    && let Some(msg) = take.sysex.get(usize::from(u16::from_le_bytes([e.data1, e.data2])))
+                    && let Some((&status, data)) = msg.split_first().filter(|(status, _)| **status == MidiTakeEvent::SYSEX)
+                {
+                    let tick = self.tick(s, e.at).min(last_start);
+                    self.seq.sysex.push(SysExEvent { tick, status, data: data.to_vec() });
+                }
                 continue;
             }
             // Loss and wrap markers belong to the pass regardless of channel or filter.
@@ -525,6 +565,22 @@ pub fn add_midi_recording_from(
     inputs: &[MidiRecordInput],
     same_pass: bool,
 ) -> MidiTake {
+    add_midi_take(e, range, pass, MidiTakeData { events, sysex: &[] }, devices, inputs, same_pass)
+}
+
+/// [`add_midi_recording_from`] for a take that may hold SysEx messages (`take`). Each track keeps
+/// the messages of the device its input listens to at their positions, unless Setup › MIDI ›
+/// Input Filter keeps SysEx out; a pass that played only SysEx still makes a clip.
+pub fn add_midi_take(
+    e: &mut Engine,
+    range: Range,
+    pass: MidiPass,
+    take: MidiTakeData<'_>,
+    devices: &[String],
+    inputs: &[MidiRecordInput],
+    same_pass: bool,
+) -> MidiTake {
+    let events = take.events;
     let before = e.session_arc();
     let mut out = MidiTake::default();
     if range.len() <= 0 {
@@ -539,11 +595,11 @@ pub fn add_midi_recording_from(
             .iter()
             .filter_map(|t| {
                 let input = inputs.iter().find(|i| i.track == t.id)?;
-                let mut seq = recorded_sequence(s, input, range, pass, events, devices);
+                let mut seq = recorded_sequence(s, input, range, pass, take, devices);
                 let played = input.quantize.as_ref().and_then(|opts| input_quantized(s, range, opts, &mut seq));
                 Some((t.id, t.name.clone(), seq, played))
             })
-            .filter(|(_, _, seq, _)| !seq.notes.is_empty() || !seq.ctrls.is_empty())
+            .filter(|(_, _, seq, _)| !seq.notes.is_empty() || !seq.ctrls.is_empty() || !seq.sysex.is_empty())
             .collect()
     };
     for (tid, name, seq, played) in takes {
@@ -567,6 +623,15 @@ mod tests {
     use super::*;
     use serde_json::json;
     use soundcraft_model::ClipContent;
+
+    /// [`add_midi_take`] for the tracks record-enabled now, as its own undo step.
+    fn take_with_sysex(e: &mut Engine, range: Range, pass: MidiPass, take: MidiTakeData<'_>, devices: &[String]) -> MidiTake {
+        let inputs = midi_record_inputs(e);
+        add_midi_take(e, range, pass, take, devices, &inputs, false)
+    }
+
+    /// XG System On, as a synthesizer receives it.
+    const XG_ON: [u8; 9] = [0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7];
 
     fn armed(e: &mut Engine, name: &str, input: &str) -> TrackId {
         let id = e.execute("track.new", &json!({"name": name, "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
@@ -602,7 +667,7 @@ mod tests {
         events: &[MidiTakeEvent],
         devices: &[String],
     ) -> Sequence {
-        recorded_sequence(s, &record_input(s, input), range, pass, events, devices)
+        recorded_sequence(s, &record_input(s, input), range, pass, MidiTakeData { events, sysex: &[] }, devices)
     }
 
     fn ev(at: Samples, device: u8, status: u8, data1: u8, data2: u8) -> MidiTakeEvent {
@@ -1453,15 +1518,19 @@ mod tests {
             ev(500, 0, 0xC0, 5, 0),
             ev(600, 0, 0xD0, 70, 0),
             ev(700, 0, 0xE0, 0, 80),
+            ev(800, 0, MidiTakeEvent::SYSEX, 0, 0),
         ];
+        let sysex = [XG_ON.to_vec()];
         let range = Range::new(0, 48_000);
-        // What is left of (notes, poly pressure, controllers, programs, channel pressure, bends).
+        // What is left of (notes, poly pressure, controllers, programs, channel pressure, bends,
+        // SysEx).
         let kept = |filter: &[&str]| {
             let mut e = Engine::default();
             let t = armed(&mut e, "Keys", "none");
-            e.execute("setup.midi_input_filter", &json!({"filter": filter})).unwrap();
-            if add_midi_recording(&mut e, range, &events, &[], false).clips.is_empty() {
-                return [0; 6];
+            e.execute("setup.midi_input_filter", &json!({ "filter": filter })).unwrap();
+            let take = MidiTakeData { events: &events, sysex: &sysex };
+            if take_with_sysex(&mut e, range, MidiPass::Linear, take, &[]).clips.is_empty() {
+                return [0; 7];
             }
             let seq = sequence(&e, t, range);
             let ctrls = |f: &dyn Fn(&CtrlKind) -> bool| seq.ctrls.iter().filter(|c| f(&c.kind)).count();
@@ -1472,16 +1541,20 @@ mod tests {
                 ctrls(&|k| matches!(k, CtrlKind::Program)),
                 ctrls(&|k| matches!(k, CtrlKind::ChannelPressure)),
                 ctrls(&|k| matches!(k, CtrlKind::PitchBend)),
+                seq.sysex.len(),
             ]
         };
-        assert_eq!(kept(&[]), [1; 6]);
-        for (i, kind) in ["notes", "poly_aftertouch", "cc", "program", "mono_aftertouch", "pitch_bend"].into_iter().enumerate() {
-            let mut want = [1; 6];
+        assert_eq!(kept(&[]), [1; 7]);
+        let kinds = ["notes", "poly_aftertouch", "cc", "program", "mono_aftertouch", "pitch_bend", "sysex"];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let mut want = [1; 7];
             want[i] = 0;
             assert_eq!(kept(&[kind]), want, "{kind}");
         }
-        assert_eq!(kept(&["notes", "poly_aftertouch", "cc", "program", "mono_aftertouch", "pitch_bend"]), [0; 6], "nothing left: no clip");
-        assert_eq!(kept(&["sysex", "realtime"]), [1; 6], "kinds that never reach a take change nothing");
+        assert_eq!(kept(&kinds), [0; 7], "nothing left: no clip");
+        assert_eq!(kept(&["realtime"]), [1; 7], "real-time messages never reach a take");
+        // "Only System Exclusive" (Reference Guide p.828, step 2): the dump and nothing else.
+        assert_eq!(kept(&kinds[..6]), [0, 0, 0, 0, 0, 0, 1]);
     }
 
     #[test]
@@ -1540,5 +1613,94 @@ mod tests {
         let take = add_midi_recording(&mut e, range, &events, &[], false);
         assert_eq!((take.clips.len(), take.gaps), (1, 1), "the cut is reported");
         assert_eq!(notes_of(&sequence(&e, t, range)).iter().map(|n| n.1).collect::<Vec<_>>(), [60]);
+    }
+
+    #[test]
+    fn sysex_played_during_a_pass_is_recorded_on_the_tracks_listening_to_its_device() {
+        let mut e = Engine::default();
+        let all = armed(&mut e, "All", "none");
+        let synth_ch2 = armed(&mut e, "Synth ch 2", "MIDI:2:Synth");
+        let other = armed(&mut e, "Other", "MIDI:*:Pad");
+        // A part's voice: XG Multi Part, part 2, program 25 (two messages from "Synth"), then a
+        // note from "Pad" so that "Other" has a clip of its own.
+        let voice = [0xF0, 0x43, 0x10, 0x4C, 0x08, 0x01, 0x03, 0x18, 0xF7];
+        let sysex = [XG_ON.to_vec(), voice.to_vec()];
+        let events = [
+            ev(24_000, 0, MidiTakeEvent::SYSEX, 1, 0), // before the pass: not recorded
+            ev(48_000, 0, MidiTakeEvent::SYSEX, 0, 0),
+            ev(60_000, 0, MidiTakeEvent::SYSEX, 1, 0),
+            ev(61_000, 1, 0x90, 60, 100),
+            ev(62_000, 1, 0x80, 60, 0),
+            ev(70_000, 0, MidiTakeEvent::SYSEX, 9, 0), // names no message: left out
+        ];
+        let devices = ["Synth".to_string(), "Pad".to_string()];
+        let range = Range::new(48_000, 96_000);
+        let take = MidiTakeData { events: &events, sysex: &sysex };
+        let made = take_with_sysex(&mut e, range, MidiPass::Linear, take, &devices);
+        assert_eq!((made.clips.len(), made.gaps), (3, 0));
+        let packets = |t| sequence(&e, t, range).sysex.iter().map(|p| (p.tick, p.status, p.data.clone())).collect::<Vec<_>>();
+        // At its arrival position (120 bpm, 48 kHz: 24 000 samples a beat of 960 ticks), with its
+        // bytes as they came; the status byte is the event's own.
+        let want = vec![(0, 0xF0, XG_ON[1..].to_vec()), (480, 0xF0, voice[1..].to_vec())];
+        assert_eq!(packets(all), want);
+        assert_eq!(packets(synth_ch2), want, "SysEx has no channel: a track on the device takes it");
+        assert!(packets(other).is_empty(), "another device's track does not");
+        assert_eq!(sequence(&e, other, range).notes.len(), 1);
+        // The notes are as without SysEx.
+        assert_eq!(sequence(&e, all, range).notes.len(), 1);
+    }
+
+    #[test]
+    fn a_pass_that_played_only_sysex_makes_a_clip() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Synth", "none");
+        let range = Range::new(0, 48_000);
+        let events = [ev(0, 0, MidiTakeEvent::SYSEX, 0, 0)];
+        let sysex = [XG_ON.to_vec()];
+        let take = MidiTakeData { events: &events, sysex: &sysex };
+        assert_eq!(take_with_sysex(&mut e, range, MidiPass::Linear, take, &[]).clips.len(), 1);
+        let seq = sequence(&e, t, range);
+        assert!(seq.notes.is_empty() && seq.ctrls.is_empty());
+        assert_eq!(seq.sysex.len(), 1);
+        // A take without the bytes (the plain entry point) records nothing.
+        e.run("edit.undo").unwrap();
+        assert!(add_midi_recording(&mut e, range, &events, &[], false).clips.is_empty());
+    }
+
+    #[test]
+    fn sysex_of_every_round_of_a_loop_pass_is_kept_in_time_order() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Synth", "none");
+        let range = Range::new(0, 48_000);
+        let a = vec![0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7];
+        let b = vec![0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7];
+        // Round 1 plays `b` late in the loop; round 2 plays `a` early in it.
+        let events =
+            [ev(40_000, 0, MidiTakeEvent::SYSEX, 1, 0), ev(48_000, u8::MAX, MidiTakeEvent::WRAP, 0, 0), ev(12_000, 0, MidiTakeEvent::SYSEX, 0, 0)];
+        let sysex = [a.clone(), b.clone()];
+        let take = MidiTakeData { events: &events, sysex: &sysex };
+        let pass = MidiPass::Loop { stopped: Some(24_000), marked: true };
+        take_with_sysex(&mut e, range, pass, take, &[]);
+        let seq = sequence(&e, t, range);
+        assert_eq!(seq.sysex.iter().map(|p| (p.tick, p.data.clone())).collect::<Vec<_>>(), [(480, a[1..].to_vec()), (1600, b[1..].to_vec())]);
+    }
+
+    #[test]
+    fn recorded_sysex_is_kept_by_a_session_save_and_reopen() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Synth", "none");
+        let range = Range::new(0, 48_000);
+        let events = [ev(24_000, 0, MidiTakeEvent::SYSEX, 0, 0)];
+        let sysex = [XG_ON.to_vec()];
+        take_with_sysex(&mut e, range, MidiPass::Linear, MidiTakeData { events: &events, sysex: &sysex }, &[]);
+        let dir = std::env::temp_dir().join(format!("sc-sysex-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("take.scraft");
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let mut back = Engine::default();
+        crate::io::open_session(&mut back, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let seq = sequence(&back, t, range);
+        assert_eq!(seq.sysex.iter().map(|p| (p.tick, p.status, p.data.clone())).collect::<Vec<_>>(), [(960, 0xF0, XG_ON[1..].to_vec())]);
     }
 }
