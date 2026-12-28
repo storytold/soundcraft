@@ -3324,3 +3324,36 @@ fn an_aaf_whose_track_names_repeat_and_whose_song_has_none_imports() {
         }
     }
 }
+
+/// Set the composition sound slot's Origin to half a second. The shared writer
+/// always writes zero, immediately after the slot name and its 48 kHz edit rate.
+#[test]
+fn a_slot_origin_keeps_the_gain_ramp_in_time_with_the_embedded_audio() {
+    use craft_aaf::model::{Document, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let ramp = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 1.0), (Tick::from_units(1, 1), 0.25)] };
+    let mut c = sound_composition("Reel", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 50), ramp)]);
+    c.tracks[0].name = "OriginTest".into();
+    f.write(&Document { compositions: vec![c], sources: vec![f.source("Take", 96_000, true)], ..Default::default() });
+    let mut bytes = std::fs::read(f.path()).unwrap();
+    let mut prefix: Vec<_> = "OriginTest\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    prefix.extend(48_000i32.to_le_bytes());
+    prefix.extend(1i32.to_le_bytes());
+    let offsets: Vec<_> = bytes.windows(prefix.len()).enumerate().filter(|(_, w)| *w == prefix).map(|(i, _)| i + prefix.len()).collect();
+    let [offset] = offsets[..] else { panic!("expected one sound slot, got {offsets:?}") };
+    assert_eq!(bytes[offset..offset + 8], [0; 8]);
+    bytes[offset..offset + 8].copy_from_slice(&24_000i64.to_le_bytes());
+    std::fs::write(f.path(), bytes).unwrap();
+
+    let mut e = existing();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0], "mapping": "relative", "offset_samples": 0}))
+        .unwrap();
+    let clip = &e.session().tracks.last().unwrap().clips()[0];
+    assert_eq!((clip.source_offset(), clip.length), (24_000, 72_000));
+    for (at, amplitude) in [(0, 0.625f32), (12_000, 0.4375), (24_000, 0.25), (48_000, 0.25)] {
+        let db = clip.gain_db + clip.env_db_at(at);
+        assert!((db - 20.0 * amplitude.log10()).abs() < 0.3, "{db} dB at {at}");
+    }
+}
