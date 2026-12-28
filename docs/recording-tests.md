@@ -92,9 +92,6 @@ them, open **Window › Transport** and turn on **View › Transport › Expande
 **From a cursor.** Click at bar 4, so nothing is selected. Press Record, stop at about bar 6, and
 look at the track. The new clip should start at bar 4, and bar 3 should still hold the old take. Undo.
 
-**Waits on [#2456](https://github.com/storytold/soundcraft/pull/2456)**: until then the new clip starts
-at bar 3 and replaces the old take there.
-
 Turn **Pre/Post-Roll** off.
 
 ## 5. Loop
