@@ -44,6 +44,9 @@ pub fn draw(points: impl Iterator<Item = (i64, f64)> + Clone, linear: bool, work
 /// Like [`draw`], stopping once `work` exceeds `limit`. Check the counter to distinguish
 /// exhaustion from a line that cannot be simplified. Both attempts spend the same budget.
 pub fn draw_bounded(points: impl Iterator<Item = (i64, f64)> + Clone, linear: bool, work: &mut usize, limit: usize) -> Option<Drawn> {
+    if *work > limit {
+        return None;
+    }
     if let Some(line) = draw_near(points.clone(), linear, NEAR_DB, work, limit) {
         return Some(line);
     }
@@ -181,4 +184,10 @@ impl Thinned {
         }
         self.kept
     }
+}
+
+#[test]
+fn exhausted_work_refuses_even_an_empty_line() {
+    let mut work = 2;
+    assert!(draw_bounded(std::iter::empty(), false, &mut work, 1).is_none());
 }

@@ -2038,13 +2038,14 @@ fn embedded_gain_work_is_shared_across_tracks_in_preview_and_import() {
     let tracks = p["tracks"].as_array().unwrap();
     assert_eq!(tracks[0]["importable"], true, "{}", tracks[0]);
     assert_eq!(tracks[399]["importable"], false, "{}", tracks[399]);
+    assert_eq!(tracks[399]["retryable"], true);
     assert_eq!(tracks[400]["importable"], true);
     let params = |selected: Vec<usize>| json!({"plan":p["plan"], "media_dir":f.dir, "selected":selected});
     let before = e.session().to_json().unwrap();
     let error = e.execute("file.import_aaf", &params((0..400).collect())).unwrap_err().to_string();
     assert!(error.contains("clip gain") && error.contains(tracks[399]["problem"].as_str().unwrap()), "{error}");
     assert_eq!(e.session().to_json().unwrap(), before);
-    e.execute("file.import_aaf", &params(vec![0, 400])).unwrap();
+    e.execute("file.import_aaf", &params(vec![399, 400])).unwrap();
     assert_eq!(e.session().tracks.len(), 3);
 }
 

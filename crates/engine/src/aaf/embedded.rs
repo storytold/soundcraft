@@ -474,6 +474,10 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
                 }
                 Err(e) => {
                     let problem = e.to_string();
+                    if levels.retryable {
+                        refused.push(format!("Track {} ({name}) needs a smaller selection: {problem}", index + 1));
+                        return json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"retryable":true,"problem":problem});
+                    }
                     refused.push(format!("Track {} ({name}) cannot be imported: {problem}", index + 1));
                     json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
                 }

@@ -264,11 +264,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                     let name=t["name"].as_str().unwrap_or("");
                                     if !name.to_lowercase().contains(&state.filter.to_lowercase()){continue;}
                                     let label=format!("{} ({})",name,match t["channels"].as_u64(){Some(1)=>crate::localization::text("Mono"),Some(2)=>crate::localization::text("Stereo"),Some(_)=>crate::localization::text("Multichannel"),None=>crate::localization::text("Unspecified")});
-                                    // A track the import would refuse is listed but cannot be selected.
-                                    let ok=t["importable"].as_bool().unwrap_or(true);
+                                    // Unchecked tracks stay off by default but can be tried in a smaller selection.
+                                    let retry=t["retryable"].as_bool().unwrap_or(false);
+                                    let ok=retry || t["importable"].as_bool().unwrap_or(true);
                                     if let Some(on)=state.selected.get_mut(i){ *on&=ok; ui.add_enabled(ok,egui::Checkbox::new(on,label)); }else{ui.label(label);}
                                     ui.label(t["clips"].to_string());
-                                    if ok {ui.label("New Track");} else {
+                                    if retry {ui.label(crate::localization::text("Try in a smaller selection"));} else if ok {ui.label("New Track");} else {
                                         let reason=crate::localization::error_text(t["problem"].as_str().unwrap_or(""));
                                         ui.colored_label(ui.visuals().warn_fg_color,crate::localized_format!("Cannot import: {}",reason));
                                     }
@@ -446,12 +447,12 @@ mod tests {
         app.aaf_import.open = true;
         app.aaf_import.busy = Some(rx);
         let track = |name: &str, importable: bool| json!({"name": name, "channels": 1, "clips": 1, "importable": importable, "problem": "nested sequence needs multiple edits or gaps"});
-        tx.send(Ok(json!({"plan": {"embedded_aaf": {}}, "tracks": [track("A1", true), track("A2", false), track("A3", true)]}))).unwrap();
+        tx.send(Ok(json!({"plan": {"embedded_aaf": {}}, "tracks": [track("A1", true), track("A2", false), track("A3", true), {"name":"A4","importable":false,"retryable":true,"clips":1}]}))).unwrap();
         frame(&mut app);
-        assert_eq!(app.aaf_import.selected, [true, false, true]);
-        app.aaf_import.selected = vec![true; 3];
+        assert_eq!(app.aaf_import.selected, [true, false, true, false]);
+        app.aaf_import.selected = vec![true; 4];
         frame(&mut app);
-        assert_eq!(app.aaf_import.selected, [true, false, true]);
+        assert_eq!(app.aaf_import.selected, [true, false, true, true]);
     }
     /// The window offers the markers only when the AAF has some, and imports them unless told not to.
     #[test]

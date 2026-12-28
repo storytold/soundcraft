@@ -47,6 +47,8 @@ pub(super) struct Levels {
     /// By where the line's points are. `None` has an impossible gain.
     lines: HashMap<*const (Tick, f64), Option<Vec<(i64, f64)>>>,
     work: usize,
+    track_start: usize,
+    pub(super) retryable: bool,
 }
 
 /// Copy and validate each point, and allow a sorting pass per binary level.
@@ -55,11 +57,12 @@ fn preparation(n: usize) -> usize {
 }
 
 // Refuse the track instead of silently changing its mix. Static gains need no budget.
-fn charge(work: &mut usize, cost: usize) -> Result<()> {
-    *work = work.saturating_add(cost);
-    if *work > MAX_WORK {
+fn charge(work: &mut usize, cost: usize, track_start: usize, retryable: &mut bool) -> Result<()> {
+    if cost > MAX_WORK.saturating_sub(*work) {
+        *retryable = track_start > 0 && cost <= MAX_WORK.saturating_sub(work.saturating_sub(track_start));
         return Err(bad("too much clip gain work in this request; select fewer tracks"));
     }
+    *work += cost;
     Ok(())
 }
 
@@ -68,6 +71,8 @@ impl Levels {
     /// work spent, including work on tracks later refused for other reasons.
     pub(super) fn begin_track(&mut self) {
         self.lines = HashMap::new();
+        self.track_start = self.work;
+        self.retryable = false;
     }
 
     /// The level of an edit with these gains. It is `exact` long, or `len` samples at `rate`.
@@ -89,7 +94,7 @@ impl Levels {
         let points = match self.lines.entry(line.points.as_ptr()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                charge(&mut self.work, preparation(line.points.len()))?;
+                charge(&mut self.work, preparation(line.points.len()), self.track_start, &mut self.retryable)?;
                 let mut points: Vec<_> = line.points.iter().map(|(t, g)| (t.0, *g)).collect();
                 points.sort_by_key(|p| p.0);
                 entry.insert(points.iter().all(|p| possible(p.1)).then_some(points))
@@ -107,7 +112,12 @@ impl Levels {
         let inside = inside.iter().map(|(t, g)| (samples(Tick(t.saturating_sub(begins)), rate).clamp(0, len), *g * gain));
         let mut drawing = 0;
         let drawn = draw_bounded(std::iter::once(starts).chain(inside).chain([stops]), line.linear, &mut drawing, MAX_WORK.saturating_sub(self.work));
-        charge(&mut self.work, drawing)?;
+        // Drawing already ran, unlike the two reservations. Never refund those visits.
+        let result = charge(&mut self.work, drawing, self.track_start, &mut self.retryable);
+        if result.is_err() {
+            self.work = MAX_WORK;
+        }
+        result?;
         // Without a line only the static gain counts.
         let Some(drawn) = drawn else { return Ok(fixed(level, Kept::Bypassed)) };
         level.kept = if drawn.coarse { Kept::Coarse } else { Kept::Whole };
@@ -117,7 +127,7 @@ impl Levels {
         if let Some(flat) = flat {
             level.db = flat as f32;
         } else {
-            charge(&mut self.work, drawn.line.len())?;
+            charge(&mut self.work, drawn.line.len(), self.track_start, &mut self.retryable)?;
             level.line = drawn.line.into_iter().map(|(at, db)| (at, db as f32)).collect();
         }
         Ok(level)
@@ -162,6 +172,20 @@ mod tests {
     }
     fn near(got: f64, want: f64) -> bool {
         (20.0 * (got / want).log10()).abs() < 0.3
+    }
+
+    #[test]
+    fn rejected_preparation_leaves_room_for_a_smaller_line() {
+        let mut work = 0;
+        let mut retryable = false;
+        assert!(charge(&mut work, preparation(500_000), 0, &mut retryable).is_err());
+        assert!(!retryable);
+        assert_eq!(work, 0);
+        charge(&mut work, preparation(2), 0, &mut retryable).unwrap();
+        assert_eq!(work, preparation(2));
+        assert!(charge(&mut work, MAX_WORK, preparation(2), &mut retryable).is_err());
+        assert!(retryable);
+        assert_eq!(work, preparation(2));
     }
 
     #[test]
