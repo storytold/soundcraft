@@ -495,6 +495,21 @@ impl Player {
         self.side().capture_states_of(slots)
     }
 
+    /// True when [`Player::capture_states`] reads this slot's state from its live plugin: one is
+    /// loaded there with a state reader, and it did not refuse its stored state (saves keep that
+    /// state). A read of such a slot that gives no state failed.
+    pub fn reads_state(&self, track: TrackId, slot: usize) -> bool {
+        let side = self.side();
+        side.states.contains_key(&(track, slot)) && !side.refused.contains(&(track, slot))
+    }
+
+    /// Gives a slot this state reader in place of its instance's own, for tests driving a fake one
+    /// (a plugin whose state can't be read, say). Main thread only.
+    #[doc(hidden)]
+    pub fn set_state_reader(&self, track: TrackId, slot: usize, reader: Box<dyn PluginStateReader>) {
+        self.side().states.insert((track, slot), reader);
+    }
+
     /// Per-UI-frame housekeeping: drops retired instances and services plugin editors. Returns
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {

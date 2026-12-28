@@ -106,7 +106,7 @@ pub(super) fn drop_target(app: &mut SoundApp, ui: &Ui, r: Rect, kind: SlotKind, 
 /// has the settings the plugin has now.
 fn copy_to(app: &mut SoundApp, drag: SlotDrag, track: TrackId, slot: usize) {
     let Some((id, params)) = copy_request(drag, track, slot) else { return };
-    if drag.kind == SlotKind::Insert && !app.capture_plugin_states() {
+    if drag.kind == SlotKind::Insert && !capture_source(app, drag) {
         // The copy would carry settings older than the plugin's own.
         app.ui.status = crate::localization::text("The plugin's settings could not be read, so it was not copied").to_string();
         return;
@@ -116,14 +116,53 @@ fn copy_to(app: &mut SoundApp, drag: SlotDrag, track: TrackId, slot: usize) {
     }
 }
 
-/// What the slot holds now, as a value that changes whenever its contents do: the plugin for an
-/// insert, the destination for a send. `None` for an empty slot or a track that is gone.
-fn held_by(app: &SoundApp, d: SlotDrag) -> Option<String> {
+/// Reads the live plugins' settings into the session before the insert in `source` is copied.
+/// `false` when the copy would carry settings older than the plugin's own: the source's live
+/// plugin gave no state (a failed read is left out of what `capture_states` returns, so it is
+/// checked for here), or a state read could not be stored.
+fn capture_source(app: &mut SoundApp, source: SlotDrag) -> bool {
+    let Some(p) = &app.player else { return true };
+    let expected = p.reads_state(source.track, source.slot);
+    let states = p.capture_states();
+    let read = states.iter().any(|(t, slot, _)| (*t, *slot) == (source.track, source.slot));
+    app.store_plugin_states(states) && (read || !expected)
+}
+
+/// Everything a slot holds: the whole insert or send, so any other contents (another instance of
+/// the same plugin, put there by a preset, say) compare unequal.
+#[derive(Debug, Clone, PartialEq)]
+enum Held {
+    Insert(soundcraft_model::Insert),
+    Send(soundcraft_model::SendSlot),
+}
+
+/// What the slot holds now; `None` for an empty slot or a track that is gone.
+fn held_by(app: &SoundApp, d: SlotDrag) -> Option<Held> {
     let track = app.engine.session().track(d.track)?;
     match d.kind {
-        SlotKind::Insert => track.mixer.inserts.get(d.slot)?.as_ref().map(|i| i.plugin.clone()),
-        SlotKind::Send => track.mixer.sends.get(d.slot)?.as_ref().map(|s| format!("{:?}", s.target)),
+        SlotKind::Insert => track.mixer.inserts.get(d.slot)?.clone().map(Held::Insert),
+        SlotKind::Send => track.mixer.sends.get(d.slot)?.clone().map(Held::Send),
     }
+}
+
+/// The slot Alt+C took: the slot, the session it is in (`SoundApp::doc_epoch`: a session opened
+/// since can have the same track and slot), and what the slot held then.
+#[derive(Debug, Clone, PartialEq)]
+struct Taken {
+    slot: SlotDrag,
+    document: u64,
+    held: Held,
+}
+
+/// Takes slot `d` for Alt+V; `None` when it holds nothing.
+fn take(app: &SoundApp, d: SlotDrag) -> Option<Taken> {
+    Some(Taken { slot: d, document: app.doc_epoch, held: held_by(app, d)? })
+}
+
+/// Whether the slot taken is still in the open session and holds what it held when it was taken.
+/// The copy reads that slot again, so one holding anything else now must not be pasted.
+fn still_taken(app: &SoundApp, t: &Taken) -> bool {
+    t.document == app.doc_epoch && held_by(app, t.slot).as_ref() == Some(&t.held)
 }
 
 /// What Alt+C and Alt+V do on the slot that has keyboard focus.
@@ -165,24 +204,34 @@ pub(super) fn keyboard(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, kind:
     let ctx = ui.ctx();
     let taken_id = egui::Id::NULL.with("slot_copy_taken");
     let (copy, paste) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::V)));
-    let here = SlotDrag { kind, track, slot };
-    // What the remembered slot held when it was taken: the copy reads that slot again, so a slot
-    // holding something else now (replaced, or a session opened since) must not be pasted.
-    let taken = ctx.data(|d| d.get_temp::<(SlotDrag, String)>(taken_id));
-    let still_there = taken.clone().filter(|(d, was)| held_by(app, *d).as_ref() == Some(was));
-    if paste && taken.is_some() && still_there.is_none() {
-        app.ui.status = crate::localization::text("The copied slot holds something else now, so nothing was pasted").to_string();
+    if !copy && !paste {
+        return;
     }
-    match key_action(true, copy, paste, name.is_some(), here, still_there.map(|(d, _)| d)) {
+    let mut taken = ctx.data(|d| d.get_temp::<Taken>(taken_id));
+    on_keys(app, copy, paste, SlotDrag { kind, track, slot }, name, &mut taken);
+    if let Some(t) = taken {
+        ctx.data_mut(|data| data.insert_temp(taken_id, t));
+    }
+}
+
+/// Alt+C (`copy`) or Alt+V (`paste`) on the focused slot `here`, which holds `name`; `taken` is the
+/// slot Alt+C took before, which Alt+V pastes only while [`still_taken`].
+fn on_keys(app: &mut SoundApp, copy: bool, paste: bool, here: SlotDrag, name: Option<&str>, taken: &mut Option<Taken>) {
+    let still_there = taken.as_ref().filter(|t| still_taken(app, t)).map(|t| t.slot);
+    if paste && taken.is_some() && still_there.is_none() {
+        app.ui.status =
+            crate::localization::text("The copied slot changed since it was copied, so nothing was pasted: copy it again with Alt+C").to_string();
+    }
+    match key_action(true, copy, paste, name.is_some(), here, still_there) {
         Some(KeyAction::Take(d)) => {
-            if let Some(was) = held_by(app, d) {
-                ctx.data_mut(|data| data.insert_temp(taken_id, (d, was)));
+            if let Some(t) = take(app, d) {
+                *taken = Some(t);
             }
             if let Some(name) = name {
                 app.ui.status = crate::localized_format!("Copied {name}: Alt+V on another slot pastes it", name = name);
             }
         }
-        Some(KeyAction::Put(d)) => copy_to(app, d, track, slot),
+        Some(KeyAction::Put(d)) => copy_to(app, d, here.track, here.slot),
         None => {}
     }
 }
@@ -225,5 +274,66 @@ mod tests {
     fn a_slot_can_be_dropped_on_another_slot_of_its_own_strip_but_not_on_itself() {
         assert!(copy_request(drag(SlotKind::Insert), TrackId(1), 3).is_some());
         assert!(copy_request(drag(SlotKind::Insert), TrackId(1), 2).is_none());
+    }
+
+    /// An engine with two empty audio tracks, A and B.
+    fn two_tracks() -> (soundcraft_engine::Engine, TrackId, TrackId) {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut engine = soundcraft_engine::Engine::default();
+        let a = engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+        let b = engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+        (engine, a, b)
+    }
+
+    fn insert_at(app: &SoundApp, t: TrackId, slot: usize) -> Option<soundcraft_model::Insert> {
+        app.engine.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot).cloned().flatten())
+    }
+
+    /// A live plugin whose state can't be read is not copied: the session's stored state is older
+    /// than the plugin's own, and the slot it would land on keeps what it held.
+    #[test]
+    fn a_failed_read_of_the_source_plugin_leaves_the_destination_as_it_was() {
+        let (mut engine, a, b) = two_tracks();
+        let mut source = soundcraft_model::Insert::new("clap:org.soundcraft.test.not.installed");
+        source.set_state_bytes(b"saved earlier");
+        engine.session_mut().track_mut(a).unwrap().mixer.inserts[0] = Some(source);
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        player.set_state_reader(a, 0, Box::new(|| None::<Vec<u8>>));
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        let from = SlotDrag { kind: SlotKind::Insert, track: a, slot: 0 };
+
+        app.ui.status.clear();
+        copy_to(&mut app, from, b, 1);
+        assert_eq!(insert_at(&app, b, 1), None, "the destination is unchanged");
+        assert!(!app.ui.status.is_empty(), "the status line says why nothing was copied");
+
+        // The same copy once the plugin gives its state brings that state, not the stored one.
+        app.player.as_ref().unwrap().set_state_reader(a, 0, Box::new(|| Some(b"live".to_vec())));
+        copy_to(&mut app, from, b, 1);
+        assert_eq!(insert_at(&app, b, 1).and_then(|i| i.state_bytes()), Some(b"live".to_vec()));
+    }
+
+    /// The slot Alt+C took belongs to its session: once a session with the same tracks, slots and
+    /// plugin is opened, Alt+V pastes nothing. (A preset that puts another instance of the same
+    /// plugin in the slot is covered by the integration test `slot_copy_keys`.)
+    #[test]
+    fn alt_v_rejects_a_slot_of_the_session_open_before() {
+        let (mut engine, a, b) = two_tracks();
+        let info = soundcraft_dsp::plugins().iter().copied().find(|p| !p.is_instrument).unwrap();
+        engine.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": info.id})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        let (from, slot_on_b) = (SlotDrag { kind: SlotKind::Insert, track: a, slot: 0 }, |slot| SlotDrag { kind: SlotKind::Insert, track: b, slot });
+        let mut taken = None;
+
+        on_keys(&mut app, true, false, from, Some(info.name), &mut taken);
+        on_keys(&mut app, false, true, slot_on_b(0), None, &mut taken);
+        assert!(insert_at(&app, b, 0).is_some(), "the slot taken is pasted while it holds the same insert");
+
+        on_keys(&mut app, true, false, from, Some(info.name), &mut taken);
+        let same = app.engine.session().clone();
+        app.engine.replace_session(same);
+        app.document_replaced();
+        on_keys(&mut app, false, true, slot_on_b(1), None, &mut taken);
+        assert_eq!(insert_at(&app, b, 1), None, "Alt+V rejects a slot of the session that was open before");
     }
 }
