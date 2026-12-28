@@ -256,8 +256,10 @@ impl WaveFormat {
     }
 }
 
-/// The channel counts exclusive mode tries besides the device format's, most first.
-pub const CHANNEL_LADDER: [u16; 6] = [12, 10, 8, 6, 4, 2];
+/// The channel counts exclusive mode tries besides the device format's, most first: the sizes of
+/// common interfaces, up to 32. Each is one `IsFormatSupported` question; an output asks for the
+/// fewest that hold the mix, so the wider counts concern inputs only.
+pub const CHANNEL_LADDER: [u16; 12] = [32, 24, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2];
 
 /// How many channels an exclusive stream opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,42 +370,43 @@ mod tests {
     /// twice.
     #[test]
     fn exclusive_mode_tries_the_device_format_first_then_the_fallbacks() {
-        let device = WaveFormat { channels: 12, rate: 44_100, sample: Sample::I24, channel_mask: 0x3F };
+        let device = WaveFormat { channels: 40, rate: 44_100, sample: Sample::I24, channel_mask: 0 };
         let mix = fmt(2, 48_000, Sample::F32);
         let c = WaveFormat::exclusive_candidates(Some(&device), Some(&mix), Some(48_000), Width::Most);
         use Sample::{F32, I16, I24, I24In32};
         let head: Vec<_> = c.iter().take(4).map(|f| (f.channels, f.rate, f.sample, f.channel_mask)).collect();
-        assert_eq!(head, [(12, 48_000, I24, 0x3F), (12, 48_000, I24In32, 0x3F), (12, 48_000, I16, 0x3F), (12, 48_000, F32, 0x3F)]);
+        assert_eq!(head, [(40, 48_000, I24, 0), (40, 48_000, I24In32, 0), (40, 48_000, I16, 0), (40, 48_000, F32, 0)]);
         let at = |rate| c.iter().filter(move |f| f.rate == rate);
         assert!(at(48_000).zip(at(48_000).skip(1)).all(|(a, b)| a.channels >= b.channels), "fewer channels only after more");
         let last_48k = c.iter().rposition(|f| f.rate == 48_000).unwrap_or(0);
         assert!(c.iter().position(|f| f.rate == 44_100).is_some_and(|i| i > last_48k), "the session rate first");
-        assert!(c.iter().all(|f| f.channels <= 12), "nothing above the device's 12");
+        assert!(c.iter().all(|f| f.channels <= 40), "nothing above the device's 40");
         let unique: std::collections::HashSet<_> = c.iter().collect();
         assert_eq!(unique.len(), c.len(), "nothing tried twice");
         let same_rate = WaveFormat::exclusive_candidates(Some(&device), Some(&mix), Some(44_100), Width::Most);
         assert!(same_rate.iter().all(|f| f.rate == 44_100), "the session rate is the device's");
         let mix_only = WaveFormat::exclusive_candidates(None, Some(&mix), None, Width::Most);
-        assert!(mix_only.iter().all(|f| f.rate == 48_000) && mix_only[0].channels == 12);
+        assert!(mix_only.iter().all(|f| f.rate == 48_000) && mix_only[0].channels == 32);
         assert!(WaveFormat::exclusive_candidates(None, None, Some(48_000), Width::Most).is_empty());
     }
 
     /// Windows' default format does not limit the channels in exclusive mode: with the endpoint
-    /// at 2 ch, 12 ch is tried first; the device's own 2 ch keep its mask, the others the standard
-    /// one; a device format wider than the ladder comes first.
+    /// at 2 ch, 32 ch is tried first, then every size of common interfaces (16 and 18 ch too);
+    /// the device's own 2 ch keep its mask, the others the standard one; a device format wider
+    /// than the ladder comes first.
     #[test]
     fn exclusive_mode_tries_more_channels_than_windows_default_format() {
         let stereo = WaveFormat { channels: 2, rate: 48_000, sample: Sample::I24, channel_mask: 0x3 };
         let c = WaveFormat::exclusive_candidates(Some(&stereo), None, Some(48_000), Width::Most);
         let counts: Vec<u16> = c.iter().map(|f| f.channels).collect();
-        assert_eq!(counts.first(), Some(&12));
+        assert_eq!(counts.first(), Some(&32));
         for n in CHANNEL_LADDER {
             assert!(counts.contains(&n), "{n} ch is tried");
         }
         assert!(c.iter().filter(|f| f.channels > 8).all(|f| f.channel_mask == 0), "no speaker positions above 7.1");
         assert!(c.iter().filter(|f| f.channels == 6).all(|f| f.channel_mask == standard_mask(6)));
-        let wide = WaveFormat { channels: 16, ..stereo };
-        assert_eq!(WaveFormat::exclusive_candidates(Some(&wide), None, None, Width::Most)[0].channels, 16);
+        let wide = WaveFormat { channels: 64, ..stereo };
+        assert_eq!(WaveFormat::exclusive_candidates(Some(&wide), None, None, Width::Most)[0].channels, 64);
         for n in [2u16, 4, 6, 8] {
             assert_eq!(standard_mask(n).count_ones(), u32::from(n), "{n} ch has {n} speaker positions");
         }
@@ -424,10 +427,10 @@ mod tests {
             }
             seen
         };
-        assert_eq!(counts(Width::Fewest(2)), [2, 4, 6, 8, 10, 12]);
-        assert_eq!(counts(Width::Fewest(6)), [6, 8, 10, 12, 4, 2]);
-        assert_eq!(counts(Width::Fewest(16)), [12, 10, 8, 6, 4, 2], "wider than the device: its most first");
-        assert_eq!(counts(Width::Most), [12, 10, 8, 6, 4, 2]);
+        assert_eq!(counts(Width::Fewest(2)), [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 32]);
+        assert_eq!(counts(Width::Fewest(6)), [6, 8, 10, 12, 14, 16, 18, 20, 24, 32, 4, 2]);
+        assert_eq!(counts(Width::Fewest(40)), [32, 24, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2], "wider than the device: its most first");
+        assert_eq!(counts(Width::Most), [32, 24, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2]);
         let first = WaveFormat::exclusive_candidates(Some(&stereo), None, Some(48_000), Width::Fewest(2))[0];
         assert_eq!((first.channels, first.channel_mask, first.sample), (2, 0x3, Sample::I24), "the device format's own mask and sample");
         assert_eq!(Width::Fewest(0).order([2, 8]), [2, 8], "a need of none is a need of one");

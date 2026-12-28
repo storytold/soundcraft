@@ -150,6 +150,8 @@ impl SoundApp {
     /// then say again what the output opened at launch needs said ([`SoundApp::note_output`]).
     pub fn set_preferences(&mut self, prefs: UiState) {
         self.ui = prefs;
+        // The saved language, as `logic` and `ui` enter it: outside them text is English.
+        let _language = crate::localization::enter(self.ui.language);
         self.note_output();
     }
 

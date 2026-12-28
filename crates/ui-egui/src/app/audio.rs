@@ -56,7 +56,12 @@ impl SoundApp {
         }
         // The exclusive device must be closed before it opens again: the open one now, and one
         // still opening (an Apply or Reconnect before it was done) on the new open's thread,
-        // which waits for it and drops it before opening.
+        // which waits for it and drops it before opening. Playback ends with the player: with
+        // none, nothing would end it, and the transport would say it plays, with no sound and a
+        // frozen playhead, until the new output arrives.
+        if self.is_playing() {
+            self.stop_play();
+        }
         drop(self.player.take());
         let earlier = self.output_open.take().map(|o| o.rx);
         let (open, session) = (std::sync::Arc::clone(&self.output_opener.open), self.engine.session_arc());
@@ -98,7 +103,6 @@ impl SoundApp {
                 if self.is_playing() {
                     self.stop_play();
                 }
-                player.update_session(self.engine.session_arc());
                 // The status that said it was opening is done with; another message stays.
                 if self.ui.status == crate::localization::text("Opening the audio device in Exclusive mode…") {
                     self.ui.status.clear();
@@ -119,8 +123,11 @@ impl SoundApp {
         self.output_open.is_some()
     }
 
-    /// Keep `player` as the output: MIDI inputs, the transport position (`locate`) and its status.
+    /// Keep `player` as the output: the session's plugins, MIDI inputs, the transport position
+    /// (`locate`) and its status. Every open comes through here on the UI thread, so the plugins
+    /// are created, restored and prepared on it, whichever thread opened the device.
     fn output_opened(&mut self, player: Player, locate: bool) {
+        player.update_session(self.engine.session_arc());
         self.attach_midi(&player);
         if locate {
             player.locate(self.position());
@@ -278,7 +285,9 @@ impl SoundApp {
     }
 }
 
-/// Opens the output for a configuration: the real device, or a fake in tests.
+/// Opens the output device for a configuration: the real device, or a fake in tests. It runs on a
+/// thread of its own for an exclusive output, so it only opens the device: the session's plugins
+/// are handed over by `output_opened`, on the UI thread.
 pub(crate) type OpenFn = dyn Fn(std::sync::Arc<soundcraft_model::Session>, &soundcraft_playback::AudioConfig) -> Player + Send + Sync;
 
 /// How Apply and Reconnect open the output, and which configurations open off the UI thread.
@@ -293,7 +302,7 @@ pub(crate) struct OutputOpener {
 impl Default for OutputOpener {
     fn default() -> Self {
         OutputOpener {
-            open: std::sync::Arc::new(Player::with_config),
+            open: std::sync::Arc::new(Player::open_device),
             off_thread: std::sync::Arc::new(soundcraft_playback::devices::opens_exclusively),
         }
     }
@@ -386,16 +395,24 @@ pub(crate) fn missing_input_text(m: &soundcraft_engine::io::MissingInput, device
 }
 
 /// The status after a pass on the input `device`, opened as `input`, that is not plain success
-/// (`status` is what it says otherwise).
+/// (`status` is what it says otherwise; `midi_clips` is how many MIDI clips the pass placed, which
+/// the audio input's warning does not take back).
 pub(crate) fn pass_warning_text(
     status: &str,
+    midi_clips: usize,
     w: &soundcraft_playback::record::PassWarning,
     device: &str,
     input: &soundcraft_playback::record::InputInfo,
 ) -> String {
     use soundcraft_playback::record::PassWarning;
     match w {
-        // No frames, so no take holds audio: the status says nothing was recorded, and why.
+        // No frames, so no take holds audio: the status says nothing was recorded, and why. MIDI
+        // clips of the same pass were recorded, and stay in the status.
+        PassWarning::NoFrames if midi_clips > 0 => crate::localized_format!(
+            "{status}, but “{device}” delivered no audio input during the pass. Check the device, then use Reconnect audio device in Setup › Playback Engine.",
+            status = status,
+            device = device
+        ),
         PassWarning::NoFrames => crate::localized_format!(
             "Nothing was recorded: “{device}” delivered no input during the pass. Check the device, then use Reconnect audio device in Setup › Playback Engine.",
             device = device
@@ -448,6 +465,14 @@ fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open:
     open()
 }
 
+/// Whether `cfg` chooses WASAPI Exclusive mode for the audio system it opens: the chosen system
+/// is WASAPI, or none is chosen and this is Windows (its default system). The mode stays in the
+/// settings when another audio system is chosen, and that system ignores it.
+fn exclusive_chosen(cfg: &soundcraft_playback::AudioConfig) -> bool {
+    cfg.wasapi_mode == soundcraft_playback::devices::WasapiMode::Exclusive
+        && cfg.system.as_deref().map_or(cfg!(windows), |s| soundcraft_playback::devices::exclusive_applies(cfg.wasapi_mode, s))
+}
+
 /// The settings the input opens with. In WASAPI Exclusive mode the input runs with the open
 /// output (`output`: its rate and the buffer it runs at): at its rate when none is chosen, and at
 /// the period it runs at, so a buffer the driver raised for the output is asked of the input too
@@ -455,7 +480,7 @@ fn reopen<T>(slot: &mut Option<T>, cfg: &soundcraft_playback::AudioConfig, open:
 /// mode can cause errors). Other modes and systems are unchanged.
 fn exclusive_input_config(cfg: &soundcraft_playback::AudioConfig, output: Option<(u32, Option<u32>)>) -> soundcraft_playback::AudioConfig {
     let mut cfg = cfg.clone();
-    if cfg.wasapi_mode == soundcraft_playback::devices::WasapiMode::Exclusive
+    if exclusive_chosen(&cfg)
         && let Some((rate, running)) = output
     {
         cfg.sample_rate = cfg.sample_rate.or(Some(rate));
@@ -467,10 +492,10 @@ fn exclusive_input_config(cfg: &soundcraft_playback::AudioConfig, output: Option
 }
 
 /// Whether `cfg`'s audio system opens one driver per process (ASIO in cpal 0.18.2, and WASAPI in
-/// exclusive mode, which holds the device it opens), so the device in use must close before
-/// another (or the same one again) can be found.
+/// exclusive mode, which holds the device it opens, when WASAPI is the system in use), so the device
+/// in use must close before another (or the same one again) can be found.
 fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
-    cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO")) || cfg.wasapi_mode == soundcraft_playback::devices::WasapiMode::Exclusive
+    cfg.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO")) || exclusive_chosen(cfg)
 }
 
 pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], gr: f32, dt: f32) {
@@ -599,7 +624,7 @@ mod reopen_tests {
 
 #[cfg(test)]
 mod audio_input_tests {
-    use super::{exclusive_input_config, inputs_label, missing_input_text, pass_warning_text, wants_audio_input};
+    use super::{exclusive_input_config, inputs_label, missing_input_text, one_driver_per_process, pass_warning_text, wants_audio_input};
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
     use soundcraft_playback::devices::WasapiMode;
     use soundcraft_playback::record::{InputInfo, PassWarning};
@@ -636,6 +661,27 @@ mod audio_input_tests {
         assert_eq!(exclusive_input_config(&shared, Some((48_000, Some(480)))), shared, "Shared mode is unchanged");
     }
 
+    /// The Exclusive mode stays in the settings when another audio system is chosen, and that
+    /// system ignores it: an ASIO input keeps its own rate and buffer, and a Core Audio device
+    /// opens before the old one closes.
+    #[test]
+    fn a_saved_exclusive_mode_does_not_change_other_audio_systems() {
+        let chosen = |system: Option<&str>| soundcraft_playback::AudioConfig {
+            system: system.map(Into::into),
+            buffer_size: Some(64),
+            wasapi_mode: WasapiMode::Exclusive,
+            ..soundcraft_playback::AudioConfig::default()
+        };
+        for system in ["ASIO", "CoreAudio", "ALSA"] {
+            let cfg = chosen(Some(system));
+            assert_eq!(exclusive_input_config(&cfg, Some((48_000, Some(144)))), cfg, "{system}: the input opens as chosen");
+        }
+        assert!(!one_driver_per_process(&chosen(Some("CoreAudio"))), "Core Audio keeps the old device until the new one is there");
+        assert!(one_driver_per_process(&chosen(Some("ASIO"))), "ASIO still closes first");
+        assert!(one_driver_per_process(&chosen(Some("wasapi"))));
+        assert_eq!(one_driver_per_process(&chosen(None)), cfg!(windows), "the default system is WASAPI on Windows only");
+    }
+
     #[test]
     fn inputs_read_as_runs() {
         assert_eq!(inputs_label(&(0..12).collect::<Vec<_>>()), "In 1–12");
@@ -648,13 +694,16 @@ mod audio_input_tests {
     fn a_silent_wasapi_pass_says_why_and_how_to_fix_it() {
         let device = "Microphone (Model 12)";
         let silence = PassWarning::DigitalSilence { inputs: (0..12).collect() };
-        let status = pass_warning_text("Recorded 12 clip(s)", &silence, device, &wasapi(WasapiMode::Shared));
+        let status = pass_warning_text("Recorded 12 clip(s)", 0, &silence, device, &wasapi(WasapiMode::Shared));
         assert!(status.starts_with("Recorded 12 clip(s), but In 1–12 received only digital silence"), "{status}");
         for part in ["(2 ch, 48000 Hz, 32-bit float)", "“Microphone (Model 12)” (12 ch, 48000 Hz, 24-bit integer)", "Choose Exclusive mode"] {
             assert!(status.contains(part), "{part}: {status}");
         }
-        let none = pass_warning_text("Recorded 1 clip(s)", &PassWarning::NoFrames, device, &wasapi(WasapiMode::Exclusive));
+        let none = pass_warning_text("Recorded 1 clip(s)", 0, &PassWarning::NoFrames, device, &wasapi(WasapiMode::Exclusive));
         assert!(none.starts_with("Nothing was recorded: “Microphone (Model 12)” delivered no input"), "{none}");
+        // MIDI clips of the same pass were recorded: the status keeps them and adds the audio's problem.
+        let mixed = pass_warning_text("Recorded 2 clip(s)", 2, &PassWarning::NoFrames, device, &wasapi(WasapiMode::Exclusive));
+        assert!(mixed.starts_with("Recorded 2 clip(s), but “Microphone (Model 12)” delivered no audio input"), "{mixed}");
     }
 
     /// A track on a channel the input lacks is refused with the reason; in WASAPI shared mode the
@@ -802,7 +851,7 @@ mod open_tests {
             open: Arc::new(move |session, cfg| {
                 let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
                 let _ = done.lock().unwrap().send((Instant::now(), cfg.wasapi_mode));
-                Player::new(session)
+                Player::open_device(session, cfg)
             }),
             off_thread: Arc::new(|cfg: &AudioConfig| cfg.wasapi_mode == WasapiMode::Exclusive),
         };
@@ -844,6 +893,20 @@ mod open_tests {
         assert_eq!((reply["opening"].as_bool(), reply["device"].is_null()), (Some(false), false), "{reply}");
         assert!(done.try_recv().is_ok_and(|(opened, _)| opened >= returned));
         assert!(app.output_open.is_none());
+    }
+
+    /// `setup.playback_engine` says the output is still opening, so `applied: false` is not read
+    /// as a refused change.
+    #[test]
+    fn the_setup_reply_says_while_the_output_is_opening() {
+        let (mut app, gate, _done) = app_with_slow_device();
+        app.apply_audio_config(exclusive()).unwrap();
+        let reply = crate::windows::setup_audio_command(&mut app, "setup.playback_engine", &serde_json::json!({})).unwrap();
+        assert_eq!((reply["applied"].as_bool(), reply["opening"].as_bool()), (Some(false), Some(true)), "{reply}");
+        let _ = gate.send(());
+        wait_for_player(&mut app);
+        let reply = crate::windows::setup_audio_command(&mut app, "setup.playback_engine", &serde_json::json!({})).unwrap();
+        assert_eq!(reply["opening"].as_bool(), Some(false), "{reply}");
     }
 
     /// Reconnect too.
@@ -911,6 +974,23 @@ mod open_tests {
         let (mut app, gate, _done) = app_with_slow_device();
         app.run("track.new", serde_json::json!({"count": 1, "format": "mono"})).unwrap();
         app.run("mix.record_arm", serde_json::json!({})).unwrap();
+        app.apply_audio_config(exclusive()).unwrap();
+        app.run("transport.record", serde_json::json!({})).unwrap();
+        app.handle_transport(0.25);
+        let _ = gate.send(());
+        assert_eq!(app.ui.status, "Cannot record: the audio device is still opening.");
+        assert!(!app.engine.transport.recording);
+    }
+
+    /// A MIDI-only pass is refused too: MIDI is written into a take only by the audio callback,
+    /// which does not exist while the output opens, and the new player would end the pass with
+    /// what was played lost.
+    #[test]
+    fn a_midi_only_pass_is_refused_while_the_output_opens() {
+        let (mut app, gate, _done) = app_with_slow_device();
+        app.run("track.new", serde_json::json!({"count": 1, "kind": "midi"})).unwrap();
+        app.run("mix.record_arm", serde_json::json!({})).unwrap();
+        assert!(soundcraft_engine::io::records_midi(&app.engine), "only a MIDI track is armed");
         app.apply_audio_config(exclusive()).unwrap();
         app.run("transport.record", serde_json::json!({})).unwrap();
         app.handle_transport(0.25);

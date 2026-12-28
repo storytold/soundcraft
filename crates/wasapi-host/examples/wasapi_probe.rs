@@ -1,7 +1,8 @@
 //! What a WASAPI endpoint does in exclusive mode (#1942): its device and mix formats and periods,
-//! which formats `IsFormatSupported(EXCLUSIVE)` accepts (the channel ladder 12, 10, 8, 6, 4, 2 ch
-//! at the session rate, whatever Windows' default format has), the format SoundCraft would open,
-//! and a short exclusive capture of every channel with its peak per channel.
+//! which formats `IsFormatSupported(EXCLUSIVE)` accepts (the channel ladder 32, 24, 20, 18, 16,
+//! 14, 12, 10, 8, 6, 4, 2 ch at the session rate, whatever Windows' default format has), the
+//! format SoundCraft would open, and a short exclusive capture of every channel with its peak per
+//! channel.
 //!
 //! `cargo run -p soundcraft-wasapi-host --example wasapi_probe -- [--device TEXT] [--seconds S]
 //! [--rate HZ] [--buffer N] [--raw] [--no-capture]`

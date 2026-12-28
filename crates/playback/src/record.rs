@@ -109,6 +109,9 @@ struct Shared {
     frames: AtomicU64,
     /// Packets the system marked silent so far (WASAPI exclusive mode reads the flag; cpal drops it).
     silent_packets: AtomicU64,
+    /// Packets the system marked as following lost input so far (WASAPI exclusive mode reads
+    /// the flag; the first packet after the stream starts is not counted).
+    discontinuities: AtomicU64,
     /// The takes of the last pass whose every sample was exactly zero.
     silent_takes: Mutex<Vec<SilentTake>>,
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
@@ -121,7 +124,29 @@ impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
         let (frames, silent_packets, silent_takes) = (AtomicU64::new(0), AtomicU64::new(0), Mutex::new(Vec::new()));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, frames, silent_packets, silent_takes, fault, failed }
+        let discontinuities = AtomicU64::new(0);
+        Shared {
+            armed: AtomicBool::new(false),
+            ring,
+            dropped: AtomicUsize::new(0),
+            beats,
+            frames,
+            silent_packets,
+            discontinuities,
+            silent_takes,
+            fault,
+            failed,
+        }
+    }
+
+    /// A packet of a stream that reports gaps: `flagged` says it follows lost input. The first
+    /// packet after the stream starts (`first`) is not counted: the flag means nothing there.
+    #[cfg(any(windows, test))]
+    fn note_packet(&self, flagged: bool, first: &mut bool) {
+        if flagged && !*first {
+            self.discontinuities.fetch_add(1, Ordering::Relaxed);
+        }
+        *first = false;
     }
 
     /// One block of input (interleaved f32, `channels` wide) from either kind of stream: it feeds
@@ -190,6 +215,10 @@ pub struct InputPass {
     pub frames: u64,
     /// Packets the system marked silent (counted in WASAPI exclusive mode only).
     pub silent_packets: u64,
+    /// Packets that followed lost input (the capture thread missed a period), so the takes are
+    /// shorter than the time they cover and what follows each gap sits too early (counted in
+    /// WASAPI exclusive mode only).
+    pub discontinuities: u64,
     pub silent_takes: Vec<SilentTake>,
 }
 
@@ -253,8 +282,9 @@ pub struct Recorder {
     writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
-    /// The callback, frame and silent-packet counts when the pass was armed, and its takes.
-    pass_start: ((u64, u64, u64), usize),
+    /// The callback, frame and silent-packet counts and the lost-input count when the pass was
+    /// armed, and its takes.
+    pass_start: ((u64, u64, u64), u64, usize),
     /// What the last finished pass delivered.
     last_pass: Option<InputPass>,
 }
@@ -438,7 +468,7 @@ impl Recorder {
             input,
             writer: None,
             seen,
-            pass_start: ((0, 0, 0), 0),
+            pass_start: ((0, 0, 0), 0, 0),
             last_pass: None,
         }
     }
@@ -457,13 +487,14 @@ impl Recorder {
             let ring = CaptureRing::new((f.rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
             let (shared, monitor) = (Arc::new(Shared::new(ring)), InputRing::new(channels, f.rate));
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::clone(&shared), Arc::clone(&monitor)));
-            let mut owed = 0;
+            let (mut owed, mut first) = (0, true);
             move |b: &CaptureBlock<'_>| {
                 crate::mark_audio_thread();
                 shared.guarded(|| {
                     if b.silent {
                         shared.silent_packets.fetch_add(1, Ordering::Relaxed);
                     }
+                    shared.note_packet(b.discontinuity, &mut first);
                     shared.take_block(&monitor, b.data, b.channels, &mut owed);
                 });
             }
@@ -509,6 +540,12 @@ impl Recorder {
         (sh.beats.load(Ordering::Relaxed), sh.frames.load(Ordering::Relaxed), sh.silent_packets.load(Ordering::Relaxed))
     }
 
+    /// Packets that followed lost input since the input opened (the capture thread missed a
+    /// period; WASAPI Exclusive only, 0 for other inputs).
+    pub fn discontinuities(&self) -> u64 {
+        self.shared.discontinuities.load(Ordering::Relaxed)
+    }
+
     /// Capture passes the WASAPI Exclusive input skipped since it opened because `GetBuffer`
     /// had no packet (`AUDCLNT_E_BUFFER_ERROR`; the packets come with the next pass); 0 for other
     /// inputs.
@@ -533,7 +570,7 @@ impl Recorder {
         let live: Vec<_> = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
-        self.pass_start = (self.counts(), live.len());
+        self.pass_start = (self.counts(), self.discontinuities(), live.len());
         self.last_pass = None;
         self.shared.silent_takes.lock().unwrap_or_else(PoisonError::into_inner).clear();
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -586,20 +623,28 @@ impl Recorder {
         let pass = writer.is_some();
         let (takes, problem) = writer.and_then(|(w, _)| w.join().ok()).unwrap_or_default();
         if pass {
-            let ((callbacks, frames, silent), (start, takes)) = (self.counts(), self.pass_start);
+            let ((callbacks, frames, silent), (start, gaps_start, takes)) = (self.counts(), self.pass_start);
             let silent_takes = std::mem::take(&mut *self.shared.silent_takes.lock().unwrap_or_else(PoisonError::into_inner));
             self.last_pass = Some(InputPass {
                 takes,
                 callbacks: callbacks.saturating_sub(start.0),
                 frames: frames.saturating_sub(start.1),
                 silent_packets: silent.saturating_sub(start.2),
+                discontinuities: self.discontinuities().saturating_sub(gaps_start),
                 silent_takes,
             });
         }
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
-        (takes, problem.or(slow))
+        // Input the capture thread missed: the take is shorter than the time it covers.
+        let gaps = self.last_pass.as_ref().filter(|_| pass).map_or(0, |p| p.discontinuities);
+        let gaps = (gaps > 0).then(|| {
+            log::warn!("recording: the input lost audio {gaps} time(s) during the pass on “{}”", self.device_name);
+            format!("the input lost audio {gaps} time(s): the take is shorter than the time it covers")
+        });
+        let problems: Vec<String> = [problem, slow, gaps].into_iter().flatten().collect();
+        (takes, (!problems.is_empty()).then(|| problems.join("; ")))
     }
 }
 
@@ -1054,8 +1099,14 @@ mod tests {
     fn a_wasapi_pass_of_digital_silence_or_no_frames_is_not_plain_success() {
         use crate::devices::WasapiMode::{Exclusive, Shared};
         let silent = |inputs: Vec<usize>| SilentTake { track: TrackId(1), inputs };
-        let pass =
-            InputPass { takes: 2, callbacks: 300, frames: 144_000, silent_packets: 0, silent_takes: vec![silent(vec![2, 0]), silent(vec![1, 2])] };
+        let pass = InputPass {
+            takes: 2,
+            callbacks: 300,
+            frames: 144_000,
+            silent_packets: 0,
+            discontinuities: 0,
+            silent_takes: vec![silent(vec![2, 0]), silent(vec![1, 2])],
+        };
         assert_eq!(pass_warning(&wasapi(Shared, true), &pass), Some(PassWarning::DigitalSilence { inputs: vec![0, 1, 2] }));
         assert_eq!(pass_warning(&wasapi(Shared, false), &pass), None, "matching formats: a quiet source");
         // Exclusive mode opens the device format: exact zeros there are inputs with nothing
@@ -1092,6 +1143,34 @@ mod tests {
         shared.guarded(|| shared.take_block(&mon, &[0.25; 480], 1, &mut 0));
         r.finish();
         assert!(r.last_pass().unwrap().silent_takes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Packets flagged as following lost input are counted per pass, not the first packet after
+    /// the stream starts, and the pass says so when it finishes.
+    #[test]
+    fn a_pass_counts_the_gaps_the_input_reported() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-pass-gaps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        let mon = InputRing::new(1, 48_000);
+        let mut first = true;
+        shared.note_packet(true, &mut first);
+        assert_eq!(r.discontinuities(), 0, "the flag on the first packet means nothing");
+        shared.note_packet(true, &mut first);
+        r.arm(vec![(TrackId(1), vec![0], dir.join("A_01.wav"))], ONE_FILE).unwrap();
+        shared.note_packet(true, &mut first);
+        shared.note_packet(false, &mut first);
+        shared.guarded(|| shared.take_block(&mon, &[0.25; 480], 1, &mut 0));
+        let (_, problem) = r.finish();
+        assert_eq!(r.last_pass().unwrap().discontinuities, 1, "only the gap during the pass");
+        assert!(problem.is_some_and(|p| p.contains("lost audio 1 time(s)")));
+        r.arm(vec![(TrackId(1), vec![0], dir.join("A_02.wav"))], ONE_FILE).unwrap();
+        shared.guarded(|| shared.take_block(&mon, &[0.25; 480], 1, &mut 0));
+        let (_, problem) = r.finish();
+        assert_eq!((r.last_pass().unwrap().discontinuities, problem), (0, None), "the next pass starts afresh");
+        assert_eq!(r.discontinuities(), 2, "since the input opened");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -116,8 +116,10 @@ impl SoundApp {
             .into();
             return;
         }
-        if audio_tracks && self.output_opening() {
-            // The input opens with the output's rate and period, so it waits for the output.
+        if self.output_opening() {
+            // The input opens with the output's rate and period, so it waits for the output. A
+            // MIDI pass waits too: MIDI is written into a take only by the audio callback, which
+            // does not exist while the output opens, and the new player ends the pass.
             self.ui.status = crate::localization::text("Cannot record: the audio device is still opening.").into();
             return;
         }
@@ -305,16 +307,20 @@ impl SoundApp {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
         // A WASAPI pass that delivered nothing, or digital silence while the device and mix
-        // formats differ, is not plain success (#1942); takes of digital silence are kept.
+        // formats differ, is not plain success (#1942); takes of digital silence are kept. Only a
+        // pass that armed audio takes has such a result: the recorder keeps the last audio
+        // pass's, which a MIDI-only pass after it must not report as its own.
+        let audio_pass = !plan.takes.is_empty();
         if let Some(r) = &self.recorder
-            && let Some(w) = r.last_pass().and_then(|pass| soundcraft_playback::record::pass_warning(&r.input, pass))
+            && let Some(w) = audio_pass_warning(audio_pass, r.last_pass(), &r.input)
         {
             log::warn!("recording: {w:?} on “{}” (input {:?})", r.device_name, r.input);
-            self.ui.status = super::audio::pass_warning_text(&self.ui.status, &w, &r.device_name, &r.input);
+            self.ui.status = super::audio::pass_warning_text(&self.ui.status, midi_clips, &w, &r.device_name, &r.input);
         }
         // In exclusive mode exact zeros are inputs with nothing connected, or a source switched
         // off: no warning, only a note in the log of which inputs they were.
-        if let Some(r) = &self.recorder
+        if audio_pass
+            && let Some(r) = &self.recorder
             && r.input.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Exclusive)
             && let Some(pass) = r.last_pass()
         {
@@ -598,6 +604,17 @@ impl SoundApp {
     }
 }
 
+/// The warning for the recorder's last pass, when that pass is the one that just ended: only a
+/// pass that armed audio takes (`audio_pass`) has a result of its own. A MIDI-only pass never arms
+/// the recorder, which still holds the result of an earlier audio pass.
+fn audio_pass_warning(
+    audio_pass: bool,
+    last: Option<&soundcraft_playback::record::InputPass>,
+    input: &soundcraft_playback::record::InputInfo,
+) -> Option<soundcraft_playback::record::PassWarning> {
+    last.filter(|_| audio_pass).and_then(|pass| soundcraft_playback::record::pass_warning(input, pass))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,6 +668,18 @@ mod tests {
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// #1963: a MIDI-only pass after an audio pass that delivered no frames is not reported with
+    /// that pass's warning: the recorder keeps the earlier result, the new pass never touched it.
+    #[test]
+    fn a_midi_only_pass_does_not_take_the_warning_of_an_earlier_audio_pass() {
+        use soundcraft_playback::devices::WasapiMode;
+        use soundcraft_playback::record::{InputInfo, InputPass, PassWarning};
+        let input = InputInfo { host: "WASAPI".into(), wasapi_mode: Some(WasapiMode::Exclusive), ..InputInfo::default() };
+        let no_frames = InputPass { takes: 1, ..InputPass::default() };
+        assert_eq!(audio_pass_warning(true, Some(&no_frames), &input), Some(PassWarning::NoFrames), "the audio pass itself is flagged");
+        assert_eq!(audio_pass_warning(false, Some(&no_frames), &input), None, "the MIDI-only pass after it is not");
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)

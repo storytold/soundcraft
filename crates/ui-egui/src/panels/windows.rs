@@ -917,7 +917,9 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// command, and only after the device change has been accepted. The result is the open device:
 /// its name, the buffer actually in use (`buffer_size`, null for the device default), a
 /// `buffer_note` when that is not the chosen size, its sample rate, and delay compensation.
-/// `applied` is true only when an audio device is open.
+/// `applied` is true only when an audio device is open, and `opening` says whether an output is
+/// still opening (a WASAPI Exclusive Apply opens on a thread of its own): `applied` is not final
+/// while `opening` is true, the change was accepted and the caller should ask again.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -951,6 +953,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     };
     Ok(json!({
         "applied": applied,
+        "opening": app.output_opening(),
         "device": device,
         "buffer_size": buffer_size,
         "buffer_note": buffer_note(app).map(|n| n.english()),

@@ -292,10 +292,14 @@ fn accepted_representation(client: &IAudioClient, f: &WaveFormat) -> Result<Vec<
     Err((last, (answers.len() > 1).then(|| answers.join(", "))))
 }
 
-/// An initialised client, the format it runs, its buffer in frames and the device's minimum and
-/// default periods in frames at that format's rate.
+/// An initialised client, its event, the format it runs, its buffer in frames and the device's
+/// minimum and default periods in frames at that format's rate.
 struct Opened {
     client: IAudioClient,
+    /// The event the client signals each period. Declared after `client`: struct fields drop in
+    /// declaration order, so the client is released before the event handle it was given closes,
+    /// whatever the caller binds `Opened` with.
+    event: Event,
     format: WaveFormat,
     frames: u32,
     periods: (u32, u32),
@@ -387,6 +391,7 @@ fn open_exclusive(
                     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
                     let opened = Opened {
                         client,
+                        event: Event::new()?,
                         format: *f,
                         frames,
                         periods: periods.frames(f.rate),
@@ -454,7 +459,10 @@ fn log_opened(name: &str, o: &Opened, (want, period, refused): (Option<u32>, i64
 /// (`AUDCLNT_STREAMOPTIONS_RAW`) when `raw`. `want` frames is the buffer duration asked for.
 fn open_shared(d: &IMMDevice, name: &str, raw: bool, want: Option<u32>) -> Result<Opened, OpenError> {
     let client = activate(d)?;
-    if raw && let Ok(c2) = client.cast::<IAudioClient2>() {
+    if raw {
+        // A raw stream that did not get raw mode would be an ordinary shared stream reported as
+        // raw: fail instead.
+        let c2 = client.cast::<IAudioClient2>().map_err(|e| failed("IAudioClient2 (raw mode)", &e))?;
         let props = AudioClientProperties {
             cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
             bIsOffload: false.into(),
@@ -462,9 +470,8 @@ fn open_shared(d: &IMMDevice, name: &str, raw: bool, want: Option<u32>) -> Resul
             Options: AUDCLNT_STREAMOPTIONS_RAW,
         };
         // SAFETY: `props` is a live, fully initialised AudioClientProperties.
-        if let Err(e) = unsafe { c2.SetClientProperties(&props) } {
-            log::warn!("WASAPI: “{name}” refused raw mode: {e}");
-        }
+        unsafe { c2.SetClientProperties(&props) }
+            .map_err(|e| failed(&format!("“{name}” refused raw mode: IAudioClient2::SetClientProperties"), &e))?;
     }
     let (bytes, format) = mix_format(&client).ok_or_else(|| OpenError::Failed(format!("“{name}”: no mix format")))?;
     let format = format.ok_or_else(|| OpenError::Failed(format!("“{name}”: the mix format is not one SoundCraft converts")))?;
@@ -478,11 +485,12 @@ fn open_shared(d: &IMMDevice, name: &str, raw: bool, want: Option<u32>) -> Resul
     .map_err(|e| failed("IAudioClient::Initialize(shared)", &e))?;
     // SAFETY: the client is initialised.
     let frames = unsafe { client.GetBufferSize() }.map_err(|e| failed("IAudioClient::GetBufferSize", &e))?;
-    Ok(Opened { client, format, frames, periods: periods.frames(format.rate), device: periods, latency_hns: 0, name: name.to_owned() })
+    let event = Event::new()?;
+    Ok(Opened { client, event, format, frames, periods: periods.frames(format.rate), device: periods, latency_hns: 0, name: name.to_owned() })
 }
 
 /// Find, negotiate and initialise the endpoint, with its event set.
-fn start(id: &str, req: Request) -> Result<(Opened, Event), OpenError> {
+fn start(id: &str, req: Request) -> Result<Opened, OpenError> {
     let d = device(&enumerator()?, id)?;
     let name = friendly_name(&d).unwrap_or_else(|| id.to_owned());
     let mut opened = match req.mode {
@@ -494,13 +502,13 @@ fn start(id: &str, req: Request) -> Result<(Opened, Event), OpenError> {
         Mode::Shared => open_shared(&d, &name, false, req.buffer_frames)?,
         Mode::SharedRaw => open_shared(&d, &name, true, req.buffer_frames)?,
     };
-    let event = Event::new()?;
-    // SAFETY: the client is initialised event-driven; `event` outlives it (both live on the
-    // stream thread, the event dropped last).
-    unsafe { opened.client.SetEventHandle(event.0) }.map_err(|e| failed("IAudioClient::SetEventHandle", &e))?;
+    // SAFETY: the client is initialised event-driven; the event is a field of `opened` declared
+    // after the client, so it is closed after the client is released, and the stream threads
+    // stop the client before `opened` goes.
+    unsafe { opened.client.SetEventHandle(opened.event.0) }.map_err(|e| failed("IAudioClient::SetEventHandle", &e))?;
     // SAFETY: the client is initialised. Diagnostic only: 0 when the driver doesn't say.
     opened.latency_hns = unsafe { opened.client.GetStreamLatency() }.unwrap_or(0);
-    Ok((opened, event))
+    Ok(opened)
 }
 
 fn stream_error(e: &windows::core::Error) -> StreamError {
@@ -557,8 +565,9 @@ impl Stream {
         self.periods
     }
 
-    /// `IAudioClient::GetStreamLatency`: the latency the driver says the stream adds beyond its
-    /// buffer, in 100 ns units (0 when it says none). What the driver reports, not a measurement.
+    /// `IAudioClient::GetStreamLatency`: the maximum latency for the stream, in 100 ns units (0
+    /// when it says none). What the driver reports, unchanged; not a measurement, and not a delay
+    /// to add on top of the buffer.
     pub fn stream_latency_hns(&self) -> i64 {
         self.latency_hns
     }
@@ -659,7 +668,7 @@ where
 {
     let id = id.to_owned();
     spawn_stream("wasapi capture", move |stop, skipped, opened| {
-        let (o, event) = match start(&id, req) {
+        let o = match start(&id, req) {
             Ok(s) => s,
             Err(e) => return opened(Err(e)),
         };
@@ -679,8 +688,8 @@ where
         // Packets never exceed the endpoint buffer; room for twice that.
         let mut scratch = vec![0.0f32; (o.frames as usize).max(1024) * ch * 2];
         while !stop.load(Ordering::Acquire) {
-            // SAFETY: `event` is a live event handle.
-            if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
+            // SAFETY: `o.event` is a live event handle.
+            if unsafe { WaitForSingleObject(o.event.0, WAIT_MS) } != WAIT_OBJECT_0 {
                 continue;
             }
             match drain_capture(&capture, &o.format, &mut scratch, &mut on_block) {
@@ -750,8 +759,8 @@ fn drain_capture(
 }
 
 /// A render client initialised and started on one buffer of silence.
-fn start_render_once(id: &str, req: Request) -> Result<(Opened, Event, IAudioRenderClient), OpenError> {
-    let (o, event) = start(id, req)?;
+fn start_render_once(id: &str, req: Request) -> Result<(Opened, IAudioRenderClient), OpenError> {
+    let o = start(id, req)?;
     // SAFETY: the client is initialised; COM is initialised on this thread.
     let render = unsafe { o.client.GetService::<IAudioRenderClient>() }.map_err(|e| failed("GetService(IAudioRenderClient)", &e))?;
     // Start on a buffer of silence, as the exclusive event-driven model asks.
@@ -759,7 +768,7 @@ fn start_render_once(id: &str, req: Request) -> Result<(Opened, Event, IAudioRen
     let primed = unsafe { render.GetBuffer(o.frames).and_then(|_| render.ReleaseBuffer(o.frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) };
     // SAFETY: the client is initialised.
     primed.and_then(|()| unsafe { o.client.Start() }).map_err(|e| failed("IAudioClient::Start", &e))?;
-    Ok((o, event, render))
+    Ok((o, render))
 }
 
 /// At most this many reopens at a larger period after a stream that did not keep up.
@@ -769,15 +778,22 @@ const MAX_PACE_REOPENS: usize = 4;
 /// whether it keeps up with the rate; a stream that does not is closed and
 /// reopened at the next period that covers the driver's own ([`next_buffer`]), up to the default
 /// period, and the [`PaceNote`] says so (#1963).
-fn start_render(id: &str, req: Request, stop: &AtomicBool) -> Result<(Opened, Event, IAudioRenderClient, Option<PaceNote>), OpenError> {
+fn start_render(id: &str, req: Request, stop: &AtomicBool) -> Result<(Opened, IAudioRenderClient, Option<PaceNote>), OpenError> {
     let mut want = req.buffer_frames;
     let mut note: Option<PaceNote> = None;
     for reopen in 0..=MAX_PACE_REOPENS {
-        let (o, event, render) = start_render_once(id, Request { buffer_frames: want, ..req })?;
+        let (o, render) = start_render_once(id, Request { buffer_frames: want, ..req })?;
         if req.mode != Mode::Exclusive {
-            return Ok((o, event, render, None));
+            return Ok((o, render, None));
         }
-        let pace = check_pace(&o, &event, &render, stop)?;
+        let pace = match check_pace(&o, &render, stop) {
+            Ok(pace) => pace,
+            Err(e) => {
+                // SAFETY: the client is initialised and started; it stops before it is released.
+                let _ = unsafe { o.client.Stop() };
+                return Err(e);
+            }
+        };
         let (name, rate) = (&o.name, o.format.rate);
         match pace {
             None | Some(Pace::Keeps { .. }) => {
@@ -785,7 +801,7 @@ fn start_render(id: &str, req: Request, stop: &AtomicBool) -> Result<(Opened, Ev
                     (n.running, n.keeps_up) = (o.frames, true);
                     log::warn!("WASAPI exclusive: “{name}” keeps up at {} frames ({ratio:.2} × the rate)", o.frames);
                 }
-                return Ok((o, event, render, note));
+                return Ok((o, render, note));
             }
             Some(Pace::Slow { ratio, event_interval_hns, driver_frames }) => {
                 let n = note.get_or_insert(PaceNote { slow_frames: o.frames, event_interval_hns, ratio, running: o.frames, keeps_up: false });
@@ -802,7 +818,7 @@ fn start_render(id: &str, req: Request, stop: &AtomicBool) -> Result<(Opened, Ev
                         );
                         // SAFETY: the client is initialised and started.
                         let _ = unsafe { o.client.Stop() };
-                        drop((render, o, event));
+                        drop((render, o));
                         want = Some(next);
                     }
                     None => {
@@ -810,7 +826,7 @@ fn start_render(id: &str, req: Request, stop: &AtomicBool) -> Result<(Opened, Ev
                             "WASAPI exclusive: “{name}” at {} frames plays only {ratio:.2} × the rate (the driver signals every {ms:.2} ms) and no larger period is left: the output may not play",
                             o.frames
                         );
-                        return Ok((o, event, render, note));
+                        return Ok((o, render, note));
                     }
                 }
             }
@@ -825,12 +841,12 @@ fn start_render(id: &str, req: Request, stop: &AtomicBool) -> Result<(Opened, Ev
 /// own, larger buffer, the device position follows exactly those frames (measured with the
 /// wintest/1963-diag probe), and unlike the position they don't depend on when a driver with a
 /// long internal latency starts to count.
-fn check_pace(o: &Opened, event: &Event, render: &IAudioRenderClient, stop: &AtomicBool) -> Result<Option<Pace>, OpenError> {
+fn check_pace(o: &Opened, render: &IAudioRenderClient, stop: &AtomicBool) -> Result<Option<Pace>, OpenError> {
     let mut check = PaceCheck::new(o.format.rate, o.frames);
     let mut written = 0u64;
     while !stop.load(Ordering::Acquire) {
-        // SAFETY: `event` is a live event handle.
-        if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
+        // SAFETY: `o.event` is a live event handle.
+        if unsafe { WaitForSingleObject(o.event.0, WAIT_MS) } != WAIT_OBJECT_0 {
             if let Some(p) = check.idle(now_100ns()) {
                 return Ok(Some(p));
             }
@@ -875,7 +891,7 @@ where
     spawn_stream("wasapi render", move |stop, skipped, opened| {
         // Before the pace check, so it measures the thread as it will run.
         let _task = ProAudio::join();
-        let (o, event, render, pace) = match start_render(&id, req, stop) {
+        let (o, render, pace) = match start_render(&id, req, stop) {
             Ok(s) => s,
             Err(e) => return opened(Err(e)),
         };
@@ -885,8 +901,8 @@ where
         let mut scratch = vec![0.0f32; o.frames as usize * ch];
         let exclusive = req.mode == Mode::Exclusive;
         while !stop.load(Ordering::Acquire) {
-            // SAFETY: `event` is a live event handle.
-            if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
+            // SAFETY: `o.event` is a live event handle.
+            if unsafe { WaitForSingleObject(o.event.0, WAIT_MS) } != WAIT_OBJECT_0 {
                 continue;
             }
             // Exclusive event-driven mode takes the whole buffer each period; shared mode what is

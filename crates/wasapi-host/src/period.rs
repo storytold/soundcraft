@@ -63,14 +63,17 @@ impl DevicePeriod {
     }
 }
 
-/// `hns` raised to the next whole frame at `rate`, as a period: never below `hns`, and the
-/// period [`frames_to_hns`] gives for those frames.
+/// `hns` as whole frames at `rate`, as a period: the nearest frame, or the one above it when the
+/// nearest frame's period ([`frames_to_hns`]) is below `hns`. Never below `hns`, and the period
+/// [`frames_to_hns`] gives for those frames. `GetDevicePeriod` rounds to 100 ns, so a minimum of
+/// exactly 128 frames (26667 at 48 kHz, 128.0016 frames) stays 128, not 129.
 fn whole_frames(hns: i64, rate: u32) -> i64 {
     if hns <= 0 || rate == 0 {
         return hns.max(0);
     }
-    let frames = (i128::from(hns) * i128::from(rate) + 9_999_999) / 10_000_000;
-    frames_to_hns(u32::try_from(frames).unwrap_or(u32::MAX), rate).max(hns)
+    let nearest = hns_to_frames(hns, rate);
+    let frames = if frames_to_hns(nearest, rate) < hns { nearest.saturating_add(1) } else { nearest };
+    frames_to_hns(frames, rate).max(hns)
 }
 
 /// `AUDCLNT_E_BUFFER_SIZE_ERROR`: the buffer duration is out of range for the device.
@@ -170,6 +173,16 @@ mod tests {
     fn a_buffer_above_the_default_falls_back_to_the_default() {
         let c = MODEL12.candidates(Some(1024), RATE);
         assert_eq!(frames(&c), [1024, 480]);
+    }
+
+    /// A minimum that is whole frames, rounded to 100 ns by `GetDevicePeriod` (128 frames at
+    /// 48 kHz is 26666.67, reported as 26667), is asked for as those frames, not one more.
+    #[test]
+    fn a_minimum_of_whole_frames_is_not_raised_by_a_frame() {
+        let c = DevicePeriod { default_hns: 100_000, min_hns: 26_667 }.candidates(Some(64), RATE);
+        assert_eq!(hns_to_frames(c[0], RATE), 128);
+        let c = DevicePeriod { default_hns: 100_000, min_hns: 29_025 }.candidates(Some(64), 44_100);
+        assert_eq!(hns_to_frames(c[0], 44_100), 128, "29025 at 44.1 kHz");
     }
 
     /// Periods convert back to the frames they were asked for at 44.1 kHz too.

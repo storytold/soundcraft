@@ -663,6 +663,30 @@ fn side_creates_each_missing_instance_once() {
     assert!(side.shadow.is_empty());
 }
 
+/// #1963: a player opened off the UI thread (a WASAPI Exclusive Apply) must not create the
+/// session's plugins on that thread: it only opens the device, and the plugins are made by the
+/// thread that then calls `update_session`.
+#[test]
+fn plugins_are_prepared_by_the_thread_that_updates_the_session_not_the_one_that_opens_the_device() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+    let s = Arc::new(s);
+    let opener = std::thread::spawn({
+        let s = Arc::clone(&s);
+        move || {
+            let p = Player::open_device(s, &AudioConfig::default());
+            assert!(!p.has_prepared(t, 0), "the open thread prepared a plugin");
+            p
+        }
+    });
+    let p = opener.join().unwrap();
+    assert!(!p.has_prepared(t, 0));
+    p.update_session(s);
+    assert!(p.has_prepared(t, 0), "the UI thread prepares the plugin when it hands the session over");
+}
+
 #[test]
 fn replaced_sessions_are_freed_on_the_ui_thread() {
     let shared = Arc::new(Shared {

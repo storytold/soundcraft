@@ -266,11 +266,26 @@ impl Player {
     /// Open the output device `cfg` chooses (system, device, rate, buffer size), falling back to the
     /// defaults for whatever is unavailable. Never fails: without a device it runs a silent clock.
     pub fn with_config(session: Arc<Session>, cfg: &AudioConfig) -> Player {
-        let p = Player::open(Arc::clone(&session), cfg);
-        p.side().return_old_sessions(&p.tx);
+        let p = Player::open_device(Arc::clone(&session), cfg);
         // Hand the initial session's third-party plugins over.
         p.update_session(session);
         p
+    }
+
+    /// [`Player::with_config`] without the plugins: it opens only the output device. Safe to call
+    /// off the UI thread; the caller hands the session over with [`Player::update_session`] on the
+    /// UI thread, where the plugins are created, so no plugin lives on (or is dropped from) a
+    /// short-lived thread.
+    pub fn open_device(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+        let p = Player::open(session, cfg);
+        p.side().return_old_sessions(&p.tx);
+        p
+    }
+
+    /// Whether the plugin instance of `track`'s `slot` has been made (or tried) by this player.
+    #[cfg(test)]
+    fn has_prepared(&self, track: TrackId, slot: usize) -> bool {
+        self.side().shadow.contains_key(&(track, slot))
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or

@@ -69,8 +69,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-11-30, #1942):** WASAPI mode in Setup › Playback Engine, Shared (the default, as
   before) or Exclusive, for the whole device (input and output); also
   `ui.audio_device {wasapi_mode}`. Exclusive opens the input and the output endpoints with
-  `IAudioClient` in exclusive mode, the input with the most channels the driver takes (12, 10, 8,
-  6, 4 or 2, or the device format's when it has more; Windows' default format does not limit it)
+  `IAudioClient` in exclusive mode, the input with the most channels the driver takes (32, 24, 20, 18, 16, 14, 12, 10,
+  8, 6, 4 or 2, or the device format's when it has more; Windows' default format does not limit it)
   and the output with the fewest that hold the main output (stereo: 2), as the shared output, the
   session's rate where the device takes it, event-driven at the Playback Engine's buffer size as
   the period (raised to the device's minimum period, or to the next period the driver takes; the

@@ -972,6 +972,19 @@ fn the_pace_status_shows_at_launch_and_stays() {
     assert!(a.ui.status.starts_with(said), "after the first frames: {:?}", a.ui.status);
 }
 
+/// The message about the output opened at launch is in the saved language, though it is said
+/// before the first frame (outside `logic` and `ui` text is English).
+#[test]
+fn the_output_message_at_launch_is_in_the_saved_language() {
+    let engine = soundcraft_engine::demo::demo_engine();
+    let mut player = soundcraft_playback::Player::new(std::sync::Arc::new(engine.session().clone()));
+    player.open_error = Some("the device refused".into());
+    let mut a = SoundApp::new(engine, Some(player), Services::default());
+    a.set_preferences(crate::UiState { language: crate::localization::Language::PortugueseBrazil, ..crate::UiState::default() });
+    assert_eq!(a.ui.status, "Sem saída de áudio: the device refused");
+    assert_eq!(crate::localization::current_language(), crate::localization::Language::English, "the language is left as it was");
+}
+
 /// #1963: an exclusive output that did not keep up at 144 samples (the driver signalled every
 /// 5.33 ms) and was reopened at 256 says so in `audio.health`; one that kept up says null.
 #[test]
