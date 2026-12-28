@@ -168,6 +168,22 @@ Debian's zsh reads instead.
   needs Flatpak 1.18 or newer (older releases such as Ubuntu 24.04's 1.14 don't accept the option;
   upgrade Flatpak first):
   `flatpak remote-modify --user --signature-lookaside=https://getartcraft.com/signatures "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
+
+  An installation of `ai.storyteller.soundcraft` whose origin came from an unsigned bundle keeps
+  signature verification off, even when a signed bundle is installed over it. Turn verification on
+  once, **before** installing the first signed bundle. Enabling it after that upgrade is not enough,
+  because the upgrade itself was not verified:
+
+  1. Download the ArtCraft Linux release key from <https://getartcraft.com/keys/artcraft.asc>.
+  2. Run `gpg --show-keys artcraft.asc` and check that the primary fingerprint is
+     `2B76741B414AAD6CD33E631213A005C0B9D7C3ED`. If it isn't, stop.
+  3. Turn on verification with that key for the installation's origin:
+     `flatpak remote-modify --user --gpg-verify --gpg-import=artcraft.asc "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
+  4. Install the signed bundle, checked against the same key:
+     `flatpak install --user --gpg-file=artcraft.asc soundcraft-<v>-linux-<arch>.flatpak`.
+
+  For a system-wide installation, use `--system` instead of `--user` in each command.
+
   Both manifests use the freedesktop
   25.08 runtime with Wayland/X11, `dri`, PulseAudio and `xdg-music`; other files go through the
   portals. For the VST3 and CLAP hosts they grant `~/.vst3` and `~/.clap` read-only and mount
