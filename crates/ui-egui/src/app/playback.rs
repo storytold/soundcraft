@@ -31,13 +31,14 @@ impl SoundApp {
 
     /// Whether a playback is running: the transport plays and the audio engine has not stopped on
     /// its own (a range played to its end) without the UI having noticed yet.
-    fn playback_running(&self) -> bool {
+    pub(super) fn playback_running(&self) -> bool {
         self.engine.transport.playing && self.player.as_ref().is_none_or(|p| p.is_playing())
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // Retrospective Record keeps the last playback only; a relocate while playing goes on with
         // it. A playback that ended on its own, not yet seen here, is over: this one is a new one.
+        // (Should it end only after this check, the buffer sees its Stop mark ahead of this Play's.)
         let fresh = !self.playback_running() && !self.engine.transport.recording;
         self.collect_retro();
         if fresh {
@@ -62,7 +63,7 @@ impl SoundApp {
             }
         } else {
             // Nor of where the playback goes on: it was played where the playback was.
-            self.retro.relocate_after(looped.filter(|l| soundcraft_playback::loops(*l)), play);
+            self.retro.relocate_after(from, looped.filter(|l| soundcraft_playback::loops(*l)), play);
         }
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
@@ -506,7 +507,7 @@ impl SoundApp {
                         });
                         // What the audio engine took in before it applied the Play was played
                         // round the loop it leaves.
-                        self.retro.relocate_after(None, play);
+                        self.retro.relocate_after(at, None, play);
                         if let Some(sim) = &mut self.sim {
                             *sim = (at, None, None);
                         }
@@ -554,7 +555,7 @@ impl SoundApp {
                             }
                             p.locate(at);
                         }
-                        // Out of the loop it goes round, Retrospective Record reads the playback in a line.
+                        // Ahead of the loop it goes round, Retrospective Record reads the playback in a line.
                         self.retro.located(at);
                         if let Some(sim) = &mut self.sim {
                             sim.0 = at;

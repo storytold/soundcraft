@@ -107,8 +107,9 @@ where it stopped. Round a loop, the clip is the loop, and a key held over the lo
 the loop start; one held for a whole round or longer covers the loop. Playing on from somewhere
 else leaves the loop: the clip then spans everything played, and a key held over the loop end
 before that still goes on from the loop start, as long as it is let go before you play on (one
-still held then is read in a line, from where it was pressed). Locating to a place out of the loop
-while it plays leaves the loop in the same way.
+still held then is read in a line, from where it was pressed). Locating to a place ahead of the loop
+while it plays leaves the loop in the same way; from a place past the loop end, the playback goes
+back round the loop, and the clip is still the loop.
 
 Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
 Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note

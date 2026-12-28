@@ -1364,6 +1364,69 @@ fn a_new_play_is_marked_after_what_was_played_before_it() {
 }
 
 #[test]
+fn midi_arriving_as_a_playback_is_closed_goes_ahead_of_the_mark() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    // A release that gets in after the callback read the queue and before it applies the Stop,
+    // the next Play, or reaches the end of the range.
+    let late = |st: &mut AudioState| {
+        let mut feed = Some(Arc::clone(&feed));
+        st.before_commands = Some(Box::new(move || {
+            if let Some(feed) = feed.take() {
+                feed.receive(0, &[0x80, 60, 0]);
+            }
+        }));
+    };
+    let statuses = || {
+        let mut retro = Vec::new();
+        assert_eq!(feed.take_retro(&mut retro), 0);
+        retro.iter().map(|e| e.status).collect::<Vec<_>>()
+    };
+    let (play, stop) = (midi::RetroMidi::PLAY, midi::RetroMidi::STOP);
+    statuses();
+    late(&mut st);
+    tx.send(Cmd::Play { id: 2, from: 96_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(statuses(), [0x80, play]);
+    late(&mut st);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(statuses(), [0x80, stop]);
+    tx.send(Cmd::Play { id: 3, from: 0, end: Some(1500), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    late(&mut st);
+    statuses();
+    st.fill(&mut out, 2);
+    assert_eq!(statuses(), [0x80, stop]);
+}
+
+#[test]
+fn retrospective_midi_goes_back_every_round_the_player_has_not_heard() {
+    // The loop is one callback long, the player almost four callbacks behind the render.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: Some(Range::new(0, 128)) }).unwrap();
+    let mut out = vec![0.0f32; 256];
+    let mut play_key = |st: &mut AudioState, status: u8, callbacks: usize| {
+        (0..callbacks).for_each(|_| st.fill(&mut out, 2));
+        feed.receive(0, &[status, 60, 100]);
+        st.fill(&mut out, 2);
+        let mut retro = Vec::new();
+        feed.take_retro(&mut retro);
+        retro.retain(|e| e.play().is_none());
+        retro.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>()
+    };
+    // Both arrive before anything was heard: at the play start, with no round between them.
+    assert_eq!(play_key(&mut st, 0x90, 1), [(0x90, 0)]);
+    assert_eq!(play_key(&mut st, 0x80, 1), [(0x80, 0)]);
+    // Ten callbacks on, the player hears three rounds behind the one being rendered.
+    let heard = play_key(&mut st, 0x90, 6);
+    assert_eq!(heard.last(), Some(&(0x90, 128 - 480 + 3 * 128)), "{heard:?}");
+}
+
+#[test]
 fn retrospective_midi_heard_before_the_first_loop_round_stays_at_the_play_start() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);
