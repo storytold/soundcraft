@@ -3595,6 +3595,37 @@ fn monitor_session(session_rate: u32, device_rate: u32) -> (AudioState, Sender<C
     (st, tx, ring, s, t)
 }
 
+/// The input runs first in each device cycle (it opened before the output on the device) while a
+/// loop plays: a callback at the loop's wrap renders a short block and then the rest, and the
+/// monitor still reads what the whole callback needs. No gap at any wrap, at a few buffer sizes
+/// and with the session at another rate than the device (the mix resamples).
+#[test]
+fn monitoring_an_input_that_runs_first_has_no_gap_at_the_loop_wraps() {
+    for (session_rate, device_rate) in [(48_000, 48_000), (44_100, 48_000)] {
+        for n in [64usize, 256, 1024] {
+            let (mut st, tx, ring, mut s, t) = monitor_session(session_rate, device_rate);
+            s.track_mut(t).unwrap().mixer.input_monitor = true;
+            tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+            // A loop that is not a whole number of callbacks, so the wraps fall inside them.
+            tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1_000)) }).unwrap();
+            let mut out = vec![0.0f32; n * 2];
+            let seconds = 3 * device_rate as usize;
+            let mut started = None;
+            for k in 0..seconds / n {
+                ring.delivery(n);
+                ring.push(&vec![0.5; n]);
+                st.fill(&mut out, 2);
+                if started.is_none() && out.iter().any(|x| x.abs() > 0.1) {
+                    started = Some((k, ring.underruns()));
+                }
+            }
+            let (at, before) = started.unwrap_or_else(|| panic!("{session_rate}/{device_rate} Hz, {n}: the input is never heard"));
+            assert!(at < 8, "{session_rate}/{device_rate} Hz, {n}: heard only from callback {at}");
+            assert_eq!(ring.underruns(), before, "{session_rate}/{device_rate} Hz, {n}: the monitor ran dry at a loop wrap");
+        }
+    }
+}
+
 /// Loop Record with the input left to the interface: every round, also across the callback in which the loop goes round,
 /// plays the session exactly as with a silent singer, and neither the input nor the take that is being replaced.
 #[test]
