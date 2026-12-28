@@ -2674,6 +2674,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A plan with Create New Playlists when Loop Recording on is recovered as Stop places it: the
+    /// earlier takes get their playlists, as an undo step after the recording's.
+    #[test]
+    fn a_loop_take_still_recording_at_a_crash_gets_its_new_playlists_on_recovery() {
+        use crate::io::Take;
+        let dir = Gone(folder("autosave-loop-take"));
+        let root = dir.0.join("Autosave");
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        // Two whole passes of 400 and a third past its middle.
+        std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 1_050).unwrap(), vec![0; 1_050 * 4]].concat()).unwrap();
+        let plan = Recording {
+            start: 1_000,
+            pass: Some(400),
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+            new_playlists: true,
+        };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan));
+        drop(w);
+        let mut r = Engine::default();
+        recover(&mut r, &leftovers(&root)[0]).unwrap();
+        let playlists = |r: &Engine| {
+            let t = r.session().track(track).unwrap();
+            t.playlists.iter().map(|p| p.clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        assert_eq!(playlists(&r), [["Vox_01-03"], ["Vox_01-01"], ["Vox_01-02"]]);
+        r.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(playlists(&r), [["Vox_01-03"]], "the first undo removes just the new playlists");
+    }
+
     /// A crash in a version that recorded a session named AUX into a folder called AUX. Windows can't
     /// make that folder.
     #[cfg(not(windows))]

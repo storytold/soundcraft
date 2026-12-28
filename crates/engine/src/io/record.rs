@@ -278,8 +278,11 @@ pub(crate) fn place_recording_reporting(
     takes: Vec<(TrackId, PathBuf)>,
     placed: &[PathBuf],
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
-    let placed = add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, plan.cut(), placed);
-    (placed.clips, placed.unread)
+    let mut placed = add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, plan.cut(), placed);
+    let unread = std::mem::take(&mut placed.unread);
+    let mut placed = placed.recording();
+    add_loop_playlists(e, &mut placed);
+    (placed.clips, unread)
 }
 
 /// [`place_recording`] at the end of a pass, which then deletes the files of each take nothing was
@@ -417,9 +420,9 @@ struct Placed {
 }
 
 impl Placed {
-    /// What the callers outside recovery are told: the clips, every read failure, the loop takes
-    /// and what went wrong writing them, and the files kept because only the record offset left
-    /// nothing of their take.
+    /// What a [`PlacedRecording`] tells of it: the clips, every read failure still in
+    /// [`Placed::unread`], the loop takes and what went wrong writing them, the new playlists still
+    /// to add, and the files kept because only the record offset left nothing of their take.
     fn recording(self) -> PlacedRecording {
         let load_errors = self.unread.into_iter().map(|u| u.error).collect();
         PlacedRecording {
