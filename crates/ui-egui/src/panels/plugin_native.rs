@@ -128,6 +128,11 @@ pub(super) fn begin(app: &mut SoundApp, ctx: &Context) {
     app.native_plugins.monitors = if app.native_plugins.wants_monitors() { app.video_window.monitors.take() } else { None };
 }
 
+/// Whether something is to be answered in the main window: a dialog, Search, a modal (`held`) or the notice of a crash.
+fn covered(app: &SoundApp, held: bool) -> bool {
+    held || crate::mix_window::dialog_in_main(app) || !app.plugin_crash_notices.is_empty()
+}
+
 /// Shows `view` in a native window, opened with room for `size`. Returns whether it stays open.
 pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title: &str, size: Vec2, popups: &mut Popups) -> bool {
     let at = view.at;
@@ -139,10 +144,10 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     };
     // A modal dialog in the main window holds back the shortcuts and the controls here too, as in the separate Mix window.
     let held = app.ui.show_search || crate::framework::modal_open(ctx);
-    // Over the main window while SoundCraft is in use, and out of the way of other programs, and of a dialog in the
-    // main window, which the user must answer.
+    // Over the main window while SoundCraft is in use, and out of the way of other programs, and of what is to be
+    // answered in the main window.
     let in_use = ctx.input(|i| i.raw.viewports.values().any(|v| v.focused == Some(true)));
-    let level = if in_use && !held && !crate::mix_window::dialog_in_main(app) { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+    let level = if in_use && !covered(app, held) { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
     let mut builder = crate::os_window::builder()
         .with_title(title)
         .with_inner_size(size + Vec2::splat(2.0 * MARGIN))
@@ -154,8 +159,8 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     ctx.show_viewport_immediate(id, builder, |ui, _| {
         ui.set_style(ui.ctx().global_style());
         let ctx = ui.ctx().clone();
-        // A dialog in the main window keeps the keyboard until it is answered.
-        if view.focus_into && !held && !crate::mix_window::dialog_in_main(app) {
+        // What is to be answered in the main window keeps the keyboard until then.
+        if view.focus_into && !covered(app, held) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // With the keyboard, as of the last pass: the macOS menu bar runs its items before the windows draw.
@@ -178,7 +183,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
         }
         // What is up in the main window takes Escape first, as it does from a plugin window in there: the main window
         // gets this one with its next input, since it sees only its own keys.
-        let covered = held || crate::mix_window::dialog_in_main(app) || !app.plugin_crash_notices.is_empty();
+        let covered = covered(app, held);
         let escape = !was_busy && crate::framework::escape_pressed(&ctx);
         if escape && covered {
             app.escape_for_main = true;

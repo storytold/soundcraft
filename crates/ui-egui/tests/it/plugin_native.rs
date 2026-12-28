@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, vec2};
 use serde_json::json;
+use soundcraft_dsp::plugin_activity::{Action, Note};
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{Services, SoundApp, video_window};
 
@@ -327,7 +328,8 @@ fn a_modal_in_the_main_window_holds_back_a_native_plugin_windows_controls() {
     assert!(bypassed(&w), "and free again without it");
 }
 
-/// A native plugin window stays over the main window while SoundCraft is in use, but not over a dialog to be answered there.
+/// A native plugin window stays over the main window while SoundCraft is in use, but not over a dialog or the notice of a
+/// crash to be answered there.
 #[test]
 fn a_native_plugin_window_leaves_a_dialog_in_the_main_window_uncovered() {
     let mut w = Windows::new();
@@ -337,6 +339,15 @@ fn a_native_plugin_window_leaves_a_dialog_in_the_main_window_uncovered() {
     w.frames(2);
     assert_eq!(LEVEL.get(), Some(egui::WindowLevel::Normal));
     w.app.ui.show_preferences = false;
+    w.frames(2);
+    assert_eq!(LEVEL.get(), Some(egui::WindowLevel::AlwaysOnTop));
+    w.app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+    w.frames(2);
+    assert_eq!(LEVEL.get(), Some(egui::WindowLevel::Normal));
+    PLUGIN_FOCUSED.set(false);
+    w.open(4);
+    assert!(!PLUGIN_FOCUSED.get(), "shown again, it leaves the keyboard to the notice");
+    w.app.plugin_crash_notices.clear();
     w.frames(2);
     assert_eq!(LEVEL.get(), Some(egui::WindowLevel::AlwaysOnTop));
 }
