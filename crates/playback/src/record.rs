@@ -283,7 +283,10 @@ impl Recorder {
         // Buffer sizes in order: the chosen fixed size, the device's remembered default, then
         // cpal's default (`devices::buffer_attempts`).
         let asked = config.buffer_size;
-        let default = crate::devices::default_buffer(&device, asked, || input_buffer_now(&device, config, format));
+        let default = crate::devices::default_buffer(&device, asked, {
+            let device = device.clone();
+            move || input_buffer_now(&device, config, format)
+        });
         let mut stream = Err("no buffer size to try".to_string());
         for buffer_size in crate::devices::buffer_attempts(asked, default) {
             config.buffer_size = buffer_size;

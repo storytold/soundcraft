@@ -239,7 +239,10 @@ impl Player {
                 // Buffer sizes in order: the chosen fixed size, the device's remembered default, then
                 // cpal's default (`devices::buffer_attempts`).
                 let asked = config.buffer_size;
-                let default = devices::default_buffer(&device, asked, || stream::buffer_now(&device, config, format));
+                let default = devices::default_buffer(&device, asked, {
+                    let device = device.clone();
+                    move || stream::buffer_now(&device, config, format)
+                });
                 let attempts = devices::buffer_attempts(asked, default).into_iter().map(|buffer_size| cpal::StreamConfig { buffer_size, ..config });
                 let opened = first_started(
                     attempts,

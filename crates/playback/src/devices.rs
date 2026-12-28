@@ -215,10 +215,42 @@ fn lock_known(known: &DefaultBuffers) -> std::sync::MutexGuard<'_, Vec<(String, 
 /// `BufferSize::Default` stream without setting one (RustAudio/cpal#1427), so the last fixed size
 /// would stay. Before the first fixed size is set on a Core Audio device, `probe` reads the size
 /// it runs at, which is remembered for this run. The probe builds a device stream, which may never
-/// return, so it runs without the lock held: opens of other devices do not wait for it.
-pub(crate) fn default_buffer(device: &cpal::Device, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32>) -> Option<u32> {
+/// return (#2222), so it runs without the lock held, and on a thread of its own that is waited for
+/// at most [`PROBE_LIMIT`]: a probe that has not answered by then leaves no size remembered for the
+/// device, and the open goes on with the sizes it has. Opens of other devices do not wait for it.
+pub(crate) fn default_buffer(device: &cpal::Device, want: cpal::BufferSize, probe: impl FnOnce() -> Option<u32> + Send + 'static) -> Option<u32> {
     let id = device.id().ok()?;
-    remember_for_host(id.host().name(), &DEFAULT_BUFFERS, &id.to_string(), want, probe)
+    remember_for_host(id.host().name(), &DEFAULT_BUFFERS, &id.to_string(), want, within(PROBE_LIMIT, probe))
+}
+
+/// How long an open waits for the probe that reads a device's own buffer size. Core Audio opens a
+/// cold device in about half a second; a stuck audio system does not answer at all.
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `probe` run on a thread of its own, waited for up to `limit`: `None` when it has not answered
+/// by then, when it panicked, or when the thread could not be started. The probe is never run on
+/// the calling thread, and a probe that answers late is dropped: by then the open has set a fixed
+/// size on the device, which the late probe may have read.
+fn within(limit: std::time::Duration, probe: impl FnOnce() -> Option<u32> + Send + 'static) -> impl FnOnce() -> Option<u32> {
+    move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("audio-buffer-probe".into()).spawn(move || {
+            // The receiver is gone when the answer is late.
+            let _ = tx.send(probe());
+        });
+        if let Err(e) = spawned {
+            log::warn!("cannot start the audio buffer probe: {e}");
+            return None;
+        }
+        match rx.recv_timeout(limit) {
+            Ok(size) => size,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!("the audio device's own buffer size was not read within {limit:?}; the default is not restored by size");
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+        }
+    }
 }
 
 /// Whether `host` (a cpal host name, `HostId::name`) keeps a buffer size set on a device for the
@@ -501,6 +533,38 @@ mod tests {
         });
         assert_eq!(got, Some(512));
         assert_eq!(remember_default(&known, "b", cpal::BufferSize::Default, || None), Some(512));
+    }
+
+    /// A probe that never returns leaves the caller, not only other devices, free: the open goes on
+    /// with no size remembered, and the late answer is not used.
+    #[test]
+    fn a_probe_that_does_not_answer_does_not_hold_the_caller() {
+        use std::sync::mpsc::channel;
+        let limit = std::time::Duration::from_millis(100);
+        let (release_tx, release_rx) = channel::<()>();
+        let known = DefaultBuffers::new(Vec::new());
+        let fixed = cpal::BufferSize::Fixed(64);
+        let held = within(limit, move || {
+            release_rx.recv().ok();
+            Some(512)
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(remember_for_host("CoreAudio", &known, "a", fixed, held), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "the caller waited for the probe");
+        release_tx.send(()).ok();
+        // The late answer is not remembered, and the probe is not run again.
+        let mut probes = 0;
+        assert_eq!(
+            remember_for_host("CoreAudio", &known, "a", cpal::BufferSize::Default, || {
+                probes += 1;
+                Some(1)
+            }),
+            None
+        );
+        assert_eq!(probes, 0);
+        // A probe that answers in time, and one that panics.
+        assert_eq!(within(std::time::Duration::from_secs(10), || Some(256))(), Some(256));
+        assert_eq!(within(std::time::Duration::from_secs(10), || -> Option<u32> { panic!("probe") })(), None);
     }
 
     #[test]
