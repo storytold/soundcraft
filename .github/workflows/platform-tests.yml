@@ -41,3 +41,5 @@ jobs:
       main-ci-interval-minutes: 30
       cache-name: platform
       command: NEXTEST_PROFILE=platform cargo xtask test
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
