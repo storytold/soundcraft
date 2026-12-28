@@ -22,7 +22,40 @@ pub struct Services {
 }
 
 /// Opens the system's MIDI studio setup ([`Services::open_midi_studio`]).
-pub type OpenMidiStudioFn = Box<dyn Fn() -> Result<String, String>>;
+pub type OpenMidiStudioFn = Box<dyn Fn() -> Result<String, MidiStudioError>>;
+
+/// Why the system's MIDI studio setup did not open.
+#[derive(Debug)]
+pub enum MidiStudioError {
+    /// The program that opens it could not run.
+    Launch(std::io::Error),
+    /// The program ran and exited with a failure status.
+    Exited(std::process::ExitStatus),
+}
+
+impl std::fmt::Display for MidiStudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Launch(error) => error.fmt(f),
+            Self::Exited(status) => write!(f, "open exited with {status}"),
+        }
+    }
+}
+
+impl std::error::Error for MidiStudioError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Launch(error) => Some(error),
+            Self::Exited(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for MidiStudioError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Launch(error)
+    }
+}
 
 /// Runs once when the app leaves ([`Services::at_exit`]).
 pub type AtExitFn = Box<dyn FnOnce()>;

@@ -195,9 +195,8 @@ fn open_midi_studio() -> Option<soundcraft_ui_egui::OpenMidiStudioFn> {
     if cfg!(target_os = "macos") {
         Some(Box::new(|| {
             // `open -b` launches the app by bundle id, or brings it forward if it is running.
-            let status =
-                std::process::Command::new("/usr/bin/open").args(["-b", "com.apple.audio.AudioMIDISetup"]).status().map_err(|e| e.to_string())?;
-            if status.success() { Ok("Audio MIDI Setup".to_string()) } else { Err(format!("open exited with {status}")) }
+            let status = std::process::Command::new("/usr/bin/open").args(["-b", "com.apple.audio.AudioMIDISetup"]).status()?;
+            if status.success() { Ok("Audio MIDI Setup".to_string()) } else { Err(soundcraft_ui_egui::MidiStudioError::Exited(status)) }
         }))
     } else {
         None

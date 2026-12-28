@@ -816,6 +816,15 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
 pub fn midi_studio_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let open = p.get("open").and_then(Value::as_bool).unwrap_or(false);
+    // A refused open changes nothing: check before the engine stores the names.
+    if open && app.services.open_midi_studio.is_none() {
+        let message = crate::localization::text(
+            "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them.",
+        )
+        .to_string();
+        app.ui.status = message.clone();
+        return Err(message);
+    }
     let mut stored = p.clone();
     if let Some(map) = stored.as_object_mut() {
         map.remove("open");
@@ -828,12 +837,7 @@ pub fn midi_studio_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<
         return Ok(reply);
     }
     let Some(open_studio) = app.services.open_midi_studio.as_ref() else {
-        let message = crate::localization::text(
-            "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them.",
-        )
-        .to_string();
-        app.ui.status = message.clone();
-        return Err(message);
+        return Ok(reply);
     };
     match open_studio() {
         Ok(name) => {
