@@ -273,6 +273,17 @@ fn a_master_fader_source_is_refused() {
     assert_eq!((order(&e), e.session().busses.len()), (vec!["Gtr".to_string(), "Bass".into(), "Main Out".into()], 0));
 }
 
+/// A VCA track's sends are never played either, so it is refused the same way.
+#[test]
+fn a_vca_source_is_refused() {
+    let mut e = engine();
+    e.execute("track.new", &json!({"name": "Fader", "kind": "vca"})).unwrap();
+    let (history, tracks) = (e.undo_history().len(), order(&e));
+    let err = e.execute(CMD, &json!({"track": "Fader", "name": "Cue"})).unwrap_err();
+    assert!(err.to_string().contains("a VCA track has no sends"), "{err}");
+    assert_eq!((e.undo_history().len(), order(&e), e.session().busses.len()), (history, tracks, 0));
+}
+
 #[test]
 fn refusals_make_nothing() {
     let mut e = engine();

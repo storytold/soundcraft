@@ -348,6 +348,10 @@ enum SendFooter {
 fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: TrackId, slot: usize, current: Option<(Route, String)>) {
     let which = (b'A' + slot as u8) as char;
     let has_send = current.is_some();
+    // The mixer never plays a Master Fader's or a VCA track's sends, so a track made for one would never hear it: the
+    // command refuses them, and the menu leaves "new track..." out.
+    let can_make_track =
+        app.engine.session().track(id).is_some_and(|t| !matches!(t.kind, soundcraft_model::TrackKind::Master | soundcraft_model::TrackKind::Vca));
     let header = |ui: &mut Ui| {
         ui.set_min_width(250.0);
         match &current {
@@ -391,7 +395,7 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
                 ui.close();
                 return Some(SendFooter::NewBus);
             }
-            if ui.button(crate::localization::text("new track...")).clicked() {
+            if can_make_track && ui.button(crate::localization::text("new track...")).clicked() {
                 ui.close();
                 return Some(SendFooter::NewTrack);
             }
@@ -571,6 +575,38 @@ mod tests {
             let Some(crate::dialogs::Dialog::SendToNewTrack(d)) = &app.dialogs.open else { panic!("no New Track dialog") };
             assert_eq!((d.track, d.slot, d.new_send), (kick, 0, !existing_send));
             assert_eq!(app.engine.session().tracks.len(), tracks, "nothing is made before Create");
+        }
+    }
+
+    /// The command refuses a Master Fader or a VCA track as the source, so the menu doesn't offer "new track..." there,
+    /// while it still offers it on an ordinary track.
+    #[test]
+    fn new_track_is_not_offered_where_the_command_refuses_the_source() {
+        let _palette = crate::theme::lock_test_palette();
+        for (kind, name, offered) in [("audio", "Plain", true), ("master", "Main Out", false), ("vca", "Fader", false)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+            let id = app.engine.session().track_by_name(name).unwrap().id;
+            let mut ready = false;
+            let mut h = Harness::builder().with_size(vec2(600.0, 800.0)).build_ui_state(
+                move |ui, (app, id): &mut (SoundApp, TrackId)| {
+                    if !ready {
+                        crate::fonts::install(ui.ctx(), true);
+                        crate::theme::apply(ui.ctx(), false);
+                        ready = true;
+                        return;
+                    }
+                    let track = app.engine.session().track(*id).cloned().unwrap();
+                    let r = Rect::from_min_size(ui.max_rect().min + vec2(20.0, 20.0), vec2(120.0, 24.0));
+                    send_slot(app, ui, &track, 0, r);
+                },
+                (app, id),
+            );
+            h.run();
+            h.get_by_label(&format!("Send A for {name}")).click();
+            h.run();
+            assert!(h.query_by_label("new bus...").is_some(), "the menu is open for {kind}");
+            assert_eq!(h.query_by_label("new track...").is_some(), offered, "{kind}");
         }
     }
 

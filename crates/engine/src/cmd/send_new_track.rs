@@ -26,10 +26,12 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Creates the destination track and its bus, then points the send at the bus.
 fn send_new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let source = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
-    // As in Pro Tools, a Master Fader has no sends: the mixer never plays one, so the new track
-    // would never hear it.
-    if e.session().track(source).is_some_and(|t| t.kind == TrackKind::Master) {
-        return Err(bad(CMD, "a Master Fader has no sends; choose another track"));
+    // As in Pro Tools, a Master Fader has no sends, and a VCA track only scales other tracks: the mixer
+    // never plays the sends of either, so the new track would never hear them.
+    match e.session().track(source).map(|t| t.kind) {
+        Some(TrackKind::Master) => return Err(bad(CMD, "a Master Fader has no sends; choose another track")),
+        Some(TrackKind::Vca) => return Err(bad(CMD, "a VCA track has no sends; choose another track")),
+        _ => {}
     }
     let explicit = super::mix::optional_slot(p, CMD, SEND_SLOTS)?;
     // Only an Aux Input is made: a folder's input sums its own tracks, and the other kinds would
