@@ -419,6 +419,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         if chased {
             let from_clips = chase_controllers(s, t, pos, inst);
             strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            // A start with live input going on ([`MixEngine::start_at`]) keeps its controllers
+            // (bend, mod wheel, expression): the reset above undid them on the instrument. A
+            // seek or a reset has cleared them, so nothing is sent then.
+            if midi_thru(t) {
+                strip.live.resend_controllers(inst.plugin.as_mut());
+            }
         }
         // Live sources that went away (a port that lost input, an input the track no longer
         // listens to) let go first, before anything of this block reaches the instrument. The

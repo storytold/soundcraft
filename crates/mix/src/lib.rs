@@ -327,7 +327,9 @@ impl MixEngine {
 
     /// Start playing at `pos` from a stopped transport without a [`MixEngine::reset`], so that
     /// what is played live goes on sounding: the next block is no seek, and it strikes the clips'
-    /// notes already sounding there and starts faders at their level. Does not allocate.
+    /// notes already sounding there and starts faders at their level. The instruments' controllers
+    /// are reset to the clips' values and the live ones sent again, so a bend or a mod wheel held
+    /// live stays. Does not allocate.
     pub fn start_at(&mut self, pos: Samples) {
         self.last_end = pos;
         for s in self.strips.values_mut() {

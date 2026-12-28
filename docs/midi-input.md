@@ -83,7 +83,8 @@ Play: Play still starts the pass at once.
 - What starts it: a note, a controller, pitch bend, aftertouch or a program change from a
   device and channel that a record-enabled MIDI or instrument track listens to, of a kind the
   MIDI Input Filter records. A key release (left over from before Record) does not start it.
-- A key or chord that starts the pass goes on sounding until you let it go.
+- A key or chord that starts the pass goes on sounding until you let it go, and so do a pitch
+  bend, mod wheel or expression value held at that moment.
 - The pre-roll is not played: the pass starts with the note. A loop pass waits for its first
   round only.
 - Audio tracks recorded in the same pass keep their timing with the note: their takes start
