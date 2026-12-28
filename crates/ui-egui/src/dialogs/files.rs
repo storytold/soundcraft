@@ -26,6 +26,10 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
     if !unread && !app.engine.is_dirty() {
         return false;
     }
+    // An armed transport would start a pass behind the question, at the first note with Wait for
+    // Note on, and the command would then replace the session without placing the take: it is
+    // disarmed first, and says so.
+    app.disarm_record_ready("Record Ready off: a question about unsaved changes opened.");
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
     true
 }

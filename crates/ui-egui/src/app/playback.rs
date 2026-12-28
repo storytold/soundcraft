@@ -407,9 +407,10 @@ impl SoundApp {
         }
     }
 
-    /// Record again or Stop in Record Ready: leave it and say so (`why` is the status line).
+    /// Record again or Stop in Record Ready, or a question that could replace the session: leave
+    /// it and say so (`why` is the status line).
     #[track_caller]
-    fn disarm_record_ready(&mut self, why: &'static str) {
+    pub(crate) fn disarm_record_ready(&mut self, why: &'static str) {
         if self.record_ready() {
             self.leave_record_ready();
             self.ui.status = crate::localization::text(why).into();

@@ -325,6 +325,26 @@ fn the_record_tooltip_says_the_keys_wait_too_with_wait_for_note_on() {
     assert_eq!(state(&mut h), (true, true, false), "F12 waits");
 }
 
+/// A question about unsaved changes (here from New Session) disarms a waiting transport: a note
+/// played while the question is open starts no pass, so no take is recorded behind it and then
+/// dropped with the session.
+#[test]
+fn a_save_changes_question_ends_the_wait_and_a_note_then_records_nothing() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (true, true, false));
+    assert!(h.state().engine.is_dirty(), "the new track is an unsaved change");
+    assert!(soundcraft_ui_egui::dialogs::ask_to_save(h.state_mut(), "session.new", &json!({})));
+    h.run_steps(3);
+    assert!(matches!(h.state().dialogs.open, Some(soundcraft_ui_egui::dialogs::Dialog::SaveChanges { .. })));
+    assert_eq!(state(&mut h), (false, false, false), "disarmed: {}", h.state().ui.status);
+    assert!(h.state().ui.status.starts_with("Record Ready off"), "{}", h.state().ui.status);
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert_eq!(state(&mut h), (false, false, false), "the note starts nothing");
+}
+
 /// A MIDI Input Filter that keeps out every kind of message is named as the reason nothing can
 /// start the pass, not the devices.
 #[test]
