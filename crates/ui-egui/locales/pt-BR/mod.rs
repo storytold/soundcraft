@@ -257,6 +257,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Select a MIDI clip." => "Selecione um clipe MIDI.",
         "Select an audio clip." => "Selecione um clipe de áudio.",
         "Select an instrument track" => "Selecione uma faixa de instrumento",
+        "Make the track active to use its instrument" => "Ative a faixa para usar o instrumento",
         "Select Tracks in Group" => "Selecionar faixas do grupo",
         "Semitones" => "Semitons",
         "Sensitivity" => "Sensibilidade",

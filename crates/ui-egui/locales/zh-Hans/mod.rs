@@ -605,6 +605,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Main output: {format}" => "主输出：{format}",
         "Main output: {}" => "主输出：{}",
         "Make Inactive" => "设为非活动",
+        "Make the track active to use its instrument" => "请先启用该轨道以使用其乐器",
         "Marker Controls" => "标记控制",
         "Marker Displays" => "标记显示",
         "Marker Target Follows First Selected Track" => "标记目标跟随首个所选轨道",
