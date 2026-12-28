@@ -28,7 +28,9 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
   a computer whose plugins you trust.
 - **The plugin folders you added in SoundCraft are searched**: a run takes the `folders` list of your
   `plugins.json` (in `SOUNDCRAFT_CONFIG_DIR` if set, else the app's settings folder; a portable app's
-  `SoundCraftData` isn't looked in) and copies it into its own settings before the scan starts. The
+  `SoundCraftData` isn't looked in) and copies it into its own settings before the scan starts.
+  A Nightly build keeps its settings in a profile of its own, which isn't looked in either: for the
+  folders added there, set `SOUNDCRAFT_CONFIG_DIR` to that profile's folder. The
   plugins you hid and the formats you switched off aren't copied, so every plugin is still checked.
   `CLAP_PATH` and `VST3_PATH` add folders on top. A relative folder there is made absolute first, so
   on Linux and macOS one can't be used from a folder whose path has a `:` in it: name it from the
