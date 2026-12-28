@@ -776,6 +776,116 @@ fn slip_overwriting_the_start_of_a_clip_with_clip_effects_keeps_its_settings() {
 }
 
 #[test]
+fn many_pieces_with_clip_effects_do_not_hit_the_work_limit() {
+    for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
+        let mut s = Session::default();
+        let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let source = io::add_source(&mut s, "fx", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1000]] }, None, FileFormat::Wav);
+        // 700 pieces with five settings each: 700 clips x 3,500 entries is past the old product limit of 2,000,000.
+        let mut ids = Vec::new();
+        for i in 0..700 {
+            let id = s.new_clip_id();
+            ids.push(id);
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "piece", source, 0, i * 20, 10));
+            for setting in ["gain", "eq.a", "eq.b", "comp.a", "comp.b"] {
+                s.edit.values.insert(format!("clip_fx.{}.{setting}", id.0), -3.0);
+            }
+        }
+        s.edit.selected_tracks = vec![track];
+        s.edit.selection = Range::new(0, 10);
+        s.edit.edit_mode = EditMode::Slip;
+        let mut e = Engine::new(s);
+        let before = e.session().clone();
+        e.execute(command, &json!({"count": 1})).unwrap();
+        let copy = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 10 && !ids.contains(&c.id)).unwrap().id;
+        for setting in ["gain", "eq.a", "eq.b", "comp.a", "comp.b"] {
+            assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.{setting}", copy.0)), Some(&-3.0), "{command}: {setting}");
+        }
+        assert!(e.undo());
+        assert_eq!(e.session(), &before);
+    }
+}
+
+/// A track of `clips` ten samples long, twenty apart, the first one selected.
+fn pieces_fixture(clips: i64) -> (Session, TrackId, Vec<ClipId>) {
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let source = io::add_source(&mut s, "fx", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1000]] }, None, FileFormat::Wav);
+    let mut ids = Vec::new();
+    for i in 0..clips {
+        let id = s.new_clip_id();
+        ids.push(id);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "piece", source, 0, i * 20, 10));
+    }
+    s.edit.selected_tracks = vec![track];
+    s.edit.selection = Range::new(0, 10);
+    s.edit.edit_mode = EditMode::Slip;
+    (s, track, ids)
+}
+
+#[test]
+fn clip_effects_elsewhere_in_the_session_do_not_use_up_the_metadata_limit() {
+    for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
+        // One plain clip to copy, and 13,200 pieces with five settings each on another track: 66,000 entries.
+        let (mut s, track, _) = pieces_fixture(1);
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let piece = s.track(track).unwrap().clips()[0].clone();
+        for i in 0..13_200 {
+            let mut clip = piece.clone();
+            clip.id = s.new_clip_id();
+            clip.start = i * 20;
+            for setting in ["gain", "eq.a", "eq.b", "comp.a", "comp.b"] {
+                s.edit.values.insert(format!("clip_fx.{}.{setting}", clip.id.0), -3.0);
+            }
+            s.track_mut(other).unwrap().playlist_mut().unwrap().clips.push(clip);
+        }
+        let mut e = Engine::new(s);
+        let before = e.session().clone();
+        e.execute(command, &json!({"count": 1})).unwrap_or_else(|err| panic!("{command}: {err}"));
+        assert_eq!(e.session().track(track).unwrap().clips().len(), 2, "{command}");
+        assert_eq!(e.session().edit.values, before.edit.values);
+        assert!(e.undo());
+        assert_eq!(e.session(), &before);
+    }
+}
+
+#[test]
+fn the_metadata_limit_holds_for_what_the_copies_add() {
+    // 64 copies of 1,024 entries are exactly the limit of 65,536; one more entry per copy is past it.
+    for (entries, accepted) in [(1024, true), (1025, false)] {
+        let (mut s, _, ids) = pieces_fixture(1);
+        for i in 0..entries {
+            s.edit.values.insert(format!("clip_fx.{}.setting{i}", ids[0].0), -3.0);
+        }
+        let mut e = Engine::new(s);
+        if accepted {
+            e.execute("edit.repeat", &json!({"count": 64})).unwrap();
+            assert_eq!(e.session().edit.values.len(), entries + 65_536);
+        } else {
+            assert_refused(e, "edit.repeat", json!({"count": 64}));
+        }
+    }
+}
+
+#[test]
+fn settings_a_clip_already_has_do_not_count_toward_the_plan_payload() {
+    // The destination trims the second clip, which keeps its identity and settings: nothing of them is copied,
+    // although they take more than half of the 128 MiB a plan may add.
+    let (mut s, _, ids) = pieces_fixture(2);
+    let name = "x".repeat(1024 * 1024);
+    for i in 0..70 {
+        s.edit.values.insert(format!("clip_fx.{}.{name}{i}", ids[1].0), -3.0);
+    }
+    // The copy lands on [12, 24), over the start of the clip at [20, 30).
+    s.edit.selection = Range::new(0, 12);
+    let mut e = Engine::new(s);
+    e.execute("edit.duplicate", &json!({})).unwrap();
+    let trimmed = e.session().find_clip(ids[1]).unwrap().1;
+    assert_eq!((trimmed.start, trimmed.end()), (24, 30));
+    assert_eq!(e.session().edit.values.len(), 70);
+}
+
+#[test]
 fn planned_ids_reserve_nonclip_inventory_without_mutating_rejected_plans() {
     for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
         let (mut e, _, _, _) = fixture(false, false);
@@ -1026,6 +1136,79 @@ fn a_hidden_midi_event_stays_hidden_in_a_copy_that_rounds_to_another_tick() {
     }
 }
 
+/// The saved performance of a copy, whole or of the clip's end, hides what the clip's end hid too.
+#[test]
+fn a_hidden_event_of_the_performance_stays_hidden_in_every_copy() {
+    // Where the selection starts and ends decides how the copy's start rounds.
+    for (start, end) in (0..60).flat_map(|start| (98..128).map(move |end| (start, end))) {
+        let (mut e, midi, id) = midi_fixture(48_000, 0, 98, &[1]);
+        let ctrl = soundcraft_midi::CtrlEvent { tick: 4, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(1), value: 1 };
+        let sysex = soundcraft_midi::SysExEvent { tick: 4, status: 0xF0, data: vec![0x7D, 1, 0xF7] };
+        let s = e.session_mut();
+        let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
+        let mut played = sequence.clone();
+        played.notes[0].start = 4;
+        played.ctrls.push(ctrl);
+        played.sysex.push(sysex);
+        s.midi_originals.insert(id.0, played);
+        assert!(s.tempo.tick_to_samples(4, s.sample_rate) >= 98, "the case under test: the events are hidden");
+        e.execute("edit.duplicate", &json!({"start": start, "end": end})).unwrap();
+        let s = e.session();
+        let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start >= end).unwrap();
+        let base = s.tempo.samples_to_ticks(copy.start, s.sample_rate);
+        let kept = &s.midi_originals[&copy.id.0];
+        let ticks = [kept.ctrls[0].tick, kept.sysex[0].tick].into_iter().chain(kept.notes.iter().map(|n| n.start));
+        for tick in ticks {
+            assert!(s.tempo.tick_to_samples(base + tick, s.sample_rate) >= copy.end(), "{start} to {end}: tick {tick} would sound");
+        }
+    }
+}
+
+/// A note shown inside the copied piece but played after it is pulled back inside the copy, however the copy's
+/// start rounds.
+#[test]
+fn a_note_of_the_performance_stays_inside_the_copied_piece() {
+    for (start, delay) in (40..100).flat_map(|start| [-1, 0, 1].map(|delay| (start, delay))) {
+        let (mut e, midi, id) = midi_fixture(44_100, 0, 20_000, &[50]);
+        let s = e.session_mut();
+        s.edit.values.insert(format!("rtp.{}.delay", midi.0), delay as f64);
+        let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
+        let mut played = sequence.clone();
+        played.notes[0].start = 600;
+        s.midi_originals.insert(id.0, played);
+        e.execute("edit.duplicate", &json!({"start": start, "end": 10_000 + start / 7})).unwrap();
+        let s = e.session();
+        let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start >= 10_000 && c.id != id).unwrap();
+        let notes = &s.midi_originals[&copy.id.0].notes;
+        assert_eq!(notes.len(), 1);
+        let base = s.tempo.samples_to_ticks(copy.start, s.sample_rate);
+        let plays = base + soundcraft_mix::delayed_tick(notes[0].start, delay);
+        assert!(s.tempo.tick_to_samples(plays, s.sample_rate) < copy.end(), "from {start}, delay {delay}: the note is lost");
+    }
+}
+
+/// A copied piece plays a note of the performance when the original does, after the track's real-time delay, and
+/// a note the clip's end hides stays hidden.
+#[test]
+fn a_note_of_the_performance_plays_in_the_copied_piece_as_in_the_original() {
+    // The clip ends at tick 1000 and the piece at tick 950.
+    for (delay, played, plays) in [(200, 900, None), (-2, 951, Some(949)), (-2, 940, Some(938))] {
+        let (mut e, midi, id) = midi_fixture(48_000, 0, 25_000, &[900]);
+        let s = e.session_mut();
+        s.edit.values.insert(format!("rtp.{}.delay", midi.0), delay as f64);
+        let ClipContent::Midi { sequence } = &s.find_clip(id).unwrap().1.content else { panic!("not MIDI") };
+        let mut performance = sequence.clone();
+        performance.notes[0].start = played;
+        s.midi_originals.insert(id.0, performance);
+        e.execute("edit.duplicate", &json!({"start": 0, "end": 23_750})).unwrap();
+        let s = e.session();
+        let copy = s.track(midi).unwrap().clips().iter().find(|c| c.start == 23_750).unwrap();
+        let tick = soundcraft_mix::delayed_tick(s.midi_originals[&copy.id.0].notes[0].start, delay);
+        let inside = tick * 25 < copy.length;
+        assert_eq!(inside.then_some(tick), plays, "played at {played}, delay {delay}");
+    }
+}
+
 /// The track's real-time delay decides what is hidden, as in playback: with -1 tick the note at
 /// tick 4 plays inside the 98-sample clip and must still play inside the copy; with +1 the note at
 /// tick 3 plays past the end and must stay past the copy's end.
@@ -1219,19 +1402,13 @@ fn empty_automation_lanes_do_not_use_up_the_event_budget() {
 #[test]
 fn a_sysex_event_before_tick_zero_is_refused_like_a_note_or_controller() {
     let sysex = || soundcraft_midi::SysExEvent { tick: -1, status: 0xF0, data: vec![0x7D, 0x01, 0xF7] };
-    // A whole-clip copy and a piece copy of a clip holding the event, and a whole copy of a clip whose saved
-    // performance holds it: each is refused with nothing changed, as a negative note or controller tick is.
-    for (piece, in_performance) in [(false, false), (true, false), (false, true)] {
+    // A whole-clip copy and a piece copy of a clip holding the event: each is refused with nothing changed, as a
+    // negative note or controller tick is. (A saved performance may hold one, which a start trim cut off.)
+    for piece in [false, true] {
         let (mut e, midi, id) = midi_fixture(48_000, 0, 1000, &[10]);
-        if in_performance {
-            let mut original = Sequence::default();
-            original.sysex.push(sysex());
-            e.session_mut().midi_originals.insert(id.0, original);
-        } else {
-            let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
-            let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
-            sequence.sysex.push(sysex());
-        }
+        let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
+        let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
+        sequence.sysex.push(sysex());
         let end = if piece { 500 } else { 1000 };
         assert_refused(e, "edit.duplicate", json!({"start": 0, "end": end}));
     }

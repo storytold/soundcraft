@@ -103,6 +103,54 @@ fn playback_engine_menu_opens_the_window_instead_of_running_the_command() {
     assert_eq!(catalog::implemented_by("Setup > Hardware...", &extra).as_deref(), Some("window.playback_engine"));
 }
 
+/// Each ruler has a menu item of its own that shows it and hides it again.
+#[test]
+fn every_ruler_can_be_shown_and_hidden_from_the_view_menu() {
+    fn leaves(nodes: &[MenuNode], out: &mut Vec<String>) {
+        for n in nodes {
+            if n.children.is_empty() && n.path.starts_with("View > Rulers > ") {
+                out.push(n.path.clone());
+            }
+            leaves(&n.children, out);
+        }
+    }
+    let mut paths = Vec::new();
+    leaves(&menus::tree(), &mut paths);
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, soundcraft_ui_egui::Services::default());
+    app.run("view.ruler_all", serde_json::json!({})).unwrap();
+    let mut left = app.engine.session().edit.rulers.clone();
+    for path in &paths {
+        let id = menus::command_for_path(path, &menus::ui_aliases()).unwrap();
+        app.engine.session_mut().edit.rulers.clear();
+        menus::invoke_menu(&mut app, &id, path);
+        if let [ruler] = app.engine.session().edit.rulers.clone().as_slice() {
+            menus::invoke_menu(&mut app, &id, path);
+            if app.engine.session().edit.rulers.is_empty() {
+                left.retain(|r| r != ruler);
+            }
+        }
+    }
+    assert!(left.is_empty(), "no menu item for {left:?}");
+    // The submenu's own path switches its ruler too, for scripts that already use it.
+    for (path, expected) in [("View > Rulers > Tempo", "tempo"), ("View > Rulers > Key Signature", "key")] {
+        app.engine.session_mut().edit.rulers.clear();
+        menus::invoke_menu(&mut app, "view.ruler", path);
+        assert_eq!(app.engine.session().edit.rulers.as_slice(), [expected], "{path}");
+    }
+}
+
+#[test]
+fn get_info_opens_the_session_info_window() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::Engine::default(), None, soundcraft_ui_egui::Services::default());
+    let path = "File > Get Info...";
+    let id = menus::command_for_path(path, &menus::ui_aliases()).unwrap();
+    menus::invoke_menu(&mut app, &id, path);
+    assert!(app.ui.show_session_info);
+    app.ui.show_session_info = false;
+    assert!(menus::invoke_shortcut_dialog(&mut app, &id), "a key given to it does the same");
+    assert!(app.ui.show_session_info);
+}
+
 #[test]
 fn new_midi_clip_is_in_the_clip_menu() {
     let extra = menus::ui_aliases();

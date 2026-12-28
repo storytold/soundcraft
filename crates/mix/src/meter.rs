@@ -1,4 +1,5 @@
 use super::instances::PluginFailures;
+use soundcraft_time::Samples;
 
 /// Peak meter values for one strip (linear, per channel). [`MixEngine`] measures one block; a
 /// realtime host folds blocks together with [`StripMeter::accumulate`] so a reader polling less
@@ -12,20 +13,38 @@ pub struct StripMeter {
     /// Gain reduction of the first dynamics insert, dB.
     pub gain_reduction_db: f32,
     pub plugin_failures: PluginFailures,
+    pub late: Late,
+}
+
+/// How far behind the playhead, in samples, the sound is that a strip's fader and sends act on: the plugins and buses
+/// before them made it late. A move during playback belongs there on the timeline, where their automation is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Late {
+    pub fader: Samples,
+    pub pre_fader_sends: Samples,
+    pub post_fader_sends: Samples,
 }
 
 impl StripMeter {
+    /// An empty meter of `channels`, with room for any number of them: a track that gets wider needs no other.
+    pub fn with_channels(channels: usize) -> Self {
+        let mut peaks = Vec::with_capacity(crate::MAX_CHANNELS.max(channels));
+        peaks.resize(channels, 0.0);
+        StripMeter { peaks, ..Default::default() }
+    }
+
     /// Copy another meter without reallocating once the channel count is stable.
     pub fn copy_from(&mut self, o: &StripMeter) {
         self.peak = o.peak;
         self.peaks.clone_from(&o.peaks);
         self.gain_reduction_db = o.gain_reduction_db;
         self.plugin_failures = o.plugin_failures;
+        self.late = o.late;
     }
 
     /// Fold another (later) measurement in: per-channel peaks and the gain reduction keep their
-    /// maximum, plugin failures take the later value (the count only grows). Allocation-free once
-    /// the channel count is stable, so it can run on the audio thread every block.
+    /// maximum, plugin failures (the count only grows) and `late` take the later value. Allocation-free
+    /// once the channel count is stable, so it can run on the audio thread every block.
     pub fn accumulate(&mut self, o: &StripMeter) {
         if self.peaks.len() != o.peaks.len() {
             // The strip's format changed (a document edit): earlier channels no longer line up.
@@ -41,6 +60,7 @@ impl StripMeter {
         }
         self.gain_reduction_db = max_level(self.gain_reduction_db, o.gain_reduction_db);
         self.plugin_failures = o.plugin_failures;
+        self.late = o.late;
     }
 
     /// Zero the levels (peaks and gain reduction) after a reader took them, keeping the channel
@@ -58,9 +78,22 @@ impl StripMeter {
         for (p, b) in self.peaks.iter_mut().zip(bufs.iter()) {
             *p = peak(b.get(..frames).unwrap_or(&[]));
         }
+        self.show_first_two();
+        self.gain_reduction_db = gr;
+    }
+
+    /// Show at least these levels, one a channel.
+    pub(crate) fn raise(&mut self, levels: &[f32]) {
+        for (p, l) in self.peaks.iter_mut().zip(levels) {
+            *p = max_level(*p, *l);
+        }
+        self.show_first_two();
+    }
+
+    /// Set `peak` from `peaks`.
+    fn show_first_two(&mut self) {
         let last = self.peaks.len().saturating_sub(1);
         self.peak = [self.peaks.first().copied().unwrap_or(0.0), self.peaks.get(1.min(last)).copied().unwrap_or(0.0)];
-        self.gain_reduction_db = gr;
     }
 }
 
@@ -127,6 +160,6 @@ fn max_level(a: f32, b: f32) -> f32 {
     }
 }
 
-fn peak(x: &[f32]) -> f32 {
+pub(crate) fn peak(x: &[f32]) -> f32 {
     soundcraft_dsp::offline::channel_peak(x)
 }

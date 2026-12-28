@@ -3,6 +3,28 @@ use super::{Plugin, SampleSource, Session, TrackId, main_channels};
 use soundcraft_model::{Insert, SourceId};
 use std::sync::Arc;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PLUGIN_FACTORIES: std::cell::RefCell<std::collections::HashMap<String, Box<dyn Fn() -> Box<dyn Plugin>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Installs a factory for one test plugin id on this thread (tests use it to observe plugins
+/// created inside `sync`, which they cannot adopt before the sync happens).
+#[cfg(test)]
+pub(crate) fn register_test_plugin(id: &str, factory: impl Fn() -> Box<dyn Plugin> + 'static) {
+    TEST_PLUGIN_FACTORIES.with(|factories| {
+        factories.borrow_mut().insert(id.to_string(), Box::new(factory));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_test_plugin(id: &str) {
+    TEST_PLUGIN_FACTORIES.with(|factories| {
+        factories.borrow_mut().remove(id);
+    });
+}
+
 /// Slot index used for a track's instrument plugin in [`InstanceSpec`] and [`PreparedInstance`]
 /// (insert slots use their index).
 pub const INSTRUMENT_SLOT: usize = usize::MAX;
@@ -58,6 +80,13 @@ pub struct PreparedInstance {
     pub plugin: Box<dyn Plugin>,
 }
 
+/// The channel count the instance in `slot` of `t` (an insert index or [`INSTRUMENT_SLOT`]) is made for. An instrument
+/// has a stereo output on a mono track too.
+pub fn instance_channels(t: &soundcraft_model::Track, main_ch: usize, slot: usize) -> usize {
+    let ch = strip_channels(t, main_ch);
+    if slot == INSTRUMENT_SLOT { ch.max(2) } else { ch }
+}
+
 /// Every slot of a session whose instance is made off the audio thread in realtime use (hosted
 /// inserts and instruments, and built-in inserts with an impulse response), with the channel count
 /// [`MixEngine::sync`] prepares it for. Inactive and master tracks are included (they have strips).
@@ -84,7 +113,7 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
                 track: t.id,
                 slot: INSTRUMENT_SLOT,
                 id: ins.plugin.clone(),
-                ch: ch.max(2),
+                ch: instance_channels(t, main_ch, INSTRUMENT_SLOT),
                 state: ins.state_bytes(),
                 impulse: None,
             });
@@ -107,12 +136,20 @@ pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_blo
 }
 
 /// The instance `spec` asks for, for session `s`: [`create_instance`], and then the impulse response
-/// the spec names, worked out here. For the control thread.
+/// the spec names, worked out here, with the settings of its insert. For the control thread.
 pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, max_block: usize) -> Option<NewInstance> {
     let mut made = create_instance(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch)?;
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
+        // It takes over while the track plays: it starts at its settings. On the way there from the
+        // defaults, a reverb at Mix 100 % would let the dry track through.
+        if let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref()) {
+            for (id, value) in &ins.params {
+                made.plugin.set_param(id, *value);
+            }
+            made.plugin.reset();
+        }
     }
     Some(made)
 }
@@ -139,6 +176,15 @@ pub(crate) fn create_instance_for(
     Some(NewInstance { plugin, refused_state })
 }
 
+/// Whether two saved states of the hosted plugin `id` hold the same settings. A VST3 plugin's state also has a part for
+/// what its editor shows, which is not compared.
+pub fn same_settings(id: &str, a: &[u8], b: &[u8]) -> bool {
+    if !id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        return a == b;
+    }
+    soundcraft_vst3_host::component_state(a) == soundcraft_vst3_host::component_state(b)
+}
+
 /// How often a strip's plugins were taken out of the signal path for putting out NaN or infinity.
 /// Each stays out until the engine is next reset (playback starts or stops).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -162,8 +208,13 @@ pub(crate) fn create_plugin(id: &str) -> Option<Box<dyn Plugin>> {
     // loads every installed plug-in in-process, and some never unload, so a test that reached the
     // real hosts would hang on a developer machine (CI has none installed).
     #[cfg(test)]
-    if is_third_party(id) {
-        return None;
+    {
+        if let Some(p) = TEST_PLUGIN_FACTORIES.with(|factories| factories.borrow().get(id).map(|factory| factory())) {
+            return Some(p);
+        }
+        if is_third_party(id) {
+            return None;
+        }
     }
     soundcraft_dsp::create(id)
         .or_else(|| soundcraft_clap_host::create(id))

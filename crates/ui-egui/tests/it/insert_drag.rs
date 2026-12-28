@@ -283,6 +283,20 @@ fn a_refused_drop_says_why_under_the_slot() {
     assert!(notice.rect().top() >= to.bottom(), "the reason shows under the slot it was dropped on");
 }
 
+/// The notice is an alert, so the status line, which shows the reason too, isn't a second voice.
+#[test]
+fn a_refused_drop_is_heard_once() {
+    let mut h = mix();
+    put_synth(&mut h, "Gtr", 0);
+    h.run_steps(3);
+    let (from, to) = (slot(&h, 'A', "Gtr"), slot(&h, 'C', "Vox"));
+    drag(&mut h, from, to);
+    drop(&mut h, to);
+    assert!(h.state().ui.status.contains("instrument slot"), "{}", h.state().ui.status);
+    let live = |n: &egui_kittest::Node<'_>| n.accesskit_node().data().live().is_some_and(|live| live != egui::accesskit::Live::Off);
+    assert_eq!(h.query_all_by_label_contains("instrument slot").filter(live).count(), 1);
+}
+
 /// A move or copy that goes through is said to screen readers: the slots it changes may be away
 /// from the focus.
 #[test]

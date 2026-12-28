@@ -37,7 +37,7 @@ fn text(s: &str) -> String {
 
 fn chord(id: &str, mac: bool) -> Option<Chord> {
     let s = menus::shortcut_for(id)?;
-    Chord::parse(&crate::shortcuts::shortcut_label(s, mac)).ok()
+    Chord::parse(&crate::shortcuts::shortcut_label(&s, mac)).ok()
 }
 
 fn leaf(app: &SoundApp, n: &MenuNode, extra: &[(&str, &str)], mac: bool) -> Node {
@@ -125,6 +125,12 @@ fn instrument(app: &SoundApp) -> Node {
             Item::new(app_row("instrument", Value::Null), text("Instrument")).enabled(false).disabled_reason(text("Select an instrument track")),
         );
     };
+    // A MIDI track whose instrument sits in an insert: only that instrument's name, changed in the insert.
+    if let Some(name) = app.engine.session().track(track).and_then(crate::mix_window::midi_instrument_insert_name) {
+        return Node::submenu(text("Instrument"), vec![Node::Item(Item::new(app_row("instrument", Value::Null), name).enabled(false))])
+            .keyed("Track > Instrument")
+            .enabled(!app.ui.show_preferences);
+    }
     let current = app.engine.session().track(track).and_then(|t| t.instrument.clone());
     let mut rows: Vec<Node> = editor_rows(app, track)
         .into_iter()
@@ -182,7 +188,7 @@ fn instrument_body(app: &mut SoundApp, ui: &mut egui::Ui) {
         }
         // Move to and Copy to: the other instrument tracks, under a heading each, as the Mix window's picker offers.
         let has_instrument = app.engine.session().track(track).is_some_and(|t| t.instrument.is_some());
-        let targets = crate::mix_window::instrument_targets(app.engine.session(), track);
+        let targets = crate::mix_window::instrument_targets(app, track);
         if has_instrument && !targets.is_empty() {
             for (heading, copy) in [("Move to", false), ("Copy to", true)] {
                 MenuItem::heading(text(heading)).show(ui);
@@ -261,6 +267,13 @@ pub fn model(app: &SoundApp, mac: bool, exists: &[bool]) -> MenuBar {
                 .enabled(on)
                 .tooltip(text("Show Edit and Mix at once, e.g. one per monitor"));
             children.push(Node::Item(item));
+            if crate::video_window::separate_unsupported(app).is_none() {
+                let item = Item::new(app_row("video_separate", Value::Null), text("Video in Separate Window"))
+                    .check(app.ui.video_separate)
+                    .enabled(on)
+                    .tooltip(text("Show the picture in its own window, e.g. full screen on a second monitor"));
+                children.push(Node::Item(item));
+            }
         }
         out.push(Menu::new(text(&root.label), children));
     }
@@ -294,7 +307,7 @@ fn refresh_model(app: &mut SoundApp, ctx: &egui::Context, mac: bool) {
     if !stale {
         return;
     }
-    let exists = app.recent_exists();
+    let exists = app.recent_exists(Some(ctx));
     let fresh = model(app, mac, &exists);
     match &mut app.menu_model {
         Some(cache) => {
@@ -349,6 +362,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     });
     app.menu_model = Some(cache);
 }
+
+/// What the edit commands' state was built from, and the state built from it.
+pub(crate) type KeptEditStates =
+    ((Vec<(&'static str, bool, Option<String>)>, Vec<(&'static str, bool)>), craft_ui::contract::Tracked<craft_ui::runtime::commands::CommandStates>);
 
 /// SoundCraft's own command state for the runtime: the enabled state and live label ("Undo Clear") of the edit
 /// commands the runtime links into its edit set, without which it shows Undo disabled while the engine can undo; and
@@ -454,6 +471,10 @@ pub fn dispatch(app: &mut SoundApp, command: &CommandRef) {
         "mix_separate" => {
             let value = !app.ui.mix_separate;
             let _ = menus::run_ui_command(app, "window.mix_separate", &json!({ "value": value }));
+        }
+        "video_separate" => {
+            let value = !app.ui.video_separate;
+            let _ = menus::run_ui_command(app, "window.video_separate", &json!({ "value": value }));
         }
         "open_recent" => {
             if let Some(path) = p.get("path").and_then(Value::as_str) {

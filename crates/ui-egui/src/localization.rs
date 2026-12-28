@@ -2,6 +2,8 @@
 
 #[path = "../locales/es/mod.rs"]
 mod es;
+#[path = "../locales/fi/mod.rs"]
+mod fi;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
 #[path = "../locales/pt-BR/mod.rs"]
@@ -29,11 +31,13 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "fi")]
+    Finnish,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 5] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Finnish];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::Finnish => "fi",
         }
     }
 
@@ -54,6 +59,7 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::Finnish => "Finnish",
         }
     }
 
@@ -65,7 +71,7 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Finnish => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -78,6 +84,7 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::Finnish => fi::translate(source).unwrap_or(source),
         }
     }
 }
@@ -102,7 +109,7 @@ pub fn text(source: &str) -> &str {
 /// error templates and their embedded values are carried over: a wrapped message (`{why}`) is
 /// translated too, a fraction takes the language's decimal separator, and names and paths stay as
 /// written. Text that matches no template is returned unchanged, so low-level library errors stay
-/// in English.
+/// in English. A command refused during a pass reads "Stop recording first" in every language.
 pub fn error_text(message: &str) -> String {
     error_text_in(current_language(), message, 0)
 }
@@ -113,13 +120,23 @@ const MAX_ERROR_DEPTH: usize = 4;
 /// else may be a name that only looks like a number: a clip file called `1.2` must not become `1,2`.
 const FRACTION_FIELDS: [&str; 2] = ["ratio", "secs"];
 
+/// The engine's refusal of a command that waits for the take being recorded. It names the command by its id, for scripts.
+fn waits_for_the_take(message: &str) -> bool {
+    message.starts_with('`') && message.ends_with("` is not available: stop recording first")
+}
+
 fn error_text_in(language: Language, message: &str, depth: usize) -> String {
+    // The person needs to know what to do, not which command id was refused.
+    if waits_for_the_take(message) {
+        return language.text("Stop recording first").to_owned();
+    }
     let templates: &[(&str, &str)] = match language {
         Language::English => &[],
         Language::PortugueseBrazil => pt_br::ERROR_TEMPLATES,
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::Finnish => fi::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -426,7 +443,12 @@ mod tests {
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .collect();
-        for (locale, lookup) in [("zh-Hans", super::zh_hans::translate as Lookup), ("pt-BR", super::pt_br::translate), ("es", super::es::translate)] {
+        for (locale, lookup) in [
+            ("zh-Hans", super::zh_hans::translate as Lookup),
+            ("pt-BR", super::pt_br::translate),
+            ("es", super::es::translate),
+            ("fi", super::fi::translate),
+        ] {
             let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
             assert!(missing.len() < labels.len(), "{locale}: the catalog translates none of the {} menu labels", labels.len());
             if !missing.is_empty() {
@@ -456,6 +478,19 @@ mod tests {
             let translated = super::pt_br::translate(label).expect("room tone menu translation");
             assert_ne!(translated, label);
         }
+    }
+
+    /// The refusal the engine really gives, so a change of its wording is noticed here.
+    #[test]
+    fn a_command_refused_during_a_pass_says_what_to_do_without_its_id() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.transport.recording = true;
+        let refused = engine.execute("track.new", &serde_json::json!({})).unwrap_err().to_string();
+        assert!(refused.contains("track.new"), "scripts are told which command it was: {refused}");
+        assert_eq!(error_text(&refused), "Stop recording first");
+        let _scope = enter(Language::French);
+        assert_eq!(error_text(&refused), text("Stop recording first"));
+        assert_ne!(error_text(&refused), "Stop recording first");
     }
 
     #[test]
@@ -564,10 +599,11 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 3] = [
+    const CATALOGS: [(&str, &str, Lookup); 4] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+        ("fi", include_str!("../locales/fi/mod.rs"), super::fi::translate),
     ];
 
     /// Every `"source" => "translation"` pair of a catalog, read from its source file.
@@ -670,12 +706,34 @@ mod tests {
     /// catalog lacks is reported here, not a failure.
     #[test]
     fn source_strings_without_a_translation_are_reported() {
-        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate)] {
+        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate), ("fi", super::fi::translate)] {
             let (found, missing) = scan_source_strings(lookup);
             assert!(missing.len() < found, "{locale}: the scan found {found} strings and the catalog lacks {}", missing.len());
             if !missing.is_empty() {
                 eprintln!("{locale}: {} of {found} strings have no entry and show in English:\n{}", missing.len(), missing.join("\n"));
             }
         }
+    }
+
+    #[test]
+    fn finnish_is_selectable_and_translates_errors_with_their_values() {
+        assert_eq!(Language::parse(" FI "), Some(Language::Finnish));
+        assert_ne!(Language::Finnish.text("Appearance"), "Appearance");
+        assert_eq!(Language::Finnish.text("A source string with no catalog entry"), "A source string with no catalog entry");
+        let _scope = enter(Language::Finnish);
+        assert_ne!(error_text("no track"), "no track");
+        let wrapped = error_text("bad parameters for `track.new`: `name` required");
+        assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
+        assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
+        let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
+        assert!(ratio.contains("12,500"), "{ratio}");
+        // One clip and several clips both read as Finnish, with no English plural ending.
+        for n in [1, 3] {
+            let s = if n == 1 { "" } else { "s" };
+            let used = error_text(&format!("`a.wav` is used by {n} clip{s} on the timeline; pass `with_clips: true` to remove them too"));
+            assert!(used.contains(&format!("{n} aikajanan klipissä;")), "{used}");
+        }
+        // A value that is just "s" (a track named `s`, say) stays as it is.
+        assert!(error_text("bad parameters for `track.rename`: s").contains(": s"));
     }
 }

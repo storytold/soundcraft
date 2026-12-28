@@ -357,6 +357,38 @@ mod tests {
         assert_eq!(app.midi.audition.sounding(a), None);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_timed_audition_releases_during_bounce_publication() {
+        let (mut app, a, _) = app();
+        let ctx = egui::Context::default();
+        pass(&mut app, &ctx, true, |app| tap(app, a, 60, 100));
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        crate::bounce::start(&mut app, &json!({"path": path, "start": 0, "end": 1024}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !app.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+            assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+        }
+        assert!(app.run("midi.audition", json!({"track": a.0, "note": 62, "on": true})).is_err());
+        app.uptime += TAP_SECS * 2.0;
+        tick(&mut app, false);
+        assert_eq!(app.midi.audition.sounding(a), None);
+        assert_eq!(calls(&app), [(a.0, Some(60), true), (a.0, Some(60), false)]);
+        assert!(app.bounce.as_ref().unwrap().is_publishing());
+        // Keep polling the normal publication path; releasing a note must not prevent the
+        // mix from finishing successfully.
+        while app.bounce.is_some() {
+            assert!(std::time::Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(app.ui.status.starts_with("Bounced "), "{}", app.ui.status);
+        assert!(path.exists());
+    }
+
     #[test]
     fn a_note_that_cannot_sound_is_not_held_and_says_why() {
         let (mut app, a, _) = app();
