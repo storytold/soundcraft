@@ -951,10 +951,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if ui.add_sized([80.0, 24.0], crate::controls::Action::new(crate::localization::text("Cancel"))).clicked() {
                 action = Some(Action::Cancel);
             }
-            let ok =
-                crate::controls::Action::new(egui::RichText::new(crate::localization::text("OK")).strong().color(Tokens::current().on_selection))
-                    .fill(Tokens::current().accent);
-            if ui.add_sized([80.0, 24.0], ok).clicked() {
+            if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
                 action = Some(Action::Apply);
             }
         });

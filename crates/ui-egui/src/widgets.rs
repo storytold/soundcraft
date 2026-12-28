@@ -274,9 +274,9 @@ pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
 }
 
 /// The button that carries out a dialog (OK, Recover): the accent, with text that reads on it.
-pub(crate) fn primary_button(label: &str) -> egui::Button<'static> {
+pub(crate) fn primary_button(label: &str) -> crate::controls::Action {
     let t = Tokens::current();
-    egui::Button::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
+    crate::controls::Action::new(egui::RichText::new(label).strong().color(t.on_selection)).fill(t.accent)
 }
 
 /// Square text toggle used for S / M / I / record etc.

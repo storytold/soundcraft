@@ -2494,17 +2494,18 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
             canceled = true;
             ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
         }
-        let t = Tokens::current();
-        let label = egui::RichText::new(crate::localization::text(ok)).strong().color(t.on_selection);
+        let label = crate::localization::text(ok);
         // Strip Silence floats over a live session. Its default action must
         // observe the session's key filter before deciding whether to run.
         // An OK that changes its meaning, as Bounce does to Replace, is another button: it doesn't keep the focus.
         let r = ui
             .push_id(ok, |ui| {
                 if matches!(keys, ConfirmKeys::Session) {
+                    let t = Tokens::current();
+                    let label = egui::RichText::new(label).strong().color(t.on_selection);
                     ui.add_enabled(ready, egui::Button::new(label).fill(t.accent))
                 } else {
-                    ui.add_enabled(ready, crate::controls::Action::new(label).fill(t.accent))
+                    ui.add_enabled(ready, crate::widgets::primary_button(label))
                 }
             })
             .inner;

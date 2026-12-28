@@ -2,7 +2,7 @@
 
 use crate::SoundApp;
 use crate::controls::EditorUi as _;
-use crate::theme::{Tokens, bold};
+use crate::theme::bold;
 use egui::{Align2, vec2};
 
 /// Offer the newest leftover autosave, one at a time.
@@ -54,10 +54,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 if answers(ui, &discard) {
                     recover = Some(false);
                 }
-                let t = Tokens::current();
-                let recover_button =
-                    crate::controls::Action::new(egui::RichText::new(crate::localization::text("Recover")).strong().color(t.on_selection))
-                        .fill(t.accent);
+                let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
                 let can_recover = !app.engine.transport.recording;
                 let recover_resp =
                     ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
