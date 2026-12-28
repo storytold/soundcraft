@@ -84,8 +84,11 @@ fn from_the_menu_with_the_editor_hidden_the_selection_does_not_land_on_other_not
         h.run_steps(3);
         let after = notes(&mut h, &clip);
         assert_ne!(after, before, "{label} ran on the clip");
-        let selected = &h.state().midi.selected;
-        assert!(selected.is_empty(), "{label}: the selection {selected:?} now names other notes: {after:?}");
+        // The selected note, the first of the chord, is now at the chord's new place: the chord's
+        // lowest note comes back as itself after Reverse and as the highest after Invert.
+        let selected: Vec<u64> = h.state().midi.selected.iter().map(|&i| pitch(&after[i])).collect();
+        let expected = if id == "event.reverse_notes" { 60 } else { 67 };
+        assert_eq!(selected, [expected], "{label}: the selection names other notes: {after:?}");
     }
 }
 

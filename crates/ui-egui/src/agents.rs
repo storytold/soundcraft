@@ -1,12 +1,15 @@
-//! Agents in the open window: the ArtCraft Launcher's switch lets agents into this window.
+//! Agents in the open window: the shared agent link lets agents into this window.
 //!
-//! The switch, the control server, its token and the connection file `soundcraft-cli mcp` finds
-//! the window by are the framework's (`craft_automation::agents::AgentSwitch` and `AgentLink`).
-//! SoundCraft supplies its agent settings (saved by the desktop app, [`SETTINGS_COMMAND`]), runs
-//! the requests that arrive through its own control methods ([`crate::control`]), and keeps them
-//! inside the agent folders: the folders set on the AI Agents page of Preferences, or
-//! `Documents/ArtCraft/Agents/SoundCraft` for an empty one ([`AgentScope`], made by the desktop
-//! app with the same folder checks a headless agent session runs under).
+//! Who lets them in: with the suite's `AI-MCP` flag the ArtCraft Launcher's switch; without it
+//! SoundCraft's own consent, *Let AI agents use this window* on the AI Agents page of Preferences (saved as
+//! `connectAgents` beside the agent settings, off by default). The switch, the control
+//! server, its token and the connection file `soundcraft-cli mcp` finds the window by are the
+//! framework's (`craft_automation::agents::AgentSwitch` and `AgentLink`). SoundCraft supplies its
+//! agent settings (saved by the desktop app, [`SETTINGS_COMMAND`]), runs the requests that arrive
+//! through its own control methods ([`crate::control`]), and keeps them inside the agent folders:
+//! the folders set on the AI Agents page of Preferences, or `Documents/ArtCraft/Agents/SoundCraft`
+//! for an empty one ([`AgentScope`], made by the desktop app with the same folder checks a
+//! headless agent session runs under).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,8 +26,9 @@ use crate::control::{AgentScope, ControlRequest};
 /// The UI command the AI Agents page runs to change the agent settings.
 pub const SETTINGS_COMMAND: &str = "ui.agent_settings";
 
-/// Saves the agent settings where `soundcraft-cli mcp` reads them; `Err` says why it couldn't.
-pub type SaveFn = Box<dyn Fn(&AgentSettings) -> Result<(), String>>;
+/// Saves the agent settings and the consent (`connectAgents`) where `soundcraft-cli mcp` reads
+/// them; `Err` says why it couldn't.
+pub type SaveFn = Box<dyn Fn(&AgentSettings, bool) -> Result<(), String>>;
 /// The scope agent requests run in for these folders; `Err` when they can't be used.
 pub type ScopeFn = Box<dyn Fn(&AgentFolders) -> Result<AgentScope, RootError>>;
 
@@ -35,6 +39,8 @@ pub struct Agents {
     /// The status shown while the launch options manage the control channel.
     launch: AgentLinkStatus,
     switch: AgentSwitch,
+    /// SoundCraft's own consent (`connectAgents`), which counts only without the `AI-MCP` flag.
+    connect_agents: bool,
     settings: AgentSettings,
     save: SaveFn,
     scope_for: ScopeFn,
@@ -46,14 +52,24 @@ pub struct Agents {
 
 impl Agents {
     /// The link for the window, keeping its token and connection file in `settings_dir`, naming
-    /// `app` (the version string) in the connection file, following `switch` with the saved
-    /// `settings`; `save` stores the settings when the AI Agents page changes them, `scope_for`
-    /// makes what agent requests may do with the agent folders.
-    pub fn new(settings_dir: Option<PathBuf>, app: String, switch: AgentSwitch, settings: AgentSettings, save: SaveFn, scope_for: ScopeFn) -> Self {
+    /// `app` (the version string) in the connection file, following `switch` (with the `AI-MCP`
+    /// flag) or SoundCraft's own saved consent `connect_agents` (without it) with the saved
+    /// `settings`; `save` stores them when the AI Agents page changes them, `scope_for` makes what
+    /// agent requests may do with the agent folders.
+    pub fn new(
+        settings_dir: Option<PathBuf>,
+        app: String,
+        switch: AgentSwitch,
+        connect_agents: bool,
+        settings: AgentSettings,
+        save: SaveFn,
+        scope_for: ScopeFn,
+    ) -> Self {
         Self {
             link: Some(AgentLink::new(settings_dir, app)),
             launch: AgentLinkStatus::default(),
             switch,
+            connect_agents,
             settings,
             save,
             scope_for,
@@ -83,6 +99,12 @@ impl Agents {
         &self.settings
     }
 
+    /// SoundCraft's own saved consent (*Let AI agents use this window*), which counts only without the `AI-MCP`
+    /// flag.
+    pub fn connect_agents(&self) -> bool {
+        self.connect_agents
+    }
+
     /// Where the link stands, for the AI Agents page and `ui.agent_settings`.
     pub fn status(&self) -> &AgentLinkStatus {
         self.link.as_ref().map_or(&self.launch, AgentLink::status)
@@ -93,16 +115,18 @@ impl Agents {
         self.switch.mcp_flag()
     }
 
-    /// Whether the launcher's switch lets agents use SoundCraft now.
+    /// Whether agents may use SoundCraft now: with the `AI-MCP` flag the launcher's switch,
+    /// without it SoundCraft's own consent (*Let AI agents use this window*).
     pub fn allowed(&self) -> bool {
-        // SoundCraft had no agent consent of its own before the switch.
-        self.switch.allows(false)
+        self.switch.allows(self.connect_agents)
     }
 
-    /// Saves `settings` and applies them on the next [`Self::sync`].
-    pub fn set(&mut self, settings: AgentSettings) -> Result<(), String> {
-        (self.save)(&settings)?;
+    /// Saves `settings` and the consent `connect_agents`, and applies them on the next
+    /// [`Self::sync`].
+    pub fn set(&mut self, settings: AgentSettings, connect_agents: bool) -> Result<(), String> {
+        (self.save)(&settings, connect_agents)?;
         self.settings = settings;
+        self.connect_agents = connect_agents;
         Ok(())
     }
 
@@ -146,21 +170,35 @@ impl Agents {
     }
 
     /// `ui.agent_settings`: without params, the settings and where the link stands; with params,
-    /// saves those settings (`controlPort`, `readRoot`, `writeRoot`, `whenAppClosed`).
+    /// saves those settings (`connectAgents`, `allowAgentControl`, `controlPort`, `readRoot`,
+    /// `writeRoot`, `whenAppClosed`).
     pub fn command(&mut self, params: &Value) -> Result<Value, String> {
         let given = params.as_object().filter(|p| !p.is_empty());
         if let Some(given) = given {
             let mut next = serde_json::to_value(&self.settings).map_err(|e| e.to_string())?;
+            let mut connect_agents = self.connect_agents;
             for (key, value) in given {
-                if !matches!(key.as_str(), "controlPort" | "readRoot" | "writeRoot" | "whenAppClosed") {
-                    return Err(format!("`{SETTINGS_COMMAND}`: unknown setting `{key}` (controlPort, readRoot, writeRoot, whenAppClosed)"));
+                if key == "connectAgents" {
+                    connect_agents = value.as_bool().ok_or_else(|| format!("`{SETTINGS_COMMAND}`: `connectAgents` is true or false"))?;
+                    continue;
+                }
+                if !matches!(key.as_str(), "allowAgentControl" | "controlPort" | "readRoot" | "writeRoot" | "whenAppClosed") {
+                    return Err(format!(
+                        "`{SETTINGS_COMMAND}`: unknown setting `{key}` (connectAgents, allowAgentControl, controlPort, readRoot, writeRoot, whenAppClosed)"
+                    ));
                 }
                 next[key] = value.clone();
             }
             let next: AgentSettings = serde_json::from_value(next).map_err(|e| format!("`{SETTINGS_COMMAND}`: {e}"))?;
-            self.set(next)?;
+            self.set(next, connect_agents)?;
         }
-        Ok(json!({"settings": self.settings, "status": self.status(), "allowed": self.allowed(), "mcpFlag": self.mcp_flag()}))
+        Ok(json!({
+            "settings": self.settings,
+            "connectAgents": self.connect_agents,
+            "status": self.status(),
+            "allowed": self.allowed(),
+            "mcpFlag": self.mcp_flag(),
+        }))
     }
 }
 
@@ -192,7 +230,7 @@ mod tests {
     fn agents(dir: &Path, switch: AgentSwitch, scope_for: ScopeFn) -> Agents {
         let mut settings = AgentSettings::default();
         settings.control_port = 0;
-        Agents::new(Some(dir.to_path_buf()), "SoundCraft test".into(), switch, settings, Box::new(|_| Ok(())), scope_for)
+        Agents::new(Some(dir.to_path_buf()), "SoundCraft test".into(), switch, false, settings, Box::new(|_, _| Ok(())), scope_for)
             .with_default_folder(Some(dir.join("Agents")))
     }
 
@@ -320,6 +358,58 @@ mod tests {
         assert!(app.agents().unwrap().settings().write_root.is_empty());
         app.run(SETTINGS_COMMAND, change).unwrap();
         assert!(!app.agents().unwrap().settings().write_root.is_empty(), "the person's change was not saved");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_control_request_lets_agents_in() {
+        let ctx = context();
+        let dir = folder("consent");
+        let mut app = app().with_agents(agents(&dir, AgentSwitch::fixed(false, false), Box::new(no_folders)));
+        let grant = |key: &str| json!({"command": SETTINGS_COMMAND, "params": {key: true}});
+        for key in ["connectAgents", "allowAgentControl"] {
+            // The person's own `--control` channel (no agent scope): any local program could send it.
+            let (req, rx) = ControlRequest::new("engine.execute", grant(key));
+            crate::control::run_request(&mut app, &ctx, &req);
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(reply["ok"], false, "{key} changed over --control: {reply}");
+            // An agent's request through the agent link.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+            let req = ControlRequest::for_agent("engine.execute".into(), grant(key), tx, scope);
+            crate::control::run_request(&mut app, &ctx, &req);
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(reply["ok"], false, "{key} changed by an agent: {reply}");
+        }
+        assert!(!app.agents().unwrap().connect_agents() && !app.agents().unwrap().allowed(), "a request let agents in");
+        // The person's own change, from the page, is taken.
+        app.run(SETTINGS_COMMAND, json!({"connectAgents": true})).unwrap();
+        assert!(app.agents().unwrap().allowed(), "the person's Let AI agents use this window was not taken");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn queued_input_does_not_let_agents_in() {
+        let ctx = context();
+        let dir = folder("queued");
+        let mut app = app().with_agents(agents(&dir, AgentSwitch::fixed(false, false), Box::new(no_folders)));
+        // Input queued over `--control`, then over the agent link: until it is applied, a click on the
+        // page's checkbox (which runs the command in the frame) is that input, not the person's.
+        let (control, _control_rx) = ControlRequest::new("ui.text", json!({"text": "a"}));
+        let (tx, _agent_rx) = std::sync::mpsc::channel();
+        let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+        let agent = ControlRequest::for_agent("ui.text".into(), json!({"text": "a"}), tx, scope);
+        for req in [control, agent] {
+            crate::control::run_request(&mut app, &ctx, &req);
+            assert!(crate::control::gesture_pending(&app), "the input was not queued");
+            for key in ["connectAgents", "allowAgentControl"] {
+                assert!(app.run(SETTINGS_COMMAND, json!({key: true})).is_err(), "queued input changed {key}");
+            }
+            app.synthetic.clear();
+            app.gesture_acks.clear();
+            app.release_agent_input();
+        }
+        assert!(!app.agents().unwrap().connect_agents() && !app.agents().unwrap().allowed(), "queued input let agents in");
         let _ = std::fs::remove_dir_all(dir);
     }
 
