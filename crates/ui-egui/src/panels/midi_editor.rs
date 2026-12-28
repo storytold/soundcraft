@@ -867,8 +867,9 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let start_tick = s.tempo.samples_to_ticks_f(clip.start, sr);
     let end_tick = s.tempo.samples_to_ticks_f(clip.end(), sr);
     let span_ticks = if end_tick > start_tick { end_tick - start_tick } else { 1.0 };
-    let len_ticks = span_ticks.floor() as i64;
+    // The clip's whole length as the engine counts it, from the rounded ends; `span_ticks` only maps x.
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
+    let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
     let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
