@@ -6868,9 +6868,12 @@ dependencies = [
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-engine",
+ "soundcraft-midi",
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "soundcraft-winmm-midi",
+ "thread-priority",
  "web-time",
 ]
 
@@ -6974,6 +6977,14 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "soundcraft-winmm-midi"
+version = "0.21.0"
+dependencies = [
+ "log",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

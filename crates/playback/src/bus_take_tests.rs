@@ -58,9 +58,11 @@ impl Pass {
     fn new(name: &str, s: &Session, bus: BusId, format: ChannelFormat) -> Pass {
         let shared = Shared::new();
         let (tx, rx) = channel();
-        let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
+        // The player sends this with each session. The tests that send another one go on without.
+        st.mix.replace_path_pdc(PreparedPathPdc::prepare(s, BLOCK));
         let input = InputRing::new(2, 48_000);
-        tx.send(Cmd::Input(Arc::clone(&input))).unwrap();
+        tx.send(Cmd::Input(Arc::clone(&input), false)).unwrap();
         let file = std::env::temp_dir().join(format!("soundcraft-bus-take-{name}-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let mut recorder = Recorder::of_bus(bus, format, 48_000);
@@ -258,6 +260,32 @@ fn takes_of_busses_that_are_not_equally_late_both_end_where_the_pass_does() {
         let take = pass.take();
         assert_eq!(take[0].len(), 4_000, "{what}");
         assert_bus(&s, bus, &take, 1_000, what);
+    }
+}
+
+/// Two returns, each with a delay, come one after the other before the bus. The take is what went into the first one.
+#[test]
+fn a_take_of_a_bus_behind_two_late_returns_is_in_time() {
+    let (source, first) = session();
+    let mut s = source.clone();
+    let [second, last] = ["Second", "Last"].map(|name| s.add_bus(name, ChannelFormat::Stereo));
+    for (input, output) in [(first, second), (second, last)] {
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let mixer = &mut s.track_mut(aux).unwrap().mixer;
+        (mixer.input, mixer.output, mixer.inserts[0]) = (Route::Bus(input), Route::Bus(output), delay());
+    }
+    let rec = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(rec).unwrap().mixer.input = Route::Bus(last);
+    for heard in [false, true] {
+        s.track_mut(rec).unwrap().mixer.input_monitor = heard;
+        let mut pass = Pass::new(&format!("two-returns-{heard}"), &s, last, ChannelFormat::Stereo);
+        pass.record(None);
+        pass.play(1_000, Some(5_000), None);
+        pass.callbacks(10);
+        assert!(!pass.playing());
+        let take = pass.take();
+        assert_eq!(take[0].len(), 4_000);
+        assert_bus(&source, first, &take, 1_000, &format!("its track hears it: {heard}"));
     }
 }
 

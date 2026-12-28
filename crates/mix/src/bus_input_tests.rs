@@ -106,6 +106,40 @@ fn a_bus_is_heard_after_the_returns_that_play_into_it() {
     assert_main_is(&setup_with_returns().s, &dry, "through two returns");
 }
 
+/// Every return on the way to the bus has a delay, and so has the track that hears it. The rest of the mix waits for each
+/// of them.
+#[test]
+fn the_mix_waits_for_each_late_return_before_the_bus_that_a_track_hears() {
+    let Setup { mut s, mix, rec, .. } = setup_with_returns();
+    for t in s.tracks.iter_mut().filter(|t| t.id == rec || t.kind == TrackKind::Aux) {
+        t.mixer.inserts[0] = delay();
+    }
+    let dry = setup();
+    let bus = render_bus(&s, mix, ALL, 512);
+    assert_eq!(bus, render_bus(&dry.s, dry.mix, ALL, 512), "the bus after two delays");
+    assert_main_is(&s, &bus, "after three delays");
+    let opposite = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Opposite"));
+    add_ramp(&mut s, opposite, -0.5);
+    let left = render_range(&s, ALL, 512).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(left < 1e-3, "{left} left of what cancels out");
+}
+
+/// A track that hears itself has no exact delay. The mix lines up as with auxes in a circle then, until the track plays its
+/// clips again.
+#[test]
+fn a_track_that_hears_itself_has_no_exact_delay() {
+    let Setup { mut s, mix, rec, .. } = setup();
+    s.track_mut(rec).unwrap().mixer.output = Route::Bus(mix);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut exact = Vec::new();
+    for (b, hears) in [false, true, false].into_iter().enumerate() {
+        s.track_mut(rec).unwrap().mixer.input_monitor = hears;
+        eng.render(&s, b as i64 * 512, 512, &mut [vec![0.0; 512], vec![0.0; 512]]);
+        exact.push(eng.path_pdc_active);
+    }
+    assert_eq!(exact, [true, false, true]);
+}
+
 /// The mixer worked out its order while the track played its clips.
 #[test]
 fn a_track_comes_after_the_returns_from_when_it_hears_the_bus() {
@@ -194,29 +228,33 @@ fn a_stopped_track_hears_what_is_played_into_its_bus_and_no_input_of_the_device(
     assert_eq!(heard(false), [0.0, 0.0]);
 }
 
-/// The bus is late by the delay on `Source`. The clip plays as late, so the change is at the edges of the punch.
+/// The bus is late by the delay on `Source`. The clip plays as late, so the change is at the edges of the punch, also when
+/// the track has a delay of its own.
 #[test]
 fn a_recording_track_hears_the_bus_in_the_punch_and_its_clip_around_it() {
-    let Setup { mut s, rec, source, .. } = setup();
-    s.track_mut(source).unwrap().mixer.inserts[0] = delay();
-    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
-    let mixer = &mut s.track_mut(rec).unwrap().mixer;
-    (mixer.record_arm, mixer.input_monitor) = (true, false);
-    add_ramp(&mut s, rec, 0.1);
-    let mut eng = MixEngine::new(48_000.0, 512);
-    let punch = Range::new(700, 1300);
-    (eng.recording, eng.punch) = (true, Some(punch));
-    let mut out = vec![vec![0.0; 512]; 2];
-    let mut left = Vec::new();
-    for b in 0..5 {
-        eng.render(&s, b * 512, 512, &mut out);
-        left.extend_from_slice(&out[0]);
-    }
-    assert_eq!(eng.latency, 240);
-    for (at, got) in left.iter().skip(eng.latency).enumerate() {
-        let level = if punch.contains(at as i64) { 0.5 } else { 0.1 };
-        let want = level * (0.5 + 0.5 * at as f32 / FRAMES as f32);
-        assert!((got - want).abs() < 1e-4, "sample {at}: {got}, want {want}");
+    for (own, latency) in [(None, 240), (delay(), 480)] {
+        let Setup { mut s, rec, source, .. } = setup();
+        s.track_mut(source).unwrap().mixer.inserts[0] = delay();
+        s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+        let mixer = &mut s.track_mut(rec).unwrap().mixer;
+        (mixer.record_arm, mixer.input_monitor) = (true, false);
+        mixer.inserts[0] = own;
+        add_ramp(&mut s, rec, 0.1);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let punch = Range::new(700, 1300);
+        (eng.recording, eng.punch) = (true, Some(punch));
+        let mut out = vec![vec![0.0; 512]; 2];
+        let mut left = Vec::new();
+        for b in 0..5 {
+            eng.render(&s, b * 512, 512, &mut out);
+            left.extend_from_slice(&out[0]);
+        }
+        assert_eq!(eng.latency, latency);
+        for (at, got) in left.iter().skip(eng.latency).enumerate() {
+            let level = if punch.contains(at as i64) { 0.5 } else { 0.1 };
+            let want = level * (0.5 + 0.5 * at as f32 / FRAMES as f32);
+            assert!((got - want).abs() < 1e-4, "sample {at}: {got}, want {want}");
+        }
     }
 }
 
@@ -328,4 +366,30 @@ fn monitoring_a_bus_preserves_the_next_returns_automation_clock() {
     ret.automation.push(lane);
     let mix = render_range(&s, ALL, 512);
     assert_eq!(mix[0].iter().position(|&sample| sample == 0.0), Some(2_000));
+}
+
+#[test]
+fn a_frozen_audio_track_rejoins_its_render_after_monitoring_a_bus() {
+    let Setup { mut s, rec, source, .. } = setup();
+    s.track_mut(source).unwrap().mixer.inserts[0] = delay();
+    add_ramp(&mut s, rec, -0.25);
+    let mut render = FreezeRender::new(&s, rec).unwrap();
+    let channels = render.step(|| true).unwrap().unwrap();
+    let id = SourceId(1000);
+    s.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels })));
+    set_frozen_source(&mut s, rec, Some(id));
+    set_frozen_late(&mut s, rec, render.late());
+    // Only the render can play the negative ramp now.
+    s.track_mut(rec).unwrap().playlist_mut().unwrap().clips.clear();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out[0][500] > 0.2, "the monitored bus plays live");
+    s.track_mut(rec).unwrap().mixer.input_monitor = false;
+    eng.render(&s, 512, 512, &mut out);
+    for (i, &got) in out[0].iter().enumerate() {
+        let at = 512 + i - eng.latency;
+        let want = -0.25 * (0.5 + 0.5 * at as f32 / FRAMES as f32);
+        assert!((got - want).abs() < 1e-4, "sample {at}: {got}, want {want}");
+    }
 }

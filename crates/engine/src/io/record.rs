@@ -77,6 +77,23 @@ pub(super) fn recorded_loop<'a>(s: &'a Session, t: &Track) -> Option<&'a Bus> {
     soundcraft_mix::feeds_itself(s, t).then(|| s.bus(*input)).flatten()
 }
 
+/// What each record-enabled audio track records: the bus that is its input, or the input channels its input route names,
+/// "In 3" → 2, wrapped to the device's `input_channels`; with no input,
+/// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence. A track that would record its own
+/// output is left out ([`refused_takes`]).
+pub fn take_inputs(s: &Session, input_channels: usize) -> impl Iterator<Item = (&Track, TakePlan)> {
+    audio_takes(s).filter(|t| recorded_loop(s, t).is_none()).map(move |t| {
+        let first = super::input_start(t);
+        let from = match &t.mixer.input {
+            Route::Bus(bus) if s.bus(*bus).is_some() => TakePlan::Bus(*bus, t.format),
+            // A bus that is gone is no input either.
+            Route::None | Route::Bus(_) => TakePlan::Input(vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]),
+            _ => TakePlan::Input((0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()),
+        };
+        (t, from)
+    })
+}
+
 /// Why record-enabled audio tracks can't be recorded, one line for each ([`plan_takes`](super::plan_takes) leaves them out).
 pub fn refused_takes(s: &Session) -> Vec<String> {
     let line = |t: &Track| {
@@ -405,6 +422,7 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
     // stream registers it under the lock the audio thread reads every stream through, and a
     // buffer it can't take that lock for plays silence. Once stopped, a long take streams.
     let stream = !e.transport.playing;
+    let recorded: Vec<PathBuf> = takes.iter().map(|(_, path)| path.clone()).collect();
     let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
     for (tid, path) in takes {
         match tracks.iter_mut().find(|(t, _)| *t == tid) {
@@ -414,7 +432,6 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
     }
     // What a drive that is away left at its path can hold files too: only another file of this
     // recording shows that the folder is the one a missing take was made in.
-    let recorded: Vec<PathBuf> = tracks.iter().flat_map(|(_, files)| files.clone()).collect();
     let was_deleted = |path: &Path, file: &Path| {
         let beside = |p: &PathBuf| p != path && p.parent() == path.parent() && super::file_found(take_file(p).0);
         deleted_from_connected_folder(path, file) && recorded.iter().any(beside)
@@ -517,8 +534,10 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
             unused.extend(skipped.into_iter().map(|path| (tid, path)));
         }
     }
+    soundcraft_mix::forget_recorded(&recorded);
     if !out.is_empty() {
         e.push_undo("Record", before);
+        e.note_recorded(&out);
     }
     Placed { clips: out, unused, kept_for_offset, unread, retry }
 }
@@ -889,6 +908,31 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A take file in a folder that can't be searched any more is still there: it is reported, not
+    /// passed over as missing. One that is gone already is passed over.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_file_that_cannot_be_reached_is_reported_not_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Takes");
+        std::fs::create_dir(&folder).unwrap();
+        let take = folder.join("Vox_01.wav");
+        std::fs::write(&take, b"RIFF").unwrap();
+        let e = Engine::default();
+        assert!(delete_takes(&e, &[folder.join("gone.wav")]).is_empty(), "a file that is gone is not a failure");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Root reaches it all the same: then there is nothing to test here.
+        let reachable = std::fs::metadata(&take).is_ok();
+        let left = if reachable { Vec::new() } else { delete_takes(&e, std::slice::from_ref(&take)) };
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if reachable {
+            return;
+        }
+        assert!(take.exists());
+        assert!(left.len() == 1 && left[0].contains("Vox_01.wav"), "{left:?}");
+    }
+
     fn armed(e: &mut Engine, name: &str, format: &str, input: &str) -> TrackId {
         let id = e.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].as_u64().unwrap();
         e.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
@@ -1082,6 +1126,55 @@ mod record_tests {
         let mix = TakePlan::Bus(bus(&e, "Mix"), ChannelFormat::Stereo);
         assert_eq!(planned(&e), [(vox, mix.clone()), (other, mix)]);
         assert_eq!(refused_takes(e.session()), [""; 0]);
+    }
+
+    /// The session file holds a take only once it is saved after the take was placed.
+    #[test]
+    fn a_recording_is_unsaved_until_the_session_is_saved_with_it() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-unsaved-take-{}", std::process::id()));
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let session = dir.join("Song.scraft").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        e.execute("session.save_as", &json!({"path": session})).unwrap();
+        e.execute("mix.mute", &json!({"tracks": [vox.0]})).unwrap();
+        assert!(!e.has_unsaved_recording(), "another change isn't a recording");
+
+        let take = dir.join("Audio Files/Vox_01.wav");
+        write_take(&take, 4_800);
+        add_recording(&mut e, 0, vec![(vox, take)], None);
+        assert!(e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(!e.has_unsaved_recording(), "undone, there is no take to lose");
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert!(e.has_unsaved_recording());
+        save_session(&mut e, &session).unwrap();
+        assert!(!e.has_unsaved_recording());
+        e.execute("mix.mute", &json!({"tracks": [vox.0]})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "a later change leaves the saved take alone");
+
+        // Saved without the take, which Undo then brings back.
+        let sources: Vec<u64> = e.session().sources.iter().map(|s| s.id.0).collect();
+        e.execute("clip.clear", &json!({"sources": sources, "with_clips": true})).unwrap();
+        save_session(&mut e, &session).unwrap();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.has_unsaved_recording(), "the file was saved without it");
+        save_session(&mut e, &session).unwrap();
+        assert!(!e.has_unsaved_recording());
+
+        // Undo takes back the ids too, and the next take gets them again.
+        while !e.session().sources.is_empty() {
+            assert!(e.undo());
+        }
+        let next = dir.join("Audio Files/Vox_02.wav");
+        write_take(&next, 4_800);
+        add_recording(&mut e, 0, vec![(vox, next)], None);
+        assert!(e.has_unsaved_recording(), "taken for the one saved before");
+        assert!(e.undo());
+        e.execute("file.import_audio", &json!({"path": dir.join("Audio Files/Vox_01.wav")})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "an import isn't a recording");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1982,6 +2075,33 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A take's overview summed up while it was recorded is used when it is placed, and let go of
+    /// when the file is too short to play from disk.
+    #[test]
+    fn a_placed_take_uses_the_overview_made_while_it_was_recorded() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-recorded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = ["Vox_01.wav", "Vox_01-2.wav"].map(|name| dir.join("Audio Files").join(name));
+        for (path, frames) in paths.iter().zip([20_000, 1_000]) {
+            write_take(path, frames);
+            let samples = craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels.remove(0);
+            soundcraft_mix::RecordedOverview::new(1).unwrap().push(&samples).unwrap().keep(path, 48_000);
+        }
+        let _threshold = super::super::session::StreamThreshold::set(1 << 12);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let placed = add_recording(&mut e, 1_000, paths.iter().map(|path| (vox, path.clone())).collect(), None);
+        assert_eq!(placed.len(), 2);
+        let used = |name: &str| {
+            let src = e.session().sources.iter().find(|src| src.name == name).unwrap();
+            soundcraft_mix::streamed(e.session().pool.get(src.id).unwrap()).map(|take| take.overview_loaded())
+        };
+        assert_eq!((used("Vox_01"), used("Vox_01-2")), (Some(true), None), "placing the long file read it again");
+        let short = soundcraft_mix::open_streamed(&paths[1], 48_000, 1).unwrap().unwrap();
+        assert!(!soundcraft_mix::streamed(&short).unwrap().overview_loaded(), "the short file's overview is still kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A long take moved by its placement offset (the device timing and the delay compensation)
     /// plays from its file where the offset puts it: captured early, it is cut at the record start
     /// (its file is read once laid out); captured late, it is placed whole, later.
@@ -2088,7 +2208,7 @@ mod record_tests {
         let heard = soundcraft_mix::render_range(e.session(), range, 1_024);
         assert_eq!(save_session(&mut e, &session).unwrap(), 0, "the take is saved where it was recorded");
         let copy = dir.join("Copy/Song.scraft").to_string_lossy().into_owned();
-        super::super::session::save_session_copy(&e, &copy).unwrap();
+        super::super::session::save_session_copy(&mut e, &copy).unwrap();
         for saved in [&session, &copy] {
             let mut back = Engine::default();
             assert_eq!(super::super::session::open_session(&mut back, saved).unwrap(), Vec::<String>::new());

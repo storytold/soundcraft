@@ -113,6 +113,20 @@ const HAN: &[(&str, u32)] = &[
     ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
+/// Thai fallback, appended after every family (after Hangul) so Thai session, track and clip names
+/// draw instead of boxes whatever the interface language.
+#[cfg(not(target_arch = "wasm32"))]
+const THAI: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/Supplemental/Thonburi.ttc", 0),
+    ("/System/Library/Fonts/Thonburi.ttc", 0),
+    ("C:\\Windows\\Fonts\\LeelawUI.ttf", 0),
+    ("C:\\Windows\\Fonts\\leelawad.ttf", 0),
+    ("C:\\Windows\\Fonts\\tahoma.ttf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf", 0),
+    ("/usr/share/fonts/noto/NotoSansThai-Regular.ttf", 0),
+    ("/usr/share/fonts/google-noto/NotoSansThai-Regular.ttf", 0),
+    ("/usr/share/fonts/truetype/tlwg/Loma.ttf", 0),
+];
 /// Key signs: the Control and Option signs a Mac writes its shortcuts with, which the faces above do not all have.
 #[cfg(target_os = "macos")]
 const SYMBOLS: &[(&str, u32)] = &[("/System/Library/Fonts/LucidaGrande.ttc", 0), ("/System/Library/Fonts/Apple Symbols.ttf", 0)];
@@ -125,7 +139,7 @@ const MAX_FONT_BYTES: u64 = 64 << 20;
 /// glyph set; regenerate it with `docs/i18n/tools/subset_web_font.py`. See `assets/fonts/OFL.txt`
 /// and `ATTRIBUTION.md`. Native builds never embed it: the include is compiled out of them
 /// (`test` keeps it available to the glyph-coverage tests).
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", feature = "bundled-han", test))]
 const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
 
 /// Asks fontconfig for the desktop's font matching `pattern`. Only TrueType/OpenType results are
@@ -221,7 +235,7 @@ fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: 
 }
 
 /// The web build has no operating-system fonts: the bundled subset is the CJK fallback.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "bundled-han"))]
 fn bundled_han() -> FontData {
     FontData::from_static(BUNDLED_HAN)
 }
@@ -259,8 +273,8 @@ fn cjk_order(language: &str) -> [&'static str; 3] {
 }
 
 /// The font set: egui's bundled defaults, the operating system's faces where present and when
-/// `system_fonts` is true, and (web only) the bundled Han face as the last fallback of every
-/// family. The interface language decides the order of the two CJK fallbacks.
+/// `system_fonts` is true, and (web, or native with the `bundled-han` feature and no system fonts) the bundled Han face as the last
+/// fallback of every family. The interface language decides the order of the two CJK fallbacks.
 pub fn definitions(system_fonts: bool) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -294,6 +308,18 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
             let (_, cands, pattern, lang) = candidates.swap_remove(pos);
             if let Some(font) = load(cands, pattern, lang, system_fonts) {
                 add_fallback(&mut fonts, name, font);
+            }
+        }
+        // After the CJK faces, so Thai only draws from it when no earlier face has the glyph.
+        if let Some(thai) = load(THAI, "sans-serif:lang=th", Some("th"), system_fonts) {
+            add_fallback(&mut fonts, "system-thai", thai);
+        }
+        // A build that asks for it (`bundled-han`) and runs without the system's fonts has no Han face at all: the bundled one is the
+        // last fallback, so a Chinese interface and Chinese session, track and clip names do not draw boxes.
+        #[cfg(feature = "bundled-han")]
+        {
+            if !system_fonts {
+                add_fallback(&mut fonts, "bundled-han", bundled_han());
             }
         }
     }
@@ -406,6 +432,21 @@ mod tests {
                 let font = egui::FontId::new(14.0, family.clone());
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "Check for Updates")), "{family:?} has no Latin face (system fonts {system_fonts})");
             }
+        }
+    }
+
+    /// With the `bundled-han` feature and no system fonts, Chinese draws in every family, not as boxes.
+    #[cfg(feature = "bundled-han")]
+    #[test]
+    fn bundled_han_covers_chinese_without_system_fonts() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("bold".into())] {
+            let font = egui::FontId::new(13.0, family.clone());
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "轨道中文")), "{family:?} draws boxes for Chinese");
         }
     }
 
@@ -594,6 +635,68 @@ mod tests {
         for family in families {
             let font = egui::FontId::new(13.0, family.clone());
             assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "ქართული სესია")), "{family:?} has no Georgian");
+        }
+    }
+
+    /// Every desktop platform has at least one Thai candidate, and each candidate is a font file
+    /// egui can read.
+    #[test]
+    fn thai_candidates_cover_every_desktop_platform() {
+        for prefix in ["/System/Library/Fonts/", "C:\\Windows\\Fonts\\", "/usr/share/fonts/"] {
+            assert!(THAI.iter().any(|(p, _)| p.starts_with(prefix)), "no Thai candidate under {prefix}");
+        }
+        for (path, _) in THAI {
+            let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+            assert!(["ttf", "ttc", "otf"].contains(&ext.as_str()), "{path} is not a TrueType/OpenType file");
+        }
+    }
+
+    /// `system-thai` is registered and is the last entry of every family, after `system-hangul`,
+    /// whatever fonts the machine has: bundled egui faces stand in for the system ones.
+    #[test]
+    fn thai_fallback_is_the_last_entry_of_every_family() {
+        let mut fonts = FontDefinitions::default();
+        let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        fonts.families.insert(FontFamily::Name("bold".into()), base);
+        let stand_in = fonts.font_data.values().next().map(|f| (**f).clone()).expect("egui bundles a face");
+        add_fallback(&mut fonts, "system-hangul", stand_in.clone());
+        add_fallback(&mut fonts, "system-thai", stand_in);
+        assert!(fonts.font_data.contains_key("system-thai"));
+        for (family, names) in &fonts.families {
+            assert_eq!(names.last().map(String::as_str), Some("system-thai"), "{family:?}: {names:?}");
+            let hangul = names.iter().position(|n| n == "system-hangul");
+            assert_eq!(hangul, Some(names.len() - 2), "{family:?}: {names:?}");
+        }
+    }
+
+    /// With system fonts off, no Thai face is loaded or referenced by any family.
+    #[test]
+    fn no_thai_fallback_without_system_fonts() {
+        let defs = definitions(false);
+        assert!(!defs.font_data.contains_key("system-thai"));
+        for (family, names) in &defs.families {
+            assert!(!names.iter().any(|n| n == "system-thai"), "{family:?}: {names:?}");
+        }
+    }
+
+    /// Thai names, including stacked vowel and tone marks, draw in every family, not as boxes
+    /// (#1458); skipped when the system has no Thai font, as font files are not committed.
+    #[test]
+    fn every_family_draws_thai_with_a_system_thai_font() {
+        if load(THAI, "sans-serif:lang=th", Some("th"), true).is_none() {
+            eprintln!("skipping: no Thai system font");
+            return;
+        }
+        let defs = definitions(true);
+        let families: Vec<FontFamily> = defs.families.keys().cloned().collect();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        for family in families {
+            let font = egui::FontId::new(13.0, family.clone());
+            let text = "สวัสดีเซสชัน บุญฤทธิ์ ปั้นจั่น น้ำ กี่ปี่ ผู้ใหญ่";
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, text)), "{family:?} has no Thai");
         }
     }
 }

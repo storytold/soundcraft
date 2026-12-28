@@ -168,12 +168,14 @@ fn a_bus_is_recorded_while_the_output_device_has_not_answered() {
     assert_eq!(t.recorded(), [print], "{said}");
 }
 
-/// As the app is with `--no-audio`: nothing plays into the bus.
+/// As the app is with `--no-audio`: nothing plays into the bus. No folder is made for the take.
 #[test]
 fn a_bus_is_not_recorded_without_an_audio_output() {
     let mut t = Setup::new("bus-take-no-output");
     let print = t.track("Print", "Mix", "none");
     t.arm(print);
     t.app.set_player(None);
+    t.app.autosave_dir = None;
     assert_eq!((t.record(), t.recorded()), ("Cannot record: no audio output device".to_string(), vec![]));
+    assert_eq!(t.app.fallback_take_dir, None);
 }
