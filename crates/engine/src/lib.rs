@@ -803,6 +803,9 @@ pub struct Engine {
     /// keeping an incomplete recording plan rules out retiring the history.
     pub(crate) protect_recovered_streams: bool,
     pub(crate) recovered: Option<autosave::Recovery>,
+    /// Directories created by a recovery save while its autosave couldn't record them.
+    /// A retry must still confirm their parents even if the directories now exist.
+    pub(crate) unconfirmed_dirs: BTreeSet<std::path::PathBuf>,
     /// What recording placed in the document since the session was opened, saved or not. Undo and
     /// Redo move it with the document.
     takes: Arc<Vec<RecordedTake>>,
@@ -1065,6 +1068,7 @@ impl Engine {
             saved: Arc::clone(&doc),
             protect_recovered_streams: false,
             recovered: None,
+            unconfirmed_dirs: BTreeSet::new(),
             takes: Arc::default(),
             saved_takes: Arc::default(),
             next_take: 0,

@@ -93,6 +93,23 @@ mod history {
                 if Leftover::version_files(&self.dir, false).is_none() {
                     return Ok(false);
                 }
+                // A scanner can deny reads or deletion of any one file. Check
+                // the whole version before unlinking its document, so skipping
+                // a busy version does not turn it into an unusable fragment.
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt as _;
+                    const READ_AND_DELETE: u32 = 0x8000_0000 | 0x0001_0000;
+                    for entry in fs::read_dir(&self.dir).map_err(error)? {
+                        let path = entry.map_err(error)?.path();
+                        fs::File::options()
+                            .read(true)
+                            .access_mode(READ_AND_DELETE)
+                            .custom_flags(winsafe::co::FILE_FLAG::OPEN_REPARSE_POINT.raw())
+                            .open(&path)
+                            .map_err(|e| io_error(&path, e))?;
+                    }
+                }
                 let Some(current) = checked(&self.dir).filter(|c| c.digest == self.digest) else { return Ok(false) };
                 let finder = self.dir.join(".DS_Store").try_exists().map_err(error)?;
                 let files = [ORIGIN, ORIGIN_LEN, DIGEST, LINKS]
@@ -113,6 +130,45 @@ mod history {
             }
             fs::remove_dir(&self.dir).map_err(|e| io_error(&self.dir, e))?;
             Ok(true)
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_rotation_retries_only_the_original_remaining_files() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        for changed in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut writer = super::Autosave::create(root.path(), "Song").unwrap();
+            for n in 1..=KEEP {
+                let session = super::Session { name: format!("Edit {n}"), ..super::Session::default() };
+                writer.write(&session, None, None).unwrap();
+            }
+            // Model a lock arriving after the preflight and the first unlink.
+            let first = writer.history.live.front_mut().unwrap();
+            let origin = first.dir.join(ORIGIN);
+            first.remaining =
+                Some([ORIGIN, ORIGIN_LEN, DIGEST, LINKS].into_iter().map(|name| PendingFile::capture(&first.dir, name).unwrap()).collect());
+            fs::remove_file(first.dir.join(SESSION)).unwrap();
+            let held = fs::File::options().read(true).share_mode(1 | 2).open(&origin).unwrap();
+            for n in 11..=16 {
+                let session = super::Session { name: format!("Edit {n}"), ..super::Session::default() };
+                writer.write(&session, None, None).unwrap();
+                let newest = Leftover::newest(writer.dir.clone()).unwrap();
+                assert_eq!(newest.name, session.name);
+                assert_eq!(newest.earlier().len(), KEEP - 1);
+            }
+            drop(held);
+            if changed {
+                fs::write(&origin, "other project").unwrap();
+            }
+            let dir = writer.dir.clone();
+            writer.discard();
+            if changed {
+                assert_eq!(fs::read_to_string(origin).unwrap(), "other project");
+            } else {
+                assert!(!dir.exists());
+            }
         }
     }
 
@@ -213,10 +269,11 @@ mod history {
             if self.last_submission.as_ref() == Some(&submission) {
                 return Ok(());
             }
-            // If the mirror fell behind, carry its identity in the next
-            // checksummed checkpoint before rotation can retire its source.
+            // Even the immediately preceding version can be retired if all
+            // older candidates are locked. Preserve the mirror's identity
+            // before rotation, including a crash before the next flat update.
             let sum = if let Some((version, hash)) = &self.last_mirror
-                && self.live.back().is_some_and(|latest| latest.digest != *version)
+                && (self.live.len() >= KEEP || self.live.back().is_some_and(|latest| latest.digest != *version))
             {
                 let mut anchor = anchor.clone();
                 anchor.previous_mirror = Some(hash.to_hex().to_string());
@@ -359,21 +416,55 @@ mod history {
         // leave its owner in the queue until directory changes are durable.
         pub(super) fn finish(&mut self, dir: &Path) -> Result<()> {
             sync(dir)?;
+            let mut held = BTreeSet::new();
+            let mut interrupted = false;
             while self.live.len() > KEEP {
-                // Complete an interrupted removal before choosing another one.
-                let index = self
-                    .live
-                    .iter()
-                    .position(|v| v.remaining.is_some())
-                    .unwrap_or_else(|| retirement(&self.live.iter().map(|v| v.elapsed).collect::<Vec<_>>()));
+                // Only try each older version once per pass. The newly
+                // published checkpoint is never a candidate for retirement.
+                let available: Vec<_> = self.live.iter().enumerate().filter(|(_, v)| !held.contains(&v.dir)).collect();
+                let Some((_, older)) = available.split_last() else { break };
+                let slot = older.iter().position(|(_, v)| v.remaining.is_some()).unwrap_or_else(|| {
+                    let times = available.iter().map(|(_, v)| v.elapsed).collect::<Vec<_>>();
+                    retirement(&times).min(older.len().saturating_sub(1))
+                });
+                let Some(&(index, _)) = older.get(slot) else { break };
+                let last = older.len() == 1;
+                let count = self.live.len();
                 let Some(old) = self.live.get_mut(index) else { break };
-                let retired = old.retire()?;
+                let retired = match old.retire() {
+                    Ok(retired) => retired,
+                    Err(err) => {
+                        log::warn!("Could not retire an old autosave: {err}");
+                        // A race after the document was removed can leave
+                        // metadata only. Keep at most one such remnant in
+                        // addition to ten usable versions. Never cascade
+                        // partial deletions through the rest of the history.
+                        if old.remaining.is_some() {
+                            if interrupted {
+                                return Err(err);
+                            }
+                            interrupted = true;
+                            sync(dir)?;
+                            if count <= KEEP + 1 {
+                                break;
+                            }
+                        }
+                        if last {
+                            return Err(err);
+                        }
+                        held.insert(old.dir.clone());
+                        continue;
+                    }
+                };
                 sync(dir)?;
                 let Some(old) = self.live.remove(index) else { break };
                 if retired {
                     self.release(dir, old.media);
                 } else {
                     self.protected.extend(old.media);
+                }
+                if interrupted && self.live.len() <= KEEP + 1 {
+                    break;
                 }
             }
             Ok(())
@@ -1930,6 +2021,11 @@ impl Autosave {
 
     fn discard_owned(&mut self) -> bool {
         if !self.ensure_locked().unwrap_or(false) {
+            return false;
+        }
+        // A lock may have been released since the last background write.
+        // Finish only removals for which this writer still owns the files.
+        if self.history.resume_rotation(&self.dir).is_err() {
             return false;
         }
         let Some(lock) = &self.lock else { return false };
@@ -6156,7 +6252,83 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn interrupted_rotation_retries_only_the_original_remaining_files() {
+    fn a_busy_old_checkpoint_does_not_block_new_edits_or_lose_the_latest_take() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        for file in [SESSION, ORIGIN] {
+            let root = tempfile::tempdir().unwrap();
+            let mut writer = Autosave::create(root.path(), "Song").unwrap();
+            let mut e = Engine::default();
+            writer.write(e.session(), None, None).unwrap();
+            let first = writer.dir.join("version-0000000000000001");
+            let held = std::fs::File::options().read(true).share_mode(1 | 2).open(first.join(file)).unwrap();
+            for n in 2..=16 {
+                if n == 16 {
+                    record(&mut e, 0.5);
+                }
+                e.session_mut().name = format!("Edit {n}");
+                writer.write(e.session(), None, None).unwrap();
+            }
+            assert!(first.join(SESSION).is_file());
+            let newest = Leftover::newest(writer.dir.clone()).unwrap();
+            assert_eq!(newest.earlier().len(), 9);
+            assert_eq!(newest.name, "Edit 16");
+            if file == SESSION {
+                drop(writer);
+                drop(held);
+                let mut back = Engine::default();
+                recover(&mut back, &leftovers(root.path())[0]).unwrap();
+                assert_eq!(back.session().name, "Edit 16");
+                assert_eq!(levels(&back), [0.5]);
+            } else {
+                drop(held);
+                e.session_mut().name = "Last".into();
+                writer.write(e.session(), None, None).unwrap();
+                assert!(!first.exists());
+                writer.discard();
+                assert!(leftovers(root.path()).is_empty());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_blocked_mirror_survives_when_its_source_is_the_only_unlocked_predecessor() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut e = Engine::default();
+        let mut held = Vec::new();
+        for n in 1..=9 {
+            e.session_mut().name = format!("Edit {n}");
+            writer.write(e.session(), None, None).unwrap();
+            let path = writer.dir.join(format!("version-{n:016}")).join(SESSION);
+            held.push(std::fs::File::options().read(true).share_mode(1 | 2).open(path).unwrap());
+        }
+        record(&mut e, 0.25);
+        writer.write(e.session(), None, None).unwrap();
+        let dir = writer.dir.clone();
+        let blocker = dir.join(SESSION).with_extension("tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(e.undo());
+        e.session_mut().name = "Newest".into();
+        assert!(writer.write(e.session(), None, None).is_err());
+        assert!(!dir.join("version-0000000000000010").exists());
+        drop(held);
+        drop(writer);
+        std::fs::remove_dir(blocker).unwrap();
+        let mut flat = Engine::default();
+        open_session(&mut flat, dir.join(SESSION)).unwrap();
+        assert_eq!(levels(&flat), [0.25]);
+        drop(flat);
+        let left = leftovers(root.path()).remove(0);
+        assert_eq!(left.name, "Newest");
+        discard(&left).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_predecessors_locked_bound_rotation_and_protect_replaced_metadata() {
         use std::os::windows::fs::OpenOptionsExt as _;
         for changed in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -6166,16 +6338,20 @@ mod tests {
             writer.write(e.session(), None, None).unwrap();
             let first = writer.dir.join("version-0000000000000001");
             let origin = first.join(ORIGIN);
-            // Share reads and writes but refuse the second unlink.
+            // Block deletion of only the metadata in the oldest version.
             let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&origin).unwrap();
             assert!(e.undo());
+            let mut others = Vec::new();
             for n in 0..9 {
                 e.session_mut().name = format!("New edit {n}");
                 writer.write(e.session(), None, None).unwrap();
+                let document = writer.dir.join(format!("version-{:016}", n + 2)).join(SESSION);
+                others.push(std::fs::File::options().read(true).share_mode(1 | 2).open(document).unwrap());
             }
             e.session_mut().name = "Rotate".into();
             assert!(writer.write(e.session(), None, None).is_err());
-            assert!(!first.join(SESSION).exists() && origin.exists());
+            assert!(first.join(SESSION).exists() && origin.exists());
+            assert_eq!(Leftover::newest(writer.dir.clone()).unwrap().name, "Rotate");
             for n in 0..3 {
                 record(&mut e, 0.5);
                 e.session_mut().name = format!("Blocked edit {n}");
@@ -6184,6 +6360,7 @@ mod tests {
                 assert_eq!(std::fs::read_dir(writer.dir.join("Audio Files")).unwrap().count(), 1);
             }
             drop(held);
+            drop(others);
             if changed {
                 std::fs::write(&origin, "other project").unwrap();
             }

@@ -51,15 +51,19 @@ project, recordings and externally linked media on another device.
 
 ## What survives an interrupted write
 
-A crash while rotating backups can leave an eleventh version. Recovery
-includes it if it is complete. If an old version is locked, the next autosave
-retries the cleanup before writing further versions or audio. A version already being removed is never
-offered. Discard still refuses to delete unrecognized files.
+If another program locks an old version, SoundCraft tries a different
+older version so it can keep saving new edits. If every older version is
+locked, or a crash interrupts rotation, there can be an eleventh version.
+Recovery offers it if it is complete. SoundCraft retries cleanup before
+writing more versions or audio. Recovery skips partly removed versions,
+and Discard refuses to delete unrecognized files.
 
 When Save As needs to create folders for a recovered project, SoundCraft
 records which parent directories still need confirmation. If the save is
 interrupted, reopening the same checkpoint and saving again checks them
-even if the folders now exist. A failed or incomplete save leaves the
+even if the folders now exist. If the recovery folder is unavailable,
+you can still save to a working drive. SoundCraft confirms the new folders
+during that save and keeps any remaining recovery copy. A failed or incomplete save leaves the
 checkpoint available. If a streamed copy cannot be opened or is shorter
 than the recovered audio, SoundCraft keeps playing the original stream.
 

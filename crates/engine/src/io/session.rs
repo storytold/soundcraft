@@ -28,17 +28,35 @@ pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, 
 
 fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirectory) -> Result<(usize, Vec<String>)> {
     let file = super::session_file(path);
-    let pending = if let Some(recovered) = &e.recovered {
+    let scoped = crate::file_access::current().is_some();
+    let mut warning = None;
+    let mut pending = Vec::new();
+    if let Some(recovered) = &e.recovered {
         crate::file_access::check_write(&file).map_err(EngineError::Io)?;
         let (base, missing) = super::project_base(&file)?;
-        recovered.pending_parents(&base, &missing)?
-    } else {
-        Vec::new()
-    };
+        let dest = base.join(&missing);
+        match recovered.pending_parents(&base, &missing) {
+            Ok(parents) => pending = parents,
+            // A full or missing autosave disk mustn't prevent saving elsewhere.
+            // Only an unrestricted save can confirm the new folders itself.
+            Err(err) if !scoped => {
+                log::warn!("saving recovered work without a note in its autosave: {err}");
+                warning = Some(format!("Could not update the recovery folder. Save again when it is available. {err}"));
+                e.unconfirmed_dirs.extend(dest.ancestors().take_while(|dir| *dir != base).map(Path::to_owned));
+            }
+            Err(err) => return Err(err),
+        }
+        if !scoped && !e.unconfirmed_dirs.is_empty() {
+            // Retry only ancestors of this destination, deepest first. A failed
+            // attempt elsewhere mustn't require access to that other location.
+            pending.extend(dest.ancestors().filter(|dir| e.unconfirmed_dirs.contains(*dir)).filter_map(Path::parent).map(Path::to_owned));
+            pending.sort_unstable_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+            pending.dedup();
+        }
+    }
     // Every save must protect recovered streams, even when the caller
     // lacks permission to confirm publication and retire the checkpoint.
     let protect_streams = e.protect_recovered_streams || e.recovered.is_some();
-    let scoped = crate::file_access::current().is_some();
     let may_retire = e.recovered.is_some() && !scoped;
     separate_clashing_files(e, &file);
     let gone = gone_files(e, &file);
@@ -51,6 +69,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
     let (mut fresh, written, p) = saved.inspect_err(|_| retry(e))?;
     if may_retire {
         pending.iter().map(PathBuf::as_path).try_for_each(sync).inspect_err(|_| retry(e))?;
+        e.unconfirmed_dirs.retain(|dir| !pending.iter().any(|parent| dir.parent() == Some(parent.as_path())));
     }
     write_again_after_undo(e, &fresh, &p, &gone);
     // A source saved as a link to its unreadable original stays an import here, so the next save
@@ -97,6 +116,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
         // Saving a recovered document as a copy also completes recovery. A
         // partial save, a background copy or a scoped agent must not retire it.
         if may_retire
+            && warning.is_none()
             && let Some(recovered) = e.recovered.as_ref()
             && recovered.saved(&p, e.session())
         {
@@ -114,7 +134,7 @@ fn save_with_confirmation(e: &mut Engine, path: &str, sync: super::ConfirmDirect
         e.saved = Arc::new(saved);
         e.file_replaced = false;
     }
-    let why: Vec<String> = left_out.why.into_iter().chain(stuck).collect();
+    let why: Vec<String> = left_out.why.into_iter().chain(stuck).chain(warning).collect();
     why.iter().for_each(|w| e.message(w.clone()));
     Ok((written, why))
 }
@@ -1149,6 +1169,42 @@ mod save_tests {
         assert!(save_with_confirmation(&mut back, name, fail).unwrap_err().to_string().contains("parent sync failed"));
         save_session(&mut back, name).unwrap();
         assert!(leftovers(&root).is_empty());
+        assert_eq!(levels_at(name), [0.5]);
+    }
+
+    #[test]
+    fn a_retry_after_an_unrecorded_save_still_confirms_each_new_directory() {
+        use crate::autosave::{Autosaver, claim, leftovers, recover};
+        let scratch = Scratch::new("recover-directory-unrecorded");
+        let root = scratch.0.join("Autosave");
+        let writer = Autosaver::new(root.clone());
+        writer.write(with_take(0.5).session_arc(), None, None);
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let mut e = Engine::default();
+        recover(&mut e, &left).unwrap();
+        let parent = scratch.0.join("Existing");
+        std::fs::create_dir(&parent).unwrap();
+        let project = parent.join("Created/Nested/Song.scraft");
+        let name = project.to_str().unwrap();
+        // A held checkpoint cannot record either new directory. Fail the
+        // first sync, then allow recording again with both folders present.
+        let held = claim(&left).unwrap();
+        let fail = |dir: &Path| {
+            if dir.ends_with("Created") { Err(EngineError::Io("inner sync failed".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("inner sync failed"));
+        assert!(project.is_file() && e.is_dirty() && e.recovered.is_some());
+        drop(held);
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("inner sync failed"));
+        let fail = |dir: &Path| {
+            if dir.ends_with("Existing") { Err(EngineError::Io("outer sync failed".into())) } else { Ok(()) }
+        };
+        assert!(save_with_confirmation(&mut e, name, fail).unwrap_err().to_string().contains("outer sync failed"));
+        assert!(e.is_dirty() && !leftovers(&root).is_empty());
+        save_session(&mut e, name).unwrap();
+        assert!(leftovers(&root).is_empty() && e.recovered.is_none() && e.unconfirmed_dirs.is_empty());
         assert_eq!(levels_at(name), [0.5]);
     }
 
