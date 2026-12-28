@@ -1242,6 +1242,18 @@ fn swung_notes_stay_swung_through_the_other_note_commands() {
     }
 }
 
+/// Humanized lengths leave the notes swung ones.
+#[test]
+fn swung_notes_stay_swung_after_humanizing_their_lengths() {
+    let (mut e, clip) = swung_two();
+    e.execute("event.humanize", &json!({"clips": [clip], "duration": 50, "seed": 1})).unwrap();
+    // The second note ends with the clip and got no longer, so only the first has a new length.
+    let (_, start, length) = note_list(&mut e, clip)[0];
+    assert!(start == SIXTEENTH + 80 && length != SIXTEENTH - 80, "{start} {length}");
+    swing(&mut e, clip, 0);
+    assert_eq!(note_list(&mut e, clip), [(36, SIXTEENTH, length), (36, 3 * SIXTEENTH, SIXTEENTH)]);
+}
+
 /// Aftertouch follows its note through steps with the arrow keys, also after one that changed the order of the events.
 #[test]
 fn swung_aftertouch_goes_back_after_steps_of_a_move() {

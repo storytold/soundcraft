@@ -1191,7 +1191,7 @@ automation	trim	微调
 	A bounce is already running	已有导出任务正在进行
 	BED	声床
 	Bounce cancelled	导出已取消
-	Bounced {name} (peak {peak} dBFS, {lufs} LUFS)	已导出 {name}（峰值 {peak} dBFS，{lufs} LUFS）
+	Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)	已导出 {}（峰值 {:.1} dBFS，{:.1} LUFS，真峰值 {:.1} dBTP）
 	Bouncing {name}	正在导出 {name}
 	Commands Keyboard Focus (single-key editing)	命令键盘焦点（单键编辑）
 	Fill window with session (Alt+A)	让会话填满窗口 (Alt+A)
@@ -1251,6 +1251,7 @@ automation	trim	微调
 	Check the audio device, then use Reconnect audio device in Setup › Playback Engine.	请检查音频设备，然后在 Setup › Playback Engine 中使用 Reconnect audio device。
 	Could not save the preset	无法保存预设
 	Create up to 128 tracks at a time.	一次最多可创建 128 条轨道。
+	Czech	捷克语
 	Drop an audio file here	将音频文件拖放到此处
 	End tempo (BPM)	结束速度（BPM）
 	English	英语
@@ -1450,6 +1451,20 @@ automation	trim	微调
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	Add random variation to velocity, timing and duration	为力度、时间和时长添加随机变化
+	Timing	时间
+	 ticks	 Tick
+	960 ticks = one quarter note	960 Tick = 一个四分音符
+	Humanize	人性化
+	Humanize…	人性化…
+	Humanize all notes in the clip	人性化片段中的所有音符
+	Humanize 1 selected note	人性化所选的 1 个音符
+	Humanize {n} selected notes	人性化所选的 {n} 个音符
+	Humanized 1 note.	已人性化 1 个音符。
+	Humanized {n} notes.	已人性化 {n} 个音符。
+	New Variation	新的变化
+	Try another random pattern with the same amounts	以相同幅度尝试另一种随机模式
+	Set velocity, timing or duration above 0.	请将力度、时间或时长设为大于 0。
 	AAF with embedded audio	带内嵌音频的 AAF
 	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
 	Copy full sources when saving	保存时复制完整源文件

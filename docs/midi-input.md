@@ -38,6 +38,11 @@ session file.
 A MIDI or instrument track listens to **all devices on all channels** until told otherwise; its
 input selector reads *All MIDI*.
 
+One kind of port is left out of "all": the one a keyboard has for controlling a DAW, known by the
+word *Mackie*, *HUI* or *MCU* in its name (`Oxygen Pro Mini Mackie/HUI`). Its faders, knobs and
+buttons are sent as notes and controllers with another meaning, which would sound on the instrument
+and end up in the recording. Choose the port on a track to hear or record it there.
+
 Click the track's input selector (in the Mix window, or the I/O column of the Edit window) to
 choose one device, one channel (1–16), or both. A device the track listens to stays in the list
 while it is unplugged, marked *not connected*.
@@ -47,8 +52,8 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 
 | Input | The track listens to |
 |---|---|
-| `none` or `MIDI:*:*` | every device, every channel |
-| `MIDI:10:*` | channel 10 of every device |
+| `none` or `MIDI:*:*` | every device but control ports, every channel |
+| `MIDI:10:*` | channel 10 of every device but control ports |
 | `MIDI:*:Launchkey MK3 MIDI 1` | every channel of that device |
 | `MIDI:1:Launchkey MK3 MIDI 1` | channel 1 of that device |
 
@@ -56,10 +61,10 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 {"command": "track.input", "params": {"tracks": [3], "input": "MIDI:10:Drum Pad"}}
 ```
 
-The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
-hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
-track's input monitor on.
+The device name is the one shown in Setup › Playback Engine. The channel must be 1-16 or `*`;
+a malformed MIDI input is refused and leaves the track unchanged. An audio input or a bus is
+refused on these tracks, and they keep the input they had. To hear a hardware synth, put the audio
+input it is plugged into on an audio track and switch that track's input monitor on.
 
 ## 3. Play
 
