@@ -64,6 +64,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
+    ("window.tuner", "Tuner", "Window > Tuner", None),
     ("window.task_manager", "Task Manager", "Window > Task Manager", Some("Alt+'")),
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
     ("window.event_list", "MIDI Event List", "Window > MIDI Event List", Some("Alt+=")),
@@ -104,11 +105,14 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
+    ("ui.tuner", "Tuner Input, Reference and Reading", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
+    ("view.clip_list_files", "Show Files in Clip List", "", None),
+    ("view.clip_list_clips", "Show Clips in Clip List", "", None),
     ("view.mix_find", "Find Mix Strips", "", None),
     ("view.mix_spill", "Spill in Mix", "", None),
     (CLIP_GAIN_DIALOG_COMMAND, CLIP_GAIN_DIALOG_LABEL, CLIP_GAIN_DIALOG_PATH, None),
@@ -123,11 +127,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.reset", "Reset Custom Colors", "", None),
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
+    ("ui.theme.look", "Choose Look", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
     ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.loop_record_new_playlists", "Create New Playlists when Loop Recording", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -311,6 +317,7 @@ pub fn tree() -> Vec<MenuNode> {
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
+    insert_path(&mut roots, "Window > Tuner");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
@@ -1039,6 +1046,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
     }
+    if id == "ui.tuner" {
+        return Some(crate::panels::tuner::command(app, p));
+    }
     if id == "ui.audio_load" {
         return Some(crate::windows::audio_load_command(app, p));
     }
@@ -1061,7 +1071,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Ok(json!({"language": app.ui.language.id()})));
             };
             let Some(language) = crate::localization::Language::parse(tag) else {
-                return Some(Err(format!("unknown language `{tag}` (en, pt-BR or fi)")));
+                let known = crate::localization::Language::ALL.map(crate::localization::Language::id).join(", ");
+                return Some(Err(format!("unknown language `{tag}` ({known})")));
             };
             app.ui.language = language;
             json!({"language": language.id()})
@@ -1122,6 +1133,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             shown
         }
         "window.clip_list" | "window.clip_list_view" => toggle(&mut app.ui.show_clip_list),
+        "view.clip_list_files" | "view.clip_list_clips" => match crate::panels::switch_clip_list_kind(app, id, p) {
+            Ok(shown) => shown,
+            Err(error) => return Some(Err(error)),
+        },
         "window.track_list" => toggle(&mut app.ui.show_tracks_list),
         "window.narrow_mix" => toggle(&mut app.ui.narrow_mix),
         "file.import_audio.cancel" => {
@@ -1183,6 +1198,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             r
         }
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),
+        "window.tuner" => toggle(&mut app.ui.show_tuner),
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
         "window.metadata" => toggle(&mut app.ui.show_metadata),
@@ -1253,6 +1269,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_plugin_slot = false;
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
+            app.ui.show_tuner = false;
             app.ui.show_preferences = false;
             crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
@@ -1366,6 +1383,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.sends_default = level;
             json!({"level": level.id()})
         }
+        "ui.loop_record_new_playlists" => {
+            // No `value` reads the setting back; a `value` that is not a boolean is an error.
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => app.ui.loop_record_new_playlists = *value,
+                Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
+            }
+            json!({"value": app.ui.loop_record_new_playlists})
+        }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
                 if let (Some(obj), Some(patch)) = (cur.as_object_mut(), p.as_object()) {
@@ -1387,20 +1413,28 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                                 Err(error) => return Some(Err(error.to_string())),
                             }
                             app.media.forget();
+                            app.audio_health_report = None;
                             // Also a drive it learned: saved now, as `media.configure` does.
                             app.recent_changed = true;
                         }
+                        crate::look::check_state(app, &mut ns, p.get("look_id").is_some());
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         // The palette's Hold and what it colours aren't saved with the settings, so the round trip
                         // drops them; keep them across the patch.
+                        // So is whether the tuner is open.
+                        let tuner = app.ui.show_tuner;
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
+                        // Not a setting, so not in `cur`: the command whose error the status line shows.
+                        let status_error = app.ui.status_error.take();
                         crate::panels::keyboard_shortcuts::put_state(app, ns, p.get("shortcuts").is_some());
+                        app.ui.status_error = status_error;
                         #[cfg(any(unix, windows))]
                         {
                             app.ui.media_catalog = app.engine.media_catalog.clone();
                         }
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
+                        app.ui.show_tuner = tuner;
                         crate::panels::workspace::after_command(app);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);

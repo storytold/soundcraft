@@ -265,7 +265,8 @@ mod tests {
         let mut ids = Vec::new();
         for name in saved_inputs {
             let track = new_track(&mut e, "stereo");
-            e.execute("track.input", &json!({"tracks": [track.0], "input": name, "create_bus": false})).unwrap();
+            // As an older session holds them: `track.input` refuses these spellings.
+            e.session_mut().track_mut(track).unwrap().mixer.input = Route::Hardware(name.into());
             ids.push(track);
         }
         let no_input = new_track(&mut e, "stereo");
@@ -359,5 +360,30 @@ mod tests {
         let mut reopened = Engine::default();
         reopened.replace_session(Session::from_json(&text).unwrap());
         assert_eq!(input(&reopened, vox), Route::None);
+    }
+
+    /// The picker's eight rows are a display limit, not a device limit: a track can record any
+    /// input the open interface has.
+    #[test]
+    fn an_input_above_eight_can_be_chosen_and_records() {
+        let mut e = Engine::default();
+        let vox = new_track(&mut e, "mono");
+        e.execute("track.input", &json!({"tracks": [vox.0], "input": "In 9"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [vox.0], "value": true})).unwrap();
+        // An interface with 18 inputs.
+        let plan = crate::io::plan_takes(&e, &std::env::temp_dir(), 18).unwrap();
+        assert_eq!(plan[0].1, vec![8]);
+    }
+
+    /// A 7.1.4 track's assigned `In 1-12` is itself above the picker rows; once changed it can be
+    /// set back to the route the app gave it.
+    #[test]
+    fn a_tracks_own_first_input_can_be_chosen_again() {
+        let mut e = Engine::default();
+        let bed = new_track(&mut e, "7.1.4");
+        let Route::Hardware(own) = input(&e, bed) else { panic!("no hardware input") };
+        e.execute("track.input", &json!({"tracks": [bed.0], "input": "none"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [bed.0], "input": own})).unwrap();
+        assert_eq!(input(&e, bed), Route::Hardware("In 1-12".into()));
     }
 }

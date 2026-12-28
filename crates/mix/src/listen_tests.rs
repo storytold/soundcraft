@@ -566,11 +566,13 @@ fn with_delay_compensation_off_a_bypassed_master_insert_holds_nothing_back() {
 #[test]
 fn an_output_path_fits_up_to_the_width_and_device_limits() {
     let path = |first: u16, format: ChannelFormat| OutputPath { name: "P".into(), first_channel: first, format };
-    // 16 channels wide fits a 16-channel device, not a 15-channel one; a wider format never fits.
+    // 16 channels wide fits a 16-channel device, not a 15-channel one; the widest format, 64 channels of
+    // 7th-order Ambisonics, fits 64.
     assert!(output_path_fits(&path(0, ChannelFormat::Atmos916), 16));
     assert!(!output_path_fits(&path(0, ChannelFormat::Atmos916), 15));
-    assert!(ChannelFormat::Ambisonics(4).channels() > MAX_CHANNELS);
-    assert!(!output_path_fits(&path(0, ChannelFormat::Ambisonics(4)), MAX_HARDWARE_CHANNELS));
+    assert_eq!(ChannelFormat::Ambisonics(7).channels(), MAX_CHANNELS);
+    assert!(output_path_fits(&path(0, ChannelFormat::Ambisonics(7)), MAX_CHANNELS));
+    assert!(!output_path_fits(&path(0, ChannelFormat::Ambisonics(7)), MAX_CHANNELS - 1));
     // Ending on device channel 1024 fits; one past does not, however many the device has.
     let last = (MAX_HARDWARE_CHANNELS - 2) as u16;
     assert!(output_path_fits(&path(last, ChannelFormat::Stereo), MAX_HARDWARE_CHANNELS));
@@ -1618,6 +1620,80 @@ fn the_replacement_crossfade_keeps_the_level() {
                 let low = m[0].iter().fold(f32::MAX, |l, x| l.min(*x));
                 assert!(low > 0.499, "legacy {legacy}, into {mode}: the soloed track fell to {low}");
             }
+        }
+    }
+}
+
+/// With outputs of an added device after the main device's, the main mix stays on the main device
+/// (folded to it): a separate AFL/PFL path on the added device shares none of its channels, so the main
+/// mix plays on while a solo is heard there.
+#[test]
+fn a_path_on_an_added_device_leaves_the_main_mix_on_the_main_device() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        s.outputs[0].format = ChannelFormat::Surround51;
+        let a = dc_track(&mut s, 0.5, 0.0);
+        dc_track(&mut s, 0.25, 0.0);
+        s.track_mut(a).unwrap().mixer.solo = true;
+        let mut eng = device(6);
+        eng.set_main_device_outputs(2);
+        let (plain, _) = {
+            let mut quiet = s.clone();
+            quiet.track_mut(a).unwrap().mixer.solo = false;
+            render(&mut device_with(6, 2), &quiet, 0, 4)
+        };
+        let (main, physical) = render(&mut eng, &s, 0, 4);
+        assert!(close(settled(&main[0]), settled(&plain[0])), "{mode}: the main mix plays on: {} against {}", settled(&main[0]), settled(&plain[0]));
+        assert!(settled(&physical[2]) > 0.1, "{mode}: the solo is heard on the added device's path");
+    }
+}
+
+fn device_with(channels: usize, main_device: usize) -> MixEngine {
+    let mut eng = device(channels);
+    eng.set_main_device_outputs(main_device);
+    eng
+}
+
+/// A basic folder has nothing to solo: soloing one solos nothing in SIP, and in AFL/PFL nothing is
+/// listened, the tracks in it included.
+#[test]
+fn a_soloed_basic_folder_listens_to_nothing() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        let folder = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, None);
+        let a = dc_track(&mut s, 0.5, 0.0);
+        let t = s.track_mut(a).unwrap();
+        t.folder = Some(folder);
+        s.track_mut(folder).unwrap().mixer.solo = true;
+        assert!(!solo_mutes(&s, s.track(a).unwrap()), "{mode}: as in SIP, the folder solos nothing");
+        assert!(!listen::listened(&s, s.track(a).unwrap()) && !listen::listened(&s, s.track(folder).unwrap()), "{mode}: nothing listened");
+        let (_, physical) = render(&mut device(4), &s, 0, 4);
+        assert!(physical[2].iter().all(|x| x.abs() < 1e-6), "{mode}: the path is silent");
+    }
+}
+
+/// A 4th-order Ambisonics track (25 channels) listened on a path of the same format: the channels past the
+/// panned ones reach the bus channel for channel, as on any route.
+#[test]
+fn ambisonics_past_the_panned_channels_reach_the_bus() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        let fmt = ChannelFormat::Ambisonics(4);
+        s.outputs.push(OutputPath { name: "Amb".into(), first_channel: 2, format: fmt });
+        s.edit.flags.retain(|f| !f.starts_with(AFL_PFL_PATH_KEY));
+        s.edit.flags.insert(format!("{AFL_PFL_PATH_KEY}=Amb"));
+        let t = s.add_track(TrackKind::Audio, fmt, None);
+        let src = SourceId(7_400);
+        s.pool.insert(src, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]; 25] })));
+        let id = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "amb", src, 0, 0, 48_000));
+        tr.mixer.solo = true;
+        let (_, physical) = render(&mut device(32), &s, 0, 4);
+        for c in [16usize, 20, 24] {
+            assert!(close(settled(&physical[2 + c]), 0.25), "{mode}: channel {c}: {}", settled(&physical[2 + c]));
+            // Also while the solo fades in.
+            assert!(physical[2 + c][128] > 0.01, "{mode}: channel {c} during the fade: {}", physical[2 + c][128]);
         }
     }
 }

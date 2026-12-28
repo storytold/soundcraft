@@ -55,6 +55,12 @@ pub struct MidiEditorState {
     centred: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// Why the Humanize popup's last Apply failed, shown in the popup until it reopens.
+    pub humanize_error: Option<String>,
+    /// Whether the Humanize popup was opened from the keyboard, from its focused button, so closing
+    /// it gives the button the focus back. Opened with the mouse, the focus goes nowhere, even if
+    /// the button had it, and Space stays with the transport.
+    pub humanize_refocus: bool,
     /// Where the roll was last right-clicked: what "here" means in its menu.
     pub menu_at: Option<egui::Pos2>,
     /// The keyboard asked for that menu.
@@ -687,6 +693,9 @@ fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note],
 #[derive(Clone, Copy)]
 struct Roll<'a> {
     sequence: &'a soundcraft_midi::Sequence,
+    /// The Humanize popup's live preview: what its Apply would make of `sequence`'s notes, in the
+    /// same order. Drawn in their place, over outlines of where they are now; never edited.
+    preview: Option<&'a [soundcraft_midi::Note]>,
     roll: Rect,
     keys: Rect,
     vel: Rect,
@@ -835,7 +844,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     };
     // The row's background goes under the toolbar, but its height is known only once it is drawn.
     let row_bg = ui.painter().add(egui::Shape::Noop);
-    let (toolbar_left, toolbar_bottom) = midi_toolbar(app, ui, bar_row, bar_left, own_row, cid, grid_ticks);
+    let (toolbar_left, toolbar_bottom, preview) = midi_toolbar(app, ui, bar_row, bar_left, own_row, cid, grid_ticks);
     let body_top = if own_row {
         let row = Rect::from_min_max(bar_row.min, pos2(bar_row.max.x, (toolbar_bottom + 2.0).max(header.max.y + header.height())));
         ui.painter().set(row_bg, egui::Shape::rect_filled(row, 0.0, t.panel_bg2));
@@ -951,7 +960,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
     let px_per_tick = roll.width() / span_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, start_tick, span_ticks, len_ticks, scroll, grid_ticks, rows };
+    let preview = preview.filter(|p| p.len() == sequence.notes.len());
+    let g = Roll { sequence, preview: preview.as_deref(), roll, keys, vel, px_per_tick, start_tick, span_ticks, len_ticks, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // The insertion point is shared with the Edit window.
@@ -1224,8 +1234,17 @@ fn toolbar_width(app: &SoundApp) -> f32 {
 /// `row` with last frame's width, but never left of `min_left`: the tool palette's end when it
 /// shares the header. There it is cut off rather than drawn over the tools, for the one frame
 /// before it moves to a row of its own. On its own row (`own_row`) it starts at the left and, if
-/// even that row is too narrow, wraps onto more lines. Returns its left edge and its bottom.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_row: bool, cid: ClipId, grid_ticks: i64) -> (f32, f32) {
+/// even that row is too narrow, wraps onto more lines. Returns its left edge and its bottom, and the live preview of
+/// Humanize, whose button ends it, while its popup is open.
+fn midi_toolbar(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    row: Rect,
+    min_left: f32,
+    own_row: bool,
+    cid: ClipId,
+    grid_ticks: i64,
+) -> (f32, f32, Option<Vec<soundcraft_midi::Note>>) {
     let right = row.max.x - 6.0;
     let width = toolbar_width(app);
     let left = if own_row { min_left } else { (right - width).max(min_left) };
@@ -1305,6 +1324,11 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
         }
     });
     widths.push(options.response.rect.width());
+    let humanize = tb
+        .small_button(crate::localization::text("Humanize…"))
+        .on_hover_text(crate::localization::text("Add random variation to velocity, timing and duration"));
+    widths.push(humanize.rect.width());
+    let preview = humanize_popup(app, &humanize, cid);
     let used = widths.iter().sum::<f32>() + tb.spacing().item_spacing.x * (widths.len().saturating_sub(1)) as f32;
     let bottom = tb.min_rect().max.y;
     if (used - width).abs() > 0.5 {
@@ -1325,7 +1349,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                     announce(app, crate::localization::error_text(&e));
                 }
             }
-            return (bar.min.x, bottom);
+            return (bar.min.x, bottom, preview);
         }
         p["clips"] = json!([cid.0]);
         let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
@@ -1348,7 +1372,92 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
             }
         }
     }
-    (bar.min.x, bottom)
+    (bar.min.x, bottom, preview)
+}
+
+/// The Humanize popup under its toolbar button: the shared form, New Variation, and Apply on the
+/// selected notes (or every note in the clip). While it is open it returns a live preview of what
+/// Apply would do, computed by the command's own code without touching the session. Opening it
+/// puts the focus on its first slider. Apply, or Escape (which discards the preview), closes it and
+/// gives the focus back to the button if the keyboard or an assistive technology opened the popup;
+/// opened with the mouse, no widget keeps the focus, so Space plays rather than reopening it.
+fn humanize_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Option<Vec<soundcraft_midi::Note>> {
+    use crate::dialogs::ops_windows::{apply_humanize, humanize_controls, humanize_params};
+    let ctx = button.ctx.clone();
+    let popup = egui::Popup::default_response_id(button);
+    let was_open = egui::Popup::is_id_open(&ctx, popup);
+    let opening = button.clicked() && !was_open;
+    if opening {
+        app.midi.humanize_error = None;
+        // `clicked_by` sees only the pointer. A keyboard or assistive technology's click still gets
+        // the focus back, though the latter never gave the button the focus.
+        app.midi.humanize_refocus = !button.clicked_by(egui::PointerButton::Primary);
+    }
+    let preview = egui::Popup::from_toggle_button_response(button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .accessible_name(crate::localization::text("Humanize"))
+        .show(|ui| {
+            ui.set_min_width(280.0);
+            let selected = app.midi.selected.len();
+            let heading = if selected == 0 {
+                crate::localization::text("Humanize all notes in the clip").to_string()
+            } else {
+                match selected {
+                    1 => crate::localization::text("Humanize 1 selected note").to_string(),
+                    n => crate::localized_format!("Humanize {n} selected notes", n = n),
+                }
+            };
+            ui.label(egui::RichText::new(heading).strong());
+            let first = humanize_controls(ui, &mut app.ops);
+            if opening {
+                first.request_focus();
+            }
+            let mut target = json!({"clip": cid.0});
+            if selected > 0 {
+                target["indices"] = json!(app.midi.selected);
+            }
+            let ready = humanize_params(&app.ops, None).is_some();
+            let (variation, apply) = ui
+                .horizontal(|ui| {
+                    let apply = ui
+                        .add_enabled(ready, egui::Button::new(crate::localization::text("Apply")))
+                        .on_disabled_hover_text(crate::localization::text("Set velocity, timing or duration above 0."));
+                    let variation = ui
+                        .add_enabled(ready, egui::Button::new(crate::localization::text("New Variation")))
+                        .on_hover_text(crate::localization::text("Try another random pattern with the same amounts"));
+                    (variation, apply)
+                })
+                .inner;
+            if variation.clicked() {
+                app.ops.humanize_seed = app.ops.humanize_seed.wrapping_add(1);
+            }
+            if apply.clicked() {
+                match apply_humanize(app, &ctx, Some(target.clone())) {
+                    Ok(v) => {
+                        // The engine re-sorts the notes: keep the humanized ones selected where they went.
+                        if selected > 0 {
+                            app.midi.selected = serde_json::from_value(v["indices"].clone()).unwrap_or_default();
+                        }
+                        egui::Popup::close_id(ui.ctx(), popup);
+                        if app.midi.humanize_refocus {
+                            button.request_focus();
+                        }
+                        return None;
+                    }
+                    Err(e) => app.midi.humanize_error = Some(e),
+                }
+            }
+            if let Some(e) = &app.midi.humanize_error {
+                ui.label(egui::RichText::new(crate::localization::error_text(e)).small().color(Tokens::current().rec));
+            }
+            let p = humanize_params(&app.ops, Some(target))?;
+            soundcraft_engine::cmd::humanize_preview(app.engine.session(), cid, &p).ok()
+        })
+        .and_then(|r| r.inner);
+    if app.midi.humanize_refocus && was_open && !egui::Popup::is_id_open(&ctx, popup) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        button.request_focus();
+    }
+    preview.filter(|_| egui::Popup::is_id_open(&ctx, popup))
 }
 
 /// The Grid menu: the session's grid, which the editor snaps to, as note values with triplet and
@@ -1472,14 +1581,23 @@ fn grid_stride(grid_ticks: i64, px_per_tick: f32) -> i64 {
 
 /// The notes, with a drag in progress applied.
 fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color32) {
-    let Roll { sequence, grid_ticks, .. } = *g;
+    let Roll { sequence, preview, grid_ticks, .. } = *g;
+    // A Humanize preview: outlines where the notes it moves or resizes are now.
+    if let Some(preview) = preview {
+        let ghost = Stroke::new(1.0, Tokens::current().text_dim);
+        for (n, p) in sequence.notes.iter().zip(preview) {
+            if (n.start, n.length) != (p.start, p.length) {
+                painter.rect_stroke(g.note_rect(n.start, n.length, i32::from(n.pitch)).shrink2(vec2(0.0, 1.0)), 2.0, ghost, StrokeKind::Inside);
+            }
+        }
+    }
     // Notes.
     let drag = app.midi.drag.clone();
     // A move shifts every selected note by one delta, held back so the earliest stops at tick 0, as
     // the engine applies it: draw the notes where the release will put them.
     let move_dx = drag.as_ref().filter(|d| d.trim.is_none()).map_or(0, |d| shared_delta(&sequence.notes, &app.midi.selected, d.dx_ticks));
     let names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
-    for (i, n) in sequence.notes.iter().enumerate() {
+    for (i, n) in preview.unwrap_or(&sequence.notes).iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
         let sel = app.midi.selected.contains(&i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
@@ -1740,22 +1858,22 @@ fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
     app.midi.drag.is_some() && ui.input(|i| i.pointer.any_down())
 }
 
-/// Whether the roll's note keys are off: a widget other than the roll has the keyboard, a note drag is held, or the
-/// notes are behind Preferences, a dialog that holds back the shortcuts, or a modal.
+/// Whether the roll's note keys are off: a widget other than the roll has the keyboard, a popup is open, a note drag is
+/// held, or the notes are behind Preferences, a dialog that holds back the shortcuts, or a modal.
 fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
     (crate::framework::widget_has_keyboard(ui.ctx()) && !roll_focus::has_keyboard(ui.ctx()))
+        // A popup (the Humanize popup, say, with its preview showing) has the keys, even once its slider lost the focus.
+        || egui::Popup::is_any_open(ui.ctx())
         || note_drag_held(app, ui)
         || crate::shortcuts::shortcuts_held(app)
         || crate::framework::modal_open(ui.ctx())
 }
 
-/// A note pressed in the roll sounds, at its velocity, until the button goes up, or the pointer
-/// drags it: it would then go on sounding a pitch the drag is leaving. A dragged note stays silent
-/// until a new press, also when the pointer comes back, and so does one deleted or changed
-/// meanwhile. egui calls a press a drag after a while even if the pointer stays still, so a drag
-/// here is one that moved.
+/// A note pressed in the roll sounds, at its velocity, until the button goes up. Dragged up or down,
+/// it sounds each new pitch it reaches. One deleted or changed meanwhile stays silent until a new
+/// press.
 fn note_sound(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, track: TrackId, resp: &egui::Response) {
-    let (went_down, origin, at) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin(), i.pointer.latest_pos()));
+    let (went_down, origin) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin()));
     if went_down {
         app.midi.pressed = None;
         if resp.is_pointer_button_down_on()
@@ -1772,14 +1890,13 @@ fn note_sound(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, track: TrackId, resp: &
         return;
     }
     let Some(n) = app.midi.pressed else { return };
-    let reach = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let moved = origin.zip(at).is_none_or(|(from, to)| from.distance(to) > reach)
-        || app.midi.drag.as_ref().is_some_and(|d| d.dx_ticks != 0 || d.dy_semi != 0);
-    if moved || !resp.is_pointer_button_down_on() || !g.sequence.notes.contains(&n) {
+    if !resp.is_pointer_button_down_on() || !g.sequence.notes.contains(&n) {
         app.midi.pressed = None;
-    } else {
-        audition::keep(app, track, n.pitch);
+        return;
     }
+    // Where the drag would put the note now; a trim leaves its pitch as it is.
+    let up = app.midi.drag.as_ref().filter(|d| d.trim.is_none()).map_or(0, |d| d.dy_semi);
+    audition::follow(app, track, (i64::from(n.pitch) + up).clamp(0, 127) as u8, n.velocity);
 }
 
 /// End an Erase drag whose marked notes can no longer be trusted because the clip changed under
@@ -2050,7 +2167,7 @@ fn note_keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId) {
 
 /// The velocity lane under the roll.
 fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, base: Color32, label_x: f32) {
-    let Roll { sequence, vel, .. } = *g;
+    let Roll { sequence, preview, vel, .. } = *g;
     let t = Tokens::current();
     // Velocity lane.
     ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
@@ -2058,9 +2175,19 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     // Not a Tab stop, as no key works in it: each note's name says its velocity, and the toolbar's buttons change it.
     let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::CLICK | Sense::DRAG);
     vresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, crate::localization::text("Velocity")));
-    for (i, n) in sequence.notes.iter().enumerate() {
+    let height = |v: u8| (vel.height() - 4.0) * f32::from(v) / 127.0;
+    // A Humanize preview: a ring where each velocity it changes is now.
+    if let Some(preview) = preview {
+        for (n, p) in sequence.notes.iter().zip(preview) {
+            if n.velocity != p.velocity {
+                let at = pos2(g.x_of(p.start) + 1.0, vel.max.y - 2.0 - height(n.velocity));
+                ui.painter().circle_stroke(at, 2.5, Stroke::new(1.0, t.text_dim));
+            }
+        }
+    }
+    for (i, n) in preview.unwrap_or(&sequence.notes).iter().enumerate() {
         let x = g.x_of(n.start);
-        let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
+        let h = height(n.velocity);
         let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
@@ -2387,6 +2514,7 @@ mod tests {
         let sequence = sequence.clone();
         let g = Roll {
             sequence: &sequence,
+            preview: None,
             roll: Rect::NOTHING,
             keys: Rect::NOTHING,
             vel: Rect::NOTHING,
@@ -3247,22 +3375,54 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_held_note_ends_its_sound_and_moves_it() {
+    fn a_dragged_note_sounds_each_pitch_it_reaches_once() {
         let mut rig = NoteRig::new();
         let before = rig.notes()[0];
+        let up = |rows: f32| rig.at - vec2(0.0, ROW_H * rows);
+        let (third, fourth) = (up(3.0), up(4.0));
         rig.down();
-        assert!(rig.sounding());
-        let away = rig.at - vec2(0.0, ROW_H * 3.0);
-        rig.frame(vec![egui::Event::PointerMoved(away)]);
-        assert_eq!((rig.sounding(), rig.sent()), (false, (1, 1)), "a drag ends the sound");
-        // Back where it began, the button still down: silent until a new press.
-        rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+        rig.frame(vec![egui::Event::PointerMoved(third)]);
+        assert_eq!(rig.app.midi.audition.sounding(rig.track), Some(before.pitch + 3));
         rig.wait(1.0);
-        assert_eq!((rig.sounding(), rig.sent()), (false, (1, 1)));
-        rig.frame(vec![egui::Event::PointerMoved(away)]);
-        rig.up(away);
-        assert_eq!(rig.notes()[0].pitch, before.pitch + 3, "the drag still moves the note");
-        assert_eq!(rig.sent(), (1, 1), "and its end sounds nothing");
+        assert_eq!(rig.sent(), (2, 1), "held there, it is not struck again");
+        rig.frame(vec![egui::Event::PointerMoved(fourth)]);
+        assert_eq!(rig.app.midi.audition.sounding(rig.track), Some(before.pitch + 4));
+        rig.up(fourth);
+        assert_eq!((rig.sounding(), rig.sent()), (false, (3, 3)), "the button going up ends it");
+        assert_eq!(rig.notes()[0].pitch, before.pitch + 4, "the drag still moves the note");
+    }
+
+    #[test]
+    fn a_dragged_note_stays_silent_after_stop_cut_it() {
+        let mut rig = NoteRig::new();
+        let third = rig.at - vec2(0.0, ROW_H * 3.0);
+        rig.down();
+        rig.app.run("transport.stop", json!({})).unwrap();
+        rig.frame(vec![]);
+        rig.frame(vec![egui::Event::PointerMoved(third)]);
+        rig.wait(1.0);
+        assert_eq!((rig.sounding(), rig.sent().0), (false, 1));
+    }
+
+    /// Space runs before the roll in a pass: a pitch the drag reaches in that same pass must not be
+    /// struck behind the Play or Stop it asked for.
+    #[test]
+    fn a_dragged_note_stays_silent_when_space_comes_in_the_pass_that_reaches_a_new_pitch() {
+        let mut rig = NoteRig::new();
+        let up = |rig: &NoteRig, rows: f32| rig.at - vec2(0.0, ROW_H * rows);
+        rig.down();
+        let space = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let third = up(&rig, 3.0);
+        rig.frame(vec![space, egui::Event::PointerMoved(third)]);
+        rig.frame(vec![]);
+        rig.wait(1.0);
+        assert_eq!((rig.sounding(), rig.sent().0), (false, 1), "the new pitch is not struck after Space");
+        let fourth = up(&rig, 4.0);
+        rig.frame(vec![egui::Event::PointerMoved(fourth)]);
+        rig.wait(1.0);
+        assert_eq!((rig.sounding(), rig.sent().0), (false, 1), "and the rows after it stay silent");
+        rig.up(fourth);
+        assert_eq!(rig.sent().0, 1, "until a new press");
     }
 
     #[test]

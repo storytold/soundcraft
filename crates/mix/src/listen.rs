@@ -138,9 +138,10 @@ pub(crate) const FOLDER_SOLO_HEARS_ITS_OUTPUT: bool = true;
 const FOLDER_DEPTH: usize = 16;
 
 /// Whether `t` has audio of its own to hear: not a MIDI or Video track, nor a folder that only holds
-/// tracks (one with no input).
+/// tracks (a basic folder, or one with no input).
 fn audible(t: &Track) -> bool {
-    !matches!(t.kind, TrackKind::Midi | TrackKind::Video) && !(t.kind == TrackKind::Folder && t.mixer.input == super::Route::None)
+    !matches!(t.kind, TrackKind::Midi | TrackKind::Video | TrackKind::BasicFolder)
+        && !(t.kind == TrackKind::Folder && t.mixer.input == super::Route::None)
 }
 
 /// Whether `t` is a folder that sums tracks on a bus: a routing folder.
@@ -152,9 +153,10 @@ fn sums(t: &Track) -> bool {
 /// the device channels it plays on (none when it doesn't fit), and its format (the main path's is the
 /// main mix's). Another of any of them is another place for the bus. The main mix moving on or off
 /// its channels is not: the main mix's mute crosses over then, and the bus plays on.
-fn path_key(s: &Session, i: usize, channels: usize) -> Option<PathKey> {
+fn path_key(s: &Session, i: usize, channels: usize, main_device: usize) -> Option<PathKey> {
     let p = s.outputs.get(i)?;
-    let lanes = if i == 0 { Some(main_device_channels(s, channels)) } else { super::fitted_channels(p, channels.min(super::MAX_HARDWARE_CHANNELS)) };
+    let lanes =
+        if i == 0 { Some(main_device_channels(s, main_device)) } else { super::fitted_channels(p, channels.min(super::MAX_HARDWARE_CHANNELS)) };
     Some((i == 0, lanes, if i == 0 { s.main_format() } else { p.format }))
 }
 
@@ -273,13 +275,24 @@ pub fn listened(s: &Session, t: &Track) -> bool {
     heard_with(s, t, &find, &mut Walk::default(), &|x: &Track| super::routing::own_solo_source(s, x, &folders))
 }
 
-/// The device channels the main mix plays on in a stream of `channels`, as playback places it: from
+/// The device channels the main mix plays on, of the main device's `channels` (outputs other devices add
+/// come after them and are not the main mix's), as playback places it: from
 /// [`main_first_channel`] for its width, or folded onto the first one or two channels of a device
 /// narrower than the main mix.
 pub(crate) fn main_device_channels(s: &Session, channels: usize) -> Range<usize> {
     let first = main_first_channel(s, channels);
     let width = main_channels(s);
     if first + width <= channels { first..first + width } else { 0..channels.min(2) }
+}
+
+/// The loudest sample of each channel of the bus in a block (an array this wide has no `Default`).
+#[derive(Clone, Copy)]
+struct Peaks([f32; MAX_CHANNELS]);
+
+impl Default for Peaks {
+    fn default() -> Self {
+        Peaks([0.0; MAX_CHANNELS])
+    }
 }
 
 /// The listen bus and its state. See the module docs.
@@ -353,7 +366,7 @@ pub(crate) struct Listen {
     level_set: bool,
     glide_left: usize,
     /// The loudest sample of each channel of the bus in the last block.
-    peaks: [f32; MAX_CHANNELS],
+    peaks: Peaks,
 }
 
 impl Listen {
@@ -424,7 +437,7 @@ impl Listen {
         self.hold_value = self.mute.max(self.mute_now);
         self.level = self.glide_to;
         self.glide_left = 0;
-        self.peaks = [0.0; MAX_CHANNELS];
+        self.peaks = Peaks::default();
         self.fresh = true;
     }
 
@@ -456,20 +469,27 @@ impl Listen {
 
     /// The loudest sample of each channel of the bus in the last block.
     pub(crate) fn peaks(&self) -> [f32; MAX_CHANNELS] {
-        self.peaks
+        self.peaks.0
     }
 
     /// Start a block of `frames` on a device of `device_channels` outputs: find the mode and the
     /// path, and empty the taps. Offline (no device channels) nothing is listened.
-    pub(crate) fn begin(&mut self, s: &Session, folders: &super::routing::FolderSolo, frames: usize, device_channels: usize, lfe_hz: f32) {
+    pub(crate) fn begin(
+        &mut self,
+        s: &Session,
+        folders: &super::routing::FolderSolo,
+        frames: usize,
+        (device_channels, main_device): (usize, usize),
+        lfe_hz: f32,
+    ) {
         self.lfe_hz = lfe_hz;
         // The peaks are this block's: those of the last one have been read.
-        self.peaks = [0.0; MAX_CHANNELS];
+        self.peaks = Peaks::default();
         for lfe in [&mut self.lfe_wait, &mut self.lfe_now] {
             lfe.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
         let mode = if self.ready && device_channels > 0 { listen_mode(s) } else { None };
-        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels));
+        let key = mode.and_then(|_| afl_pfl_path_index(s)).and_then(|i| path_key(s, i, device_channels, main_device));
         (self.any, self.any_now, self.any_input) = (false, false, false);
         self.fresh_block = std::mem::take(&mut self.fresh);
         if self.fresh_block && self.mode.is_some() && (mode.is_none() || key != self.path_key) {
@@ -708,8 +728,8 @@ impl Listen {
             }
         }
         (self.level, self.glide_left) = (level, left);
-        self.peaks = [0.0; MAX_CHANNELS];
-        for (p, c) in self.peaks.iter_mut().zip(wait.iter()) {
+        self.peaks = Peaks::default();
+        for (p, c) in self.peaks.0.iter_mut().zip(wait.iter()) {
             *p = c.iter().take(frames).fold(0.0f32, |m, x| m.max(x.abs()));
         }
     }
@@ -820,7 +840,7 @@ impl Listen {
         (self.lanes, self.overlap) = (lanes.clone(), overlap);
         if lanes.is_none() {
             // Heard nowhere (the path isn't on the device): the meter shows nothing either.
-            self.peaks = [0.0; MAX_CHANNELS];
+            self.peaks = Peaks::default();
         }
         if let Some(lanes) = lanes {
             let dst = if path == 0 { Some(out) } else { physical.get_mut(lanes) };
@@ -890,8 +910,8 @@ fn listen_matrix(src_fmt: ChannelFormat, ns: usize, fmt: ChannelFormat, nd: usiz
         return build_matrix(src_fmt, ns, fmt, nd, spec, law);
     }
     let stereo = build_matrix(src_fmt, ns, ChannelFormat::Stereo, 2, spec, law);
-    let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
-    for (row, from) in m.iter_mut().zip(stereo.iter()).take(ns.min(MAX_CHANNELS)) {
+    let mut m = super::pan::Matrix::SILENT;
+    for (row, from) in m.iter_mut().zip(stereo.iter()).take(ns.min(super::PANNED_CHANNELS)) {
         if let (Some(d), Some(l), Some(r)) = (row.first_mut(), from.first(), from.get(1)) {
             *d = l + r;
         }
@@ -912,14 +932,14 @@ fn ramp_end(start: f32, target: f32, frames: usize) -> f32 {
 }
 
 /// Gains that take the first channel as it is.
-const ONE: [f32; MAX_CHANNELS] = {
-    let mut g = [0.0; MAX_CHANNELS];
+const ONE: [f32; super::PANNED_CHANNELS] = {
+    let mut g = [0.0; super::PANNED_CHANNELS];
     g[0] = 1.0;
     g
 };
 
 /// `lfe += Σ src[s] × gains[s] × g` over `span`, `g` fading as in [`add_faded`]. No allocation.
-fn add_lfe(src: &[Vec<f32>], span: Range<usize>, lfe: &mut [f32], gains: &[f32; MAX_CHANNELS], start: f32, target: f32) {
+fn add_lfe(src: &[Vec<f32>], span: Range<usize>, lfe: &mut [f32], gains: &[f32; super::PANNED_CHANNELS], start: f32, target: f32) {
     for (input, g) in src.iter().zip(gains).filter(|(_, g)| **g != 0.0) {
         for i in span.clone() {
             if let (Some(o), Some(x)) = (lfe.get_mut(i), input.get(i)) {
@@ -936,18 +956,24 @@ fn add_faded(src: &[Vec<f32>], span: Range<usize>, dst: &mut [Vec<f32>], m: &sup
         apply_matrix_span(src, span, dst, m, target);
         return;
     }
-    for (s, row) in m.iter().enumerate().take(src.len().min(MAX_CHANNELS)) {
-        let Some(input) = src.get(s) else { continue };
-        for (d, g) in row.iter().enumerate().take(dst.len()) {
-            if *g == 0.0 {
-                continue;
-            }
-            let Some(out) = dst.get_mut(d) else { continue };
-            for i in span.clone() {
-                if let (Some(o), Some(x)) = (out.get_mut(i), input.get(i)) {
-                    *o += x * g * ramp_at(start, target, i);
-                }
+    let width = dst.len();
+    let mut add = |s: usize, d: usize, g: f32| {
+        let (Some(input), Some(out)) = (src.get(s), dst.get_mut(d)) else { return };
+        for i in span.clone() {
+            if let (Some(o), Some(x)) = (out.get_mut(i), input.get(i)) {
+                *o += x * g * ramp_at(start, target, i);
             }
         }
+    };
+    for (s, row) in m.iter().enumerate().take(src.len()) {
+        for (d, g) in row.iter().enumerate().take(width) {
+            if *g != 0.0 {
+                add(s, d, *g);
+            }
+        }
+    }
+    // Channels past the panned ones (Ambisonics) go channel for channel.
+    for c in m.straight() {
+        add(c, c, 1.0);
     }
 }

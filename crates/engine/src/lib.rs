@@ -1480,10 +1480,23 @@ impl Engine {
     pub(crate) fn note_recorded(&mut self, clips: &[ClipId]) {
         for id in clips {
             let Some(clip) = self.doc.all_clips().find(|c| c.id == *id) else { continue };
-            let take = RecordedTake { number: self.next_take, source: clip.source() };
-            self.next_take = self.next_take.wrapping_add(1);
-            Arc::make_mut(&mut self.takes).push(take);
+            let source = clip.source();
+            self.note_take(source);
         }
+    }
+
+    /// [`Self::note_recorded`] for the sources recording added, on a playlist or not: a loop
+    /// recording's earlier takes are only in the Clip List.
+    pub(crate) fn note_recorded_sources(&mut self, sources: &[SourceId]) {
+        for id in sources {
+            self.note_take(Some(*id));
+        }
+    }
+
+    fn note_take(&mut self, source: Option<SourceId>) {
+        let take = RecordedTake { number: self.next_take, source };
+        self.next_take = self.next_take.wrapping_add(1);
+        Arc::make_mut(&mut self.takes).push(take);
     }
 
     /// Whether the session holds a recording that the session as last saved doesn't, so closing
@@ -2269,6 +2282,7 @@ impl Engine {
         let same_sound = self.same_sound.take();
         self.maybe_changed = None;
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        let params = &*cmd::without_null_targets(params);
         if self.blocked_while_recording(id) {
             return Err(EngineError::Disabled(id.to_string(), "stop recording first".into()));
         }
@@ -2346,7 +2360,7 @@ impl Engine {
                 if !Arc::ptr_eq(&before, &self.doc) {
                     // Only these edit an insert where it stands; anything else that changed the
                     // auditioned slot may have replaced it.
-                    let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass");
+                    let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass" | "mix.insert_active");
                     self.follow_auditions(&before, in_place);
                     if in_place {
                         self.log_insert_edits();
@@ -2611,7 +2625,7 @@ impl Engine {
     /// Bumps for `track`'s insert `slot` when Undo or Redo moves through history and changes that
     /// insert, a gesture is cancelled and changes it (see [`Engine::cancel_merge`]), a session is
     /// opened, or a command other than
-    /// `mix.insert_param`, `mix.insert_params` or `mix.insert_bypass` changes or replaces that insert
+    /// `mix.insert_param`, `mix.insert_params`, `mix.insert_bypass` or `mix.insert_active` changes or replaces that insert
     /// (adds, replaces, moves or removes it, even with one set alike). A view can then tell a value
     /// it set was taken back, or that the insert it was working on may not be the same one any more;
     /// other slots' changes leave it alone.
@@ -2717,6 +2731,22 @@ impl Engine {
         } else {
             s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).map(|t| t.id).collect()
         }
+    }
+
+    /// Clips targeted by an edit: the selected clips, or the ones the edit selection touches on the selected tracks if none.
+    pub fn target_clips(&self) -> Vec<ClipId> {
+        let s = self.session();
+        if !s.edit.selected_clips.is_empty() {
+            return s.edit.selected_clips.clone();
+        }
+        let r = s.edit.selection;
+        s.tracks
+            .iter()
+            .filter(|t| s.edit.selected_tracks.contains(&t.id))
+            .flat_map(|t| {
+                t.clips().iter().filter(move |c| if r.is_empty() { c.range().contains(r.start) } else { c.range().overlaps(&r) }).map(|c| c.id)
+            })
+            .collect()
     }
 }
 

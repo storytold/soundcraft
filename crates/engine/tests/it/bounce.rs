@@ -78,6 +78,43 @@ fn bounce_entries(dir: &std::path::Path) -> usize {
         .count()
 }
 
+/// The main output carries 16 channels, so a mix in 4th to 7th order is bounced from a bus.
+#[test]
+fn a_higher_order_ambisonics_bus_bounces_every_channel_and_the_main_output_says_to_use_one() {
+    let dir = scratch("bounce-wide-ambisonics");
+    for order in 4..=7 {
+        let format = soundcraft_model::ChannelFormat::Ambisonics(order);
+        let mut e = soundcraft_engine::Engine::default();
+        let sr = e.session().sample_rate.hz();
+        let channels: Vec<Vec<f32>> = (0..format.channels()).map(|c| vec![(c + 1) as f32 / 100.0; 4_800]).collect();
+        let s = e.session_mut();
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, format, None);
+        let bus = s.add_bus("Dome", format);
+        s.track_mut(track).unwrap().mixer.output = soundcraft_model::Route::Bus(bus);
+        let audio = craft_audio::AudioBuffer { sample_rate: sr, channels };
+        let source = soundcraft_engine::io::add_source(s, "dome", audio, None, FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "dome", source, 0, 0, 4_800);
+        soundcraft_engine::edit::place_clip(s, track, clip);
+        for rate in [sr, 2 * sr] {
+            let path = dir.join(format!("{order}-{rate}.wav"));
+            let job = serde_json::json!({"path": path, "bit_depth": "32f", "source": "Dome", "sample_rate": rate, "start": 0, "end": 4_800});
+            e.execute("file.bounce_mix", &job).unwrap();
+            let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+            assert_eq!(file.channels.len(), format.channels(), "order {order} at {rate} Hz");
+            for (c, channel) in file.channels.iter().enumerate() {
+                let (got, want) = (channel[channel.len() / 2], (c + 1) as f32 / 100.0);
+                assert!((got - want).abs() < 1e-3, "order {order} at {rate} Hz, channel {}: {got} is not {want}", c + 1);
+            }
+        }
+        // As a session file may have it; no command makes the main output this wide.
+        e.session_mut().outputs[0].format = format;
+        let job = serde_json::json!({"path": dir.join("main.wav"), "sample_rate": 2 * sr, "start": 0, "end": 4_800});
+        let refused = e.execute("file.bounce_mix", &job).unwrap_err().to_string();
+        assert!(refused.contains("bounce a bus"), "{refused}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_integer_bounce_reports_the_levels_of_the_clipped_file() {
     let mut e = soundcraft_engine::Engine::default();
