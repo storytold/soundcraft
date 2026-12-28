@@ -2,7 +2,7 @@
 //! record pass into MIDI clips.
 
 use super::{Range, Samples, SoundApp, json};
-use soundcraft_engine::io::{MidiPass, MidiTakeBuilder, MidiTakeEvent};
+use soundcraft_engine::io::{MidiPass, MidiTakeBuilder, MidiTakeData, MidiTakeEvent};
 use soundcraft_midi::Note;
 use soundcraft_model::TrackId;
 use soundcraft_playback::midi::{MidiFeed, MidiInputs, RecordedMidi};
@@ -63,19 +63,31 @@ impl SoundApp {
         self.midi_inputs.as_ref().is_some_and(|m| m.feed().pass_owed())
     }
 
-    /// A record pass starts: whatever was played before is not part of it.
-    pub(crate) fn begin_midi_take(&mut self) {
+    /// A record pass starts: whatever was played before is not part of it. `start` is where the
+    /// transport starts for it, `None` when it is running already.
+    pub(crate) fn begin_midi_take(&mut self, start: Option<Samples>) {
         if let Some(m) = &self.midi_inputs {
             m.feed().take_recorded(&mut self.midi_take);
             m.feed().take_recorded_lost();
         }
         self.midi_take.clear();
+        self.midi_take_sysex.clear();
         self.midi_take_lost = 0;
         self.midi_take_inputs = soundcraft_engine::io::midi_record_inputs(&self.engine);
-        // From here on what is played belongs to the pass (punching in while playing: also what
-        // the audio engine takes in before it hears of the pass).
+        // From here on what is played belongs to the pass, also what the audio engine takes in
+        // before it hears of the pass or has started the transport for it.
         if let Some(m) = &self.midi_inputs {
-            m.feed().begin_pass();
+            match start {
+                Some(at) => m.feed().begin_pass_from(at),
+                None => m.feed().begin_pass(),
+            }
+        }
+    }
+
+    /// The record pass whose MIDI take was just begun from stop does not start after all.
+    pub(crate) fn cancel_midi_take(&self) {
+        if let Some(m) = &self.midi_inputs {
+            m.feed().cancel_pass();
         }
     }
 
@@ -156,19 +168,28 @@ impl SoundApp {
     ) -> (usize, Option<String>) {
         let Some(m) = &self.midi_inputs else { return (0, None) };
         let feed = m.feed();
-        feed.take_recorded(&mut self.midi_take);
+        feed.take_recorded_sysex(&mut self.midi_take, &mut self.midi_take_sysex);
         // Events the audio thread could not hand over (this thread fell behind).
         let uncollected = self.midi_take_lost.saturating_add(u64::from(feed.take_recorded_lost()));
+        let sysex_dropped = feed.take_sysex_dropped();
+        // The take is collected: SysEx is no longer kept (a pass that records no MIDI was not
+        // ended on the feed, and SysEx sent while stopped would be kept until the next pass).
+        feed.let_go_of_sysex();
         self.midi_take_lost = 0;
         let events = take_events(&self.midi_take);
         self.midi_take.clear();
         self.midi_preview = MidiPreview::default();
         let devices = feed_devices(feed);
         let pass = pass_with_known_stop(pass, uncollected);
+        // Stopped before the audio engine had started the transport: there is no take, and the
+        // keys pressed meanwhile make no clip over what the range holds.
+        let events = if feed.stopped_before_it_ran() { Vec::new() } else { events };
         let range = span_keeping_captured(range, pass, limit, &events);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
-        let take = soundcraft_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);
-        (take.clips.len(), midi_take_problem(take.gaps, uncollected, confirmed))
+        let sysex = std::mem::take(&mut self.midi_take_sysex);
+        let data = MidiTakeData { events: &events, sysex: &sysex.messages };
+        let take = soundcraft_engine::io::add_midi_take(&mut self.engine, range, pass, data, &devices, &inputs, with_audio);
+        (take.clips.len(), midi_take_problem(take.gaps, uncollected, confirmed, sysex_dropped))
     }
 
     /// Work out what the record pass under way has recorded so far on each track that records
@@ -292,7 +313,7 @@ impl SoundApp {
                     m.rescan();
                 }
                 if self.engine.transport.recording {
-                    m.feed().take_recorded(&mut self.midi_take);
+                    m.feed().take_recorded_sysex(&mut self.midi_take, &mut self.midi_take_sysex);
                     self.midi_take_lost = self.midi_take_lost.saturating_add(u64::from(m.feed().take_recorded_lost()));
                     // A take longer than the engine keeps: say so instead of growing without end.
                     let most = soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS;
@@ -499,11 +520,17 @@ pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
 /// What to tell the user about a MIDI take that is not complete: input was dropped at `gaps`
 /// places, `uncollected` recorded events never reached this thread, or the audio engine did not
 /// confirm the end of the pass (`confirmed` false). `None` for a complete take.
-fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<String> {
+fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool, sysex_dropped: u32) -> Option<String> {
     let mut problems = Vec::new();
     if gaps > 0 || uncollected > 0 {
         log::warn!("MIDI recording: input was dropped at {gaps} place(s); {uncollected} recorded event(s) were not collected");
         problems.push(crate::localization::text("MIDI input was dropped during the take: it is incomplete, and notes held at that point end there"));
+    }
+    if sysex_dropped > 0 {
+        log::warn!("MIDI recording: {sysex_dropped} SysEx message(s) were dropped");
+        problems.push(crate::localization::text(
+            "SysEx messages were dropped during the take (too large, broken, or not finished when recording stopped): it is incomplete",
+        ));
     }
     if !confirmed {
         log::warn!("MIDI recording: the audio engine did not confirm the end of the pass; the last notes may be missing");
@@ -1148,14 +1175,17 @@ mod tests {
 
     #[test]
     fn a_take_whose_end_was_not_confirmed_is_reported_as_incomplete() {
-        assert_eq!(midi_take_problem(0, 0, true), None, "a complete take has nothing to report");
+        assert_eq!(midi_take_problem(0, 0, true, 0), None, "a complete take has nothing to report");
         // The audio engine never answered: no loss was counted, but the last notes may be missing.
-        let unconfirmed = midi_take_problem(0, 0, false).unwrap();
+        let unconfirmed = midi_take_problem(0, 0, false, 0).unwrap();
         assert!(unconfirmed.contains("did not answer") && unconfirmed.contains("may be missing"), "{unconfirmed}");
-        let dropped = midi_take_problem(1, 0, true).unwrap();
+        let dropped = midi_take_problem(1, 0, true, 0).unwrap();
         assert!(dropped.contains("was dropped") && !dropped.contains("did not answer"), "{dropped}");
-        assert!(midi_take_problem(0, 3, true).is_some());
-        let both = midi_take_problem(2, 0, false).unwrap();
+        assert!(midi_take_problem(0, 3, true, 0).is_some());
+        let both = midi_take_problem(2, 0, false, 0).unwrap();
         assert!(both.contains("was dropped") && both.contains("did not answer"), "{both}");
+        // SysEx that did not make it has its own message: it ends no notes.
+        let sysex = midi_take_problem(0, 0, true, 2).unwrap();
+        assert!(sysex.contains("SysEx") && !sysex.contains("notes held"), "{sysex}");
     }
 }

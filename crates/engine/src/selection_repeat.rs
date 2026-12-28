@@ -90,7 +90,8 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
 /// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
 const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
 /// The families whose key is `<family>.<clip>`.
-const EXACT_FAMILIES: [&str; 6] = ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass", "midi.step_swing"];
+const EXACT_FAMILIES: [&str; 7] =
+    ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass", "clip_gain.bypass", "midi.step_swing"];
 
 /// The templates of the keys that hold the lengths Conform to Tempo recorded for a whole clip.
 const CONFORMED_LENGTHS: [&str; 2] = ["clip.len0.", "clip.conformed_len."];
@@ -127,7 +128,7 @@ fn clip_flag_keys(s: &Session, id: ClipId) -> Vec<&String> {
 }
 
 fn metadata_owner(key: &str) -> Option<u64> {
-    for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip.pitch.", "midi.step_swing."] {
+    for prefix in ["clip_fx.bypass.", "clip_gain.bypass.", "clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip.pitch.", "midi.step_swing."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.parse().ok();
         }
@@ -256,9 +257,10 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
         return Ok(());
     }
     // Per-clip effect and elastic settings describe the whole clip, so a piece can't carry them. The
-    // tempo of its audio is the same for every piece, and the lengths that Conform to Tempo recorded
-    // only count for a clip that is still that long. The swing of its steps counts from the bar.
-    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "midi.step_swing."];
+    // tempo of its audio and a bypassed clip gain are the same for every piece, and the lengths that
+    // Conform to Tempo recorded only count for a clip that is still that long. The swing of its steps
+    // counts from the bar.
+    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "clip_gain.bypass.", "midi.step_swing."];
     let whole_only = |key: &String| !of_pieces.iter().any(|c| key.starts_with(c));
     let keys = clip_value_keys(s, c.id).into_iter().map(|(key, _)| key).chain(clip_flag_keys(s, c.id));
     if keys.into_iter().any(whole_only) {
@@ -668,8 +670,8 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
 }
 
 /// The gain points a crossfade that an edge of `range` cuts adds to `c`.
-fn added_points(c: &Clip, clips: &[Clip], range: Range) -> usize {
-    keep_cut_crossfades(c, clips, range).map_or(0, |kept| kept.gain_env.len().saturating_sub(c.gain_env.len()))
+fn added_points(s: &Session, c: &Clip, clips: &[Clip], range: Range) -> usize {
+    keep_cut_crossfades(s, c, clips, range).map_or(0, |kept| kept.gain_env.len().saturating_sub(c.gain_env.len()))
 }
 
 /// Check and cost one clip of a target track: its copies, and how the destination edit touches it.
@@ -683,17 +685,17 @@ fn cost_clip(s: &Session, c: &Clip, clips: &[Clip], span: Span, limit: i64, budg
     let (points, bytes, metadata, metadata_bytes) = clip_cost(s, c)?;
     let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
     // The clip stays once; a touched one may be split into two pieces. The session already holds its
-    // metadata (a split piece carries at most its tempo, which `map_metadata` counts), so only the
+    // metadata (a split piece carries at most its tempo and gain bypass, which `map_metadata` counts), so only the
     // copies add entries and their bytes.
     let pieces = if touched { 2 } else { 1 };
     // A crossfade at an edge of the destination (outside Shuffle) adds points to the pieces that stay.
-    let added = if shuffle || !touched { 0 } else { added_points(c, clips, destination) };
+    let added = if shuffle || !touched { 0 } else { added_points(s, c, clips, destination) };
     let (kept_points, kept_bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
     budget.charge(pieces, kept_points.saturating_mul(pieces), kept_bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
         check_fragment(s, c, piece)?;
         // A crossfade the selection cuts adds points to the copy's gain line.
-        let added = added_points(c, clips, range);
+        let added = added_points(s, c, clips, range);
         let (points, bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
         budget.charge(1, points, bytes.saturating_add(metadata_bytes), metadata, count)?;
     }
@@ -920,11 +922,11 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         for c in track.clips() {
             // Outside Shuffle the destination cuts the clips it overlaps, so a crossfade at its edges keeps its
             // level as a gain line, like the copies. Shuffle cuts them at its insertion point instead.
-            let kept = if span.shuffle { None } else { keep_cut_crossfades(c, track.clips(), destination) };
+            let kept = if span.shuffle { None } else { keep_cut_crossfades(s, c, track.clips(), destination) };
             place_existing(s, kept.as_ref().unwrap_or(c), span, limit, &mut ids, &mut plan, &mut clips)?;
         }
         for c in track.clips() {
-            let kept = keep_cut_crossfades(c, track.clips(), range);
+            let kept = keep_cut_crossfades(s, c, track.clips(), range);
             copied_ids.extend(place_copies(s, kept.as_ref().unwrap_or(c), span, &positions, &mut ids, &mut plan, &mut clips)?);
         }
         clips.sort_by_key(|c| (c.start, c.id.0));
