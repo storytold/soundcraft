@@ -2461,19 +2461,19 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
     // events. Inspect the routed events too, including simultaneous assistive
     // actions, so a held key can never confirm a destructive question.
     let events = if fresh_keys_only { craft_ui::runtime::keys::pass_events(ui.ctx()) } else { Vec::new() };
-    let held_key_only = fresh_keys_only
-        && ui.input(|i| {
-            let keys = events.iter().map(|(_, e)| e).chain(&i.events).filter_map(|e| match e {
-                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
-                _ => None,
-            });
-            let (mut any, mut fresh) = (false, false);
-            for repeat in keys {
+    let (held_key_only, fresh_plain) = ui.input(|i| {
+        let mut any = false;
+        let mut fresh = false;
+        let mut plain = false;
+        for event in events.iter().map(|(_, event)| event).chain(&i.events) {
+            if let egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, modifiers, .. } = event {
                 any = true;
                 fresh |= !repeat;
+                plain |= !repeat && modifiers.is_none();
             }
-            any && !fresh
-        });
+        }
+        (fresh_keys_only && any && !fresh, fresh_keys_only && plain)
+    });
     ui.rule();
     ui.horizontal(|ui| {
         let cancel = crate::localization::text("Cancel");
@@ -2491,7 +2491,11 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
                     }
                     _ => false,
                 });
-            r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only)
+            // A dialog can replace another between two presses, before Craft
+            // has registered its new stop. Only honor the key if this button
+            // already held the focus when it arrived.
+            let keyed = fresh_plain && r.enabled() && r.has_focus() && !r.gained_focus();
+            keyed || r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only)
         };
         if pressed_now(&cancel) {
             canceled = true;
@@ -2515,14 +2519,7 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
         if focus == Some(DialogFocus::Ok) {
             r.request_focus();
         }
-        let assistive = ui.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click))
-            || events.iter().any(|(_, event)| match event {
-                egui::Event::AccessKitActionRequest(request) => {
-                    request.action == egui::accesskit::Action::Click && request.target_node == r.id.accesskit_id()
-                }
-                _ => false,
-            });
-        if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only) {
+        if pressed_now(&r) {
             pressed = true;
         }
     });
