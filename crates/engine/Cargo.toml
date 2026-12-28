@@ -29,6 +29,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
+# Compares file names as macOS does, in either Unicode form.
+icu_normalizer = "2"
 
 # Media Folders (`io::managed`) need a file system.
 [target.'cfg(any(unix, windows))'.dependencies]
