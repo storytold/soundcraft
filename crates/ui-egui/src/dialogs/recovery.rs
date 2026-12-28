@@ -132,16 +132,12 @@ fn answers(ui: &egui::Ui, button: &egui::Response) -> bool {
 }
 
 fn ago(secs: u64) -> String {
-    let (n, unit) = match secs {
+    // Whole phrases per unit and number: a language cannot make its plurals by appending a suffix.
+    let (n, one, many) = match secs {
         0..60 => return crate::localization::text("less than a minute ago").to_owned(),
-        60..3_600 => (secs / 60, "minute"),
-        3_600..86_400 => (secs / 3_600, "hour"),
-        _ => (secs / 86_400, "day"),
+        60..3_600 => (secs / 60, "{n} minute ago", "{n} minutes ago"),
+        3_600..86_400 => (secs / 3_600, "{n} hour ago", "{n} hours ago"),
+        _ => (secs / 86_400, "{n} day ago", "{n} days ago"),
     };
-    let unit = crate::localization::text(unit);
-    if n == 1 {
-        crate::localized_format!("{n} {unit} ago", n = n, unit = unit)
-    } else {
-        crate::localized_format!("{n} {unit}s ago", n = n, unit = unit)
-    }
+    crate::localization::format_named(if n == 1 { one } else { many }, &[("n", crate::localization::Arg::new(&n))])
 }

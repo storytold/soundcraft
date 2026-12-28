@@ -55,11 +55,14 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
     }
 }
 
-/// How long delay compensation makes the tracks of a session wait for the slowest one, and for the slowest aux.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Measured delay-compensation timing of a session before some of its plugins are omitted for a stem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Alignment {
     pub(crate) tracks: usize,
     pub(crate) auxes: usize,
+    // The independent-path solver needs omitted strip latencies and solved join clocks.
+    // Shared by the stems and by the measurement and render passes; never made on the audio thread.
+    pub(crate) path: Option<std::sync::Arc<super::path_pdc::PathTiming>>,
 }
 
 impl Alignment {
@@ -69,12 +72,38 @@ impl Alignment {
         // Nobody hears this block, so no instrument has to have its sounds.
         render.wait.for_files = false;
         while render.done == 0 && render.next_block(s).is_some() {}
-        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency }
+        let path = render.eng.path_pdc.as_ref().filter(|_| render.eng.path_pdc_active).map(|p| std::sync::Arc::new(p.timing()));
+        Self { tracks: render.eng.track_latency, auxes: render.eng.aux_latency, path }
+    }
+
+    /// A stem keeps soloed-out strips in its graph, with their plugins and sends removed. Their
+    /// (silent) routes still contribute the measured latency so the waits on audible joins stay
+    /// the same. The active strips always report their own actual measured latency.
+    pub(crate) fn path_latency(&self, t: &soundcraft_model::Track, soloed_out: bool, measured: usize) -> usize {
+        if let Some(path) = &self.path
+            && soloed_out
+            && t.instrument.is_none()
+            && t.mixer.inserts.iter().all(Option::is_none)
+            && t.mixer.sends.iter().all(Option::is_none)
+        {
+            measured.max(path.tracks.get(&t.id).copied().unwrap_or(0))
+        } else {
+            measured
+        }
     }
 }
 
 /// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
 const FIRST_BLOCK_TRIES: usize = 4;
+
+/// What a [`RangeRender`] takes from the mix.
+#[derive(Clone, Copy)]
+pub(crate) enum Tap {
+    Main,
+    Bus(BusId),
+    /// What a track plays before its fader. The track needs a pre-fader send.
+    PreFader(TrackId),
+}
 
 /// How long hosted instruments run on silence before a render, in seconds. An Ample Sound guitar
 /// needs about 0.13 s before it plays at full level (#2958).
@@ -96,8 +125,8 @@ const INSERT_SETTLE_SECONDS: f64 = 0.5;
 
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
-    eng: MixEngine,
-    bus: Option<BusId>,
+    pub(crate) eng: MixEngine,
+    tap: Tap,
     tmp: Vec<Vec<f32>>,
     start: Samples,
     done: usize,
@@ -127,7 +156,14 @@ impl RangeRender {
 
     /// The plugins that dropped out of the render so far ([`MixEngine::failed_plugins`]).
     pub fn failed_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
-        self.eng.failed_plugins(s, self.bus, self.rendered())
+        self.eng.failed_plugins(s, self.bus(), self.rendered())
+    }
+
+    fn bus(&self) -> Option<BusId> {
+        match self.tap {
+            Tap::Bus(id) => Some(id),
+            Tap::Main | Tap::PreFader(_) => None,
+        }
     }
 
     /// The tracks heard in the render so far ([`MixEngine::tracks_heard`]). The latency flush past the
@@ -137,19 +173,27 @@ impl RangeRender {
             self.start,
             self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency))).unwrap_or(i64::MAX)),
         );
-        self.eng.tracks_heard(s, self.bus, delivered)
+        self.eng.tracks_heard(s, self.bus(), delivered)
     }
 
     /// Renders the main mix over `range`, or `bus` when one is named.
     pub fn new(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Self {
-        let nch = source_channels(s, bus);
+        Self::tapped(s, bus.map_or(Tap::Main, Tap::Bus), range, block)
+    }
+
+    pub(crate) fn tapped(s: &Session, tap: Tap, range: Range, block: usize) -> Self {
+        let nch = match tap {
+            Tap::Main => source_channels(s, None),
+            Tap::Bus(bus) => source_channels(s, Some(bus)),
+            Tap::PreFader(t) => s.track(t).map_or(0, |t| strip_channels(t, main_channels(s))),
+        };
         let mut eng = MixEngine::new(s.sample_rate.as_f64() as f32, block);
         eng.set_offline(true);
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
         RangeRender {
             eng,
-            bus,
+            tap,
             tmp,
             start: range.start,
             done: 0,
@@ -178,13 +222,25 @@ impl RangeRender {
         self.wait = Wait::new(INSTRUMENT_SETTLE, limit);
     }
 
+    /// How late what `track` played before its fader in the last block still is in the render.
+    pub(crate) fn left_in(&self, track: TrackId) -> SignalAge {
+        match self.eng.strips.get(&track).map_or(SignalAge::Empty, |st| st.send_pre_age) {
+            SignalAge::Known(age) => SignalAge::Known(age.saturating_sub(self.latency as u64)),
+            age => age,
+        }
+    }
+
     fn render(&mut self, s: &Session, pos: Samples, n: usize) {
-        match self.bus {
-            Some(id) => {
+        match self.tap {
+            Tap::Bus(id) => {
                 self.eng.render(s, pos, n, &mut []);
                 self.eng.copy_bus(id, n, &mut self.tmp);
             }
-            None => self.eng.render(s, pos, n, &mut self.tmp),
+            Tap::PreFader(t) => {
+                self.eng.render(s, pos, n, &mut []);
+                self.eng.copy_pre_fader(t, n, &mut self.tmp);
+            }
+            Tap::Main => self.eng.render(s, pos, n, &mut self.tmp),
         }
     }
 
@@ -215,7 +271,12 @@ impl RangeRender {
             now.changed |= changed;
         }
         let range = Range::new(self.start, self.start.saturating_add(i64::try_from(self.total).unwrap_or(i64::MAX)));
-        now.changed |= self.eng.settle_inserts(s, self.bus, range, INSERT_SETTLE_SECONDS);
+        let heard = match self.tap {
+            // It feeds nothing, so nothing of it is heard in the mix.
+            Tap::PreFader(t) => crate::freeze::feeds(s, t).into_iter().chain([t]).collect(),
+            Tap::Main | Tap::Bus(_) => self.eng.tracks_heard(s, self.bus(), range),
+        };
+        now.changed |= self.eng.settle_inserts(s, &heard, self.start, INSERT_SETTLE_SECONDS);
         now.changed |= self.eng.idle_plugins();
         self.render(s, self.start, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
@@ -257,9 +318,10 @@ impl RangeRender {
         }
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.
-            self.latency = match self.bus {
-                Some(b) => self.eng.bus_latency(b),
-                None => self.eng.latency,
+            self.latency = match self.tap {
+                Tap::Bus(b) => self.eng.bus_latency(b),
+                Tap::PreFader(t) => self.eng.pre_fader_latency(s, t),
+                Tap::Main => self.eng.latency,
             };
             self.total = self.total.saturating_add(self.latency);
         }

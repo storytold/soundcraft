@@ -4,7 +4,6 @@
 //! ([`catalog::PLACEHOLDERS`]): they are never interactive and say so on hover, as the Preferences
 //! placeholders do.
 
-use crate::widgets::show_focus;
 use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
 use soundcraft_engine::catalog;
@@ -225,6 +224,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "event.add_key_change",
     "setup.current_timecode",
     "setup.current_feet_frames",
     "setup.video_sync_offset",
@@ -390,171 +390,17 @@ fn add_insert_sections(roots: &mut [MenuNode]) {
     }
 }
 
+/// The in-window menu bar, drawn through the shared craft-menu bar (`crate::menubar`).
 pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let t = crate::theme::Tokens::current();
-    let menu_entries_enabled = !app.ui.show_preferences;
-    let preferences_enabled = preferences_menu_enabled(app);
-    egui::Panel::top("menu_bar").exact_size(24.0).frame(egui::Frame::NONE.fill(t.menu_bar).inner_margin(egui::Margin::symmetric(8, 2))).show(
-        ui,
-        |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                let app_menu = ui.menu_button(crate::localization::text("SoundCraft"), |ui| {
-                    ui.add_enabled_ui(menu_entries_enabled, |ui| {
-                        if ui.button(crate::localization::text("About SoundCraft")).clicked() {
-                            app.ui.show_about = true;
-                        }
-                        if ui.add_enabled(preferences_enabled, egui::Button::new(crate::localization::text("Preferences..."))).clicked() {
-                            let _ = app.run("setup.preferences", json!({"value": true}));
-                        }
-                        // Nightly has no in-app updater: ArtCraft Launcher installs and updates it.
-                        if app.update_services_allowed() && ui.button(crate::localization::text("Check for Updates…")).clicked() {
-                            let _ = app.run("app.checkForUpdates", json!({}));
-                        }
-                        if ui.button(crate::localization::text("Session Info")).clicked() {
-                            app.ui.show_session_info = true;
-                        }
-                        if ui.button(crate::localization::text("Session Audio Health")).clicked() {
-                            let _ = app.run("window.audio_health", json!({"value": true}));
-                        }
-                        ui.separator();
-                        if ui.button(crate::localization::text("Quit")).clicked() {
-                            let _ = crate::dialogs::run_or_ask(app, "app.quit", json!({}));
-                        }
-                    });
-                });
-                show_focus(ui.painter(), app_menu.response.rect, &app_menu.response);
-                let extra = ui_aliases();
-                for root in tree() {
-                    let menu = ui.menu_button(crate::localization::text(&root.label), |ui| {
-                        scrolling(ui, |ui| {
-                            ui.add_enabled_ui(menu_entries_enabled, |ui| {
-                                for c in &root.children {
-                                    menu_node(app, ui, c, &extra);
-                                    if c.path == "File > Open" {
-                                        crate::recent::menu(app, ui);
-                                    }
-                                    if c.path == "Track > New..." {
-                                        instrument_menu(app, ui);
-                                    }
-                                }
-                                if root.path == "AudioSuite" {
-                                    ui.separator();
-                                    ui.label(
-                                        egui::RichText::new(crate::localization::text("Processes selected clips offline")).small().color(t.text_dim),
-                                    );
-                                }
-                                if root.path == "Window" {
-                                    ui.separator();
-                                    let mut separate = app.ui.mix_separate;
-                                    if ui
-                                        .checkbox(&mut separate, crate::localization::text("Mix in Separate Window"))
-                                        .on_hover_text(crate::localization::text("Show Edit and Mix at once, e.g. one per monitor"))
-                                        .changed()
-                                    {
-                                        let _ = run_ui_command(app, "window.mix_separate", &json!({"value": separate}));
-                                        ui.close();
-                                    }
-                                    let mut separate = app.ui.video_separate;
-                                    if crate::video_window::separate_unsupported(app).is_none()
-                                        && ui
-                                            .checkbox(&mut separate, crate::localization::text("Video in Separate Window"))
-                                            .on_hover_text(crate::localization::text(
-                                                "Show the picture in its own window, e.g. full screen on a second monitor",
-                                            ))
-                                            .changed()
-                                    {
-                                        let _ = run_ui_command(app, "window.video_separate", &json!({"value": separate}));
-                                        ui.close();
-                                    }
-                                }
-                            })
-                        });
-                    });
-                    show_focus(ui.painter(), menu.response.rect, &menu.response);
-                }
-                let title = format!(
-                    "{}{}  —  {}",
-                    app.engine.session().name,
-                    if app.engine.is_dirty() { " *" } else { "" },
-                    if app.ui.window == MainWindow::Edit || app.ui.mix_separate {
-                        crate::localization::text("Edit")
-                    } else {
-                        crate::localization::text("Mix")
-                    }
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(title).color(t.text_dim));
-                });
-            });
-        },
-    );
-}
-
-/// A menu taller than the window scrolls instead of running off its bottom edge (#1482).
-fn scrolling<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let max_h = (ui.ctx().content_rect().height() - 40.0).max(120.0);
-    egui::ScrollArea::vertical().max_height(max_h).show(ui, add).inner
-}
-
-/// Track › Instrument: the instrument picker for the selected instrument track (#374), or MIDI track. A MIDI track
-/// with no instrument of its own whose instrument sits in an insert gets only that instrument's name, greyed out, as
-/// in the native menu bar: it is changed in the insert, as its instrument row does, and nothing here would add a
-/// second instrument beside it.
-fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
-    match instrument_track(app.engine.session()) {
-        Some(id) => {
-            let held = app.engine.session().track(id).and_then(crate::mix_window::midi_instrument_insert_name);
-            ui.menu_button(crate::localization::text("Instrument"), |ui| match held {
-                Some(name) => {
-                    ui.add_enabled(false, egui::Button::new(name));
-                }
-                None => crate::mix_window::instrument_menu(app, ui, id),
-            });
-        }
-        None => {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
-                .on_disabled_hover_text(crate::localization::text("Select an instrument or MIDI track"));
-        }
-    }
+    crate::menubar::show(app, ui);
 }
 
 /// The first selected instrument track, in track order, or else the first selected MIDI track, which can have an
 /// instrument of its own too.
-fn instrument_track(s: &soundcraft_model::Session) -> Option<soundcraft_model::TrackId> {
+pub(crate) fn instrument_track(s: &soundcraft_model::Session) -> Option<soundcraft_model::TrackId> {
     use soundcraft_model::TrackKind;
     let first = |kind| s.tracks.iter().find(|t| t.kind == kind && s.edit.selected_tracks.contains(&t.id)).map(|t| t.id);
     first(TrackKind::Instrument).or_else(|| first(TrackKind::Midi))
-}
-
-fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str, &str)]) {
-    if !n.children.is_empty() {
-        ui.menu_button(crate::localization::text(&n.label).to_string(), |ui| {
-            scrolling(ui, |ui| {
-                for c in &n.children {
-                    menu_node(app, ui, c, extra);
-                }
-            });
-        });
-        return;
-    }
-    let id = command_for_path(&n.path, extra);
-    let (enabled, checked) = item_state(app, &n.path, id.as_deref());
-    let label = live_label(app, id.as_deref()).unwrap_or_else(|| crate::localization::text(&n.label).to_string());
-    let label = if checked { format!("✔ {label}") } else { label };
-    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or_default();
-    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(&shortcut, ui.ctx().os().is_mac()));
-    let response = ui.add_enabled(enabled, btn);
-    let response = if says_not_available_yet(&n.path, id.as_deref()) {
-        response.on_disabled_hover_text(crate::localization::text("Not available yet."))
-    } else {
-        response
-    };
-    if response.clicked()
-        && let Some(id) = id
-    {
-        invoke_menu(app, &id, &n.path);
-        ui.close();
-    }
 }
 
 /// Engine commands that only store state for a feature that isn't implemented yet, or that need a
@@ -619,7 +465,7 @@ pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window View
 
 /// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
 /// available yet." on hover.
-fn says_not_available_yet(path: &str, id: Option<&str>) -> bool {
+pub(crate) fn says_not_available_yet(path: &str, id: Option<&str>) -> bool {
     catalog::is_placeholder(path) || unavailable_parts(id.unwrap_or_default(), path).is_some()
 }
 
@@ -685,7 +531,7 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
 
 /// Preferences cannot replace audio resources while transport is active or another Preferences
 /// instance is already modal.
-fn preferences_menu_enabled(app: &SoundApp) -> bool {
+pub(crate) fn preferences_menu_enabled(app: &SoundApp) -> bool {
     !app.ui.show_preferences && !app.is_playing() && !app.engine.transport.recording
 }
 
@@ -694,6 +540,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     match id {
         Some("window.plugins") => app.ui.show_plugins,
         Some("window.plugin_browser") => app.ui.show_plugin_browser,
+        Some("clip.gain_bypass") => soundcraft_engine::cmd::selected_gain_is_bypassed(&app.engine),
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,
@@ -1004,6 +851,7 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "event.tempo_scale" => open_tempo_op(app, "scale"),
         "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        "track.freeze" => crate::freeze::start(app, json!({})),
         // Shows what the command returns in the Session Info window.
         "file.get_info" => app.ui.show_session_info = true,
         // Its dialog had no clip to show, and without one the command would reset the clips.
