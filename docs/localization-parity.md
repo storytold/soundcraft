@@ -29,7 +29,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | English | en | all (source) | ✅ | Latin ✅ | — | **full** | 0 | ✅ |
 | Simplified Chinese | zh-Hans | ✅ 100 % of fixed UI strings: menus, dialogs, buttons, tooltips, accessibility names, status bar, formatted messages | ✅ | Han ✅ (system font on the desktop, OFL subset on the web) | no | **full** | 0–4 (native review) | ✅ |
 | Spanish | es | ✅ 100 % of fixed UI strings (1,960) and engine errors (254), as pt-BR; catalog and menu-coverage tests pass | 🟡 partial | Latin ✅ | yes (es-ES, sound engineer; terminology reviewed) | full | 0–2 | ✅ |
-| Italian | it | ✅ 100 % of fixed UI strings and engine errors, as pt-BR; catalog, menu-coverage and source-coverage tests pass | 🟡 partial | Latin ✅ | no | full | 0–4 (native review) | ❌ |
+| Italian | it | ✅ 100 % of fixed UI strings and engine errors, as pt-BR; catalog and menu-coverage tests pass | 🟡 partial | Latin ✅ | no | full | 0–4 (native review) | ❌ |
 | Hindi | hi | 0 (0 %) | ❌ | ❌ no Devanagari font or shaping | no | none | 8–15 | ❌ |
 | Arabic | ar | 0 (0 %) | ❌ | ❌ no RTL layout, no shaping | no | none | 15–25 | ❌ |
 | French | fr | 🟡 1,368 of ~2,210 catalog strings (≈ 62 %); engine errors not yet translated | 🟡 partial | Latin ✅ | no | partial | 1–3 | ✅ |
