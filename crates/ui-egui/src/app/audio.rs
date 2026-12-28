@@ -691,18 +691,29 @@ impl SoundApp {
         }
     }
 
-    /// Takes `said` out of the status line, if it still shows it. Low Latency Monitoring's own note
-    /// after it stays: that is still so.
+    /// Takes `said` out of the status line, if it still shows it. What [`Self::note_after`] finds behind it stays: that is
+    /// still so.
     fn take_back(&mut self, said: &str) {
         if let Some(note) = self.note_after(said) {
             self.ui.status = note.to_string();
         }
     }
 
-    /// While the status line still shows `said`: Low Latency Monitoring's own note after it, or nothing.
+    /// While the status line still shows `said`: what was put behind it, or nothing. That is what is said about the
+    /// session's plugins, Low Latency Monitoring's own note, or both.
     pub(super) fn note_after(&self, said: &str) -> Option<&str> {
-        let note = self.ui.status.strip_prefix(said)?.trim_start();
-        (note.is_empty() || self.low_latency_said.as_ref().is_some_and(|l| l.note() == note)).then_some(note)
+        let behind = self.ui.status.strip_prefix(said)?.trim_start_matches(['.', ' ']);
+        let plugins = self.document_command_status.as_deref().and_then(|told| behind.strip_prefix(told));
+        let note = plugins.unwrap_or(behind).trim_start();
+        (note.is_empty() || self.low_latency_said.as_ref().is_some_and(|l| l.note() == note)).then_some(behind)
+    }
+
+    /// The status line without Low Latency Monitoring's own note at its end, and that note, empty if it isn't there.
+    pub(super) fn before_note(&self) -> (&str, &str) {
+        let note = self.low_latency_said.as_ref().map(LowLatency::note);
+        let said = note.and_then(|note| self.ui.status.strip_suffix(note.as_str())).map_or(self.ui.status.len(), str::len);
+        let (said, note) = self.ui.status.split_at(said);
+        (said.trim_end(), note)
     }
 
     /// Say what the open input delivers, from what its stream measured
@@ -1021,7 +1032,69 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
 
 #[cfg(test)]
 mod tests {
-    use super::{MeterDisplay, feed_meter};
+    use super::{LowLatency, MeterDisplay, OutputTrouble, Trouble, feed_meter};
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+
+    /// Puts a plugin that isn't installed on a track, with a player that can't start it.
+    fn add_a_missing_plugin(app: &mut crate::SoundApp) {
+        let track = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        app.engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:no.such.plugin"));
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+    }
+
+    const NOT_LOADED: &str = "clap:no.such.plugin on Vox isn't installed or didn't load, so the session plays without it.";
+
+    /// The frame in which a device fails as it did before may be the one that names the plugins of a session.
+    #[test]
+    fn a_device_that_fails_again_is_named_before_the_plugins_that_do_not_play() {
+        let fails: [fn(&mut crate::SoundApp); 2] =
+            [|app| app.input_failed(Trouble::Device("“Mic” is unavailable".into())), |app| app.output_failed(OutputTrouble::Gone, "Speakers")];
+        for fail in fails {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            fail(&mut app);
+            app.tell_plugin_trouble();
+            let warning = app.ui.status.clone();
+            add_a_missing_plugin(&mut app);
+            fail(&mut app);
+            app.tell_plugin_trouble();
+            let both = format!("{warning} {NOT_LOADED}");
+            assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str()), (both.as_str(), both.as_str()));
+        }
+    }
+
+    /// MIDI news still doesn't replace what is said about a device with the plugins named behind it, and they stay named
+    /// once the device is back.
+    #[test]
+    fn what_is_said_about_a_device_holds_with_the_plugins_that_do_not_play_after_it() {
+        for problem in ["The audio stopped.", "No audio input: busy"] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.say_audio_problem(problem.into(), false);
+            add_a_missing_plugin(&mut app);
+            app.tell_plugin_trouble();
+            assert!(app.ui.status.ends_with(NOT_LOADED) && app.shows_audio_problem(), "{}", app.ui.status);
+            let note = LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }.note();
+            app.show_low_latency_monitoring(Some(LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }));
+            assert!(app.ui.status.ends_with(&note) && app.shows_audio_problem(), "{}", app.ui.status);
+            app.take_back(problem);
+            assert_eq!(app.ui.status, format!("{NOT_LOADED} {note}"));
+        }
+    }
+
+    /// Low Latency Monitoring's note stands behind them if it is said in the same frame.
+    #[test]
+    fn what_was_said_about_the_plugins_goes_with_their_session_from_in_front_of_the_low_latency_note() {
+        for before in ["", "Opened Song."] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            add_a_missing_plugin(&mut app);
+            app.ui.say(before.into());
+            app.tell_plugin_trouble();
+            app.show_low_latency_monitoring(Some(LowLatency { direct: false, output: "Speakers".into(), input: "UFX".into() }));
+            let said = app.ui.status.clone();
+            app.document_replaced();
+            assert!(said.contains(NOT_LOADED), "{said}");
+            assert_eq!(app.ui.status, said.replace(NOT_LOADED, "").replace("  ", " ").trim_start());
+        }
+    }
 
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]

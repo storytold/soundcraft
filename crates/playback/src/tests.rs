@@ -2613,6 +2613,104 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
 }
 
 #[test]
+fn a_plugin_that_is_not_installed_is_reported_once() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+    for reported in [vec![((t, 0), PluginTrouble::NotLoaded)], vec![]] {
+        side.prepare(&s, &StateGenerations::new());
+        assert_eq!(side.take_trouble(&s), reported);
+    }
+}
+
+#[test]
+fn a_plugin_that_would_not_play_anyway_is_reported_once_it_would() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().inactive = true;
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert { active: false, ..Insert::new("clap:does.not.exist") });
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(side.take_trouble(&s), []);
+    s.track_mut(t).unwrap().inactive = false;
+    assert_eq!(side.take_trouble(&s), [], "the insert is still inactive");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().active = true;
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(side.take_trouble(&s), [((t, 0), PluginTrouble::NotLoaded)]);
+    assert_eq!(side.take_trouble(&s), [], "once");
+}
+
+/// A frozen track is heard with the plugins it was rendered with, unless the file of that render is missing.
+#[test]
+fn a_plugin_of_a_frozen_track_is_reported_once_the_track_plays_live() {
+    use soundcraft_model::{ChannelFormat, Insert, SourceAudio, SourceId, TrackKind};
+    let source = SourceId(7);
+    for rendered in [true, false] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Mono, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:does.not.exist"));
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+        if rendered {
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+            s.pool.insert(source, Arc::new(SourceAudio::new(audio)));
+        }
+        soundcraft_mix::set_frozen_source(&mut s, t, Some(source));
+        side.prepare(&s, &StateGenerations::new());
+        let mut told = side.take_trouble(&s);
+        assert_eq!(told.is_empty(), rendered);
+        soundcraft_mix::set_frozen_source(&mut s, t, None);
+        side.prepare(&s, &StateGenerations::new());
+        told.extend(side.take_trouble(&s));
+        told.sort_by_key(|(slot, _)| *slot);
+        assert_eq!(told, [((t, 0), PluginTrouble::NotLoaded), ((t, soundcraft_mix::INSTRUMENT_SLOT), PluginTrouble::NotLoaded)], "each once");
+    }
+}
+
+/// A frozen return plays live while a solo, or a live input on a track that feeds it, can change what reaches it.
+#[test]
+fn a_plugin_of_a_frozen_return_is_reported_once_the_return_plays_live() {
+    use soundcraft_model::{ChannelFormat, Insert, Route, SendSlot, SourceAudio, SourceId, Track, TrackKind};
+    let ways: [fn(&mut Track); 2] = [|t| t.mixer.solo = true, |t| t.mixer.input_monitor = true];
+    for go_live in ways {
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = soundcraft_model::Session::default();
+        let bus = s.add_bus("fx", ChannelFormat::Mono);
+        let feeder = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(feeder).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        s.track_mut(aux).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+        s.pool.insert(SourceId(7), Arc::new(SourceAudio::new(audio)));
+        soundcraft_mix::set_frozen_source(&mut s, aux, Some(SourceId(7)));
+        for reported in [vec![], vec![((aux, 0), PluginTrouble::NotLoaded)], vec![]] {
+            side.prepare(&s, &StateGenerations::new());
+            assert_eq!(side.take_trouble(&s), reported);
+            go_live(s.track_mut(feeder).unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_plugin_that_left_its_slot_before_it_was_reported_is_not_reported() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    for next in [Some(Insert::new("compressor")), None] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        for insert in [Some(Insert::new("clap:does.not.exist")), next] {
+            s.track_mut(t).unwrap().mixer.inserts[0] = insert;
+            side.prepare(&s, &StateGenerations::new());
+        }
+        assert_eq!(side.take_trouble(&s), []);
+    }
+}
+
+#[test]
 fn with_the_output_gone_only_removed_or_replaced_plugins_are_forgotten() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     let mut side = Side::new(48_000.0, channel().1);
