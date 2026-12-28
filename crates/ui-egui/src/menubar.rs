@@ -71,7 +71,9 @@ fn node(app: &SoundApp, n: &MenuNode, extra: &[(&str, &str)], mac: bool) -> Node
     Node::submenu(text(&n.label), children).keyed(n.path.clone()).open_with_disabled_children(true)
 }
 
-/// File › Open Recent: the recent sessions, newest first; a missing one shows, disabled, with "(missing)".
+/// File › Open Recent: the recent sessions, newest first; a missing one shows, disabled, with "(missing)". A row's
+/// command carries its place in the list too: the list can hold a path twice (a saved or set one is not made unique),
+/// and the bar panics on two rows of one level on one command.
 fn recent(app: &SoundApp, exists: &[bool]) -> Node {
     // A take being recorded refuses Open Session, so its rows are disabled too, as in the menu a host draws.
     let waits = app.engine.blocked_while_recording("session.open");
@@ -84,7 +86,7 @@ fn recent(app: &SoundApp, exists: &[bool]) -> Node {
             let here = exists.get(i).copied().unwrap_or(true);
             let name = crate::dialogs::recent::label(path);
             let label = if here { name } else { crate::localized_format!("{}  (missing)", name) };
-            let item = Item::new(app_row("open_recent", json!({ "path": path })), label).enabled(here && !waits).tooltip(path.clone());
+            let item = Item::new(app_row("open_recent", json!({ "path": path, "index": i })), label).enabled(here && !waits).tooltip(path.clone());
             let why =
                 if here { format!("{path}\n{}", text("Stop recording first")) } else { crate::localized_format!("{path}\nnot found", path = path) };
             Node::Item(item.disabled_reason(why))
@@ -215,9 +217,26 @@ fn instrument_body(app: &mut SoundApp, ui: &mut egui::Ui) {
         let more = crate::localized_format!("{n} more: type to narrow the list", n = choices.len() - MAX_INSTRUMENT_ROWS);
         MenuItem::heading(more).show(ui);
     }
-    // A host not scanned yet: its instruments show once its scan (in helper processes) is done.
+    // A host not scanned yet: its instruments show once its scan is done. While one runs the row gives way to its
+    // progress, and frames keep coming for it. Where it would run in this process (no helper processes), a note above
+    // the row says the window freezes until it ends.
     for format in unscanned {
-        let label = text(if format == "CLAP" { "Scan CLAP" } else { "Scan VST3" });
+        let clap = format == "CLAP";
+        let (running, progress, in_process) = if clap {
+            (soundcraft_clap_host::scan_running(), soundcraft_clap_host::scan_progress(), soundcraft_clap_host::scans_in_process())
+        } else {
+            (soundcraft_vst3_host::scan_running(), soundcraft_vst3_host::scan_progress(), soundcraft_vst3_host::scans_in_process())
+        };
+        if running {
+            let (done, total) = progress.unwrap_or((0, 0));
+            MenuItem::heading(crate::mix_window::scanning_text(done, total)).show(ui);
+            ui.ctx().request_repaint_after(crate::mix_window::SCAN_REFRESH);
+            continue;
+        }
+        if in_process {
+            MenuItem::heading(crate::mix_window::in_process_scan_note()).show(ui);
+        }
+        let label = text(if clap { "Scan CLAP" } else { "Scan VST3" });
         MenuItem::command(app_row("scan", json!({ "format": format }))).label(label).id_salt(("scan", format)).show(ui);
     }
     ui.data_mut(|d| d.insert_temp(id, (frame, query)));
@@ -435,10 +454,14 @@ fn run_rows(app: &mut SoundApp, rows: &[CommandRef]) {
     // which `release_agent_input` leaves in place for this and `end_agent_input` lets go of right after.
     let roots = app.agent_input_roots.clone();
     let _language = crate::localization::enter(app.ui.language);
+    // Inside the guard the host gives the UI pass: a panic in a row's handler autosaves a dirty session and the app
+    // carries on, as it did when the row ran in `ui`. `confine` restores the roots as the panic unwinds through it.
     soundcraft_engine::file_access::confine(roots.as_ref(), || {
-        for command in rows {
-            dispatch(app, command);
-        }
+        app.guarded(|app| {
+            for command in rows {
+                dispatch(app, command);
+            }
+        });
     });
 }
 
@@ -504,18 +527,20 @@ pub fn dispatch(app: &mut SoundApp, command: &CommandRef) {
                 let _ = crate::mix_window::drop_instrument(app, crate::state::InstrumentDrag { track }, to, copy);
             }
         }
-        // In the background, as the Mix window's picker scans: this runs before the frame's input, so waiting for a
-        // scan here would freeze the window.
-        "scan" => {
-            let scanning = match p.get("format").and_then(Value::as_str) {
-                Some("CLAP") => matches!(soundcraft_clap_host::scan_in_background(), soundcraft_clap_host::ScanState::Scanning { .. }),
-                Some("VST3") => matches!(soundcraft_vst3_host::scan_in_background(), soundcraft_vst3_host::ScanState::Scanning { .. }),
-                _ => false,
-            };
-            if scanning {
-                app.ui.status = text("Scanning plugins…");
+        // In the background where helper processes can scan, as the Mix window's picker does (without them it runs on
+        // this thread, and the row's note said so). The scan is followed (`menus::dynamic::follow_scans`), so frames
+        // keep coming until it ends and the picker shows its progress and then the list.
+        "scan" => match p.get("format").and_then(Value::as_str) {
+            Some("CLAP") => {
+                app.menu_scans.clap = true;
+                soundcraft_clap_host::scan_in_background();
             }
-        }
+            Some("VST3") => {
+                app.menu_scans.vst3 = true;
+                soundcraft_vst3_host::scan_in_background();
+            }
+            _ => {}
+        },
         "editor_open" | "editor_close" => {
             if let (Some(track), Some(player)) = (track(), &app.player) {
                 let slot = soundcraft_mix::INSTRUMENT_SLOT;
@@ -728,6 +753,22 @@ mod tests {
         assert_eq!(edit_states(&mut app).revision(), states, "unchanged edit states keep their revision");
         app.engine.execute("edit.undo", &json!({})).unwrap();
         assert_ne!(edit_states(&mut app).revision(), states, "an undo changes Undo's state");
+    }
+
+    /// A recent list that holds a path twice (a saved or set list is not made unique) still gives each row its own
+    /// command, and each row opens its path.
+    #[test]
+    fn a_path_twice_in_the_recent_list_gives_two_distinct_rows() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.recent_sessions = vec!["/nowhere/a.scraft".into(), "/nowhere/a.scraft".into()];
+        let node = recent(&app, &[true, true]);
+        let Node::Submenu { children, .. } = node else { panic!("a submenu") };
+        let mut all = Vec::new();
+        rows(&children, "Open Recent", &mut all);
+        let opens: Vec<_> = all.iter().filter(|(_, i)| i.command.params["row"] == "open_recent").collect();
+        assert_eq!(opens.len(), 2);
+        assert_ne!(opens[0].1.command, opens[1].1.command, "one command each");
+        assert!(opens.iter().all(|(_, i)| i.command.params["path"] == "/nowhere/a.scraft"));
     }
 
     /// The bar keys a row by its command: two rows of one level on the same `CommandRef` panic when the menu opens.
