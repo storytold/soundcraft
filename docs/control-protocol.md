@@ -62,9 +62,15 @@ Each run of `soundcraft --control <port>` makes a new random token and keeps it 
 your user account can read: `control-<port>.token` in the settings folder (see
 `SOUNDCRAFT_CONFIG_DIR` above), or `soundcraft-control-<port>.token` in the temp folder when the
 run has no settings folder. The app prints the file's path as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`;
-the token itself is never printed or logged. If the token can't be made, no control server starts.
-The file is removed when the app quits; one a crash left behind is replaced by the next run on that
-port.
+the token itself is never printed or logged. The token is made on the control thread of the app, so
+the window doesn't wait for it: the app tries up to four times, waiting 1 s, 2 s and 4 s between
+tries (the owner-only helper of a loaded Windows machine can take up to 10 s a try), so
+`SOUNDCRAFT_CONTROL_PORT=…` can come about 47 s after launch. A failure that trying again can't
+fix (the settings folder can't be made, or the old token file can't be replaced) ends the tries at
+once. If the token can't be made, no control
+server starts: the app logs the reason and prints it on one line as `SOUNDCRAFT_CONTROL_ERROR=<why>`
+instead of the port. The file is removed when the app quits; one a crash left behind is replaced by
+the next run on that port.
 
 A connection must sign in before its first request. Either send the token in one line:
 
