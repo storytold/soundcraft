@@ -181,6 +181,7 @@ impl SoundApp {
                     // The input waits for a callback of an earlier try: the pass starts once it is
                     // armed (`poll_arming`, after each frame's transport requests).
                     self.record_arming = Some(takes);
+                    self.record_arming_from_stop = !self.is_playing();
                     return;
                 }
                 Err(err) => {
@@ -196,12 +197,13 @@ impl SoundApp {
                 crate::localization::text("Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)").into();
             return;
         };
-        self.start_pass(takes, armed_at);
+        self.start_pass(takes, armed_at, false);
     }
 
     /// Arm the input for the pass waiting since `start_recording` (`record_arming`), once the
     /// input callback it waits for has ended, and start the pass from where the playhead stands
-    /// then. Called every frame.
+    /// then. A pass asked for from stop starts as a pass from stop, also when a Play started the
+    /// transport while it waited. Called every frame.
     fn poll_arming(&mut self) {
         // Playback that ended by itself (its end reached) while the pass waited: the read-back
         // below only notices it afterwards, and the pass would start on a playback that is over.
@@ -211,6 +213,7 @@ impl SoundApp {
             return;
         }
         let Some(takes) = self.record_arming.take() else { return };
+        let from_stop = self.record_arming_from_stop;
         let still = self.position();
         let player = self.player.as_ref();
         let Some(r) = &mut self.recorder else {
@@ -218,7 +221,7 @@ impl SoundApp {
             return;
         };
         match r.retry_arm(&|| player.map_or(still, soundcraft_playback::Player::position)) {
-            Ok(soundcraft_playback::record::Armed::At(at)) => self.start_pass(takes, Some(at)),
+            Ok(soundcraft_playback::record::Armed::At(at)) => self.start_pass(takes, Some(at), from_stop),
             Ok(soundcraft_playback::record::Armed::Waiting) => self.record_arming = Some(takes),
             Err(err) => self.ui.status = crate::localized_format!("Cannot record: {err}", err = err),
         }
@@ -253,14 +256,17 @@ impl SoundApp {
     }
 
     /// Start the record pass whose input is armed (at `armed_at`, the audio engine's playhead; `None`
-    /// for a pass of MIDI alone) for `takes`.
-    fn start_pass(&mut self, takes: Vec<soundcraft_engine::io::Take>, armed_at: Option<Samples>) {
+    /// for a pass of MIDI alone) for `takes`. A pass punched in while the transport plays is an
+    /// on-the-fly pass, unless it was asked for from stop (`from_stop`) and waited: that one starts
+    /// from stop, with the selection's punch range, pre-roll and loop record, though a Play has
+    /// started the transport meanwhile.
+    fn start_pass(&mut self, takes: Vec<soundcraft_engine::io::Take>, armed_at: Option<Samples>, from_stop: bool) {
         self.lost_shown = 0;
         self.begin_midi_take();
         if let Some(p) = &self.player {
             p.set_recording(true);
         }
-        let already_playing = self.is_playing();
+        let already_playing = self.is_playing() && !from_stop;
         self.engine.transport.recording = true;
         self.record_heard_lag = None;
         if already_playing {
@@ -1196,6 +1202,26 @@ mod tests {
         assert!(app.record_arming.is_none(), "the waiting pass is gone");
         assert!(!app.engine.transport.recording, "and it did not start");
         assert_eq!(&*app.ui.status, "before", "quietly: nothing was tried");
+    }
+
+    /// A pass asked for from stop that waited to be armed, and a Play that started the transport
+    /// meanwhile: it starts as a pass from stop, with the selection's punch range, not as a punch
+    /// on the fly at the playhead.
+    #[test]
+    fn a_pass_from_stop_that_waited_while_play_started_the_transport_keeps_its_punch_range() {
+        let sel = Range::new(10_000, 20_000);
+        for (from_stop, start, punch) in [(true, 10_000, Some(sel)), (false, 100_256, None)] {
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.engine.session_mut().edit.selection = sel;
+            app.start_play(100_000, None, None);
+            assert!(app.is_playing());
+            app.start_pass(Vec::new(), Some(100_256), from_stop);
+            assert!(app.engine.transport.recording, "from_stop {from_stop}");
+            assert_eq!(app.record_start, start, "from_stop {from_stop}: where the pass starts");
+            assert_eq!(app.punch, punch, "from_stop {from_stop}: the punch range");
+        }
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)

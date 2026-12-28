@@ -510,6 +510,10 @@ pub struct SoundApp {
     record_heard_lag: Option<Samples>,
     /// The takes of a record pass whose input waits to be armed (`SoundApp::poll_arming`).
     record_arming: Option<Vec<soundcraft_engine::io::Take>>,
+    /// Whether the pass waiting in `record_arming` was asked for while the transport stood: it
+    /// starts as a pass from stop (the selection's punch range, pre-roll and loop record), also
+    /// when a Play has started the transport meanwhile.
+    record_arming_from_stop: bool,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
