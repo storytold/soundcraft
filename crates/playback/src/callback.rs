@@ -2325,6 +2325,54 @@ pub(crate) fn play_stored_params(plugin: &mut dyn Plugin, s: &Session, spec: &so
     }
 }
 
+/// State bytes are opaque. Write base values on an isolated instance so saving never moves
+/// a knob in the playing instance. A failed restore or write counts as an unread state.
+fn capture_reader(plugin: &mut dyn Plugin, rate: f32, ch: usize) -> Option<Box<dyn PluginStateReader>> {
+    let mut reader = plugin.state_reader()?;
+    let info = plugin.info();
+    let Some(shared) = plugin.automation_bases() else { return Some(reader) };
+    *shared = soundcraft_dsp::AutomationBases::new(info.params.len());
+    let bases = shared.clone();
+    Some(Box::new(move || {
+        // A hold can end while the plugin writes the bytes, or begin before it finishes.
+        let held_values = || info.params.iter().enumerate().filter_map(|(i, p)| Some((p.id, bases.get(i)?))).collect::<Vec<_>>();
+        let mut held = held_values();
+        let data = reader.save_state()?;
+        if held != held_values() {
+            return None;
+        }
+        if held.is_empty() {
+            return Some(data);
+        }
+        let mut copy = soundcraft_mix::create_instance(info.id, Some(&data), rate, BLOCK, ch)?;
+        if copy.refused_state {
+            return None;
+        }
+        let mut silence = vec![vec![0.; BLOCK]; ch];
+        while !held.is_empty() {
+            let before = held.len();
+            let mut rejected = false;
+            held.retain(|&(id, value)| match copy.plugin.admit_param(id, value) {
+                ParamAdmission::Accepted => false,
+                ParamAdmission::Retry => true,
+                ParamAdmission::Rejected => {
+                    rejected = true;
+                    false
+                }
+            });
+            if rejected || before == held.len() {
+                return None;
+            }
+            for samples in &mut silence {
+                samples.fill(0.);
+            }
+            copy.plugin.process(&mut silence, BLOCK);
+        }
+        let mut corrected = copy.plugin.state_reader()?;
+        corrected.save_state()
+    }))
+}
+
 /// UI-thread bookkeeping of the third-party instances the audio thread holds.
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
@@ -3293,7 +3341,7 @@ impl Side {
                     soundcraft_mix::start_instance(plugin.as_mut(), spec.ch, BLOCK);
                 }
                 slot.editor = plugin.editor();
-                slot.state = plugin.state_reader();
+                slot.state = capture_reader(plugin.as_mut(), rate, spec.ch);
                 if !refused_state && plan.frozen.contains(&spec.track) && plan.plays_input.contains(&spec.track) {
                     slot.held = slot.state.as_mut().and_then(|r| r.save_state());
                 }

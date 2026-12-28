@@ -1793,6 +1793,9 @@ fn release_inactive_holds(slot: &mut PluginSlot, ins: &soundcraft_model::Insert,
         if plugin_param_id(slot, param).is_some_and(|id| !ins.params.contains_key(id)) && !give_back(slot, param) {
             return false;
         }
+        if let Some(bases) = slot.plugin.automation_bases() {
+            bases.set(param, None);
+        }
         slot.holds.swap_remove(i);
         if let Some(state) = slot.params.get_mut(param) {
             state.hold = None;
@@ -1819,6 +1822,11 @@ fn drive_unstored_lane(slot: &mut PluginSlot, name: &str, lane: &AutomationLane,
             }
             // Before the first write, so the lane can give the parameter back.
             note_own(slot, param);
+            if let Some(Own::Value(base)) = slot.params.get(param).map(|p| p.own)
+                && let Some(bases) = slot.plugin.automation_bases()
+            {
+                bases.set(param, Some(base));
+            }
             slot.holds.push(LaneHold { param, last: f32::NAN, settled: f32::NAN });
             if let Some(state) = slot.params.get_mut(param) {
                 state.hold = Some(i);

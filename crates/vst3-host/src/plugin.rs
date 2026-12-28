@@ -203,6 +203,7 @@ impl Curve {
 /// values are plain (display) values with their names and ranges in `info().params`.
 pub struct Vst3Plugin {
     inst: Hosted,
+    bases: soundcraft_dsp::AutomationBases,
     info: &'static PluginInfo,
     /// VST3 id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -304,6 +305,7 @@ impl Vst3Plugin {
             .collect();
         let units: Vec<String> = ids.iter().map(|id| reported.iter().find(|p| p.id == *id).map(|p| p.units.clone()).unwrap_or_default()).collect();
         let mut p = Vst3Plugin {
+            bases: Default::default(),
             info,
             values: info.params.iter().map(|p| p.default).collect(),
             normalized: vec![None; ids.len()],
@@ -687,6 +689,10 @@ fn queue_param(pending: &mut Vec<(u32, f64, u64)>, id: u32, normalized: Option<f
 }
 
 impl Plugin for Vst3Plugin {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }

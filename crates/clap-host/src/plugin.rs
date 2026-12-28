@@ -37,6 +37,7 @@ enum NoteMode {
 /// their human names are in `info().params`.
 pub struct ClapPlugin {
     inst: Hosted,
+    bases: soundcraft_dsp::AutomationBases,
     info: &'static PluginInfo,
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -77,6 +78,7 @@ impl ClapPlugin {
         let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         ClapPlugin {
             inst: Hosted::new(inst),
+            bases: Default::default(),
             info,
             ids,
             values,
@@ -303,6 +305,10 @@ fn read_output(outputs: &PortBuffers, port: usize, io: &mut [Vec<f32>], ch: usiz
 }
 
 impl Plugin for ClapPlugin {
+    fn automation_bases(&mut self) -> Option<&mut soundcraft_dsp::AutomationBases> {
+        Some(&mut self.bases)
+    }
+
     fn info(&self) -> &'static PluginInfo {
         self.info
     }

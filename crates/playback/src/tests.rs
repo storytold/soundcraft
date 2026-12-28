@@ -8561,3 +8561,41 @@ fn a_new_input_is_made_and_let_go_off_the_audio_thread() {
     next.fill(&mut [0.0; 2048], 2);
     assert_eq!(next.mix.input[0].as_ptr(), made);
 }
+
+#[test]
+fn captured_state_restores_the_gain_under_an_unstored_lane() {
+    use soundcraft_model::{AutoParam, AutomationMode, Insert};
+    clap_fixture::fixture_dir();
+    let (_, mut audio, tx) = tone_session();
+    let mut s = (*audio.session).clone();
+    let first = s.tracks[0].id;
+    let second = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+    let id = "clap:org.soundcraft.test.gain";
+    for (t, base) in [(first, 0.5), (second, 0.75)] {
+        let track = s.track_mut(t).unwrap();
+        let mut ins = Insert::new(id);
+        ins.set_state_bytes(&gain_state(base));
+        track.mixer.inserts[0] = Some(ins);
+        track.mixer.automation_mode = AutomationMode::Read;
+        track.lane_mut(&AutoParam::Plugin { slot: 0, param: "7".into() }).set_point(0, 1.5);
+    }
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut made = side.prepare(&s, &StateGenerations::new());
+    let mut live = made.iter_mut().find(|p| p.track == first).unwrap().plugin.state_reader().unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), made, None)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    audio.fill(&mut [0.; 1024], 2);
+    assert_eq!(live.save_state(), Some(gain_state(1.5)));
+    let (states, failed) = side.capture_states_checked();
+    assert!(failed.is_empty());
+    assert_eq!(states, vec![(first, 0, gain_state(0.5)), (second, 0, gain_state(0.75))]);
+    assert_eq!(live.save_state(), Some(gain_state(1.5)), "capture left the playing instance alone");
+    let mut restored = soundcraft_mix::create_instance(id, Some(&states[0].2), 48_000., BLOCK, 2).unwrap();
+    assert!(!restored.refused_state);
+    assert_eq!(gain_of(restored.plugin.as_mut()), 0.5);
+    s.tracks[0].automation.clear();
+    let made = side.prepare(&s, &StateGenerations::new());
+    tx.send(Cmd::Session(Arc::new(s), made, None)).unwrap();
+    audio.fill(&mut [0.; 1024], 2);
+    assert_eq!(live.save_state(), Some(gain_state(0.5)));
+}

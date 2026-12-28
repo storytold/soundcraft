@@ -268,6 +268,26 @@ pub enum ParamAdmission {
     Rejected,
 }
 
+/// Values to return to after automation. Allocated with the state reader on the control thread.
+/// The mixer publishes a finite value before the first lane write and clears it on release.
+#[derive(Clone, Default)]
+pub struct AutomationBases(std::sync::Arc<[std::sync::atomic::AtomicU32]>);
+
+impl AutomationBases {
+    pub fn new(count: usize) -> Self {
+        Self((0..count).map(|_| std::sync::atomic::AtomicU32::new(f32::NAN.to_bits())).collect())
+    }
+    pub fn set(&self, index: usize, base: Option<f32>) {
+        if let Some(value) = self.0.get(index) {
+            value.store(base.unwrap_or(f32::NAN).to_bits(), std::sync::atomic::Ordering::Release);
+        }
+    }
+    pub fn get(&self, index: usize) -> Option<f32> {
+        let value = f32::from_bits(self.0.get(index)?.load(std::sync::atomic::Ordering::Acquire));
+        value.is_finite().then_some(value)
+    }
+}
+
 /// A realtime audio processor or instrument.
 ///
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
@@ -278,6 +298,10 @@ pub enum ParamAdmission {
 /// after one `set_transport` and one set of note events for the whole block: a built-in
 /// instrument keeps the events past `frames` for the calls after it.
 pub trait Plugin: Send {
+    /// Shared only with this instance's state reader, when it has one.
+    fn automation_bases(&mut self) -> Option<&mut AutomationBases> {
+        None
+    }
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
     /// The plugin renders offline (a bounce: faster or slower than realtime, no deadline) rather
