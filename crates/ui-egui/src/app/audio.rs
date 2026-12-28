@@ -27,7 +27,9 @@ impl SoundApp {
             // closed here, on the main thread, or they would stay on screen orphaned.
             p.close_editors();
         }
-        // The input reopens on the next record or monitor with the new choice.
+        // The input reopens on the next record or monitor with the new choice. A pass waiting to be
+        // armed on the old input is given up.
+        self.cancel_arming();
         self.recorder = None;
         self.recorder_failed = false;
         let player = reopen(&mut self.player, &self.ui.audio, || {
@@ -108,6 +110,8 @@ impl SoundApp {
         }
         let (what, then) = match trouble {
             Trouble::Device(what) => {
+                // A pass waiting to be armed on the lost input is given up, quietly: the status below stays.
+                self.cancel_arming();
                 self.recorder = None;
                 self.recorder_failed = true;
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
@@ -130,6 +134,7 @@ impl SoundApp {
             // Its plugin editors go with it; closed here, on the main thread (see `apply_audio_config`).
             p.close_editors();
         }
+        self.cancel_arming();
         self.recorder = None;
         self.recorder_failed = false;
         let player = reopen(&mut self.player, &self.ui.audio, || {

@@ -203,6 +203,13 @@ impl SoundApp {
     /// input callback it waits for has ended, and start the pass from where the playhead stands
     /// then. Called every frame.
     fn poll_arming(&mut self) {
+        // Playback that ended by itself (its end reached) while the pass waited: the read-back
+        // below only notices it afterwards, and the pass would start on a playback that is over.
+        // A pass from stop (the transport not playing) is not affected.
+        if self.record_arming.is_some() && self.engine.transport.playing && self.player.as_ref().is_some_and(|p| !p.is_playing()) {
+            self.cancel_arming();
+            return;
+        }
         let Some(takes) = self.record_arming.take() else { return };
         let still = self.position();
         let player = self.player.as_ref();
@@ -237,7 +244,7 @@ impl SoundApp {
     }
 
     /// Give up the pass waiting to be armed (`record_arming`), if there is one: its take files go.
-    fn cancel_arming(&mut self) -> bool {
+    pub(super) fn cancel_arming(&mut self) -> bool {
         let waiting = self.record_arming.take().is_some();
         if let Some(r) = &mut self.recorder {
             r.cancel_arm();
@@ -1149,7 +1156,11 @@ mod tests {
             app.engine.transport_requests.push(TransportRequest::Record);
             app.handle_transport(0.0);
             assert!(app.engine.transport.recording, "{from} -> {to}: recording: {}", app.ui.status);
-            assert_eq!(app.record_start, to, "{from} -> {to}: the punch-in is the Locate");
+            // The pass is MIDI only, so the punch reads the audio engine's playhead live: the clock
+            // thread may have taken the Locate and rendered some callbacks before that read. It is
+            // from the Locate and some callbacks on (the range is far wider than a few callbacks,
+            // and still short of the playhead from before the Locate in each case).
+            assert!((to..to + 400_000).contains(&app.record_start), "{from} -> {to}: the punch-in is the Locate: {}", app.record_start);
             wait_for(&mut app, "the Locate", &|a| a.player.as_ref().is_some_and(|p| p.position() > to + 4_800));
             let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
             feed.receive(0, &[0x90, 60, 100]);
@@ -1167,6 +1178,24 @@ mod tests {
             let ClipContent::Midi { sequence } = &new.content else { panic!("not a MIDI clip") };
             assert_eq!(sequence.notes.len(), 1, "{from} -> {to}: the note is in the take");
         }
+    }
+
+    /// Playback that ended by itself while a pass waited to be armed: the pass is given up, not
+    /// started on a playback that is over (the read-back that notices the end comes after the retry).
+    #[test]
+    fn a_pass_waiting_while_playback_ends_by_itself_is_given_up() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        // The transport still shows playing, the audio engine does not: its end was reached.
+        app.engine.transport.playing = true;
+        assert!(!app.player.as_ref().unwrap().is_playing());
+        app.record_arming = Some(Vec::new());
+        app.ui.status = "before".into();
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_none(), "the waiting pass is gone");
+        assert!(!app.engine.transport.recording, "and it did not start");
+        assert_eq!(&*app.ui.status, "before", "quietly: nothing was tried");
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)

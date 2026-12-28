@@ -216,6 +216,10 @@ pub(crate) struct AudioState {
     /// the UI thread does while a callback renders.
     #[cfg(test)]
     pub(crate) after_commands: Option<Box<dyn FnMut() + Send>>,
+    /// Called before each block is rendered, for tests of what the UI thread reads between the
+    /// blocks of one callback.
+    #[cfg(test)]
+    pub(crate) before_block: Option<Box<dyn FnMut() + Send>>,
     /// Retired plugin instances go back to the UI thread to be dropped there.
     garbage: Sender<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<SyncSender<Arc<Session>>>,
@@ -288,6 +292,8 @@ impl AudioState {
             before_capture: None,
             #[cfg(test)]
             after_commands: None,
+            #[cfg(test)]
+            before_block: None,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
         }
@@ -724,6 +730,10 @@ impl AudioState {
 
     /// Render the next block at the session rate into `pending`.
     fn render_next(&mut self, quantum: usize) {
+        #[cfg(test)]
+        if let Some(hook) = &mut self.before_block {
+            hook();
+        }
         let mut n = quantum.clamp(1, BLOCK);
         if let Some(l) = self.looped
             && self.pos >= l.end
@@ -745,6 +755,8 @@ impl AudioState {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = None;
                 }
+                // The UI reads where playback stopped once it sees it stopped.
+                self.shared.position.store(self.pos, Ordering::Relaxed);
                 self.playing = false;
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
@@ -782,8 +794,9 @@ impl AudioState {
         self.pending_len = n;
         self.publish_meters();
         if self.playing {
+            // The UI reads the playhead once per callback (stored at the end of `fill`), not
+            // between the blocks of one.
             self.pos += n as i64;
-            self.shared.position.store(self.pos, Ordering::Relaxed);
         }
     }
 
@@ -951,6 +964,11 @@ impl AudioState {
             };
             write_frame(frame, channels, nch, sounding, &self.fold, sample);
             self.read += step;
+        }
+        // One store for the callback: a callback of several blocks does not show the UI a
+        // playhead from the middle of it (a punch reads it while arming).
+        if self.playing {
+            self.shared.position.store(self.pos, Ordering::Relaxed);
         }
     }
 }
