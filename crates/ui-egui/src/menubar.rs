@@ -73,6 +73,8 @@ fn node(app: &SoundApp, n: &MenuNode, extra: &[(&str, &str)], mac: bool) -> Node
 
 /// File › Open Recent: the recent sessions, newest first; a missing one shows, disabled, with "(missing)".
 fn recent(app: &SoundApp, exists: &[bool]) -> Node {
+    // A take being recorded refuses Open Session, so its rows are disabled too, as in the menu a host draws.
+    let waits = app.engine.blocked_while_recording("session.open");
     let mut rows: Vec<Node> = app
         .ui
         .recent_sessions
@@ -82,8 +84,10 @@ fn recent(app: &SoundApp, exists: &[bool]) -> Node {
             let here = exists.get(i).copied().unwrap_or(true);
             let name = crate::dialogs::recent::label(path);
             let label = if here { name } else { crate::localized_format!("{}  (missing)", name) };
-            let item = Item::new(app_row("open_recent", json!({ "path": path })), label).enabled(here).tooltip(path.clone());
-            Node::Item(item.disabled_reason(crate::localized_format!("{path}\nnot found", path = path)))
+            let item = Item::new(app_row("open_recent", json!({ "path": path })), label).enabled(here && !waits).tooltip(path.clone());
+            let why =
+                if here { format!("{path}\n{}", text("Stop recording first")) } else { crate::localized_format!("{path}\nnot found", path = path) };
+            Node::Item(item.disabled_reason(why))
         })
         .collect();
     if rows.is_empty() {
