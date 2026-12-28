@@ -75,22 +75,30 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   cpal 0.18's Core Audio capture and playback times count the buffer and safety offset twice, so
   there the stream clock is the callback's host time moved by the device latency alone.
 - **Done (2026-11-24):** where the audio system calls a device's callbacks in the order its streams
-  opened (ASIO, Core Audio) and input and output are one device, the input opens before the output
-  (at startup, on Apply and on reconnect). On the devices measured the output then mixes the input
-  of the same cycle, so input monitoring adds no device buffer of its own; the code orders the opens,
-  the callback order is the driver's (measured, not guaranteed). Two devices keep the input closed
-  until the first record or monitor. WASAPI is unchanged.
+  opened (ASIO, Core Audio) and input and output are one device, and an audio track is armed or
+  monitored, the input opens before the output (at startup, on Apply and on reconnect). On the
+  devices measured the output then mixes the input of the same cycle, so input monitoring adds no
+  device buffer of its own; the code orders the opens, the callback order is the driver's (measured,
+  not guaranteed). With no such track the input stays closed, so playback alone shows no microphone
+  prompt or indicator; the first track armed or monitored with the transport stopped then reopens
+  both devices, input first (about half a second on Core Audio, and the plug-in instances are
+  recreated), and while the transport runs the input opens after the output, with one more device
+  buffer of monitor delay until the next reopen. A device is one device by its id, not its name:
+  two that share a name (a Bluetooth headset on macOS is an input and an output with one name) and
+  two devices keep the input closed until the first record or monitor. WASAPI is unchanged.
   On an RME UFX under ASIO the monitor round trip fell from the device's plus 257 samples to plus 1.
   Under Core Audio, through a cable, it equals the reported input plus output latency at 64, 128,
   256 and 1024 frames (it was a buffer more): at launch, after three identical Applies in a row,
   after buffer changes (256, 64, 1024), back at 48 kHz after 44.1 kHz, after Reconnect, over 10
   minutes of monitoring, and with 16 tracks of reverbs playing plus a busy CPU (a rate change
-  drops the input until Reconnect, the same as before this change).
+  drops the input; one opened first that is lost while nothing records is opened again by the next
+  arm or monitor, after the output, and one lost during a take stays lost until Reconnect).
   Because the input runs while the output is still opening, input piles up in the monitor buffer
   (about 0.5 s on an Apply); the output drops it down to one buffer when it starts reading, and
   later drops a backlog that stays more than half a buffer above that for 100 ms (an input faster
   than the output), or for a second where the input runs on a thread of its own (an output
-  callback found no new input or two periods of it: WASAPI, ALSA, two devices).
+  callback found no new input or two periods of it: WASAPI, ALSA, two devices), and there it keeps
+  one input period above the target, so the next swap in callback order finds its spare period.
   `audio.health` reports the buffer's depth, target and what was dropped; takes keep every frame.
   A standalone probe on the same UFX (cpal 0.18.2, input opened first) saw both callbacks on one
   thread in every IO cycle, input first and 7–9 µs apart, over 3 minutes at 64 and 256 frames. A

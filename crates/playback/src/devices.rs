@@ -148,26 +148,44 @@ pub(crate) fn supported_format_config(
     best.and_then(|(_, c)| c.try_with_sample_rate(sample_rate))
 }
 
-/// Whether the input opens before the output under audio system `host`, with `names` reading the
-/// output and input device names: where the audio system calls a device's input and output
-/// callbacks one after the other in each device cycle, in the order the streams opened (ASIO,
-/// Core Audio), and the input and output are that one device. The output callback then mixes the
-/// input of the same cycle. WASAPI and the others run the two on their own threads, and two
-/// devices run on their own clocks: the order gains nothing there, and the input waits for the
+/// Whether the input opens before the output under audio system `host`, with `ids` reading the
+/// identity of the output and input device: where the audio system calls a device's input and
+/// output callbacks one after the other in each device cycle, in the order the streams opened
+/// (ASIO, Core Audio), and the input and output are that one device. The output callback then
+/// mixes the input of the same cycle. WASAPI and the others run the two on their own threads, and
+/// two devices run on their own clocks: the order gains nothing there, and the input waits for the
 /// first record or monitor instead (an input opened at launch lights the microphone indicator).
 ///
-/// Reading the names lists the host's devices, on the UI thread at every open and reopen, so the
-/// audio system is checked first and `names` is called only on ASIO and Core Audio.
-fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<String>)) -> bool {
+/// Devices are the same by identity (cpal's [`cpal::DeviceId`]: the device UID on Core Audio, the
+/// driver name on ASIO), not by name: the name is a description text that is not unique. A
+/// Bluetooth headset on macOS is normally two devices, an input and an output, with one name, and
+/// two identical interfaces have the same name too.
+///
+/// Reading the identities lists the host's devices, on the UI thread at every open and reopen, so
+/// the audio system is checked first and `ids` is called only on ASIO and Core Audio.
+fn opens_first<I: PartialEq>(host: &str, ids: impl FnOnce() -> (Option<I>, Option<I>)) -> bool {
     in_open_order(host) && {
-        let (output, input) = names();
+        let (output, input) = ids();
         output.is_some() && output == input
     }
 }
 
+/// Whether the input device `cfg` chooses opens before the output when the devices open (see
+/// [`opens_first`] and [`crate::Player::with_input`]): the audio system calls a device's callbacks
+/// in open order and the output and the input are one device. Looks the devices up, so call it on
+/// the UI thread, not every frame.
+pub fn input_opens_first(cfg: &AudioConfig) -> bool {
+    let host = host(cfg);
+    opens_first(host.id().name(), || {
+        let id = |output: bool| device(&host, if output { cfg.output.as_deref() } else { cfg.input.as_deref() }, output).and_then(|d| d.id().ok());
+        (id(true), id(false))
+    })
+}
+
 /// Open the input and the output under audio system `host`, the input first where
-/// [`opens_first`] holds. `find` looks up the output (`true`) or input device, `name` names one,
-/// and `open_output` gets the output device when it was found here, else `None` and looks it up
+/// [`opens_first`] holds. `find` looks up the output (`true`) or input device, `identity` tells
+/// which device one is (equal identities are one device; names are not unique), and
+/// `open_output` gets the output device when it was found here, else `None` and looks it up
 /// itself, as it always did on WASAPI and the others (nothing is looked up here for them).
 ///
 /// Before the input opens first, `set_rate` gets the output device and brings its driver to the
@@ -185,10 +203,10 @@ fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<Strin
 /// and the default devices come from that list. An output looked up after the input opened could
 /// be missing, and the player then fell back to the silent clock. A stream opened on a device
 /// found earlier loads its driver by name, which gives the driver already loaded.
-pub(crate) fn open_in_order<D, I, O>(
+pub(crate) fn open_in_order<D, I, O, Id: PartialEq>(
     host: &str,
     find: impl Fn(bool) -> Option<D>,
-    name: impl Fn(&D) -> Option<String>,
+    identity: impl Fn(&D) -> Option<Id>,
     set_rate: impl FnOnce(&D) -> bool,
     open_input: impl FnOnce(&D) -> Option<I>,
     open_output: impl FnOnce(Option<&D>) -> O,
@@ -196,9 +214,9 @@ pub(crate) fn open_in_order<D, I, O>(
     let mut found = None;
     let first = opens_first(host, || {
         let (output, input) = (find(true), find(false));
-        let names = (output.as_ref().and_then(&name), input.as_ref().and_then(&name));
+        let ids = (output.as_ref().and_then(&identity), input.as_ref().and_then(&identity));
         found = output.zip(input);
-        names
+        ids
     });
     let mut found = found.filter(|_| first).map(|(output, input)| (output, Some(input)));
     if let Some((output, _)) = &found
@@ -207,7 +225,7 @@ pub(crate) fn open_in_order<D, I, O>(
         // Listed again, the two must still be the one device: an input that is another device
         // now (the chosen one went away meanwhile and the lookup fell back) is not opened first.
         let (output, input) = (find(true), find(false));
-        let same = output.as_ref().and_then(&name).is_some_and(|o| input.as_ref().and_then(&name).is_some_and(|i| i == o));
+        let same = output.as_ref().and_then(&identity).is_some_and(|o| input.as_ref().and_then(&identity).is_some_and(|i| i == o));
         found = output.map(|output| (output, input.filter(|_| same)));
     }
     let (output, input) = found.map_or((None, None), |(output, input)| (Some(output), input));
@@ -566,6 +584,45 @@ mod tests {
         let (output, input) =
             open_in_order("ASIO", |_| Some("ASIO Fireface USB"), name, |_| true, |d: &&str| Some(*d), |d: Option<&&str>| d.copied());
         assert_eq!((output, input), (Some("ASIO Fireface USB"), Some("ASIO Fireface USB")));
+    }
+
+    /// macOS lists a Bluetooth headset as two devices, an input and an output, with one name: not
+    /// one device, so the microphone is not opened at launch (opened, it switches the headset to
+    /// its call mode). The same holds for two identical interfaces. A device is the same one by
+    /// its id.
+    #[test]
+    fn two_devices_that_share_a_name_are_not_one_device() {
+        // (name, id)
+        type Dev = (&'static str, &'static str);
+        let identity = |d: &Dev| Some(d.1.to_owned());
+        let opened = std::cell::Cell::new(false);
+        let open_input = |d: &Dev| {
+            opened.set(true);
+            Some(*d)
+        };
+        let (output, input) = open_in_order(
+            "CoreAudio",
+            |output| Some(if output { ("Headset", "uid-out") } else { ("Headset", "uid-in") }),
+            identity,
+            |_| false,
+            open_input,
+            |d: Option<&Dev>| d.copied(),
+        );
+        assert_eq!((input, opened.get()), (None, false), "one name, two devices: the input waits for the first record or monitor");
+        assert_eq!(output, None, "the output looks its device up itself, as it does where the order does not apply");
+        // One device (one id) opens its input first, whatever it is called.
+        let (output, input) =
+            open_in_order("CoreAudio", |_| Some(("Fireface UFX", "uid")), identity, |_| false, open_input, |d: Option<&Dev>| d.copied());
+        assert_eq!((output, input), (Some(("Fireface UFX", "uid")), Some(("Fireface UFX", "uid"))));
+        // Listed again after the rate was set, the input is another device with the same name.
+        let finds = std::cell::Cell::new(0);
+        let find = |output: bool| {
+            finds.set(finds.get() + 1);
+            Some(if output || finds.get() <= 2 { ("Fireface UFX", "uid-a") } else { ("Fireface UFX", "uid-b") })
+        };
+        opened.set(false);
+        let (output, input) = open_in_order("ASIO", find, identity, |_| true, open_input, |d: Option<&Dev>| d.copied());
+        assert_eq!((output, input, opened.get()), (Some(("Fireface UFX", "uid-a")), None, false));
     }
 
     #[test]

@@ -219,13 +219,15 @@ fn an_asio_input_whose_buffers_a_failed_output_build_took_is_not_kept() {
 }
 
 /// The configuration an input opened first (see [`Player::with_input`]) asks for: `cfg` at the
-/// rate the output opens at first (`rates`: the chosen one, then the session's). With Device
-/// default chosen the input would open at the device's own rate, and on Core Audio an output
-/// opened next at the session's rate changes the device's rate under it, which invalidates the
-/// input stream as soon as it opened. Where the device offers no such input rate, the input still
-/// opens at its own (see `Recorder::open_on_device`).
-fn input_first_config(cfg: &AudioConfig, rates: &[u32]) -> AudioConfig {
-    AudioConfig { sample_rate: rates.first().copied().or(cfg.sample_rate), ..cfg.clone() }
+/// first of `rates` (the chosen one, then the session's: those `stream::open_device` tries for
+/// the output) that the device offers an input at (`offers`). With Device default chosen the input
+/// would open at the device's own rate, and on Core Audio an output opened next at another rate
+/// changes the device's rate under it, which invalidates the input stream as soon as it opened.
+/// The same when the chosen rate is one this device does not offer (a rate saved from another
+/// interface): the input then asks for the rate the output will open at, the session's. Where the
+/// device offers none of them, the input opens at its own rate (see `Recorder::open_on`).
+fn input_first_config(cfg: &AudioConfig, rates: &[u32], offers: impl Fn(u32) -> bool) -> AudioConfig {
+    AudioConfig { sample_rate: rates.iter().copied().find(|r| offers(*r)).or(cfg.sample_rate), ..cfg.clone() }
 }
 
 impl Player {
@@ -259,12 +261,20 @@ impl Player {
         // The rates `stream::open_device` tries: the chosen one, then the session's.
         let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(session.sample_rate.hz())).collect();
         let set_rate = |d: &cpal::Device| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
-        let first = input_first_config(cfg, &rates);
         let open_input = |d: &cpal::Device| {
+            use cpal::traits::DeviceTrait;
+            let configs: Vec<cpal::SupportedStreamConfigRange> = d.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
+            let first = input_first_config(cfg, &rates, |rate| record::offers_input_rate(&configs, rate));
             record::Recorder::open_on(&first, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
         };
-        let (player, input) =
-            devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));
+        let (player, input) = devices::open_in_order(
+            host.id().name(),
+            find,
+            |d: &cpal::Device| cpal::traits::DeviceTrait::id(d).ok(),
+            set_rate,
+            open_input,
+            |d| Player::with_device(session, cfg, d),
+        );
         let input = input.filter(|_| {
             let kept = input_survives_output_open(host.id().name(), player.output_retried);
             if !kept {

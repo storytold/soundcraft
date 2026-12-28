@@ -538,6 +538,22 @@ impl SoundApp {
         }
     }
 
+    /// The old capture belongs to the replaced document, never to the new one. An input opened
+    /// first with the output stays open: reopened now it would open after the output and, where
+    /// callbacks run in open order, monitor a device cycle late (see `open_audio_devices`). Any
+    /// other input closes, and opens again on the next record or monitor: kept open, it would hold
+    /// the microphone and its indicator on with nothing armed.
+    fn drop_old_capture(&mut self) {
+        match &mut self.recorder {
+            Some(r) if self.input_first => drop(r.finish()),
+            _ => {
+                self.recorder = None;
+                self.recorder_failed = false;
+                self.input_first = false;
+            }
+        }
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
@@ -557,14 +573,7 @@ impl SoundApp {
                         p.locate(self.engine.transport.position);
                     }
                     self.sim = None;
-                    // The old capture belongs to the replaced document, never to the new one. The
-                    // input stream stays open: reopened now it would open after the output and,
-                    // where callbacks run in open order, monitor a device cycle late (see
-                    // `open_audio_devices`).
-                    match &mut self.recorder {
-                        Some(r) => drop(r.finish()),
-                        None => self.recorder_failed = false,
-                    }
+                    self.drop_old_capture();
                     self.punch = None;
                     self.gesture = None;
                     self.touched.clear();

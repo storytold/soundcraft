@@ -865,13 +865,18 @@ impl AudioState {
         if !midi_live {
             self.drop_midi();
         }
-        for frame in out.chunks_mut(channels) {
+        for (done, frame) in out.chunks_mut(channels).enumerate() {
             while self.read >= self.pending_len as f64 {
                 self.read -= self.pending_len as f64;
                 if !self.playing && !monitoring {
                     break;
                 }
-                self.render_next(quantum);
+                // No block longer than what this callback still outputs: a block cut short at a
+                // loop wrap is followed by one for the rest of the callback, not by a whole one,
+                // so the callback reads from the monitor input what `InputRing::settle` kept
+                // (and not up to a block more, which left silence in the monitored signal).
+                let still = ((callback_frames - done) as f64 * step).ceil() as usize;
+                self.render_next(quantum.min(still.max(1)));
                 if self.pending_len == 0 {
                     break;
                 }

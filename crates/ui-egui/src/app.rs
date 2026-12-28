@@ -38,6 +38,8 @@ impl SoundApp {
             engine,
             player,
             recorder: None,
+            input_first: false,
+            input_first_tried: false,
             record_start: 0,
             punch: None,
             recorder_failed: false,

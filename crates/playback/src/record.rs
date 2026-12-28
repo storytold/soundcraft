@@ -139,7 +139,7 @@ impl Shared {
     /// Latch the take's first sample, captured `at` and at `clock` on the stream clock (`None` where
     /// the input does not share the output's clock), the first time only: `timed` says whether the
     /// input had reported its latency, which `at` is moved back by. Only the input callback latches.
-    #[cfg_attr(target_os = "freebsd", allow(dead_code))]
+    #[cfg(any(not(target_os = "freebsd"), test))]
     fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, timed: bool) {
         if self.first_capture.get().is_none() {
             self.first_capture_timed.store(timed, Ordering::Relaxed);
@@ -271,6 +271,12 @@ where
         },
         None,
     )
+}
+
+/// Whether the device's input `configs` offer `rate` in a format the callbacks decode (see
+/// [`pick_input_config`]).
+pub(crate) fn offers_input_rate(configs: &[cpal::SupportedStreamConfigRange], rate: u32) -> bool {
+    pick_input_config(configs, rate).is_some()
 }
 
 /// The input configuration at `rate` when the device offers one: the best sample format first,
@@ -446,6 +452,26 @@ impl Recorder {
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
         (takes, problem.or(slow))
+    }
+}
+
+impl Recorder {
+    /// An input whose device went away, for tests of what an app does then. Opens no device.
+    #[doc(hidden)]
+    pub fn gone_for_test() -> Recorder {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64)));
+        shared.fault.store(GONE, Ordering::Relaxed);
+        Recorder {
+            shared,
+            monitor: InputRing::new(1, 48_000),
+            #[cfg(not(target_os = "freebsd"))]
+            _stream: None,
+            device_name: "Mic In".into(),
+            sample_rate: 48_000,
+            channels: 1,
+            writer: None,
+            seen: (0, Instant::now()),
+        }
     }
 }
 
@@ -921,7 +947,7 @@ pub struct MonitorTrim {
     pub frames: usize,
     /// Input frames kept: what was buffered after the trim, at least the target depth of the
     /// callback that made it (see [`InputRing::target`]) and, on a running trim, the largest of its
-    /// window.
+    /// window, plus the input's period where it runs on a thread of its own.
     pub kept: usize,
     /// The input's rate in Hz (0 when unknown).
     pub rate: u32,
@@ -1065,8 +1091,8 @@ impl InputRing {
     /// Keep the ring at its target depth: called by the output callback before it reads, with
     /// `frames` the session frames it renders in this callback at `session_rate`.
     ///
-    /// The target is what this callback reads (one output buffer, in input frames) plus
-    /// [`LOOKAHEAD`]. Where the input runs first in each device cycle (see
+    /// The target is what this callback reads (one output buffer, in input frames; one more where
+    /// the rates differ, for what its blocks round up to) plus [`LOOKAHEAD`]. Where the input runs first in each device cycle (see
     /// `devices::open_in_order`) that is exactly what the ring holds then: this cycle's input and
     /// the frame the reader interpolates toward. Anything more is input from earlier cycles
     /// waiting in line, and every frame of it is heard that much later. It builds up while the
@@ -1084,7 +1110,10 @@ impl InputRing {
     /// input's period beyond that buffer where the period is longer (the most one push brought in
     /// that window or the one before, so one long push ages out), what was never needed in
     /// that window is dropped; with what a drifting input adds during a
-    /// window, the monitor then stays within a buffer of the target.
+    /// window, the monitor then stays within a buffer of the target. Where the input runs on a
+    /// thread of its own, that target is one input period higher: the spare period that covers
+    /// the next swap in callback order stays however long ago the last was (monitoring then
+    /// costs up to one period of delay more), and only a backlog beyond it is dropped.
     ///
     /// This takes no lock: the callback's first read ([`InputRing::pop_into`]) does all of the
     /// above under its own. Both callbacks only `try_lock` the ring, and on ALSA through PipeWire
@@ -1092,7 +1121,10 @@ impl InputRing {
     /// where the input's push came in and lost its period. Real-time safe, and no allocation.
     pub fn settle(&self, frames: f64, session_rate: u32) {
         let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
-        let need = (frames.max(0.0) * step).ceil() as usize;
+        // Input frames the callback reads. Where that is not a whole number (the rates differ) its
+        // blocks round up one by one, and one more frame may be read than the sum rounds to.
+        let frames = frames.max(0.0) * step;
+        let need = frames.ceil() as usize + usize::from(frames.fract() != 0.0);
         self.target.store(need + LOOKAHEAD, Ordering::Relaxed);
         self.settle_need.store(need + 1, Ordering::Relaxed);
     }
@@ -1130,9 +1162,14 @@ impl InputRing {
                 // An input on a thread of its own swings by up to its period (the start keeps
                 // one): that much above the target is its phase, not a backlog.
                 let slack = (most / 2).max(s.period.saturating_sub(most));
+                // It and the output also swap order now and then, and after a swap and its swap
+                // back the ring holds a period more than the target: the spare period that
+                // covers the next swap. It stays, as at the start, however long ago the last
+                // swap was; only what is above it is trimmed.
+                let spare = if s.own_thread { s.period } else { 0 };
                 // The next window looks at the period of this one and its own.
                 s.period = std::mem::take(&mut s.window_period);
-                if low > keep + slack { low - keep } else { 0 }
+                if low > keep + slack { (low - keep).saturating_sub(spare) } else { 0 }
             }
         } else {
             s.settled = true;
@@ -1371,15 +1408,22 @@ mod ring_tests {
         settle_only(&ring, 64.0);
         // A backlog while monitoring runs, at 256 frames now: trimmed once it stayed for a window
         // (callbacks that find no new input: an input on a thread of its own, so a second; 190
-        // callbacks of 256 frames are 1.01 s).
-        ring.push(&[0.0; 20_000]);
+        // callbacks of 256 frames are 1.01 s), in the input's periods of 256 frames.
+        for _ in 0..78 {
+            ring.push(&[0.0; 256]);
+        }
+        ring.push(&[0.0; 32]);
         for _ in 0..190 {
             settle_only(&ring, 256.0);
         }
         let started = ring.take_trim().unwrap();
         assert_eq!((started.frames, started.kept, started.running), (20_000 - 64 - LOOKAHEAD, 64 + LOOKAHEAD, false));
         let running = ring.take_trim().unwrap();
-        assert_eq!((running.kept, running.running), (256 + LOOKAHEAD, true), "what it kept: the target when it was trimmed");
+        assert_eq!(
+            (running.kept, running.running),
+            (256 + LOOKAHEAD + 256, true),
+            "what it kept: the target when it was trimmed and a period of the input, on a thread of its own"
+        );
         assert!(running.frames > 2 * 256, "{}", running.frames);
         assert_eq!(ring.take_trim(), None);
     }
@@ -1461,9 +1505,13 @@ mod ring_tests {
     #[test]
     fn a_trim_keeps_the_largest_request_of_its_window() {
         let ring = InputRing::new(1, 48_000);
-        ring.push(&[0.0; 20_000]);
+        // In the input's periods, here 512 frames.
+        for _ in 0..39 {
+            ring.push(&[0.0; 512]);
+        }
         settle_only(&ring, 512.0);
-        ring.push(&[0.0; 1_000]);
+        ring.push(&[0.0; 512]);
+        ring.push(&[0.0; 512]);
         // Callbacks that find no new input: an input on a thread of its own, so a second's window.
         for frames in [512.0; 90].into_iter().chain([64.0; 30]) {
             settle_only(&ring, frames);
@@ -1547,6 +1595,39 @@ mod ring_tests {
             let gap = read.windows(2).position(|w| w[1] != w[0] + 1.0);
             assert_eq!(gap, None, "{n}: a callback after a swap read short (frame {gap:?})");
             assert_eq!(ring.trimmed(false), (n - 1) as u64, "{n}: only the start trimmed, down to a period and a frame");
+        }
+    }
+
+    /// The same swaps, but further apart than the running trim's window: the spare period one swap
+    /// and its swap back leave is not trimmed away in between, so the next swap reads on from it
+    /// instead of playing a buffer of silence (every swap after the first did, once the ring had
+    /// been cut back to the target).
+    #[test]
+    fn a_swap_seconds_after_the_last_still_finds_its_spare_period() {
+        for n in [256, 512, 1024] {
+            // One swap in about every 4.5 s: a callback with no new input, then two at the swap
+            // back; the first has the spare from the start.
+            let cycle = 4 * 48_000 / n + 10;
+            let mut periods = vec![1; cycle];
+            periods[..4].copy_from_slice(&[0, 1, 1, 2]);
+            let ring = InputRing::new(1, 48_000);
+            let mut next = 0u32;
+            let mut push = |ring: &InputRing| {
+                ring.push(&(next..next + n as u32).map(|i| i as f32).collect::<Vec<_>>());
+                next += n as u32;
+            };
+            push(&ring);
+            let mut out = vec![vec![0.0; n]];
+            let mut read = Vec::new();
+            for k in 1..4 * cycle {
+                (0..periods[k % cycle]).for_each(|_| push(&ring));
+                ring.settle(n as f64, 48_000);
+                ring.pop_into(&mut out, n, 48_000);
+                read.extend_from_slice(&out[0]);
+            }
+            let gap = read.windows(2).position(|w| w[1] != w[0] + 1.0);
+            assert_eq!(gap, None, "{n}: a callback after a swap read short (frame {gap:?})");
+            assert_eq!(ring.trimmed(false), (n - 1) as u64, "{n}: only the start trimmed");
         }
     }
 

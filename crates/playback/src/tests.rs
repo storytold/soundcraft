@@ -1131,6 +1131,63 @@ fn the_output_trims_a_monitor_backlog_to_one_buffer() {
     }
 }
 
+/// Plays a session at `session_rate` through a device buffer of `n` frames at 48 kHz, with a
+/// monitored track on an input at 48 kHz that pushes one buffer before each callback, for `secs`
+/// seconds (the transport loops over `looped`, if any). Returns the number of frames the monitored
+/// signal (a constant) was silent in, after the first two callbacks.
+fn monitor_dropouts(session_rate: u32, n: usize, looped: Option<Range>, secs: usize) -> usize {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut s = soundcraft_model::Session::new("t", soundcraft_time::SampleRate::new(session_rate).unwrap());
+    s.edit.click = false;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+        heard: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped }).unwrap();
+    let mut out = vec![0.0f32; 2 * n];
+    let mut silent = 0;
+    for k in 0..secs * 48_000 / n {
+        // The input runs first in each device cycle.
+        ring.push(&vec![0.25; n]);
+        st.fill(&mut out, 2);
+        // The first callbacks settle the ring: it starts with exactly one buffer.
+        if k > 1 {
+            silent += out.chunks(2).filter(|f| f[0].abs() < 1e-3).count();
+        }
+    }
+    silent
+}
+
+/// The monitor stays continuous where a callback reads more than one block of the session: a
+/// loop's wrap cuts a block short and the callback renders another from the loop's start, and a
+/// session at another rate than the device renders a buffer in several blocks. The ring keeps
+/// what one callback outputs, so a callback that read a block more than it outputs left silence in
+/// the monitored signal (#1737).
+#[test]
+fn the_monitor_stays_continuous_where_a_callback_reads_more_than_one_block() {
+    // A loop of 1.5 s and 100 frames: not a multiple of the buffer, and long enough for the
+    // running trim (a second) to have cut the ring back before most wraps.
+    let looped = Some(Range::new(0, 72_100));
+    for n in [64usize, 256, 512, 1024] {
+        assert_eq!(monitor_dropouts(48_000, n, looped, 9), 0, "{n}: a loop wrap leaves no silence in the monitored signal");
+    }
+    // A session at another rate than the device (48 kHz), no loop: 1024 frames are two blocks.
+    for n in [256usize, 1024] {
+        assert_eq!(monitor_dropouts(44_100, n, None, 5), 0, "{n}: a 44.1 kHz session on a 48 kHz device");
+    }
+}
+
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
 fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, soundcraft_model::Session, TrackId) {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
@@ -2317,11 +2374,21 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
 
 /// An input opened first asks for the rate the output opens at: on Core Audio with Device default
 /// chosen it opened at the device's rate, and the output opened next at the session's rate
-/// changed the device's rate under it (a reset as soon as the devices opened).
+/// changed the device's rate under it (a reset as soon as the devices opened). A chosen rate the
+/// device does not offer (saved from another interface) opened at the device's own rate the same
+/// way, and the output then changed it to the session's.
 #[test]
 fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
+    let all = |_: u32| true;
     let cfg = AudioConfig { sample_rate: None, ..AudioConfig::default() };
-    assert_eq!(super::input_first_config(&cfg, &[44_100]).sample_rate, Some(44_100), "Device default: the session's rate");
+    assert_eq!(super::input_first_config(&cfg, &[44_100], all).sample_rate, Some(44_100), "Device default: the session's rate");
     let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
-    assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100]).sample_rate, Some(96_000), "the chosen rate first");
+    assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100], all).sample_rate, Some(96_000), "the chosen rate first");
+    // The device offers 48 and 44.1 kHz: the chosen 96 kHz is not one of them, so the session's
+    // rate, where the output opens.
+    let offered = |rate: u32| [44_100, 48_000].contains(&rate);
+    assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100], offered).sample_rate, Some(44_100), "the first rate the device offers");
+    // None of them offered: the input opens at its own rate (the config names none it could use).
+    let none = |_: u32| false;
+    assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100], none).sample_rate, Some(96_000), "nothing offered: no rate to pick");
 }

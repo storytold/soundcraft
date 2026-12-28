@@ -332,9 +332,16 @@ pub struct SoundApp {
     recent_checked: Option<(f64, Vec<String>, Vec<bool>)>,
     pub player: Option<Player>,
     /// Input capture: opened with the output where the input and output callbacks run in the
-    /// order the streams opened (ASIO, Core Audio) and both are one device, else on the next record
-    /// or input monitoring.
+    /// order the streams opened (ASIO, Core Audio), both are one device and an audio track is
+    /// armed or monitored; else on the next record or input monitoring.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
+    /// The input in `recorder` was opened first, together with the output (see
+    /// `SoundApp::open_audio_devices`), not by `ensure_input` after it.
+    input_first: bool,
+    /// The devices were last opened while an audio track needed the input, so the input was
+    /// opened first where that applies. When not, the first audio track armed or monitored with
+    /// the transport stopped reopens them input first (see `SoundApp::ensure_input`).
+    input_first_tried: bool,
     record_start: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,

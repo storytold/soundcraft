@@ -34,32 +34,36 @@ impl SoundApp {
     }
 
     /// Open the audio devices of `audio` for `session`. Where the audio system calls a device's
-    /// callbacks in the order its streams opened (ASIO, Core Audio) and the input is the output's
-    /// device, the input opens first, as Pro Tools' Playback Engine opens both: the output callback
-    /// then mixes the input of the same device cycle, and input monitoring adds no device buffer of
-    /// its own. Elsewhere, on two devices, or without an input, the player opens alone and the
-    /// input opens on the next record or monitor. See [`Player::with_input`].
+    /// callbacks in the order its streams opened (ASIO, Core Audio), the input is the output's
+    /// device and an audio track is armed or monitored in `session`, the input opens first, as Pro
+    /// Tools' Playback Engine opens both: the output callback then mixes the input of the same
+    /// device cycle, and input monitoring adds no device buffer of its own. Elsewhere, on two
+    /// devices, without an input or while no track needs it (an input open for playback alone
+    /// would show the microphone prompt and indicator), the player opens alone and the input
+    /// opens on the next record or monitor (see [`Self::ensure_input`]). See [`Player::with_input`].
     pub fn open_audio_devices(
         session: std::sync::Arc<soundcraft_model::Session>,
         audio: &soundcraft_playback::AudioConfig,
     ) -> (Player, Option<soundcraft_playback::record::Recorder>) {
-        Player::with_input(session, audio)
+        if wants_audio_input(&session) { Player::with_input(session, audio) } else { (Player::with_config(session, audio), None) }
     }
 
-    /// Close the open audio devices and open those of `ui.audio`, input first (see
-    /// [`Self::open_audio_devices`]).
+    /// Close the open audio devices and open those of `ui.audio`, input first where that applies
+    /// (see [`Self::open_audio_devices`]).
     fn reopen_audio(&mut self) {
         // The old streams close before the new ones open, so the new input is the first stream
         // the driver calls back.
         self.player = None;
         self.recorder = None;
         self.recorder_failed = false;
+        self.input_first = false;
+        self.input_first_tried = wants_audio_input(self.engine.session());
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
         self.attach_midi(&player);
-        let opened = input.is_some();
+        self.input_first = input.is_some();
         self.recorder = input;
         self.player = Some(player);
-        if opened {
+        if self.input_first {
             self.input_back();
         }
     }
@@ -74,22 +78,56 @@ impl SoundApp {
         }
     }
 
-    /// Adopt an input opened with the output at startup (see [`Self::open_audio_devices`]).
+    /// Adopt the devices opened at startup (see [`Self::open_audio_devices`]): `input` is the input
+    /// opened first with the output, if any.
     pub fn set_audio_input(&mut self, input: Option<soundcraft_playback::record::Recorder>) {
+        self.input_first = input.is_some();
+        self.input_first_tried = wants_audio_input(self.engine.session());
         self.recorder = input;
     }
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
+    ///
+    /// Where the input opens first with the output (see [`Self::open_audio_devices`]) and the
+    /// devices were opened while no audio track needed it, the first one that does reopens both
+    /// devices, input first, while the transport is stopped: monitoring then adds no device
+    /// buffer. That takes about half a second on Core Audio and recreates the plug-in instances.
+    /// While the transport runs, or when the devices were opened for an input already, the input
+    /// opens after the output, and monitoring has one more device buffer until the next reopen.
     pub(super) fn ensure_input(&mut self) {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
+        if !self.input_first_tried
+            && !self.engine.transport.playing
+            && !self.engine.transport.recording
+            && soundcraft_playback::devices::input_opens_first(&self.ui.audio)
+        {
+            let at = self.position();
+            if let Some(p) = &self.player {
+                // The old player's plugin instances go away with it: close their editors here,
+                // on the main thread (see `apply_audio_config`).
+                p.close_editors();
+            }
+            self.reopen_audio();
+            if let Some(p) = &self.player {
+                p.locate(at);
+            }
+            if self.recorder.is_some() {
+                self.input_first_tried = true;
+                return;
+            }
+        }
+        // Opened here, after the output (the reopen above found no input to open first): the
+        // devices are not reopened for it again.
+        self.input_first_tried = true;
         match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
             Ok(r) => {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
                 }
                 self.recorder = Some(r);
+                self.input_first = false;
                 self.input_back();
             }
             Err(e) => {
@@ -152,9 +190,23 @@ impl SoundApp {
         }
         let (what, then) = match trouble {
             Trouble::Device(what) => {
+                // A take in progress, in its punch's tail too, loses its input.
+                let taking = recording || self.take_tail.is_some();
                 // The input is gone: the take keeps what it took in, with no wait for the rest.
                 self.end_take_tail();
                 self.recorder = None;
+                if self.input_first && !taking {
+                    // The input opened with the output and nothing records on it (an interface
+                    // that changed its rate or went away while the app idled): not a failure to
+                    // report. The next frame with a track armed or monitored, or the next arm,
+                    // opens it again, after the output (`ensure_input`). A second loss, of an
+                    // input opened there, is latched below, so a device that keeps dropping its
+                    // input does not loop.
+                    log::info!("the audio input opened with the output is gone while nothing records: {what}");
+                    self.input_first = false;
+                    return;
+                }
+                self.input_first = false;
                 self.recorder_failed = true;
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
             }
@@ -275,6 +327,72 @@ mod audio_input_tests {
         app.ui.status = "Saved".into();
         app.input_back();
         assert_eq!(app.ui.status, "Saved", "a newer status stays");
+    }
+
+    fn app_with_a_lost_input(input_first: bool) -> crate::SoundApp {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.recorder = Some(soundcraft_playback::record::Recorder::gone_for_test());
+        app.input_first = input_first;
+        app
+    }
+
+    /// An input opened with the output, lost while nothing records (the interface changed its rate
+    /// or went away while the app idled), is not a failure: the next arm or monitor opens it
+    /// again. Latched, Record said "Cannot record" until Reconnect audio device.
+    #[test]
+    fn an_input_opened_with_the_output_and_lost_while_idle_opens_again_on_the_next_arm() {
+        let mut app = app_with_a_lost_input(true);
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(!app.recorder_failed, "not latched: ensure_input opens it again");
+        assert_eq!(app.ui.status, "", "no error for an input nothing used");
+        // Its loss is told the second time, once opened after the output: not endlessly reopened.
+        app.recorder = Some(soundcraft_playback::record::Recorder::gone_for_test());
+        app.watch_input();
+        assert!(app.recorder_failed, "an input that ensure_input opened and lost is latched as before");
+        assert!(app.ui.status.starts_with("Audio input:"), "{}", app.ui.status);
+    }
+
+    /// A loss during a take is reported at once, whichever way the input was opened.
+    #[test]
+    fn an_input_lost_during_a_take_is_reported() {
+        let mut app = app_with_a_lost_input(true);
+        app.engine.transport.recording = true;
+        app.watch_input();
+        assert!(app.recorder.is_none() && app.recorder_failed);
+        assert!(app.ui.status.starts_with("Recording stopped:"), "{}", app.ui.status);
+        assert!(!app.input_first);
+    }
+
+    /// The input stays open across New and Close Session only when it opened first with the
+    /// output; any other closes, or the microphone indicator stays on with nothing armed.
+    #[test]
+    fn a_new_session_keeps_an_input_opened_first_and_closes_any_other() {
+        for (input_first, kept) in [(true, true), (false, false)] {
+            let mut app = app_with_a_lost_input(input_first);
+            app.engine.transport_requests.push(crate::TransportRequest::ResetSession);
+            app.handle_transport(0.0);
+            assert_eq!(app.recorder.is_some(), kept, "opened first: {input_first}");
+            assert!(!app.recorder_failed);
+        }
+    }
+
+    /// The devices open without an input while no audio track needs one (the microphone prompt and
+    /// indicator are for those who record or monitor), and the app remembers whether they did.
+    #[test]
+    fn the_devices_open_input_first_only_for_an_armed_or_monitored_audio_track() {
+        let mut s = Session::default();
+        s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cfg = soundcraft_playback::AudioConfig::default();
+        let (_, input) = crate::SoundApp::open_audio_devices(std::sync::Arc::new(s), &cfg);
+        assert!(input.is_none(), "no track is armed or monitored");
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        app.set_audio_input(None);
+        assert!(!app.input_first_tried, "devices opened for playback alone: the first arm reopens them");
+        app.engine.session_mut().track_mut(id).unwrap().mixer.input_monitor = true;
+        app.set_audio_input(None);
+        assert!(app.input_first_tried, "opened with a track to monitor: input first was tried");
     }
 
     #[test]

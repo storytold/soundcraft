@@ -385,8 +385,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
-            // Where the input is the output's device on ASIO or Core Audio, it opens before the
-            // output (see `SoundApp::open_audio_devices`); otherwise on the first record or monitor.
+            // Where the input is the output's device on ASIO or Core Audio and an audio track is
+            // armed or monitored, it opens before the output (see `SoundApp::open_audio_devices`);
+            // otherwise on the first record or monitor (`SoundApp::ensure_input`).
             let (player, input) = if no_audio {
                 (None, None)
             } else {
