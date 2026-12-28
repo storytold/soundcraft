@@ -144,6 +144,50 @@ fn inactive_tracks_disable_mixer_buttons_and_slots_until_reactivated() {
     assert!(!kick(&h).mixer.mute);
 }
 
+/// The colours painted inside the control named `label`: its faces, marks and text.
+fn painted(h: &Harness<'_, SoundApp>, label: &str) -> Vec<egui::Color32> {
+    let area = h.get_by_label(label).rect().expand(2.0);
+    let mut colors = Vec::new();
+    for clipped in &h.output().shapes {
+        if !area.contains_rect(clipped.shape.visual_bounding_rect()) {
+            continue;
+        }
+        match &clipped.shape {
+            egui::Shape::Mesh(mesh) => colors.extend(mesh.vertices.iter().map(|v| v.color)),
+            egui::Shape::Text(text) => colors.extend(text.galley.job.sections.iter().map(|s| s.format.color)),
+            egui::Shape::Circle(circle) => colors.push(circle.fill),
+            _ => {}
+        }
+    }
+    assert!(!colors.is_empty(), "{label} painted nothing");
+    colors
+}
+
+#[test]
+fn inactive_tracks_still_show_bypassed_inserts_and_muted_sends() {
+    let (mut h, id, _) = harness("Kick", "medium", "view.edit_inserts_ae");
+    let mut run = |command, params| h.state_mut().run(command, params).unwrap();
+    run("view.edit_sends_ae", json!({}));
+    run("mix.send", json!({"track": id.0, "slot": 0, "bus": "Verb"}));
+    run("track.make_inactive", json!({"tracks": [id.0], "inactive": true}));
+
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        h.state_mut().ui.window = window;
+        h.run_steps(4);
+        let (insert, send) = (painted(&h, "Insert A for Kick"), painted(&h, "Send A for Kick"));
+        h.state_mut().run("mix.insert_bypass", json!({"track": id.0, "slot": 0, "value": true})).unwrap();
+        h.state_mut().run("mix.send_level", json!({"track": id.0, "slot": 0, "mute": true})).unwrap();
+        h.run_steps(4);
+        assert_ne!(painted(&h, "Insert A for Kick"), insert, "{window:?}: the bypassed insert looks active");
+        assert_ne!(painted(&h, "Send A for Kick"), send, "{window:?}: the muted send looks unmuted");
+        h.state_mut().run("mix.insert_bypass", json!({"track": id.0, "slot": 0, "value": false})).unwrap();
+        h.state_mut().run("mix.send_level", json!({"track": id.0, "slot": 0, "mute": false})).unwrap();
+        h.run_steps(4);
+        assert_eq!(painted(&h, "Insert A for Kick"), insert, "{window:?}");
+        assert_eq!(painted(&h, "Send A for Kick"), send, "{window:?}");
+    }
+}
+
 #[test]
 fn inactive_edit_instrument_field_closes_and_cannot_reopen_the_picker() {
     let (mut h, id, _) = harness("Keys", "large", "view.edit_io");

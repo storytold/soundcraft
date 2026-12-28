@@ -1,6 +1,6 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::route_name;
-use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
+use super::slots::{COMPACT_SLOT, Mark, dimmed, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, TrackKind, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
     regular, text_toggle, vec2,
@@ -30,7 +30,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         Some(s) => {
             let name = route_name(app, &s.target);
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
-            let (faces, color) = if !enabled { ([t.slot_empty; 2], t.text_dim) } else { (t.slot_face, if s.mute { t.mute } else { t.text }) };
+            let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
+            let color = dimmed(if s.mute { t.mute } else { t.text }, t.text_dim, enabled);
             used_slot(ui.painter(), r, faces, mark, &name, color, Some(level));
             let which = (b'A' + slot as u8) as char;
             let shown = app.ui.send_window == Some((id, slot));

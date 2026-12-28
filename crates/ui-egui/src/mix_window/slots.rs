@@ -13,7 +13,8 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), sense);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, crate::localized_format!("Instrument for {}", track.name)));
-    let (faces, color) = if enabled { (t.slot_face, t.text) } else { ([t.slot_empty; 2], t.text_dim) };
+    let faces = t.slot_face.map(|f| dimmed(f, t.slot_empty, enabled));
+    let color = if enabled { t.text } else { t.text_dim };
     match info {
         Some(info) => used_slot(ui.painter(), r, faces, Mark::Dot, info.short_name, color, None),
         None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
@@ -47,6 +48,11 @@ pub(super) enum Mark {
 pub(super) const COMPACT_SLOT: f32 = 30.0;
 
 const NAME_SIZE: f32 = 9.5;
+
+/// A used slot's colour: a slot that cannot be used keeps its look, dimmed toward `to`.
+pub(super) fn dimmed(c: Color32, to: Color32, enabled: bool) -> Color32 {
+    if enabled { c } else { c.lerp_to_gamma(to, 0.55) }
+}
 
 fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
     let at = r.min + vec2(4.75, 4.75);
@@ -121,13 +127,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     match &ins {
         None => empty_slot(ui.painter(), r, enabled && resp.hovered(), Mark::Dot),
         Some(i) => {
-            let faces = if !enabled {
-                [t.slot_empty; 2]
-            } else if i.bypass {
-                t.slot_bypassed
-            } else {
-                t.slot_face
-            };
+            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face }.map(|f| dimmed(f, t.slot_empty, enabled));
             let color = if info.is_some() && enabled { t.text } else { t.text_dim };
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
         }
