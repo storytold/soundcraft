@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             repeat_to_fill
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
-        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked)}", always, select),
+        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked), keep_clips?: bool (keep clips and tracks when setting the range)}", always, select),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -865,13 +865,14 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         (Some(a), None) => *range = soundcraft_time::Range::point(a.max(0)),
         _ => {}
     }
+    let keep_clips = bool_or(p, "keep_clips", false);
     if let Some(c) = clips {
-        if exact && st.is_some() {
+        if (exact || keep_clips) && st.is_some() {
             ed.selected_clips = c;
         } else {
             select_clip_ids(s, &mut ed, c);
         }
-    } else if list_changes {
+    } else if list_changes && !keep_clips {
         ed.selected_clips.clear();
     }
     if list_changes {
@@ -948,7 +949,7 @@ fn repeat(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn shift(e: &mut Engine, p: &Value) -> Result<Value> {
-    let by = position_param(e, "edit.shift", p, "by")?.ok_or_else(|| bad("edit.shift", "`by` is required"))?;
+    let by = super::sample_amount_param(e, "edit.shift", p, "by")?.ok_or_else(|| bad("edit.shift", "`by` is required"))?;
     let later = bool_or(p, "later", true);
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
@@ -1495,7 +1496,7 @@ pub(super) fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let copy = flag_param(p, "edit.move_clips", "copy")?;
     // A copy leaves the clips, so their edges stay grid points it can snap to.
     let excluded: &[ClipId] = if copy { &[] } else { &ids };
-    let delta = match (position_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
+    let delta = match (super::sample_amount_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
         (Some(by), _) => by,
         (None, Some(to)) => to.saturating_sub(first.map_or(0, |c| c.start)),
         _ => 0,

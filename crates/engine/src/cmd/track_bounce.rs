@@ -1,6 +1,8 @@
 //! Selected-track file delivery. Plans and exports do not mutate or journal the document.
 
-use super::{CommandSpec, Engine, EngineError, MAX_POSITION, Range, Result, TrackId, Value, bad, has_selection, position_param_raw, tracks_required};
+use super::{
+    CommandSpec, Engine, EngineError, MAX_POSITION, Range, Result, TrackId, Value, bad, has_selection, sample_time_param_raw, tracks_required,
+};
 use craft_audio::{BitDepth, EncodeFormat, EncodeOptions};
 use serde_json::json;
 use soundcraft_mix::track_bounce::{self as render, Options};
@@ -69,7 +71,7 @@ fn text<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>> {
 }
 
 fn position(e: &Engine, p: &Value, key: &str) -> Result<Option<i64>> {
-    let n = position_param_raw(e, ID, p, key)?;
+    let n = sample_time_param_raw(e, ID, p, key)?;
     if n.is_some_and(|n| !(0..=MAX_POSITION).contains(&n)) {
         return Err(bad(ID, "range positions must be nonnegative and within the position limit"));
     }

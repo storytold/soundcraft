@@ -125,6 +125,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
+    ("ui.midi_output_compensation", "Delay Compensation for External MIDI Notes", "", None),
+    ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
@@ -1003,6 +1005,7 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "event.tempo_scale" => open_tempo_op(app, "scale"),
         "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        "track.freeze" => crate::freeze::start(app, json!({})),
         // Shows what the command returns in the Session Info window.
         "file.get_info" => app.ui.show_session_info = true,
         // Its dialog had no clip to show, and without one the command would reset the clips.
@@ -1450,6 +1453,19 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
+        }
+        "ui.midi_output_compensation" => return Some(app.midi_output_compensation_command(p)),
+        "ui.insert_slots" => {
+            let layout = match p.get("layout") {
+                None => return Some(Ok(json!({"layout": app.ui.insert_slots.id()}))),
+                Some(Value::String(layout)) => layout.as_str(),
+                Some(other) => return Some(Err(format!("insert slots layout must be the string \"sections\" or \"list\", not {other}"))),
+            };
+            let Some(layout) = crate::mix_window::InsertLayout::parse(layout) else {
+                return Some(Err(format!("unknown insert slots layout `{layout}` (sections or list)")));
+            };
+            app.ui.insert_slots = layout;
+            json!({"layout": layout.id()})
         }
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {
