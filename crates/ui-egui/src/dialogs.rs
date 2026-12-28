@@ -707,7 +707,7 @@ impl Dialogs {
     /// Clip › Elastic Properties for the audio clips among the selected ones, filled in with their ratio when they share
     /// one. False when there is no audio clip.
     fn open_elastic(&mut self, e: &Engine) -> bool {
-        let ids = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
+        let ids = e.target_clips();
         let (clips, ratios): (Vec<_>, Vec<_>) =
             ids.into_iter().filter_map(|id| Some((id, soundcraft_engine::cmd::elastic_ratio(e.session(), id)?))).unzip();
         let Some(&first) = ratios.first() else { return false };
@@ -746,7 +746,7 @@ impl Dialogs {
 
     fn open_command_dialog(&mut self, e: &Engine, id: &str) -> bool {
         // Unloop with no looped clip opens nothing.
-        let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
+        let unloop_clips = if id == "clip.unloop" { e.target_clips() } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
             return false;
         }
@@ -856,12 +856,12 @@ impl Dialogs {
             "clip.auto_rename" => return self.open_auto_rename(e, e.session().edit.selected_clips.clone()),
             "clip.elastic_properties" => return self.open_elastic(e),
             "clip.rename" => {
-                let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
+                let target = e.target_clips().first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
                 Dialog::RenameClip { id: clip.id, name: clip.name.clone() }
             }
             "clip.loop" => {
-                let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
+                let target = e.target_clips().first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
                 let s = e.session();
                 let format = s.edit.main_counter;
@@ -1153,6 +1153,21 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
     }
     let file = soundcraft_engine::io::written_file(cmd, path);
     let replaces = soundcraft_engine::io::replaces(&app.engine, cmd, &file);
+    if cmd == "session.save_copy" {
+        let preview = soundcraft_engine::io::session_copy_preview(&app.engine);
+        if preview["ready"] != true {
+            let missing = preview["missing_audio"].as_u64().unwrap_or_default();
+            let invalid = preview["invalid_audio"].as_u64().unwrap_or_default();
+            ui.label(crate::localized_format!("Restore missing or invalid audio before copying (missing: {}, invalid: {}).", missing, invalid));
+            buttons_enabled(ui, "Copy", false, false);
+            return None;
+        }
+        let linked = preview["linked_audio"].as_u64().unwrap_or_default();
+        if linked > 0 {
+            ui.label(crate::localized_format!("Audio sources that will stay linked outside the copy: {}.", linked));
+        }
+        ui.label(crate::localization::text("Video and external plugin assets are not checked."));
+    }
     if replaces {
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
     }
@@ -1258,7 +1273,7 @@ pub(crate) fn audio_clip(session: &Session, id: ClipId) -> Option<&Clip> {
 
 /// Resolve the menu's one target using the same selection rule as the gain command.
 pub(crate) fn selected_audio_clip(engine: &Engine) -> Option<ClipId> {
-    let clips = soundcraft_engine::cmd::clip_ids_param(engine, &json!({}));
+    let clips = engine.target_clips();
     let [id] = clips.as_slice() else { return None };
     audio_clip(engine.session(), *id).map(|clip| clip.id)
 }
@@ -1520,11 +1535,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             match &mut d {
                 form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
-                Dialog::NewTracks(tracks) => {
-                    if let Some(params) = tracks.show(ui, enter) {
-                        action = Some(("track.new".into(), params));
-                    }
-                }
+                Dialog::NewTracks(tracks) => action = new_tracks_form(app, ui, tracks, enter),
                 Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
@@ -1932,6 +1943,13 @@ fn run_after_save(app: &mut SoundApp) {
             app.ui.status = crate::localization::error_text(&e);
         }
     }
+}
+
+fn new_tracks_form(app: &mut SoundApp, ui: &mut egui::Ui, tracks: &mut new_tracks::NewTracks, enter: bool) -> Option<(String, Value)> {
+    if tracks.rows.iter().any(|row| soundcraft_model::TrackKind::from_id(&row.kind) == Some(soundcraft_model::TrackKind::Audio)) {
+        app.probe_input_width();
+    }
+    tracks.show(ui, enter).map(|params| ("track.new".into(), params))
 }
 
 fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services, enter: bool) -> Option<(String, Value)> {
@@ -3196,6 +3214,25 @@ mod tests {
             message(&d),
             "Remover o arquivo \"Kick\" da sessão? Ele é usado por 3 clipes na linha do tempo, que também serão removidos. O arquivo permanece no disco."
         );
+    }
+
+    #[test]
+    fn clear_question_is_assembled_in_czech() {
+        let _scope = crate::localization::enter(crate::localization::Language::Czech);
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let kick = e.session().sources.iter().find(|f| f.name == "Kick").map(|f| f.id).unwrap();
+        let kick_clips: Vec<ClipId> = e.session().clips_using(kick).map(|c| c.id).collect();
+        let message = |d: &Dialogs| match &d.open {
+            Some(Dialog::ClearClips { message, .. }) => message.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut d = Dialogs::default();
+        assert!(d.open_clear(&e, kick_clips, vec![kick]));
+        let combined = message(&d);
+        assert_eq!(combined, "Odebrat klip: 3 a soubor: 1 z relace?");
+        e.session_mut().sources.iter_mut().for_each(|f| f.unsaved = false);
+        assert!(d.open_clear(&e, vec![], vec![kick]));
+        assert_eq!(message(&d), "Odebrat soubor „Kick“ z relace? Použití: klipy na časové ose: 3; budou také odebrány. Soubor zůstane na disku.");
     }
 
     #[test]

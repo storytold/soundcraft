@@ -350,6 +350,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let popup_open = egui::Popup::is_any_open(ctx);
     // Read here, not while the input is changed below, which holds the context.
     let text = text_has_keyboard(ctx);
     if transport {
@@ -432,6 +433,12 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         let focus_tab = key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
         if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
             may_edit |= starts_edit;
+            kept.push((key, mods));
+            continue;
+        }
+        // An open popup (the MIDI editor's Humanize, say) holds Delete and Backspace even once its widget has lost the
+        // focus: Clear must not remove the clip or its notes behind it.
+        if popup_open && matches!(key, Key::Delete | Key::Backspace) {
             kept.push((key, mods));
             continue;
         }

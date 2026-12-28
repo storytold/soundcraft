@@ -167,6 +167,8 @@ pub enum EngineError {
     Unsupported(String),
     #[error("internal error in `{0}`: {1}")]
     Internal(String, String),
+    #[error("{0}")]
+    MissingInput(io::MissingInput),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -795,6 +797,9 @@ pub struct Engine {
     preview: Option<io::PreviewSource>,
     /// Document revision at the last stopped Main Counter step that kept its Edit range.
     stopped_step_revision: Option<u64>,
+    /// How many inputs the audio interface has: new tracks take only those. The window sets it; `None` when not known
+    /// (the CLI, headless MCP, no device), and new tracks then take In 1 to In 8.
+    pub device_inputs: Option<usize>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
@@ -1088,6 +1093,7 @@ impl Engine {
             preview: None,
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
+            device_inputs: None,
             path: None,
             recovery: Default::default(),
             revision: 1,
@@ -1488,10 +1494,23 @@ impl Engine {
     pub(crate) fn note_recorded(&mut self, clips: &[ClipId]) {
         for id in clips {
             let Some(clip) = self.doc.all_clips().find(|c| c.id == *id) else { continue };
-            let take = RecordedTake { number: self.next_take, source: clip.source() };
-            self.next_take = self.next_take.wrapping_add(1);
-            Arc::make_mut(&mut self.takes).push(take);
+            let source = clip.source();
+            self.note_take(source);
         }
+    }
+
+    /// [`Self::note_recorded`] for the sources recording added, on a playlist or not: a loop
+    /// recording's earlier takes are only in the Clip List.
+    pub(crate) fn note_recorded_sources(&mut self, sources: &[SourceId]) {
+        for id in sources {
+            self.note_take(Some(*id));
+        }
+    }
+
+    fn note_take(&mut self, source: Option<SourceId>) {
+        let take = RecordedTake { number: self.next_take, source };
+        self.next_take = self.next_take.wrapping_add(1);
+        Arc::make_mut(&mut self.takes).push(take);
     }
 
     /// Whether the session holds a recording that the session as last saved doesn't, so closing
@@ -2232,6 +2251,11 @@ impl Engine {
         }
     }
 
+    /// Whether the transport plays once the requests already waiting for the host have run.
+    pub fn will_play(&self) -> bool {
+        cmd::midi::plays_on(self)
+    }
+
     /// Whether command `id` must wait for the take being recorded: nothing may replace the
     /// session or quit under it, and the Track menu's commands that add, duplicate, delete or split
     /// tracks (New, Duplicate, Delete, Create Click Track, Split into Mono, Extract MIDI, Move to
@@ -2302,6 +2326,7 @@ impl Engine {
         let same_sound = self.same_sound.take();
         self.maybe_changed = None;
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        let params = &*cmd::without_null_targets(params);
         if self.blocked_while_recording(id) {
             return Err(EngineError::Disabled(id.to_string(), "stop recording first".into()));
         }
@@ -2355,7 +2380,10 @@ impl Engine {
         // then calls `end_merge`. Ending it here would put those points in the step after.
         let locates = !spec.undoable
             && self.merge_hold.is_some()
-            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| new.iter().any(|r| r.moves_playhead()));
+            && self
+                .transport_requests
+                .get(side_effects.2.len()..)
+                .is_some_and(|new| new.iter().any(|r| r.moves_playhead() || matches!(r, TransportRequest::PlayFrom(_))));
         if result.is_ok() && copied && !locates {
             // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
             // left it equal does too: it is in the journal, and a cancel must not go back to before it. One that fails
@@ -2379,7 +2407,7 @@ impl Engine {
                 if !Arc::ptr_eq(&before, &self.doc) {
                     // Only these edit an insert where it stands; anything else that changed the
                     // auditioned slot may have replaced it.
-                    let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass");
+                    let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass" | "mix.insert_active");
                     self.follow_auditions(&before, in_place);
                     if in_place {
                         self.log_insert_edits();
@@ -2644,7 +2672,7 @@ impl Engine {
     /// Bumps for `track`'s insert `slot` when Undo or Redo moves through history and changes that
     /// insert, a gesture is cancelled and changes it (see [`Engine::cancel_merge`]), a session is
     /// opened, or a command other than
-    /// `mix.insert_param`, `mix.insert_params` or `mix.insert_bypass` changes or replaces that insert
+    /// `mix.insert_param`, `mix.insert_params`, `mix.insert_bypass` or `mix.insert_active` changes or replaces that insert
     /// (adds, replaces, moves or removes it, even with one set alike). A view can then tell a value
     /// it set was taken back, or that the insert it was working on may not be the same one any more;
     /// other slots' changes leave it alone.
@@ -2750,6 +2778,22 @@ impl Engine {
         } else {
             s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).map(|t| t.id).collect()
         }
+    }
+
+    /// Clips targeted by an edit: the selected clips, or the ones the edit selection touches on the selected tracks if none.
+    pub fn target_clips(&self) -> Vec<ClipId> {
+        let s = self.session();
+        if !s.edit.selected_clips.is_empty() {
+            return s.edit.selected_clips.clone();
+        }
+        let r = s.edit.selection;
+        s.tracks
+            .iter()
+            .filter(|t| s.edit.selected_tracks.contains(&t.id))
+            .flat_map(|t| {
+                t.clips().iter().filter(move |c| if r.is_empty() { c.range().contains(r.start) } else { c.range().overlaps(&r) }).map(|c| c.id)
+            })
+            .collect()
     }
 }
 

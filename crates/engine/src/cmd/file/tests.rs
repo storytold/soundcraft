@@ -736,14 +736,14 @@ fn import_surround_creates_a_matching_track() {
 /// that some aren't heard.
 #[test]
 fn no_channel_of_an_imported_file_is_left_out_silently() {
-    for channels in 1..=20 {
+    for channels in 1..=65 {
         let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channels] };
         let unnamed = craft_audio::ChannelLayout::from_mask_and_channels(0, u16::try_from(channels).unwrap());
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default().with_layout(unnamed)).unwrap();
         let mut e = Engine::default();
         let r = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
         let format = e.session().tracks[0].format;
-        if channels <= soundcraft_mix::MAX_CHANNELS {
+        if ChannelFormat::ALL.iter().any(|f| f.channels() == channels) {
             assert_eq!(format.channels(), channels, "{}", format.label());
             assert!(r["warning"].is_null(), "{r}");
         } else {
@@ -2241,6 +2241,10 @@ fn a_copy_and_an_export_say_when_an_imports_original_is_gone() {
     for (command, name) in [("session.save_copy", "Copy"), ("file.export_selected_tracks_as_session", "Export"), ("session.save", "Song")] {
         let path = dir.join(name).join("Song.scraft").to_string_lossy().into_owned();
         let saved = e.execute(command, &json!({"path": path, "tracks": tracks})).unwrap();
+        if command == "session.save_copy" {
+            assert_eq!(saved["audio_complete"], false);
+            assert_eq!(saved["linked_audio"], 2);
+        }
         let why = saved["warning"].as_str().unwrap_or_default();
         assert_eq!(why.matches("long.wav").count(), 1, "{command}: {saved}");
         assert_eq!(files_in(&dir.join(name).join("Audio Files")), 1, "{command}: the short take is copied");

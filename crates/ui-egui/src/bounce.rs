@@ -191,10 +191,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         Ok(Some(done)) => {
             succeeded = true;
             let bounced = crate::localized_format!(
-                "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)",
+                "Bounced {} (peak {:.1} dBFS, {:.1} LUFS, true peak {:.1} dBTP)",
                 job.path().file_name().unwrap_or_default().to_string_lossy(),
                 done.peak_db,
-                done.lufs
+                done.lufs,
+                done.true_peak_db
             );
             let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();

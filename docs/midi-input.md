@@ -38,6 +38,11 @@ session file.
 A MIDI or instrument track listens to **all devices on all channels** until told otherwise; its
 input selector reads *All MIDI*.
 
+One kind of port is left out of "all": the one a keyboard has for controlling a DAW, known by the
+word *Mackie*, *HUI* or *MCU* in its name (`Oxygen Pro Mini Mackie/HUI`). Its faders, knobs and
+buttons are sent as notes and controllers with another meaning, which would sound on the instrument
+and end up in the recording. Choose the port on a track to hear or record it there.
+
 Click the track's input selector (in the Mix window, or the I/O column of the Edit window) to
 choose one device, one channel (1–16), or both. A device the track listens to stays in the list
 while it is unplugged, marked *not connected*.
@@ -47,8 +52,8 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 
 | Input | The track listens to |
 |---|---|
-| `none` or `MIDI:*:*` | every device, every channel |
-| `MIDI:10:*` | channel 10 of every device |
+| `none` or `MIDI:*:*` | every device but control ports, every channel |
+| `MIDI:10:*` | channel 10 of every device but control ports |
 | `MIDI:*:Launchkey MK3 MIDI 1` | every channel of that device |
 | `MIDI:1:Launchkey MK3 MIDI 1` | channel 1 of that device |
 
@@ -56,10 +61,10 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 {"command": "track.input", "params": {"tracks": [3], "input": "MIDI:10:Drum Pad"}}
 ```
 
-The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
-hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
-track's input monitor on.
+The device name is the one shown in Setup › Playback Engine. The channel must be 1-16 or `*`;
+a malformed MIDI input is refused and leaves the track unchanged. An audio input or a bus is
+refused on these tracks, and they keep the input they had. To hear a hardware synth, put the audio
+input it is plugged into on an audio track and switch that track's input monitor on.
 
 ## 3. Play
 
@@ -99,7 +104,9 @@ what comes out of the speakers by the output latency the audio driver reports wi
 buffer plus the device's own output delay), and that is taken off, so a take played in time with
 the click lands on the beat at any buffer size. A key played before the first sound of a pass from
 stop goes to the start of the pass, also when it is pressed after **Record** while the audio engine is
-still starting or the audio input is still being opened; in loop recording, a key heard just before the loop went round
+still starting or the audio input is still being opened. When SoundCraft first has to read the session's
+files from a slow disk for more than a tenth of a second, what is played up to the end of that read stays
+out of the take, as it does for audio. In loop recording, a key heard just before the loop went round
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
 twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
@@ -223,7 +230,27 @@ checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
   session, the saved clip drove the built-in subtractive synth during transport playback.
   The Mix meter showed signal only with the clip unmuted; a separate offline bounce was
   silent when muted and non-silent when unmuted.
+- **2026-12-26, macOS 27.3.1 (M1 Pro), physical keyboard:** an M-Audio Oxygen Pro Mini over USB,
+  played by a person. The build was
+  [`96cca70d7`](https://github.com/lybekkc/soundcraft/commit/96cca70d7) of a fork: `main` at
+  `5b9d233e1` with 31 commits on top, most of them open pull requests that day: changes to the
+  playback engine, to built-in effects and the subtractive synth (`crates/dsp`), and to editing,
+  file and session code (`crates/engine`). Audio output was the MacBook Pro speakers at 48 kHz and
+  512 frames, on a machine under heavy load. Keys and pitch bend played the built-in subtractive
+  synth live. A 35 s take with a one-bar countoff held 162 notes, each with its note-off and none
+  doubled, at 40 different velocities from 1 to 127, along with the pitch bend and modulation. The
+  eight pads were recorded in another take, at velocities 6 to 127. SoundCraft reported no dropped
+  messages in the session (more than 12,000 received). After saving, the session opened in a new
+  process gave a MIDI export with the same events, and an offline bounce of it was not silent. With
+  a note held, pulling the USB cable ended the note; the keyboard was open again about 4 s after the
+  status line reported it gone, and played without a restart. Not checked: how close the recorded
+  times are to what was played, the latency, and the saved clip played by the transport.
+  Two things came up. The keyboard's second port (`Oxygen Pro Mini Mackie/HUI`) was heard as a
+  musical one, so its faders ended up in the take
+  ([#4089](https://github.com/storytold/soundcraft/pull/4089)). And once, after the knobs had been
+  turned, notes went on sounding; it did not happen again with the same steps, and the cause was not
+  found (the keyboard has an arpeggiator with a latch of its own).
 
-This macOS check verifies record, save, reopen and playback through a virtual input. It does
-not retest a physical controller, drivers, or Windows playback on the same revision. The
+The macOS check of 2026-12-14 verifies record, save, reopen and playback through a virtual input, and
+the one of 2026-12-26 a physical keyboard on a build that is not `main`. Neither covers Windows. The
 [alpha gate](roadmap.md#alpha-gate) remains open.
