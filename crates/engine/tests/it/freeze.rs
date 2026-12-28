@@ -625,6 +625,42 @@ fn undo_and_redo_do_not_bring_back_a_freeze_with_other_midi_settings() {
     }
 }
 
+/// A track in Write mode is heard at its fader, and at its volume lane while Volume is switched off in the Automation
+/// window. Undo leaves the switch as it is, so it must not bring back a freeze rendered with the other one.
+#[test]
+fn the_volume_switch_unfreezes_a_return_that_a_writing_track_feeds() {
+    use soundcraft_model::{AutoParam, AutomationMode, ChannelFormat, Route, SendSlot, TrackKind};
+    for (mode, stays) in [(AutomationMode::Read, true), (AutomationMode::Write, false)] {
+        let mut e = demo_engine();
+        let s = e.session_mut();
+        let bus = Route::Bus(s.add_bus("Kick Room", ChannelFormat::Stereo));
+        let room = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Kick Room"));
+        s.track_mut(room).unwrap().mixer.input = bus.clone();
+        let kick = s.track_by_name("Kick").unwrap().id;
+        let t = s.track_mut(kick).unwrap();
+        t.mixer.sends[0] = Some(SendSlot::new(bus));
+        t.mixer.automation_mode = mode;
+        t.lane_mut(&AutoParam::Volume).set_point(0, -20.0);
+        let clip = t.clips()[0].id;
+        let frozen = |e: &Engine| track(e.session(), "Kick Room").frozen;
+        let switch = |e: &mut Engine, on: bool| e.execute("automation.enable", &json!({"param": "volume", "value": on})).unwrap();
+
+        freeze(&mut e, "Kick Room");
+        let messages = e.messages_total();
+        switch(&mut e, false);
+        assert_eq!(frozen(&e), stays, "{mode:?}: switched off");
+        assert_eq!(e.messages_since(messages).iter().any(|m| m.contains("Kick Room was unfrozen")), !stays, "{mode:?}");
+
+        switch(&mut e, true);
+        freeze(&mut e, "Kick Room");
+        e.execute("clip.gain", &json!({"clips": [clip], "db": -6.0})).unwrap();
+        assert!(!frozen(&e), "{mode:?}: the edit is heard in it");
+        switch(&mut e, false);
+        assert!(e.undo());
+        assert_eq!(frozen(&e), stays, "{mode:?}: Undo");
+    }
+}
+
 /// A muted track keeps its pre-fader sends in the mix, so it gets a stem with just those. Frozen, it is that same stem.
 #[test]
 fn the_stem_of_a_muted_track_that_still_sends_is_the_same_frozen() {
