@@ -289,7 +289,9 @@ pub(crate) struct PassStop {
 /// Where a record pass that plays on in a line stopped, from the audio engine's position
 /// (`None`: no engine) and the UI's copy of it, which is a frame behind: the later of the two.
 /// (A pass that recorded MIDI gets its stop position from the audio engine's confirmation
-/// instead when it came: `SoundApp::midi_pass_stopped_at`.)
+/// instead when it came: `SoundApp::midi_pass_stopped_at`. Two passes are the exception: one
+/// whose transport was moved during the pass, other than a loop, drops the confirmation, since it
+/// only says where the transport was moved to, and ends at the furthest point the pass reached.)
 pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
     engine.map_or(ui, |at| at.max(ui))
 }
