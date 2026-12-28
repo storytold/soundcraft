@@ -97,6 +97,8 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
     }
     painter.rect_filled(lane, 0.0, bg);
     painter.hline(lane.x_range(), lane.min.y + 0.5, Stroke::new(1.0, t.border));
+    // The ruler markers' lines cross this lane too, under its own marker bands.
+    app.edit_layout.marker_lines.draw(&painter, lane);
     let bands = bands(&s, tl, markers);
     for (i, b) in bands.iter().enumerate() {
         let x0 = b.x;
@@ -192,7 +194,7 @@ fn band_label(painter: &egui::Painter, clip: Rect, b: &Band, left: f32, right: f
     }
 }
 
-fn position_line(s: &Session, m: &MemoryLocation) -> String {
+pub(super) fn position_line(s: &Session, m: &MemoryLocation) -> String {
     let at = s.format_position(m.start, s.edit.main_counter);
     crate::localized_format!("{name} at {at}.", name = m.name, at = at)
 }
