@@ -1666,7 +1666,7 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
     // The tracks the trim edits: the named clip's, and those of the partners it can trim.
     let edited = |s: &Session, ids: &mut dyn Iterator<Item = ClipId>| {
         let mut tracks: Vec<TrackId> = Vec::new();
-        for (t, _) in ids.filter_map(|x| s.find_clip(x)).filter(|(_, c)| !ops::locked(c)) {
+        for (t, _) in ids.filter_map(|x| s.find_clip(x)).filter(|(_, c)| !c.edit_locked) {
             if !tracks.contains(&t) {
                 tracks.push(t);
             }
@@ -1689,10 +1689,15 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
         .filter(|&(x, st, en)| ops::trim_clip(e.session_mut(), x, start.filter(|_| st), end.filter(|_| en), sh).is_some())
         .map(|(x, ..)| x)
         .collect();
-    if follows {
+    if let Some(own) = follows {
+        // Each edge of the selection that sat on the edited clips' edge moves with it; the other
+        // stays, so a trim of a member's clip inside the span leaves the clicked clip's range.
         let tracks = edited(e.session(), &mut std::iter::once(id).chain(grouped.iter().copied()));
         let s = e.session_mut();
-        if let Some(r) = selected_span_on(s, &tracks) {
+        if let Some(now) = selected_span_on(s, &tracks) {
+            let start = if previous.start == own.start { now.start } else { previous.start };
+            let end = if previous.end == own.end { now.end } else { previous.end };
+            let r = soundcraft_time::Range::new(start, end);
             s.edit.selection = r;
             if s.edit.link_timeline_edit && s.edit.timeline_selection == previous {
                 s.edit.timeline_selection = r;
@@ -1703,24 +1708,28 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Whether the edit selection is the one a clip click made, for a trim that edits `tracks`: the
+/// When the edit selection is the one a clip click made, for a trim that edits `tracks`, the
+/// range of the selected clips on `tracks` before it. That is the selection when it is the
 /// selected clips' combined range (or, after an earlier trim followed, the range of those on
 /// `tracks`), on all of their tracks plus only shown edit group members of `tracks` (a member with
 /// no clip in the span, or a shorter clip inside it, is selected that way too), with every
-/// selected clip on one of those tracks and at least one on `tracks`. A trim then moves the
-/// selection to the new range of the selected clips on `tracks`, so a Shuffle ripple can't carry
-/// a later clip into it while a member's unaligned clip stays out of it; a time selection of its
-/// own (another range, or other tracks) and clips selected without an Edit group stay.
-fn clip_click_selection(s: &Session, tracks: &[TrackId]) -> bool {
+/// selected clip on one of those tracks, and the group part of it: the trim edits more than one
+/// track, or a member is selected. A trim then moves each selection edge that sat on those clips'
+/// edge to their new edge, so a Shuffle ripple can't carry a later clip into it while a member's
+/// unaligned clip stays out of it. A time selection of its own (another range, or other tracks)
+/// and clips selected without an Edit group are left to `trim_clip`'s single-clip rule.
+fn clip_click_selection(s: &Session, tracks: &[TrackId]) -> Option<soundcraft_time::Range> {
     let ed = &s.edit;
-    let Some((all, clip_tracks)) = clips_span(s, &ed.selected_clips) else { return false };
-    let Some(own) = selected_span_on(s, tracks) else { return false };
+    let (all, clip_tracks) = clips_span(s, &ed.selected_clips)?;
+    let own = selected_span_on(s, tracks)?;
     let members = edit_group_partners(s, tracks);
     let allowed = |t: &TrackId| tracks.contains(t) || members.contains(t);
-    (ed.selection == all || ed.selection == own)
+    let fits = (ed.selection == all || ed.selection == own)
         && clip_tracks.iter().all(allowed)
         && clip_tracks.iter().all(|t| ed.selected_tracks.contains(t))
         && ed.selected_tracks.iter().all(allowed)
+        && (tracks.len() > 1 || ed.selected_tracks.iter().any(|t| members.contains(t)));
+    fits.then_some(own)
 }
 
 /// The combined range of the selected clips on `tracks`.
@@ -2813,20 +2822,79 @@ mod tests {
         assert_eq!(edges(&e, ids[1][0]), Some((0, 24_000)));
     }
 
-    /// Without an Edit group, clips selected on two tracks are a selection of their own: a trim of
-    /// one of them leaves it, and so does a trim of one of two clips selected on one track.
+    /// Without an Edit group, clips selected on two tracks, or two clips selected on one track, are
+    /// a selection of their own: a start or end trim of one of them, in Slip or Shuffle, leaves it.
     #[test]
     fn a_trim_leaves_a_selection_of_clips_outside_an_edit_group() {
         let range = soundcraft_time::Range::new;
-        let (mut e, _, ids) = grouped_session();
-        e.execute("track.group_toggle", &json!({"group": e.session().groups[0].id.0})).unwrap();
-        e.execute("edit.select", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
-        e.execute("edit.trim_clip", &json!({"clip": ids[0].0, "end": 12_000})).unwrap();
-        assert_eq!(e.session().edit.selection, range(0, 24_000), "clips on two tracks");
-        let (mut e, _, ids) = grouped_session();
-        e.execute("edit.select", &json!({"clips": [ids[0].0, ids[1].0], "exact": true})).unwrap();
-        e.execute("edit.trim_clip", &json!({"clip": ids[0].0, "end": 12_000, "exact": true})).unwrap();
-        assert_eq!(e.session().edit.selection, range(0, 40_000), "two clips on one track");
+        for (mode, trim) in [("slip", json!({"start": 4_000})), ("slip", json!({"end": 12_000})), ("shuffle", json!({"end": 20_000}))] {
+            let mut p = trim.clone();
+            let (mut e, _, ids) = grouped_session();
+            e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+            e.execute("track.group_toggle", &json!({"group": e.session().groups[0].id.0})).unwrap();
+            e.execute("edit.select", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
+            p["clip"] = json!(ids[0].0);
+            e.execute("edit.trim_clip", &p).unwrap();
+            assert_eq!(e.session().edit.selection, range(0, 24_000), "clips on two tracks, {mode} {trim}");
+            for exact in [false, true] {
+                let (mut e, _, ids) = grouped_session();
+                e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+                if !exact {
+                    e.execute("track.group_toggle", &json!({"group": e.session().groups[0].id.0})).unwrap();
+                }
+                e.execute("edit.select", &json!({"clips": [ids[0].0, ids[1].0], "exact": exact})).unwrap();
+                p["exact"] = json!(exact);
+                e.execute("edit.trim_clip", &p).unwrap();
+                assert_eq!(e.session().edit.selection, range(0, 40_000), "two clips on one track, {mode} {trim}, exact {exact}");
+            }
+        }
+    }
+
+    /// After a Grabber click on Kick's clip, a trim that doesn't move the selection's edges leaves
+    /// it: one of Room's clips outside it (with or without `exact`), or Room's shorter clip inside
+    /// it. A Clear in Shuffle then takes the clicked clip whole and leaves Kick's later clip whole.
+    /// A time-locked clicked clip can still be trimmed, and the selection follows it.
+    #[test]
+    fn a_grouped_trim_moves_only_the_selection_edges_it_trims() {
+        use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+        let range = soundcraft_time::Range::new;
+        let setup = || {
+            let mut s = Session::default();
+            let [kick, room] = [0; 2].map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+            let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 60_000]] };
+            let src = crate::io::add_source(&mut s, "src", buf, None, soundcraft_model::FileFormat::Wav);
+            let mut add = |t, start: Samples, end: Samples| {
+                let id = s.new_clip_id();
+                ops::place_clip(&mut s, t, Clip::audio(id, "c", src, start, start, end - start));
+                id
+            };
+            let ids = [add(kick, 0, 24_000), add(kick, 30_000, 40_000), add(room, 4_000, 16_000), add(room, 30_000, 40_000)];
+            let mut e = Engine::new(s);
+            e.execute("track.group", &json!({"tracks": [kick.0, room.0], "mix": false})).unwrap();
+            e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+            (e, ids)
+        };
+        let edges = |e: &Engine, id| e.session().find_clip(id).map(|(_, c)| (c.start, c.end()));
+        for (named, at, exact) in [(3, 36_000, true), (3, 36_000, false), (2, 12_000, false)] {
+            let (mut e, [a, b, x, y]) = setup();
+            e.execute("edit.select", &json!({"clips": [a.0]})).unwrap();
+            assert_eq!(e.session().edit.selected_clips, [a, x]);
+            let named = [a, b, x, y][named];
+            e.execute("edit.trim_clip", &json!({"clip": named.0, "end": at, "exact": exact})).unwrap();
+            assert_eq!(e.session().edit.selection, range(0, 24_000), "trim of {named:?} to {at}, exact {exact}");
+            let b_len = edges(&e, b).map(|(s, e)| e - s);
+            e.execute("edit.clear", &json!({})).unwrap();
+            assert_eq!(edges(&e, a), None, "the clicked clip goes whole");
+            assert_eq!(edges(&e, b).map(|(s, e)| e - s), b_len, "Kick's later clip stays whole");
+        }
+        let (mut e, [a, b, ..]) = setup();
+        e.session_mut().find_clip_mut(a).unwrap().time_locked = true;
+        e.execute("edit.select", &json!({"clips": [a.0]})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": a.0, "end": 20_000})).unwrap();
+        assert_eq!(e.session().edit.selection, range(0, 20_000), "a time-locked clicked clip");
+        let b_at = edges(&e, b);
+        e.execute("edit.clear", &json!({})).unwrap();
+        assert_eq!(edges(&e, b).map(|(s, e)| e - s), b_at.map(|(s, e)| e - s), "Kick's later clip stays whole");
     }
 
     /// A click on a clip also selects the group's shown members as tracks, whether or not they hold
