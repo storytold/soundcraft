@@ -106,6 +106,11 @@ fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
     for (pitch, start) in [(58, 0), (62, 300), (66, 500)] {
         app.run("midi.note_add", json!({"clip":clip, "pitch":pitch, "start_ticks":start, "length_ticks":140})).unwrap();
     }
+    (harness(app), ClipId(clip))
+}
+
+/// A 1600×1000 harness running `app`, after six frames.
+fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h = Harness::builder()
         .with_context_setup(|ctx| {
             ctx.set_os(OperatingSystem::Windows);
@@ -120,7 +125,7 @@ fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
             app,
         );
     h.run_steps(6);
-    (h, ClipId(clip))
+    h
 }
 
 fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
@@ -256,14 +261,16 @@ fn drawn_midi_cursor(ctx: &egui::Context, app: &mut SoundApp, body: Rect) -> Opt
         app.ui(ui);
     });
     output.textures_delta.clear();
-    let cursors: Vec<_> = output
-        .shapes
+    midi_cursor(&output.shapes, body.top() + 22.0)
+}
+
+/// The x of the edit cursor among `shapes`: the vertical insertion line from the roll's top at `top`.
+fn midi_cursor(shapes: &[egui::epaint::ClippedShape], top: f32) -> Option<f32> {
+    let cursors: Vec<_> = shapes
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
-                if stroke.color == soundcraft_ui_egui::theme::Tokens::current().insertion
-                    && points[0].y == body.top() + 22.0
-                    && points[0].x == points[1].x =>
+                if stroke.color == soundcraft_ui_egui::theme::Tokens::current().insertion && points[0].y == top && points[0].x == points[1].x =>
             {
                 Some(points[0].x)
             }
@@ -282,33 +289,28 @@ fn a_fractional_clip_click_and_its_cursor_share_the_same_position() {
     let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":1013, "end":1063})).unwrap()["clip"].as_u64().unwrap();
     app.run("edit.select", json!({"clips":[clip]})).unwrap();
     app.run("edit.mode", json!({"mode":"slip", "snap_to_grid":false})).unwrap();
-    let ctx = egui::Context::default();
-    soundcraft_ui_egui::framework::install_headless(&ctx);
-    for _ in 0..6 {
-        frame(&ctx, &mut app, vec![]);
-    }
-    let body = panel(&ctx);
+    let mut h = harness(app);
+    let body = panel(&h.ctx);
+    let top = body.top() + roll_top(&h);
     let left = body.left() + 48.0;
     let width = body.width() - 52.0;
-    let point = pos2(left + width * 0.25, body.top() + 60.0);
-    frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
-    frame(&ctx, &mut app, vec![button(point, true)]);
-    frame(&ctx, &mut app, vec![button(point, false)]);
-    let sample = app.engine.session().edit.selection.start;
-    let cursor = drawn_midi_cursor(&ctx, &mut app, body).unwrap();
+    let click = |h: &mut Harness<'_, SoundApp>, point: Pos2| {
+        for event in [Event::PointerMoved(point), button(point, true), button(point, false)] {
+            h.event(event);
+            h.step();
+        }
+        h.step();
+        (h.state().engine.session().edit.selection.start, midi_cursor(&h.output().shapes, top).unwrap())
+    };
+    let point = pos2(left + width * 0.25, top + 38.0);
+    let (sample, cursor) = click(&mut h, point);
     assert!((sample - 1026).abs() <= 1, "quarter-width click selected sample {sample}");
     assert!((cursor - point.x).abs() <= width / 100.0 + 0.02, "cursor {cursor} should be near click {}", point.x);
 
-    app.run("event.tempo", json!({"at":1050, "bpm":60.0})).unwrap();
-    for _ in 0..3 {
-        frame(&ctx, &mut app, vec![]);
-    }
-    let point = pos2(left + width * 0.9, body.top() + 60.0);
-    frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
-    frame(&ctx, &mut app, vec![button(point, true)]);
-    frame(&ctx, &mut app, vec![button(point, false)]);
-    let sample = app.engine.session().edit.selection.start;
-    let cursor = drawn_midi_cursor(&ctx, &mut app, body).unwrap();
+    h.state_mut().run("event.tempo", json!({"at":1050, "bpm":60.0})).unwrap();
+    h.run_steps(3);
+    let point = pos2(left + width * 0.9, top + 38.0);
+    let (sample, cursor) = click(&mut h, point);
     assert!((sample - 1054).abs() <= 1, "click after the tempo change selected sample {sample}");
     assert!((cursor - point.x).abs() <= width / 80.0 + 0.02, "cursor after the tempo change should be near the click");
 }
