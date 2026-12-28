@@ -1896,7 +1896,7 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
     for (active, selection, moves) in [
         (true, vec![], [true, true, false, false, false, false]),
         (false, vec![], [true, false, false, false, false, false]),
-        (true, vec![a.0], [true, false, false, false, false, false]),
+        (true, vec![a.0], [true, true, false, false, false, false]),
         (true, vec![a.0, c.0], [true, false, false, true, false, false]),
     ] {
         if group_is_active(&h, group) != active {
@@ -1913,6 +1913,30 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
         assert_eq!(clip_starts(&h, clips), std::array::from_fn(|i| baseline[i] + if moves[i] { by } else { 0 }));
         h.state_mut().run("edit.undo", json!({})).unwrap();
         assert_eq!(clip_starts(&h, clips), baseline);
+    }
+}
+
+/// #1989: a click selects the clip under it, and a drag after that left the group behind.
+#[test]
+fn a_grabber_drag_after_a_click_moves_the_edit_group_companion_too() {
+    for active in [true, false] {
+        let (mut h, clips, group) = grouped_grabber();
+        if !active {
+            h.state_mut().run("track.group_toggle", json!({"group": group})).unwrap();
+            h.run_steps(2);
+        }
+        let baseline = clip_starts(&h, clips);
+        let grab = grouped_grab_point(&h);
+        h.hover_at(grab);
+        h.drag_at(grab);
+        h.drop_at(grab);
+        h.run_steps(30);
+        assert_eq!(h.state().engine.session().edit.selected_clips, [clips[0]], "the click selects what is under it, for Delete too");
+        quick_drag(&mut h, grab, grab + vec2(60.0, 0.0));
+        let after = clip_starts(&h, clips);
+        let by = after[0] - baseline[0];
+        assert!(by > 0, "the clip moved");
+        assert_eq!(after, std::array::from_fn(|i| baseline[i] + if i == 0 || i == 1 && active { by } else { 0 }));
     }
 }
 
@@ -9767,4 +9791,36 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+/// The empty session's hint is announced when it comes up, once, and again when the session is empty again.
+#[test]
+fn the_empty_session_hint_is_announced_once_each_time_it_comes_up() {
+    const TITLE: &str = "This session is empty";
+    let mut h = harness_with(soundcraft_engine::Engine::default());
+    // How often the title was announced over `frames` frames: every announcement a frame makes, repeats included. The
+    // status node is not looked at: it carries an announcement for several frames.
+    let heard = |h: &mut Harness<SoundApp>, frames: usize| {
+        let mut said = 0;
+        for _ in 0..frames {
+            h.run_steps(1);
+            said += craft_ui::runtime::frame::take_output(&h.ctx).announcements.iter().filter(|text| *text == TITLE).count();
+        }
+        said
+    };
+    // The first frames can have passed while the harness was built, so the hint is brought up here.
+    h.state_mut().run("track.new", serde_json::json!({})).unwrap();
+    heard(&mut h, 60);
+    for _ in 0..2 {
+        h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+        assert_eq!(heard(&mut h, 60), 1, "said once when it comes up, not again while it stays");
+        h.state_mut().run("edit.redo", serde_json::json!({})).unwrap();
+        assert_eq!(heard(&mut h, 60), 0, "nothing to say with a track there");
+    }
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    assert_eq!(heard(&mut h, 60), 1, "empty again");
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    assert_eq!(heard(&mut h, 60), 0, "the Mix window has no hint");
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    assert_eq!(heard(&mut h, 60), 1, "back in the Edit window, it comes up again");
 }
