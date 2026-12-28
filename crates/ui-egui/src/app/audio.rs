@@ -112,6 +112,8 @@ impl SoundApp {
     pub(super) fn adopt_input(&mut self, input: Option<soundcraft_playback::record::Recorder>) {
         self.default_input_unchecked = input.is_some();
         self.recorder = input;
+        // What the tuner opened or met was the input this one replaces.
+        (self.tuner_opened_input, self.tuner_only_input) = (false, false);
         let Some(r) = &self.recorder else { return };
         if let Some(p) = &self.player {
             p.set_input(r);
@@ -147,8 +149,16 @@ impl SoundApp {
         }
     }
 
-    /// The tuner is closed: closes the input too, unless a track or a take uses it. One opened for the tuner closes
-    /// once they are done with it.
+    /// Whether the frame opens or checks the input ([`Self::ensure_input`]): tracks ask even with an input open or
+    /// failed (one that only the tuner asked for may have to be opened anew); the tuner asks with no input open, and
+    /// once for an input opened first with the output that is still to be checked against the system default (see
+    /// [`Self::recheck_default_input`]), so it does not listen to another device than the next record would.
+    pub(crate) fn input_wanted_now(&self) -> bool {
+        wants_audio_input(self.engine.session()) || (self.ui.show_tuner && (self.recorder.is_none() || self.default_input_unchecked))
+    }
+
+    /// The tuner is closed: closes the input too, unless a track or a take uses it or it opened first with the
+    /// output. One opened for the tuner closes once they are done with it.
     pub(crate) fn release_tuner_input(&mut self) {
         let Some(r) = &self.recorder else {
             self.tuner_opened_input = false;
@@ -352,6 +362,13 @@ impl SoundApp {
             self.default_input_unchecked = false;
             return;
         }
+        // An input opened first that only the tuner used: what it met is forgotten with the tuner,
+        // as for an input the tuner opened (see `release_tuner_input`).
+        let tuner_only = self.ui.show_tuner
+            && !recording
+            && self.take_tail.is_none()
+            && !wants_audio_input(self.engine.session())
+            && self.recorder.as_ref().is_some_and(|r| r.opened_first && !r.holds_take());
         let device = matches!(trouble, Trouble::Device(_));
         // How to get the device back: said after what Stop told about the take when quitting and
         // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
@@ -362,6 +379,7 @@ impl SoundApp {
                 self.end_take_tail();
                 self.recorder = None;
                 self.recorder_failed = true;
+                self.tuner_only_input |= tuner_only;
                 let then = crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.");
                 reconnect = Some(then);
                 (what, then)
@@ -392,7 +410,7 @@ impl SoundApp {
     }
 
     /// Whether a lost input is closed without a word (see [`Self::input_failed`]): it opened first
-    /// with the output, writes no take and finishes none, no track needs it, and the input the
+    /// with the output, writes no take and finishes none, no track needs it, the tuner is not shown, and the input the
     /// configuration chooses is still there (asked last: it lists the devices).
     fn closes_quietly(&self) -> bool {
         // Only the input opened first: one that a record or monitor opened was used, and one lost
@@ -1650,6 +1668,41 @@ mod audio_input_tests {
         assert!(app.recorder.is_none());
         assert!(app.recorder_failed, "said, as for any input in use");
         assert_ne!(app.ui.status, "", "the loss is said");
+        // Only the tuner used it: once the tuner is closed, the next record opens an input again.
+        app.ui.show_tuner = false;
+        app.release_tuner_input();
+        assert!(!app.recorder_failed, "what only the tuner met is forgotten with it");
+    }
+
+    /// The tuner shown with an input that opened first with the output and is still to be checked
+    /// against the system default input: the frame checks it, as a record would, so the tuner does
+    /// not listen to another device than the next take records. Checked once.
+    #[test]
+    fn the_tuner_checks_an_input_opened_first_against_the_default_input() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        assert!(!app.input_wanted_now(), "nothing asks");
+        app.ui.show_tuner = true;
+        assert!(app.input_wanted_now(), "the tuner asks for the check");
+        app.ensure_input();
+        assert!(!app.default_input_unchecked, "checked");
+        assert!(!app.input_wanted_now(), "once");
+    }
+
+    /// An input taken up from the player replaces the one the tuner opened: closing the tuner then
+    /// leaves it open.
+    #[test]
+    fn an_input_taken_up_from_the_player_is_not_the_tuners() {
+        let mut app = app();
+        (app.tuner_opened_input, app.tuner_only_input) = (true, true);
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        assert!(!app.tuner_opened_input && !app.tuner_only_input);
+        app.release_tuner_input();
+        assert!(app.recorder.is_some());
     }
 
     /// A MIDI-only pass records without the audio input: losing the unused input does not stop it.

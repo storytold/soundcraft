@@ -526,10 +526,7 @@ impl SoundApp {
         if !self.ui.show_tuner {
             self.release_tuner_input();
         }
-        // Tracks ask even with an input open or failed: one that only the tuner asked for may have to be opened anew,
-        // and an input opened first with the output is checked against the system default once (see
-        // `recheck_default_input`).
-        if !output_pending && (audio::wants_audio_input(self.engine.session()) || (self.ui.show_tuner && self.recorder.is_none())) {
+        if !output_pending && self.input_wanted_now() {
             self.ensure_input();
         }
         self.tell_plugin_trouble();
