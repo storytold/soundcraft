@@ -2,7 +2,7 @@ use super::automation::{FaderEnd, Level, SendEnd, apply_gain, fader_ramp, transp
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, has_state, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{chase_controllers, schedule_notes};
+use super::midi::{ChaseEvent, chase_controllers, chase_scratch, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix};
 use super::param_steps::{run_plugin, step_at};
 use super::parts::Offered;
@@ -279,9 +279,10 @@ pub(crate) struct Strip {
     pub(crate) sample: Option<Arc<SourceAudio>>,
     /// What the instrument plays it from, held here too so that it is not freed when the instrument lets go of it.
     pub(crate) sample_source: Option<Arc<dyn SampleSource>>,
-    /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek. Room
-    /// for [`HELD_NOTES`] from the start, so the audio thread never grows it.
-    pub(crate) held: Vec<u8>,
+    /// Preallocated scratch for controller chase.
+    chase_events: Vec<ChaseEvent>,
+    /// MIDI notes currently sounding on the instrument (channel and pitch), for note-offs at stops/seek.
+    pub(crate) held: [u128; 16],
     /// Notes held by live MIDI input.
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
@@ -357,9 +358,6 @@ pub(crate) struct Strip {
     /// waiting as long until playback starts anew, or every other track would skip ahead.
     pub(crate) held_latency: usize,
 }
-
-/// Most clip notes a strip keeps track of for their note-offs.
-pub(crate) const HELD_NOTES: usize = 128;
 
 /// Most latency delay compensation handles: 2^20 samples, about 22 s at 48 kHz. A strip reports
 /// at most this, whatever its plugins claim, so a bogus value can't stall offline renders.
@@ -569,7 +567,7 @@ impl Strip {
             p.plugin.reset();
         }
         self.clip_fx.values_mut().for_each(ClipFx::reset);
-        self.held.clear();
+        self.held.fill(0);
         self.live.clear();
         self.chase = true;
     }
@@ -666,7 +664,8 @@ impl Strip {
             instrument: None,
             sample: None,
             sample_source: None,
-            held: Vec::with_capacity(HELD_NOTES),
+            chase_events: chase_scratch(),
+            held: [0; 16],
             live: LiveNotes::default(),
             chase: true,
             restore_controllers: false,
@@ -723,7 +722,7 @@ impl Strip {
         let lines = [&self.align, &self.align_pre, &self.out_extra].map(|d| &d.bufs);
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf, &self.steps].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
-        let mut out = vec![place(&self.scratch), place(&self.held), place(&self.plugins)];
+        let mut out = vec![place(&self.scratch), place(&self.plugins)];
         out.extend(planar.flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))));
         out.extend(slots.flat_map(|p| [place(&p.applied), place(&p.lanes), place(&p.holds)]));
         out
@@ -1000,10 +999,13 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // A start or seek: notes already sounding are struck again too (not when only a live
         // source went away, below; those notes are still held).
         let chase = std::mem::take(&mut strip.chase);
-        let mut chased = chase | std::mem::take(&mut strip.restore_controllers);
+        // A seek sends every channel's controllers again; live controllers that were let go only
+        // moved the first channel, where live input plays.
+        let restore = std::mem::take(&mut strip.restore_controllers);
+        let channels = if chase { u16::MAX } else { u16::from(restore) };
+        let mut chased = channels != 0;
         if chased {
-            let from_clips = chase_controllers(s, t, pos, inst);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, channels, &mut strip.live);
             // What a device still holds (a bend, the mod wheel) goes on top; it won't send it again.
             strip.live.resend_controllers(inst.plugin.as_mut());
         }
@@ -1017,8 +1019,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // start of the block keeps its new value.
         strip.live.begin_block();
         if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
-            let from_clips = chase_controllers(s, t, pos, inst);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, 1, &mut strip.live);
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }
@@ -1035,9 +1036,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // Stopped: the clips are silent, only live MIDI input plays. Playback that ran to its
             // end left the clips' notes without their note-offs: end them here, except a pitch a
             // live key still holds.
-            for note in strip.held.drain(..) {
-                if !strip.live.holds(note) {
-                    inst.plugin.note_off(0, note);
+            for (channel, notes) in strip.held.iter_mut().enumerate() {
+                let notes = std::mem::take(notes);
+                for note in (0..128u8).filter(|note| notes & (1u128 << note) != 0) {
+                    if channel != 0 || !strip.live.holds(note) {
+                        inst.plugin.note_off_channel(0, channel as u8, note);
+                    }
                 }
             }
             // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
@@ -1046,10 +1050,14 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // The same after the clips' controllers were sent again while stopped (a live device
             // went away): a pedal the clips hold down there has no pedal-up coming either.
             if std::mem::take(&mut strip.clips_played) || chased {
-                inst.plugin.midi(0, [0xB0, 64, 0]);
+                let channels = if is_third_party(&inst.id) { 16 } else { 1 };
+                for channel in 0..channels {
+                    inst.plugin.midi(0, [0xB0 | channel, 64, 0]);
+                }
             }
         }
-        strip.live.set_clip_notes(&strip.held);
+        let first_channel_notes = strip.held.first().copied().unwrap_or(0);
+        strip.live.set_clip_notes((0..128u8).filter(|note| first_channel_notes & (1u128 << note) != 0));
         if midi_thru(t) {
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
         } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {
@@ -1100,9 +1108,11 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 // source goes away (the clips' values here, then live input's, a held bend or the
                 // mod wheel), and not by a chase in a later block, whose controller reset would
                 // undo live input's. Stopped, the clips' pedal is not held (as above).
-                let from_clips = chase_controllers(s, t, pos, inst);
-                inst.plugin.midi(0, [0xB0, 64, 0]);
-                strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+                // The reset took every channel's controllers, so every channel gets them back.
+                chase_controllers(s, t, pos, inst, &mut strip.chase_events, u16::MAX, &mut strip.live);
+                for channel in 0..if is_third_party(&inst.id) { 16 } else { 1 } {
+                    inst.plugin.midi(0, [0xB0 | channel, 64, 0]);
+                }
                 strip.live.resend_controllers(inst.plugin.as_mut());
             }
         }
