@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 
 use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchPhase, ViewportCommand, ViewportId, ViewportInfo, pos2, vec2};
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp, mix_window};
 
@@ -566,4 +566,95 @@ fn a_finger_the_system_takes_back_in_the_mix_window_leaves_a_fader_held_in_edit(
         vec![mouse, finger(1, Start, mute), finger(1, Cancel, mute), (MainWindow::Mix, Vec::new())]
     });
     assert!(gestures[2] && gestures[3], "the cancel and the pass after it: {gestures:?}");
+}
+
+/// Without windows of its own, as in a browser, Mix floats over the main window.
+#[test]
+fn a_plugin_panel_takes_each_letter_once_while_mix_floats_over_the_main_window() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let run = |h: &mut Harness<'_, SoundApp>, id: &str, params| h.state_mut().run(id, params).unwrap();
+    for (command, field) in [("window.plugin_browser", "Search plugins and presets"), ("window.plugins", "Search installed plugins")] {
+        let mut h = crate::plugin_browser::harness(crate::plugin_browser::app(true));
+        let typed = |h: &mut Harness<'_, SoundApp>, letter: &str| {
+            h.run_steps(3);
+            h.event(Event::Text(letter.to_owned()));
+            h.run_steps(3);
+            let app = h.state();
+            if command == "window.plugins" { app.plugin_manager.search.clone() } else { app.plugin_browser.search.clone() }
+        };
+        run(&mut h, "window.mix_separate", json!({"value": true}));
+        run(&mut h, command, json!({"value": true}));
+        assert_eq!(typed(&mut h, "a"), "a", "{command}");
+
+        let title = h.get_by_label_contains("  Mix").rect().center_top() + vec2(0.0, 12.0);
+        h.drag_at(title);
+        h.drop_at(title);
+        h.run_steps(3);
+        let app = h.state_mut();
+        if command == "window.plugins" {
+            app.plugin_manager.opened()
+        } else {
+            app.plugin_browser.opened()
+        }
+        h.run_steps(3);
+        h.get_by_label(field).click();
+        assert_eq!(typed(&mut h, "x"), "ax", "{command}: asked for again, it comes in front of Mix");
+
+        h.drag_at(title);
+        h.hover_at(title + vec2(450.0, 240.0));
+        h.drop_at(title + vec2(450.0, 240.0));
+        h.run_steps(3);
+        h.get_by_label(field).click();
+        assert_eq!(typed(&mut h, "b"), "axb", "{command}: a press on Mix covers it, and it's there again once Mix is moved aside");
+    }
+}
+
+#[test]
+fn plugin_panels_come_in_front_of_mix_when_both_are_asked_for_and_from_a_docked_panel() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let mut h = crate::plugin_browser::harness(crate::plugin_browser::app(true));
+    for (command, params) in [
+        ("window.plugin_browser", json!({"value": true})),
+        ("window.plugins", json!({"value": true})),
+        ("ui.dock", json!({"operation": "moveFloating", "panel": "pluginBrowser", "rect": [540, 100, 800, 300]})),
+        ("ui.dock", json!({"operation": "moveFloating", "panel": "plugins", "rect": [540, 420, 500, 300]})),
+        ("ui.plugin_slot", json!({"slot": 0})),
+        ("ui.dock", json!({"operation": "move", "panel": "pluginSlot", "target": "tracks", "zone": "tab"})),
+        ("window.mix_separate", json!({"value": true})),
+    ] {
+        h.state_mut().run(command, params).unwrap();
+        h.run_steps(3);
+    }
+    let title = h.get_by_label_contains("  Mix").rect().center_top() + vec2(0.0, 12.0);
+    let mix = h.ctx.layer_id_at(title);
+    let covered = |h: &mut Harness<'_, SoundApp>| {
+        h.run_steps(3);
+        let layer = |at| h.ctx.layer_id_at(at);
+        // The docked Insert Plugin panel, at the left, has such a field too.
+        let fields = ["Search plugins and presets", "Search installed plugins"]
+            .map(|field| h.get_all_by_label(field).map(|field| field.rect().center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap());
+        fields.map(|field| layer(field) == mix)
+    };
+    let cover = |h: &mut Harness<'_, SoundApp>| {
+        h.drag_at(title);
+        h.drop_at(title);
+        assert_eq!(covered(h), [true, true], "a press on Mix covers them");
+    };
+    cover(&mut h);
+    let app = h.state_mut();
+    app.plugin_browser.opened();
+    app.plugin_manager.opened();
+    assert_eq!(covered(&mut h), [false, false]);
+    cover(&mut h);
+    h.get_by_label("Full browser").click();
+    assert!(!covered(&mut h)[0], "asked for by a panel in the main window");
+    cover(&mut h);
+    for command in ["window.mix", "window.arrange_cascade"] {
+        h.state_mut().run(command, json!({})).unwrap();
+    }
+    h.run_steps(3);
+    for panel in &h.state().ui.docking.layout().floating {
+        // Mix, which comes under the menus, reaches their lower part.
+        assert_ne!(h.ctx.layer_id_at(panel.rect.center_bottom() - vec2(0.0, 10.0)), mix, "arranged from Mix: {panel:?}");
+    }
 }
