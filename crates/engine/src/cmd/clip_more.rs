@@ -465,6 +465,8 @@ fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.content = ClipContent::Audio { source: src, offset: 0 };
         nc.stretch = 1.0;
         replace_clip(s, t, cid, nc);
+        // A warped clip's points stay on its sound, which is now in the new file.
+        super::clip::rendered_anew(s, &c, 1.0);
         n += 1;
     }
     Ok(json!({"clips": n}))

@@ -191,7 +191,12 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
+        let same_time = nc.length == clip.length && !soundcraft_dsp::is_generator(&name) && name != "reverse";
         super::more_util::replace_clip(s, track, id, nc);
+        // A warped clip's points stay on its sound, which is now in the new file, as long as the process keeps its time.
+        if same_time {
+            super::clip::rendered_anew(s, &clip, 1.0);
+        }
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))
