@@ -1718,7 +1718,8 @@ type Aligned = (ClipId, bool, bool);
 /// The `start` and `end` at which a grouped trim of clip `id` leaves every clip it moves aligned
 /// with it, found by running the trims on a copy of the session (Shuffle ripples included):
 /// where a clip's limits (neighbours, file, or a ripple from another member's trim) stop an edge
-/// short, the edge is brought back to that place for all and the run repeated. None when no
+/// short, the edge is brought back to that place for all and the run repeated. A clip an earlier
+/// trim's ripple has moved off its start sets no start limit. None when no
 /// place works for all of them, or a Shuffle ripple carries a clip whose start is trimmed away
 /// from the named clip's start. Partners that can't be trimmed (edit-locked) don't count.
 fn grouped_trim_plan(
@@ -1744,7 +1745,11 @@ fn grouped_trim_plan(
         let (mut moved, mut starts) = (Vec::new(), Vec::new());
         for (x, st, en) in std::iter::once((id, true, true)).chain(partners.iter().copied()) {
             let (from, to) = (start.filter(|_| st), end.filter(|_| en));
-            let goes = from.and_then(|at| head(&scratch, x, at));
+            // A clip an earlier trim has rippled off its start sets no start limit: its reading
+            // only reflects that ripple, which may be gone once the ends agree. The check below
+            // refuses the trim if it is still away from the named start then.
+            let displaced = scratch.find_clip(x).zip(before(x)).is_none_or(|((_, now), was)| now.start != was.start);
+            let goes = from.filter(|_| !displaced).and_then(|at| head(&scratch, x, at));
             if ops::trim_clip(&mut scratch, x, from, to, sh).is_some() {
                 moved.push((x, from.is_some(), to.is_some()));
                 starts.extend(goes);
@@ -2935,6 +2940,24 @@ mod tests {
         let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 12_000, "end": 18_000}));
         assert!(r.is_err_and(|m| m.to_string().contains("exact")));
         assert_eq!(e.session().tracks, before);
+    }
+
+    /// In Shuffle a partner's end that overshoots in the first planning round ripples a start-aligned
+    /// clip, but once the end is brought back to where the named clip's file runs out the ripple is
+    /// gone: that round's displaced reading must not replace the requested start.
+    #[test]
+    fn a_grouped_shuffle_trim_keeps_the_start_when_an_overshooting_end_is_brought_back() {
+        let (mut e, t, ids) = group_of(&[&[(10_000, 10_000, 5_000, 17_000)], &[(5_000, 5_000, 5_000, 60_000), (10_000, 15_000, 5_000, 60_000)]]);
+        // The member's first clip runs to the shared end, over the start of its second.
+        let pl = e.session_mut().track_mut(t[1]).unwrap().playlist_mut().unwrap();
+        pl.clip_mut(ids[1][0]).unwrap().length = 15_000;
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 12_000, "end": 22_000})).unwrap();
+        let edge = |e: &Engine, id: ClipId| e.session().find_clip(id).map(|(_, c)| (c.start, c.end(), c.length)).unwrap();
+        assert_eq!(edge(&e, ids[0][0]), (10_000, 20_000, 10_000));
+        assert_eq!(edge(&e, ids[1][1]), (10_000, 23_000, 13_000));
+        assert_eq!(edge(&e, ids[1][0]), (5_000, 20_000, 15_000));
+        assert_eq!(r["grouped"], json!([ids[1][0].0, ids[1][1].0]));
     }
 
     /// An edit-locked named clip gets the single clip's refusal, not the group's `exact` hint.
