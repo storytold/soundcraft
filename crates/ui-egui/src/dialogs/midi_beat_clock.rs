@@ -48,11 +48,11 @@ impl MidiBeatClock {
                 let changed = ui
                     .horizontal(|ui| {
                         let enabled = crate::widgets::checkbox(ui, &mut port.enabled, name.as_str()).changed();
-                        let label = ui.label(crate::localization::text("Offset (samples)"));
-                        let offset = ui
-                            .add(egui::DragValue::new(&mut port.offset_samples).range(-limit..=limit).clamp_existing_to_range(false))
-                            .labelled_by(label.id)
-                            .changed();
+                        ui.label(crate::localization::text("Offset (samples)"));
+                        // Each field is named for its port, as its visible label does not say which port it calibrates.
+                        let field = ui.add(egui::DragValue::new(&mut port.offset_samples).range(-limit..=limit).clamp_existing_to_range(false));
+                        let offset =
+                            crate::widgets::named_text_field(field, &crate::localized_format!("Offset (samples) for {port}", port = name)).changed();
                         ui.label(format!("{:.2} ms", port.offset_samples as f64 * 1000. / sr));
                         if port.offset_samples.unsigned_abs() > limit as u64 {
                             ui.label(crate::localized_format!(
@@ -83,7 +83,11 @@ impl MidiBeatClock {
         {
             ui.ctx().copy_text(status.to_string());
         }
-        super::buttons_enabled(ui, "OK", enter, !self.settings.enabled || self.settings.ports.values().any(|p| p.enabled)).then(|| self.chosen())
+        let ready = !self.settings.enabled || self.settings.ports.values().any(|p| p.enabled);
+        if !ready {
+            ui.label(crate::localization::text("Check at least one MIDI output to turn on MIDI Beat Clock."));
+        }
+        super::buttons_enabled(ui, "OK", enter, ready).then(|| self.chosen())
     }
 
     /// The parameters of `setup.midi_beat_clock` for what the dialog shows. A port can have no native ID, as the synth
@@ -117,5 +121,25 @@ mod tests {
         let clock = &app.ui.midi_sync;
         assert!(clock.enabled && clock.ports["Built-in Synth"].enabled && clock.ports["UM-ONE"].enabled);
         assert_eq!(clock.port_ids.get("UM-ONE").map(String::as_str), Some("usb-1"));
+    }
+
+    /// Each port's offset field says which port it calibrates, and OK says why it is off.
+    #[test]
+    fn each_offset_field_is_named_for_its_port_and_a_disabled_ok_says_why() {
+        use egui_kittest::kittest::Queryable;
+        let app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let settings = MidiSync { enabled: true, ..MidiSync::default() };
+        let form = MidiBeatClock { settings, outputs: Ok(vec!["DIN".into(), "DIN (2)".into()]) };
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, (form, app): &mut (MidiBeatClock, crate::SoundApp)| drop(form.show(ui, false, app)), (form, app));
+        h.run();
+        for port in ["DIN", "DIN (2)"] {
+            assert!(h.query_by_label(&format!("Offset (samples) for {port}")).is_some(), "offset field of {port}");
+        }
+        assert!(h.query_by_label("Check at least one MIDI output to turn on MIDI Beat Clock.").is_some());
+        h.state_mut().0.settings.ports.insert("DIN".into(), MidiSyncPort { enabled: true, offset_samples: 0 });
+        h.run();
+        assert!(h.query_by_label("Check at least one MIDI output to turn on MIDI Beat Clock.").is_none());
     }
 }
