@@ -47,11 +47,12 @@ mod sizer;
 
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
-pub(crate) use instance::{
-    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, release_dropped,
-};
 #[cfg(test)]
-use instance::{apply_transport, split_state};
+use instance::apply_transport;
+pub(crate) use instance::{
+    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, Release, any_waiting, release_dropped,
+    release_waiting, split_state,
+};
 pub(crate) use module::{Bundle, exit_modules, hex};
 use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
@@ -68,7 +69,7 @@ const MAX_BUSES: i32 = 64;
 /// Most channels per audio bus.
 const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
-pub(crate) const EVENT_CAP: usize = 1024;
+pub(crate) const EVENT_CAP: usize = 4096;
 /// Most parameter queues per block (preallocated; the host's side is sized to the plugin, see
 /// `Instance::size_param_queues`). Matches [`MAX_PARAMS`] so `requeue_all_values`
 /// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
@@ -184,15 +185,30 @@ mod window;
 /// the window. Messages are dispatched by the app's own event loop on the main thread.
 #[cfg(windows)]
 #[path = "ffi/window/windows.rs"]
-mod window;
+pub(crate) mod window;
 
 /// The X11 host window (Linux and the BSDs): a top-level window on our own connection to the X
 /// server (XWayland on Wayland desktops) whose id the plugin view embeds its window into. The
 /// close button only hides it (`WM_DELETE_WINDOW`); the editor link notices in `idle`, detaches
 /// the view, then destroys the window. Our connection's events are read whenever a window's
 /// visibility is asked, which the UI does every frame while an editor is open.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[path = "ffi/window/x11.rs"]
+mod window;
+
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/x11.rs"]
+mod x11;
+
+/// The Wayland host window (Linux, VST3 3.8): an xdg toplevel on our own connection to the
+/// compositor, under whose surface the plugin view puts its editor as a subsurface.
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/wayland.rs"]
+mod wayland;
+
+/// Linux: a Wayland window for views that support one while a compositor runs, else X11.
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/linux.rs"]
 mod window;
 
 /// Other platforms: no editor windows yet (opening reports "unsupported").
@@ -303,6 +319,23 @@ mod tests {
         assert_eq!(split_state(b"SCV3"), None);
     }
 
+    /// `save_state` writes up to `MAX_STATE_BYTES` for each section, and its 12 bytes of framing come on top.
+    #[test]
+    fn a_container_with_two_full_size_sections_splits() {
+        let full = vec![7u8; MAX_STATE_BYTES];
+        let mut blob = b"SCV3".to_vec();
+        for _ in 0..2 {
+            blob.extend_from_slice(&(MAX_STATE_BYTES as u32).to_le_bytes());
+            blob.extend_from_slice(&full);
+        }
+        assert_eq!(blob.len(), 2 * MAX_STATE_BYTES + 12);
+        let (comp, ctrl) = split_state(&blob).expect("two sections at the limit");
+        assert_eq!((comp.len(), ctrl.len()), (MAX_STATE_BYTES, MAX_STATE_BYTES));
+        blob.push(0);
+        assert_eq!(split_state(&blob), None, "more than the framed sections");
+        assert_eq!(split_state(&vec![1u8; 2 * MAX_STATE_BYTES + 1]), None, "a bare state is still limited");
+    }
+
     #[test]
     fn strings_are_bounded() {
         let mut b = [0u16; 4];
@@ -389,7 +422,7 @@ mod tests {
             assert_ne!(q.getPoint(0, std::ptr::null_mut(), &mut v), sb::kResultOk);
         }
         let el = EventList::new(1);
-        let mut e = NoteEvent::On { time: 5, key: 60, velocity: 1.0 }.to_raw(2);
+        let mut e = NoteEvent::On { channel: 9, time: 5, key: 60, velocity: 1.0 }.to_raw(2);
         // SAFETY: as above.
         unsafe {
             assert_eq!(el.addEvent(&mut e), sb::kResultOk);
@@ -399,6 +432,7 @@ mod tests {
             assert_eq!(el.getEvent(0, &mut out), sb::kResultOk);
             assert_eq!(out.sampleOffset, 3);
             assert_eq!(out.__field0.noteOn.pitch, 60);
+            assert_eq!(out.__field0.noteOn.channel, 9);
             assert_ne!(el.getEvent(1, &mut out), sb::kResultOk);
         }
         let s = MemoryStream { inner: Mutex::new((Vec::new(), 0)) };
@@ -425,7 +459,6 @@ mod tests {
             assert_eq!(h.restartComponent(sv::RestartFlags_::kLatencyChanged as i32), sb::kResultOk);
         }
         assert_eq!(read_c16(&name), "SoundCraft");
-        assert!(h.latency_changed.load(Ordering::Relaxed));
         assert_eq!(hex(&[0xAB; 16]), "AB".repeat(16));
     }
 

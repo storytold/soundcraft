@@ -2,7 +2,7 @@ use super::*;
 use crate::Services;
 use egui::{Color32, ColorImage, RawInput, Rect, ViewportCommand, ViewportId, ViewportInfo, pos2, vec2};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -584,6 +584,52 @@ fn a_request_its_sender_gave_up_on_is_skipped() {
         let v = next.try_recv().expect("the next request runs");
         assert!(v["result"] == session, "behind a gesture: {behind_a_gesture}: the abandoned request changed the session");
         assert_eq!(a.engine.undo_history(), undo, "behind a gesture: {behind_a_gesture}: Undo gained the abandoned request");
+    }
+}
+
+/// Whatever ends a take (Stop, Record again, a locate) and a command that waits for the take, sent together: the
+/// command runs once the take has ended, instead of being refused.
+#[test]
+fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
+    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    for (ends, params) in
+        [("transport.stop", json!({})), ("transport.toggle", json!({})), ("transport.record", json!({})), ("transport.locate", json!({"at": 0}))]
+    {
+        let mut a = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        a.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = a.engine.session().tracks[0].id;
+        a.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        a.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        a.run("transport.record", json!({})).unwrap();
+        a.handle_transport(0.0);
+        assert!(a.engine.transport.recording);
+        a.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        a.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        a.handle_transport(0.5);
+
+        let (tx, rx) = channel();
+        a.control_rx = Some(rx);
+        let send = |cmd: &str, params: Value| {
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command": cmd, "params": params}));
+            tx.send(req).unwrap();
+            reply
+        };
+        let refused = send("track.new", json!({"name": "Too early", "kind": "audio", "format": "mono"}));
+        let ended = send(ends, params);
+        let made = send("track.new", json!({"name": "After", "kind": "audio", "format": "mono"}));
+        for _ in 0..3 {
+            let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+        }
+        let refused = refused.try_recv().unwrap();
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("stop recording first")), "{ends}: before it, still refused: {refused}");
+        assert_eq!(ended.try_recv().unwrap()["ok"], true, "{ends}");
+        let made = made.try_recv().unwrap();
+        assert_eq!(made["ok"], true, "{ends}: {made}");
+        assert!(!a.engine.transport.recording, "{ends}");
+        assert_eq!(a.engine.session().track(keys).map(|t| t.clips().len()), Some(1), "{ends}: the take is placed");
+        assert!(a.engine.session().track_by_name("After").is_some(), "{ends}");
     }
 }
 
@@ -1248,6 +1294,21 @@ fn scroll_reports_the_wheel_and_trackpad_sources_after_delivery() {
     assert_eq!(v["result"]["source"], "trackpad");
 }
 
+/// Something that moves a step per notch, like an insert list, goes as far as the script asked for in lines.
+#[test]
+fn a_scripted_wheel_turns_one_notch_per_line() {
+    let events = |params: Value| {
+        let (mut a, ctx) = (app(), egui::Context::default());
+        let (req, _reply) = ControlRequest::new("ui.scroll", params);
+        assert!(handle(&mut a, &ctx, &req).is_none(), "the reply waits for delivery");
+        let wheel = |e: &egui::Event| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None };
+        a.synthetic.iter().filter_map(wheel).collect::<Vec<_>>()
+    };
+    let one = events(json!({"x": 10.0, "y": 10.0, "dy": -1.0, "unit": "line"}));
+    assert_eq!(one, events(json!({"x": 10.0, "y": 10.0, "dy": -1.0, "unit": "line", "steps": 1})));
+    assert_eq!(events(json!({"x": 10.0, "y": 10.0, "dy": -3.0, "unit": "line"})), one.repeat(3));
+}
+
 #[test]
 fn shared_base64_retains_control_wire_bytes() {
     assert_eq!(super::base64(b""), "");
@@ -1506,4 +1567,159 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     a.dialogs.open = None;
     warm(&mut a, &ctx);
     scripted(&mut a, "c");
+}
+
+/// Two tracks with a short clip each, and the request to bounce their stems into `dir`.
+fn stems_request(dir: &Path) -> (SoundApp, ControlRequest, Receiver<Value>) {
+    let mut a = app();
+    a.engine = soundcraft_engine::Engine::default();
+    let s = a.engine.session_mut();
+    for (name, level) in [("Kick", 0.5_f32), ("Lead", 0.25)] {
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some(name));
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+        let source = soundcraft_engine::io::add_source(s, name, audio, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), name, source, 0, 0, 4_800);
+        soundcraft_engine::edit::place_clip(s, track, clip);
+    }
+    let params = json!({"command": soundcraft_engine::io::BOUNCE_STEMS_ID, "params": {"dir": dir, "start": 0, "end": 4_800}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    (a, req, reply)
+}
+
+/// Steps the stems bounce until `done`, checking that nothing was answered before.
+fn step_stems(a: &mut SoundApp, ctx: &egui::Context, reply: &Receiver<Value>, done: impl Fn(&SoundApp) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done(a) {
+        assert!(Instant::now() < deadline, "{}", a.ui.status);
+        assert!(reply.try_recv().is_err(), "answered before the last stem");
+        crate::bounce::step(a, ctx);
+    }
+}
+
+/// #3701: the stems are rendered over several frames, and the request is answered, as it is for a caller that waits
+/// inside one frame, when the last file is there. A request sent after it waits for it.
+#[test]
+fn a_stems_bounce_runs_over_frames_and_answers_after_the_last_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    let (later, later_reply) = ControlRequest::new("engine.commands", json!({}));
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(req).unwrap();
+    tx.send(later).unwrap();
+    a.control_rx = Some(rx);
+    drain(&mut a, &ctx);
+    let first = a.bounce.as_ref().unwrap().path().to_path_buf();
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.as_ref().is_none_or(|job| job.path() != first));
+    assert!(first.exists() && a.bounce.is_some(), "the second stem follows the first");
+    assert!(crate::bounce::progress(&a) >= 0.5);
+    drain(&mut a, &ctx);
+    assert!(later_reply.try_recv().is_err(), "a later request ran before the stems were written");
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.is_none());
+    let answer = reply.try_recv().expect("one reply");
+    let files = answer["result"]["files"].as_array().unwrap();
+    assert!(files.len() == 2 && files.iter().all(|f| Path::new(f.as_str().unwrap()).exists()), "{answer}");
+    let params = json!({"dir": dir.path(), "start": 0, "end": 4_800});
+    assert_eq!(a.run(soundcraft_engine::io::BOUNCE_STEMS_ID, params).unwrap(), answer["result"]);
+    drain(&mut a, &ctx);
+    assert_eq!(later_reply.try_recv().unwrap()["ok"], true);
+}
+
+/// The answer and the status line name both the audio and the plugins that the stems were rendered without.
+#[test]
+fn a_stems_bounce_over_frames_names_everything_it_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    let s = a.engine.session_mut();
+    let (kick, lead) = (s.tracks[0].clips()[0].source().unwrap(), s.tracks[1].id);
+    s.pool.remove(kick);
+    let source = s.track(lead).unwrap().clips()[0].source().unwrap();
+    let huge = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![f32::MAX; 4_800]] };
+    s.pool.insert(source, Arc::new(soundcraft_model::SourceAudio::new(huge)));
+    a.engine.execute("mix.insert", &json!({"track": lead.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    run_request(&mut a, &ctx, &req);
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.is_none());
+    let answer = reply.try_recv().expect("one reply");
+    let result = &answer["result"];
+    assert_eq!(result["missing_audio"], json!([{"audio": "Kick", "track": "Kick"}]), "{answer}");
+    assert_eq!(result["failed_plugins"][0]["track"], "Lead", "{answer}");
+    let status = &a.ui.status;
+    assert!(status.contains("The audio file of Kick on Kick is missing") && status.contains("Gain on Lead"), "{status}");
+}
+
+/// Without a track there is nothing to write: the request is refused, not answered with no files, and leaves no folder.
+#[test]
+fn a_stems_bounce_of_an_empty_session_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let stems = dir.path().join("Stems");
+    let mut a = app();
+    a.engine = soundcraft_engine::Engine::default();
+    let params = json!({"command": soundcraft_engine::io::BOUNCE_STEMS_ID, "params": {"dir": stems}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    run_request(&mut a, &egui::Context::default(), &req);
+    assert_eq!(reply.try_recv().expect("one reply")["ok"], false);
+    assert!(a.bounce.is_none() && a.stems.is_none() && !stems.exists());
+}
+
+/// Stopping a stems bounce answers its request, keeps the stems already written, and forgets a close it held back.
+#[test]
+fn a_stopped_stems_bounce_answers_and_keeps_its_finished_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    run_request(&mut a, &ctx, &req);
+    let first = a.bounce.as_ref().unwrap().path().to_path_buf();
+    step_stems(&mut a, &ctx, &reply, crate::bounce::publishing);
+    assert!(crate::bounce::defer_close(&mut a));
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.as_ref().is_none_or(|job| job.path() != first));
+    let second = a.bounce.as_ref().unwrap().path().to_path_buf();
+    a.quit_requested = true;
+    crate::bounce::step(&mut a, &ctx);
+    assert_eq!(reply.try_recv().expect("one reply")["ok"], false);
+    assert!(a.bounce.is_none() && a.stems.is_none() && !a.bounce_close_pending);
+    assert!(first.exists() && !second.exists());
+}
+
+/// Closing the window during a stems bounce waits for all of its files: whoever asked for them over the control channel
+/// would otherwise get some, and no answer.
+#[test]
+fn a_close_during_a_stems_bounce_waits_for_its_last_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    run_request(&mut a, &ctx, &req);
+    assert!(!crate::bounce::publishing(&a), "the first stem still renders");
+    assert!(crate::bounce::defer_close(&mut a));
+    let mut closed = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.stems.is_some() {
+        assert!(Instant::now() < deadline && !closed, "{}", a.ui.status);
+        let out = ctx.run_logic(&RawInput::default(), |ctx| crate::bounce::step(&mut a, ctx));
+        closed |= out.viewport_commands.get(&ViewportId::ROOT).is_some_and(|v| v.contains(&ViewportCommand::Close));
+    }
+    assert!(closed, "the close is asked for again after the last file");
+    let answer = reply.try_recv().expect("one reply");
+    assert_eq!(answer["result"]["files"].as_array().map(Vec::len), Some(2), "{answer}");
+}
+
+/// Every stem of an agent's request stays inside its folders, not only the one started while the request ran.
+#[cfg(unix)]
+#[test]
+fn the_later_stems_of_an_agent_stay_in_its_folders() {
+    let (inside, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let theirs = outside.path().join("theirs.wav");
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let (mut a, mut req, reply) = stems_request(inside.path());
+    let ctx = egui::Context::default();
+    let roots = AutomationRoots::new(&[], &[inside.path()]).unwrap().unwrap();
+    req.agent = Some(Arc::new(AgentScope { roots, folders: json!({}) }));
+    run_request(&mut a, &ctx, &req);
+    let first = a.bounce.as_ref().unwrap().path().to_path_buf();
+    let second = first.with_file_name(first.file_name().unwrap().to_string_lossy().replace("Kick", "Lead"));
+    assert_ne!(first, second);
+    std::os::unix::fs::symlink(&theirs, &second).unwrap();
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.is_none());
+    assert_eq!(reply.try_recv().expect("one reply")["ok"], false);
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
 }

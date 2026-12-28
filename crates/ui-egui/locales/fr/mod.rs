@@ -384,6 +384,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "end bpm " => "bpm fin ",
         "End to Fill Selection" => "Fin pour remplir la sélection",
         "End to Insertion" => "Fin au point d'insertion",
+        "Czech" => "Tchèque",
         "English" => "Anglais",
         "EQ" => "EQ",
         "EQ 1-Band" => "EQ 1-Band",
@@ -1191,6 +1192,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espacer les clips…",
         "Spanish" => "Espagnol",
         "Simplified Chinese" => "Chinois simplifié",
+        "German" => "Allemand",
         "Finnish" => "Finnois",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
@@ -1255,8 +1257,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Le disque est trop lent : cette prise a déjà perdu {lost} ms d'entrée."
         }
         "the file \"{name}\"" => "le fichier « {name} »",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "Le mixage fonctionne par blocs de 512 échantillons ; la taille du tampon fixe la latence propre du périphérique."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Les blocs de mixage suivent l'appel du périphérique à la fréquence d'échantillonnage de la session, jusqu'à 512 échantillons. Les appels plus grands sont traités en plusieurs blocs."
         }
         "Theme" => "Thème",
         "Thin" => "Alléger",

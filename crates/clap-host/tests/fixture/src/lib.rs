@@ -130,6 +130,9 @@ struct Fx {
     plugin: clap_plugin,
     host: *const clap_host,
     synth: bool,
+    /// The saved state ends with how often it has started to process.
+    tells_starts: bool,
+    starts: u8,
     /// The input port is mono (the output stays stereo).
     mono_in: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
@@ -137,6 +140,7 @@ struct Fx {
     gain: f64,
     mode: f64,
     level: f64,
+    note: Option<(i16, i16)>,
     /// The latency the plugin was activated with, and whether it asked for a restart to change it.
     latency: u32,
     restart_wanted: bool,
@@ -151,9 +155,9 @@ struct Fx {
     made_on: std::thread::ThreadId,
     gui_visible: bool,
     gui_edit_pending: bool,
-    /// Reports its parameters by itself (see `REPORTER_DESC`), and whether the start values are due.
+    /// Reports its parameters by itself (see `REPORTER_DESC`), and for how many blocks the start values are due.
     reporter: bool,
-    start_report_due: bool,
+    start_reports_due: u8,
     /// `clap.render` set the offline mode (wide fixtures only).
     offline: bool,
 }
@@ -226,6 +230,7 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.active, "start_processing while inactive");
+    f.starts += 1;
     f.processing = true;
     true
 }
@@ -238,32 +243,53 @@ unsafe extern "C" fn stop_processing(p: *const clap_plugin) {
 /// (Surge XT's), so the host must send the releases itself.
 unsafe extern "C" fn reset(_p: *const clap_plugin) {}
 
-fn apply(f: &mut Fx, h: &clap_event_header) {
+fn apply(f: &mut Fx, h: &clap_event_header) -> bool {
     if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
-        return;
+        return true;
     }
     match h.type_ {
         CLAP_EVENT_PARAM_VALUE => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_param_value) };
             match e.param_id {
                 7 | 12 => f.gain = e.value,
-                3 => f.mode = e.value,
+                3 => {
+                    f.mode = e.value;
+                    // Mode B: the plugin wants its editor hidden.
+                    if f.mode == 1.0 && f.gui_visible {
+                        let host = unsafe { &*f.host };
+                        let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
+                        let hg = unsafe { hg.as_ref() }.expect("host gui extension");
+                        assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
+                    }
+                }
                 _ => {}
             }
         }
         CLAP_EVENT_NOTE_ON => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_note) };
             f.level = e.velocity;
+            f.note = Some((e.channel, e.key));
         }
-        CLAP_EVENT_NOTE_OFF => f.level = 0.0,
+        CLAP_EVENT_NOTE_OFF => {
+            let e = unsafe { &*(h as *const clap_event_header as *const clap_event_note) };
+            if f.note == Some((e.channel, e.key)) {
+                f.level = 0.0;
+                f.note = None;
+            }
+        }
         CLAP_EVENT_MIDI => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_midi) };
+            if e.data == [0xB0, 119, 1] {
+                // Let the fixture abort after consuming a prefix of the input events.
+                return false;
+            }
             if e.data[0] & 0xF0 == 0xB0 && e.data[1] == 7 {
                 f.level = f64::from(e.data[2]) / 127.0;
             }
         }
         _ => {}
     }
+    true
 }
 
 /// Fill every output channel with `fit` when all ports have the wide layout, else -1.0.
@@ -357,7 +383,8 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
         f.gain = 0.25;
         unsafe { push_gui_edit(pr, gain_id) };
     }
-    if std::mem::take(&mut f.start_report_due) {
+    if f.start_reports_due > 0 {
+        f.start_reports_due -= 1;
         unsafe { push_param(pr, gain_id, 1.0) };
     }
     let mode = f.mode;
@@ -372,7 +399,9 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
                 break;
             }
             last_time = h.time;
-            apply(f, h);
+            if !apply(f, h) {
+                return CLAP_PROCESS_ERROR;
+            }
             next += 1;
         }
         for c in 0..out.channel_count as usize {
@@ -389,6 +418,8 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
     }
     if f.reporter && f.mode != mode {
         f.gain = 0.25;
+        // The value it loaded with is gone, so it isn't announced again.
+        f.start_reports_due = 0;
         unsafe { push_param(pr, gain_id, 0.25) };
     }
     if latency_for(f.mode) != f.latency && !f.restart_wanted {
@@ -438,7 +469,8 @@ unsafe extern "C" fn params_get_value(p: *const clap_plugin, id: clap_id, out: *
     let v = match id {
         7 if !f.synth => f.gain,
         12 if f.synth => f.gain,
-        3 => f.mode,
+        // A state can hold a mode between the steps, which has no value to report.
+        3 if f.mode.fract() == 0.0 => f.mode,
         9 => 0.0,
         _ => return false,
     };
@@ -561,7 +593,8 @@ unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostre
     // Write in two pieces to exercise appending.
     let a = unsafe { (s.write.unwrap())(stream, bytes.as_ptr().cast(), 5) };
     let b = unsafe { (s.write.unwrap())(stream, bytes[5..].as_ptr().cast(), 11) };
-    a == 5 && b == 11
+    let told = !f.tells_starts || unsafe { (s.write.unwrap())(stream, (&raw const f.starts).cast(), 1) } == 1;
+    a == 5 && b == 11 && told
 }
 
 unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istream) -> bool {
@@ -579,7 +612,7 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
             break;
         }
     }
-    if got != 16 {
+    if got != 16 + usize::from(f.tells_starts) {
         return false;
     }
     let gain = f64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -643,6 +676,12 @@ unsafe extern "C" fn gui_hide(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     // At full gain it declines, and stays on screen.
     f.gui_visible = f.gain == 2.0;
+    // A plugin may say that its window went away, whoever hid it.
+    let host = unsafe { &*f.host };
+    let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
+    let hg = unsafe { hg.as_ref() }.expect("host gui extension");
+    assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
+    unsafe { (hg.closed.unwrap())(f.host, false) };
     !f.gui_visible
 }
 
@@ -686,7 +725,7 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
         &LATENCY as *const _ as *const c_void
     } else if id == CLAP_EXT_NOTE_PORTS && synth {
         &NOTES as *const _ as *const c_void
-    } else if id == CLAP_EXT_STATE && (!synth || unsafe { fx(p) }.reporter) {
+    } else if id == CLAP_EXT_STATE && (!synth || unsafe { fx(p) }.tells_starts || unsafe { fx(p) }.reporter) {
         &STATE as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI && (!synth || unsafe { fx(p) }.reporter) {
         &GUI as *const _ as *const c_void
@@ -785,6 +824,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         gain: 1.0,
         mode: 0.0,
         level: 0.0,
+        note: None,
         latency: 3,
         restart_wanted: false,
         second_callback_asked: false,
@@ -795,8 +835,10 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         made_on: std::thread::current().id(),
         gui_visible: false,
         gui_edit_pending: false,
+        tells_starts: id == c"org.soundcraft.test.menu_isolation_b",
+        starts: 0,
         reporter,
-        start_report_due: reporter,
+        start_reports_due: if reporter { 2 } else { 0 },
         offline: false,
     });
     let raw = Box::into_raw(b);

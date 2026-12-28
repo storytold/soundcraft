@@ -32,13 +32,21 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 
 # The Windows editor host window (a top-level HWND the plugin view's child window lives in).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # The X11 editor host window on Linux and the BSDs (a top-level window the plugin view embeds
 # into) and the view's run loop (polling the descriptors plugins register).
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-x11rb = "0.13"
+x11rb = "0.14"
 libc = "0.2"
+
+# The Wayland editor host window on Linux (VST3 3.8 `kPlatformTypeWaylandSurfaceID`): an xdg
+# toplevel on our own connection, which plugins draw on through `IWaylandHost`, and its keys.
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+xkbcommon-dl = "0.4"
 
 [[test]]
 name = "conn_offline_main_thread"
@@ -72,6 +80,7 @@ unsafe_code = "deny"
 
 [lints.clippy]
 cognitive_complexity = "deny"
+undocumented_unsafe_blocks = "deny"
 wildcard_imports = "deny"
 dbg_macro = "warn"
 todo = "warn"
