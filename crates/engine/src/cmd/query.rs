@@ -30,6 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!(v))
         }),
         cmd!(query "engine.parity", "Parity Report", [], None, "{}", always, |_, _| Ok(crate::catalog::parity_json())),
+        cmd!(query "session.find", "Find by Name", [], None, "{text, list: tracks|groups|clips} → {matches: [{id, name, file?: true}]} (names that hold the text, in upper or lower case, those that start with it first; list clips takes in whole files, marked file)", always, find),
         cmd!(query "session.format_time", "Format Time", [], None, "{at: samples, format?: bars_beats|min_secs|timecode|feet_frames|samples}", always, |e, p| {
             let at = position_param(e, "session.format_time", p, "at")?.unwrap_or(0);
             let s = e.session();
@@ -41,6 +42,32 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"templates": templates(std::path::Path::new(folder))?}))
         }),
     ]
+}
+
+/// Whether `name` holds `needle`, which is in lower case, in upper or lower case. The lists' search boxes and
+/// `session.find` go by this one rule.
+pub fn name_holds(name: &str, needle: &str) -> bool {
+    needle.is_empty() || name.to_lowercase().contains(needle)
+}
+
+/// `session.find`: what a list's search box finds, without the box.
+fn find(e: &mut crate::Engine, p: &Value) -> crate::Result<Value> {
+    let id = "session.find";
+    let text = str_param(p, "text").map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty()).ok_or_else(|| bad(id, "`text` required"))?;
+    let s = e.session();
+    let row = |id: u64, name: &str| (name.to_owned(), json!({"id": id, "name": name}));
+    let rows: Vec<(String, Value)> = match str_param(p, "list") {
+        Some("tracks") => s.tracks.iter().map(|t| row(t.id.0, &t.name)).collect(),
+        Some("groups") => s.groups.iter().map(|g| row(g.id.0, &g.name)).collect(),
+        Some("clips") => {
+            let files = s.sources.iter().map(|f| (f.name.clone(), json!({"id": f.id.0, "name": f.name, "file": true})));
+            files.chain(s.tracks.iter().flat_map(|t| t.clips()).map(|c| row(c.id.0, &c.name))).collect()
+        }
+        _ => return Err(bad(id, "`list` must be tracks, groups or clips")),
+    };
+    let mut found: Vec<(String, Value)> = rows.into_iter().filter(|(name, _)| name_holds(name, &text)).collect();
+    found.sort_by_key(|(name, _)| !name.to_lowercase().starts_with(&text));
+    Ok(json!({"matches": found.into_iter().map(|(_, v)| v).collect::<Vec<_>>()}))
 }
 
 /// The session templates in `folder` for File › New: its regular `.scraft` files with a Unicode name (`session.new`

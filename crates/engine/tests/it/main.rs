@@ -20,6 +20,7 @@ mod crossfade_handles;
 mod current_feet_frames_position;
 mod edit_modes;
 mod fader_merge_full_history;
+mod find_by_name;
 mod float_source_preservation;
 mod folder_moves;
 mod freeze;
