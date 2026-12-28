@@ -98,6 +98,7 @@ fn whole_movies_and_caf_files_are_read() {
         let mut opened = soundcraft_video::Movie::open(movie.to_vec()).unwrap_or_else(|error| panic!("{ext}: {error:?}"));
         let frame = opened.frame(0).unwrap_or_else(|error| panic!("{ext}: first frame: {error:?}"));
         assert!(frame.width > 0 && frame.height > 0, "{ext}: first frame is empty");
+        assert_eq!(frame.rgba.len(), frame.width as usize * frame.height as usize * 4, "{ext}: first frame's picture is the wrong size");
     }
     assert!(read_into_session("file.import_audio", "whole.caf", &caf()).unwrap());
 }

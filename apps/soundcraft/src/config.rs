@@ -133,10 +133,18 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
     }
     // A number too large for an `f32` is read as infinity and saved as `null`, which the next start can't read: drop
     // that setting, so it falls back to its default and the rest is kept. Only a setting whose decoder takes such a
-    // number is dropped: a saved window configuration, or a number in a member nothing reads, is kept as it is.
+    // number is dropped: a number in a member nothing reads is kept as it is. A setting that can't be read at all is
+    // not repaired here: the file is refused (and kept) below. A saved window configuration is raw JSON that is read
+    // when it is recalled, so the same repair is made inside each one.
     if let Some(fields) = saved.as_object_mut() {
-        let damaged: Vec<String> =
-            fields.iter().filter(|(field, value)| overflows(value) && loses_a_number(field, value)).map(|(field, _)| field.clone()).collect();
+        if let Some(serde_json::Value::Array(configurations)) = fields.get_mut("configurations") {
+            for snapshot in configurations.iter_mut().filter_map(|entry| entry.get_mut(1)).filter_map(serde_json::Value::as_object_mut) {
+                for field in damaged_settings(snapshot) {
+                    snapshot.remove(&field);
+                }
+            }
+        }
+        let damaged = damaged_settings(fields);
         // Saving keeps a layout it can't read as it is, and doesn't swap in the default.
         if !recover_docking && damaged.iter().any(|field| field == "docking" || field == "mix_docking") {
             return Err(Damaged("Settings docking layout holds a number too large for an f32".into()));
@@ -165,18 +173,24 @@ fn overflows(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Whether reading the setting `field` as `value` and saving it again turns a number into `null` (or fails to read
-/// it): the number is one the setting's decoder takes and can't hold.
+/// The settings in `fields` that hold a number their decoder can't hold.
+fn damaged_settings(fields: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    fields.iter().filter(|(field, value)| overflows(value) && loses_a_number(field, value)).map(|(field, _)| field.clone()).collect()
+}
+
+/// Whether reading the setting `field` as `value` and saving it again turns a number into `null`: the number is one
+/// the setting's decoder takes and can't hold. A setting that can't be read is not that: it stays, so that the file is
+/// refused whole and kept.
 fn loses_a_number(field: &str, value: &serde_json::Value) -> bool {
     let mut only = serde_json::Map::new();
     only.insert(field.to_owned(), value.clone());
     let Ok(state) = serde_json::from_value::<soundcraft_ui_egui::UiState>(serde_json::Value::Object(only)) else {
-        return true;
+        return false;
     };
     let Ok(again) = serde_json::to_value(&state) else {
-        return true;
+        return false;
     };
-    lost(value, &again[field])
+    again.get(field).is_some_and(|after| lost(value, after))
 }
 
 /// Whether `after` has a `null` where `before` has a number too large for an `f32`.
@@ -299,15 +313,25 @@ mod config_tests {
         std::fs::create_dir_all(&directory).unwrap();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         app.ui.audio.output = Some("Speakers".into());
-        app.ui.configurations = vec![("Wide".into(), serde_json::json!({"size": 1e300})), ("Plain".into(), serde_json::json!({"size": 1.0}))];
+        app.ui.configurations = vec![
+            ("Wide".into(), serde_json::json!({"size": 1e300, "track_tint": 1e300, "narrow_mix": true})),
+            ("Plain".into(), serde_json::json!({"size": 1.0})),
+        ];
         let mut saved = serde_json::to_value(&app.ui).unwrap();
         saved["audio"]["unknown"] = serde_json::json!(1e300);
         saved["track_tint"] = serde_json::json!(1e300);
         std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let loaded = load_ui(&path).unwrap().unwrap();
         assert_eq!(loaded.audio.output.as_deref(), Some("Speakers"));
-        assert_eq!(loaded.configurations, app.ui.configurations);
         assert!(loaded.track_tint.is_finite());
+        // A saved configuration keeps what nothing reads and what is fine, and loses the number its recall would save as `null`.
+        assert_eq!(loaded.configurations[0].1, serde_json::json!({"size": 1e300, "narrow_mix": true}));
+        assert_eq!(loaded.configurations[1], app.ui.configurations[1]);
+        // An audio setting that can't be read is not repaired: the file is refused and so kept.
+        saved["audio"]["sample_rate"] = serde_json::json!(1e300);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(matches!(load_ui(&path), Err(SettingsError::Damaged(_))));
+        saved["audio"]["sample_rate"] = serde_json::Value::Null;
         // A layout that can't be read, with a number too large in it: loading starts without it, saving refuses.
         saved["docking"] = serde_json::json!([1e300]);
         let bytes = serde_json::to_vec(&saved).unwrap();
