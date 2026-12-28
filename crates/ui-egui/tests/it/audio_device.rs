@@ -149,6 +149,10 @@ fn playback_engine_applies_the_same_device_choice_as_the_audio_command() {
 fn playback_engine_harness(buffer: u32) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.ui.audio.buffer_size = Some(buffer);
+    playback_engine_harness_for(app)
+}
+
+fn playback_engine_harness_for(mut app: SoundApp) -> Harness<'static, SoundApp> {
     app.ui.show_playback_engine = true;
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
@@ -287,6 +291,43 @@ fn a_device_default_buffer_is_reported_at_the_size_the_device_runs_at() {
     (player.device_buffer, player.device_buffer_running) = (Some(64), Some(64));
     let r = h.state_mut().run("setup.playback_engine", json!({})).unwrap();
     assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&json!(64), &json!(false)), "{r}");
+}
+
+/// A lost output keeps the name, rate and buffer it had. The Output row and the commands say that it is not running, for
+/// as long as that lasts (#1902).
+#[test]
+fn a_lost_output_is_not_described_as_open() {
+    const LOST: &str = "“UFX” is not running. Use Reconnect audio device.";
+    for stalled in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = new_app().with_control(rx);
+        app.run("ui.audio_device", json!({"buffer_size": 256})).unwrap();
+        let mut h = playback_engine_harness_for(app);
+        let lost = |h: &mut Harness<'_, SoundApp>| {
+            let device = h.state_mut().run("ui.audio_device", json!({})).unwrap()["device"]["lost"].clone();
+            let (req, reply) = soundcraft_ui_egui::ControlRequest::new("audio.health", json!({}));
+            tx.send(req).unwrap();
+            soundcraft_ui_egui::control::drain(h.state_mut(), &egui::Context::default());
+            let setup = h.state_mut().run("setup.playback_engine", json!({})).unwrap();
+            [device, reply.try_recv().unwrap()["result"]["lost"].clone(), setup["lost"].clone()]
+        };
+        assert_eq!(lost(&mut h), [false; 3].map(|lost| json!(lost)));
+        assert!(h.query_by_label(LOST).is_none());
+
+        let gone = soundcraft_playback::Player::lost_for_tests(h.state().engine.session_arc(), "UFX", stalled);
+        let open = std::mem::replace(h.state_mut().player_mut().unwrap(), gone);
+        // The loss itself is reported once; the row stays.
+        h.run_steps(5);
+        assert!(h.query_by_label(LOST).is_some(), "stalled {stalled}: the Output row says so");
+        assert_eq!(lost(&mut h), [true; 3].map(|lost| json!(lost)), "stalled {stalled}");
+        let setup = h.state_mut().run("setup.playback_engine", json!({})).unwrap();
+        assert_eq!((&setup["applied"], &setup["buffer_note"]), (&json!(false), &json!(null)), "stalled {stalled}: {setup}");
+
+        *h.state_mut().player_mut().unwrap() = open;
+        h.run_steps(3);
+        assert!(h.query_by_label(LOST).is_none(), "stalled {stalled}: gone after a reconnect");
+        assert_eq!(lost(&mut h), [false; 3].map(|lost| json!(lost)));
+    }
 }
 
 /// The memory limit for files played from disk applies as soon as it is chosen, also by keyboard.

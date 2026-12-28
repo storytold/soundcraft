@@ -937,8 +937,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         ui.separator();
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
-            ui.label(app.player().map_or(crate::localization::text("none").to_string(), |p| {
-                if p.output_pending() {
+            // A lost output keeps its name, rate and buffer, so the row must not describe it as open.
+            let lost = app.player().is_some_and(soundcraft_playback::Player::lost);
+            let output = app.player().map_or(crate::localization::text("none").to_string(), |p| {
+                if lost {
+                    let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
+                    crate::localized_format!("“{name}” is not running. Use Reconnect audio device.", name = name)
+                } else if p.output_pending() {
                     crate::localization::text("device not answering yet (silent clock)").to_string()
                 } else if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
@@ -953,7 +958,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                     let name = open_name(&p.device_name, &p.device_id, app.ui.audio.output.as_deref());
                     crate::localized_format!("{} · {} Hz · {} ch · {}", name, p.device_rate, p.device_channels, buf)
                 }
-            }));
+            });
+            let output = egui::RichText::new(output);
+            ui.label(if lost { output.color(ui.visuals().warn_fg_color) } else { output });
             ui.end_row();
             if let Some(note) = buffer_note(app) {
                 ui.label("");
@@ -1098,7 +1105,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
+        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "lost": pl.lost(), "pending": pl.output_pending()})
     });
     if let Some(offset) = record_offset {
         app.ui.record_offset = offset;
@@ -1133,7 +1140,7 @@ fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) 
     let measure = |latency: Option<std::time::Duration>, rate: u32| {
         soundcraft_playback::latency::shown(latency).map(|l| (soundcraft_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
     };
-    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.recent_output_latency(), p.device_rate));
+    let output = app.player.as_ref().filter(|p| !p.silent && !p.lost()).and_then(|p| measure(p.recent_output_latency(), p.device_rate));
     let input = app.recorder.as_ref().and_then(|r| measure(r.recent_input_latency(), r.sample_rate));
     (output, input)
 }
@@ -1163,7 +1170,7 @@ fn latency_json(app: &SoundApp) -> serde_json::Value {
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
 fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
-    let player = app.player.as_ref().filter(|p| !p.silent)?;
+    let player = app.player.as_ref().filter(|p| !p.silent && !p.lost())?;
     soundcraft_playback::devices::buffer_note(
         app.ui.audio.buffer_size,
         player.device_buffer,
@@ -1209,8 +1216,9 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// open in Device default mode, with no fixed size chosen), a `buffer_note` when that is not the
 /// chosen size (`input_buffer_note` for the open input), its sample rate, the reported output and
 /// input `latency`, the `record_offset`, and delay compensation. `applied` is true only when an
-/// audio device is open. `pending` is true while the output device has not answered yet (as in
-/// `ui.audio_device`): `applied: false` then is not final, the device is taken up when it answers.
+/// audio device is open and not lost; `lost` is true once it cannot play until it is reopened.
+/// `pending` is true while the output device has not answered yet (as in `ui.audio_device`):
+/// `applied: false` then is not final, the device is taken up when it answers.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -1234,7 +1242,8 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     {
         app.engine.execute("setup.playback_engine", &json!({"delay_compensation": on})).map_err(|e| e.to_string())?;
     }
-    let applied = app.player.as_ref().is_some_and(|player| !player.silent);
+    let lost = app.player.as_ref().is_some_and(soundcraft_playback::Player::lost);
+    let applied = !lost && app.player.as_ref().is_some_and(|player| !player.silent);
     let (device, buffer_size, buffer_default, sample_rate) = match app.player.as_ref() {
         Some(player) => (
             json!(player.device_name),
@@ -1246,6 +1255,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     };
     Ok(json!({
         "applied": applied,
+        "lost": lost,
         "pending": app.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending),
         "device": device,
         // Which one is open when two have that name, or when the default replaced the chosen one.

@@ -687,6 +687,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
+                    // The output cannot play until the device is reopened.
+                    "lost": player.lost(),
                     // The device has not answered yet; the silent clock runs until it does.
                     "pending": player.output_pending(),
                     "input": input,
