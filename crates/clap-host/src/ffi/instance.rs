@@ -9,6 +9,7 @@ use super::{
     read_name,
 };
 use super::{CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
+use std::sync::{Mutex, TryLockError};
 
 // ---- audio buffers -------------------------------------------------------------------------
 
@@ -92,6 +93,27 @@ pub(crate) struct NotePort {
     pub preferred: u32,
 }
 
+/// Moves the reported parameter values into the UI's queue. Never blocks or grows. A full queue
+/// drops what does not fit; while the UI is reading the queue they stay in `reported`, for the
+/// next call.
+pub(super) fn publish_edits(reported: &mut Vec<(u32, f64)>, queue: &Mutex<Vec<(u32, f64)>>) {
+    if reported.is_empty() {
+        return;
+    }
+    let mut edits = match queue.try_lock() {
+        Ok(edits) => edits,
+        // As the reader does: a panic elsewhere does not end the editor's edits.
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    for &e in reported.iter() {
+        if edits.len() < edits.capacity() {
+            edits.push(e);
+        }
+    }
+    reported.clear();
+}
+
 /// A live plugin instance plus the host struct it was created with.
 pub(crate) struct Instance {
     pub(super) plugin: *const clap_plugin,
@@ -103,7 +125,8 @@ pub(crate) struct Instance {
     pub(super) render: *const clap_plugin_render,
     pub(super) gui: Arc<GuiLink>,
     pub(super) raw: Vec<RawEvent>,
-    /// Parameter values the plugin reported through output events in the current `process`.
+    /// Parameter values the plugin reported through output events (`process`, `params.flush`)
+    /// that are not yet in the UI queue.
     pub(super) out_params: Vec<(u32, f64)>,
     pub(super) active: bool,
     pub(super) processing: bool,
@@ -329,25 +352,16 @@ impl Instance {
         }
     }
 
-    /// Hands the parameter changes the plugin reported in the call that just returned to the UI
-    /// queue, then forgets them. Never blocks or grows: a busy UI or a full queue drops the edits.
-    fn publish_out_params(&mut self) {
-        if !self.out_params.is_empty()
-            && let Ok(mut edits) = self.state.edits.try_lock()
-        {
-            for &e in &self.out_params {
-                if edits.len() < edits.capacity() {
-                    edits.push(e);
-                }
-            }
-        }
-        self.out_params.clear();
+    /// Hands the parameter changes the plugin reported to the UI queue (see [`publish_edits`]).
+    pub fn publish_out_params(&mut self) {
+        publish_edits(&mut self.out_params, &self.state.edits);
     }
 
     /// Forgets a pending `request_flush`: the `process` call that follows applies the plugin's
     /// changes itself.
     pub fn clear_flush_request(&self) {
-        self.state.flush.store(false, Ordering::Relaxed);
+        // A swap that acquires, so that `process` sees the edit whose request it clears.
+        self.state.flush.swap(false, Ordering::AcqRel);
     }
 
     /// True once per `request_flush`: consumes the flag, so a request made while the flush runs
@@ -360,9 +374,9 @@ impl Instance {
     /// apply its pending (editor) parameter changes and report them as output events, which go to
     /// the UI like `process` ones. Audio thread; no audio is touched. `params.flush` is meant for
     /// an active plugin that is not processing (while processing, `process` applies the changes),
-    /// so a plugin still in the started-processing state after a stop is moved out of it first;
-    /// the next `process` starts it again. Does nothing on an inactive instance or without
-    /// `clap.params.flush`.
+    /// so a plugin that is no longer processed (a stop, a bypass) but is still in the
+    /// started-processing state is moved out of it first; the next `process` starts it again.
+    /// Does nothing on an inactive instance or without `clap.params.flush`.
     pub fn flush(&mut self) {
         if !self.active {
             return;
@@ -371,7 +385,8 @@ impl Instance {
         let Some(flush) = (unsafe { self.params.as_ref() }).and_then(|p| p.flush) else { return };
         self.stop_processing();
         self.raw.clear();
-        self.out_params.clear();
+        // Not clearing `out_params`: what it still holds could not be published yet.
+        self.publish_out_params();
         let in_events = clap_input_events {
             ctx: (&self.raw as *const Vec<RawEvent>).cast_mut().cast::<c_void>(),
             size: Some(in_events_size),
@@ -390,6 +405,8 @@ impl Instance {
     /// times are made relative to `offset`. Returns the CLAP process status.
     pub fn process(&mut self, input: ProcessInput<'_>) -> Result<i32, ClapError> {
         let ProcessInput { frames, steady_time, inputs, outputs, events, offset, transport } = input;
+        // What an earlier call reported while the UI held the queue goes out first.
+        self.publish_out_params();
         if !self.active {
             return Err(ClapError::Process("not active".into()));
         }
@@ -422,7 +439,6 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        self.out_params.clear();
         let out_events =
             clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);

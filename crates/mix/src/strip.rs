@@ -33,6 +33,17 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// `process` ran since the last [`Strip::flush_plugins`], which then leaves this slot alone:
+    /// that call answered the plugin's request, and a flush would take it out of processing.
+    processed: bool,
+}
+
+impl PluginSlot {
+    /// Processes a block with the slot's plugin and notes that it did.
+    pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.processed = true;
+        self.plugin.process(io, frames);
+    }
 }
 
 pub(crate) struct Strip {
@@ -142,12 +153,25 @@ impl DelayLine {
 
 impl Strip {
     /// Lets the instrument and the inserts that asked for it apply their own parameter changes
-    /// (`Plugin::flush`). A failed slot (until a reset retries it, #919) is out of the signal path,
-    /// so it is skipped here too.
+    /// (`Plugin::flush`), except those processed since the last call. A failed slot (until a reset
+    /// retries it, #919) is out of the signal path, so it is skipped here too.
     pub(crate) fn flush_plugins(&mut self) {
         for slot in self.instrument.iter_mut().chain(self.plugins.iter_mut().flatten()) {
-            if !slot.failed {
+            // Taken first: the mark is cleared for failed slots too.
+            if !std::mem::take(&mut slot.processed) && !slot.failed {
                 slot.plugin.flush();
+            }
+        }
+    }
+
+    /// Sends the stored parameter values of `t`'s inserts, as automation has them at `pos`, to
+    /// their plugins where they changed since the last send, processed or not.
+    pub(crate) fn apply_insert_params(&mut self, t: &Track, pos: Samples) {
+        for (i, (ins, slot)) in t.mixer.inserts.iter().zip(self.plugins.iter_mut()).enumerate() {
+            if let (Some(ins), Some(slot)) = (ins, slot)
+                && !slot.failed
+            {
+                apply_params(slot, ins, t, i, pos);
             }
         }
     }
@@ -219,7 +243,16 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false })
+        Some(PluginSlot {
+            id: ins.plugin.clone(),
+            ch,
+            plugin,
+            applied: Vec::new(),
+            lanes: Vec::new(),
+            failed: false,
+            retried: false,
+            processed: false,
+        })
     }
 }
 
@@ -384,11 +417,11 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             strip.chase = true;
         }
         if strip.buf.len() >= 2 {
-            inst.plugin.process(&mut strip.buf, frames);
+            inst.process(&mut strip.buf, frames);
         } else if let Some(c0) = strip.buf.first_mut() {
             // Mono MIDI track: render the instrument in stereo and fold.
             let mut st = [std::mem::take(c0), std::mem::take(&mut strip.scratch)];
-            inst.plugin.process(&mut st, frames);
+            inst.process(&mut st, frames);
             let [a, b] = st;
             *c0 = a;
             strip.scratch = b;
@@ -414,7 +447,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) 
         }
         apply_params(slot, ins, t, i, pos);
         slot.plugin.set_transport(transport);
-        slot.plugin.process(&mut strip.buf, frames);
+        slot.process(&mut strip.buf, frames);
         if contain_failure(slot, &mut strip.buf, frames) {
             strip.failures.record(i);
             continue;
@@ -640,7 +673,10 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
+        (
+            PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false, processed: false },
+            sets,
+        )
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {

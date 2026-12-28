@@ -5,6 +5,7 @@ use super::{CommandSpec, bad, has_selection, str_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::PluginInfo;
 use soundcraft_model::{Insert, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -60,17 +61,27 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
             values.push((k.clone(), pi.clamp(x as f32)));
         }
     }
-    let mut ins = Insert::new(info.id);
-    for pi in info.params {
-        ins.params.insert(pi.id.to_string(), pi.default);
-    }
-    for (k, v) in values {
-        ins.params.insert(k, v);
-    }
+    let ins = new_instrument(info, values);
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.instrument = Some(ins);
     }
     Ok(json!({"track": t, "plugin": info.id}))
+}
+
+/// The instrument `mix.instrument` stores: a built-in one with every parameter at its default or
+/// the given value, a hosted one with the given values only. A hosted plugin starts from its own
+/// defaults, and stored ones would be sent at its first block, over what its editor set before.
+fn new_instrument(info: &PluginInfo, values: Vec<(String, f32)>) -> Insert {
+    let mut ins = Insert::new(info.id);
+    if !soundcraft_mix::is_third_party(info.id) {
+        for pi in info.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
+    }
+    for (k, v) in values {
+        ins.params.insert(k, v);
+    }
+    ins
 }
 
 fn set_instrument_param(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -116,6 +127,16 @@ mod tests {
         assert_eq!(params, soundcraft_dsp::plugin_info("drum_synth").map(|p| p.params.len()), "every parameter at its default");
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(instrument_of(&e, t).as_deref(), Some("subtractive_synth"));
+    }
+
+    /// Stored defaults would replace what the plugin's editor set before its first block.
+    #[test]
+    fn a_hosted_instrument_stores_only_the_values_given() {
+        let built_in = soundcraft_dsp::plugin_info("subtractive_synth").unwrap();
+        let hosted = soundcraft_dsp::PluginInfo { id: "clap:test.synth", ..*built_in };
+        assert!(super::new_instrument(&hosted, Vec::new()).params.is_empty());
+        let given = super::new_instrument(&hosted, vec![("cutoff".into(), 200.0)]);
+        assert_eq!(given.params.keys().collect::<Vec<_>>(), ["cutoff"]);
     }
 
     #[test]

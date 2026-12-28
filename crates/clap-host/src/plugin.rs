@@ -354,9 +354,11 @@ impl Plugin for ClapPlugin {
         }
     }
 
-    /// Answers a pending `request_flush` with `params.flush`, at most once per request. Does nothing
-    /// while the plugin is inactive (the request is kept until activation) or when none is pending.
+    /// Answers a pending `request_flush` with `params.flush`, at most once per request. Does not
+    /// call the plugin while it is inactive (the request is kept until activation) or when none is
+    /// pending. Either way, edits an earlier call could not hand to the UI are handed over.
     fn flush(&mut self) {
+        self.inst.publish_out_params();
         // Inactive: keep the request until the plugin is activated.
         if !self.inst.is_active() {
             return;

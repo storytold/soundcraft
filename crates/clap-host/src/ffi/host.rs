@@ -14,8 +14,9 @@ pub(crate) struct HostState {
     /// `clap_host.request_process`. Recorded but never read: we process every block while the
     /// transport runs and do not wake a stopped plugin (open question).
     pub process: AtomicBool,
-    /// `clap_host_params.request_flush`: the audio thread answers with `clap_plugin_params.flush`
-    /// once per callback while stopped (`Plugin::flush`), or `process` does while playing.
+    /// `clap_host_params.request_flush`: `process` answers it for a plugin that is processed; for
+    /// one that is not, the audio thread calls `clap_plugin_params.flush`, at most once per
+    /// callback (`Plugin::flush`).
     pub flush: AtomicBool,
     pub callback: AtomicBool,
     pub latency_changed: AtomicBool,
@@ -120,7 +121,8 @@ unsafe extern "C" fn host_params_request_flush(host: *const clap_host) {
     // from any thread, including from inside `process` or `params.flush`.
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
-        s.flush.store(true, Ordering::Relaxed);
+        // Release: the audio thread that takes the flag also sees the edit written before it.
+        s.flush.store(true, Ordering::Release);
     }
 }
 

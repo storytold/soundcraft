@@ -293,14 +293,29 @@ impl MixEngine {
     }
 
     /// Lets every plugin that asked for it apply its own parameter changes without processing any
-    /// audio (`Plugin::flush`, CLAP `request_flush`): what a transport that is not running needs,
-    /// since `render` is not called then. Audio thread, once per callback; no allocation, never
-    /// blocks (at most a `try_lock` on a CLAP plugin's editor-edit queue). Call it outside `render`
-    /// (which takes strips out of the map while it runs). Covers the instruments and inserts of
-    /// every track, aux and master strip.
+    /// audio (`Plugin::flush`, CLAP `request_flush`): what a plugin that `render` does not process
+    /// needs (nothing is rendered, or it is bypassed or inactive). A plugin processed since the
+    /// last call is left alone, as processing answers its request. Audio thread, at most once per
+    /// callback; no allocation, never blocks (at most a `try_lock` on a CLAP plugin's editor-edit
+    /// queue). Call it outside `render` (which takes strips out of the map while it runs). Covers
+    /// the instruments and inserts of every track, aux and master strip.
     pub fn flush_requested(&mut self) {
         for strip in self.strips.values_mut() {
             strip.flush_plugins();
+        }
+    }
+
+    /// Sends each insert's stored parameter values to its plugin where they changed since the last
+    /// send. `render` does that only for the inserts it processes; a host calls this after it swaps
+    /// sessions so that the others follow an Undo or a control too, as their own editor may have
+    /// moved them since (see [`MixEngine::flush_requested`]). `pos` is where automation is read.
+    /// Call it after [`MixEngine::ensure_synced`] with the same session. Instruments are left out:
+    /// edits in their editors are not written back to their stored values.
+    pub fn apply_insert_params(&mut self, s: &Session, pos: Samples) {
+        for t in &s.tracks {
+            if let Some(strip) = self.strips.get_mut(&t.id) {
+                strip.apply_insert_params(t, pos);
+            }
         }
     }
 
@@ -584,7 +599,7 @@ impl MixEngine {
                     {
                         apply_params(slot, ins, t, i, pos);
                         slot.plugin.set_transport(&transport);
-                        slot.plugin.process(&mut strip.buf, frames);
+                        slot.process(&mut strip.buf, frames);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
                         }

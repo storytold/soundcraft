@@ -128,8 +128,7 @@ fn flush_guards() {
 /// the audio thread alternates blocks and flushes until told to stop. (Overlap is impossible by
 /// type, `&mut self`; the fixture still asserts it.) The editor is opened before the audio thread
 /// starts, so its first block reports the pending edit; the main thread waits for that block (and
-/// the flush after it) before its first `idle`, because `idle` holds the edit queue and an edit
-/// published while it does is dropped by design. The first `idle` therefore returns that edit
+/// the flush after it) before its first `idle`, so the first `idle` returns that edit
 /// deterministically. The audio thread keeps running for the whole churn, so every close/open/idle
 /// cycle really overlaps it.
 fn editor_alongside_block_and_flush() {

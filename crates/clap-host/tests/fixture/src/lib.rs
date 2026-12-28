@@ -26,20 +26,21 @@ use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
 use clap_sys::ext::gui::*;
-use clap_sys::ext::state::*;
-use clap_sys::stream::*;
 use clap_sys::ext::latency::*;
 use clap_sys::ext::log::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
 use clap_sys::ext::render::*;
+use clap_sys::ext::state::*;
 use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
 use clap_sys::id::clap_id;
 use clap_sys::plugin::*;
 use clap_sys::process::*;
+use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Set while `process` runs; `params.flush` must never see it.
@@ -106,29 +107,46 @@ static SYNTH_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     features: SYNTH_FEATURES.0.as_ptr(),
 };
 
+/// An `f64` the plugin's threads share.
+struct F64(AtomicU64);
+
+impl F64 {
+    fn new(v: f64) -> F64 {
+        F64(AtomicU64::new(v.to_bits()))
+    }
+    fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::SeqCst))
+    }
+    fn set(&self, v: f64) {
+        self.0.store(v.to_bits(), Ordering::SeqCst);
+    }
+}
+
+/// The host calls in from its main and audio threads at once, so the instance is only ever
+/// borrowed shared ([`fx`]) and what changes after creation is atomic or locked.
 struct Fx {
     plugin: clap_plugin,
     host: *const clap_host,
     synth: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
     wide: Option<(u32, u32)>,
-    gain: f64,
-    mode: f64,
-    level: f64,
-    active: bool,
-    processing: bool,
-    gui_created: bool,
+    gain: F64,
+    mode: F64,
+    level: F64,
+    active: AtomicBool,
+    processing: AtomicBool,
+    gui_created: AtomicBool,
     /// The thread that created the GUI (the host's main thread).
-    gui_thread: Option<std::thread::ThreadId>,
-    gui_visible: bool,
+    gui_thread: Mutex<Option<std::thread::ThreadId>>,
+    gui_visible: AtomicBool,
     /// Set from the main thread by `gui.show`, consumed on the audio thread.
     gui_edit_pending: AtomicBool,
     /// `clap.render` set the offline mode (wide fixtures only).
-    offline: bool,
+    offline: AtomicBool,
 }
 
-unsafe fn fx<'a>(p: *const clap_plugin) -> &'a mut Fx {
-    unsafe { &mut *((*p).plugin_data as *mut Fx) }
+unsafe fn fx<'a>(p: *const clap_plugin) -> &'a Fx {
+    unsafe { &*((*p).plugin_data as *const Fx) }
 }
 
 unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
@@ -152,35 +170,36 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     let f = unsafe { fx(p) };
     // A host destroying the plugin off the GUI's thread can't destroy the GUI there (clap.gui is
     // main-thread only), so it may leave it; on the GUI's thread it must destroy it first.
-    assert!(!f.gui_created || f.gui_thread != Some(std::thread::current().id()), "plugin destroyed with its GUI alive");
+    let here = Some(std::thread::current().id());
+    assert!(!f.gui_created.load(Ordering::SeqCst) || *f.gui_thread.lock().unwrap() != here, "plugin destroyed with its GUI alive");
     let data = unsafe { (*p).plugin_data } as *mut Fx;
     drop(unsafe { Box::from_raw(data) });
 }
 
 unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32) -> bool {
     let f = unsafe { fx(p) };
-    if f.active || !(sr > 0.0) || min == 0 || max < min {
+    if f.active.load(Ordering::SeqCst) || !(sr > 0.0) || min == 0 || max < min {
         return false;
     }
-    f.active = true;
+    f.active.store(true, Ordering::SeqCst);
     true
 }
 
 unsafe extern "C" fn deactivate(p: *const clap_plugin) {
     let f = unsafe { fx(p) };
-    assert!(!f.processing, "deactivate while processing");
-    f.active = false;
+    assert!(!f.processing.load(Ordering::SeqCst), "deactivate while processing");
+    f.active.store(false, Ordering::SeqCst);
 }
 
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
-    assert!(f.active, "start_processing while inactive");
-    f.processing = true;
+    assert!(f.active.load(Ordering::SeqCst), "start_processing while inactive");
+    f.processing.store(true, Ordering::SeqCst);
     true
 }
 
 unsafe extern "C" fn stop_processing(p: *const clap_plugin) {
-    unsafe { fx(p) }.processing = false;
+    unsafe { fx(p) }.processing.store(false, Ordering::SeqCst);
 }
 
 /// Leaves the synth's note sounding, then calls `clap_host.request_process` (never
@@ -195,7 +214,7 @@ unsafe extern "C" fn reset(p: *const clap_plugin) {
     }
 }
 
-fn apply(f: &mut Fx, h: &clap_event_header) {
+fn apply(f: &Fx, h: &clap_event_header) {
     if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
         return;
     }
@@ -203,20 +222,20 @@ fn apply(f: &mut Fx, h: &clap_event_header) {
         CLAP_EVENT_PARAM_VALUE => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_param_value) };
             match e.param_id {
-                7 => f.gain = e.value,
-                3 => f.mode = e.value,
+                7 => f.gain.set(e.value),
+                3 => f.mode.set(e.value),
                 _ => {}
             }
         }
         CLAP_EVENT_NOTE_ON => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_note) };
-            f.level = e.velocity;
+            f.level.set(e.velocity);
         }
-        CLAP_EVENT_NOTE_OFF => f.level = 0.0,
+        CLAP_EVENT_NOTE_OFF => f.level.set(0.0),
         CLAP_EVENT_MIDI => {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_midi) };
             if e.data[0] & 0xF0 == 0xB0 && e.data[1] == 7 {
-                f.level = f64::from(e.data[2]) / 127.0;
+                f.level.set(f64::from(e.data[2]) / 127.0);
             }
         }
         _ => {}
@@ -225,9 +244,7 @@ fn apply(f: &mut Fx, h: &clap_event_header) {
 
 /// Fill every output channel with `fit` when all ports have the wide layout, else -1.0.
 unsafe fn fill_wide(pr: &clap_process, ports: u32, channels: u32, n: usize, fit: f32) {
-    let fits = |bufs: *const clap_audio_buffer, n: u32| {
-        n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels)
-    };
+    let fits = |bufs: *const clap_audio_buffer, n: u32| n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels);
     let ok = fits(pr.audio_inputs, pr.audio_inputs_count) && fits(pr.audio_outputs, pr.audio_outputs_count);
     if pr.audio_outputs_count > 0 {
         let out = unsafe { &*pr.audio_outputs };
@@ -283,7 +300,7 @@ unsafe fn push_gui_edit(out_events: *const clap_output_events) {
 unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> clap_process_status {
     let f = unsafe { fx(p) };
     let pr = unsafe { &*pr };
-    assert!(f.processing, "process while not processing");
+    assert!(f.processing.load(Ordering::SeqCst), "process while not processing");
     IN_PROCESS.store(true, Ordering::SeqCst);
     let status = unsafe { process_block(f, pr) };
     IN_PROCESS.store(false, Ordering::SeqCst);
@@ -298,12 +315,12 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
 /// or gain variant, which also applies the input events and reports a pending GUI edit as an output
 /// event; returns an error status on a wrong port count. Split from `process` so that wraps it with
 /// the overlap flag and the counters.
-unsafe fn process_block(f: &mut Fx, pr: &clap_process) -> clap_process_status {
+unsafe fn process_block(f: &Fx, pr: &clap_process) -> clap_process_status {
     let n = pr.frames_count as usize;
     let ev = unsafe { &*pr.in_events };
     let count = unsafe { (ev.size.unwrap())(pr.in_events) };
     if let Some((ports, channels)) = f.wide {
-        unsafe { fill_wide(pr, ports, channels, n, if f.offline { 2.0 } else { 1.0 }) };
+        unsafe { fill_wide(pr, ports, channels, n, if f.offline.load(Ordering::SeqCst) { 2.0 } else { 1.0 }) };
         return CLAP_PROCESS_CONTINUE;
     }
     if pr.audio_outputs_count != 1 {
@@ -322,7 +339,7 @@ unsafe fn process_block(f: &mut Fx, pr: &clap_process) -> clap_process_status {
         Some(unsafe { &*pr.audio_inputs })
     };
     if f.gui_edit_pending.swap(false, Ordering::SeqCst) {
-        f.gain = 0.25;
+        f.gain.set(0.25);
         unsafe { push_gui_edit(pr.out_events) };
     }
     let mut next = 0u32;
@@ -344,9 +361,9 @@ unsafe fn process_block(f: &mut Fx, pr: &clap_process) -> clap_process_status {
             let v = match input {
                 Some(inp) => {
                     let x = unsafe { *(*inp.data32.add(c.min(inp.channel_count as usize - 1))).add(i) };
-                    x * f.gain as f32
+                    x * f.gain.get() as f32
                 }
-                None => f.level as f32,
+                None => f.level.get() as f32,
             };
             unsafe { *o.add(i) = v };
         }
@@ -388,8 +405,8 @@ unsafe extern "C" fn params_get_info(_p: *const clap_plugin, index: u32, info: *
 unsafe extern "C" fn params_get_value(p: *const clap_plugin, id: clap_id, out: *mut f64) -> bool {
     let f = unsafe { fx(p) };
     let v = match id {
-        7 => f.gain,
-        3 => f.mode,
+        7 => f.gain.get(),
+        3 => f.mode.get(),
         9 => 0.0,
         _ => return false,
     };
@@ -414,14 +431,14 @@ unsafe extern "C" fn params_value_to_text(_p: *const clap_plugin, id: clap_id, v
 unsafe extern "C" fn params_flush(p: *const clap_plugin, inp: *const clap_input_events, out: *const clap_output_events) {
     let f = unsafe { fx(p) };
     assert!(!IN_PROCESS.load(Ordering::SeqCst), "params.flush overlapped process");
-    assert!(!f.processing, "params.flush while the plugin is in the processing state");
+    assert!(!f.processing.load(Ordering::SeqCst), "params.flush while the plugin is in the processing state");
     if !f.synth && f.wide.is_none() {
         FLUSH_CALLS.fetch_add(1, Ordering::Relaxed);
         publish_counters();
     }
     // The GUI edit made before the host answered `request_flush` (the nice-plug pattern).
     if f.gui_edit_pending.swap(false, Ordering::SeqCst) {
-        f.gain = 0.25;
+        f.gain.set(0.25);
         unsafe { push_gui_edit(out) };
     }
     let ev = unsafe { &*inp };
@@ -503,8 +520,8 @@ static NOTES: clap_plugin_note_ports = clap_plugin_note_ports { count: Some(note
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let f = unsafe { fx(p) };
     let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&f.gain.to_le_bytes());
-    bytes[8..].copy_from_slice(&f.mode.to_le_bytes());
+    bytes[..8].copy_from_slice(&f.gain.get().to_le_bytes());
+    bytes[8..].copy_from_slice(&f.mode.get().to_le_bytes());
     let s = unsafe { &*stream };
     // Write in two pieces to exercise appending.
     let a = unsafe { (s.write.unwrap())(stream, bytes.as_ptr().cast(), 5) };
@@ -535,8 +552,8 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
     if !(0.0..=2.0).contains(&gain) || !(0.0..=2.0).contains(&mode) {
         return false;
     }
-    f.gain = gain;
-    f.mode = mode;
+    f.gain.set(gain);
+    f.mode.set(mode);
     true
 }
 
@@ -549,17 +566,17 @@ unsafe extern "C" fn gui_is_api_supported(_p: *const clap_plugin, api: *const c_
 
 unsafe extern "C" fn gui_create(p: *const clap_plugin, _api: *const c_char, floating: bool) -> bool {
     let f = unsafe { fx(p) };
-    assert!(floating && !f.gui_created, "create");
-    f.gui_created = true;
-    f.gui_thread = Some(std::thread::current().id());
+    assert!(floating && !f.gui_created.load(Ordering::SeqCst), "create");
+    f.gui_created.store(true, Ordering::SeqCst);
+    *f.gui_thread.lock().unwrap() = Some(std::thread::current().id());
     true
 }
 
 unsafe extern "C" fn gui_destroy(p: *const clap_plugin) {
     let f = unsafe { fx(p) };
-    assert!(f.gui_created, "destroy without create");
-    f.gui_created = false;
-    f.gui_visible = false;
+    assert!(f.gui_created.load(Ordering::SeqCst), "destroy without create");
+    f.gui_created.store(false, Ordering::SeqCst);
+    f.gui_visible.store(false, Ordering::SeqCst);
 }
 
 unsafe extern "C" fn gui_set_scale(_p: *const clap_plugin, scale: f64) -> bool {
@@ -567,7 +584,7 @@ unsafe extern "C" fn gui_set_scale(_p: *const clap_plugin, scale: f64) -> bool {
 }
 
 unsafe extern "C" fn gui_suggest_title(p: *const clap_plugin, title: *const c_char) {
-    assert!(unsafe { fx(p) }.gui_created);
+    assert!(unsafe { fx(p) }.gui_created.load(Ordering::SeqCst));
     assert!(!unsafe { CStr::from_ptr(title) }.to_bytes().is_empty());
 }
 
@@ -575,8 +592,8 @@ unsafe extern "C" fn gui_suggest_title(p: *const clap_plugin, title: *const c_ch
 /// `params.request_flush`, then exercises the host GUI extension.
 unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
-    assert!(f.gui_created, "show without create");
-    f.gui_visible = true;
+    assert!(f.gui_created.load(Ordering::SeqCst), "show without create");
+    f.gui_visible.store(true, Ordering::SeqCst);
     f.gui_edit_pending.store(true, Ordering::SeqCst);
     // Exercise the host GUI extension.
     let host = unsafe { &*f.host };
@@ -592,7 +609,7 @@ unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
 }
 
 unsafe extern "C" fn gui_hide(p: *const clap_plugin) -> bool {
-    unsafe { fx(p) }.gui_visible = false;
+    unsafe { fx(p) }.gui_visible.store(false, Ordering::SeqCst);
     true
 }
 
@@ -619,7 +636,7 @@ unsafe extern "C" fn render_hard_realtime(_p: *const clap_plugin) -> bool {
 }
 
 unsafe extern "C" fn render_set(p: *const clap_plugin, mode: clap_plugin_render_mode) -> bool {
-    unsafe { fx(p) }.offline = mode == CLAP_RENDER_OFFLINE;
+    unsafe { fx(p) }.offline.store(mode == CLAP_RENDER_OFFLINE, Ordering::SeqCst);
     true
 }
 
@@ -701,16 +718,16 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         host,
         synth,
         wide,
-        gain: 1.0,
-        mode: 0.0,
-        level: 0.0,
-        active: false,
-        processing: false,
-        gui_created: false,
-        gui_thread: None,
-        gui_visible: false,
+        gain: F64::new(1.0),
+        mode: F64::new(0.0),
+        level: F64::new(0.0),
+        active: AtomicBool::new(false),
+        processing: AtomicBool::new(false),
+        gui_created: AtomicBool::new(false),
+        gui_thread: Mutex::new(None),
+        gui_visible: AtomicBool::new(false),
         gui_edit_pending: AtomicBool::new(false),
-        offline: false,
+        offline: AtomicBool::new(false),
     });
     let raw = Box::into_raw(b);
     unsafe {

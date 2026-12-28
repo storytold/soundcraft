@@ -289,6 +289,10 @@ impl AudioState {
             // Place adopted instances now (not only once playback starts), so editors see them;
             // `sync` creates no third-party plugins here.
             self.mix.ensure_synced(&self.session);
+            // `render` sends an insert's values only when it processes it. With the transport
+            // stopped, or for a bypassed or inactive insert, an Undo (or a control) reaches the
+            // plugin here; else a value its own editor moved would stay.
+            self.mix.apply_insert_params(&self.session, self.pos);
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
@@ -544,8 +548,9 @@ impl AudioState {
         self.midi_lost(lost);
     }
 
-    /// Render the next block at the session rate into `pending`.
-    fn render_next(&mut self, quantum: usize) {
+    /// Render the next block at the session rate into `pending`. False when playback ran to its
+    /// end and there was nothing to render, so no plugin was processed.
+    fn render_next(&mut self, quantum: usize) -> bool {
         let mut n = quantum.clamp(1, BLOCK);
         if let Some(l) = self.looped
             && self.pos >= l.end
@@ -577,7 +582,7 @@ impl AudioState {
                 c.iter_mut().for_each(|x| *x = 0.0);
             }
             self.pending_len = BLOCK;
-            return;
+            return false;
         }
         if let Some(ring) = &self.input {
             let ch = ring.channels.load(Ordering::Relaxed).max(1);
@@ -597,6 +602,7 @@ impl AudioState {
             self.pos += n as i64;
             self.shared.position.store(self.pos, Ordering::Relaxed);
         }
+        true
     }
 
     /// Drop deleted tracks' meters from the shared snapshot, unless the UI holds it right now.
@@ -678,22 +684,14 @@ impl AudioState {
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
-        // Plugins whose editor changed a parameter (CLAP `request_flush`) apply it without
-        // processing audio. While playing, `render` processes them, which applies it too. While
-        // stopped, `render` still runs for monitored audio input and for MIDI-thru or live-note
-        // instrument tracks; a plugin with a pending request there gets a flush, and the
-        // next process (usually in this same callback) starts it again. This sits after the
-        // commands above (which may change the session, its plugins or the transport) and before
-        // the stopped early return below, which is where a stopped transport would otherwise never
-        // reach a plugin. It touches neither the output nor the meters.
-        if !self.playing {
-            self.mix.flush_requested();
-        }
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
         let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
         if !self.playing && !monitoring {
+            // Plugins whose editor changed a parameter (CLAP `request_flush`) apply it without
+            // processing audio. Nothing is rendered here, so every plugin that asked is flushed.
+            self.mix.flush_requested();
             self.drop_midi();
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
@@ -707,13 +705,14 @@ impl AudioState {
         if !midi_live {
             self.drop_midi();
         }
+        let mut rendered = false;
         for frame in out.chunks_mut(channels) {
             while self.read >= self.pending_len as f64 {
                 self.read -= self.pending_len as f64;
                 if !self.playing && !monitoring {
                     break;
                 }
-                self.render_next(quantum);
+                rendered |= self.render_next(quantum);
                 if self.pending_len == 0 {
                     break;
                 }
@@ -731,6 +730,13 @@ impl AudioState {
             };
             write_frame(frame, channels, nch, sounding, &self.fold, sample);
             self.read += step;
+        }
+        // After the render, so that only the plugins it did not process (idle, bypassed or
+        // inactive) are flushed: processing answers a request itself, and a flush would stop and
+        // restart the plugin. A callback that rendered nothing leaves the requests to the next one
+        // that does.
+        if rendered {
+            self.mix.flush_requested();
         }
     }
 }
