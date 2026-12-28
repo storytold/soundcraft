@@ -135,6 +135,8 @@ pub struct UiState {
     pub window: MainWindow,
     pub show_tracks_list: bool,
     pub show_clip_list: bool,
+    pub clip_list_files: bool,
+    pub clip_list_clips: bool,
     pub show_transport: bool,
     pub show_memory_locations: bool,
     pub show_big_counter: bool,
@@ -174,6 +176,10 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// The command whose error `status` was set to, with that error, so the command's next success
+    /// can take the error away. See [`SoundApp::show_command_error`].
+    #[serde(skip)]
+    pub status_error: Option<(String, String)>,
     /// A status message screen readers should hear: published as a live region while the status
     /// line still shows it (see `app::status_live_region`).
     #[serde(skip)]
@@ -202,6 +208,12 @@ pub struct UiState {
     pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
+    /// Window › Tuner. Not saved: a restart would open the audio input without being asked.
+    #[serde(skip)]
+    pub show_tuner: bool,
+    /// The device channel the tuner hears, from 0, and what its A4 is in Hz.
+    pub tuner_input: usize,
+    pub tuner_a4: f64,
     /// The status bar shows the UI frame time, a readout for debugging, at any value (idle gaps between frames count
     /// too); Window › System Usage always shows it. A preference, not part of the layout: recalling a window
     /// configuration keeps the current one.
@@ -232,6 +244,10 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Loop Record also copies each take but the last to a new playlist (Preferences › Operation › Create New
+    /// Playlists when Loop Recording). Off by default: the takes stay in the Clip List, with only
+    /// the last on the track.
+    pub loop_record_new_playlists: bool,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
@@ -286,6 +302,10 @@ pub struct UiState {
     pub theme: theme::ThemeMode,
     /// The user's own colours over SoundCraft's theme (`ui.theme.color`, Window › UI Customization).
     pub custom_look: look::CustomLook,
+    /// The ready-made look `custom_look` was taken from (`ui.theme.look`); `None` once the user changes a colour of it.
+    pub look_id: Option<String>,
+    /// The user's own colours that `ui.theme.look` last replaced, which it offers again as `custom`.
+    pub kept_look: Option<look::CustomLook>,
     /// The main window's size (logical points) and maximized state, and the interface scale, as
     /// the desktop app last saw them; it restores them at launch.
     pub window_size: [f32; 2],
@@ -340,6 +360,8 @@ impl Default for UiState {
             window: MainWindow::Edit,
             show_tracks_list: true,
             show_clip_list: true,
+            clip_list_files: true,
+            clip_list_clips: true,
             show_transport: false,
             show_memory_locations: false,
             show_big_counter: false,
@@ -363,6 +385,7 @@ impl Default for UiState {
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            status_error: None,
             announcement: String::new(),
             announcements: 0,
             kept_announcements: Vec::new(),
@@ -374,6 +397,9 @@ impl Default for UiState {
             color_palette_item: None,
             show_disk_usage: false,
             show_system_usage: false,
+            show_tuner: false,
+            tuner_input: 0,
+            tuner_a4: 440.0,
             show_frame_time: false,
             show_task_manager: false,
             show_metadata: false,
@@ -392,6 +418,7 @@ impl Default for UiState {
             insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            loop_record_new_playlists: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
@@ -427,6 +454,8 @@ impl Default for UiState {
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
             custom_look: look::CustomLook::default(),
+            look_id: None,
+            kept_look: None,
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
@@ -449,15 +478,18 @@ pub fn fit_window_to_screen(ctx: &egui::Context) {
     }
 }
 
+/// The most bars a level meter has. The 25 to 64 of a 4th- to 7th-order Ambisonics strip would not fit a header.
+pub const METER_BARS: usize = 16;
+
 /// Ballistic meter display state per strip, one level and peak hold per channel. Channels 0 and 1
 /// are the stereo pair (a mono strip repeats channel 0 in 1); a surround or immersive strip fills
-/// as many as it has, up to [`soundcraft_mix::MAX_CHANNELS`].
+/// as many as it has, up to [`METER_BARS`], where the last one shows the loudest of the channels left.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeterDisplay {
-    pub level: [f32; soundcraft_mix::MAX_CHANNELS],
-    pub hold: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub level: [f32; METER_BARS],
+    pub hold: [f32; METER_BARS],
     /// Seconds since each channel's peak hold was last set.
-    pub hold_age: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub hold_age: [f32; METER_BARS],
     pub clip: bool,
     pub gr: f32,
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
@@ -729,7 +761,16 @@ pub struct SoundApp {
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
+    pub tuner: panels::tuner::Tuner,
+    /// The open input was opened for the tuner alone: it closes with the tuner, once nothing else uses it.
+    tuner_opened_input: bool,
+    /// No track or take has asked for the input since the tuner did, whether it opened or not.
+    tuner_only_input: bool,
+    /// The window was hidden or minimised at the latest frame: nothing is drawn then, and the Tuner doesn't listen.
+    window_hidden: bool,
     record_start: Samples,
+    /// The separate Mix window is being drawn now, natively or floating inside the main one.
+    drawing_separate_mix: bool,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
@@ -833,10 +874,13 @@ pub struct SoundApp {
     /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
     take_unsaved: bool,
     pub ui: UiState,
-    /// The status text of the last invalid-parameter error from a document edit command, which
-    /// a session replacement should clear. A later command error, an explicit status or a
-    /// replacement resets it.
+    /// The status text of the last invalid-parameter error from a document edit command, or about
+    /// the session's plugins, or both, which a session replacement should clear. A later command
+    /// error, an explicit status or a replacement resets it.
     document_command_status: Option<String>,
+    /// The status line at the last frame's [`Self::tell_plugin_trouble`], which puts what it says behind anything newer,
+    /// and [`UiState::announcements`] then: a warning announced again in the same words is newer, too.
+    status_seen: (String, u64),
     /// The status text of the last Copy to Send that skipped tracks: a later copy that skips none clears the line only
     /// while it still shows this, so an unrelated message stays.
     copy_to_send_status: Option<String>,

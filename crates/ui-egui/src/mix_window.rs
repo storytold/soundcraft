@@ -103,7 +103,9 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if ui.ctx().viewport_id() == id && ui.input(|i| i.pointer.any_pressed()) {
             app.end_plugin_turn();
         }
+        app.drawing_separate_mix = true;
         show(app, ui);
+        app.drawing_separate_mix = false;
         // Read here, while egui is in this window: its focus is kept per window.
         app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
@@ -224,7 +226,8 @@ pub(super) fn keep_in_view(entry: &egui::Response) {
 /// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
 /// less video tracks, which have no mixer.
 pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
-    t.kind != TrackKind::Video && s.track_shown(t)
+    // Picture tracks and basic folders have no audio path, so no strip.
+    !matches!(t.kind, TrackKind::Video | TrackKind::BasicFolder) && s.track_shown(t)
 }
 
 /// How much lighter a strip's body is at its top than at its foot: it is a gradient between the two.
@@ -1472,11 +1475,16 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         meter_scale(ui.painter(), mr, mr.min.x - 1.0);
     }
     let strip_fmt = if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format };
-    let all_chans = strip_fmt.channels().min(soundcraft_mix::MAX_CHANNELS);
+    let all_chans = strip_fmt.channels().min(crate::METER_BARS);
     let chans = if track.kind == TrackKind::Master { 2 } else { track.channels().min(2) };
     if all_chans > 2 {
-        // One bar per channel, labelled (L R C LFE …).
-        let labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
+        // One bar per channel, labelled (L R C LFE …). The last of a wider strip is for the channels left too.
+        let mut labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
+        if strip_fmt.channels() > all_chans
+            && let Some(last) = labels.last_mut()
+        {
+            last.push('+');
+        }
         let level = md.level.get(..all_chans).unwrap_or_default();
         let hold = md.hold.get(..all_chans).unwrap_or_default();
         multi_meter(ui, mr, level, hold, &labels, md.clip);
@@ -1717,7 +1725,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Midi => "midi",
         TrackKind::Instrument => "inst",
         TrackKind::Vca => "vca",
-        TrackKind::Folder => "folder",
+        TrackKind::Folder | TrackKind::BasicFolder => "folder",
         TrackKind::Video => "video",
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);

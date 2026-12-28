@@ -124,11 +124,12 @@ where things are.
 - **Plugins:** 7-band and 1-band EQ, compressor/limiter, expander/gate, de-esser, maximizer,
   channel strip, room and plate reverbs, an IR reverb (convolution with an impulse response from an
   audio file), mod delay, auto pan, chorus, flanger, phaser, ring modulator, frequency shifter,
-  saturator, lo-fi, rectifier, subharmonic, pitch shifter, time shift, gain, trim, invert, DC
+  saturator, lo-fi, rectifier, subharmonic, a captured amp that plays `.nam` files
+  ([how](docs/captured-amp.md)), pitch shifter, time shift, gain, trim, invert, DC
   removal, signal generator, dither, a subtractive synth, a drum synth and a sampler (plays any
   WAV, AIFF, FLAC, MP3 or OGG across the keyboard), all original.
-  **CLAP plugins** load too. Any processor but the IR reverb runs offline as AudioSuite, and user
-  presets save per plugin.
+  **CLAP plugins** load too. Any processor but the IR reverb and the captured amp runs offline as
+  AudioSuite, and user presets save per plugin.
 - **MIDI:** instrument and MIDI tracks, a piano-roll MIDI editor with a velocity lane, an event
   list, a score view, step input, quantize, transpose, real-time properties, Standard MIDI Files,
   and Audio-to-MIDI from a sung or played melody. MIDI keyboards play the instruments live and
@@ -300,6 +301,8 @@ recording MIDI from a controller and broader session interchange remain on the a
 tracks with embedded packed PCM. When a composition uses embedded audio, its external WAV tracks
 are unavailable for import. AAF export, OMF import/export and native Pro Tools session (.ptx)
 exchange are unavailable.
+
+Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).
 
 **Translations:** the Brazilian Portuguese (`pt-BR`) catalog is **100 % complete** for every fixed
 UI string found in the current source — menus, dialogs and buttons, tooltips (including those

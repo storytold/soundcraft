@@ -241,6 +241,7 @@ pub struct PreparedPathPdc {
     deadlines: Vec<usize>,
     feeds_main: bool,
     device_channels: usize,
+    main_device_channels: usize,
     output_spans: Vec<(usize, usize, usize)>,
     nodes: Vec<Node>,
     tracks: HashMap<TrackId, usize>,
@@ -390,6 +391,7 @@ impl PreparedPathPdc {
             arrivals: vec![0; s.busses.len() + s.outputs.len().max(1)],
             feeds_main,
             device_channels: 0,
+            main_device_channels: 0,
             output_spans: Vec::with_capacity(s.outputs.len()),
 
             scratch: vec![vec![0.; block]; max_channels],
@@ -484,14 +486,16 @@ impl PreparedPathPdc {
 
     /// Main passes through the master inserts. Other outputs bypass them, but
     /// paths sharing device channels must arrive together after those inserts.
-    pub(crate) fn solve(&mut self, s: &Session, channels: usize, master: usize) -> bool {
-        if channels != self.device_channels {
+    pub(crate) fn solve(&mut self, s: &Session, channels: usize, main_device: usize, master: usize) -> bool {
+        if channels != self.device_channels || main_device != self.main_device_channels {
             self.device_channels = channels;
+            self.main_device_channels = main_device;
             self.output_spans.clear();
             if channels > 0 && s.outputs.len() > 1 {
-                let first = super::main_first_channel(s, channels);
+                let first = super::main_first_channel(s, main_device);
+                let main = first..(first + super::main_channels(s)).min(main_device);
                 for i in 0..s.outputs.len() {
-                    if let Some(span) = super::path_channels(s, i, first, channels) {
+                    if let Some(span) = super::path_channels(s, i, &main, channels) {
                         let dest = if i == 0 { 0 } else { self.buses.len() + i };
                         self.output_spans.push((span.start, span.end, dest));
                     }
@@ -734,7 +738,7 @@ mod tests {
         let mut full = PreparedPathPdc::prepare(&s, 64).unwrap();
         full.set_latency(slow, 240);
         full.set_latency(aux, 240);
-        assert!(full.propagate(None) && full.solve(&s, 0, 0));
+        assert!(full.propagate(None) && full.solve(&s, 0, 0, 0));
         let timing = full.timing();
         assert_eq!((full.bus(bus), full.main), (Some(240), 480));
 
@@ -742,12 +746,12 @@ mod tests {
         let mut stem = PreparedPathPdc::prepare(&s, 64).unwrap();
         stem.set_latency(slow, 240);
         stem.set_latency(aux, 240);
-        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0));
+        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0, 0));
         assert_eq!((stem.bus(bus), stem.main), (Some(240), 480));
         assert!(stem.edge(slow, 1).is_none(), "the absent send is not restored");
 
         stem.set_latency(fast, 360);
-        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0));
+        assert!(stem.propagate(Some(&timing)) && stem.solve(&s, 0, 0, 0));
         assert_eq!((stem.bus(bus), stem.main), (Some(360), 600));
     }
 
@@ -778,9 +782,9 @@ mod tests {
             assert!(floats <= FLOAT_BUDGET);
             let late = s.tracks[2].id;
             plan.set_latency(late, 2047);
-            assert!(plan.propagate(None) && plan.solve(&s, 0, 0));
+            assert!(plan.propagate(None) && plan.solve(&s, 0, 0, 0));
             plan.set_latency(late, 2048);
-            assert!(plan.propagate(None) && !plan.solve(&s, 0, 0));
+            assert!(plan.propagate(None) && !plan.solve(&s, 0, 0, 0));
             retired = Some(plan);
             for t in &mut s.tracks[..2] {
                 t.mixer.output = Route::Main;

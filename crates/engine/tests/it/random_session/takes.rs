@@ -198,10 +198,12 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
             from = to;
         }
         takes.push(io::Take { track: *track, path: first.clone(), channels: inputs.len() });
-        played.push((*track, parts));
+        let stem = first.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        played.push((*track, parts, stem));
     }
     let loops = pass.looped.then(|| pass.range.map(|r| r.len())).flatten();
-    let plan = io::Recording { start: pass.start, pass: loops, punch: pass.range, placement_offset: 0, record_offset: 0, rate, takes };
+    let plan =
+        io::Recording { start: pass.start, pass: loops, punch: pass.range, placement_offset: 0, record_offset: 0, rate, takes, new_playlists: false };
     let placed = io::finish_recording(e, &plan, files);
     if !placed.load_errors.is_empty() {
         return wrong("a take can't be read", placed.load_errors.join("; "));
@@ -215,8 +217,13 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
         if pass.looped { ", loop" } else { "" }
     );
     let mut kept = Kept::default();
-    for (track, parts) in played {
-        kept.add(placed_right(&before, e.session(), track, &parts, &pass).map_err(|(kind, detail)| (kind, format!("{what}: {detail}")))?);
+    for (track, parts, stem) in played {
+        let right = if pass.looped {
+            looped_right(&before, e.session(), track, (&parts, &stem), &pass)
+        } else {
+            placed_right(&before, e.session(), track, &parts, &pass)
+        };
+        kept.add(right.map_err(|(kind, detail)| (kind, format!("{what}: {detail}")))?);
     }
     Ok(Some(Done { what, kept }))
 }
@@ -269,6 +276,109 @@ fn placed_right(before: &Session, now: &Session, track: TrackId, parts: &[(Known
     }
     if let Some(n) = (0..length).find(|&n| pass.home(n, length).is_some_and(|(_, at)| at >= 0) && !seen[n as usize]) {
         return wrong("part of a take is lost", format!("track {}: sample {n} of {length}, played at {:?}", track.0, pass.home(n, length)));
+    }
+    around(before, now, old.active_playlist, track, pass)?;
+    Ok(kept)
+}
+
+/// A loop recording keeps each kept round as a take of its own in the Clip List, `<stem>-01`,
+/// `<stem>-02`, …, holding just that round's audio, and puts the last round on the track, where it
+/// was played, cut from the recorded files; no other round is on a playlist. `take`: what was played,
+/// and the stem of the take's name.
+fn looped_right(before: &Session, now: &Session, track: TrackId, take: (&[(Known, usize)], &str), pass: &Pass) -> Result<Kept, Wrong> {
+    let (parts, stem) = take;
+    let song = now.sample_rate.hz();
+    let (Some(old), Some(t)) = (before.track(track), now.track(track)) else { return wrong("recording loses a track", "") };
+    let length: i64 = parts.iter().map(|(known, _)| known.length(song)).sum();
+    // The samples of the take each kept round holds, in order.
+    let mut rounds: Vec<(i64, Range)> = Vec::new();
+    for n in 0..length {
+        let Some((round, _)) = pass.home(n, length).filter(|(_, at)| *at >= 0) else { continue };
+        match rounds.last_mut() {
+            Some((last, span)) if *last == round => span.end = n + 1,
+            _ => rounds.push((round, Range::new(n, n + 1))),
+        }
+    }
+    let mut kept = Kept::default();
+    let mut takes = Vec::new();
+    for (k, (_, span)) in rounds.iter().enumerate() {
+        let name = format!("{stem}-{:02}", k + 1);
+        let Some(source) = now.sources.iter().find(|x| x.name == name && before.source(x.id).is_none()) else {
+            return wrong(
+                "part of a take is lost",
+                format!("track {}: there is no take {name} for the samples {} to {}", track.0, span.start, span.end),
+            );
+        };
+        let Some(audio) = now.pool.get(source.id) else { return wrong("a take has no audio", name) };
+        let audio = soundcraft_mix::whole(audio).or_else(|why| wrong("a take can't be played", why))?;
+        let frames = audio.buffer.channels.first().map_or(0, Vec::len) as i64;
+        // (a take recorded at another rate is converted file by file)
+        if (frames - span.len()).abs() > parts.len() as i64 * i64::from(parts[0].0.rate != song) {
+            return wrong("a take holds other audio than was played", format!("{name} has {frames} samples, not {}", span.len()));
+        }
+        // What was played is known at the song's rate only; at another it was converted, ringing at the ends of each file.
+        if parts[0].0.rate == song {
+            let whole = Known {
+                channels: (0..parts[0].0.channels.len())
+                    .map(|c| parts.iter().flat_map(|(known, _)| known.channels[c].iter().copied()).collect())
+                    .collect(),
+                ..parts[0].0.clone()
+            };
+            let (from, to) = (usize::try_from(span.start).unwrap_or(0), usize::try_from(span.end).unwrap_or(0));
+            let played = whole.part(from, to);
+            if let Some(how) = played.differs(&audio.buffer.channels, song, from) {
+                return wrong("a take holds other audio than was played", format!("{name}: {how}"));
+            }
+            kept.0.push((source.id, played, from));
+        }
+        takes.push((source.id, name));
+    }
+    let new = |c: &&Clip| matches!(c.content, ClipContent::Audio { source, .. } if before.source(source).is_none());
+    let clips: Vec<&Clip> = t.playlists.iter().flat_map(|p| p.clips.iter().filter(new)).collect();
+    match (takes.last(), rounds.last()) {
+        (Some((_, name)), Some((_, span))) => {
+            let home = pass.home(span.start, length).map(|(_, at)| at);
+            // The stretches of the take the clips play, each from the recorded file that holds it.
+            let mut on_track = Vec::new();
+            for c in &clips {
+                let ClipContent::Audio { source, offset } = c.content else { continue };
+                let Some(audio) = now.pool.get(source) else { return wrong("a take has no audio", c.name.clone()) };
+                let audio = soundcraft_mix::whole(audio).or_else(|why| wrong("a take can't be played", why))?;
+                let mut base = 0;
+                let mut file = None;
+                for (known, from) in parts {
+                    if known.differs(&audio.buffer.channels, song, *from).is_none() {
+                        file = Some((known, *from, base));
+                        break;
+                    }
+                    base += known.length(song);
+                }
+                let Some((known, from, base)) = file else {
+                    return wrong("a take holds other audio than was played", format!("clip {} at {}", c.name, c.start));
+                };
+                kept.0.push((source, known.clone(), from));
+                let first = base + offset;
+                if c.name != *name || home.map(|at| at + first - span.start) != Some(c.start) {
+                    let detail = format!("{} at {} from sample {first} on track {}, not {name} at {home:?}", c.name, c.start, track.0);
+                    return wrong("a take isn't where it was played", detail);
+                }
+                on_track.push((first, first + c.length));
+            }
+            on_track.sort_unstable();
+            let whole = on_track.first().map(|f| f.0) == Some(span.start)
+                && on_track.last().map(|l| l.1) == Some(span.end)
+                && on_track.windows(2).all(|w| w[0].1 == w[1].0);
+            if !whole {
+                return wrong(
+                    "a take isn't where it was played",
+                    format!("{name} should be the only take on track {}, samples {} to {}: {on_track:?}", track.0, span.start, span.end),
+                );
+            }
+        }
+        _ if !clips.is_empty() => {
+            return wrong("a take holds other audio than was played", format!("clip {} on a track that kept no pass", clips[0].name));
+        }
+        _ => {}
     }
     around(before, now, old.active_playlist, track, pass)?;
     Ok(kept)
