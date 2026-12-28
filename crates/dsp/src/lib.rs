@@ -203,6 +203,14 @@ pub trait Plugin: Send {
     fn reset(&mut self);
     /// Sets a parameter (clamped into range; NaN becomes the default). `false` if `id` is unknown.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
+    /// Sets a parameter to the value the session stored for it, when the plugin is first given
+    /// its stored parameters. Same as [`Plugin::set_param`], except that a plugin may skip a
+    /// value that is its own untouched default: a stored value is not a choice. Values that are
+    /// chosen now (an edit, a reset or automation) go through `set_param`, which always applies
+    /// them.
+    fn restore_param(&mut self, id: &str, value: f32) -> bool {
+        self.set_param(id, value)
+    }
     fn param(&self, id: &str) -> Option<f32>;
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);

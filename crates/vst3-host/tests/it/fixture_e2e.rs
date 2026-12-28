@@ -170,9 +170,27 @@ fn played(p: &mut dyn soundcraft_dsp::Plugin) -> (f32, f32) {
 /// What the mixer and a re-activation do with a session nobody edited: restore the stored defaults.
 fn restore_defaults(p: &mut dyn soundcraft_dsp::Plugin) {
     for q in p.info().params {
-        assert!(p.set_param(q.id, q.default), "{}", q.id);
+        assert!(p.restore_param(q.id, q.default), "{}", q.id);
     }
     p.prepare(48_000.0, 64, 2);
+}
+
+/// A value chosen now (an edit, a factory reset, automation) reaches the processor even when it
+/// equals the default the controller reports, while the same value restored from the session does
+/// not. The fixture's processor plays 1.0 where its controller shows 0.0.
+#[test]
+fn a_chosen_default_of_a_midi_target_is_sent_but_a_restored_one_is_not() {
+    let id = id_of("Fixture CC");
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    assert!(p.restore_param("1", 0.0));
+    assert_eq!(played(p.as_mut()), (1.0, 1.0), "restoring an untouched default sends nothing");
+    assert!(p.set_param("1", 0.0));
+    assert_eq!(played(p.as_mut()), (0.0, 1.0), "choosing it sends it");
+    p.prepare(48_000.0, 64, 2);
+    assert_eq!(played(p.as_mut()), (0.0, 1.0), "and re-activating keeps it");
+    let mut q = soundcraft_vst3_host::create(&id).unwrap();
+    assert!(q.set_param("2", 0.0));
+    assert_eq!(played(q.as_mut()), (1.0, 0.0));
 }
 
 /// #1445: parameters that MIDI controllers drive (on channel 1, or only on channel 2) stay ordinary

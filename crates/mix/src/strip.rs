@@ -24,6 +24,10 @@ pub(crate) struct PluginSlot {
     pub(crate) plugin: Box<dyn Plugin>,
     /// Last values pushed to the plugin, in the insert's parameter-map order.
     applied: Vec<f32>,
+    /// The parameter name of each `applied` entry.
+    applied_keys: Vec<String>,
+    /// The stored params have been given to the plugin once (see `apply_values`).
+    started: bool,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
@@ -196,7 +200,16 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false })
+        Some(PluginSlot {
+            id: ins.plugin.clone(),
+            ch,
+            plugin,
+            applied: Vec::new(),
+            applied_keys: Vec::new(),
+            started: false,
+            lanes: Vec::new(),
+            failed: false,
+        })
     }
 }
 
@@ -481,7 +494,7 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
     // Automation lanes address insert slots; the instrument (`INSTRUMENT_SLOT`) has none, so it
     // must not pick up slot A's lanes.
     let Ok(slot_u8) = u8::try_from(i) else {
-        return apply_values(slot, ins, |_, v| v);
+        return apply_values(slot, ins, |_, v| (v, false));
     };
     let lanes = &t.automation;
     let name = |j: usize| match lanes.get(j).map(|l| &l.param) {
@@ -508,22 +521,35 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
         if let Some(l) = next.peek().filter(|&&j| name(j) == k).and_then(|&j| lanes.get(j))
             && !l.points.is_empty()
         {
-            return l.value_at(pos, val);
+            return (l.value_at(pos, val), true);
         }
-        val
+        (val, false)
     });
     slot.lanes = order;
 }
 
-/// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
-fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
+/// Sends each stored param (as mapped by `value`, with whether automation chose it) to the plugin
+/// when it changed since last time. The first pass over a new plugin's stored params restores
+/// them (`restore_param`: a plugin may keep its own untouched default); every later change, and
+/// every automated value, is a choice and always applies (`set_param`).
+fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> (f32, bool)) {
     if slot.applied.len() != ins.params.len() {
-        slot.applied = vec![f32::NAN; ins.params.len()];
+        // Keep what was sent for the keys that stay; a new key has sent nothing yet.
+        let old_keys = std::mem::take(&mut slot.applied_keys);
+        let old = std::mem::take(&mut slot.applied);
+        slot.applied_keys = ins.params.keys().cloned().collect();
+        slot.applied =
+            slot.applied_keys.iter().map(|k| old_keys.binary_search(k).ok().and_then(|j| old.get(j).copied()).unwrap_or(f32::NAN)).collect();
     }
+    let restoring = !std::mem::replace(&mut slot.started, true);
     for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
-        let val = value(k, *v);
+        let (val, chosen) = value(k, *v);
         if val.to_bits() != last.to_bits() {
-            slot.plugin.set_param(k, val);
+            if restoring && !chosen {
+                slot.plugin.restore_param(k, val);
+            } else {
+                slot.plugin.set_param(k, val);
+            }
             *last = val;
         }
     }
@@ -555,6 +581,10 @@ mod apply_params_tests {
             self.sets.lock().unwrap().push((id.to_string(), v));
             true
         }
+        fn restore_param(&mut self, id: &str, v: f32) -> bool {
+            self.sets.lock().unwrap().push((format!("restore {id}"), v));
+            true
+        }
         fn param(&self, id: &str) -> Option<f32> {
             self.inner.param(id)
         }
@@ -566,7 +596,19 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false }, sets)
+        (
+            PluginSlot {
+                id: "gain".into(),
+                ch: 2,
+                plugin,
+                applied: Vec::new(),
+                applied_keys: Vec::new(),
+                started: false,
+                lanes: Vec::new(),
+                failed: false,
+            },
+            sets,
+        )
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {
@@ -597,11 +639,40 @@ mod apply_params_tests {
         let (mut slot, sets) = recorder();
         apply_params(&mut slot, &ins, tr, 0, 0);
         let got = sets.lock().unwrap().clone();
-        let want: Vec<(String, f32)> = [("a", 1.0), ("b", 9.0), ("c", 3.0), ("d", 4.0)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        // Stored values are restored; the automated one is a choice.
+        let want: Vec<(String, f32)> =
+            [("restore a", 1.0), ("b", 9.0), ("restore c", 3.0), ("restore d", 4.0)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
         assert_eq!(got, want);
         // Unchanged values are not sent again.
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn only_the_first_pass_over_stored_params_restores_them() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("b".into(), 1.0);
+        ins.params.insert("d".into(), 2.0);
+        let (mut slot, sets) = recorder();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        // An edit to a stored param, and a new one, are chosen, also when they equal a default.
+        ins.params.insert("b".into(), 0.0);
+        ins.params.insert("c".into(), 0.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        let want: Vec<(String, f32)> =
+            [("restore b", 1.0), ("restore d", 2.0), ("b", 0.0), ("c", 0.0)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        assert_eq!(got, want, "a new key does not send the unchanged ones again");
+        // Automation is a choice from the first pass on.
+        tr.automation = vec![lane(0, "b", Some(0.0))];
+        let (mut slot, sets) = recorder();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let got = sets.lock().unwrap().clone();
+        assert!(got.contains(&("b".to_string(), 0.0)), "{got:?}");
+        assert!(got.contains(&("restore c".to_string(), 0.0)), "{got:?}");
     }
 
     #[test]

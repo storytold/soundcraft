@@ -224,6 +224,35 @@ impl Vst3Plugin {
         }
     }
 
+    /// Sets a parameter. `restore`: the value comes from the session's stored parameters rather
+    /// than from a choice made now, so the untouched default of a MIDI controller's target stays
+    /// back (see [`Touch`]). A chosen value always reaches the processor, even when it equals the
+    /// default the controller reports.
+    fn apply_param(&mut self, id: &str, value: f32, restore: bool) -> bool {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
+        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
+        let v = pi.clamp(value);
+        if restore && self.values.get(i) == Some(&pi.default) && self.touch.get(i).is_some_and(|t| !t.driven && t.untouched_default(v, pi.default)) {
+            return true;
+        }
+        if let Some(t) = self.touch.get_mut(i) {
+            t.set = true;
+        }
+        if let Some(slot) = self.values.get_mut(i) {
+            *slot = v;
+        }
+        let Some(n) = self.normalized_from_plain(i, v) else { return true };
+        if let Some(u) = self.unsynced.get(i) {
+            u.store(n.to_bits(), Ordering::Relaxed);
+        }
+        if let Some(e) = self.pending.iter_mut().find(|(pid, _)| *pid == vid) {
+            e.1 = n;
+        } else if self.pending.len() < self.pending.capacity() {
+            self.pending.push((vid, n));
+        }
+        true
+    }
+
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
     /// allocates on the audio thread).
     fn push_note(&mut self, e: NoteEvent) {
@@ -327,31 +356,14 @@ impl Plugin for Vst3Plugin {
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
-        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
-        let v = pi.clamp(value);
-        // The mixer restores every stored value, defaults included. A MIDI controller's target that
-        // nothing has moved already has its default, and sending it would play the controller. A
-        // value that changes the parameter (also back to the default) always goes through.
-        if self.values.get(i) == Some(&pi.default) && self.touch.get(i).is_some_and(|t| !t.driven && t.untouched_default(v, pi.default)) {
-            return true;
-        }
-        if let Some(t) = self.touch.get_mut(i) {
-            t.set = true;
-        }
-        if let Some(slot) = self.values.get_mut(i) {
-            *slot = v;
-        }
-        let Some(n) = self.normalized_from_plain(i, v) else { return true };
-        if let Some(u) = self.unsynced.get(i) {
-            u.store(n.to_bits(), Ordering::Relaxed);
-        }
-        if let Some(e) = self.pending.iter_mut().find(|(pid, _)| *pid == vid) {
-            e.1 = n;
-        } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((vid, n));
-        }
-        true
+        self.apply_param(id, value, false)
+    }
+
+    /// The mixer restores every stored value, defaults included. A MIDI controller's target that
+    /// nothing has moved already has its default, and sending it would play the controller. A
+    /// value that changes the parameter (also back to the default) always goes through.
+    fn restore_param(&mut self, id: &str, value: f32) -> bool {
+        self.apply_param(id, value, true)
     }
 
     fn param(&self, id: &str) -> Option<f32> {
