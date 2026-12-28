@@ -2038,7 +2038,9 @@ fn embedded_gain_work_is_shared_across_tracks_in_preview_and_import() {
     let tracks = p["tracks"].as_array().unwrap();
     assert_eq!(tracks[0]["importable"], true, "{}", tracks[0]);
     assert_eq!(tracks[399]["importable"], false, "{}", tracks[399]);
-    assert_eq!(tracks[399]["retryable"], true);
+    assert_eq!(tracks[399]["preview_incomplete"], true);
+    assert!(tracks[399]["problem"].as_str().unwrap().contains("may fit"));
+    assert!(p["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|text| text.contains("markers only once"))));
     assert_eq!(tracks[400]["importable"], true);
     let params = |selected: Vec<usize>| json!({"plan":p["plan"], "media_dir":f.dir, "selected":selected});
     let before = e.session().to_json().unwrap();

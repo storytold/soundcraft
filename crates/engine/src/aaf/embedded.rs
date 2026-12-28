@@ -474,9 +474,9 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
                 }
                 Err(e) => {
                     let problem = e.to_string();
-                    if levels.retryable {
-                        refused.push(format!("Track {} ({name}) needs a smaller selection: {problem}", index + 1));
-                        return json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"retryable":true,"problem":problem});
+                    if levels.preview_incomplete {
+                        refused.push(format!("Track {} ({name}) was not fully checked: {problem}", index + 1));
+                        return json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"preview_incomplete":true,"problem":problem});
                     }
                     refused.push(format!("Track {} ({name}) cannot be imported: {problem}", index + 1));
                     json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":false,"problem":problem})
@@ -485,6 +485,9 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         })
         .collect();
     unnamed(c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
+    if tracks.iter().any(|track| track["preview_incomplete"] == true) {
+        opened.warnings.push("Separate imports can copy shared audio again. Import composition markers only once.".to_owned());
+    }
     opened.warnings.extend(refused);
     // With no rate tag and sound slots clocked at the picture rate, the reader assumes 48 kHz for
     // the composition. Audio all at one other rate then has every track refused for its rate.

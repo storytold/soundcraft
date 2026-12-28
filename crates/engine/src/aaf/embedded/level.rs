@@ -48,7 +48,7 @@ pub(super) struct Levels {
     lines: HashMap<*const (Tick, f64), Option<Vec<(i64, f64)>>>,
     work: usize,
     track_start: usize,
-    pub(super) retryable: bool,
+    pub(super) preview_incomplete: bool,
 }
 
 /// Copy and validate each point, and allow a sorting pass per binary level.
@@ -57,10 +57,14 @@ fn preparation(n: usize) -> usize {
 }
 
 // Refuse the track instead of silently changing its mix. Static gains need no budget.
-fn charge(work: &mut usize, cost: usize, track_start: usize, retryable: &mut bool) -> Result<()> {
+fn charge(work: &mut usize, cost: usize, track_start: usize, preview_incomplete: &mut bool) -> Result<()> {
     if cost > MAX_WORK.saturating_sub(*work) {
-        *retryable = track_start > 0 && cost <= MAX_WORK.saturating_sub(work.saturating_sub(track_start));
-        return Err(bad("too much clip gain work in this request; select fewer tracks"));
+        *preview_incomplete = track_start > 0 && cost <= MAX_WORK.saturating_sub(work.saturating_sub(track_start));
+        return Err(bad(if *preview_incomplete {
+            "too much clip gain work in this request. A smaller selection may fit"
+        } else {
+            "this track alone exceeds the clip gain work limit"
+        }));
     }
     *work += cost;
     Ok(())
@@ -72,7 +76,7 @@ impl Levels {
     pub(super) fn begin_track(&mut self) {
         self.lines = HashMap::new();
         self.track_start = self.work;
-        self.retryable = false;
+        self.preview_incomplete = false;
     }
 
     /// The level of an edit with these gains. It is `exact` long, or `len` samples at `rate`.
@@ -94,7 +98,7 @@ impl Levels {
         let points = match self.lines.entry(line.points.as_ptr()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                charge(&mut self.work, preparation(line.points.len()), self.track_start, &mut self.retryable)?;
+                charge(&mut self.work, preparation(line.points.len()), self.track_start, &mut self.preview_incomplete)?;
                 let mut points: Vec<_> = line.points.iter().map(|(t, g)| (t.0, *g)).collect();
                 points.sort_by_key(|p| p.0);
                 entry.insert(points.iter().all(|p| possible(p.1)).then_some(points))
@@ -113,7 +117,7 @@ impl Levels {
         let mut drawing = 0;
         let drawn = draw_bounded(std::iter::once(starts).chain(inside).chain([stops]), line.linear, &mut drawing, MAX_WORK.saturating_sub(self.work));
         // Drawing already ran, unlike the two reservations. Never refund those visits.
-        let result = charge(&mut self.work, drawing, self.track_start, &mut self.retryable);
+        let result = charge(&mut self.work, drawing, self.track_start, &mut self.preview_incomplete);
         if result.is_err() {
             self.work = MAX_WORK;
         }
@@ -127,7 +131,7 @@ impl Levels {
         if let Some(flat) = flat {
             level.db = flat as f32;
         } else {
-            charge(&mut self.work, drawn.line.len(), self.track_start, &mut self.retryable)?;
+            charge(&mut self.work, drawn.line.len(), self.track_start, &mut self.preview_incomplete)?;
             level.line = drawn.line.into_iter().map(|(at, db)| (at, db as f32)).collect();
         }
         Ok(level)
@@ -177,14 +181,14 @@ mod tests {
     #[test]
     fn rejected_preparation_leaves_room_for_a_smaller_line() {
         let mut work = 0;
-        let mut retryable = false;
-        assert!(charge(&mut work, preparation(500_000), 0, &mut retryable).is_err());
-        assert!(!retryable);
+        let mut preview_incomplete = false;
+        assert!(charge(&mut work, preparation(500_000), 0, &mut preview_incomplete).is_err());
+        assert!(!preview_incomplete);
         assert_eq!(work, 0);
-        charge(&mut work, preparation(2), 0, &mut retryable).unwrap();
+        charge(&mut work, preparation(2), 0, &mut preview_incomplete).unwrap();
         assert_eq!(work, preparation(2));
-        assert!(charge(&mut work, MAX_WORK, preparation(2), &mut retryable).is_err());
-        assert!(retryable);
+        assert!(charge(&mut work, MAX_WORK, preparation(2), &mut preview_incomplete).is_err());
+        assert!(preview_incomplete);
         assert_eq!(work, preparation(2));
     }
 
