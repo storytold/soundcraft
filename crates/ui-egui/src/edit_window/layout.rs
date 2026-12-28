@@ -125,6 +125,12 @@ pub struct EditLayout {
     /// Whether the active wheel/trackpad scroll gesture is Option/Alt-zooming the timeline.
     #[serde(skip)]
     pub(super) alt_zoom: bool,
+    /// Whether the last finger swipe Option/Alt-zoomed: the inertia after it keeps that.
+    #[serde(skip)]
+    pub(super) alt_swipe: bool,
+    /// Between the `Start` and `End` of a wheel/trackpad gesture (a mouse wheel has neither).
+    #[serde(skip)]
+    pub(super) in_touch: bool,
     /// Whether the active scroll gesture switched to Shift horizontal panning mid-gesture.
     #[serde(skip)]
     pub(super) shift_pan: bool,
