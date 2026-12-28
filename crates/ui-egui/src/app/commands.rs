@@ -515,6 +515,23 @@ impl SoundApp {
         Ok(())
     }
 
+    /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
+    /// The count is the open input's, or a cached answer probed off the UI thread (`input_width`): the audio driver
+    /// is never asked synchronously on startup, device changes, or during an edit, as it can stall. While neither is
+    /// known, a background probe starts and the command counts as without a device. Only audio tracks take a
+    /// hardware input, so no other kind is told.
+    fn count_device_inputs(&mut self, id: &str, params: &Value) {
+        let audio = |row: &Value| {
+            row.get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| soundcraft_model::TrackKind::from_id(kind) == Some(soundcraft_model::TrackKind::Audio))
+        };
+        if id == "track.new" && params.get("rows").and_then(Value::as_array).map_or_else(|| audio(params), |rows| rows.iter().any(audio)) {
+            let channels = self.probe_input_width();
+            self.engine.device_inputs = (channels > 0).then_some(channels);
+        }
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -545,6 +562,7 @@ impl SoundApp {
             self.settle_take_tail();
             return self.run_detached_export(id, &params);
         }
+        self.count_device_inputs(id, &params);
         // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
         // automation that goes with it): a drag in progress drops nothing after either.
         if matches!(id, "edit.undo" | "edit.redo") {

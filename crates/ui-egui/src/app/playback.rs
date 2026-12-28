@@ -491,7 +491,7 @@ impl SoundApp {
                 Ok(takes) => takes,
                 Err(err) => {
                     self.cancel_midi_take();
-                    self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
+                    self.ui.say(crate::localized_format!("Cannot record: {err}", err = err));
                     return;
                 }
             }
@@ -657,7 +657,7 @@ impl SoundApp {
         let r = self.recorder.as_mut().ok_or_else(no_input)?;
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
         // it does not have would record another one, wrapped into its range, and the take could not be
-        // put right afterwards. (An input the user chose, or the default, keeps that wrapping.)
+        // put right afterwards. (On an input the user chose, or the default, `plan_takes` refuses it below.)
         if r.fell_back
             && let Some((track, needed)) = soundcraft_engine::io::track_beyond_input(&self.engine, r.channels)
         {
@@ -668,7 +668,10 @@ impl SoundApp {
                 needed = needed
             ));
         }
-        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| e.to_string())?;
+        let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| match e {
+            soundcraft_engine::EngineError::MissingInput(m) => super::audio::missing_input_text(&m, &r.device_name),
+            e => e.to_string(),
+        })?;
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
         }
@@ -5579,6 +5582,7 @@ mod tests {
             app.run("file.import_audio", json!({"path": long, "link": true})).unwrap();
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let armed = app.engine.session().tracks[1].id;
+            app.run("track.input", json!({"tracks": [armed], "input": "In 1"})).unwrap();
             let recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
             let input = std::sync::Arc::new(recorder.test_input());
             // Each read this thread waits for takes as long as the input needs for these samples.
