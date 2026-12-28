@@ -475,6 +475,10 @@ pub struct SoundApp {
     touched: std::collections::HashSet<TrackId>,
     /// Sends whose level was touched during this pass (Touch/Latch writing), as (track, slot).
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
+    /// Tracks that were on their record level when the automation writer last ran: their volume lane was
+    /// left alone then, so the points of the stretch since are not theirs to clear when they return to
+    /// their play level.
+    record_level_seen: std::collections::HashSet<TrackId>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).

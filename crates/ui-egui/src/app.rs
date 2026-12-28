@@ -121,6 +121,7 @@ impl SoundApp {
             arrange_request: false,
             touched: std::collections::HashSet::new(),
             touched_sends: std::collections::HashSet::new(),
+            record_level_seen: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
             editor_poll_due: true,

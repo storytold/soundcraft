@@ -319,6 +319,7 @@ impl SoundApp {
         self.engine.hold_merge(may_write.then_some(PASS));
         if !playing && self.touched.is_empty() && self.touched_sends.is_empty() {
             self.last_write_at = i64::MIN;
+            self.record_level_seen.clear();
             return;
         }
         let pos = self.engine.transport.position;
@@ -327,6 +328,12 @@ impl SoundApp {
             return;
         }
         let from = std::mem::replace(&mut self.last_write_at, if playing { pos } else { i64::MIN });
+        // A track back on its play level since the last write: that write left its volume lane alone, so
+        // its first point must not clear what the lane holds from `from` on.
+        let on_record: std::collections::HashSet<TrackId> =
+            self.engine.session().tracks.iter().filter(|t| self.engine.on_record_level(t)).map(|t| t.id).collect();
+        let resumed: Vec<TrackId> = self.record_level_seen.iter().copied().filter(|t| !on_record.contains(t)).collect();
+        self.record_level_seen = on_record;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
         let dragging = self.pointer_down;
         // Only a drag of the play level touches the automation: one begun on the record level
@@ -391,7 +398,7 @@ impl SoundApp {
         }
         for (t, param, v) in points {
             let mut point = serde_json::json!({"track": t.0, "param": param, "at": pos, "value": v});
-            if from != i64::MIN {
+            if from != i64::MIN && !(param == "volume" && resumed.contains(&t)) {
                 point["from"] = from.into();
             }
             let _ = self.engine.execute_merged("automation.set_point", &point, PASS);
@@ -399,6 +406,7 @@ impl SoundApp {
         if !playing {
             self.touched.clear();
             self.touched_sends.clear();
+            self.record_level_seen.clear();
             self.engine.end_merge();
         }
     }
@@ -439,6 +447,7 @@ impl SoundApp {
                     self.gesture = None;
                     self.touched.clear();
                     self.touched_sends.clear();
+                    self.record_level_seen.clear();
                     self.last_write_at = i64::MIN;
                     self.edit_layout.follow_hold = false;
                     self.meters.clear();

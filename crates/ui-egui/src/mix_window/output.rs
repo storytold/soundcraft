@@ -480,6 +480,29 @@ mod tests {
         assert!(points(&h) > 0, "disarmed, Write mode writes the play level");
     }
 
+    /// A track back on its play level starts writing where it is: the saved volume points of the stretch
+    /// it spent on its record level, which the pass wrote nothing over, stay.
+    #[test]
+    fn disarming_during_a_write_pass_keeps_the_points_of_the_stretch_it_was_armed() {
+        let _palette = crate::theme::lock_test_palette();
+        let (mut h, kick) = edit_window_with_io();
+        h.state_mut().run("mix.automation_mode", json!({"track": kick.0, "mode": "write"})).unwrap();
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": true})).unwrap();
+        h.state_mut().engine.session_mut().track_mut(kick).unwrap().automation.clear();
+        h.state_mut().engine.transport.playing = true;
+        h.run_steps(4);
+        h.state_mut().engine.transport.position += 48_000;
+        h.run_steps(4);
+        let saved = 60_000;
+        h.state_mut().engine.session_mut().track_mut(kick).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume).set_point(saved, -9.0);
+        h.state_mut().run("mix.record_arm", json!({"track": kick.0, "value": false})).unwrap();
+        h.state_mut().engine.transport.position += 48_000;
+        h.run_steps(4);
+        let lane = h.state().engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).cloned().unwrap();
+        assert!(lane.points.iter().any(|p| p.at == saved && p.value == -9.0), "the saved point survived: {:?}", lane.points);
+        assert!(lane.points.iter().any(|p| p.at > saved), "disarmed, the pass writes the play level");
+    }
+
     /// A fader drag stays with the level it began on: disarming, arming or linking the levels
     /// before the button is released moves neither level and, during playback, is not a touch
     /// of the play level.
