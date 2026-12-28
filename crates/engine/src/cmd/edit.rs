@@ -1693,10 +1693,18 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
         // Each edge of the selection that sat on the edited clips' edge moves with it; the other
         // stays, so a trim of a member's clip inside the span leaves the clicked clip's range.
         let tracks = edited(e.session(), &mut std::iter::once(id).chain(grouped.iter().copied()));
+        let s = e.session();
+        // A selected clip on another track with its edge there (one an `exact` trim left alone)
+        // holds the edge, so the selection keeps it whole. An edit-locked one doesn't: a Clear
+        // leaves it whole anyway.
+        let held = |at: Samples, edge: fn(&soundcraft_model::Clip) -> Samples| {
+            s.edit.selected_clips.iter().filter_map(|&x| s.find_clip(x)).any(|(t, c)| !tracks.contains(&t) && !c.edit_locked && edge(c) == at)
+        };
+        let (keep_start, keep_end) = (held(previous.start, |c| c.start), held(previous.end, |c| c.end()));
         let s = e.session_mut();
         if let Some(now) = selected_span_on(s, &tracks) {
-            let start = if previous.start == own.start { now.start } else { previous.start };
-            let end = if previous.end == own.end { now.end } else { previous.end };
+            let start = if previous.start == own.start && !keep_start { now.start } else { previous.start };
+            let end = if previous.end == own.end && !keep_end { now.end } else { previous.end };
             let r = soundcraft_time::Range::new(start, end);
             s.edit.selection = r;
             if s.edit.link_timeline_edit && s.edit.timeline_selection == previous {
@@ -2886,6 +2894,28 @@ mod tests {
             e.execute("edit.clear", &json!({})).unwrap();
             assert_eq!(edges(&e, a), None, "the clicked clip goes whole");
             assert_eq!(edges(&e, b).map(|(s, e)| e - s), b_len, "Kick's later clip stays whole");
+        }
+        // Room's clip aligned with the clicked clip at one edge, trimmed with `exact`: the clicked
+        // clip still holds that edge, so a Clear takes it whole.
+        for (room, trim) in [((0, 24_000), json!({"end": 16_000})), ((0, 10_000), json!({"start": 2_000}))] {
+            let mut s = Session::default();
+            let [kick, room_t] = [0; 2].map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+            let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 60_000]] };
+            let src = crate::io::add_source(&mut s, "src", buf, None, soundcraft_model::FileFormat::Wav);
+            let a = s.new_clip_id();
+            ops::place_clip(&mut s, kick, Clip::audio(a, "c", src, 0, 0, 24_000));
+            let x = s.new_clip_id();
+            ops::place_clip(&mut s, room_t, Clip::audio(x, "c", src, room.0, room.0, room.1 - room.0));
+            let mut e = Engine::new(s);
+            e.execute("track.group", &json!({"tracks": [kick.0, room_t.0], "mix": false})).unwrap();
+            e.execute("edit.select", &json!({"clips": [a.0]})).unwrap();
+            let mut p = trim.clone();
+            p["clip"] = json!(x.0);
+            p["exact"] = json!(true);
+            e.execute("edit.trim_clip", &p).unwrap();
+            assert_eq!(e.session().edit.selection, range(0, 24_000), "an exact trim {trim} of Room's clip");
+            e.execute("edit.clear", &json!({})).unwrap();
+            assert!(e.session().track(kick).unwrap().clips().is_empty(), "the clicked clip goes whole: {trim}");
         }
         let (mut e, [a, b, ..]) = setup();
         e.session_mut().find_clip_mut(a).unwrap().time_locked = true;
