@@ -464,15 +464,18 @@ pub fn fit_window_to_screen(ctx: &egui::Context) {
     }
 }
 
+/// The most bars a level meter has. The 25 to 64 of a 4th- to 7th-order Ambisonics strip would not fit a header.
+pub const METER_BARS: usize = 16;
+
 /// Ballistic meter display state per strip, one level and peak hold per channel. Channels 0 and 1
 /// are the stereo pair (a mono strip repeats channel 0 in 1); a surround or immersive strip fills
-/// as many as it has, up to [`soundcraft_mix::MAX_CHANNELS`].
+/// as many as it has, up to [`METER_BARS`], where the last one shows the loudest of the channels left.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeterDisplay {
-    pub level: [f32; soundcraft_mix::MAX_CHANNELS],
-    pub hold: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub level: [f32; METER_BARS],
+    pub hold: [f32; METER_BARS],
     /// Seconds since each channel's peak hold was last set.
-    pub hold_age: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub hold_age: [f32; METER_BARS],
     pub clip: bool,
     pub gr: f32,
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.

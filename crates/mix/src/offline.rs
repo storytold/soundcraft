@@ -2,7 +2,7 @@ use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
 use super::send_automation::SignalAge;
 use super::strip::strip_channels;
-use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
+use super::{AutoParam, BusId, ChannelFormat, MAX_MAIN_CHANNELS, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
 /// 93 minutes of stereo at 48 kHz. Longer requests are truncated rather than exhausting memory;
@@ -421,7 +421,8 @@ pub struct PreFader {
 /// Render one track through its inserts (pre-fader) — Commit / Freeze.
 pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
     let mut late: Vec<(Samples, Samples)> = Vec::new();
-    let (mut audio, failed) = render_in_memory(&pre_fader_session(s, track), None, range, 1024, |render, before| {
+    let (solo, bus) = pre_fader_session(s, track);
+    let (mut audio, failed) = render_in_memory(&solo, bus, range, 1024, |render, before| {
         // A block that ends inside the head that is taken off left nothing in the audio.
         if render.done <= render.latency {
             return;
@@ -446,18 +447,27 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
     PreFader { audio, late, failed }
 }
 
-/// The session in which only `track` plays, and only up to its fader.
-fn pre_fader_session(s: &Session, track: TrackId) -> Session {
+/// The session in which only `track` plays, and only up to its fader, with the bus it comes out on when it is too
+/// wide for a main mix.
+fn pre_fader_session(s: &Session, track: TrackId) -> (Session, Option<BusId>) {
     let mut solo = s.clone();
-    // Multichannel tracks render into a main mix of their own format (straight through).
+    // Multichannel tracks render straight through: into a main mix of their own format, or a bus of it when they
+    // are wider than a main mix.
     let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
-    solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: fmt }];
+    let wide = fmt.channels() > MAX_MAIN_CHANNELS;
+    let main = if wide { ChannelFormat::Stereo } else { fmt };
+    solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: main }];
+    let bus = wide.then(|| {
+        // Nothing else plays, so the session's own busses are silent.
+        solo.busses.clear();
+        solo.add_bus("Out", fmt)
+    });
     for t in &mut solo.tracks {
         if t.id == track {
             t.mixer.volume_db = 0.0;
             t.mixer.mute = false;
             t.mixer.solo = false;
-            t.mixer.output = Route::Main;
+            t.mixer.output = bus.map_or(Route::Main, Route::Bus);
             t.mixer.pan = match t.channels() {
                 1 => vec![0.0],
                 _ => vec![-1.0, 1.0],
@@ -471,5 +481,5 @@ fn pre_fader_session(s: &Session, track: TrackId) -> Session {
             t.inactive = true;
         }
     }
-    solo
+    (solo, bus)
 }

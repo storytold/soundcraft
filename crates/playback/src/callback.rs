@@ -1,7 +1,7 @@
 use super::{
-    Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
-    Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, PreparedPathPdc, Range, Receiver, Samples, Sender, Session, Shared,
-    StateGenerations, StripMeter, TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
+    Arc, AtomicBool, AtomicU32, Auditions, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_MAIN_CHANNELS, MeterSnapshot, MixEngine, Ordering,
+    OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, PreparedPathPdc, Range, Receiver, Samples, Sender,
+    Session, Shared, StateGenerations, StripMeter, TrackId, devices, itu_stereo_fold, line, main_channels, midi, record,
 };
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
@@ -308,7 +308,7 @@ pub(crate) struct AudioState {
     /// The block just rendered (planar, main channels), before it joins `line`.
     pending: Vec<Vec<f32>>,
     /// Stereo fold-down gains per main channel (used when the device has fewer channels).
-    fold: [(f32, f32); MAX_CHANNELS],
+    fold: [(f32, f32); MAX_MAIN_CHANNELS],
     /// The rendered frames that wait to be played: how many, the position in them (fractional) of
     /// the next frame out, and the frames. The last one is the frame before `next`.
     pub(crate) pending_len: usize,
@@ -3388,8 +3388,8 @@ struct PreparedSlot {
 }
 
 /// ITU stereo fold-down gains for each main channel of a session.
-fn fold_gains(s: &Session) -> [(f32, f32); MAX_CHANNELS] {
-    let mut g = [(0.0, 0.0); MAX_CHANNELS];
+fn fold_gains(s: &Session) -> [(f32, f32); MAX_MAIN_CHANNELS] {
+    let mut g = [(0.0, 0.0); MAX_MAIN_CHANNELS];
     let f = s.main_format();
     let sp = f.speakers();
     if sp.len() == f.channels() {

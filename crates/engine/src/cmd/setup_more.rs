@@ -425,6 +425,18 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(id, format!("an output named `{name}` exists")));
             }
             check_name_free_of_busses(s, &name)?;
+            // The first path is the main output, which carries at most `MAX_MAIN_CHANNELS`.
+            if s.outputs.is_empty() && format.channels() > soundcraft_mix::MAX_MAIN_CHANNELS {
+                return Err(bad(
+                    id,
+                    format!(
+                        "the main output must have 2 to {} channels (`{}` has {})",
+                        soundcraft_mix::MAX_MAIN_CHANNELS,
+                        format.label(),
+                        format.channels()
+                    ),
+                ));
+            }
             let first = output_first_channel(i64_or(p, "first_channel", 0), format)?;
             s.outputs.push(OutputPath { name, first_channel: first, format });
         }
@@ -1052,8 +1064,9 @@ fn import_movies(
 
 /// A donor track's route to the output path `name` in this session, as Import Session Data
 /// brings its busses: the donor's main path is the main output here, the same path here is used,
-/// a path missing here is copied from the donor, and anything else (a different path of that
-/// name, a bus of that name, or a name the donor has no path for) is reported in `missing` and
+/// a path missing here is copied from the donor (unless this session has no paths and the copy,
+/// as the main output, would be wider than the main mix carries), and anything else (a different
+/// path of that name, a bus of that name, or a name the donor has no path for) is reported in `missing` and
 /// becomes no output, so it is never routed silently.
 fn import_output_route(s: &mut Session, donor: &Session, track: &str, route: Route, missing: &mut Vec<String>) -> Route {
     let Route::Hardware(name) = &route else { return route };
@@ -1066,7 +1079,12 @@ fn import_output_route(s: &mut Session, donor: &Session, track: &str, route: Rou
         (Some(local), Some(donor)) if local.first_channel == donor.first_channel && local.format == donor.format => {
             return Route::Hardware(local.name.clone());
         }
-        (None, Some(donor)) if s.bus_by_name(name).is_none() && super::track::built_in_route(name).is_none() => {
+        // With no path here the copy becomes the first one, which is the main output: no wider than the main mix carries.
+        (None, Some(donor))
+            if s.bus_by_name(name).is_none()
+                && super::track::built_in_route(name).is_none()
+                && !(s.outputs.is_empty() && donor.format.channels() > soundcraft_mix::MAX_MAIN_CHANNELS) =>
+        {
             s.outputs.push(donor.clone());
             return Route::Hardware(donor.name.clone());
         }
@@ -1407,6 +1425,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// With no output path here, a copied path would be the main output: a donor path wider than the main mix
+    /// carries is reported and the track left with no output, while a later path may be copied at any width.
+    #[test]
+    fn import_session_data_does_not_make_a_wide_donor_path_the_main_output() {
+        let dir = std::env::temp_dir().join(format!("sc-import-wide-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = Engine::default();
+        donor.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let wide = ChannelFormat::Ambisonics(7).label();
+        donor.execute("setup.io", &json!({"action": "create_output", "name": "Wide", "format": wide})).unwrap();
+        donor.execute("track.output", &json!({"track": "Vox", "output": "Wide"})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+
+        let mut e = Engine::default();
+        e.session_mut().outputs.clear();
+        let r = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.output, Route::None);
+        assert!(e.session().outputs.is_empty(), "no wide path became the main output");
+        assert!(r["missing"].to_string().contains("Wide"), "{r}");
+
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.output, Route::Hardware("Wide".into()));
+        assert_eq!(e.session().outputs[1].format, ChannelFormat::Ambisonics(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn io_rename_bus_keeps_whitespace_identity_and_undo() {
         let mut e = crate::demo::demo_engine();
@@ -1497,6 +1543,22 @@ mod tests {
         e.session_mut().outputs.clear();
         assert!(e.execute("setup.io", &json!({"action": "create_output", "name": "No Output"})).is_err());
         assert!(e.session().outputs.is_empty());
+    }
+
+    /// The first path is the main output: a format wider than the main mix carries is refused,
+    /// while a later path may be as wide as any format.
+    #[test]
+    fn the_first_output_path_is_no_wider_than_the_main_mix_carries() {
+        let mut e = Engine::default();
+        e.session_mut().outputs.clear();
+        for format in ChannelFormat::ALL.into_iter().filter(|f| f.channels() > soundcraft_mix::MAX_MAIN_CHANNELS) {
+            let result = e.execute("setup.io", &json!({"action": "create_output", "name": "Wide", "format": format.label()}));
+            assert!(result.unwrap_err().to_string().contains("2 to 16"), "{}", format.label());
+            assert!(e.session().outputs.is_empty());
+        }
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Main"})).unwrap();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Wide", "format": ChannelFormat::Ambisonics(7).label()})).unwrap();
+        assert_eq!(e.session().outputs[1].format, ChannelFormat::Ambisonics(7));
     }
 
     /// Default on a session saved with no output paths makes the main path on channels 1-2

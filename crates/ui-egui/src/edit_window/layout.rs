@@ -48,15 +48,15 @@ pub(super) const METER_W: f32 = 8.0;
 
 /// The width of a track header's meter for `channels` channels.
 pub fn meter_width(channels: usize) -> f32 {
-    let n = channels.clamp(1, soundcraft_mix::MAX_CHANNELS) as f32;
+    let n = channels.clamp(1, crate::METER_BARS) as f32;
     (2.0 + 2.5 * n + (n - 1.0)).max(METER_W)
 }
 
 /// How many bars a track's header meter has: its own channels, or the main output's for the
-/// master fader (as on its Mix window strip).
+/// master fader (as on its Mix window strip), up to [`crate::METER_BARS`].
 pub fn meter_channels(s: &Session, t: &Track) -> usize {
     let format = if t.kind == soundcraft_model::TrackKind::Master { s.main_format() } else { t.format };
-    format.channels().clamp(1, soundcraft_mix::MAX_CHANNELS)
+    format.channels().clamp(1, crate::METER_BARS)
 }
 
 /// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
