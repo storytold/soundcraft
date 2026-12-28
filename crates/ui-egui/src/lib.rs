@@ -730,6 +730,10 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// How many channels the audio input of the open player has, as the last frame found out after the output had
+    /// answered (0 when that isn't known); `None` until then. `track.new` reads this instead of asking the audio
+    /// driver in the middle of an edit.
+    input_width: Option<usize>,
     /// What the status line last said about Low Latency Monitoring, while that still holds.
     low_latency_said: Option<app::LowLatency>,
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the

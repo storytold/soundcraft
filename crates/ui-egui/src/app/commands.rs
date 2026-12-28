@@ -391,7 +391,9 @@ impl SoundApp {
     }
 
     /// New tracks count their inputs up only as far as the interface goes, so `track.new` is told how many it has.
-    /// The audio driver is asked only for audio tracks, the only kind that takes a hardware input.
+    /// The count is the open input's, or the one the last frame found out (`input_width`): the audio driver is never
+    /// asked in the middle of an edit, as it can stall. While neither is known, the command counts as without a device.
+    /// Only audio tracks take a hardware input, so no other kind is told.
     fn count_device_inputs(&mut self, id: &str, params: &Value) {
         let audio = |row: &Value| {
             row.get("kind")
@@ -399,7 +401,7 @@ impl SoundApp {
                 .is_none_or(|kind| soundcraft_model::TrackKind::from_id(kind) == Some(soundcraft_model::TrackKind::Audio))
         };
         if id == "track.new" && params.get("rows").and_then(Value::as_array).map_or_else(|| audio(params), |rows| rows.iter().any(audio)) {
-            let channels = self.available_input_channels();
+            let channels = self.recorder.as_ref().map_or_else(|| self.input_width.unwrap_or(0), |recorder| recorder.channels);
             self.engine.device_inputs = (channels > 0).then_some(channels);
         }
     }
