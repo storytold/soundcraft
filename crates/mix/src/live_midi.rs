@@ -76,7 +76,9 @@ use soundcraft_dsp::Plugin;
 use soundcraft_model::{MidiInput, Track, TrackId};
 use std::sync::OnceLock;
 
-/// Most input ports one engine tells apart; later ones still reach tracks that listen to all.
+/// Most input ports one engine tells apart; later ones still reach tracks that listen to all,
+/// except control ports ([`soundcraft_model::is_control_port`]), which the host does
+/// not pass on.
 pub const MAX_MIDI_PORTS: usize = 32;
 
 /// A MIDI channel message from a device, for the next block.
@@ -1405,6 +1407,22 @@ mod tests {
         assert!(!live.reconcile(s.track(id).unwrap(), 0, Some(&ports), &mut log), "the input still takes Keys");
         assert!(live.reconcile(pad_only.track(id).unwrap(), 0, Some(&ports), &mut log));
         assert!(!live.reconcile(pad_only.track(id).unwrap(), 0, Some(&ports), &mut log), "once");
+    }
+
+    #[test]
+    fn a_control_port_plays_only_on_a_track_that_chose_it() {
+        let ports = MidiPorts::default();
+        let control = ports.assign("Oxygen Pro Mini Mackie/HUI");
+        let mut s = soundcraft_model::Session::default();
+        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        // What the keyboard sent there while its controls were used: a high note, and controller 1.
+        let sent = [ev(control, 0x90, 96, 127), ev(control, 0x90, 96, 0), ev(control, 0xB0, 1, 71)];
+        let mut log = Log::default();
+        LiveNotes::default().play(s.track(id).unwrap(), &mut log, &sent, Some(&ports), 512);
+        assert!(log.0.is_empty() && log.1.is_empty(), "{:?} {:?}", log.0, log.1);
+        s.track_mut(id).unwrap().mixer.input = MidiInput { device: Some("Oxygen Pro Mini Mackie/HUI"), channel: None }.route();
+        LiveNotes::default().play(s.track(id).unwrap(), &mut log, &sent, Some(&ports), 512);
+        assert_eq!((log.0, log.1), (vec![(true, 96), (false, 96)], vec![[0xB0, 1, 71]]));
     }
 
     #[test]
