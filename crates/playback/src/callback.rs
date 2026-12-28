@@ -2321,9 +2321,10 @@ impl Heard {
     }
 }
 
-/// Whether the plugin in `slot` (an insert index or [`soundcraft_mix::INSTRUMENT_SLOT`]) is active, on an active track.
+/// Whether the plugin in `slot` (an insert index or [`soundcraft_mix::INSTRUMENT_SLOT`]) is active, on an active track
+/// that plays its plugins and not a render made with them.
 fn is_active(s: &Session, track: TrackId, slot: usize) -> bool {
-    s.track(track).filter(|t| !t.inactive).is_some_and(|t| {
+    s.track(track).filter(|t| !t.inactive && !soundcraft_mix::plays_render(s, t)).is_some_and(|t| {
         let plugin = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot).and_then(Option::as_ref) };
         plugin.is_some_and(|p| p.active)
     })
@@ -2754,7 +2755,7 @@ impl Side {
     }
 
     /// The plugins that didn't start as the session has them, each told once. One that is inactive in `s`, or on an
-    /// inactive track, wouldn't play anyway: it waits here until it would.
+    /// inactive track or one that plays its render, wouldn't play anyway: it waits here until it would.
     pub(crate) fn take_trouble(&mut self, s: &Session) -> Vec<((TrackId, usize), super::PluginTrouble)> {
         let (told, waiting) = std::mem::take(&mut self.trouble).into_iter().partition(|((track, slot), _)| is_active(s, *track, *slot));
         self.trouble = waiting;

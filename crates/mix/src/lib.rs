@@ -102,7 +102,8 @@ use automation::{
     with_level,
 };
 pub use freeze::{
-    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, same_freeze, set_frozen_late, set_frozen_source,
+    FreezeError, FreezeRender, can_freeze, feeds as freeze_feeds, frozen_source, has_render, plays_render, same_freeze, set_frozen_late,
+    set_frozen_source,
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,

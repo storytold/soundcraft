@@ -953,7 +953,8 @@ impl Player {
     }
 
     /// The third-party plugins that didn't start as the session has them, of those the player was to start since the
-    /// last call. One that is inactive in `s`, or on an inactive track, is among them once it is active.
+    /// last call. One that is inactive in `s`, or on an inactive track or one that plays its render, is among them once it
+    /// would play.
     pub fn take_plugin_trouble(&self, s: &Session) -> Vec<((TrackId, usize), PluginTrouble)> {
         self.side().take_trouble(s)
     }

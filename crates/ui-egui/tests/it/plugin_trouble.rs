@@ -61,13 +61,18 @@ fn open(h: &mut Harness<'_, SoundApp>, name: &str, inserts: &[(&str, Insert)], s
 
 /// Opens such a session, called `name`, in `h`, and does `meanwhile` before the next frame.
 fn open_and(h: &mut Harness<'_, SoundApp>, name: &str, inserts: &[(&str, Insert)], meanwhile: impl FnOnce(&mut SoundApp)) {
+    open_saved(h, name, with_plugins(inserts), meanwhile);
+}
+
+/// Saves the session of `saved` as `name`, opens it in `h`, and does `meanwhile` before the next frame.
+fn open_saved(h: &mut Harness<'_, SoundApp>, name: &str, mut saved: Engine, meanwhile: impl FnOnce(&mut SoundApp)) {
     crate::track_preset_state::install_clap_fixture();
     let _hosts = crate::plugin_manager::scanning_hosts();
     let dir = std::env::temp_dir().join(format!("soundcraft-plugin-trouble-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.scraft"));
-    with_plugins(inserts).execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    saved.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
     h.state_mut().run("session.open", json!({"path": path.to_string_lossy()})).unwrap();
     meanwhile(h.state_mut());
     h.run_steps(2);
@@ -173,6 +178,23 @@ fn a_plugin_on_an_inactive_track_is_named_once_the_track_is_active() {
     h.run_steps(2);
     assert!(!h.state().ui.status.contains(NOT_INSTALLED), "{}", h.state().ui.status);
     h.state_mut().run("track.make_inactive", json!({"tracks": ["Vox"], "inactive": false})).unwrap();
+    h.run_steps(2);
+    assert_said(&h, &format!("{NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
+}
+
+/// A frozen track is heard with the plugins it was rendered with, on another computer say.
+#[test]
+fn a_plugin_on_a_frozen_track_is_named_once_the_track_is_unfrozen() {
+    let mut saved = with_plugins(&[("Vox", Insert::new(NOT_INSTALLED))]);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]; 2] };
+    let render = soundcraft_engine::io::add_source(saved.session_mut(), "Vox frozen", audio, None, FileFormat::Wav);
+    let vox = saved.session().track_by_name("Vox").unwrap().id;
+    soundcraft_mix::set_frozen_source(saved.session_mut(), vox, Some(render));
+    let mut h = app();
+    open_saved(&mut h, "frozen", saved, |_| ());
+    assert!(h.state().engine.session().track_by_name("Vox").unwrap().frozen);
+    assert_said(&h, "Opened frozen");
+    h.state_mut().run("track.freeze", json!({"tracks": ["Vox"], "value": false})).unwrap();
     h.run_steps(2);
     assert_said(&h, &format!("{NOT_INSTALLED} on Vox isn't installed or didn't load, so the session plays without it."));
 }
