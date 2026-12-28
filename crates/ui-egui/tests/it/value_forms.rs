@@ -575,6 +575,29 @@ fn quantize_keeps_the_piano_roll_selection_on_its_notes_for_an_explicit_whole_cl
 }
 
 #[test]
+fn quantize_after_a_note_is_added_ahead_of_the_selected_one_moves_the_selected_note() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let a = off_grid_clip(app, &[260, 340]);
+        app.run("edit.select", serde_json::json!({"clips": [a.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        clip = Some(a);
+    });
+    let id = clip.unwrap();
+    let before = notes(h.state(), id);
+    // The second note is selected; a note stepped in ahead of it shifts its index.
+    h.state_mut().midi.selected = vec![1];
+    h.state_mut().run("midi.note_add", serde_json::json!({"clip": id.0, "pitch": 80, "start_ticks": 100})).unwrap();
+    assert_eq!(h.state().midi.selected, [2], "the selection follows its note");
+    menus::invoke_menu(h.state_mut(), "event.quantize", "Event > Quantize");
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    let after = notes(h.state(), id);
+    assert!(after.contains(&(before[1].0, 240)), "the selected note moved onto the grid: {after:?}");
+    assert!(after.contains(&before[0]) && after.contains(&(80, 100)), "the other notes stayed: {after:?}");
+}
+
+#[test]
 fn alt_click_on_cancel_still_cancels() {
     let mut h = harness(|app| menus::invoke_menu(app, "edit.shift", "Edit > Shift..."));
     let undo = h.state().engine.can_undo();

@@ -8,7 +8,9 @@ impl SoundApp {
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Quantize can re-sort notes, so the piano roll's selection must follow them.
-        let quant_selection = (id == "event.quantize").then(|| QuantizeSelection::before(self, &params)).flatten();
+        let quant_selection = (id == "event.quantize").then(|| NoteSelection::before(self, &params)).flatten();
+        // A note added to the editor's clip sorts in among the others, so the selected indices would name other notes.
+        let added_selection = (id == "midi.note_add").then(|| NoteSelection::unchanged(self, &params)).flatten();
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -32,7 +34,7 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
-                if let Some(selection) = quant_selection {
+                if let Some(selection) = quant_selection.or(added_selection) {
                     selection.after(self);
                 }
                 self.dialogs.session_changed(self.engine.session());
@@ -147,15 +149,15 @@ fn note_key(note: &soundcraft_midi::Note) -> NoteKey {
     (note.pitch, note.velocity, note.release_velocity, note.channel, note.start, note.length)
 }
 
-/// Whether each note of the piano roll's clip was selected, in the order the notes will have after a Quantize
-/// moved them but before the clip is sorted again. Quantize re-sorts the clip, so the selected indices would
-/// otherwise name other notes afterwards.
-struct QuantizeSelection {
+/// Whether each note of the piano roll's clip was selected, in the order the notes will have after a command
+/// changed them but before the clip is sorted again. Quantize and adding a note re-sort the clip, so the selected
+/// indices would otherwise name other notes afterwards.
+struct NoteSelection {
     clip: ClipId,
     notes: Vec<(NoteKey, bool)>,
 }
 
-impl QuantizeSelection {
+impl NoteSelection {
     /// The piano roll's selection and where Quantize with `params` will put those notes, or `None` when the
     /// command does not touch the editor's clip, nothing is selected or the parameters are not usable (the
     /// command then reports its own error).
@@ -180,6 +182,18 @@ impl QuantizeSelection {
         let projected = soundcraft_engine::cmd::project_quantize_notes(&sequence.notes, params, indices.as_deref()).ok()?;
         let selected: HashSet<usize> = app.midi.selected.iter().copied().collect();
         Some(Self { clip, notes: projected.iter().enumerate().map(|(i, note)| (note_key(note), selected.contains(&i))).collect() })
+    }
+
+    /// The piano roll's selection, when `params` name its clip: for a command that adds notes and leaves the others as they are.
+    fn unchanged(app: &SoundApp, params: &Value) -> Option<Self> {
+        let clip = app.midi.clip.filter(|clip| params.get("clip").and_then(Value::as_u64) == Some(clip.0))?;
+        if app.midi.selected.is_empty() {
+            return None;
+        }
+        let (_, c) = app.engine.session().find_clip(clip)?;
+        let ClipContent::Midi { sequence } = &c.content else { return None };
+        let selected: HashSet<usize> = app.midi.selected.iter().copied().collect();
+        Some(Self { clip, notes: sequence.notes.iter().enumerate().map(|(i, note)| (note_key(note), selected.contains(&i))).collect() })
     }
 
     /// Points the piano roll's selection at the selected notes' places in the sorted clip. A gesture begun on the
