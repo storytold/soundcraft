@@ -188,6 +188,7 @@ fn track_menu_offers_instrument_actions_only_for_active_tracks() {
     h.state_mut().run("track.make_inactive", json!({"tracks": [id.0], "inactive": true})).unwrap();
     h.run_steps(4);
     open_picker(&mut h);
+    assert!(h.get_by_label("Instrument").accesskit_node().is_disabled(), "the Track menu stays open with Instrument disabled");
     assert!(h.query_by_label("Built-in").is_none());
     assert!(h.query_by_label("Edit Parameters…").is_none());
     assert!(h.state().ui.plugin_windows.is_empty());

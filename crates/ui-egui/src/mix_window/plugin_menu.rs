@@ -45,7 +45,6 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
 pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let Some(track) = app.engine.session().track(id) else { return };
     if track.inactive {
-        ui.close();
         return;
     }
     let slot = soundcraft_mix::INSTRUMENT_SLOT;

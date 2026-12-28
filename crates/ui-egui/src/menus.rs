@@ -373,6 +373,11 @@ fn scrolling<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 /// Track › Instrument: the instrument picker for the selected instrument track (#374).
 fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     match instrument_track(app.engine.session()) {
+        Some(id) if app.engine.session().track(id).is_some_and(|t| t.inactive) => {
+            // A submenu that closes itself would take the whole Track menu with it.
+            ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
+                .on_disabled_hover_text(crate::localization::text("Make the track active to use its instrument"));
+        }
         Some(id) => {
             ui.menu_button(crate::localization::text("Instrument"), |ui| crate::mix_window::instrument_menu(app, ui, id));
         }

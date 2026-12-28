@@ -535,15 +535,6 @@ fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, imp
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(r, ui.scope_id().with((source_label, track.id.0)), sense);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, lit, &name));
-    if !enabled {
-        raised_key(ui.painter(), r, [t.slot_empty; 2], false);
-        if key == HeaderKey::Rec {
-            ui.painter().circle_filled(r.center(), 4.0, t.text_dim);
-        } else {
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(10.0), t.text_dim);
-        }
-        return resp;
-    }
     let rec = key == HeaderKey::Rec;
     let (tint, k) = if lit {
         (color, 0.85)
@@ -554,8 +545,6 @@ fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, imp
     } else {
         (color, 0.0)
     };
-    let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
-    raised_key(ui.painter(), r, [shade(top, 0.08), shade(bottom, -0.12)], resp.hovered());
     let ink = if lit {
         t.text_dark
     } else if implied {
@@ -563,12 +552,18 @@ fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, imp
     } else {
         t.text
     };
+    // A key that cannot be used keeps its lit or implied state, dimmed toward the flat empty face.
+    let dim = |c: Color32, to: Color32| if enabled { c } else { c.lerp_to_gamma(to, 0.55) };
+    let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
+    let faces = [shade(top, 0.08), shade(bottom, -0.12)].map(|f| dim(f, t.slot_empty));
+    raised_key(ui.painter(), r, faces, enabled && resp.hovered());
     if rec {
-        ui.painter().circle_filled(r.center(), 4.0, if lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) });
+        let dot = if lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) };
+        ui.painter().circle_filled(r.center(), 4.0, dim(dot, t.text_dim));
     } else {
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), dim(ink, t.text_dim));
     }
-    resp.on_hover_text(label)
+    resp.on_hover_text(label).on_disabled_hover_text(label)
 }
 
 /// The header's level meter: one black-rimmed bar per channel (a mono meter fills the width with
