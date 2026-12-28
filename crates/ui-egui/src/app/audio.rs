@@ -69,6 +69,11 @@ impl SoundApp {
         if !exclusive && self.output_open.is_none() {
             let at = self.position();
             self.retire_player();
+            // An exclusive stream holds its device: it closes before any other output opens, the
+            // same device in Shared mode included (Windows refuses that open while it is held).
+            if self.player.as_ref().is_some_and(|p| p.wasapi_mode == Some(soundcraft_playback::devices::WasapiMode::Exclusive)) {
+                drop(self.player.take());
+            }
             let open = std::sync::Arc::clone(&self.output_opener.open);
             let player = reopen(&mut self.player, &cfg, || open(self.engine.session_arc(), &cfg));
             self.output_opened(player, locate.then_some(at));
@@ -100,7 +105,7 @@ impl SoundApp {
         };
         match std::thread::Builder::new().name("audio-output-open".into()).spawn(work) {
             Ok(_) => {
-                self.output_open = Some(OutputOpen { rx, locate });
+                self.output_open = Some(OutputOpen { rx, locate, states: PluginStates { before, polled, captured } });
                 if exclusive {
                     self.ui.status = crate::localization::text("Opening the audio device in Exclusive mode…").into();
                 }
@@ -127,7 +132,7 @@ impl SoundApp {
         match o.rx.try_recv() {
             Ok(player) => {
                 let locate = o.locate;
-                self.output_open = None;
+                let states = self.output_open.take().map(|o| o.states);
                 // Playback started meanwhile ran on the silent clock: stop it rather than have
                 // the transport say it plays while the new output does not.
                 if self.is_playing() {
@@ -138,6 +143,12 @@ impl SoundApp {
                     self.ui.status.clear();
                 }
                 self.output_opened(player, locate.then(|| self.position()));
+                // As the other opens do: a plugin whose new instance refuses its state gets the
+                // earlier state back.
+                if let (Some(states), Some(player)) = (states, self.player.take()) {
+                    self.restore_refused_plugin_states(&player, &states.before, &states.polled, &states.captured);
+                    self.player = Some(player);
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -555,6 +566,18 @@ impl Default for OutputOpener {
 pub(crate) struct OutputOpen {
     rx: std::sync::mpsc::Receiver<Player>,
     locate: bool,
+    /// The plugin states before the open, as polled from the editors and as captured from the
+    /// live plugins: what [`SoundApp::restore_refused_plugin_states`] needs once the new player
+    /// is there.
+    states: PluginStates,
+}
+
+/// The plugin states of the session `before` an output opens, `polled` from the editors, and
+/// `captured` from the live plugins.
+struct PluginStates {
+    before: StoredStates,
+    polled: StoredStates,
+    captured: StoredStates,
 }
 
 /// The status for a WASAPI Exclusive output that did not keep up at the buffer it first opened
@@ -2047,6 +2070,36 @@ mod open_tests {
         assert_eq!(order, [WasapiMode::Exclusive, WasapiMode::Shared]);
         assert!(app.player.is_some() && app.output_open.is_none());
         assert_ne!(app.ui.status, "Opening the audio device in Exclusive mode…");
+    }
+
+    /// How many holders the session `Arc` has when the output opens on the spot over an old
+    /// player in `old` mode: one fewer when the old player is already closed.
+    fn session_holders_at_the_open(old: Option<WasapiMode>) -> usize {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let at_open = Arc::clone(&seen);
+        app.output_opener = OutputOpener {
+            open: Arc::new(move |session, cfg| {
+                at_open.store(Arc::strong_count(&session), std::sync::atomic::Ordering::Relaxed);
+                Player::open_device(session, cfg)
+            }),
+            off_thread: Arc::new(|cfg: &AudioConfig| cfg.wasapi_mode == WasapiMode::Exclusive),
+        };
+        let mut player = Player::open_device(app.engine.session_arc(), &AudioConfig::default());
+        player.wasapi_mode = old;
+        app.player = Some(player);
+        app.apply_audio_config(AudioConfig::default()).unwrap();
+        assert!(app.player.is_some() && app.output_open.is_none());
+        seen.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Shared mode chosen after an Exclusive output opened: the exclusive stream holds the
+    /// device, so that player closes before the shared output opens, not after.
+    #[test]
+    fn shared_mode_chosen_over_an_open_exclusive_output_closes_it_first() {
+        let over_exclusive = session_holders_at_the_open(Some(WasapiMode::Exclusive));
+        let over_shared = session_holders_at_the_open(Some(WasapiMode::Shared));
+        assert!(over_exclusive < over_shared, "the exclusive player was still open at the shared open: {over_exclusive} vs {over_shared}");
     }
 
     /// Shared mode (and every other audio system) still opens on the spot, as before.

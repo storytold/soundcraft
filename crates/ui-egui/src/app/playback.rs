@@ -2156,6 +2156,8 @@ impl SoundApp {
                     self.play_end = None;
                     // The old capture belongs to the replaced document, never to the new one.
                     self.recorder = None;
+                    // The new document tries the input again, whatever failed for the old one.
+                    self.recorder_failed = false;
                     self.input_error = None;
                     self.punch = None;
                     self.selection_cued = false;
@@ -2693,6 +2695,18 @@ mod tests {
         });
         app.run("session.new", json!({"replace": true})).unwrap();
         assert!(app.take_plan.is_none());
+    }
+
+    /// An input that failed for one document is tried again by the next (#1963).
+    #[test]
+    fn a_new_session_tries_the_input_again() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.recorder_failed = true;
+        app.input_error = Some("the device is in use by another app".into());
+        app.run("session.new", json!({"replace": true})).unwrap();
+        app.handle_transport(0.0);
+        assert!(!app.recorder_failed, "the failed-input flag is cleared with the document");
+        assert!(app.input_error.is_none());
     }
 
     /// Stop says that a take in a Media Folder is there but couldn't be read, not that nothing came

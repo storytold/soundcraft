@@ -505,7 +505,7 @@ enum Late {
 enum Tried {
     Opened(Box<OpenOutput>),
     /// WASAPI Exclusive mode refused or the chosen device was missing; do not fall back.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     ExclusiveFailed(String),
     /// The device is there, but no stream configuration starts on it.
     NoStream,
@@ -878,6 +878,7 @@ impl Player {
                     exclusive_pace,
                 }
             }
+            #[cfg(windows)]
             Tried::ExclusiveFailed(e) => {
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
