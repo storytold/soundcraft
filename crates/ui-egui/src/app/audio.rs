@@ -52,16 +52,27 @@ impl SoundApp {
         Ok(())
     }
 
-    /// Open the input device once (for recording and input monitoring) and feed the player.
-    pub(super) fn ensure_input(&mut self) {
+    /// Open the input device once (for recording, input monitoring and the tuner) and feed the player.
+    pub(crate) fn ensure_input(&mut self) {
         // A test that stands in for the input opens no real one.
         #[cfg(test)]
         if self.arm_in_test.is_some() {
             return;
         }
+        let wanted = wants_audio_input(self.engine.session());
+        // A track or a take doesn't inherit what only the tuner met: it tries an input that did not open again, and
+        // opens the devices anew instead of keeping a fallback microphone.
+        if wanted && std::mem::take(&mut self.tuner_only_input) {
+            self.recorder_failed = false;
+            if self.recorder.as_ref().is_some_and(|r| r.fell_back) {
+                self.recorder = None;
+            }
+        }
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
+        // With no track or take asking, it is the tuner that does.
+        (self.tuner_opened_input, self.tuner_only_input) = (!wanted, !wanted);
         match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
             Ok(r) => {
                 if let Some(p) = &self.player {
@@ -74,6 +85,25 @@ impl SoundApp {
                 self.recorder_failed = true;
                 self.say_audio_problem(crate::localized_format!("No audio input: {e}", e = e), false);
             }
+        }
+    }
+
+    /// The tuner is closed: closes the input too, unless a track or a take uses it. One opened for the tuner closes
+    /// once they are done with it.
+    pub(crate) fn release_tuner_input(&mut self) {
+        let Some(r) = &self.recorder else {
+            self.tuner_opened_input = false;
+            // A failure only the tuner met is forgotten with it.
+            if std::mem::take(&mut self.tuner_only_input) {
+                self.recorder_failed = false;
+            }
+            return;
+        };
+        // True only as it closes: an input that is open for another reason isn't the tuner's to close later.
+        let listened = r.tune(None);
+        if (listened || self.tuner_opened_input) && !self.recording_audio() && self.take_tail.is_none() && !wants_audio_input(self.engine.session()) {
+            self.recorder = None;
+            (self.tuner_opened_input, self.tuner_only_input) = (false, false);
         }
     }
 
@@ -135,7 +165,16 @@ impl SoundApp {
     /// Stop the transport, keeping a take in progress, when the audio output fails.
     pub(super) fn watch_output(&mut self) {
         let Some(p) = &self.player else { return };
-        let Some(trouble) = p.trouble() else { return };
+        let Some(trouble) = p.trouble() else {
+            // Once the main output is lost, that is what the status line says.
+            if p.output_works()
+                && let Some(silent) = crate::panels::more_outputs::trouble(&p.extra_trouble())
+            {
+                let said = self.after_take_notice(silent);
+                self.ui.say(said);
+            }
+            return;
+        };
         let name = p.device_name.clone();
         self.output_failed(trouble, &name);
     }

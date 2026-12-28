@@ -189,6 +189,26 @@ The `setup.current_timecode` command refuses a `timecode` the session's timecode
   lengths and gaps, fixed offsets, and pre/post-roll still use their existing sample or time
   inputs. Omit range fields to use the current edit selection.
 
+## Route names and bus creation
+
+`track.input` and `track.output` accept only routing choices the session or the built-in input
+picker exposes: the `none` and `main` aliases, an existing bus, a numbered input or contiguous input
+range (`In 1`, `In 9`, `In 1-12`, … — the picker lists the first eight, but any channel the open
+device provides can be named), an output path configured in I/O Setup, or a MIDI input in the
+`MIDI:<channel 1-16 or *>:<device or *>` form. The MIDI device part is not connection-checked, so a
+session can keep a device that is temporarily unplugged. Unless bus creation is explicitly
+requested, an unknown or malformed name is an error and leaves the track unchanged. With
+`"hardware": true` the name is taken as an input even when a bus has it; it must still be a
+numbered input or MIDI selector, and it never becomes a bus. A name that reads as a hardware input
+or MIDI selector (`in 9x`, `MIDI:99:*`) never becomes a bus either, even with `create_bus`.
+
+Automation compatibility: before the #1859 fix, an unknown name silently created a bus because
+`create_bus` defaulted to true. That made a typo take a track off the main mix without an error,
+so the default is deliberately false now. Scripts that intend the old creation behavior must pass
+`"create_bus": true`; the unknown name then becomes a bus and the reply includes `created_bus`.
+There is no compatibility alias: callers that omit the parameter fail loudly instead of being routed
+through an unintended bus.
+
 ## Examples
 
 ```sh
