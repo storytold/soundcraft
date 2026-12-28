@@ -791,6 +791,15 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
+/// The font chain is ordered for the interface language (Japanese and Korean shapes for Han
+/// glyphs), so a change rebuilds it on the next frame, as at startup.
+fn rebuild_fonts_if_language_changed(app: &mut SoundApp, previous: crate::localization::Language) {
+    if app.ui.language != previous {
+        app.fonts_ready = false;
+        app.fonts_installed = false;
+    }
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -835,13 +844,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 let known = crate::localization::Language::ALL.iter().map(|language| language.id()).collect::<Vec<_>>().join(", ");
                 return Some(Err(format!("unknown language `{tag}` (one of {known})")));
             };
-            if app.ui.language != language {
-                // The font chain is ordered for the interface language (Japanese and Korean shapes
-                // for Han glyphs), so a change rebuilds it on the next frame, as at startup.
-                app.fonts_ready = false;
-                app.fonts_installed = false;
-            }
+            let previous_language = app.ui.language;
             app.ui.language = language;
+            rebuild_fonts_if_language_changed(app, previous_language);
             json!({"language": language.id()})
         }
         "app.checkForUpdates" | "help.checkForUpdates" => {
@@ -1156,11 +1161,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // drops them; keep them across the patch.
                         let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         app.ui = ns;
-                        if app.ui.language != previous_language {
-                            // As in `ui.language`: the font chain is ordered for the language.
-                            app.fonts_ready = false;
-                            app.fonts_installed = false;
-                        }
+                        rebuild_fonts_if_language_changed(app, previous_language);
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
