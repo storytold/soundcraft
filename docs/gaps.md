@@ -151,7 +151,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   driver's (measured, not guaranteed). WASAPI and two devices are unchanged: their input opens on
   the first record or monitor. An input opened this way that goes away while unused is closed
   without a word and opens again on the next record or monitor; on ASIO a later input opens on the
-  driver that plays.
+  driver that plays. The tuner listens to that input and leaves it open when it closes (UFX: the
+  same 1154 after the tuner opened and closed).
 - **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO, ALSA
   and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   ASIO in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
