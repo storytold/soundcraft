@@ -192,7 +192,7 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     ctrls.extend(seq.ctrls.iter().filter(|c| c.tick >= end).map(|c| CtrlEvent { tick: c.tick - back, ..*c }));
 
     seq.notes = notes;
-    seq.ctrls = ctrls;
+    seq.ctrls = before_insert(e, id, &seq.ctrls, start, back, length).unwrap_or(ctrls);
     seq.sysex.retain_mut(|x| {
         if x.tick >= end {
             x.tick -= back;
@@ -209,6 +209,42 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
     super::midi::sort_tracked(&mut seq);
     store(e, id, seq);
     Ok(json!({"deleted": deleted, "cut": cut}))
+}
+
+fn insert_controllers(ctrls: &mut Vec<CtrlEvent>, at: i64, length: i64, end: i64) {
+    let later = |t: i64| t.saturating_add(length);
+    // What the pedals and pitch bend pushed past the clip's end leave in force is also put on the last tick, so a pedal
+    // released near the end is still released. The other controllers go with their notes only.
+    ctrls.sort_by_key(|c| c.tick);
+    let pushed: Vec<CtrlEvent> = ctrls.iter().filter(|c| c.tick >= at && c.tick < end && later(c.tick) >= end && needs_release(c)).copied().collect();
+    for c in ctrls.iter_mut().filter(|c| c.tick >= at) {
+        c.tick = later(c.tick);
+    }
+    ctrls.extend(in_force(&pushed).into_iter().map(|c| CtrlEvent { tick: end - 1, ..c }));
+}
+
+/// A last-tick release and a deliberate event can look identical. Only undo the copies if
+/// replaying the insertion on the previous controllers accounts for the entire current list.
+fn before_insert(e: &Engine, id: ClipId, current: &[CtrlEvent], at: i64, length: i64, end: i64) -> Option<Vec<CtrlEvent>> {
+    if length == 0 || at >= end || !current.iter().any(|c| c.tick == end - 1 && needs_release(c)) {
+        return None;
+    }
+    let sequence = e
+        .undo
+        .iter()
+        .rev()
+        .map_while(|step| match &step.doc.find_clip(id)?.1.content {
+            ClipContent::Midi { sequence } => Some(sequence),
+            _ => None,
+        })
+        .find(|seq| seq.ctrls != current)?;
+    if sequence.ctrls.len() >= current.len() {
+        return None;
+    }
+    let mut replay = sequence.ctrls.clone();
+    insert_controllers(&mut replay, at, length, end);
+    replay.sort_by_key(|c| c.tick);
+    (replay == current).then(|| sequence.ctrls.clone())
 }
 
 fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -240,15 +276,7 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let past_end = (sounded + cut).saturating_sub(sounding(&notes));
     seq.notes = notes;
-    // What the pedals and pitch bend pushed past the clip's end leave in force is also put on the last tick, so a pedal
-    // released near the end is still released. The other controllers go with their notes only.
-    seq.ctrls.sort_by_key(|c| c.tick);
-    let pushed: Vec<CtrlEvent> =
-        seq.ctrls.iter().filter(|c| c.tick >= at && c.tick < end && later(c.tick) >= end && needs_release(c)).copied().collect();
-    for c in seq.ctrls.iter_mut().filter(|c| c.tick >= at) {
-        c.tick = later(c.tick);
-    }
-    seq.ctrls.extend(in_force(&pushed).into_iter().map(|c| CtrlEvent { tick: end - 1, ..c }));
+    insert_controllers(&mut seq.ctrls, at, length, end);
     for x in seq.sysex.iter_mut().filter(|x| x.tick >= at) {
         x.tick = later(x.tick);
     }
@@ -400,14 +428,28 @@ mod tests {
         let length = clip_ticks(&e, ClipId(clip));
         // A note in the last beat, with an expression fade under it.
         e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": length - 300, "length_ticks": 200})).unwrap();
-        let fade = vec![cc(length - 300, 11, 90), cc(length - 200, 11, 45), cc(length - 100, 11, 0)];
+        let fade = vec![
+            cc(length - 300, 11, 90),
+            cc(length - 200, 11, 45),
+            cc(length - 100, 11, 0),
+            cc(length - 80, 64, 0),
+            CtrlEvent { kind: CtrlKind::PitchBend, channel: 1, tick: length - 50, value: 300 },
+        ];
         seq(&mut e, clip).ctrls = fade.clone();
         let notes = spans(&mut e, clip);
         e.execute("midi.range_insert", &json!({"clip": clip, "at_ticks": 0, "length_ticks": 960})).unwrap();
         e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 960, "shift": true})).unwrap();
         assert_eq!(spans(&mut e, clip), notes, "the note is back where it was");
-        let at = |ctrls: &[CtrlEvent]| ctrls.iter().map(|c| (c.tick, c.value)).collect::<Vec<_>>();
-        assert_eq!(at(&seq(&mut e, clip).ctrls), at(&fade), "and so is the fade under it");
+        assert_eq!(seq(&mut e, clip).ctrls, fade, "the fade, pedal and bend are back too");
+    }
+
+    #[test]
+    fn closing_an_unrelated_gap_keeps_a_real_last_tick_pedal() {
+        let (mut e, clip) = clip_with(&[]);
+        let end = clip_ticks(&e, ClipId(clip));
+        seq(&mut e, clip).ctrls = vec![cc(end - 1, 64, 0), cc(end + 20, 64, 0)];
+        e.execute("midi.range_delete", &json!({"clip": clip, "start_ticks": 0, "end_ticks": 960, "shift": true})).unwrap();
+        assert_eq!(seq(&mut e, clip).ctrls, [cc(end - 961, 64, 0), cc(end - 940, 64, 0)]);
     }
 
     /// An All Notes Off in a deleted range is not moved to the tick where the notes after it begin.
