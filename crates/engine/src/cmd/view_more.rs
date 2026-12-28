@@ -1,6 +1,7 @@
 //! More View menu commands: Edit-window column views, extra rulers, marker displays, clip
 //! display options, waveform styles, expanded sends, transport views and other view toggles.
 //! Every setting is saved with the session in `edit.flags` (or `edit.rulers` for rulers).
+use super::insert_sections::{FURTHER_SECTIONS, INSERT_SECTIONS};
 use super::{CommandSpec, always, bad, str_param};
 
 use super::more_util::{exclusive_flag, set_flags, toggle_flag, unused};
@@ -26,13 +27,11 @@ macro_rules! radio {
     };
 }
 
-/// Edit window column views (View › Edit Window Views).
-pub const EDIT_VIEWS: [&str; 14] = [
+/// Edit window column views (View › Edit Window Views) other than the insert sections.
+const EDIT_VIEWS: [&str; 12] = [
     "edit_view.comments",
     "edit_view.mic_preamps",
     "edit_view.instruments",
-    "edit_view.inserts_ae",
-    "edit_view.inserts_fj",
     "edit_view.sends_ae",
     "edit_view.sends_fj",
     "edit_view.io",
@@ -43,6 +42,11 @@ pub const EDIT_VIEWS: [&str; 14] = [
     "edit_view.pinned_tracks",
     "edit_view.track_number",
 ];
+
+/// Every Edit window column view, the insert sections included.
+fn edit_views() -> Vec<&'static str> {
+    EDIT_VIEWS.into_iter().chain(INSERT_SECTIONS.iter().map(|s| s.edit_flag)).collect()
+}
 
 const WAVEFORM_STYLE: &[&str] = &["waveform.peak", "waveform.power"];
 const CLIP_TIME: &[&str] = &["view.clip.time.current", "view.clip.time.original", "view.clip.time.user", "view.clip.time.none"];
@@ -79,8 +83,19 @@ pub const RULERS: [&str; 15] = [
 ];
 const MARKER_RULERS: [&str; 5] = ["markers", "markers2", "markers3", "markers4", "markers5"];
 
+/// The Edit window columns of the insert sections after F-J, as many as the insert slots fill.
+fn further_insert_columns() -> impl Iterator<Item = CommandSpec> {
+    [
+        flag!("view.edit_inserts_ko", "Inserts K-O", ["View", "Edit Window Views"], "edit_view.inserts_ko"),
+        flag!("view.edit_inserts_pt", "Inserts P-T", ["View", "Edit Window Views"], "edit_view.inserts_pt"),
+        flag!("view.edit_inserts_uy", "Inserts U-Y", ["View", "Edit Window Views"], "edit_view.inserts_uy"),
+    ]
+    .into_iter()
+    .take(FURTHER_SECTIONS)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
-    vec![
+    let mut specs = vec![
         // Edit Window Views.
         flag!("view.edit_comments", "Comments", ["View", "Edit Window Views"], "edit_view.comments"),
         flag!(unused "view.edit_mic_preamps", "Mic Preamps", ["View", "Edit Window Views"], "edit_view.mic_preamps"),
@@ -95,8 +110,8 @@ pub fn specs() -> Vec<CommandSpec> {
         flag!(unused "view.edit_track_color", "Track Color", ["View", "Edit Window Views"], "edit_view.track_color"),
         flag!(unused "view.edit_marker_controls", "Marker Controls", ["View", "Edit Window Views"], "edit_view.marker_controls"),
         flag!(unused "view.edit_pinned_tracks", "Pinned Tracks", ["View", "Edit Window Views"], "edit_view.pinned_tracks"),
-        cmd!(noundo "view.edit_all", "All", ["View", "Edit Window Views"], None, "{} — shows every Edit window column", always, |e, _| Ok(set_flags(e, &EDIT_VIEWS, true))),
-        cmd!(noundo "view.edit_minimal", "Minimal", ["View", "Edit Window Views"], None, "{} — hides every optional Edit window column", always, |e, _| Ok(set_flags(e, &EDIT_VIEWS, false))),
+        cmd!(noundo "view.edit_all", "All", ["View", "Edit Window Views"], None, "{} — shows every Edit window column", always, |e, _| Ok(set_flags(e, &edit_views(), true))),
+        cmd!(noundo "view.edit_minimal", "Minimal", ["View", "Edit Window Views"], None, "{} — hides every optional Edit window column", always, |e, _| Ok(set_flags(e, &edit_views(), false))),
         // Rulers.
         cmd!(noundo "view.ruler_timecode2", "Timecode 2", ["View", "Rulers"], None, "{visible?: bool}", always, |e, p| toggle_ruler(e, p, "timecode2")),
         cmd!(noundo "view.ruler_markers2", "Markers 2", ["View", "Rulers"], None, "{visible?: bool}", always, |e, p| toggle_ruler(e, p, "markers2")),
@@ -207,7 +222,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let f: Vec<&String> = e.session().edit.flags.iter().filter(|f| f.starts_with(pre)).collect();
             Ok(json!({"flags": f, "rulers": e.session().edit.rulers}))
         }),
-    ]
+    ];
+    specs.extend(further_insert_columns());
+    specs
 }
 
 fn sort_rulers(r: &mut Vec<String>) {
@@ -282,9 +299,9 @@ mod tests {
     fn all_and_minimal() {
         let mut e = Engine::default();
         e.execute("view.edit_all", &json!({})).unwrap();
-        assert!(EDIT_VIEWS.iter().all(|f| e.session().edit.flag(f)));
+        assert!(edit_views().iter().all(|f| e.session().edit.flag(f)));
         e.execute("view.edit_minimal", &json!({})).unwrap();
-        assert!(EDIT_VIEWS.iter().all(|f| !e.session().edit.flag(f)));
+        assert!(edit_views().iter().all(|f| !e.session().edit.flag(f)));
         e.execute("view.expanded_sends_all", &json!({})).unwrap();
         assert!(e.session().edit.flag("expanded_send.j"));
         e.execute("view.expanded_sends_none", &json!({})).unwrap();

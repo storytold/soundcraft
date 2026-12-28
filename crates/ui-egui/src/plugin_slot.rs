@@ -81,8 +81,9 @@ pub struct SlotPanel {
     pub selected: Option<String>,
     selected_preset: Option<String>,
     focus_search: crate::plugin_browser::SearchFocus,
-    /// An item had egui's focus last frame: egui lets go of it on Escape before the panel sees the key.
-    item_focused: bool,
+    /// An item, a group heading or another control of the panel had egui's focus last frame: egui lets go of it on Escape
+    /// before the panel sees the key.
+    pub(crate) item_focused: bool,
     /// The last result or warning, read out by the live region.
     pub note: String,
     /// View settings this run couldn't save: the run-only warning stays until each is saved.
@@ -208,6 +209,15 @@ enum Ask {
     Close,
 }
 
+/// Where the panel was drawn: the window and the pass, so a closed panel is not taken for an open one.
+type Shown = (egui::ViewportId, u64, Rect);
+
+/// Where the panel is in this pass of the current window, if it is on show there.
+pub(crate) fn shown_at(ctx: &egui::Context) -> Option<Rect> {
+    let (viewport, pass, rect) = ctx.data(|d| d.get_temp::<Shown>(egui::Id::unique("plugin_slot_shown")))?;
+    (viewport == ctx.viewport_id() && pass == ctx.cumulative_pass_nr()).then_some(rect)
+}
+
 /// The panel's contents.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
@@ -215,6 +225,8 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     refresh(app);
     let mut asks: Vec<Ask> = Vec::new();
     let rect = ui.available_rect_before_wrap();
+    let shown: Shown = (ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr(), rect);
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("plugin_slot_shown"), shown));
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
     let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 52.0), rect.max);
     let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), pos2(rect.max.x, footer.min.y));
@@ -226,10 +238,17 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(vec2(12.0, 4.0))), |ui| title_bar(app, ui, &t, aim, &mut asks));
     ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(vec2(12.0, 10.0))), |ui| contents(app, ui, &t, &mut asks));
     ui.scope_builder(egui::UiBuilder::new().max_rect(footer.shrink2(vec2(12.0, 10.0))), |ui| buttons(app, ui, &t, &mut asks));
+    app.plugin_slot.item_focused |= control_focused(ui, rect);
     ui.allocate_rect(rect, Sense::hover());
     for ask in asks {
         act(app, ask);
     }
+}
+
+/// Whether something in the panel's `rect` other than the search field has the keyboard.
+fn control_focused(ui: &Ui, rect: Rect) -> bool {
+    let focused = ui.ctx().memory(egui::Memory::focused).filter(|&id| id != search_id());
+    focused.and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| r.layer_id == ui.layer_id() && rect.contains(r.rect.center()))
 }
 
 /// The slot being filled (or where an insert goes with none aimed at), and the close button.
@@ -424,7 +443,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     if esc && (focused.is_some() || app.plugin_slot.item_focused) {
         app.plugin_slot.focus_search.here(ui.ctx());
     }
-    app.plugin_slot.item_focused = focused.is_some();
+    app.plugin_slot.item_focused = focused.is_some() || ui.ctx().memory(|m| groups.iter().any(|g| m.has_focus(group_id(&g.title))));
     let s = &app.plugin_slot;
     let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
     let mut cx = Cx { t, s, want, asks };

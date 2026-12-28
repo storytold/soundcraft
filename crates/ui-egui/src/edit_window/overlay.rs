@@ -2,13 +2,12 @@ use super::drag::ghost_landings;
 use super::input::midi_clip_span;
 use super::layout::x_of;
 use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
-use super::scroll::{FollowFrame, follow_update};
-use super::{Color32, EditMode, Gesture, Rect, Samples, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, pos2, rgb};
+use super::{Color32, EditMode, Gesture, Rect, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, pos2, rgb};
 use soundcraft_model::MemoryLocation;
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.
-pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
+pub(crate) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
     if recording { t.playhead } else { t.playback }
 }
 
@@ -65,15 +64,8 @@ impl MarkerLines {
 
 /// Selection overlay, insertion point and playhead across rulers and tracks.
 /// The insertion point stays drawn while playing, beside the moving playhead.
-/// While playing, auto-scroll keeps the playhead in view for the follow
-/// modes (`page`/`continuous`/`center`) — but any outside view move (a manual
-/// pan, scrollbar, universe jump, or programmatic scroll) pauses it, so the
-/// timeline can be inspected anywhere during playback. Scrolling back to the
-/// playhead, stopping/starting, or re-selecting a scrolling mode resumes the
-/// follow. `none` and `after_playback` never scroll during playback.
 pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     let t = Tokens::current();
-    let mut scroll_to: Option<Samples> = None;
     let s = app.engine.session();
     let painter = ui.painter().with_clip_rect(area);
     marker_notches(&painter.with_clip_rect(tl), s, tl, &app.edit_layout.rows);
@@ -105,36 +97,14 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     if app.is_playing() {
         let x = x_of(s, tl, app.position());
         painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5, playhead_colour(&t, app.engine.transport.recording)));
-        // Session reads first (owned copies), then the layout mutation: the
-        // two borrow disjoint fields.
-        let pos = app.position();
-        let cur = s.edit.zoom.scroll;
-        let mode_follow = matches!(s.edit.scrolling.as_str(), "page" | "continuous" | "center");
-        let visible = x >= tl.min.x && x <= tl.max.x;
-        let layout = &mut app.edit_layout;
-        let (hold, follow_to) = follow_update(FollowFrame {
-            playing: true,
-            mode_follow,
-            playhead_visible: visible,
-            cur,
-            last_scroll: layout.last_scroll,
-            last_follow_to: layout.last_follow_to,
-            hold: layout.follow_hold,
-            pos,
-        });
-        layout.follow_hold = hold;
-        layout.last_scroll = cur;
-        layout.last_follow_to = follow_to;
-        scroll_to = follow_to;
     }
     // Outline of where a clip move lands (the lanes draw the clips themselves there). A copy
     // also marks each outline with a plus and shows the copy pointer, so it doesn't rest on colour.
     if let Some(Gesture::MoveClips(drag)) = &app.gesture {
-        for (clip, d, start) in ghost_landings(drag) {
-            let len = clip.length;
+        for (_, d, there) in ghost_landings(drag) {
             if let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == d.0) {
-                let x0 = x_of(s, tl, start);
-                let x1 = x_of(s, tl, start + len);
+                let x0 = x_of(s, tl, there.start);
+                let x1 = x_of(s, tl, there.end);
                 let outline = Rect::from_min_max(pos2(x0, r[1] + 1.0), pos2(x1, r[3] - 1.0));
                 painter.rect_stroke(outline, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
                 if drag.copy {
@@ -142,7 +112,9 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
                 }
             }
         }
-        if drag.copy {
+        if drag.plan.dest.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        } else if drag.copy {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
         }
     }
@@ -165,9 +137,6 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             if matches!(gesture, Gesture::TrimStart { .. }) { (*to).min(c.end().saturating_sub(1)) } else { (*to).max(c.start.saturating_add(1)) };
         let x = x_of(s, tl, to);
         painter.line_segment([pos2(x, r[1]), pos2(x, r[3])], Stroke::new(2.0, Color32::WHITE));
-    }
-    if let Some(at) = scroll_to {
-        let _ = app.engine.execute("view.scroll", &json!({"to": at}));
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);

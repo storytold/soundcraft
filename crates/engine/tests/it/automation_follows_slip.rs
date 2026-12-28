@@ -227,16 +227,43 @@ fn shuffle_shift_nudge_and_paste_leave_the_curve_as_before() {
     assert_eq!(points(&e, t), before, "Paste in Shuffle of a Slip copy");
 }
 
+/// Copied automation is pasted for its own sake, so it also lands with Automation Follows Edit off, and what plays around
+/// it stays as it was: on a curve, and on a track without any automation.
 #[test]
-fn a_slip_paste_of_copied_automation_writes_its_breakpoints_as_before() {
+fn a_paste_of_copied_automation_changes_only_the_span_it_lands_on() {
+    for follow in [true, false] {
+        for paste in ["edit.paste", "edit.paste_to_current_automation"] {
+            let (mut e, t, _) = setup(follow);
+            let other = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+            run(&mut e, "edit.copy_all_automation", json!({"tracks": [t.0], "start": 60_000, "end": 84_000}));
+            let copied: Vec<f32> = [0, 12_000, 23_999].iter().map(|o| value(&e, t, 60_000 + o)).collect();
+            for (track, at) in [(t, 200_000), (t, 30_000), (other, 200_000)] {
+                let what = format!("{paste} at {at}, follow {follow}, on the track it came from: {}", track == t);
+                let level = |e: &Engine, at| e.session().track(track).unwrap().lane(&AutoParam::Volume).map_or(0.0, |l| l.value_at(at, 0.0));
+                let around = [0, at / 2, at - 1, at + 24_000, at + 40_000, at + 500_000];
+                let before = around.map(|x| level(&e, x));
+                run(&mut e, paste, json!({"tracks": [track.0], "at": at}));
+                let after = around.map(|x| level(&e, x));
+                assert!(before.iter().zip(&after).all(|(b, a)| close(*b, *a)), "{what}: around it {before:?} became {after:?}");
+                let landed: Vec<f32> = [0, 12_000, 23_999].iter().map(|o| level(&e, at + o)).collect();
+                assert!(copied.iter().zip(&landed).all(|(c, l)| close(*c, *l)), "{what}: {copied:?} landed as {landed:?}");
+                run(&mut e, "edit.undo", json!({}));
+            }
+        }
+    }
+}
+
+/// Cut Special leaves the curve around the cut as it was, so a paste back in place gives the whole curve back.
+#[test]
+fn automation_cut_and_pasted_back_in_place_plays_as_before() {
     let (mut e, t, _) = setup(true);
-    let before = points(&e, t);
-    // Copy All Automation keeps the values at the range edges as breakpoints, and no curve.
-    run(&mut e, "edit.copy_all_automation", json!({"tracks": [t.0], "start": 60_000, "end": 84_000}));
-    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 200_000}));
-    let mut expected = before;
-    expected.extend([(200_000, -20.0), (223_999, -20.0)]);
-    assert_eq!(points(&e, t), expected, "only the copied breakpoints are written, with no pins around them");
+    let track = |e: &Engine| (0..=240).map(|i| value(e, t, i * 1_000)).collect::<Vec<_>>();
+    let before = track(&e);
+    run(&mut e, "edit.cut_all_automation", json!({"tracks": [t.0], "start": 54_000, "end": 90_000}));
+    let cut = track(&e);
+    assert!((0..=240usize).filter(|i| !(54..90).contains(i)).all(|i| close(before[i], cut[i])), "the cut changed the level around it");
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 54_000}));
+    assert!(before.iter().zip(track(&e)).all(|(b, a)| close(*b, a)), "{before:?} came back as {:?}", track(&e));
 }
 
 /// Two overlapping clips, as a crossfaded pair, over a curve with breakpoints in each and in the overlap.

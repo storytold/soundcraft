@@ -1,7 +1,7 @@
 //! Batch clip naming: the stages of the batch track rename, for clips. Preview and Apply use the same planner.
 
 use super::batch_names::{Add, MAX_WORK_BYTES, Numbering, Replace, Stages, Trim, check_text_sizes};
-use super::{CommandSpec, Engine, Result, Value, bad, clip_ids_param};
+use super::{CommandSpec, Engine, Result, Value, bad};
 use serde::Deserialize;
 use serde_json::json;
 use soundcraft_model::{Clip, ClipId, MAX_NAME_CHARS, TrackId};
@@ -44,11 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn has_target(e: &Engine) -> std::result::Result<(), String> {
-    if clip_ids_param(e, &Value::Null).iter().any(|id| e.session().find_clip(*id).is_some()) {
-        Ok(())
-    } else {
-        Err("select one or more clips first".into())
-    }
+    if e.target_clips().iter().any(|id| e.session().find_clip(*id).is_some()) { Ok(()) } else { Err("select one or more clips first".into()) }
 }
 
 #[derive(Default, Deserialize)]
@@ -95,7 +91,7 @@ fn targets(e: &Engine, cmd: &str, clips: Option<Vec<ClipId>>, clip: Option<ClipI
         (Some(clips), None) => clips,
         (None, Some(clip)) => vec![clip],
         (None, None) => {
-            let selected: HashSet<ClipId> = clip_ids_param(e, &Value::Null).into_iter().collect();
+            let selected: HashSet<ClipId> = e.target_clips().into_iter().collect();
             if selected.len() > MAX_TARGETS {
                 return Err(bad(cmd, TOO_MANY));
             }

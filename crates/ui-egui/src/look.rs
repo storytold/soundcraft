@@ -25,8 +25,27 @@ use std::io::Read as _;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CustomLook {
+    #[serde(deserialize_with = "with_current_names")]
     pub dark: BTreeMap<String, String>,
+    #[serde(deserialize_with = "with_current_names")]
     pub light: BTreeMap<String, String>,
+}
+
+/// The accent colour's token path before craft-theme renamed it, which saved looks and scripts still use.
+const OLD_ACCENT: &str = "accent.solid";
+
+/// The path craft-theme uses now for a token path.
+fn current_name(path: &str) -> &str {
+    if path == OLD_ACCENT { ColorToken::AccentIndicator.path() } else { path }
+}
+
+/// Reads a mode's colours, taking the ones saved under an older token name along.
+fn with_current_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let mut colors: BTreeMap<String, String> = serde::Deserialize::deserialize(d)?;
+    if let Some(accent) = colors.remove(OLD_ACCENT) {
+        colors.entry(current_name(OLD_ACCENT).to_owned()).or_insert(accent);
+    }
+    Ok(colors)
 }
 
 impl CustomLook {
@@ -81,7 +100,7 @@ pub const SECTIONS: &[LookSection] = &[
             (ColorToken::LineBorder, "Borders"),
             (ColorToken::TextNormal, "Text"),
             (ColorToken::TextMuted, "Dim text"),
-            (ColorToken::AccentSolid, "Accent"),
+            (ColorToken::AccentIndicator, "Accent"),
         ],
     },
     LookSection {
@@ -101,7 +120,7 @@ fn editable() -> impl Iterator<Item = ColorToken> {
 }
 
 fn editable_token(path: &str) -> Option<ColorToken> {
-    editable().find(|t| t.path() == path)
+    editable().find(|t| t.path() == current_name(path))
 }
 
 /// `#rrggbb`, or `#rrggbbaa` for a translucent colour.
@@ -210,12 +229,12 @@ pub(crate) fn label_of(token: ColorToken) -> &'static str {
         T::LineMark => "Check marks",
         T::TextFaint => "Faint text",
         T::TextOnSelected => "Text on selected rows",
-        T::TextOnAccent => "Text on the accent",
+        T::TextOnAccentIndicator => "Text on the accent",
         T::AccentText => "Accent-colored text",
-        T::StatusGoodFg | T::StatusGoodOnNeutral => "Success text",
-        T::StatusWarnFg | T::StatusWarnOnNeutral => "Warning text",
-        T::StatusBadFg | T::StatusBadOnNeutral => "Error text",
-        T::StatusInfoFg | T::StatusInfoOnNeutral => "Info text",
+        T::StatusGoodText | T::StatusGoodOnNeutral => "Success text",
+        T::StatusWarnText | T::StatusWarnOnNeutral => "Warning text",
+        T::StatusBadText | T::StatusBadOnNeutral => "Error text",
+        T::StatusInfoText | T::StatusInfoOnNeutral => "Info text",
         T::OverlayHalo => "Dark outline",
         _ => OTHER_COLOR,
     }
@@ -229,8 +248,13 @@ fn to_color32(c: craft_theme::Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// Editable colours SoundCraft's built-in theme had in earlier versions, each with the mode it was used in. An export
+/// writes every colour, so a file from then holds them although nobody chose them. When an editable colour of the
+/// built-in theme changes, its old value goes in here.
+const RETIRED: &[(Mode, ColorToken, Color32)] = &[(Mode::Dark, ColorToken::TextMuted, Color32::from_rgb(150, 150, 152))];
+
 /// The look a theme file shows: each editable colour of each mode the theme has, where it differs from SoundCraft's
-/// built-in theme. A mode the theme lacks keeps SoundCraft's colours.
+/// built-in theme, now and in earlier versions ([`RETIRED`]). A mode the theme lacks keeps SoundCraft's colours.
 fn look_of(theme: &ThemeDef) -> CustomLook {
     let builtin = crate::theme::builtin_theme();
     let mut look = CustomLook::default();
@@ -241,12 +265,92 @@ fn look_of(theme: &ThemeDef) -> CustomLook {
         let (theirs, ours) = (resolved(theme, mode), resolved(&builtin, mode));
         for token in editable() {
             let c = theirs.get(token);
-            if c != ours.get(token) {
-                look.set(mode, token, Some(to_color32(c)));
+            let color = to_color32(c);
+            if c != ours.get(token) && !RETIRED.contains(&(mode, token, color)) {
+                look.set(mode, token, Some(color));
             }
         }
     }
     look
+}
+
+/// A ready-made look: its id for `ui.theme.look`, its name and its colours.
+pub(crate) struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub look: CustomLook,
+}
+
+/// The looks to choose from: SoundCraft's own, which has no colours of its own, then craft-theme's built-in themes.
+pub(crate) static PRESETS: std::sync::LazyLock<Vec<Preset>> = std::sync::LazyLock::new(|| {
+    let themes = craft_theme::builtins().iter().map(|t| Preset { id: t.id.as_str(), name: t.name.as_str(), look: look_of(t) });
+    std::iter::once(Preset { id: "soundcraft", name: "SoundCraft", look: CustomLook::default() }).chain(themes).collect()
+});
+
+/// The id of colours of the user's own, which match no preset.
+const CUSTOM: &str = "custom";
+
+fn preset_of(look: &CustomLook) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| p.look == *look)
+}
+
+/// The id of the look in force; `None` for what a reset leaves of a preset, and for a preset's colours from before an update.
+pub(crate) fn chosen_look(app: &SoundApp) -> Option<&'static str> {
+    look_choices(app).into_iter().find(|(.., look)| **look == app.ui.custom_look).map(|(id, ..)| id)
+}
+
+/// The preset the colours in force were taken from, though a reset or an update may have made them differ from it.
+pub(crate) fn taken_from(app: &SoundApp) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| Some(p.id) == app.ui.look_id.as_deref())
+}
+
+/// The colours `custom` stands for: the user's own in force, else the ones a preset last replaced.
+fn own_look(app: &SoundApp) -> Option<&CustomLook> {
+    let in_force = taken_from(app).is_none().then_some(&app.ui.custom_look);
+    in_force.into_iter().chain(&app.ui.kept_look).find(|look| preset_of(look).is_none())
+}
+
+/// The entries of the list as (id, name, colours): the presets, and `custom` second while there are colours for it.
+pub(crate) fn look_choices(app: &SoundApp) -> Vec<(&'static str, &'static str, &CustomLook)> {
+    let mut list: Vec<_> = PRESETS.iter().map(|p| (p.id, p.name, &p.look)).collect();
+    if let Some(own) = own_look(app) {
+        list.insert(1, (CUSTOM, "Custom", own));
+    }
+    list
+}
+
+/// `ui.theme.look {id}`: put a look in force; without `id` it reads.
+fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if let Some(id) = optional_str(p, "id")? {
+        let look = look_choices(app).into_iter().find(|(of, ..)| *of == id).map(|(.., look)| look.clone()).ok_or_else(|| {
+            let ids: Vec<&str> = look_choices(app).into_iter().map(|(id, ..)| id).collect();
+            format!("unknown look `{id}` ({})", ids.join(", "))
+        })?;
+        let was_own = taken_from(app).is_none() && preset_of(&app.ui.custom_look).is_none();
+        let replaced = std::mem::replace(&mut app.ui.custom_look, look);
+        app.ui.look_id = (id != CUSTOM).then(|| id.to_owned());
+        // A colour still being typed was meant for the look before; the window's list applies it first.
+        crate::panels::look_window::drop_drafts(app);
+        // Only what a preset replaced: kept colours that `custom` put in force again are not kept twice.
+        match (id == CUSTOM, was_own) {
+            (false, true) => app.ui.kept_look = Some(replaced),
+            (true, false) => app.ui.kept_look = None,
+            _ => {}
+        }
+    }
+    let looks: Vec<Value> = look_choices(app).into_iter().map(|(id, name, _)| json!({"id": id, "name": name})).collect();
+    Ok(json!({"id": chosen_look(app), "looks": looks}))
+}
+
+/// `ui.set`: new colours that come without the look they are from are the user's own. A colour still being typed was
+/// meant for the colours it replaces, so it is dropped as `ui.theme.look` drops it.
+pub(crate) fn check_state(app: &mut SoundApp, new: &mut crate::UiState, look_named: bool) {
+    if new.custom_look != app.ui.custom_look {
+        crate::panels::look_window::drop_drafts(app);
+        if !look_named {
+            new.look_id = None;
+        }
+    }
 }
 
 /// An optional string parameter. Present with another JSON type (a number, `null`) is refused: treating it as
@@ -324,12 +428,21 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "null goes back to SoundCraft's, and without `color` it reads. ui.theme.colors lists the tokens. `mode` is the one ",
             "on screen when left out. Reply: {token, mode, color, custom: bool, warnings: [{with, ratio, minimum}]}"
         ),
+        "ui.insert_slots" => concat!(
+            "{layout?: \"sections\"|\"list\"} — show each track's insert slots in sections of five, or in one list that ",
+            "scrolls. Without `layout` it reads."
+        ),
         "ui.theme.reset" => concat!(
             "{section?: \"general\"|\"edit\", mode?: \"dark\"|\"light\"} — clear custom colours: every section without `section`, ",
             "both modes without `mode`. Reply: {reset: n}"
         ),
         "ui.theme.export" => "{path} — write the look to a theme file (JSON). Reply: {path}",
         "ui.theme.import" => "{path} — replace the look with a theme file's colours. Reply: {path, colors: n}",
+        "ui.theme.look" => concat!(
+            "{id?: string} — replace the custom colours with a ready-made look, or with \"custom\", your own colours as they ",
+            "were before; without `id` it reads. Reply: {id, looks: [{id, name}]}, where `looks` lists the ids to take",
+            " and `id` is null for what a reset leaves of a look, and \"soundcraft\" once no custom colour is left"
+        ),
         "ui.interface_scale" => "{scale?: 0.75..1.5} — set the interface scale (1 is 100 %); without `scale` it reads. Reply: {scale}",
         "window.ui_customization" => concat!(
             "{value?: bool, section?: \"general\"|\"edit\"} — open (true) or close (false) the window; `section` shows that section, ",
@@ -341,7 +454,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
 
 /// `ui.theme.colors`, `ui.theme.color`, `ui.theme.reset`, `ui.theme.export`, `ui.theme.import`; `None` for other ids.
 pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    let ours = matches!(id, "ui.theme.colors" | "ui.theme.color" | "ui.theme.reset" | "ui.theme.export" | "ui.theme.import" | "ui.interface_scale");
+    let ours = matches!(
+        id,
+        "ui.theme.colors" | "ui.theme.color" | "ui.theme.reset" | "ui.theme.export" | "ui.theme.import" | "ui.theme.look" | "ui.interface_scale"
+    );
     // Parameters are named, so anything but an object is a mistake: an array or a string read as "no scope" would
     // make `ui.theme.reset` clear every colour. The control channel passes `{}` when a request has no parameters.
     if ours && !p.is_object() {
@@ -353,6 +469,7 @@ pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, 
         "ui.theme.reset" => reset(app, p),
         "ui.theme.export" => export(app, p),
         "ui.theme.import" => import(app, p),
+        "ui.theme.look" => choose_look(app, p),
         "ui.interface_scale" => interface_scale(app, p),
         _ => return None,
     })
@@ -398,7 +515,13 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         if let Some(c) = color {
             pinned(&crate::theme::builtin_theme(), mode, token, c)?;
         }
-        app.ui.custom_look.set(mode, token, color);
+        if app.ui.custom_look.color(mode, token) != color {
+            app.ui.custom_look.set(mode, token, color);
+            // What a reset leaves of a look is still that look, as in `reset`.
+            if color.is_some() {
+                app.ui.look_id = None;
+            }
+        }
     }
     let look = &app.ui.custom_look;
     // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
@@ -431,6 +554,10 @@ fn reset(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     for mode in &modes {
         for token in &tokens {
             app.ui.custom_look.set(*mode, *token, None);
+            // Else `custom` would bring them back.
+            if let Some(kept) = &mut app.ui.kept_look {
+                kept.set(*mode, *token, None);
+            }
         }
     }
     Ok(json!({"reset": tokens.len() * modes.len()}))
@@ -453,24 +580,40 @@ fn path_param(p: &Value, id: &str) -> Result<std::path::PathBuf, String> {
 /// the theme in force, which catches up only at the start of the next frame.
 fn export(app: &SoundApp, p: &Value) -> Result<Value, String> {
     let path = path_param(p, "ui.theme.export")?;
-    soundcraft_engine::file_access::check_write(&path)?;
     let theme = theme_with(crate::theme::builtin_theme(), &app.ui.custom_look);
     let text = format::to_file(&theme).and_then(|f| format::write(&f)).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    soundcraft_engine::io::write_file(&path.to_string_lossy(), text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(json!({"path": path.display().to_string()}))
+}
+
+/// The theme in the file at `path`.
+fn read_theme(path: &std::path::Path) -> Result<ThemeDef, String> {
+    soundcraft_engine::file_access::check_read(path)?;
+    let file = std::fs::File::open(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    // One byte past the limit, so the parser reports a file that is too large instead of reading all of it.
+    file.take(format::MAX_THEME_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    Ok(format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme)
 }
 
 fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let path = path_param(p, "ui.theme.import")?;
-    soundcraft_engine::file_access::check_read(&path)?;
-    let file = std::fs::File::open(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    // One byte past the limit, so the parser reports a file that is too large instead of reading all of it.
-    file.take(format::MAX_THEME_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let theme = format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme;
+    // An export that stopped partway over an old theme left it cut short, which never parses, and what it held beside
+    // it. A whole theme is read as it is. If putting the old one back is refused (a file that may only be read), the
+    // error is still the one the file itself gave.
+    let theme = match read_theme(&path) {
+        Ok(theme) => theme,
+        Err(unread) => {
+            if soundcraft_engine::io::recover_interrupted_save(&path).is_err() {
+                return Err(unread);
+            }
+            read_theme(&path)?
+        }
+    };
     let look = look_of(&theme);
     let taken = look.dark.len() + look.light.len();
     app.ui.custom_look = look;
+    app.ui.look_id = None;
     Ok(json!({"path": path.display().to_string(), "colors": taken}))
 }
 
@@ -506,6 +649,18 @@ mod tests {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
     }
 
+    /// An export writes every colour, so a file from before Dim text changed in Dark holds the old one.
+    #[test]
+    fn a_look_exported_before_dim_text_changed_brings_only_the_users_colours() {
+        let mut file = CustomLook::default();
+        file.set(Mode::Dark, ColorToken::AccentIndicator, parse_color("#c04000"));
+        file.set(Mode::Dark, ColorToken::TextMuted, parse_color("#969698"));
+        file.set(Mode::Light, ColorToken::TextMuted, parse_color("#969698"));
+        let look = look_of(&theme_with(crate::theme::builtin_theme(), &file));
+        assert_eq!(look.dark.keys().collect::<Vec<_>>(), [ColorToken::AccentIndicator.path()], "{:?}", look.dark);
+        assert_eq!(look.light.keys().collect::<Vec<_>>(), ["text.muted"], "the same grey in Light was picked");
+    }
+
     #[test]
     fn a_custom_colour_reaches_soundcraft_and_craft_ui_in_the_same_frame_and_resets() {
         let _palette = lock_test_palette();
@@ -533,6 +688,141 @@ mod tests {
         assert_eq!(egui, ours, "egui's own widgets must take it too");
         app.run("ui.theme.reset", json!({})).unwrap();
         assert_eq!(frame(&mut app), builtin, "reset must bring back SoundCraft's colours everywhere");
+    }
+
+    #[test]
+    fn your_own_colors_come_back_after_a_ready_made_look_and_a_restart() {
+        let mut first = app();
+        first.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let ours = first.ui.custom_look.clone();
+        let other = first.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        assert_eq!(other["id"], "soundcraft");
+        assert_ne!(first.ui.custom_look, ours);
+        let mut later = app();
+        later.ui = serde_json::from_str(&serde_json::to_string(&first.ui).unwrap()).unwrap();
+        assert_eq!(later.run("ui.theme.look", json!({"id": "custom"})).unwrap()["id"], "custom");
+        assert_eq!(later.ui.custom_look, ours);
+        // A window layout saved before does not bring older colours of your own with it.
+        let layout = serde_json::to_value(crate::UiState::default()).unwrap();
+        crate::panels::windows::recall_configuration(&mut first, &layout).unwrap();
+        first.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(first.ui.custom_look, ours);
+    }
+
+    #[test]
+    fn colors_you_reset_are_not_offered_again() {
+        for back in [false, true] {
+            let mut app = app();
+            app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+            if back {
+                app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+            }
+            app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+            app.run("ui.theme.reset", json!({})).unwrap();
+            assert!(look_choices(&app).iter().all(|(id, ..)| *id != CUSTOM), "back from another look: {back}");
+        }
+        // Reset while another look is in force.
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        app.run("ui.theme.reset", json!({})).unwrap();
+        assert!(app.run("ui.theme.look", json!({"id": "custom"})).is_err());
+        // Kept colours that a later built-in look has too are that look.
+        app.ui.kept_look = Some(CustomLook::default());
+        assert!(app.run("ui.theme.look", json!({"id": "custom"})).is_err());
+    }
+
+    #[test]
+    fn what_a_reset_leaves_of_a_look_does_not_replace_your_own_colors() {
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "light"})).unwrap();
+        let ours = app.ui.custom_look.clone();
+        let both = PRESETS.iter().find(|p| !p.look.dark.is_empty() && !p.look.light.is_empty()).unwrap();
+        for scope in [json!({"mode": "dark"}), json!({"mode": "dark", "section": "edit"})] {
+            app.run("ui.theme.look", json!({"id": both.id})).unwrap();
+            app.run("ui.theme.reset", scope).unwrap();
+            assert_eq!(app.ui.custom_look.light, both.look.light);
+            // Neither a colour set to what it is nor a window layout makes it the user's own.
+            app.run("ui.theme.color", json!({"token": "surface.lane", "color": null, "mode": "dark"})).unwrap();
+            let layout = serde_json::to_value(crate::UiState::default()).unwrap();
+            crate::panels::windows::recall_configuration(&mut app, &layout).unwrap();
+            assert_eq!(chosen_look(&app), None, "`custom` is the kept colours here, not those in force");
+            app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+            app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+            assert_eq!(app.ui.custom_look, ours);
+        }
+    }
+
+    #[test]
+    fn a_look_with_one_color_reset_does_not_replace_your_own_colors() {
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let ours = app.ui.custom_look.clone();
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        app.run("ui.theme.color", json!({"token": "surface.panel", "color": null, "mode": "dark"})).unwrap();
+        assert_eq!(chosen_look(&app), None);
+        app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(app.ui.custom_look, ours);
+    }
+
+    #[test]
+    fn colors_set_with_the_ui_state_are_your_own() {
+        let mut app = app();
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        let nord = app.ui.custom_look.clone();
+        // The same colours again change nothing.
+        app.run("ui.set", json!({"custom_look": nord})).unwrap();
+        assert_eq!(app.ui.look_id.as_deref(), Some("craft.nord"));
+        let mut ours = nord;
+        ours.set(Mode::Dark, ColorToken::SurfacePanel, Some(Color32::from_rgb(1, 2, 3)));
+        app.run("ui.set", json!({"custom_look": ours})).unwrap();
+        app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(app.ui.custom_look, ours);
+        // A whole saved state keeps the look it names.
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        let saved = serde_json::to_value(&app.ui).unwrap();
+        app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        app.run("ui.set", saved).unwrap();
+        assert_eq!(app.ui.look_id.as_deref(), Some("craft.nord"));
+    }
+
+    #[test]
+    fn a_look_that_an_update_changed_does_not_replace_your_own_colors() {
+        let mut app = app();
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let ours = app.ui.custom_look.clone();
+        app.run("ui.theme.look", json!({"id": "craft.nord"})).unwrap();
+        // As an earlier version saved it, with another colour.
+        app.ui.custom_look.set(Mode::Dark, ColorToken::SurfacePanel, Some(Color32::from_rgb(1, 2, 3)));
+        app.ui = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+        app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(app.ui.custom_look, ours);
+    }
+
+    #[test]
+    fn each_look_in_the_list_is_recognised_once_chosen() {
+        let mut app = app();
+        for preset in PRESETS.iter() {
+            let reply = app.run("ui.theme.look", json!({"id": preset.id})).unwrap();
+            assert_eq!(reply["id"], preset.id, "{} has the colours of another look", preset.name);
+        }
+    }
+
+    #[test]
+    fn an_unknown_look_is_refused_and_changes_nothing() {
+        let mut app = app();
+        // Nothing of your own to go back to yet.
+        assert!(app.run("ui.theme.look", json!({"id": "custom"})).is_err());
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let ours = app.ui.custom_look.clone();
+        for id in [json!("nowhere"), json!(7)] {
+            assert!(app.run("ui.theme.look", json!({"id": id})).is_err(), "{id}");
+        }
+        assert_eq!(app.ui.custom_look, ours);
+        assert!(app.ui.kept_look.is_none());
     }
 
     #[test]
@@ -589,6 +879,15 @@ mod tests {
     }
 
     #[test]
+    fn an_accent_saved_under_its_old_name_is_kept() {
+        let accent = Color32::from_rgb(0xc0, 0x40, 0x00);
+        let look: CustomLook = serde_json::from_value(json!({"dark": {"accent.solid": "#c04000"}})).unwrap();
+        assert_eq!(look.color(Mode::Dark, ColorToken::AccentIndicator), Some(accent));
+        let saved_again = serde_json::from_value(serde_json::to_value(&look).unwrap()).unwrap();
+        assert_eq!(look, saved_again);
+    }
+
+    #[test]
     fn an_exported_look_imports_back_and_stays_inside_an_agents_folders() {
         let dir = std::env::temp_dir().join(format!("soundcraft-look-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -599,6 +898,12 @@ mod tests {
         app.run("ui.theme.color", json!({"token": "overlay.grid", "color": "#10203080", "mode": "light"})).unwrap();
         let ours = app.ui.custom_look.clone();
         app.run("ui.theme.export", json!({"path": path})).unwrap();
+        // Written as other exports are, never into the old file: one with a second name is refused.
+        let (twice, other_name) = (dir.join("twice.json"), dir.join("kept.json"));
+        std::fs::write(&twice, "the old look").unwrap();
+        std::fs::hard_link(&twice, &other_name).unwrap();
+        assert!(app.run("ui.theme.export", json!({"path": twice})).is_err());
+        assert_eq!(std::fs::read_to_string(&other_name).unwrap(), "the old look");
         app.run("ui.theme.reset", json!({})).unwrap();
         let imported = app.run("ui.theme.import", json!({"path": path})).unwrap();
         assert_eq!(app.ui.custom_look, ours, "the file brings back exactly the custom colours");

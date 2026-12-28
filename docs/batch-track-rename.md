@@ -1,11 +1,14 @@
 # Batch track and clip naming
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-28
 
 Select tracks, then choose **Batch Rename Tracks** from the Track menu or the track context menu
-in Edit, Mix or Track List. The shortcut is **Option+Shift+R** on macOS and **Alt+Shift+R** elsewhere.
+in Edit, Mix or Track List. In the Track List, focus a track and press **Shift+F10** to open its menu.
+On Mac keyboards that use F10 for volume, hold **Fn** or **Globe** as well.
+The direct shortcut is **Option+Shift+R** on macOS and **Alt+Shift+R** elsewhere.
 A context action on a selected track retains the selected group; on an unselected track it selects
-that track alone. Numbering follows session track order, including explicit command targets.
+that track alone. While Find or Spill narrows the Mix window, its context action leaves out selected
+tracks whose strips aren't shown. Numbering follows session track order, including explicit command targets.
 
 Enable the stages you need. They run in this order:
 
@@ -21,7 +24,10 @@ click Apply. All final names must be nonempty and unique,
 with at most 64 Unicode scalar values. Existing case-sensitive uniqueness rules are retained.
 Names are rejected rather than truncated. Final-set validation permits swaps and cycles between
 selected tracks, but a collision with an unselected track rejects the entire batch. Apply creates
-one Undo step and changes only track names; IDs, routing, folders, groups, playlists and media stay intact.
+one Undo step. It changes the selected track names and, for each renamed routing folder, the label
+on its summing bus. Bus labels follow the same rules as single-track rename. If two routing folders
+swap names, their buses swap names too. Track and bus IDs, routing, folder membership, groups,
+playlists, media and other I/O labels stay intact.
 Cancel, invalid requests, previews and no-op applications do not change the document or Undo history.
 If the session changes while the dialog is open, reopen it to review current targets. Successful
 New/Open/Close/Revert dismisses this dialog; failed operations and saves retain it.
@@ -35,8 +41,11 @@ Programmatic callers use `track.batch_rename_preview` and `track.batch_rename` w
 Omit `tracks` to use the selected tracks, or pass a single `track` ID/name. Do not pass both.
 Repeated references to the same track are rejected, including name/ID aliases.
 Resolve names before applying; IDs avoid ambiguity in the existing case-insensitive lookup fallback.
-Pass the preview's revision back as `expected_revision` to reject stale application. Preview returns
-`valid`, `changed`, `revision` and rows containing `track`, `old`, `name` and `error`; it does not journal.
+Pass the preview's revision back as `expected_revision` to reject stale application. The revision
+counts changes within one running SoundCraft engine and does not identify it: discard a preview, and
+preview again, after a restart, a reconnection that may reach another window or process, or a switch to
+another one. Preview returns `valid`, `changed`, `revision` and rows containing `track`, `old`, `name`
+and `error`; it does not journal.
 Apply validates again and returns the same result shape. Counts are strict integers; numbering uses
 checked unsigned 64-bit arithmetic and 1–20 digit padding. At most 4096 targets, 256 UTF-8 bytes per
 Find/replacement/prefix/suffix, and 1024 bytes per existing/intermediate name are accepted. Trimming
@@ -69,6 +78,8 @@ Programmatic callers use `clip.batch_rename_preview` and `clip.batch_rename` wit
 
 | Date | Change |
 |---|---|
+| 2026-12-25 | Said that a preview revision holds only for the engine that issued it. |
+| 2026-12-24 | Documented the Track List keyboard menu and routing-folder bus names. |
 | 2026-12-23 | Added batch clip naming with the same stages and window. |
 | 2026-12-11 | Ported the command and modal to the current command registry, dialog lifecycle and keyboard handling. |
 | 2026-10-24 | Retained duplicate-target rejection with the current shared target resolver. |

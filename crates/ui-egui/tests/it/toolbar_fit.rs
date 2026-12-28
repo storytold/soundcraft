@@ -5,8 +5,8 @@ use egui::{Rect, Shape, pos2, vec2};
 use egui_kittest::Harness;
 use soundcraft_ui_egui::{Services, SoundApp, theme::Tokens, toolbar};
 
-/// What the toolbar painted: its panel, the group backgrounds, anything wide and thin (a scroll bar) and everything
-/// else it holds (the groups and what is not in one, such as the output meter).
+/// What the toolbar painted: its panel, the divider that ends each group, anything wide and thin (a scroll bar) and
+/// everything else it holds.
 struct Painted {
     #[cfg_attr(not(target_os = "macos"), expect(dead_code, reason = "read by the macOS-only fit test"))]
     panel: Rect,
@@ -58,15 +58,12 @@ fn paint(width: f32) -> Painted {
             painted.right = painted.right.max(r.max.x);
         }
         let is_bar = r.height() < 16.0 && r.width() > panel.width() / 2.0;
-        if !full_width && !is_bar {
-            painted.content.push(r);
-        }
-        if let Shape::Rect(rs) = &s.shape {
-            if rs.fill == t.toolbar_group || rs.fill == t.counter_bg {
-                painted.groups.push(r);
-            } else if is_bar {
-                painted.bars.push(r);
-            }
+        match &s.shape {
+            // The dividers reach the toolbar's bottom, where a scroll bar may cross them.
+            Shape::LineSegment { points: [a, b], .. } if a.x == b.x && r.height() > toolbar::HEIGHT / 2.0 => painted.groups.push(r),
+            Shape::Rect(_) if is_bar => painted.bars.push(r),
+            _ if !full_width && !is_bar => painted.content.push(r),
+            _ => {}
         }
     }
     painted
@@ -93,4 +90,18 @@ fn a_scroll_bar_in_a_narrow_window_does_not_cover_the_controls() {
             assert!(!c.shrink(0.5).intersects(*bar), "scroll bar {bar:?} covers the content {c:?}");
         }
     }
+}
+
+/// Input Quantize comes into the toolbar as soon as there is room for it, and never makes it scroll.
+#[test]
+fn input_quantize_shows_from_the_first_width_that_has_room_for_it() {
+    let without = paint(1200.0).groups.len();
+    let (mut narrow, mut wide) = (1200.0_f32, 2000.0_f32);
+    assert_eq!(paint(wide).groups.len(), without + 1, "a wide window shows it");
+    while wide - narrow > 1.0 {
+        let middle = ((narrow + wide) / 2.0).floor();
+        if paint(middle).groups.len() > without { wide = middle } else { narrow = middle }
+    }
+    let p = paint(wide);
+    assert!(p.bars.is_empty(), "scroll bar at {wide} pt, where it first shows: {:?}", p.bars);
 }

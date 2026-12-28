@@ -49,7 +49,7 @@ fn store(e: &mut Engine, id: ClipId, sequence: Sequence) -> bool {
         return false;
     };
     let mut sorted = old.clone();
-    sorted.sort();
+    super::midi::sort_tracked(&mut sorted);
     if *old == sequence || sorted == sequence {
         return false;
     }
@@ -206,7 +206,7 @@ pub(super) fn delete(e: &mut Engine, p: &Value, keep_sysex: bool) -> Result<Valu
             x.tick < start
         }
     });
-    seq.sort();
+    super::midi::sort_tracked(&mut seq);
     store(e, id, seq);
     Ok(json!({"deleted": deleted, "cut": cut}))
 }
@@ -252,7 +252,7 @@ fn range_insert(e: &mut Engine, p: &Value) -> Result<Value> {
     for x in seq.sysex.iter_mut().filter(|x| x.tick >= at) {
         x.tick = later(x.tick);
     }
-    seq.sort();
+    super::midi::sort_tracked(&mut seq);
     store(e, id, seq);
     Ok(json!({"cut": cut, "past_end": past_end}))
 }

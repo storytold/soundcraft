@@ -36,7 +36,7 @@ fn store(e: &mut Engine, id: ClipId, sequence: Sequence) -> bool {
         return false;
     };
     let mut sorted = old.clone();
-    sorted.sort();
+    super::midi::sort_tracked(&mut sorted);
     if *old == sequence || sorted == sequence {
         return false;
     }
