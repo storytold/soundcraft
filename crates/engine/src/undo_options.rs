@@ -5,8 +5,9 @@ use soundcraft_model::{EditState, Session, TrackId};
 use soundcraft_time::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and which groups the Groups list shows.
-const FLAGS: [&str; 12] = [
+/// The flags of the `options.*` toggles in `cmd/setup_more.rs` and of Wait for Note
+/// (`cmd/options.rs`), and which groups the Groups list shows.
+const FLAGS: [&str; 13] = [
     "groups_display_edit",
     "groups_display_mix",
     "options.destructive_punch",
@@ -19,6 +20,7 @@ const FLAGS: [&str; 12] = [
     "options.calibration_mode",
     "options.midi_live_mode",
     "options.low_latency_monitoring",
+    crate::cmd::WAIT_FOR_NOTE,
 ];
 
 /// `to` when the step changed the setting (`from` → `to`) and it is still as the step left it,
