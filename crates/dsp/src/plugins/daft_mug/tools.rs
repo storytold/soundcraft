@@ -6,8 +6,9 @@ use super::params::BANDS;
 /// How a sample is cut.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Slicing {
-    /// Where hits begin. Sensitivity 0 finds only the strongest, 1 the soft ones too.
-    Hits { sensitivity: f32, min_ms: f32 },
+    /// Where hits begin. Sensitivity 0 finds only the strongest, 1 the soft ones too. With `snap` a slice begins where the
+    /// sound crosses zero, which makes no click.
+    Hits { sensitivity: f32, min_ms: f32, snap: bool },
     /// Parts as long as each other.
     Even(usize),
 }
@@ -54,12 +55,12 @@ pub fn slices(l: &[f32], r: &[f32], rate: f64, how: Slicing, most: usize) -> Vec
     if frames < 2 || rate <= 0.0 {
         return vec![0];
     }
-    let (sensitivity, min_ms) = match how {
+    let (sensitivity, min_ms, snap) = match how {
         Slicing::Even(parts) => {
             let parts = parts.clamp(1, most);
             return (0..parts).map(|i| frames * i / parts).collect();
         }
-        Slicing::Hits { sensitivity, min_ms } => (sensitivity.clamp(0.0, 1.0), f64::from(min_ms.max(1.0))),
+        Slicing::Hits { sensitivity, min_ms, snap } => (sensitivity.clamp(0.0, 1.0), f64::from(min_ms.max(1.0)), snap),
     };
     let mono = |i: usize| 0.5 * (l[i] + r[i]);
     // The level of what is sharp in the sound, every 5 ms.
@@ -110,7 +111,10 @@ pub fn slices(l: &[f32], r: &[f32], rate: f64, how: Slicing, most: usize) -> Vec
     let radius = ((0.002 * rate) as usize).max(8);
     let points: Vec<usize> = kept
         .into_iter()
-        .map(|k| if k == 0 { 0 } else { near_zero(&mono, frames, (k * hop).saturating_sub((0.002 * rate) as usize), radius) })
+        .map(|k| {
+            let at = (k * hop).saturating_sub((0.002 * rate) as usize);
+            if k == 0 || !snap { at } else { near_zero(&mono, frames, at, radius) }
+        })
         .collect();
     if points.is_empty() {
         return vec![0];

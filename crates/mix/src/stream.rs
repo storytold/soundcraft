@@ -239,6 +239,15 @@ fn installed_memory() -> Option<u64> {
     (total > 0).then_some(total)
 }
 
+/// The memory the app itself uses now, in bytes. It asks the system, so not every frame.
+pub fn process_memory() -> Option<u64> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = sysinfo::get_current_pid().ok()?;
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, ProcessRefreshKind::nothing().with_memory());
+    system.process(pid).map(sysinfo::Process::memory)
+}
+
 /// An eighth of `memory`, as the nearest size *Setup › Playback Engine* offers: systems report a
 /// bit less than what is built in. That leaves the rest to plugins, instruments and other apps.
 fn default_for(memory: u64) -> u64 {

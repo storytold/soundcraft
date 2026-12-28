@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Slice to Pads",
             [],
             None,
-            "{track?, pad: 1-16, to?: first pad, 1 by default, mode?: hits|even, sensitivity?: 0-1, min_ms?: 60, parts?: 8, points?: [starts, 0-1 of the sample]}: each slice of the pad's sample goes to a pad as a start and an end; the sample stays as it is → {pads}",
+            "{track?, pad: 1-16, to?: first pad, 1 by default, mode?: hits|even, sensitivity?: 0-1, min_ms?: 60, snap?: true (begin where the sound crosses zero), parts?: 8, points?: [starts, 0-1 of the sample]}: each slice of the pad's sample goes to a pad as a start and an end; the sample stays as it is → {pads}",
             has_selection,
             slice
         ),
@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Pads",
             [],
             None,
-            "{track?, pad?: 1-16 (all that play something without it), folder}: writes what each pad plays, with its settings and effects, as a 24-bit WAV → {files}",
+            "{track?, pad?: 1-16 (all that play something without it), folder, or path: a file for one pad, normalize?: false (its loudest sample at full scale)}: writes what each pad plays, with its settings and effects, as a 24-bit WAV → {files}",
             has_selection,
             export
         ),
@@ -395,6 +395,7 @@ fn slice_points(p: &Value, audio: &SourceAudio, most: usize) -> Result<Vec<f64>>
             "hits" => Slicing::Hits {
                 sensitivity: number(SLICE, p, "sensitivity")?.unwrap_or(0.5) as f32,
                 min_ms: number(SLICE, p, "min_ms")?.unwrap_or(60.0) as f32,
+                snap: p.get("snap").is_none_or(Value::is_null) || super::flag_param(p, SLICE, "snap")?,
             },
             "even" => Slicing::Even(number(SLICE, p, "parts")?.unwrap_or(8.0).clamp(1.0, PADS as f64) as usize),
             _ => return Err(bad(SLICE, "`mode` must be hits or even")),
@@ -601,22 +602,38 @@ fn free_path(folder: &Path, stem: &str, ext: &str) -> std::path::PathBuf {
 
 fn export(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = track(e, EXPORT, p)?;
-    let folder = str_param(p, "folder").filter(|f| !f.trim().is_empty()).ok_or_else(|| bad(EXPORT, "`folder` required"))?.to_string();
+    let given = |key: &str| str_param(p, key).filter(|f| !f.trim().is_empty()).map(str::to_string);
+    let normalize = super::flag_param(p, EXPORT, "normalize")?;
     let pads = Pads::read(held(e, EXPORT, t)?);
-    let which: Vec<usize> = match pad_number(EXPORT, p, "pad")? {
+    let pad = pad_number(EXPORT, p, "pad")?;
+    let which: Vec<usize> = match pad {
         Some(pad) => vec![pad],
         None => (0..PADS).filter(|i| pads.0[*i].source.is_some()).collect(),
     };
     if which.is_empty() {
         return Err(bad(EXPORT, "no pad has a sample"));
     }
+    let (folder, file) = match (given("path"), given("folder")) {
+        (Some(path), _) if pad.is_some() => {
+            let path = Path::new(&path).with_extension("wav");
+            (path.parent().unwrap_or(Path::new("")).to_string_lossy().into_owned(), Some(path))
+        }
+        (_, Some(folder)) => (folder, None),
+        _ => return Err(bad(EXPORT, "`folder` required")),
+    };
     crate::file_access::check_write(Path::new(&folder)).map_err(EngineError::Io)?;
     crate::io::make_dir(&folder)?;
     let mut files = Vec::new();
     for pad in which {
-        let audio = render(e, t, pad)?;
+        let mut audio = render(e, t, pad)?;
+        if normalize {
+            let loudest = audio.channels.iter().flatten().fold(0f32, |m, x| m.max(x.abs()));
+            if loudest > 1.0e-6 {
+                audio.channels.iter_mut().flatten().for_each(|x| *x /= loudest);
+            }
+        }
         let stem = format!("{:02} {}", pad + 1, file_name(&pads.0[pad].name));
-        let path = free_path(Path::new(&folder), &stem, "wav");
+        let path = file.clone().unwrap_or_else(|| free_path(Path::new(&folder), &stem, "wav"));
         write_wav(&path, &audio, craft_audio::BitDepth::Int24)?;
         files.push(path.to_string_lossy().into_owned());
     }

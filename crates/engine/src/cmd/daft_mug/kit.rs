@@ -27,7 +27,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Save Pad Preset",
             [],
             None,
-            "{track?, pad: 1-16, path: .dmpad file, replace?: false}: writes the pad's settings, without its sample and its MIDI note",
+            "{track?, pad: 1-16, path: .dmpad file, category?: text, sample?: false, replace?: false}: writes the pad's settings without its MIDI note; with `sample` its sample too, in a folder beside the file",
             has_selection,
             save_pad
         ),
@@ -36,7 +36,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Load Pad Preset",
             [],
             None,
-            "{track?, pad: 1-16, path: .dmpad file}: gives the pad the settings in the file",
+            "{track?, pad: 1-16, path: .dmpad file}: gives the pad the settings in the file, and its sample if it has one → {track, pad, missing: [samples not found]}",
             has_selection,
             open_pad
         ),
@@ -44,7 +44,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Save Kit",
             [],
             None,
-            "{track?, path: .dmkit file, replace?: false}: writes the 16 pads and the settings for all of them, with their samples in a folder beside the file",
+            "{track?, path: .dmkit file, category?: text, replace?: false}: writes the 16 pads and the settings for all of them, with their samples in a folder beside the file",
             has_selection,
             save_kit
         ),
@@ -76,6 +76,13 @@ fn stem(path: &str) -> String {
     Path::new(path).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Daft Mug").to_string()
 }
 
+/// How a file begins: its outer element, with the preset's name and the category it is listed under.
+fn head(tag: &str, path: &str, p: &Value) -> String {
+    let category = escape(str_param(p, "category").unwrap_or("").trim());
+    let name = escape(&stem(path));
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<{tag} schema=\"{VERSION}\" name=\"{name}\" category=\"{category}\">\n")
+}
+
 /// Where to write, checked.
 fn target(e: &Engine, id: &str, p: &Value) -> Result<String> {
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?;
@@ -88,11 +95,20 @@ fn save_pad(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, pad) = (track(e, PAD_SAVE, p)?, pad_required(PAD_SAVE, p)?);
     let ins = held(e, PAD_SAVE, t)?.clone();
     let path = target(e, PAD_SAVE, p)?;
-    let mut out =
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<{PAD_TAG} schema=\"{VERSION}\" name=\"{}\" category=\"\">\n", escape(&stem(&path)));
+    let held = Pads::read(&ins).0[pad].clone();
+    let sample = held.original.or(held.source).filter(|_| p.get("sample").and_then(Value::as_bool).unwrap_or(false));
+    let sources: Vec<SourceId> = [sample, held.response].into_iter().flatten().collect();
+    let files = write_samples(e, &path, &sources)?;
+    let mut out = head(PAD_TAG, &path, p);
     let prefix = format!("pad{:02}_", pad + 1);
     for param in pad_params(pad).iter().filter(|p| !p.id.ends_with("_note")) {
         write_param(&mut out, &ins, param, &prefix);
+    }
+    if let Some(f) = held.response.and_then(|s| files.get(&s)) {
+        let _ = writeln!(out, "    <IR file=\"{}\"/>", escape(f));
+    }
+    if let Some(f) = sample.and_then(|s| files.get(&s)) {
+        let _ = writeln!(out, "    <SAMPLE file=\"{}\" name=\"{}\" renamed=\"{}\"/>", escape(f), escape(&held.name), u8::from(held.renamed));
     }
     let _ = writeln!(out, "</{PAD_TAG}>");
     crate::io::write_file(&path, out.as_bytes())?;
@@ -146,6 +162,9 @@ fn read(id: &str, path: &str, root: &str) -> Result<(Read, Vec<(usize, Read)>)> 
             Tag::Open { name, attributes, .. } if name == "IR" && !inside => {
                 whole.attributes.extend(attributes.into_iter().filter(|(k, _)| k == "file").map(|(_, v)| ("ir".to_string(), v)));
             }
+            Tag::Open { name, attributes, .. } if name == "SAMPLE" && !inside => {
+                whole.attributes.extend(attributes.into_iter().map(|(k, v)| (format!("sample_{k}"), v)));
+            }
             Tag::Close => inside = false,
             Tag::Open { .. } => {}
         }
@@ -185,14 +204,27 @@ fn open_pad(e: &mut Engine, p: &Value) -> Result<Value> {
     held(e, PAD_OPEN, t)?;
     let (whole, _) = read(PAD_OPEN, &path, PAD_TAG)?;
     let room = find(&path, whole.attribute("ir")).map(|f| read_source(e, &f.to_string_lossy())).transpose()?;
+    let named = whole.attribute("sample_file");
+    let sample = find(&path, named).map(|f| read_source(e, &f.to_string_lossy())).transpose()?;
+    let missing: Vec<&str> = (sample.is_none() && !named.is_empty()).then_some(named).into_iter().collect();
+    let bpm = match &sample {
+        Some((source, _)) => super::tempo_of(&super::audio_of(e, PAD_OPEN, *source)?),
+        None => 0.0,
+    };
     let ins = held_mut(e, PAD_OPEN, t)?;
     apply(ins, pad, &whole.values, false);
+    let mut pads = Pads::read(ins);
     if let Some((source, _)) = room {
-        let mut pads = Pads::read(ins);
         pads.0[pad].response = Some(source);
-        pads.write(ins);
     }
-    Ok(json!({"track": t, "pad": pad + 1}))
+    if let Some((source, file)) = sample {
+        let renamed = matches!(whole.attribute("sample_renamed"), "1" | "true");
+        let name = if renamed { whole.attribute("sample_name").to_string() } else { soundcraft_dsp::plugins::daft_mug::tools::pad_name(&file) };
+        let was = pads.0[pad].clone();
+        pads.0[pad] = Pad { source: Some(source), original: None, name, renamed, bpm, target_bpm: 0.0, ..was };
+    }
+    pads.write(ins);
+    Ok(json!({"track": t, "pad": pad + 1, "missing": missing}))
 }
 
 /// Writes the sources of a kit in the folder beside it, and gives the name of each from the kit.
@@ -228,8 +260,7 @@ fn save_kit(e: &mut Engine, p: &Value) -> Result<Value> {
     sources.dedup();
     let files = write_samples(e, &path, &sources)?;
     let file = |s: Option<SourceId>| s.and_then(|s| files.get(&s)).map(|f| escape(f)).unwrap_or_default();
-    let mut out =
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n<{KIT_TAG} schema=\"{VERSION}\" name=\"{}\" category=\"\">\n", escape(&stem(&path)));
+    let mut out = head(KIT_TAG, &path, p);
     for param in shared() {
         write_param(&mut out, &ins, param, "global_");
     }

@@ -282,14 +282,14 @@ fn slices_begin_where_the_hits_do() {
             (noise as f32 / u32::MAX as f32 * 2.0 - 1.0) * (-((i % 12_000) as f32) / 1500.0).exp()
         })
         .collect();
-    let found = slices(&x, &x, 48_000.0, Slicing::Hits { sensitivity: 0.5, min_ms: 60.0 }, 16);
+    let found = slices(&x, &x, 48_000.0, Slicing::Hits { sensitivity: 0.5, min_ms: 60.0, snap: true }, 16);
     assert_eq!(found[0], 0, "the first is there though nothing comes before it");
     for want in [12_000usize, 24_000, 36_000] {
         assert!(found.iter().any(|f| f.abs_diff(want) < 300), "{found:?}");
     }
     assert_eq!(found.len(), 4, "{found:?}");
     let late: Vec<f32> = std::iter::repeat_n(0.0, 6_000).chain(x.iter().copied()).collect();
-    assert!(slices(&late, &late, 48_000.0, Slicing::Hits { sensitivity: 0.5, min_ms: 60.0 }, 16)[0] > 5_000, "silence is no slice");
+    assert!(slices(&late, &late, 48_000.0, Slicing::Hits { sensitivity: 0.5, min_ms: 60.0, snap: true }, 16)[0] > 5_000, "silence is no slice");
     assert_eq!(slices(&x, &x, 48_000.0, Slicing::Even(4), 16), [0, 12_000, 24_000, 36_000]);
     assert_eq!(slices(&x, &x, 48_000.0, Slicing::Even(40), 2).len(), 2);
     assert_eq!(slices(&[], &[], 48_000.0, Slicing::Even(4), 16), [0]);
