@@ -51,7 +51,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.rule();
             ui.horizontal(|ui| {
                 let discard = ui.action(crate::localization::text("Discard"));
-                if answers(ui, &discard) {
+                if answers(ui, &discard, holds) {
                     recover = Some(false);
                 }
                 let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
@@ -63,7 +63,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
                     recover_resp.request_focus();
                 }
-                if answers(ui, &recover_resp) {
+                if answers(ui, &recover_resp, holds) {
                     recover = Some(true);
                 }
             });
@@ -131,10 +131,11 @@ fn set_aside(ctx: &egui::Context, aside_id: egui::Id, layer: egui::LayerId) {
 }
 
 /// Whether `button` was pressed by the pointer, assistive technology or a fresh key: an Enter still held from the last
-/// question doesn't answer this one.
-fn answers(ui: &egui::Ui, button: &egui::Response) -> bool {
+/// question doesn't answer this one. Craft may have routed Space to this button before a file drop
+/// returned the keyboard to the session. Only accept a key while the question still owns it.
+fn answers(ui: &egui::Ui, button: &egui::Response, holds: bool) -> bool {
     let assistive = ui.input(|i| i.has_accesskit_action_request(button.id, egui::accesskit::Action::Click));
-    button.clicked() && (button.clicked_by(egui::PointerButton::Primary) || assistive || !crate::dialogs::only_key_repeats(ui))
+    button.clicked() && (button.clicked_by(egui::PointerButton::Primary) || assistive || holds && !crate::dialogs::only_key_repeats(ui))
 }
 
 fn ago(secs: u64) -> String {
