@@ -91,7 +91,8 @@ pub(super) fn window_id() -> egui::Id {
 }
 
 /// Notes what whoever acts now may read. What was read for another is dropped, which puts the list
-/// out of its order for a moment, unless the newcomer may read all that the other could.
+/// out of its order for a moment, also when the newcomer may read all that the other could: the
+/// files, and the chosen file's waveform, are read again for them, those on screen first.
 fn adopt(w: &mut WorkspacePanel) {
     let roots = file_access::current();
     let local = |r: &Roots| r.as_ref().is_some_and(|r| r.is_local());
@@ -106,15 +107,12 @@ fn adopt(w: &mut WorkspacePanel) {
     if wider && could_read(Path::new(&dir)) {
         w.details.hand_over(&w.roots);
         w.thumbs.hand_over(&w.roots);
-        // What was read is held back, and shows again as each file is found unchanged under the new scope.
+        // What was read is dropped, and read again under the new scope.
         w.order = list::Order::default();
-        // (a link may lead out of the folder; and the newcomer's scope may refuse a path the other's allowed)
-        let now = w.roots.clone();
-        let may_read = |path: &Path| now.as_ref().is_none_or(|r| r.check(path, file_access::Access::Read).is_ok());
-        if w.selected.as_deref().is_none_or(|p| could_read(p) && may_read(p)) {
-            return;
-        }
     }
+    // The chosen file's waveform too: the newcomer's scope may refuse its path (a link may lead out
+    // of the folder), and a link may have been pointed at another file with the same size and date.
+    // It is read again with the next frame.
     w.overview.leave();
 }
 
