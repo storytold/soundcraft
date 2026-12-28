@@ -143,7 +143,9 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
                 }
             }
         }
-        if drag.copy {
+        if drag.plan.dest.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        } else if drag.copy {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
         }
     }

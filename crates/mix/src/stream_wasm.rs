@@ -79,6 +79,8 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
 
 pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
 
+pub fn prime_streams(_: &soundcraft_model::Session, _: soundcraft_time::Samples, _: Option<soundcraft_time::Samples>) {}
+
 pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)
 }
@@ -92,6 +94,8 @@ pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usi
 }
 
 pub(crate) fn hint_upcoming(_: &soundcraft_model::Session, _: &soundcraft_model::Clip) {}
+
+pub(crate) fn hint_audio(_: &std::sync::Arc<SourceAudio>, _: i64) {}
 
 pub(crate) fn next_render_round() {}
 
