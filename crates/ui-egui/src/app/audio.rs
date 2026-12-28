@@ -160,7 +160,15 @@ impl SoundApp {
         };
         // True only as it closes: an input that is open for another reason isn't the tuner's to close later.
         let listened = r.tune(None);
-        if (listened || self.tuner_opened_input) && !self.recording_audio() && self.take_tail.is_none() && !wants_audio_input(self.engine.session()) {
+        // An input opened first with the output is not the tuner's either: it stays open as it was
+        // before the tuner listened, or it would open again after the output on the next record or
+        // monitor and monitor a device cycle late (see `Player::with_input`).
+        if (listened || self.tuner_opened_input)
+            && !r.opened_first
+            && !self.recording_audio()
+            && self.take_tail.is_none()
+            && !wants_audio_input(self.engine.session())
+        {
             self.recorder = None;
             (self.tuner_opened_input, self.tuner_only_input) = (false, false);
         }
@@ -391,7 +399,9 @@ impl SoundApp {
         // again after it reopened is said, so there is no reopen loop.
         let Some(r) = self.recorder.as_ref().filter(|r| r.opened_first) else { return false };
         let taking = r.holds_take();
-        quiet(taking, self.take_tail.is_some(), wants_audio_input(self.engine.session()), || {
+        // The tuner listening to it uses it: its loss is said as for any input in use.
+        let wanted = wants_audio_input(self.engine.session()) || self.ui.show_tuner;
+        quiet(taking, self.take_tail.is_some(), wanted, || {
             soundcraft_playback::record::input_listed(&self.ui.audio, self.player.as_ref().and_then(Player::output_device))
         })
     }
@@ -1600,6 +1610,46 @@ mod audio_input_tests {
         assert!(app.recorder.is_none(), "the lost input is closed");
         assert!(!app.recorder_failed, "nobody used it: the next arm has to open an input");
         assert_eq!(app.ui.status, "", "nothing to act on: the next record opens an input");
+    }
+
+    /// The tuner listens to the input that opened first with the output and is closed again: the
+    /// input stays open, as it was before the tuner, so the next record or monitor still uses an
+    /// input that runs ahead of the output in each device cycle. An input the tuner opened itself
+    /// closes with it, as before.
+    #[test]
+    fn closing_the_tuner_keeps_an_input_opened_first_with_the_output() {
+        for first in [true, false] {
+            let mut app = app();
+            let mut r = Recorder::detached("Interface", 48_000, 2);
+            r.opened_first = first;
+            app.adopt_input(Some(r));
+            // Opened: the tuner takes the input that is open, and opens none of its own.
+            app.ui.show_tuner = true;
+            app.ensure_input();
+            assert!(!app.tuner_opened_input, "the tuner reuses the open input");
+            assert!(app.recorder.as_ref().unwrap().tune(Some(0)), "the tuner listens to it");
+            // Closed.
+            app.ui.show_tuner = false;
+            app.release_tuner_input();
+            assert_eq!(app.recorder.is_some(), first, "opened first: {first}");
+            if first {
+                assert!(!app.recorder.as_ref().unwrap().tune(None), "the tuner no longer listens");
+                assert!(!app.recorder_failed);
+            }
+        }
+    }
+
+    /// The input that opened first goes away while the tuner listens to it: it was in use, so its
+    /// loss is said, as for an input a track uses, and not closed without a word.
+    #[test]
+    fn an_input_opened_first_that_goes_away_while_the_tuner_listens_is_said() {
+        let mut app = app();
+        app.adopt_input(Some(gone("Interface")));
+        app.ui.show_tuner = true;
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.recorder_failed, "said, as for any input in use");
+        assert_ne!(app.ui.status, "", "the loss is said");
     }
 
     /// A MIDI-only pass records without the audio input: losing the unused input does not stop it.
