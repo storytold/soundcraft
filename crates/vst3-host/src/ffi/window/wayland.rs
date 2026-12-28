@@ -134,9 +134,15 @@ struct Globals {
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     xkb: Option<Xkb>,
-    /// The surface with keyboard focus (one of our windows when the user types in an editor).
+    /// The surfaces of our open windows. The connection is shared with plugins, which draw their
+    /// own surfaces (menus, dialogs) on it: keys typed there are not for a view.
+    windows: Vec<ObjectId>,
+    /// The surface with keyboard focus, when it is one of our windows (the user types in an editor).
     focus: Option<ObjectId>,
     keys: Vec<(ObjectId, Key)>,
+    /// The key codes sent to a view as pressed and not yet released, by window: the compositor
+    /// sends no release for a key let go after the window lost focus.
+    down: Vec<(ObjectId, u32)>,
     /// The delay before a held key repeats, then the time between repeats (`None`: no repeat).
     repeat: Option<(Duration, Duration)>,
     held: Option<Held>,
@@ -154,6 +160,16 @@ impl Globals {
         {
             self.keys.push((held.surface.clone(), k));
         }
+    }
+
+    /// Queues a key-up for every key still down in `surface` (every window when `None`) and
+    /// forgets them: focus is leaving, so their real release will not come.
+    fn release_keys(&mut self, surface: Option<&ObjectId>) {
+        let (gone, kept) = std::mem::take(&mut self.down).into_iter().partition::<Vec<_>, _>(|(s, _)| surface.is_none_or(|id| s == id));
+        self.down = kept;
+        let Some(x) = &self.xkb else { return };
+        // Bounded by the keys sent down, so not held to `MAX_KEYS`.
+        self.keys.extend(gone.into_iter().filter_map(|(s, code)| x.key(code, false).map(|k| (s, k))));
     }
 }
 
@@ -352,6 +368,7 @@ impl Shared {
             d.set_mode(deco::Mode::ServerSide);
             d
         });
+        self.globals.windows.push(surface.id());
         let window = Window { surface, xdg, top, decoration, buffers: Mutex::default(), flags, shown: AtomicBool::new(false) };
         window.top.set_min_size(width, height);
         window.top.set_max_size(width, height);
@@ -360,9 +377,19 @@ impl Shared {
         // The window's configure, and the decoration's: xdg-decoration (v1) makes a buffer
         // attached before the decoration's first configure a protocol error.
         let ready = |w: &Window| w.flags.configured.load(Ordering::Relaxed) && (w.decoration.is_none() || w.flags.decorated.load(Ordering::Relaxed));
+        let mut synced = false;
         while !ready(&window) {
             // The deadline holds even while the compositor keeps answering everything else.
-            let waited = if Instant::now() < until { self.roundtrip(until) } else { Err(Waited::Late) };
+            let left = until.saturating_duration_since(Instant::now());
+            let waited = if left.is_zero() {
+                Err(Waited::Late)
+            } else if !synced {
+                // One round trip, so that what the compositor sent for the window is read; then
+                // wait for the configure itself, without sending a sync for every turn.
+                self.roundtrip(until).map(|()| synced = true)
+            } else {
+                self.dispatch().and_then(|()| if ready(&window) { Ok(()) } else { self.read(left) }).map_err(Waited::Lost)
+            };
             match waited {
                 Ok(()) => {}
                 // Only this window failed: the editors already open go on, and this view may
@@ -382,7 +409,10 @@ impl Shared {
             self.destroy(&window);
             return Err("the Wayland compositor gives the editor window no title bar".into());
         }
-        if let Err(e) = self.paint(&window, width, height) {
+        let painted = self.paint(&window, width, height);
+        // A connection that failed while committing the first buffer: no editor in this window.
+        let failed = painted.and_then(|()| self.dead.clone().map_or(Ok(()), Err));
+        if let Err(e) = failed {
             self.destroy(&window);
             return Err(e);
         }
@@ -390,7 +420,11 @@ impl Shared {
     }
 
     /// Gives the window a buffer of the given size (black, under the plugin's subsurface) and
-    /// fixes its size for the compositor (plugins resize through the frame), then commits.
+    /// fixes its size for the compositor (plugins resize through the frame), then commits. An
+    /// error means nothing was committed and the window keeps its size. Once the commit has gone
+    /// out it is `Ok`, even when sending or handling what followed failed: that failure is
+    /// recorded in `dead` and ends the connection (see [`with_shared`]), and the size the window
+    /// shows stays the size the caller records.
     fn paint(&mut self, w: &Window, width: i32, height: i32) -> Result<(), String> {
         let qh = self.queue.handle();
         let mut buffers = w.buffers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -416,13 +450,18 @@ impl Shared {
         // The old buffer is kept until the resize is settled (`commit`), or reused to go back.
         buffers.spare = buffers.shown.replace((buffer, (width, height)));
         drop(buffers);
-        self.dispatch()
+        if let Err(e) = self.dispatch() {
+            self.dead = Some(e);
+        }
+        Ok(())
     }
 
     fn destroy(&mut self, w: &Window) {
         let id = w.surface.id();
         w.destroy_objects();
+        self.globals.windows.retain(|s| *s != id);
         self.globals.keys.retain(|(s, _)| *s != id);
+        self.globals.down.retain(|(s, _)| *s != id);
         if self.globals.focus.as_ref() == Some(&id) {
             self.globals.focus = None;
         }
@@ -515,7 +554,19 @@ impl Parent for Window {
             return Err("not on the main thread".into());
         }
         let (width, height) = dims(w, h);
-        with_shared(|sh| sh.paint(self, width, height))?
+        let mut committed = false;
+        let result = with_shared(|sh| {
+            let r = sh.paint(self, width, height);
+            committed = r.is_ok();
+            r
+        });
+        match result {
+            Ok(r) => r,
+            // The connection failed after the commit went out: the window shows the new size, so
+            // it took it; the next `is_open` reports the loss.
+            Err(_) if committed => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn commit(&self) {
@@ -690,6 +741,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Globals {
                 if k.version() >= 3 {
                     k.release();
                 }
+                g.release_keys(None);
                 g.focus = None;
                 g.held = None;
             }
@@ -704,8 +756,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Globals {
                 g.xkb = Xkb::new(&fd, size as usize);
                 g.held = None;
             }
-            wl_keyboard::Event::Enter { surface, .. } => g.focus = Some(surface.id()),
-            wl_keyboard::Event::Leave { .. } => {
+            // Only our own windows take keys: plugins' surfaces on this connection get the same
+            // events.
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let id = surface.id();
+                g.focus = g.windows.contains(&id).then_some(id);
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                g.release_keys(Some(&surface.id()));
                 g.focus = None;
                 g.held = None;
             }
@@ -737,9 +795,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Globals {
                 } else if g.held.as_ref().is_some_and(|h| h.code == code) {
                     g.held = None;
                 }
+                let was_down = g.down.iter().any(|(s, c)| s == focus && *c == code);
+                if !down {
+                    g.down.retain(|(s, c)| !(s == focus && *c == code));
+                }
+                // A release of a key sent down is never dropped: the view would keep it held.
                 if let Some(k) = x.key(code, down)
-                    && g.keys.len() < MAX_KEYS
+                    && (g.keys.len() < MAX_KEYS || (!down && was_down))
                 {
+                    if down && !was_down {
+                        g.down.push((focus.clone(), code));
+                    }
                     g.keys.push((focus.clone(), k));
                 }
             }
@@ -848,23 +914,24 @@ impl Xkb {
                 modifiers |= m as i16;
             }
         }
-        // X keysyms of the keys that type no character.
+        // X keysyms of the keys that type no character: Tab is `ISO_Left_Tab` with Shift held, and
+        // the keypad's navigation keys are `KP_*` with NumLock off.
         let code = match sym {
             0xff08 => KEY_BACK,
-            0xff09 => KEY_TAB,
+            0xff09 | 0xfe20 => KEY_TAB,
             0xff0d => KEY_RETURN,
             0xff8d => KEY_ENTER,
             0xff1b => KEY_ESCAPE,
-            0xffff => KEY_DELETE,
-            0xff50 => KEY_HOME,
-            0xff57 => KEY_END,
-            0xff51 => KEY_LEFT,
-            0xff52 => KEY_UP,
-            0xff53 => KEY_RIGHT,
-            0xff54 => KEY_DOWN,
-            0xff55 => KEY_PAGEUP,
-            0xff56 => KEY_PAGEDOWN,
-            0xff63 => KEY_INSERT,
+            0xffff | 0xff9f => KEY_DELETE,
+            0xff50 | 0xff95 => KEY_HOME,
+            0xff57 | 0xff9c => KEY_END,
+            0xff51 | 0xff96 => KEY_LEFT,
+            0xff52 | 0xff97 => KEY_UP,
+            0xff53 | 0xff98 => KEY_RIGHT,
+            0xff54 | 0xff99 => KEY_DOWN,
+            0xff55 | 0xff9a => KEY_PAGEUP,
+            0xff56 | 0xff9b => KEY_PAGEDOWN,
+            0xff63 | 0xff9e => KEY_INSERT,
             0xffe1 | 0xffe2 => KEY_SHIFT,
             0xffe3 | 0xffe4 => KEY_CONTROL,
             0xffe9 | 0xffea => KEY_ALT,

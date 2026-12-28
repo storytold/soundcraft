@@ -212,8 +212,11 @@ impl IPlugFrameTrait for PlugFrame {
             // Remembered only once the view took it (as for user resizes): a size it refused is
             // offered again by the next user resize to it.
             if answer != sb::kResultOk {
-                // The window goes back to the size the view last took.
-                self.resize_window(pw, ph);
+                // The window goes back to the size the view last took; a Wayland window then
+                // settles, which frees the buffer of the size the view refused.
+                if self.resize_window(pw, ph) {
+                    self.commit_window();
+                }
                 return sb::kResultFalse;
             }
             self.sizer.set_last(w, h);
