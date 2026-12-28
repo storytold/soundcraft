@@ -408,9 +408,8 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
         match eff {
             Tool::Grabber => {
                 if let Some(c) = &hit {
-                    let mut ids = if mods.shift { s.edit.selected_clips.iter().map(|x| x.0).collect::<Vec<_>>() } else { Vec::new() };
-                    ids.push(c.id.0);
-                    let _ = app.run("edit.select", json!({"clips": ids}));
+                    // Shift adds the clip to the selection as it is: only the clicked clip follows its edit groups.
+                    let _ = app.run("edit.select", json!({"clips": [c.id.0], "add": mods.shift}));
                     if s.edit.edit_mode == EditMode::Spot {
                         match Spot::clips(s, vec![c.id], None, 0) {
                             Some(spot) => app.dialogs.set(Dialog::Spot(spot)),
@@ -762,7 +761,9 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         let selected: Vec<u64> = s.edit.selected_clips.iter().map(|id| id.0).collect();
         let track: Vec<u64> = s.find_clip(c).map(|(t, _)| t.0).into_iter().collect();
         if !in_selection {
-            let _ = app.run("edit.select", json!({"clips": [c.0]}));
+            // The clicked clip alone: its Edit group's members don't join the selection, so Clear doesn't empty the
+            // clip's span on their tracks.
+            let _ = app.run("edit.select", json!({"clips": [c.0], "exact": true}));
             let _ = app.run("edit.clear", json!({}));
         } else if selected.is_empty() {
             let _ = app.run("edit.clear", json!({}));

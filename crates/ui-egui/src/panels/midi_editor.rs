@@ -2367,6 +2367,44 @@ mod tests {
         }
     }
 
+    /// Trim Clip to Range trims the clip open in the editor alone: an Edit group member's aligned
+    /// clip, which the editor doesn't show, keeps its edges.
+    #[test]
+    fn trim_clip_to_range_leaves_an_edit_group_members_clip_alone() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let tracks: Vec<u64> = (0..2).map(|_| app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap()).collect();
+        let clips: Vec<ClipId> = tracks
+            .iter()
+            .map(|t| ClipId(app.run("midi.new_clip", json!({"track": t, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap()))
+            .collect();
+        app.run("track.group", json!({"tracks": tracks, "edit": true, "mix": false})).unwrap();
+        app.run("edit.select", json!({"tracks": [tracks[0]], "start": 24_000, "end": 72_000})).unwrap();
+        let s = app.engine.session();
+        let (_, c) = s.find_clip(clips[0]).unwrap();
+        let ClipContent::Midi { sequence, .. } = &c.content else { panic!("a MIDI clip") };
+        let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        let len_ticks = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - base;
+        let sequence = sequence.clone();
+        let g = Roll {
+            sequence: &sequence,
+            roll: Rect::NOTHING,
+            keys: Rect::NOTHING,
+            vel: Rect::NOTHING,
+            px_per_tick: 1.0,
+            start_tick: 0.0,
+            span_ticks: len_ticks as f64,
+            len_ticks,
+            scroll: 0.0,
+            grid_ticks: 120,
+            rows: 128,
+        };
+        range::run(&mut app, &g, clips[0], range::RangeAction::TrimClip);
+        let edges = |id| app.engine.session().find_clip(id).map(|(_, c)| (c.start, c.end())).unwrap();
+        let (start, end) = edges(clips[0]);
+        assert!(start > 0 && end < 96_000, "the open clip is trimmed to the range: {start}..{end}");
+        assert_eq!(edges(clips[1]), (0, 96_000), "the member's clip keeps its edges");
+    }
+
     #[test]
     fn a_rewritten_fingering_is_the_newest_and_outlives_the_next_eviction() {
         let mut f = Fingerings::default();
