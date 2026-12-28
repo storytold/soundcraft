@@ -1,6 +1,6 @@
 # Plugin matrix: real plugins, run by hand before a release
 
-> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-23 · **Change:** new
+> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-28 · **Change:** flag silent instruments for a listening check
 
 The tests load the small CLAP and VST3 plugins in this repository. Real plugins break in ways those
 can't: a licence window, a thread of their own, many plugins in one file, settings that don't come
@@ -47,13 +47,24 @@ It builds an optimized `soundcraft-cli` first unless `--cli` names one. A plugin
 | Column | What is done | What to look at |
 |---|---|---|
 | Loads | Inserted on a stereo track (an instrument on an instrument track, with a chord), then bounced | `no: …`, `crashed`, or `stopped at the time limit`, which is often a licence window |
-| Sound | The bounce is checked | `very loud`. `silent` is fine for an instrument without its samples, a gate or a tuner. `unchanged` is fine for an effect that does nothing until it is set, but also what a plugin that fails while it runs looks like |
+| Sound | The bounce is checked | `very loud`. A gate or tuner can be `silent` by design. Check silent instruments as described below. `unchanged` is fine for an effect that does nothing until it is set, but also what a plugin that fails while it runs looks like |
 | Repeats | A second bounce in the same process is the same | `no` is common: free-running modulation, noise |
 | Setting | The first plain setting is moved well off its default, and what comes out before and after is compared | `not heard` is common: a setting of a part that is switched off |
 | Reopens | The session with that change is saved, opened in a new process and bounced | `different by …`: the settings didn't come back as they were saved. `can't tell` when it never sounds the same twice |
 | Delay left | Where the test noise comes out, against the same bounce without the plugin. The bounce makes up for the delay a plugin reports | `… samples late` or `early`: the reported delay is wrong, unless the effect is a delay with no direct sound. Up to 3 samples count as none: a filter moves a sound that much. `keeps changing`: it reported another delay every time it was asked |
 
 A row worth a look is repeated at the end, under "To look at".
+
+### When an instrument loads but stays silent
+
+Two silent bounces can match even when the instrument never played. A `silent` instrument
+therefore appears under “To look at”. It may need samples or a patch.
+
+In a new session in the signed app, play the same notes before and after opening the
+instrument’s own window. Then load a known working patch, wait for the samples to load,
+and repeat with the window closed. Save, reopen and compare playback with a bounce.
+For Audio Units on macOS, report the component ID, app and macOS versions, whether
+the window opened, and which step first produced sound. Keep the full scan table private.
 
 ## Not covered yet
 
