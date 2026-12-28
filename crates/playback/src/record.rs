@@ -163,22 +163,19 @@ where
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
             sh.guarded(|| {
-                let mut queued = false;
+                // The whole callback sets the backlog allowance, not its last part.
+                let callback_frames = data.len() / in_channels;
                 for part in data.chunks(chunk) {
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
                     }
-                    queued |= mon.push_part(s);
+                    mon.push_part(s, callback_frames);
                     if sh.armed.load(Ordering::Acquire) {
                         sh.capture(s, &mut owed);
                     } else {
                         owed = 0;
                     }
-                }
-                // The whole callback sets the backlog allowance, not its last part.
-                if queued {
-                    mon.end_callback(data.len() / in_channels);
                 }
             });
         },
@@ -621,30 +618,26 @@ impl InputRing {
 
     /// Queue one input callback's samples and record its size as the backlog allowance.
     pub fn push(&self, samples: &[f32]) {
-        if self.push_part(samples) {
-            self.end_callback(samples.len() / self.channels.load(Ordering::Relaxed).max(1));
-        }
+        self.push_part(samples, samples.len() / self.channels.load(Ordering::Relaxed).max(1));
     }
 
     /// Queue part of an input callback (a callback larger than the scratch buffer arrives in
-    /// parts); true when the samples were queued. Follow the last part with `end_callback`.
-    pub fn push_part(&self, samples: &[f32]) -> bool {
-        let Ok(mut s) = self.state.try_lock() else { return false };
+    /// parts). `callback_frames` is the frames the whole callback delivers; it is stored as the
+    /// backlog allowance under the same lock that queues the samples, so a trim never sees new
+    /// samples with the previous callback's allowance. A failed `try_lock` queues and stores
+    /// nothing.
+    pub fn push_part(&self, samples: &[f32], callback_frames: usize) {
+        let Ok(mut s) = self.state.try_lock() else { return };
+        self.last_push.store(callback_frames, Ordering::Relaxed);
         s.data.extend(samples.iter().copied().map(finite));
         while s.data.len() > self.cap {
             s.data.pop_front();
         }
-        true
-    }
-
-    /// Record the frames the whole input callback delivered; the backlog allowance is one such
-    /// callback.
-    pub fn end_callback(&self, frames: usize) {
-        self.last_push.store(frames, Ordering::Relaxed);
     }
 
     /// Drop a backlog (oldest first) down to one input callback plus what the output callback
-    /// about to run reads (`session_frames` frames at `session_rate`), plus some slack. Call it
+    /// about to run reads (`session_frames` frames at `session_rate`, the whole blocks it renders,
+    /// rounded up to full blocks), plus some slack. Call it
     /// once per output callback, before its first `pop_into`; it only trims once the backlog
     /// exceeds that allowance by at least the allowance itself or `MONITOR_TRIM_HYSTERESIS`
     /// frames, whichever is more.

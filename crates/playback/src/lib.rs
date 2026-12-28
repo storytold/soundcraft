@@ -346,7 +346,11 @@ impl AudioState {
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
         if monitoring && let Some(ring) = &self.input {
             // Once per device callback, counting all of it as the read: its blocks need that much.
-            ring.trim_backlog((callback_frames as f64 * step).ceil() as usize, self.session.sample_rate.hz());
+            // The frames still in `pending` are played first, and the last block renders in full
+            // (a whole `quantum`), so the ring must keep every block this callback renders.
+            let upto = (self.read + callback_frames as f64 * step).ceil() as usize + 1;
+            let blocks = upto.saturating_sub(self.pending_len).div_ceil(quantum);
+            ring.trim_backlog(blocks.saturating_mul(quantum), self.session.sample_rate.hz());
         }
         for frame in out.chunks_mut(channels) {
             while self.read >= self.pending_len as f64 {
