@@ -171,7 +171,17 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     }))
 }
 
-fn load(e: &mut Engine, p: &Value) -> Result<Value> {
+/// Whether the `.nam` file at `path` can be played.
+pub(super) fn read_capture(path: &str) -> Result<()> {
+    let refuse = |why: &str| EngineError::Io(format!("{path}: {why}"));
+    let data = io::read_file_capped(path, MAX_PRESET_BYTES as u64)?;
+    if data.len() > MAX_PRESET_BYTES {
+        return Err(refuse("too large for a preset"));
+    }
+    soundcraft_dsp::plugins::captured_amp::Capture::read(&data).map(|_| ()).map_err(|why| refuse(&format!("can't be played: {why}")))
+}
+
+pub(super) fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_plugin_slot(e, p, LOAD)?;
     let plugin = plugin_ref(e.session(), t, slot, LOAD)?.plugin.clone();
     let format = Format::of(&plugin).map_err(|why| bad(LOAD, why))?;

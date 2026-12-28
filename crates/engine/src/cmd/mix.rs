@@ -179,7 +179,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             insert_audition
         ),
-        cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to}", has_selection, insert_move),
+        cmd!(
+            "mix.insert_move",
+            "Move Insert",
+            [],
+            None,
+            "{track?, from, to, shift?: false}: the two slots change places, or with `shift` the insert goes to `to` and the inserts from there to where it was move one place over, so the others keep their order",
+            has_selection,
+            insert_move
+        ),
         cmd!(
             "mix.insert_transfer",
             "Move or Copy Insert",
@@ -873,7 +881,7 @@ pub(super) fn plugin_ref<'a>(s: &'a Session, t: TrackId, slot: PluginSlot, cmd: 
 
 /// An optional `slot`: absent (or null) means "first free"; a present but invalid value is
 /// an error, never silently treated as absent.
-fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
+pub(super) fn optional_slot(p: &Value, cmd: &str, max: usize) -> Result<Option<usize>> {
     match p.get("slot") {
         None | Some(Value::Null) => Ok(None),
         Some(_) => slot_of(p, "slot", max).map(Some).ok_or_else(|| slot_error(cmd, max)),
@@ -1572,7 +1580,7 @@ fn plan_many<'a>(
 /// the plugin (the lowest of equals); the reply's `slot` is null when none has a free slot.
 /// Tracks whose slot is in use or that can't take the plugin are skipped and listed with the
 /// reason; the whole call is one undo step. Each reply entry gives the width its strip processes.
-fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = str_param(p, "plugin").ok_or_else(|| bad("mix.insert", "`plugin` required"))?.to_string();
     let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", format!("unknown plugin `{plugin}`")))?;
     let targets = insert_targets(e, p)?;
@@ -2036,7 +2044,11 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
         "mix.insert_move" => {
             match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
             {
-                (Some(t), Some(from), Some(to)) if from != to => vec![(t, from), (t, to)],
+                (Some(t), Some(from), Some(to)) if from != to => match super::flag_param(p, id, "shift") {
+                    Ok(true) => (from.min(to)..=from.max(to)).map(|slot| (t, slot)).collect(),
+                    Ok(false) => vec![(t, from), (t, to)],
+                    Err(_) => Vec::new(),
+                },
                 _ => Vec::new(),
             }
         }
@@ -2079,6 +2091,10 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             (Ok(InsertTargets::One(t)), Some(slot)) => vec![(t, slot)],
             _ => Vec::new(),
         },
+        // Without a slot it goes after the last insert.
+        "mix.capture_insert" if p.get("slot").is_some_and(|slot| !slot.is_null()) => {
+            track_slot(e, p, id, INSERT_SLOTS).map(|slot| vec![slot]).unwrap_or_default()
+        }
         "mix.insert_remove" => track_slot(e, p, id, INSERT_SLOTS).map(|slot| vec![slot]).unwrap_or_default(),
         "mix.instrument" | "mix.sampler_load" => {
             tracks_required(e, id, p).ok().and_then(|t| t.first().map(|t| vec![(*t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap_or_default()
@@ -2122,9 +2138,32 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
     let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`from` slot"))?;
     let to = slot_of(p, "to", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`to` slot"))?;
+    let shift = super::flag_param(p, "mix.insert_move", "shift")?;
     if from == to {
         return Ok(json!({}));
     }
+    if !shift {
+        return swap_inserts(e, t, from, to);
+    }
+    // Past one insert after the other. Empty slots on the way stay empty: a plugin is not moved into one it had not.
+    let used = |k: &usize| e.session().track(t).is_some_and(|tr| tr.mixer.inserts.get(*k).is_some_and(Option::is_some));
+    if !used(&from) {
+        return Err(bad("mix.insert_move", "no insert in the `from` slot"));
+    }
+    let mut stops: Vec<usize> = (from.min(to)..=from.max(to)).filter(|k| *k == from || *k == to || used(k)).collect();
+    if from > to {
+        stops.reverse();
+    }
+    for pair in stops.windows(2) {
+        if let [a, b] = *pair {
+            swap_inserts(e, t, a, b)?;
+        }
+    }
+    Ok(json!({}))
+}
+
+/// Has the inserts in two slots of a track change places, with their automation and live settings.
+fn swap_inserts(e: &mut Engine, t: TrackId, from: usize, to: usize) -> Result<Value> {
     let slot8 = |k: usize| u8::try_from(k).map_err(|_| bad("mix.insert_move", "slot"));
     let (from8, to8) = (slot8(from)?, slot8(to)?);
     if let Some(tr) = e.session_mut().track_mut(t) {

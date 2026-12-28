@@ -87,6 +87,19 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 
+/// What the insert slot of `plugin` shows: the capture or impulse response it plays, since several in a row are told
+/// apart by that, else [`shown_name`].
+pub(crate) fn insert_name<'a>(session: &'a soundcraft_model::Session, plugin: &'a soundcraft_model::Insert) -> &'a str {
+    let plays = if soundcraft_dsp::keeps_file(&plugin.plugin) {
+        plugin.state.as_ref().map(|_| plugin.preset.as_str())
+    } else if plugin.plugin == crate::panels::impulse_window::REVERB {
+        plugin.sample.and_then(|id| session.source(id)).map(|source| source.name.as_str())
+    } else {
+        None
+    };
+    plays.filter(|name| !name.is_empty()).unwrap_or_else(|| shown_name(plugin))
+}
+
 /// What the slot of `plugin` shows: its short name, or its id when it isn't installed here.
 pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> &str {
     plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| info.short_name)
@@ -201,7 +214,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), super::insert_drag::sense(ins.is_some()));
     // A short track's square is all mark: it stays one button, with the list on right-click.
     let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r));
-    let name = ins.as_ref().map(shown_name).unwrap_or_default();
+    let session = app.engine.session_arc();
+    let name = ins.as_ref().map(|i| insert_name(&session, i)).unwrap_or_default();
     resp.widget_info(|| {
         let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
         w.current_text_value = ins.as_ref().map(name_and_state);

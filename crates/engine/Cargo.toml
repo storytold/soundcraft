@@ -26,6 +26,7 @@ soundcraft-mix.workspace = true
 soundcraft-video.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zip.workspace = true
 thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
@@ -52,7 +53,6 @@ rustix = { version = "1", features = ["fs", "process"] }
 tempfile = "3"
 cfb.workspace = true
 proptest.workspace = true
-zip.workspace = true
 
 # Peak memory, for the session benchmark and its test.
 [target.'cfg(windows)'.dev-dependencies]

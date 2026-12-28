@@ -312,6 +312,125 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_dir()
 }
 
+/// Whether something is at `path`, a link that leads nowhere too.
+pub(crate) fn is_there(path: &Path) -> Result<bool> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    Ok(path.symlink_metadata().is_ok())
+}
+
+/// The regular file at `path`, open for reading.
+pub(crate) fn open_to_read(path: &Path) -> Result<impl std::io::Read + std::io::Seek + use<>> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    open_regular(path)
+}
+
+/// Makes the folder `path` out of the files `fill` puts in the folder it is given: a hidden one beside `path`, which
+/// gets the name once `fill` is done, so nobody finds half of them, not even after a crash. When something is at
+/// `path` already nothing is done, and when `fill` fails nothing is left.
+pub(crate) fn in_new_folder<T>(path: &Path, fill: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let refuse = |e: std::io::Error| EngineError::Io(format!("{}: {e}", path.display()));
+    let taken = || EngineError::Io(format!("{}: there already", path.display()));
+    if path.symlink_metadata().is_ok() {
+        return Err(taken());
+    }
+    let made = unfinished(path);
+    crate::file_access::check_write(&made).map_err(EngineError::Io)?;
+    std::fs::create_dir(&made).map_err(refuse)?;
+    let done = fill(&made).and_then(|done| {
+        // (a folder is never put in the place of one that holds something)
+        if path.symlink_metadata().is_ok() {
+            return Err(taken());
+        }
+        std::fs::rename(&made, path).map_err(refuse)?;
+        Ok(done)
+    });
+    done.inspect_err(|_| {
+        if let Err(e) = std::fs::remove_dir_all(&made) {
+            log::warn!("{}: {e}", made.display());
+        }
+    })
+}
+
+/// A free, hidden name beside `path` for what goes there once it is complete. Short, since `path` may have as long a
+/// name as there can be.
+fn unfinished(path: &Path) -> PathBuf {
+    static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let made = path.with_file_name(format!(".{}-{number}.partial", std::process::id()));
+        // (a crash may have left one)
+        if made.symlink_metadata().is_err() {
+            return made;
+        }
+    }
+}
+
+/// Puts a complete file at `path`, where there was none, as a bounce is: nobody finds half of it.
+#[cfg(any(unix, windows))]
+pub(crate) fn publish_new_file(path: &Path, data: &[u8]) -> Result<()> {
+    let made = unfinished(path);
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    crate::file_access::check_write(&made).map_err(EngineError::Io)?;
+    let publish = || {
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&made)?;
+        let mut file = tempfile::NamedTempFile::from_parts(file, tempfile::TempPath::try_from_path(&made)?);
+        std::io::Write::write_all(&mut file, data)?;
+        file.as_file().sync_all()?;
+        publish_new_bounce(file, path, data.len() as u64)
+    };
+    publish().map_err(|e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => EngineError::Io(format!("{}: there already", path.display())),
+        _ => EngineError::Io(format!("{}: {e}", path.display())),
+    })
+}
+
+/// The browser has no folder to put a file in.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn publish_new_file(path: &Path, data: &[u8]) -> Result<()> {
+    write_new_file(path, data)
+}
+
+/// Writes `data` over `path`, a file of the program's own, in one step: it holds the old or the new contents, never a
+/// mix, and a link there is replaced, not followed. Who may read the old file may read the new one.
+pub(crate) fn replace_own_file(path: &Path, data: &[u8]) -> Result<()> {
+    let made = unfinished(path);
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    crate::file_access::check_write(&made).map_err(EngineError::Io)?;
+    let old = path.symlink_metadata().ok().filter(std::fs::Metadata::is_file);
+    // (before there is anything in it to read)
+    let written = create_new(&made).and_then(|mut file| {
+        old.map_or(Ok(()), |old| std::fs::set_permissions(&made, old.permissions()))?;
+        std::io::Write::write_all(&mut file, data)?;
+        file.sync_all()
+    });
+    replace_with(&made, path, written)
+}
+
+/// Writes a file that isn't there yet, and makes the folders it is in. One that another program puts there meanwhile
+/// is left alone.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_new_file(path: &Path, data: &[u8]) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    if path.symlink_metadata().is_ok() {
+        return Err(EngineError::Io(format!("{}: there already", path.display())));
+    }
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| EngineError::Io(format!("{}: {e}", folder.display())))?;
+    }
+    let mut file = create_new_file(path)?.ok_or_else(|| EngineError::Io(format!("{}: there already", path.display())))?;
+    std::io::Write::write_all(&mut file, data).map_err(|e| {
+        remove_written(path);
+        EngineError::Io(format!("{}: {e}", path.display()))
+    })
+}
+
+/// The browser has no folder to put a file in.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_new_file(path: &Path, _data: &[u8]) -> Result<()> {
+    Err(EngineError::Io(format!("{}: this build has no folders to write to", path.display())))
+}
+
 /// The regular files directly in `folder`, unsorted; none when the folder does not exist (yet).
 /// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
 /// entries, is an error rather than a shorter list.
@@ -1694,7 +1813,7 @@ fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> st
         }
         output.sync_all()
     })();
-    copied.map_err(|err| std::io::Error::new(err.kind(), format!("bounce copy failed; the new destination may be incomplete: {err}")))
+    copied.map_err(|err| std::io::Error::new(err.kind(), format!("copy failed; the new destination may be incomplete: {err}")))
 }
 
 #[cfg(all(test, unix))]

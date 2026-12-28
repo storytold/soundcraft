@@ -342,6 +342,21 @@ fn damaged_session_files_open_or_fail_cleanly() {
     });
 }
 
+/// A small `.zip` with an amp file and a response in a folder, one of them deflated.
+fn capture_pack() -> Vec<u8> {
+    use std::io::Write as _;
+    use zip::{CompressionMethod, write::SimpleFileOptions};
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data, method) in [
+        ("Pack/Amp.nam", AMP_FILES[0].as_bytes().to_vec(), CompressionMethod::Deflated),
+        ("Pack/Cab.wav", audio_file("wav").into_iter().take(4_000).collect(), CompressionMethod::Stored),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default().compression_method(method)).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
 /// The smallest amp file of each kind of network. Our own, with made-up weights.
 const AMP_FILES: &[&str] = &[
     r#"{"version":"0.5.4","architecture":"Linear","config":{"receptive_field":2,"bias":true},"weights":[0.5,0.25,0.0],"sample_rate":48000,"metadata":{"loudness":-18.0}}"#,
@@ -405,6 +420,22 @@ proptest! {
         } else {
             prop_assert!(serde_json::to_value(e.session()).unwrap() == session, "refused, but the session changed");
         }
+    }
+
+    /// A pack that is refused leaves nothing behind, and one that is taken holds only files that can be listed.
+    #[test]
+    fn damaged_capture_packs_unpack_or_fail_cleanly(picks in picks(), keep in 900u16..1400) {
+        let dir = scratch("pack");
+        let (library, path) = (dir.path().join("Captures"), dir.path().join("Pack.zip"));
+        std::fs::create_dir(&library).unwrap();
+        std::fs::write(&path, damaged_bytes(&capture_pack(), &picks, keep)).unwrap();
+        let mut e = Engine::default();
+        let added = e.execute("mix.capture_add", &json!({"folder": library, "path": path}));
+        prop_assert!(!matches!(added, Err(EngineError::Internal(..))), "{added:?}");
+        prop_assert!(added.is_ok() || !picks.is_empty() || keep < 1000, "the whole pack is refused: {added:?}");
+        prop_assert!(added.is_ok() || std::fs::read_dir(&library).unwrap().next().is_none(), "refused, but something is there: {added:?}");
+        let listed = e.execute("mix.capture_list", &json!({"folder": library}));
+        prop_assert!(listed.is_ok(), "{listed:?}");
     }
 
     #[test]

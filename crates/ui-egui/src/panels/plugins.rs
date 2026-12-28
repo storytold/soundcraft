@@ -217,6 +217,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             }
             if !instrument && soundcraft_dsp::keeps_file(&ins.plugin) {
                 amp_file_row(app, ui, tid, slot, &ins.plugin);
+                super::captures::section(app, ui, tid, slot, &ins.plugin);
                 ui.add_space(4.0);
             }
             match info.view() {
@@ -340,7 +341,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(w) = shown {
             if instrument && ins.plugin == crate::sampler_window::SAMPLER {
                 crate::sampler_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid);
-            } else if !instrument && ins.plugin == super::impulse_window::REVERB {
+            } else if !instrument && (ins.plugin == super::impulse_window::REVERB || soundcraft_dsp::keeps_file(&ins.plugin)) {
                 super::impulse_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid, slot);
             }
         }
@@ -840,19 +841,29 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
     {
         match crate::dialogs::unicode(&path) {
             Ok(path) => {
-                if let Ok(loaded) = app.run("mix.load_plugin_preset", json!({"track": tid.0, "slot": slot, "path": path})) {
-                    let name = loaded["preset"].as_str().unwrap_or_default();
-                    app.ui.status = match loaded["linked"].as_array().map_or(0, Vec::len) {
-                        0 => crate::localized_format!("Loaded preset {name}", name = name),
-                        n => crate::localized_format!("Loaded preset {name}, also on linked tracks: {n}", name = name, n = n),
-                    };
-                }
+                load_preset_file(app, tid, slot, path);
+                return true;
             }
             Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
         }
         app.ui.announce_status();
     }
     true
+}
+
+/// Loads the preset or amp file at `path` into `slot` and says so. Whether it was loaded.
+pub(super) fn load_preset_file(app: &mut SoundApp, tid: soundcraft_model::TrackId, slot: usize, path: &str) -> bool {
+    let loaded = app.run("mix.load_plugin_preset", json!({"track": tid.0, "slot": slot, "path": path}));
+    if let Ok(loaded) = &loaded {
+        super::captures::note_loaded(app, (tid, slot), path);
+        let name = loaded["preset"].as_str().unwrap_or_default();
+        app.ui.status = match loaded["linked"].as_array().map_or(0, Vec::len) {
+            0 => crate::localized_format!("Loaded preset {name}", name = name),
+            n => crate::localized_format!("Loaded preset {name}, also on linked tracks: {n}", name = name, n = n),
+        };
+    }
+    app.ui.announce_status();
+    loaded.is_ok()
 }
 
 /// Which amp file the Captured Amp in `slot` plays, and the button that loads one.

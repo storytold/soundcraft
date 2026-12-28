@@ -62,6 +62,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.automation", "Automation", "Window > Automation", Some("Cmd+4")),
     ("window.color_palette", "Color Palette", "Window > Color Palette", None),
     ("window.color_palette_hold", "Hold Palette Color", "", None),
+    ("window.pedalboard", "Pedalboard", "Window > Pedalboard", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
     ("window.task_manager", "Task Manager", "Window > Task Manager", Some("Alt+'")),
@@ -311,6 +312,7 @@ pub fn tree() -> Vec<MenuNode> {
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
+    insert_path(&mut roots, "Window > Pedalboard");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
@@ -1150,6 +1152,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             r
         }
+        "window.pedalboard" => toggle(&mut app.ui.show_pedalboard),
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
@@ -1214,6 +1217,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.close" | "window.hide_floating" => {
             app.ui.show_transport = false;
             app.ui.show_big_counter = false;
+            app.ui.show_pedalboard = false;
             app.ui.show_memory_locations = false;
             app.ui.show_undo_history = false;
             app.ui.show_plugins = false;

@@ -312,7 +312,8 @@ impl SoundApp {
         self.injected_events.clear();
     }
 
-    /// Load dropped audio into the IR Reverb window or the sampler track under the drop point, place
+    /// Load dropped audio into the IR Reverb window or the sampler track under the drop point, a dropped `.nam` file or
+    /// pack into the window that plays it, place
     /// audio dropped on the Edit window's tracks where it was released, and leave everything else
     /// for the native/browser shell to open or import.
     pub(super) fn route_dropped_files(&mut self, ctx: &egui::Context, flip_snap: bool) {
@@ -329,13 +330,17 @@ impl SoundApp {
             // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
             // Where an IR Reverb window and a sampler target are both under the pointer, the one
             // drawn in front takes the drop.
-            let reverb = self
-                .drop_reverb_in_front(pos)
-                .filter(|(.., front)| claim && file.path().is_absolute() && sampler.is_none_or(|(_, sampler_front)| *front > sampler_front));
+            let reverb = self.drop_reverb_in_front(pos).filter(|(track, slot, front)| {
+                !claimed
+                    && !self.opening.pending()
+                    && file.path().is_absolute()
+                    && crate::panels::captures::takes(self, *track, *slot, file.path())
+                    && sampler.is_none_or(|(_, sampler_front)| *front > sampler_front)
+            });
             let sampler = sampler.map(|(track, _)| track);
             if let Some((track, slot, _)) = reverb {
                 claimed = true;
-                self.drop_response(track, slot, file.path());
+                crate::panels::captures::dropped(self, ctx, track, slot, file.path());
                 continue;
             }
             let Some(track) = sampler else {
@@ -358,17 +363,6 @@ impl SoundApp {
             } else {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
             }
-        }
-    }
-
-    /// Makes the dropped file at `path` the response of the IR Reverb in `slot` of `track`, as one
-    /// undo step; a refusal goes to the status line.
-    fn drop_response(&mut self, track: soundcraft_model::TrackId, slot: usize, path: &std::path::Path) {
-        match crate::dialogs::unicode(path) {
-            Ok(path) => {
-                let _ = self.run("mix.impulse_load", json!({"track": track.0, "slot": slot, "path": path}));
-            }
-            Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
         }
     }
 }

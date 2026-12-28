@@ -62,6 +62,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         }
     });
     folder_rows(app, ui, tid, slot);
+    super::captures::section(app, ui, tid, slot, REVERB);
     // The buttons may have changed what the slot plays: from here on it is about what it plays now.
     let now = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.clone());
     let ins = now.as_ref().unwrap_or(ins);
@@ -152,8 +153,8 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
     }
 }
 
-/// Remembers `r` as a place where a dropped audio file becomes the response of the IR Reverb in
-/// `slot` of track `t`, and outlines it while files are dragged over it.
+/// Remembers `r` as a place where a dropped file becomes what the IR Reverb or the Captured Amp in
+/// `slot` of track `t` plays, and outlines it while files are dragged over it.
 pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId, r: Rect, t: TrackId, slot: usize) {
     app.impulse_drop_targets.push((r, t, slot));
     app.impulse_drop_fronts.push(crate::sampler_window::front(ctx, layer));
@@ -169,8 +170,8 @@ pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId
 }
 
 impl SoundApp {
-    /// The IR Reverb a drop at `pos` loads into: the window under the pointer. Without a position
-    /// (some platforms report none during a drag), a single open IR Reverb window takes it.
+    /// The IR Reverb or Captured Amp a drop at `pos` loads into: the window under the pointer. Without a position
+    /// (some platforms report none during a drag), a single open window of one takes it.
     /// With it, how far to the front its window is drawn (0 without a position): of windows
     /// that overlap under the pointer, the one in front is taken.
     pub(crate) fn drop_reverb_in_front(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize, usize)> {

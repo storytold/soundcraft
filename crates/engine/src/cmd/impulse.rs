@@ -58,7 +58,7 @@ fn reverb_mut<'a>(e: &'a mut Engine, cmd: &str, t: TrackId, slot: usize) -> Resu
     e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut).ok_or_else(|| bad(cmd, "empty slot"))
 }
 
-fn load(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` required"))?.to_string();
     let at = reverb_slot(e, LOAD, p)?;
     load_file(e, at, &path, None)
@@ -67,9 +67,35 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
 /// Makes the audio file at `path` the response of the IR Reverb in this track and slot, called
 /// `called` in the session (the file's own name without one).
 pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str, called: Option<&str>) -> Result<Value> {
+    // Everything that can fail comes before the session is touched.
+    let Response { name, file, buf, own } = read_response(e, path)?;
+    let channels = buf.num_channels();
+    let s = e.session_mut();
+    let src = crate::io::add_source(s, &name, buf, Some(path), file);
+    if let (Some(called), Some(new)) = (called, s.sources.last_mut()) {
+        new.name = called.to_string();
+    }
+    let (frames, rate, stem) = s.source(src).map_or((0, 0, String::new()), |x| (x.frames, x.sample_rate, x.name.clone()));
+    let had = reverb_mut(e, LOAD, t, slot)?.sample.replace(src);
+    super::track_more::remember_file_audio(e, src, own);
+    if let Some(had) = had {
+        super::impulse_library::drop_tried(e, had);
+    }
+    Ok(json!({"track": t, "slot": slot, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
+}
+
+/// An audio file that the IR Reverb can play, at the session's rate.
+pub(super) struct Response {
+    name: String,
+    file: soundcraft_model::FileFormat,
+    buf: craft_audio::AudioBuffer,
+    /// What the file is found again by.
+    own: (String, u64, u32),
+}
+
+pub(super) fn read_response(e: &Engine, path: &str) -> Result<Response> {
     let bytes = crate::io::read_file(path)?;
     let name = Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Impulse Response").to_string();
-    // Everything that can fail comes before the session is touched.
     let ext = Path::new(&name).extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
     let (file, buf) = craft_audio::decode(&bytes, ext.as_deref()).map_err(|err| EngineError::Io(format!("{name}: {err}")))?;
     if buf.frames() == 0 || buf.num_channels() == 0 {
@@ -85,19 +111,7 @@ pub(super) fn load_file(e: &mut Engine, (t, slot): (TrackId, usize), path: &str,
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
     let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
-    let channels = buf.num_channels();
-    let s = e.session_mut();
-    let src = crate::io::add_source(s, &name, buf, Some(path), soundcraft_model::FileFormat::of(&file));
-    if let (Some(called), Some(new)) = (called, s.sources.last_mut()) {
-        new.name = called.to_string();
-    }
-    let (frames, rate, stem) = s.source(src).map_or((0, 0, String::new()), |x| (x.frames, x.sample_rate, x.name.clone()));
-    let had = reverb_mut(e, LOAD, t, slot)?.sample.replace(src);
-    super::track_more::remember_file_audio(e, src, own);
-    if let Some(had) = had {
-        super::impulse_library::drop_tried(e, had);
-    }
-    Ok(json!({"track": t, "slot": slot, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
+    Ok(Response { name, file: soundcraft_model::FileFormat::of(&file), buf, own })
 }
 
 /// Refuses a file with more channels than the reverb plays.

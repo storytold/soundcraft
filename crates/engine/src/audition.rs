@@ -73,7 +73,8 @@ impl Engine {
     /// `mix.insert_move` swapped the inserts in `a` and `b` of `track`: their auditions go along.
     pub(crate) fn swap_auditions(&mut self, track: TrackId, a: usize, b: usize) {
         for h in self.auditions.iter_mut().filter(|h| h.track == track && (h.slot == a || h.slot == b)) {
-            h.moved_from = Some(h.slot);
+            // (one command may move it past several)
+            h.moved_from.get_or_insert(h.slot);
             h.slot = if h.slot == a { b } else { a };
         }
     }
@@ -189,6 +190,10 @@ mod tests {
         assert_eq!(playing(&e), [(5, 2.0)], "to an empty slot");
         e.execute("mix.insert_move", &json!({"track": t.0, "from": 5, "to": 3})).unwrap();
         assert_eq!(playing(&e), [(3, 2.0)], "swapped with another CleanQ");
+        e.execute("mix.insert", &json!({"track": t.0, "slot": 4, "plugin": "gain"})).unwrap();
+        e.execute("mix.insert_move", &json!({"track": t.0, "from": 3, "to": 5, "shift": true})).unwrap();
+        assert_eq!(playing(&e), [(5, 2.0)], "past another");
+        e.execute("mix.insert_move", &json!({"track": t.0, "from": 5, "to": 3, "shift": true})).unwrap();
         e.execute("mix.insert_params", &json!({"track": t.0, "slot": 3, "params": {"output_gain": -1.0}})).unwrap();
         assert_eq!(playing(&e), [(3, 2.0)], "an edit in place keeps it");
         assert!(e.undo());

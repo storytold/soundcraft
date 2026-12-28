@@ -2665,6 +2665,34 @@ fn inserts_that_change_places_keep_their_automation() {
     assert_eq!(view_of(&e, "Gtr"), "plugin:e:ratio", "the shown lane follows its insert");
 }
 
+/// With `shift` an insert goes past the others, which keep their order and take their automation along.
+#[test]
+fn an_insert_moved_with_shift_goes_past_the_others() {
+    let mut e = Engine::default();
+    let t = e.execute("track.new", &json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap();
+    // C stays empty.
+    for (slot, plugin) in [("a", "gain"), ("b", "compressor"), ("d", "mod_delay"), ("e", "expander_gate")] {
+        e.execute("mix.insert", &json!({"track": t, "slot": slot, "plugin": plugin})).unwrap();
+    }
+    let track = |e: &Engine| e.session().track(TrackId(t)).unwrap().clone();
+    e.session_mut().track_mut(TrackId(t)).unwrap().lane_mut(&AutoParam::Plugin { slot: 1, param: "threshold".into() }).set_point(400, -50.0);
+    let order = |e: &Engine| -> Vec<Option<String>> { track(e).mixer.inserts.iter().take(5).map(|i| i.as_ref().map(|i| i.plugin.clone())).collect() };
+    let named = |names: [&str; 5]| names.map(|n| (!n.is_empty()).then(|| n.to_string())).to_vec();
+    let before = order(&e);
+    let there = json!({"track": t, "from": "a", "to": "e", "shift": true});
+    assert_eq!(e.plugin_slots_moved("mix.insert_move", &there).len(), 4, "every plugin on the way moves");
+    e.execute("mix.insert_move", &there).unwrap();
+    assert_eq!(order(&e), named(["compressor", "mod_delay", "", "expander_gate", "gain"]));
+    assert!(track(&e).automation.iter().any(|l| l.param == AutoParam::Plugin { slot: 0, param: "threshold".into() }), "its curve went along");
+    e.execute("mix.insert_move", &json!({"track": t, "from": "e", "to": "b", "shift": true})).unwrap();
+    assert_eq!(order(&e), named(["compressor", "gain", "", "mod_delay", "expander_gate"]));
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(order(&e), before, "each move is one step");
+    e.execute("mix.insert_move", &json!({"track": t, "from": "c", "to": "a", "shift": true})).unwrap_err();
+    assert_eq!(order(&e), before, "an empty slot moves nothing");
+}
+
 /// Nothing is taken out of a slot that is empty: a curve a script wrote for it stays.
 #[test]
 fn removing_from_an_empty_slot_keeps_the_curves_written_for_it() {

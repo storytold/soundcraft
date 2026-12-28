@@ -26,6 +26,8 @@ The algorithm labels describe the existing behavior. This change does not add a 
 | 2026-12-15 | Monitor Input on Record-Enabled Tracks (`options.monitor_record_enabled_input`) | Says what the option does in ordinary words; the incumbent's own name for this option is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
 | 2026-12-24 | Headphone Mix (`mix.headphone_mix`) | Says what it is for in ordinary words: a mix of its own on an output path, for a performer's headphones. No trademark register search was run |
 | 2026-12-27 | Captured Amp (`captured_amp`), with Match Level and Load Amp File… | Says what it is in ordinary words: an amp that was captured in a file. Web search only: no product of that name turned up, and several unrelated makers use "capture" as the common word for such a recording (TONE3000, GuitarML, Neural DSP). The names of others' products are not used in the label. No trademark register search was run |
+| 2026-12-28 | Captures Folder…, Add Captures…, Previous Capture and Next Capture, Set Type | Ordinary words for a folder of captures, going by the decision on Captured Amp above. The types (Boost, Overdrive, Amp with Speaker and so on) are the common words for kinds of gear, not names of products. No trademark register search was run |
+| 2026-12-28 | Pedalboard (`window.pedalboard`), with Add Capture, Other Effect… and Change | The common word among guitarists for a row of pedals, used here for a view of a track's inserts. Apple has an effect of the same name in Logic Pro, so the name is open: "Guitar Chain" is the alternative. Web search only; no trademark register search was run |
 
 ## Deferred to RFC-0029
 

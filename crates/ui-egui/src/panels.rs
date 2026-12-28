@@ -18,6 +18,7 @@ pub(crate) mod keyboard_shortcuts;
 pub(crate) mod list_focus;
 mod list_search;
 mod memory;
+pub(crate) mod pedalboard;
 mod plugin_view;
 mod plugins;
 pub(crate) use plugins::{preset_dir, preset_file, preset_name, preset_names, recallable, rename_preset, save_preset_as, typed_preset_name};
@@ -39,6 +40,7 @@ pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 pub(crate) use workspace::has_keyboard as workspace_list_has_keyboard;
 
+pub mod captures;
 pub mod extra_windows;
 pub mod impulse_window;
 pub(crate) mod look_window;

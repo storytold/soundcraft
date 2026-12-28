@@ -108,11 +108,11 @@ fn responses(library: &Path) -> Result<Vec<Response>> {
 }
 
 /// Hidden files are no responses: macOS leaves a `._Hall.wav` beside each `Hall.wav` on some disks.
-fn hidden(path: &Path) -> bool {
+pub(super) fn hidden(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'))
 }
 
-fn is_audio(path: &Path) -> bool {
+pub(super) fn is_audio(path: &Path) -> bool {
     path.extension().is_some_and(|x| craft_audio::DECODE_EXTENSIONS.iter().any(|known| x.eq_ignore_ascii_case(known)))
 }
 
@@ -167,7 +167,7 @@ fn response(path: PathBuf, place: Vec<String>) -> Response {
 
 /// The part of a true-stereo response that a file's name ends with (`.L.R`, `_LR`, `-L-R`), and the
 /// name before it.
-fn stereo_part(stem: &str) -> Option<(&str, [char; 2])> {
+pub(super) fn stereo_part(stem: &str) -> Option<(&str, [char; 2])> {
     let between = |c: char| matches!(c, '.' | '_' | '-' | ' ');
     let side = |c: char| Some(c.to_ascii_uppercase()).filter(|c| matches!(c, 'L' | 'R'));
     let mut ends = stem.char_indices().rev();
