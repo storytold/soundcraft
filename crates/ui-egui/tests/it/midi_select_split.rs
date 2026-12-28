@@ -360,3 +360,23 @@ fn the_roll_and_to_new_track_leave_the_hidden_selection_alone_while_the_popup_pr
     assert_eq!(h.state().midi.selected, vec![0], "the band replaced the selection");
     assert_eq!(notes(&mut h, clip), before, "the drag moved notes");
 }
+
+/// Undo and Redo bring back other note lists under the same clip id: the editor's selection holds
+/// positions in the lists they replaced, and To New Track would move whichever notes now sit there.
+#[test]
+fn undo_and_redo_drop_the_editors_note_selection() {
+    let (mut h, clip) = harness();
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 120, "velocity": 10})).unwrap();
+    for command in ["edit.undo", "edit.redo"] {
+        h.run_steps(2);
+        let last = notes(&mut h, clip).len() - 1;
+        h.state_mut().midi.selected = vec![last];
+        h.run_steps(2);
+        assert_eq!(h.state().midi.selected, vec![last], "{command}");
+        assert!(!h.get_by_role_and_label(Role::Button, "To New Track").accesskit_node().is_disabled(), "{command}");
+        h.state_mut().run(command, json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.state().midi.selected.is_empty(), "{command} left positions of the old note list selected");
+        assert!(h.get_by_role_and_label(Role::Button, "To New Track").accesskit_node().is_disabled(), "{command}");
+    }
+}

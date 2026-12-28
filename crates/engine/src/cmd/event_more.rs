@@ -368,6 +368,23 @@ fn note_filter(p: &Value, id: &str) -> Result<NoteFilter> {
 
 const SELECT_SPLIT: &str = "event.select_split_notes";
 
+/// Refuse a `clips` or `clip` that is given but can't be read as clip ids. Left to the shared
+/// resolver, it would count as no target at all, and the action would run on the selected
+/// clips: Delete and Move to New Track would change notes the caller never named. Absent and
+/// null mean no target given.
+fn explicit_target(p: &Value, id: &str) -> Result<()> {
+    match p.get("clips") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(ids)) if ids.iter().all(|v| v.as_u64().is_some()) => return Ok(()),
+        Some(_) => return Err(bad(id, "`clips` must be a list of clip ids")),
+    }
+    match p.get("clip") {
+        None | Some(Value::Null) => Ok(()),
+        Some(v) if v.as_u64().is_some() => Ok(()),
+        Some(_) => Err(bad(id, "`clip` must be a clip id")),
+    }
+}
+
 /// The indices of the notes `filter` picks, in order.
 fn picked(notes: &[Note], filter: &NoteFilter) -> Vec<usize> {
     notes.iter().enumerate().filter(|(_, n)| filter.matches(n)).map(|(i, _)| i).collect()
@@ -394,6 +411,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         Some("copy") => SplitAction::Copy,
         Some(a) => return Err(bad(id, format!("unknown action `{a}`"))),
     };
+    explicit_target(p, id)?;
     let clips = midi_clip_ids(e, p);
     if clips.is_empty() {
         return Err(bad(id, "select MIDI clips"));
@@ -1220,6 +1238,26 @@ mod tests {
             assert!(e.execute("event.select_split_notes", &json!({key: value, "action": "delete"})).is_err(), "{key}: {value}");
         }
         assert_eq!(notes_of(&e, clip).len(), 5);
+    }
+
+    /// A target that is given but can't be read is refused, not taken for none: the notes of the
+    /// selected clip, which the caller never named, would be deleted or moved.
+    #[test]
+    fn an_unreadable_target_is_refused_not_replaced_by_the_selection() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let bad_targets = [json!({"clips": 7}), json!({"clips": "all"}), json!({"clips": [clip.0, "x"]}), json!({"clip": "x"}), json!({"clip": 1.5})];
+        for target in bad_targets {
+            for action in ["select", "delete", "split", "copy"] {
+                let mut p = json!({"velocity_from": 100, "action": action});
+                p.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+                assert!(e.execute("event.select_split_notes", &p).is_err(), "{p}");
+            }
+        }
+        assert_eq!(notes_of(&e, clip).len(), 5);
+        assert_eq!(e.session().tracks.len(), 1);
+        // Null, like absent, means the selection.
+        let r = e.execute("event.select_split_notes", &json!({"velocity_from": 100, "clips": null, "clip": null, "action": "delete"})).unwrap();
+        assert_eq!(r["matched"], 3, "{r}");
     }
 
     /// The preview picks what Select does, and refuses what it refuses.

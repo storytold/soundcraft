@@ -43,6 +43,10 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    if v["undone"] == true || v["redone"] == true {
+                        // Note indices belong to the note lists the step replaced.
+                        self.midi.history_moved();
+                    }
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

@@ -46,6 +46,16 @@ impl MidiEditorState {
         self.clip = Some(id);
     }
 
+    /// Undo or Redo changed the clips' notes under the same clip ids: the selection, a gesture in
+    /// progress and a selection waiting for its clip hold indices of the old note lists, which
+    /// would now point at other notes.
+    pub fn history_moved(&mut self) {
+        self.selected.clear();
+        self.drag = None;
+        self.band = None;
+        self.pending = None;
+    }
+
     /// Select `indices` of clip `id`. For a clip the editor isn't showing yet the selection waits
     /// for the switch to it, which would otherwise clear it (see `pending`).
     pub fn select_notes(&mut self, id: ClipId, indices: Vec<usize>) {
