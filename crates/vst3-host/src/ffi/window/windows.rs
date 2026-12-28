@@ -99,7 +99,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SIZE if wparam != SIZE_MINIMIZED as usize => {
             if let Some(s) = window_sizer(hwnd) {
                 let (w, h) = (f64::from((lparam & 0xFFFF) as u16), f64::from(((lparam >> 16) & 0xFFFF) as u16));
-                s.user_resized(w, h, |cw, ch| resize(hwnd, cw, ch));
+                // The user placed the window: a resize they drag never moves it.
+                s.user_resized(w, h, |cw, ch| resize_without_moving(hwnd, cw, ch));
             }
         }
         WM_NCDESTROY => {
@@ -412,12 +413,15 @@ fn opening_pos(w: i32, h: i32) -> (i32, i32) {
     place_inside(x, y, w, h, work)
 }
 
-/// A `w`×`h` window's top-left inside `work` (#1448): fully inside when it fits; at the work
-/// area's own top-left when it is bigger than the monitor — the title bar stays reachable either
-/// way, so an oversized editor's controls can be dragged into view rather than clipped away.
+/// A `w`×`h` window's top-left inside `work` (#1448): fully inside when it fits. A window wider
+/// than the work area may sit anywhere that still covers the work area's full width, so an
+/// oversized editor's controls can be dragged into view (and stay there across host resizes)
+/// rather than clipped away; one at the pointer opens at the work area's left edge. A taller one
+/// stays at the work area's top, so the title bar remains reachable either way.
 fn place_inside(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
-    let x = x.clamp(work.left, work.left.max(work.right - w));
-    let y = y.clamp(work.top, work.top.max(work.bottom - h));
+    let span = work.right.saturating_sub(w);
+    let x = x.clamp(span.min(work.left), span.max(work.left));
+    let y = y.clamp(work.top, work.top.max(work.bottom.saturating_sub(h)));
     (x, y)
 }
 
@@ -438,15 +442,15 @@ fn resize_geometry(window: *mut c_void, w: f64, h: f64) -> Option<(i32, i32, REC
 }
 
 /// Where the resized window should go, or its current position when no correction is needed.
-fn corrected_position(window: *mut c_void, ow: i32, oh: i32, rect: RECT) -> (i32, i32) {
+fn corrected_position(work: RECT, ow: i32, oh: i32, rect: RECT) -> (i32, i32) {
     let candidate = rect_at(rect.left, rect.top, ow, oh);
-    resize_position(rect.left, rect.top, ow, oh, &work_areas_intersecting(candidate), work_area_of(window))
+    resize_position(rect.left, rect.top, ow, oh, &work_areas_intersecting(candidate), work)
 }
 
 /// Resizes a host window's client area, optionally correcting its position in the same call.
 fn resize_window(window: *mut c_void, w: f64, h: f64, correct_position: bool) {
     let Some((ow, oh, rect)) = resize_geometry(window, w, h) else { return };
-    let (x, y) = if correct_position { corrected_position(window, ow, oh, rect) } else { (rect.left, rect.top) };
+    let (x, y) = if correct_position { corrected_position(work_area_of(window), ow, oh, rect) } else { (rect.left, rect.top) };
     // SAFETY: a live window of this thread; the window keeps its negotiated size.
     unsafe { SetWindowPos(window, std::ptr::null_mut(), x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE) };
 }
@@ -464,10 +468,22 @@ pub fn resize_without_moving(window: *mut c_void, w: f64, h: f64) {
     resize_window(window, w, h, false);
 }
 
+/// The work area of the monitor a host window is mostly on, read before the window changes size
+/// (a grown window may be mostly on a neighbouring monitor); `None` when the handle is not a live
+/// window of the main thread. Pass it to [`correct_resize_position`].
+pub fn work_area(window: *mut c_void) -> Option<RECT> {
+    // SAFETY: `IsWindow` accepts any value.
+    if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return None;
+    }
+    Some(work_area_of(window))
+}
+
 /// Corrects the position of a host window whose client resize was accepted, leaving its size alone.
-pub fn correct_resize_position(window: *mut c_void, w: f64, h: f64) {
+/// `work` is the work area read by [`work_area`] before the resize.
+pub fn correct_resize_position(window: *mut c_void, w: f64, h: f64, work: RECT) {
     let Some((ow, oh, rect)) = resize_geometry(window, w, h) else { return };
-    let (x, y) = corrected_position(window, ow, oh, rect);
+    let (x, y) = corrected_position(work, ow, oh, rect);
     if (x, y) == (rect.left, rect.top) {
         return;
     }
@@ -527,9 +543,12 @@ mod tests {
 
     #[test]
     fn place_inside_keeps_oversized_windows_draggable() {
-        // A window that cannot shrink keeps its size and puts its title bar at the work area's
-        // top-left, so its clipped-side controls are reached by dragging, not lost (#1448).
+        // A window that cannot shrink keeps its size and, at the pointer, sits at the work area's
+        // left edge and top, so its clipped-side controls are reached by dragging, not lost (#1448).
         assert_eq!(place_inside(500, 500, 4000, 2000, WORK), (WORK.left, WORK.top));
+        // A window wider than the work area may be dragged sideways and keeps that x while it
+        // still covers the work area's full width.
+        assert_eq!(place_inside(WORK.left - 500, 500, 4000, 2000, WORK).0, WORK.left - 500);
         // A fitting window still lands fully inside near the pointer.
         let (x, y) = place_inside(-50, 1000, 400, 300, WORK);
         assert!(x >= WORK.left && y >= WORK.top && x + 400 <= WORK.right && y + 300 <= WORK.bottom);

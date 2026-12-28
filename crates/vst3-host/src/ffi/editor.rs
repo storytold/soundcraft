@@ -100,6 +100,10 @@ impl IPlugFrameTrait for PlugFrame {
         self.sizer.holding(|| {
             let window = self.window.load(Ordering::Relaxed);
             let (pw, ph) = self.sizer.last();
+            // The monitor the editor is on before it grows: the grown window may lie mostly on
+            // a neighbouring one, which must not pull it over.
+            #[cfg(windows)]
+            let work = window::work_area(window);
             #[cfg(windows)]
             window::resize_without_moving(window, w, h);
             #[cfg(not(windows))]
@@ -125,7 +129,9 @@ impl IPlugFrameTrait for PlugFrame {
                 return sb::kResultFalse;
             }
             #[cfg(windows)]
-            window::correct_resize_position(window, w, h);
+            if let Some(work) = work {
+                window::correct_resize_position(window, w, h, work);
+            }
             self.sizer.set_last(w, h);
             sb::kResultOk
         })
