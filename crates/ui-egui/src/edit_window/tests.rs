@@ -9,6 +9,12 @@ fn expected_timeline_clip_label(s: &Session, clip: &Clip, kind: &str) -> String 
     format!("{}, {kind}, Start: {start}, Length: {length}", clip.name)
 }
 
+/// The number of list items whose label contains `part`. Other panels may name the same clip.
+fn timeline_items(h: &Harness<'_, SoundApp>, part: &str) -> usize {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by_label_contains(part).filter(|n| n.accesskit_node().role() == Role::ListItem).count()
+}
+
 #[test]
 fn the_demo_timeline_exposes_only_visible_settled_clips_with_their_selection() {
     use egui_kittest::kittest::NodeT;
@@ -52,7 +58,7 @@ fn the_demo_timeline_exposes_only_visible_settled_clips_with_their_selection() {
     assert_eq!((audio_node.is_selected(), midi_node.is_selected()), (Some(false), Some(true)));
     assert!(audio_node.is_read_only() && midi_node.is_read_only());
     assert!(!audio_node.is_focused() && !midi_node.is_focused());
-    assert!(h.query_all_by_label_contains("Offscreen demo clip").next().is_none());
+    assert_eq!(timeline_items(&h, "Offscreen demo clip"), 0);
     let (audio_node_id, midi_node_id) = (audio_node.id(), midi_node.id());
     assert_ne!(audio_node_id, midi_node_id);
 
@@ -194,8 +200,8 @@ fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
     assert_ne!(list.id(), neighbor.parent().unwrap().accesskit_node().id());
     assert_eq!(neighbor.rect(), audio_bounds);
     assert_eq!(node.rect(), painted.intersect(tl));
-    assert_eq!(h.query_all_by_label_contains("Visible picture clip").count(), 1);
-    assert!(h.query_all_by_label_contains("Offscreen picture clip").next().is_none());
+    assert_eq!(timeline_items(&h, "Visible picture clip"), 1);
+    assert_eq!(timeline_items(&h, "Offscreen picture clip"), 0);
     let node = node.accesskit_node();
     assert!(node.is_read_only() && !node.is_focused());
     assert_eq!(node.is_selected(), Some(false));
@@ -214,7 +220,7 @@ fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
     let preview = super::clips::trim_drag_preview(s, &video, h.state().gesture.as_ref()).expect("video trim must produce a preview");
     assert!(preview.start > video.start);
     assert_eq!(s.find_clip(video.id).unwrap().1, &video);
-    assert!(h.query_all_by_label_contains("Visible picture clip").next().is_none());
+    assert_eq!(timeline_items(&h, "Visible picture clip"), 0);
 
     h.drop_at(to);
     h.run_steps(2);
@@ -225,7 +231,7 @@ fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
     let node = h.query_by_role_and_label(Role::ListItem, &new_label).unwrap();
     assert_eq!(node.accesskit_node().id(), node_id);
     assert_eq!(node.rect(), super::clips::clip_rect(s, tl, lane, settled).intersect(tl));
-    assert_eq!(h.query_all_by_label_contains("Visible picture clip").count(), 1);
+    assert_eq!(timeline_items(&h, "Visible picture clip"), 1);
 }
 
 #[test]
