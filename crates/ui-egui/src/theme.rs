@@ -999,6 +999,20 @@ pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
+/// Lays `text` out in the interface face with digits of one width, so a running counter does not shift.
+pub fn numerals(painter: &egui::Painter, text: impl Into<String>, size: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut format = egui::TextFormat::simple(regular(size), color);
+    format.font_features = egui::epaint::text::FontFeatures::new([(b"tnum", 1)]);
+    painter.layout_job(egui::text::LayoutJob::single_section(text.into(), format))
+}
+
+/// Paints `text` as [`numerals`], its right edge and vertical centre at `at`.
+pub fn paint_numerals(painter: &egui::Painter, at: egui::Pos2, text: impl Into<String>, size: f32, color: Color32) {
+    let galley = numerals(painter, text, size, color);
+    let rect = egui::Align2::RIGHT_CENTER.anchor_size(at, galley.size());
+    painter.galley(rect.min, galley, color);
+}
+
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }

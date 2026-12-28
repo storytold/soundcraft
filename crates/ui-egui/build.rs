@@ -6,12 +6,23 @@
 //!   JSON says the entry was verified (`people_entry`).
 //!
 //! A missing or malformed file gives empty tables (or no names) and a warning.
+//!
+//! It also embeds JetBrains Mono, the monospace face, from the craft-fonts checkout `CRAFT_FONTS_DIR` names, into
+//! `OUT_DIR/mono_face.rs` (`fonts.rs` includes it). Unset, or a checkout without the face, embeds nothing and
+//! monospace text draws in egui's Hack. A checkout that lists the face but cannot give it is a warning, and an error
+//! with `CRAFT_FONTS_REQUIRED=1`.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+const MONO_FAMILY: &str = "JetBrains Mono";
+/// The manifests of a craft-fonts checkout that may list the face: the default one and the opt-in Latin one.
+const FONT_MANIFESTS: [&str; 2] = ["fonts/manifest.txt", "fonts/latin-manifest.txt"];
+
 fn main() {
+    write_mono_face();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contributors");
     let json = read(&dir.join("contributors.json"), "the About window shows no contributors", |t| {
         serde_json::from_str::<Value>(t).map_err(|e| e.to_string())
@@ -23,6 +34,54 @@ fn main() {
     if let Err(e) = std::fs::write(&out, generate(&json, &people)) {
         println!("cargo::warning=writing {}: {e}", out.display());
     }
+}
+
+/// Writes the `Option<&[u8]>` expression of the monospace face.
+fn write_mono_face() {
+    println!("cargo::rerun-if-env-changed=CRAFT_FONTS_DIR");
+    println!("cargo::rerun-if-env-changed=CRAFT_FONTS_REQUIRED");
+    let required = std::env::var_os("CRAFT_FONTS_REQUIRED").is_some_and(|v| v == "1");
+    let dir = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+    let face = match dir.as_deref().map(mono_face) {
+        None if required => Err("CRAFT_FONTS_DIR is not set".to_owned()),
+        None => Ok(None),
+        Some(face) => face,
+    };
+    let path = face.unwrap_or_else(|e| {
+        println!("cargo::{}=building without {MONO_FAMILY}: {e}", if required { "error" } else { "warning" });
+        None
+    });
+    let table = path.map_or_else(|| "None".to_owned(), |p| format!("Some(include_bytes!({p:?}))"));
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("mono_face.rs");
+    if let Err(e) = std::fs::write(&out, table) {
+        println!("cargo::error=writing {}: {e}", out.display());
+    }
+}
+
+/// The face's file in the craft-fonts checkout `dir`: the Regular style, else the first one listed. `None` when no
+/// manifest lists the family, which is a checkout older than the face, not a broken one.
+fn mono_face(dir: &Path) -> Result<Option<String>, String> {
+    let mut faces = Vec::new();
+    for name in FONT_MANIFESTS {
+        let path = dir.join(name);
+        println!("cargo::rerun-if-changed={}", path.display());
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // Only the default manifest is in every checkout.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && name != FONT_MANIFESTS[0] => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let entries = craft_fonts_build::parse_manifest(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        faces.extend(entries.into_iter().filter(|f| f.family == MONO_FAMILY));
+    }
+    let Some(face) = faces.iter().find(|f| f.style == "Regular").or(faces.first()) else {
+        println!("cargo::warning=this craft-fonts checkout has no {MONO_FAMILY}: monospace text draws in Hack");
+        return Ok(None);
+    };
+    let file = dir.join(&face.file);
+    println!("cargo::rerun-if-changed={}", file.display());
+    let file = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
+    file.to_str().map(|p| Some(p.to_owned())).ok_or_else(|| format!("{}: the path is not UTF-8", file.display()))
 }
 
 fn read<T>(path: &std::path::Path, fallback: &str, parse: impl Fn(&str) -> Result<T, String>) -> Option<T> {

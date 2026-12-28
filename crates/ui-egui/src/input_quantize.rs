@@ -1,11 +1,11 @@
 //! Input Quantize: the Edit toolbar's key with its menu, and the window behind Event › MIDI Operations › Input
 //! Quantize. All of them set `event.input_quantize`, so agents and the command line can do the same.
 
-use crate::theme::{Tokens, bold, mono};
+use crate::theme::{Tokens, bold, paint_numerals};
 use crate::toolbar;
 use crate::{SoundApp, icons};
 use craft_ui::contract::Props as _;
-use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::Session;
 use soundcraft_time::TICKS_PER_QUARTER;
@@ -147,7 +147,7 @@ pub fn toolbar_group(app: &mut SoundApp, ui: &mut Ui) {
         let cell = Rect::from_min_max(pos2(r.min.x + 6.0, r.min.y + 24.0), pos2(r.max.x - 4.0, r.min.y + 43.0));
         let resp = ui.interact(cell, ui.scope_id().with("input_quantize_grid"), Sense::click());
         let grid = grid_label(app.engine.session());
-        ui.painter().text(pos2(cell.max.x - 14.0, cell.center().y), Align2::RIGHT_CENTER, &grid, mono(11.0), t.counter_text);
+        paint_numerals(ui.painter(), pos2(cell.max.x - 14.0, cell.center().y), &grid, 11.0, t.counter_text);
         icons::draw(ui.painter(), Rect::from_center_size(pos2(cell.max.x - 6.0, cell.center().y), vec2(10.0, 10.0)), "triangle_down", t.text_dim);
         focus_ring(ui, &resp, &t);
         menu(app, ui, resp, &grid);

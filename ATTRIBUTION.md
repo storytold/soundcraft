@@ -26,10 +26,16 @@ runtime. The SoundCraft contributors encoded a single quarter-note middle C by h
 
 ## Fonts
 
-SoundCraft ships one font file, for the web build only. Everything else is the default fonts
-shipped inside the `egui` crate (Ubuntu-Light: Ubuntu Font Licence 1.0; Hack: MIT; Noto Emoji:
-OFL-1.1; emoji-icon-font: MIT) and, at runtime, the operating system's own UI fonts when available
-(never redistributed).
+Interface text draws in Inter Regular and SemiBold (The Inter Project Authors, OFL-1.1), subsets that
+the `craft-ui` crate embeds; craft-libs' `ATTRIBUTION.md` gives their source. Monospace text draws in
+JetBrains Mono (The JetBrains Mono Project Authors, OFL-1.1, unmodified) in a build made with
+`CRAFT_FONTS_DIR` set to a [`storytold/craft-fonts`](https://github.com/storytold/craft-fonts) checkout
+that has it; craft-fonts' `ATTRIBUTION.md` gives its source. Neither file is in this repository.
+
+The one font file here is for the web build, and for native builds with the `bundled-han` feature.
+Behind these faces are the default fonts shipped inside the `egui` crate (Ubuntu-Light: Ubuntu Font
+Licence 1.0; Hack: MIT; Noto Emoji: OFL-1.1; emoji-icon-font: MIT) and, at runtime, the operating
+system's own UI fonts when available (never redistributed).
 
 The browser cannot reach the operating system's fonts, and egui's bundled faces carry no Han
 glyphs, so a Simplified Chinese interface would draw boxes. `assets/fonts/NotoSansSC-SoundCraftSubset.ttf`
