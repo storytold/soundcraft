@@ -23,8 +23,8 @@ pub(crate) struct PluginSlot {
     /// Channel count the plugin was prepared for.
     pub(crate) ch: usize,
     pub(crate) plugin: Box<dyn Plugin>,
-    /// Last values pushed to the plugin, in the insert's parameter-map order.
-    applied: Vec<f32>,
+    /// Last values pushed to the plugin, by parameter, in the insert's parameter-map order.
+    applied: Vec<(String, f32)>,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
@@ -623,11 +623,22 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
 }
 
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
+/// A param this host sent before and the map no longer holds (an Undo to a sparser map) goes back
+/// to the plugin's default; one the host never sent is left to the plugin's own state.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
-    if slot.applied.len() != ins.params.len() {
-        slot.applied = vec![f32::NAN; ins.params.len()];
+    if slot.applied.len() != ins.params.len() || !slot.applied.iter().map(|(k, _)| k).eq(ins.params.keys()) {
+        let info = slot.plugin.info();
+        for (k, last) in &slot.applied {
+            if !last.is_nan()
+                && !ins.params.contains_key(k)
+                && let Some(pi) = info.param(k)
+            {
+                slot.plugin.set_param(k, pi.default);
+            }
+        }
+        slot.applied = ins.params.keys().map(|k| (k.clone(), f32::NAN)).collect();
     }
-    for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
+    for ((k, v), (_, last)) in ins.params.iter().zip(slot.applied.iter_mut()) {
         let val = value(k, *v);
         if val.to_bits() != last.to_bits() {
             slot.plugin.set_param(k, val);
@@ -712,6 +723,29 @@ mod apply_params_tests {
         // Unchanged values are not sent again.
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_param_dropped_from_the_map_goes_back_to_its_default() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        let (mut slot, sets) = recorder();
+        // Nothing was sent yet: an empty map leaves the plugin's own state alone.
+        let mut ins = Insert::new("gain");
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert!(sets.lock().unwrap().is_empty());
+        ins.params.insert("gain".into(), -6.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(*sets.lock().unwrap(), vec![("gain".to_string(), -6.0)]);
+        // An Undo to the sparser map restores the default the plugin had before.
+        ins.params.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().last(), Some(&("gain".to_string(), 0.0)));
+        assert_eq!(sets.lock().unwrap().len(), 2);
+        // And only once.
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().len(), 2);
     }
 
     #[test]
