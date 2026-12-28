@@ -286,12 +286,27 @@ pub trait Plugin: Send {
     /// of playing on without it.
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
+    /// Drops what the plugin reported so far, so that the values it starts with come after its next
+    /// block, as if none had run: the silent one that starts it isn't playback.
+    fn forget_start(&mut self) {}
     fn reset(&mut self);
     /// Called instead of `reset` before the first block after some that went past the plugin (a
     /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so
     /// it does not come back wide open.
     fn resume(&mut self) {
         self.reset();
+    }
+    /// Takes in the edits passed on by [`PluginEditor::pass_on`] when no block is asked for (stopped),
+    /// so a state read then has them. Realtime-safe. True when it had to start the plugin to do so
+    /// (as [`Plugin::start_ahead`] does): the caller counts that as the start for its callback.
+    fn flush_edits(&mut self) -> bool {
+        false
+    }
+    /// While the transport is stopped, on the audio thread: does now what the first `process` after
+    /// a `reset` would do before it plays, so that the block does not have to. True when there was
+    /// something to do.
+    fn start_ahead(&mut self) -> bool {
+        false
     }
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
@@ -438,6 +453,9 @@ pub trait PluginEditor: Send {
     /// Tells the editor that a parameter changed elsewhere (generic editor, automation), so the
     /// GUI shows it. Values are in SoundCraft units.
     fn set_param(&mut self, _id: &str, _value: f32) {}
+    /// Passes an edit [`PluginEditor::idle`] reported on to the processing instance, for one the
+    /// session doesn't store. Only for a plugin whose window tells nobody but the host (VST3).
+    fn pass_on(&mut self, _id: &str, _value: f32) {}
     /// Whether [`Self::set_param`] reaches what the editor shows. An editor that only shows the
     /// processing instance's values (CLAP) can't be told a value from here.
     fn shows_host_values(&self) -> bool {
@@ -475,7 +493,7 @@ pub trait PluginEditor: Send {
         None
     }
     /// Whether this handle can open a window. Handles without one (an Audio Unit without a Cocoa
-    /// view, a CLAP plugin without a GUI) return false so the UI does not offer an editor button.
+    /// view, a CLAP plugin without a GUI, a VST3 plugin without a controller) return false so the UI does not offer an editor button.
     fn has_window(&self) -> bool {
         true
     }

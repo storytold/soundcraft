@@ -241,6 +241,24 @@ impl LfeFeeds {
         self.sends.iter_mut().for_each(|f| f.prepare(max_block));
     }
 
+    /// Whether [`LfeFeeds::prepare`] has nothing left to make for so many sends.
+    pub(crate) fn has_room(&self, sends: usize) -> bool {
+        self.sends.len() >= sends && self.out.buf.first().is_some_and(|b| !b.is_empty())
+    }
+
+    /// Goes on in `room`, feeds prepared for more sends, with what these hold. Allocates and frees nothing.
+    pub(crate) fn move_to(&mut self, room: &mut LfeFeeds) {
+        if room.sends.len() > self.sends.len() {
+            for (mine, theirs) in self.sends.iter_mut().zip(&mut room.sends) {
+                std::mem::swap(mine, theirs);
+            }
+            std::mem::swap(&mut self.sends, &mut room.sends);
+        }
+        if self.out.buf.first().map_or(0, Vec::len) < room.out.buf.first().map_or(0, Vec::len) {
+            std::mem::swap(&mut self.out, &mut room.out);
+        }
+    }
+
     /// End a block of `frames` (see [`LfeFeed::settle`]).
     pub(crate) fn settle(&mut self, frames: usize) {
         self.mutes.advance(frames);

@@ -532,3 +532,32 @@ fn touching_midi_clips_still_touch_at_a_slower_tempo_on_a_bars_and_beats_track()
         }
     }
 }
+
+/// Snap to Next leaves a MIDI clip touching the next one at a single tempo, also where the bar lines fall between samples,
+/// doesn't move one that already touches it, and the End typed into the Spot dialog is where it ends.
+#[test]
+fn a_midi_clip_snapped_to_the_next_one_at_one_tempo_touches_it() {
+    for ticks in [false, true] {
+        for bpm in 90..=130 {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+            e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": ticks})).unwrap();
+            e.execute("event.tempo", &json!({"bpm": bpm, "at": 0})).unwrap();
+            let bar = |e: &Engine, n: i64| e.session().tempo.tick_to_samples(n * 3840, e.session().sample_rate);
+            for (start, end) in [(bar(&e, 4), bar(&e, 5)), (bar(&e, 6), bar(&e, 7))] {
+                e.execute("midi.new_clip", &json!({"track": "Keys", "start": start, "end": end})).unwrap();
+            }
+            let first = clips(&e, 0)[0].id;
+            e.execute("edit.snap_next", &json!({"clips": [first]})).unwrap();
+            let there = clips(&e, 0);
+            assert_eq!(there[0].end(), there[1].start, "ticks: {ticks}, {bpm} bpm");
+            let touching = there[0].range();
+            e.execute("edit.snap_next", &json!({"clips": [first]})).unwrap();
+            assert_eq!(clips(&e, 0)[0].range(), touching, "ticks: {ticks}, {bpm} bpm: it moved again");
+            let end = bar(&e, 9);
+            let by = soundcraft_engine::edit::delta_for_end_at(e.session(), &[first], &[], None, end).unwrap();
+            e.execute("edit.move_clips", &json!({"clips": [first], "by": by})).unwrap();
+            assert_eq!(e.session().find_clip(first).unwrap().1.end(), end, "ticks: {ticks}, {bpm} bpm: Spot End");
+        }
+    }
+}

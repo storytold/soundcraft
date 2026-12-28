@@ -4,6 +4,9 @@ use soundcraft_model::{ChannelFormat, Clip, TrackId, TrackKind};
 use soundcraft_ui_egui::theme::Tokens;
 use soundcraft_ui_egui::{Services, SoundApp, edit_window};
 
+/// The theme is one for the whole process, and the tests of this file run at the same time.
+static PALETTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn frame(ctx: &egui::Context, app: &mut SoundApp) -> FullOutput {
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| {
@@ -26,6 +29,7 @@ fn near(a: [i32; 3], b: Color32) -> bool {
 /// Numeric Grid lines retain their stacking order over clips in both themes.
 #[test]
 fn grid_lines_are_drawn_over_clips_while_shown() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
@@ -75,6 +79,7 @@ fn grid_lines_are_drawn_over_clips_while_shown() {
 /// Clips/Markers grid lines reach the timeline at memory-location boundaries.
 #[test]
 fn clips_markers_grid_draws_a_line_at_a_memory_location() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
@@ -120,6 +125,7 @@ fn line_on_track(out: &FullOutput, app: &SoundApp, track: TrackId, at: i64) -> b
 /// Shared frame lines reflect visible children, edited boundaries, scrolling and zoom on every lane.
 #[test]
 fn clips_markers_lines_refresh_across_lanes_and_hidden_open_folders() {
+    let _palette = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut engine = soundcraft_engine::Engine::default();
     let s = engine.session_mut();
     let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
