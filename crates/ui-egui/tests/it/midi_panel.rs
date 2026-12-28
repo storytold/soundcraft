@@ -1,3 +1,4 @@
+use egui::accesskit::Role;
 use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchPhase, os::OperatingSystem, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
@@ -17,6 +18,14 @@ fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
 /// The MIDI editor's last laid-out body rectangle, stored by the dock.
 fn panel(ctx: &egui::Context) -> Rect {
     ctx.data(|data| data.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap()
+}
+
+/// How far below the body's top the roll starts: the header, and under it the toolbar's row when
+/// the toolbar is too wide to share the header.
+fn roll_top(h: &Harness<'_, SoundApp>) -> f32 {
+    const HEADER: f32 = 22.0;
+    let toolbar = h.get_by_role_and_label(Role::Button, "Actions").rect();
+    if toolbar.center().y > panel(&h.ctx).top() + HEADER { 2.0 * HEADER } else { HEADER }
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
@@ -108,7 +117,7 @@ fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
 fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
     let rect = panel(&h.ctx);
     let x = rect.left() + 48.0 + (start + 70) as f32 / 1920.0 * (rect.width() - 52.0);
-    let y = rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll + 4.5;
+    let y = rect.top() + roll_top(h) + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll + 4.5;
     let point = pos2(x, y);
     h.event(Event::PointerMoved(point));
     h.event(button(point, true));
@@ -639,9 +648,9 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
 #[test]
 fn a_box_whose_finger_the_system_takes_back_adds_no_notes_to_the_next_drag() {
     let (mut h, clip) = midi_history_harness();
-    let (rect, scroll) = (panel(&h.ctx), h.state().midi.scroll);
+    let (rect, scroll, roll_top) = (panel(&h.ctx), h.state().midi.scroll, roll_top(&h));
     let at = |pitch: u8, tick: f32| {
-        pos2(rect.left() + 48.0 + tick / 1920.0 * (rect.width() - 52.0), rect.top() + 26.5 + f32::from(127 - pitch) * 9.0 - scroll)
+        pos2(rect.left() + 48.0 + tick / 1920.0 * (rect.width() - 52.0), rect.top() + roll_top + 4.5 + f32::from(127 - pitch) * 9.0 - scroll)
     };
     let (above_the_last, below_the_second) = (at(68, 700.0), at(60, 250.0));
     for (phase, pos) in [(TouchPhase::Start, above_the_last), (TouchPhase::Move, below_the_second), (TouchPhase::Cancel, below_the_second)] {
@@ -705,7 +714,7 @@ fn a_box_drawn_with_a_finger_selects_the_notes_in_it() {
     let rect = panel(&h.ctx);
     let of = |h: &Harness<'_, SoundApp>, pitch: u8, start: f32| {
         let x = rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0);
-        pos2(x, rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll)
+        pos2(x, rect.top() + roll_top(h) + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll)
     };
     // Around the last two of the three notes.
     let (from, to) = (of(&h, 68, 250.0), of(&h, 60, 700.0));
