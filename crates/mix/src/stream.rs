@@ -227,7 +227,7 @@ pub fn stream_cache_default() -> u64 {
 /// lets the app use of it.
 fn installed_memory() -> Option<u64> {
     use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
-    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).ok()?;
     let total = system.total_memory();
     // The limits on the app's own cgroup and those above it, else the one at the root it sees,
     // which is a container's when its own path can't be followed.
