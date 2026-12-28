@@ -1,13 +1,14 @@
 //! Step grid on a MIDI clip: set or clear one step of one pitch, fill or randomize rows, swing the off-beat steps, and
 //! read the grid back.
-//! Turning a step on adds a note at its start, one step long. A note belongs to the step whose start is nearest.
+//! Turning a step on adds a note at its start, one step long; a swung step's note starts later and ends with the step. A
+//! note belongs to the step whose start is nearest.
 use super::midi::{note_map, pressure_follows, seq_mut, seq_ref};
 use super::{CommandSpec, always, bad, clip_id};
 use crate::clip_effects::step_swing_key;
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::{CtrlKind, MAX_EVENTS, Note, XorShift};
+use soundcraft_midi::{MAX_EVENTS, Note, XorShift};
 use soundcraft_model::ClipId;
 use soundcraft_time::TICKS_PER_QUARTER;
 use std::collections::{BTreeMap, HashMap};
@@ -19,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Step",
             [],
             None,
-            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps are 0-based and lie on the grid of the song's bars, so step 0 starts at the grid line nearest to the clip start (counted from the bar the clip begins in) and the others follow at even distances, also past a bar the grid doesn't fill, so there two clips can have their steps in different places; a step at either end counts when at least half of it is in the clip; a note belongs to the step whose start is nearest to its own; idempotent: on adds one note of that pitch, one step long (velocity default 100; a step 0 that starts before the clip gets its note at the clip start, shorter by the part before it); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch that belong to the step; a call that changes nothing adds no undo step",
+            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps are 0-based and lie on the grid of the song's bars, so step 0 starts at the grid line nearest to the clip start (counted from the bar the clip begins in) and the others follow at even distances, also past a bar the grid doesn't fill, so there two clips can have their steps in different places; a step at either end counts when at least half of it is in the clip; a note belongs to the step whose start is nearest to its own; idempotent: on adds one note of that pitch, one step long (velocity default 100; a step 0 that starts before the clip gets its note at the clip start, shorter by the part before it; an off-beat step of a clip with a swing gets its note later, ending with the step, see midi.step_swing); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch that belong to the step; a call that changes nothing adds no undo step",
             always,
             step_set
         ),
@@ -380,7 +381,7 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
     // The sixteenths, whatever grid the steps were set with.
     let l = layout(e, CMD, &json!({}), id)?;
     let new = swing_ticks(percent);
-    let (mut before, mut after, mut ends) = (Vec::new(), Vec::new(), BTreeMap::new());
+    let (mut before, mut after) = (Vec::new(), Vec::new());
     let (c, _, note_map) = edit_notes(e, CMD, id, |notes| {
         before = notes.iter().map(|(_, n)| *n).collect();
         let mut counts = Counts::default();
@@ -398,29 +399,15 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
                 n.length = end - start;
             }
             n.start = start;
-            let end = start.saturating_add(n.length);
-            ends.entry((n.channel, n.pitch, start)).and_modify(|e: &mut i64| *e = end.max(*e)).or_insert(end);
             counts.updated += 1;
         }
-        // With the lengths they had: a start that moves while the end stays is no trim here.
-        after = before.iter().zip(notes.iter()).map(|(old, (_, new))| Note { start: new.start, ..*old }).collect();
+        after = notes.iter().map(|(_, n)| *n).collect();
         counts
     })?;
     if c.updated > 0 {
         let ctrls = &mut seq_mut(e, id, CMD)?.ctrls;
-        let ticks: Vec<i64> = ctrls.iter().map(|c| c.tick).collect();
+        // Aftertouch of a note that keeps its end keeps its time, so swinging back restores it.
         pressure_follows(ctrls, &before, &after, false);
-        // Where the note's end stayed, what would go past it stops there, still on the note unless it is the release.
-        for (c, was) in ctrls.iter_mut().zip(ticks).filter(|(c, was)| c.tick > *was) {
-            let CtrlKind::PolyPressure(key) = c.kind else { continue };
-            let last = i64::from(c.value != 0);
-            let begun = ends.range((c.channel, key, i64::MIN)..=(c.channel, key, c.tick));
-            // A shorter note can begin and end while the one the event belongs to goes on.
-            let note = begun.clone().rev().find(|(_, end)| **end - last >= was).or_else(|| begun.clone().next_back());
-            if let Some((_, end)) = note {
-                c.tick = c.tick.min(end - last).max(was);
-            }
-        }
         ctrls.sort_by_key(|c| c.tick);
     }
     let key = step_swing_key(id);
