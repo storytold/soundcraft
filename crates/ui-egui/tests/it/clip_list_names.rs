@@ -95,6 +95,10 @@ fn the_files_and_clips_switches_narrow_the_list_and_nothing_else() {
     assert_eq!((rows(&h).0.len(), rows(&h).1.len()), (2, 0), "only files");
     assert_eq!(h.state().engine.session().edit.selected_clips.len(), 1, "a hidden clip stays selected");
 
+    for wrong in [json!("false"), json!(0), json!(null)] {
+        assert!(h.state_mut().run("view.clip_list_files", json!({"value": wrong})).is_err(), "a value that is not true or false is refused");
+    }
+    assert!(h.state().ui.clip_list_files, "a refused value leaves the switch as it was");
     h.state_mut().run("view.clip_list_clips", json!({"value": true})).unwrap();
     h.state_mut().run("view.clip_list_files", json!({"value": false})).unwrap();
     h.run_steps(2);

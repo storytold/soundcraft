@@ -209,7 +209,7 @@ selects the track and then does the same with `"reveal":true`, so showing a hidd
 A track nested in 64 or more folders can't be shown: `track.scroll_to` refuses it and leaves the selection as it was.
 
 `view.clip_list_files` and `view.clip_list_clips` turn the Clip List's Files and Clips switches on or off (`{"value":false}` sets
-one, without `value` it flips) and return `{"value"}`. They change only which rows the list shows, together with its search. The
+one, without `value` it flips; a `value` that is not `true` or `false` is refused) and return `{"value"}`. They change only which rows the list shows, together with its search. The
 switches are saved with the window's state, as `clip_list_files` and `clip_list_clips` in `ui.set` and `ui.inspect`.
 
 `view.mix_find {"text":"pad, keys"}` keeps only the Mix window strips whose names contain one of the
