@@ -1697,17 +1697,39 @@ impl LivePlugins for PlayerLive {
 /// opens first on (see [`devices::open_in_order`]), open the input at the rate the output is about
 /// to open at (`want`: the session's, `want_ch`: the main mix's width). `Some` with the output
 /// device and the input when the two are one device, else `None`.
-fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, _want_ch: u16) -> Option<(cpal::Device, Option<record::Recorder>)> {
+fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u16) -> Option<(cpal::Device, Option<record::Recorder>)> {
     let name = host.id().name();
     let find = |output| devices::chosen_or_default(host, cfg, output);
     // The rates the output tries: the chosen one, then the session's.
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want)).collect();
     let set_rate = |d: &cpal::Device| name == "ASIO" && stream::set_driver_rate(d, &rates);
-    let open = |_output: &cpal::Device, input: &cpal::Device| {
-        let rate = cfg.sample_rate.unwrap_or(want);
+    let open = |output: &cpal::Device, input: &cpal::Device| {
+        let at = output_config(output, want, want_ch, cfg).ok()?.0.sample_rate;
+        let Some(rate) = input_first_rate(at, |rate| record::offers_input_rate(input, rate)) else {
+            log::info!("audio input not opened with the output: it does not offer {at} Hz, the rate the output opens at");
+            return None;
+        };
         record::Recorder::open_first(cfg, input, rate).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
     };
     devices::open_in_order(name, find, set_rate, open)
+}
+
+/// The rate an input opened first asks for: the rate the output is about to open at (`output`:
+/// the chosen one when the device offers it, else the session's), when the input offers it
+/// (`offers`). Asked for another rate (the chosen one the device lacks, or its own), the input
+/// would open at a rate the output then changes under it: on Core Audio that invalidates the input
+/// as soon as it opened. An input that does not offer the output's rate is not opened first.
+fn input_first_rate(output: u32, offers: impl Fn(u32) -> bool) -> Option<u32> {
+    offers(output).then_some(output)
+}
+
+#[test]
+fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
+    // 96 kHz chosen on another interface; this one runs at 48 kHz and offers 44.1 and 48 kHz; the
+    // session is at 44.1 kHz, which is what the output opens at.
+    let offers = |rate| matches!(rate, 44_100 | 48_000);
+    assert_eq!(input_first_rate(44_100, offers), Some(44_100), "the output's rate, not the chosen 96 kHz nor the device's 48 kHz");
+    assert_eq!(input_first_rate(96_000, offers), None, "an input that lacks the output's rate is not opened first");
 }
 
 /// Whether an input opened first under audio system `host` still captures once the output opened,

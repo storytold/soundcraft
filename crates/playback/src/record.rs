@@ -601,7 +601,8 @@ impl Recorder {
     /// the output's device (see `Player::with_input`): at the rate the output is about to open at,
     /// so that the output's open does not change the device's rate under it (on Core Audio that
     /// invalidates the input as soon as it opened). An input that does not offer `rate` is not
-    /// opened here: it opens on the first record or monitor, as on two devices.
+    /// opened first (see `input_first_rate`): it opens on the first record or monitor, as on two
+    /// devices.
     pub(crate) fn open_first(audio: &crate::AudioConfig, device: &cpal::Device, rate: u32) -> Result<Recorder, String> {
         let audio = crate::AudioConfig { sample_rate: Some(rate), ..audio.clone() };
         let mut r = Recorder::open_from(&audio, std::iter::once(device.clone()), false, 1)?;
@@ -967,6 +968,13 @@ impl Recorder {
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
         (takes, problem.or(slow))
     }
+}
+
+/// Whether `device` offers an input at `rate` in a format the input stream decodes.
+pub(crate) fn offers_input_rate(device: &cpal::Device, rate: u32) -> bool {
+    use cpal::traits::DeviceTrait;
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
+    pick_input_config(&configs, rate).is_some()
 }
 
 /// Whether the audio input `audio` chooses (none: the default) is listed now. A chosen input that
