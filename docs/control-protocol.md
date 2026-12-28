@@ -166,12 +166,20 @@ The `setup.current_timecode` command refuses a `timecode` the session's timecode
 
 - Tracks: id (number) or name (`"Kick"`).
 - Clips: id (from `session.inspect`).
-- Positions: samples (`96000`), seconds (`{"seconds": 2.5}`), or a time string in any timebase,
+- Timeline positions: samples (`96000`), seconds (`{"seconds": 2.5}`), or a time string in any timebase,
   optionally prefixed: `"bars_beats:5|1|000"`, `"min_secs:0:12.500"`, `"timecode:00:00:10:00"`,
-  `"samples:48000"`.
+  `"samples:48000"`. Timeline commands using the shared position parser also accept
+  `{"beats": 8}` (quarter notes from session start) and `{"bars": "5:1"}` (displayed bar and
+  one-based beat in that bar's meter). The session tempo map resolves both. Use one unit per object.
 - MIDI ticks (`start_ticks`, `length_ticks`, and wherever a command's parameters say ticks): 960 per
   quarter note, so a 4/4 bar is 3840.
-- Ranges: `start` + `end` (or `start` + `length`); omitted = the current edit selection.
+- Ranges: supply `start` and `end`, or `start` and `length`. For a shared range length,
+  `{"beats": 2}` counts quarter notes from `start`, or from the edit selection start if omitted.
+  The tempo map measures this length from the nearest tick to that start, with the amount
+  rounded to whole ticks. The resulting sample length is added to the original sample start.
+  For a range boundary at a displayed bar and beat, use `end: {"bars": "5:1"}`. Standalone clip
+  lengths and gaps, fixed offsets, and pre/post-roll still use their existing sample or time
+  inputs. Omit range fields to use the current edit selection.
 
 ## Examples
 
