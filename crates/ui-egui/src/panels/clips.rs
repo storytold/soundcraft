@@ -82,6 +82,8 @@ fn clip_labels(s: &soundcraft_model::Session) -> std::collections::HashMap<u64, 
         *total.entry(c.name.as_str()).or_default() += 1;
     }
     let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    // Two different stored names can produce the same numbered label after marking a subset.
+    let mut assigned = std::collections::HashSet::new();
     let mut labels = subset_labels(s);
     for c in clips() {
         let mut label = labels.get(&c.id.0).copied().unwrap_or_default();
@@ -91,7 +93,8 @@ fn clip_labels(s: &soundcraft_model::Session) -> std::collections::HashMap<u64, 
             loop {
                 *n += 1;
                 label.number = Some(*n);
-                if !total.contains_key(label.shown(&c.name).as_str()) {
+                let shown = label.shown(&c.name);
+                if !total.contains_key(shown.as_str()) && assigned.insert(shown) {
                     break;
                 }
             }
@@ -461,18 +464,25 @@ mod tests {
     }
 
     #[test]
-    fn a_subset_marker_never_borrows_a_literal_name_and_filters_by_its_shown_name() {
-        let (mut s, ids) = session_of(&["Kick", "Kick (subset)", "Kick (subset) (1)"]);
-        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 200]] };
-        let source = soundcraft_engine::io::add_source(&mut s, "Kick", audio, None, soundcraft_model::FileFormat::Wav);
-        let t = s.tracks[0].id;
-        let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
-        c.content = soundcraft_model::ClipContent::Audio { source, offset: 0 };
-        let labels = clip_labels(&s);
-        let name = labels[&ids[0]].shown("Kick");
-        assert_eq!(name, "Kick (subset) (2)");
-        assert_eq!(clip_rows(&s, &name.to_lowercase(), ALL, &labels).len(), 1);
-        assert_eq!(s.tracks[0].clips()[0].name, "Kick");
+    fn subset_labels_avoid_both_literal_names_and_numbers_given_to_other_rows() {
+        for names in
+            [["Kick", "Kick (subset)", "Kick (subset) (1)"], ["Kick", "Kick (subset)", "Kick (subset)"], ["Kick (subset)", "Kick (subset)", "Kick"]]
+        {
+            let (mut s, ids) = session_of(&names);
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 200]] };
+            let source = soundcraft_engine::io::add_source(&mut s, "Kick", audio, None, soundcraft_model::FileFormat::Wav);
+            let t = s.tracks[0].id;
+            let clips = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+            let part = clips.iter_mut().find(|c| c.name == "Kick").unwrap();
+            part.content = soundcraft_model::ClipContent::Audio { source, offset: 0 };
+            let labels = clip_labels(&s);
+            let shown: Vec<_> = names.iter().zip(&ids).map(|(n, id)| labels.get(id).copied().unwrap_or_default().shown(n)).collect();
+            assert_eq!(shown.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{shown:?}");
+            for name in shown.iter().filter(|name| name.contains(") (")) {
+                assert_eq!(clip_rows(&s, &name.to_lowercase(), ALL, &labels).len(), 1, "{name}");
+            }
+            assert_eq!(s.tracks[0].clips().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), names);
+        }
     }
 
     #[test]
