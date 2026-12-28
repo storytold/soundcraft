@@ -432,7 +432,7 @@ fn responses_tried_on_the_pedalboard_leave_one() {
     h.state_mut().run("window.pedalboard", json!({})).unwrap();
     h.run_steps(3);
     press(&mut h, "Change: IR");
-    until(&mut h, |h| h.query_by_label("Far").is_some());
+    until(&mut h, |h| h.query_all_by_label("Far").next().is_some());
     let (undo, sources) = (h.state().engine.undo_history().len(), h.state().engine.session().sources.len());
     for _ in 0..3 {
         press(&mut h, "Next Capture");

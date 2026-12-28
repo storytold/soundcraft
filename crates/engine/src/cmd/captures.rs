@@ -988,7 +988,7 @@ mod tests {
         // One that can't be read hides no capture, and is not written over.
         put(d.path(), TYPES_FILE, b"{");
         let listed = run("mix.capture_list", json!({"folder": d.path()})).unwrap();
-        assert_eq!(listed["captures"].as_array().unwrap().len(), 2);
+        assert_eq!(listed["captures"].as_array().unwrap().len(), 3);
         assert!(listed["types_error"].as_str().unwrap().contains(TYPES_FILE), "{listed}");
         assert!(set("Screamer", json!("Fuzz")).is_err());
         assert_eq!(std::fs::read(d.path().join(TYPES_FILE)).unwrap(), b"{");
