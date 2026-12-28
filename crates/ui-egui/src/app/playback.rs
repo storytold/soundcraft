@@ -500,11 +500,31 @@ impl SoundApp {
         match r.retry_arm(&|| player.map_or(still, soundcraft_playback::Player::position)) {
             Ok(soundcraft_playback::record::Armed::At(at)) => {
                 self.signal.new_take();
+                if waiting.from_stop && self.is_playing() {
+                    self.stop_for_pass_from_stop();
+                }
                 self.begin_recording(waiting.takes, Some(at), waiting.asked, waiting.from_stop);
             }
             Ok(soundcraft_playback::record::Armed::Waiting) => self.record_arming = Some(waiting),
             Err(err) => self.ui.status = crate::localized_format!("Cannot record: {err}", err = err),
         }
+    }
+
+    /// Stop the playback that Play started while a pass from stop waited to be armed, before that
+    /// pass starts the transport from its pre-roll: the audio engine then reads the pass and its
+    /// start as from stop, and times the take from where it starts, not from where playback was.
+    /// The insertion point and the selection the pass records into stay; an automation pass of
+    /// that playback ends, as at a Stop.
+    fn stop_for_pass_from_stop(&mut self) {
+        if let Some(p) = &self.player {
+            p.stop();
+            p.set_speed(1.0);
+        }
+        self.engine.transport.playing = false;
+        self.write_automation();
+        self.sim = None;
+        self.play_loop = None;
+        self.play_end = None;
     }
 
     /// Record pressed (into `asked`, see `start_recording`): start a pass, or end the one
@@ -869,7 +889,7 @@ impl SoundApp {
             let grace = (3 * period + device_round_trip(output, input).unwrap_or_default()).min(std::time::Duration::from_secs(1));
             let bound = until.checked_add(grace).unwrap_or(until);
             self.take_tail = Some(TakeTail { until, frames, bound, end: self.take_end(midi_pass, false) });
-        } else if let Some(r) = &self.recorder {
+        } else if let Some(r) = &mut self.recorder {
             r.stop_capture();
         }
         midi_pass
@@ -1030,7 +1050,7 @@ impl SoundApp {
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
-        if let Some(r) = &self.recorder {
+        if let Some(r) = &mut self.recorder {
             r.stop_capture();
         }
         self.take_unread = false;
@@ -1248,7 +1268,12 @@ impl SoundApp {
     /// changes nothing. Returns what it did, in English, for the reply to a control request
     /// ([`Self::cancel_take_requested`]); the status line is in the interface's language.
     fn cancel_take(&mut self) -> serde_json::Value {
+        // A pass still waiting for its input to be armed never starts: nothing was recorded.
+        let waited = self.cancel_arming();
         if !self.engine.transport.recording {
+            if waited && !self.is_playing() {
+                return json!({"result": "nothing", "reason": "no take was recording yet: the record pass waiting to start was given up"});
+            }
             if self.is_playing() {
                 self.stop_play();
                 return json!({"result": "stopped", "reason": "no take was recording; playback stopped"});
@@ -1990,6 +2015,15 @@ impl SoundApp {
     /// follows in the same batch: the selection its command set came after the stop, so the stop
     /// keeps it.
     fn locate_then_stop(&mut self, at: Samples, loop_only: bool, cue_after: bool) {
+        // A pass still waiting for its input to be armed ends here as a pass would: it never
+        // starts, and the transport stops at `at`.
+        if !self.engine.transport.recording && self.record_arming.is_some() && (self.play_loop.is_some() || !loop_only) {
+            self.cancel_arming();
+            self.locate(at);
+            self.selection_cued = cue_after;
+            self.stop_play();
+            return;
+        }
         if !(self.engine.transport.recording && (self.play_loop.is_some() || !loop_only)) {
             self.locate(at);
             return;
@@ -3854,6 +3888,51 @@ mod tests {
         assert_eq!((app.record_start, app.punch), (240_000 - pre, Some(sel)), "from its pre-roll, into its punch range");
         assert_eq!(app.take_plan.as_ref().map(|p| (p.start, p.punch)), Some((240_000 - pre, Some(sel))));
         assert_eq!(app.engine.transport.position, 240_000 - pre, "the transport starts at the pre-roll");
+        app.stop_play();
+    }
+
+    /// The same with a running audio engine: playback Play started is stopped before the pass
+    /// starts from its pre-roll, so the audio engine times the take (its record stamp) from where
+    /// the pass starts, not from where Play had got to.
+    #[test]
+    fn a_pass_from_stop_that_waited_through_play_is_timed_from_its_pre_roll() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.autosave_dir = Some(dir.path().to_path_buf());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        app.run("edit.select", json!({"tracks": [track], "start": 480_000, "end": 528_000})).unwrap();
+        app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+        let from = 480_000 - app.engine.session().edit.pre_roll;
+        app.recorder = Some(recorder_held_up());
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_some(), "the pass waits: {}", app.ui.status);
+        app.engine.transport_requests.push(TransportRequest::PlayFrom(1_000_000));
+        app.handle_transport(0.0);
+        let started = std::time::Instant::now();
+        while app.player.as_ref().is_some_and(|p| p.position() < 1_004_800) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "playback runs");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if let Some(r) = &app.recorder {
+            r.input_callback_for_test();
+        }
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording && app.record_start == from, "a pass from stop: {} {}", app.record_start, app.ui.status);
+        let player = app.player.as_ref().unwrap();
+        let started = std::time::Instant::now();
+        let stamp = loop {
+            if let Some((begun, _)) = player.take_start_stamps(None, None, 48_000.0) {
+                break begun;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "the pass is stamped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!((stamp.sample - from as f64).abs() < 4_800.0, "stamped at its start {from}, not where Play had got to: {}", stamp.sample);
         app.stop_play();
     }
 

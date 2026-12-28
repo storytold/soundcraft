@@ -152,6 +152,9 @@ fn start_opening(app: &mut SoundApp, id: &str, params: Value, answering: bool) -
     let worker = held.filter(|(_, was)| Some(*was) == now).map(|(loaded, _)| already_read(loaded));
     app.opening.installed = None;
     let leaving = app.engine.session_arc();
+    // A record pass still waiting to be armed belongs to the session that is being left: it never
+    // starts while the new one is read.
+    app.cancel_arming();
     app.opening.job = Some(Job { id: id.to_owned(), params, path, stamp: now, roots, leaving, progress: Arc::default(), worker, answered });
     if let Some(done) = advance(app, QUICK) {
         if done.is_err() {
@@ -646,6 +649,19 @@ mod tests {
         app.dialogs.open = None;
         h.run_steps(2);
         assert_eq!(h.state().ui.status, "", "the reason went with the form");
+    }
+
+    /// A record pass waiting for its input to be armed when a session is opened in the background
+    /// is given up: it never starts while the new session is read (the new one would then drop it).
+    #[test]
+    fn opening_a_session_gives_up_a_pass_waiting_to_be_armed() {
+        let saved = Saved::new("waiting-pass");
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true });
+        let _ = run(&mut app, "session.open", json!({"path": saved.song()}));
+        assert!(app.record_arming.is_none(), "the waiting pass is given up");
+        app.handle_transport(0.0);
+        assert!(!app.engine.transport.recording);
     }
 
     /// A new request, not the answer to the question, reads the session for itself.
