@@ -62,6 +62,59 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
     None
 }
 
+/// Check for a weak fundamental beneath a strong low-order harmonic.
+fn upper_register_fundamental(frame: &[f32], sr: f32, hz: f32) -> f32 {
+    // Above the old 1600 Hz ceiling, YIN can accept a strong harmonic before finding
+    // the fundamental. Leave estimates in the old range unchanged.
+    if hz <= 1600.0 {
+        return hz;
+    }
+    let n = frame.len() as f32;
+    let mean = frame.iter().sum::<f32>() / n;
+    let energy = frame.iter().map(|&sample| (sample - mean).powi(2)).sum::<f32>();
+    let ac_rms = (energy / n).sqrt();
+
+    let amplitude_at = |frequency: f32| {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, &sample) in frame.iter().enumerate() {
+            let phase = std::f32::consts::TAU * i as f32;
+            let window = 0.5 - 0.5 * (phase / (n - 1.0)).cos();
+            let (s, c) = (phase * (frequency / sr)).sin_cos();
+            re += window * (sample - mean) * c;
+            im += window * (sample - mean) * s;
+        }
+        // Hann coherent gain is 1/2: the single-sided amplitude is ~4 |X| / n.
+        4.0 * re.hypot(im) / n
+    };
+
+    // Test a bounded set of low-order harmonics. A mere period multiple is not
+    // enough: there must be a measurable spectral component at the lower frequency.
+    // Start low so a measurable middle harmonic cannot hide the fundamental.
+    for harmonic in [5.0, 4.0, 3.0, 2.0] {
+        let center = hz / harmonic;
+        let center_amplitude = amplitude_at(center);
+        // A dominant second harmonic can hide a fundamental 26 dB below it.
+        // Keep the more conservative gate for longer-period alternatives.
+        let minimum_amplitude = if harmonic == 2.0 { 0.06 } else { 0.1 } * ac_rms;
+        let candidate = if center_amplitude > minimum_amplitude {
+            Some(center)
+        } else if harmonic == 2.0 && center_amplitude > 0.5 * minimum_amplitude {
+            // At high pitches, the short YIN lag can bias the half-frequency
+            // probe. Check only its immediate neighbors, at half a DFT bin.
+            let half_bin = 0.5 * sr / n;
+            [center - half_bin, center + half_bin].into_iter().find(|&candidate| amplitude_at(candidate) > minimum_amplitude)
+        } else {
+            None
+        };
+        if let Some(candidate) = candidate {
+            // Refine at the longer period: a small lag error at the harmonic
+            // can move the divided estimate into the neighboring MIDI note.
+            return yin(frame, sr, candidate * 0.9, candidate * 1.1, 0.15).unwrap_or(candidate);
+        }
+    }
+    hz
+}
+
 /// Convert mono audio to notes: frames of `hop` samples, pitch per frame, then runs of the same
 /// semitone at least `min_frames` long become notes.
 pub fn audio_to_notes(audio: &[f32], sample_rate: f32) -> Vec<DetectedNote> {
@@ -75,7 +128,9 @@ pub fn audio_to_notes(audio: &[f32], sample_rate: f32) -> Vec<DetectedNote> {
         let Some(frame) = audio.get(pos..pos + win) else { break };
         let rms = (frame.iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt();
         let pitch = if rms > 0.01 {
-            yin(frame, sr, 50.0, 1600.0, 0.15).map(|f| (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8)
+            yin(frame, sr, 50.0, (sr * 0.45).min(5000.0), 0.15)
+                .map(|hz| upper_register_fundamental(frame, sr, hz))
+                .map(|f| (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8)
         } else {
             None
         };
@@ -117,6 +172,37 @@ mod tests {
     }
 
     #[test]
+    fn biased_second_harmonic_estimate_still_recovers_a_weak_high_note() {
+        let sr = 48_000.0;
+        for (gain, expected) in [(0.02, 98), (0.0, 110)] {
+            let samples: Vec<_> = (0..4800)
+                .map(|i| {
+                    let phase = std::f32::consts::TAU * i as f32 * 2349.318 / sr;
+                    gain * phase.sin() + 0.4 * (2.0 * phase).sin()
+                })
+                .collect();
+            let pitches: Vec<_> = audio_to_notes(&samples, sr).iter().map(|note| note.pitch).collect();
+            assert_eq!(pitches, [expected], "fundamental gain {gain}");
+        }
+    }
+
+    #[test]
+    fn weak_fundamental_survives_dominant_second_harmonic() {
+        for sr in [44_100.0, 48_000.0] {
+            for (fundamental_gain, expected) in [(0.02, 81), (0.0, 93)] {
+                let samples: Vec<_> = (0..(0.4 * sr) as usize)
+                    .map(|i| {
+                        let phase = std::f32::consts::TAU * i as f32 * 880.0 / sr;
+                        fundamental_gain * phase.sin() + 0.4 * (2.0 * phase).sin()
+                    })
+                    .collect();
+                let pitches: Vec<_> = audio_to_notes(&samples, sr).iter().map(|note| note.pitch).collect();
+                assert_eq!(pitches, [expected], "sample rate {sr}, fundamental gain {fundamental_gain}");
+            }
+        }
+    }
+
+    #[test]
     fn yin_finds_a440() {
         let t = tone(440.0, 0.1, 48_000.0);
         let f = yin(&t[..2048], 48_000.0, 50.0, 1600.0, 0.15).unwrap();
@@ -132,6 +218,92 @@ mod tests {
         let n = audio_to_notes(&a, sr);
         let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
         assert_eq!(pitches, vec![60, 67], "{n:?}");
+    }
+
+    #[test]
+    fn high_piano_tones_are_not_octave_down() {
+        for sr in [44_100.0, 48_000.0] {
+            for (f, p) in [(1046.5, 84), (2093.0, 96), (4186.01, 108)] {
+                let n = audio_to_notes(&tone(f, 0.4, sr), sr);
+                let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
+                assert_eq!(pitches, vec![p], "{sr} Hz, {f} Hz: {n:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn high_passed_noise_is_unvoiced_at_common_sample_rates() {
+        for sr in [44_100.0, 48_000.0] {
+            let mut rng = 0xD1B5_4A32_u32;
+            let mut previous = 0.0;
+            // Synthetic hiss: first-difference deterministic white noise to emphasize treble.
+            let noise: Vec<_> = (0..(0.4 * sr) as usize)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    let white = (rng >> 8) as f32 / (1_u32 << 23) as f32 - 1.0;
+                    let high_passed = (white - previous) * 0.25;
+                    previous = white;
+                    high_passed
+                })
+                .collect();
+            let notes = audio_to_notes(&noise, sr);
+            assert!(notes.is_empty(), "{sr} Hz: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn strong_second_harmonic_is_not_octave_up() {
+        for sr in [44_100.0, 48_000.0] {
+            let harmonic_tone = |f: f32, ratio: f32| -> Vec<f32> {
+                (0..(0.4 * sr) as usize)
+                    .map(|i| {
+                        let phase = i as f32 * f * std::f32::consts::TAU / sr;
+                        (phase.sin() + ratio * (2.0 * phase).sin()) * 0.5 / (1.0 + ratio)
+                    })
+                    .collect()
+            };
+            // The 1760 Hz case is a pure, unaccompanied tone: it must stay up.
+            for (f, ratio, p) in [(880.0, 4.0, 81), (1000.0, 5.0, 83), (1760.0, 0.0, 93)] {
+                let n = audio_to_notes(&harmonic_tone(f, ratio), sr);
+                let pitches: Vec<u8> = n.iter().map(|x| x.pitch).collect();
+                assert_eq!(pitches, vec![p], "{sr} Hz, {f} Hz x{ratio}: {n:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn strong_higher_harmonics_preserve_the_fundamental_note() {
+        for sr in [44_100.0, 48_000.0] {
+            // Synthesized monophonic tones with a weak fundamental and a dominant harmonic.
+            for (fundamental, harmonic, second_amplitude, pitch) in [(1200.0, 3.0, 0.0, 86), (1000.0, 4.0, 0.1, 83), (800.0, 5.0, 0.0, 79)] {
+                let audio: Vec<_> = (0..(0.4 * sr) as usize)
+                    .map(|i| {
+                        let phase = i as f32 * fundamental * std::f32::consts::TAU / sr;
+                        0.1 * phase.sin() + second_amplitude * (2.0 * phase).sin() + 0.4 * (harmonic * phase).sin()
+                    })
+                    .collect();
+                let notes = audio_to_notes(&audio, sr);
+                assert_eq!(notes.iter().map(|n| n.pitch).collect::<Vec<_>>(), [pitch], "{sr} Hz, {fundamental} Hz x{harmonic}: {notes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dc_offset_or_absent_fundamental_is_not_evidence_for_a_lower_note() {
+        let sr = 48_000.0;
+        for (cycles, dc, a, b, c, pitch) in [(7.0, 0.5, 0.04, 0.0, 0.0, 51), (41.0, 0.0, 0.0, 0.3, 0.3, 81), (83.0, 0.0, 0.0, 0.3, 0.3, 93)] {
+            let freq = cycles * sr / 2208.0;
+            let signal: Vec<_> = (0..19200)
+                .map(|i| {
+                    let phase = std::f32::consts::TAU * freq * i as f32 / sr;
+                    dc + a * phase.sin() + b * (2.0 * phase).sin() + c * (3.0 * phase).sin()
+                })
+                .collect();
+            let pitches: Vec<_> = audio_to_notes(&signal, sr).into_iter().map(|n| n.pitch).collect();
+            assert_eq!(pitches, vec![pitch]);
+        }
     }
 
     #[test]

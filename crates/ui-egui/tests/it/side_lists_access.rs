@@ -43,8 +43,11 @@ fn the_focused_clip_filter_announces_its_name_and_search_text() {
     h.get_by_role_and_label(Role::Button, "Before clips").focus();
     h.run_steps(2);
     assert!(h.get_by_role_and_label(Role::Button, "Before clips").is_focused());
-    h.key_press_modifiers(Modifiers::NONE, Key::Tab);
-    h.run_steps(2);
+    // The first Tab stops at the list's Keyboard Focus button.
+    for _ in 0..2 {
+        h.key_press_modifiers(Modifiers::NONE, Key::Tab);
+        h.run_steps(2);
+    }
     let field = h.get_by_role_and_label(Role::TextInput, "Rechercher des clips");
     assert!(field.is_focused(), "Tab reaches the named text field");
     assert!(field.value().unwrap_or_default().is_empty(), "the hint is not the field's value");
@@ -56,8 +59,10 @@ fn the_focused_clip_filter_announces_its_name_and_search_text() {
     assert_eq!(field.value().as_deref(), Some("KICK"));
     assert!(paints(&h, "Granite Kick") && !paints(&h, "Silver Snare"), "the typed value still filters by clip name");
 
-    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
-    h.run_steps(2);
+    for _ in 0..2 {
+        h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+        h.run_steps(2);
+    }
     assert!(h.get_by_role_and_label(Role::Button, "Before clips").is_focused(), "Shift+Tab leaves the field");
 }
 

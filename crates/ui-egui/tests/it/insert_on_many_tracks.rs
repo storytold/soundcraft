@@ -46,9 +46,10 @@ fn effect() -> &'static soundcraft_dsp::PluginInfo {
     soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.id != "gain").unwrap()
 }
 
-/// Opens Vox's empty slot A and picks `plugin` with `mods` held.
+/// Opens the quick menu of Vox's empty slot A (a right-click; a click opens the slot panel) and picks `plugin` with
+/// `mods` held.
 fn pick_on_vox(h: &mut Harness<SoundApp>, plugin: &soundcraft_dsp::PluginInfo, mods: Modifiers) {
-    h.get_by_label("Insert A for Vox").click();
+    h.get_by_label("Insert A for Vox").click_secondary();
     h.run_steps(3);
     h.get_by_label(&format!("{:?}", plugin.category)).hover();
     h.run_steps(3);
@@ -86,7 +87,7 @@ fn painted(h: &Harness<SoundApp>, text: &str) -> bool {
 #[test]
 fn the_picker_search_describes_the_modifiers() {
     let mut h = harness();
-    h.get_by_label("Insert A for Vox").click();
+    h.get_by_label("Insert A for Vox").click_secondary();
     h.run_steps(3);
     let mac = h.ctx.os().is_mac();
     let (selected, all) = (display_shortcut("Alt+Shift", mac), display_shortcut("Alt", mac));
@@ -237,7 +238,7 @@ fn alt_inserts_on_every_track() {
 fn alt_shift_enter_in_the_search_inserts_on_the_selected_tracks() {
     let plugin = effect();
     let mut h = harness();
-    h.get_by_label("Insert A for Bass").click();
+    h.get_by_label("Insert A for Bass").click_secondary();
     h.run_steps(3);
     h.event(egui::Event::Text(plugin.name.into()));
     h.run_steps(2);
