@@ -19,6 +19,8 @@ mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
+pub(crate) use instrument_drag::{drop_instrument, instrument_targets};
+pub(crate) use plugin_menu::instrument_choices;
 mod route_context;
 mod routing;
 mod send_drag;
@@ -119,6 +121,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // This window's own bypass gesture: its pointer and pass are not the main window's. Shown
         // inside the main window instead, the main window's pass runs it.
         if ui.ctx().viewport_id() == id {
+            app.end_mix_pass(ui.ctx());
             finish_bypass_gesture(app, &ui.ctx().clone());
         }
         crate::app::status_live_region(ui, &mut app.ui, true);
@@ -136,6 +139,14 @@ fn dialog_in_main(app: &SoundApp) -> bool {
 /// The Mix window's own native window, while Mix is in a separate window.
 pub(crate) fn separate_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("soundcraft.mix")
+}
+
+/// The input of any window just before its pass, for eframe's `ViewportHooks::raw_input`: eframe doesn't call the app's
+/// `raw_input_hook` for the Mix window of its own, which is an immediate viewport. Leaves the input of other windows alone.
+pub fn separate_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if raw.viewport_id == separate_viewport() {
+        crate::app::mix_raw_input(ctx, raw);
+    }
 }
 
 /// Whether the pass under way is that of a Mix window of its own: a key pressed in it is Mix's.
@@ -1635,6 +1646,7 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
         }
     }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    app.fader_gesture_in_mix = pass_is_separate(app);
 }
 
 /// Mix, Output and Edit controls use the same group movement and undo key. While stopped,
@@ -2165,6 +2177,26 @@ mod tests {
                 app.run("edit.undo", json!({})).unwrap();
                 assert_eq!((stored(&app), shown(&app)), (by_hand, by_hand));
             }
+        }
+    }
+
+    /// What a Mix window's cancelled touch clears is told by the write: a fader moved in the main window's pass, such as the
+    /// one in Edit, is not the Mix window's, also after one that was.
+    #[test]
+    fn a_fader_write_records_whether_the_separate_mix_window_made_it() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+        let lead = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Lead"));
+        let ctx = egui::Context::default();
+        for (window, in_mix) in [(egui::ViewportId::ROOT, false), (super::separate_viewport(), true), (egui::ViewportId::ROOT, false)] {
+            let windows = [egui::ViewportId::ROOT, window].into_iter().map(|id| (id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: window, viewports: windows, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                app.docking_context = Some(ui.ctx().clone());
+                super::move_track_fader(&mut app, lead, 0.0, -4.0);
+            })
+            .textures_delta
+            .clear();
+            assert_eq!(app.fader_gesture_in_mix, in_mix, "a fader moved in {window:?}");
         }
     }
 

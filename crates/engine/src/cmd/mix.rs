@@ -1837,33 +1837,37 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let (linked, skipped) = match slot {
         PluginSlot::Insert(i) => {
             let mut edits = if changed { vec![(t, pi.id.to_string(), v)] } else { Vec::new() };
-            let linked = link_plugin_controls(e.session_mut(), t, i, &plugin, &[(pi.id.to_string(), v)], None, &mut edits);
+            let (mut linked, skipped) = linked_plugin_tracks(e.session(), t, i, &plugin);
+            if e.keeps_freeze_of(t, i) {
+                // The plugin reported the value by itself. It must not reach a track a freeze holds
+                // the sound of, which it would unfreeze.
+                let held = crate::freeze::held(e.session(), |t| t.frozen);
+                linked.retain(|t| !held.contains(t));
+            }
+            link_plugin_controls(e.session_mut(), &linked, i, &[(pi.id.to_string(), v)], None, &mut edits);
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);
             }
-            linked
+            (linked, skipped)
         }
         PluginSlot::Instrument => (Vec::new(), 0),
     };
     Ok(json!({"value": v, "param": pi.id, "id": pi.id, "name": pi.name, "linked": linked, "skipped": skipped}))
 }
 
-/// Linked plugin controls: siblings holding the same plugin in the same slot take the same values,
-/// by parameter id. An empty slot or a different plugin there is skipped. Returns how many
-/// siblings were linked and how many skipped. The siblings' values are set here, in this one
-/// command, so they share its undo step and nothing re-propagates from them. Each sibling value
-/// that changes is pushed to `edits`, for the in-place edit log.
+/// Linked plugin controls: the siblings in `linked` ([`linked_plugin_tracks`]) take the same values,
+/// by parameter id. Their values are set here, in this one command, so they share its undo step and
+/// nothing re-propagates from them. Each sibling value that changes is pushed to `edits`, for the
+/// in-place edit log.
 fn link_plugin_controls(
     s: &mut Session,
-    t: TrackId,
+    linked: &[TrackId],
     slot: usize,
-    plugin: &str,
     values: &[(String, f32)],
     preset: Option<&str>,
     edits: &mut Vec<(TrackId, String, f32)>,
-) -> (Vec<TrackId>, usize) {
-    let (linked, skipped) = linked_plugin_tracks(s, t, slot, plugin);
-    for &id in &linked {
+) {
+    for &id in linked {
         if let Some(i) = s.track_mut(id).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
             for (k, v) in values {
                 if i.params.insert(k.clone(), *v) != Some(*v) {
@@ -1875,7 +1879,6 @@ fn link_plugin_controls(
             }
         }
     }
-    (linked, skipped)
 }
 
 /// The tracks whose insert follows the controls of `plugin` in `slot` of `t`, and how many linked ones hold another.
@@ -1927,7 +1930,9 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
             let linked = if set.is_empty() {
                 (Vec::new(), 0)
             } else {
-                link_plugin_controls(e.session_mut(), t, i, &plugin, &set, preset.as_deref(), &mut edits)
+                let (linked, skipped) = linked_plugin_tracks(e.session(), t, i, &plugin);
+                link_plugin_controls(e.session_mut(), &linked, i, &set, preset.as_deref(), &mut edits);
+                (linked, skipped)
             };
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);
@@ -2770,11 +2775,53 @@ fn tracks_with_clip_gain(s: &Session, cmd: &str, mut tracks: Vec<TrackId>) -> Re
     if tracks.is_empty() { Err(bad(cmd, "only audio clips play clip gain: select an audio track")) } else { Ok(tracks) }
 }
 
+/// Whether the volume over `range`, that of the `lane` or else the `fader`, is anywhere another level than `at_rest`.
+pub(super) fn moves_volume(range: Option<soundcraft_time::Range>, lane: Option<&soundcraft_model::AutomationLane>, fader: f32, at_rest: f32) -> bool {
+    let Some(r) = range else { return false };
+    let Some(lane) = lane.filter(|l| !l.points.is_empty()) else { return fader != at_rest };
+    let inside = lane.points.iter().filter(|p| r.contains(p.at)).map(|p| p.value);
+    [r.start, r.end - 1].into_iter().map(|at| lane.value_at(at, fader)).chain(inside).any(|v| v != at_rest)
+}
+
+/// Refuses to move the volume line of a track that doesn't play it into a clip with a bypassed gain in `range`: that
+/// would throw the gain away for a volume nobody heard. `at_rest` gives the volume that leaves a clip as it is.
+pub(super) fn refuse_unheard_volume(
+    s: &Session,
+    cmd: &str,
+    tracks: &[TrackId],
+    range: soundcraft_time::Range,
+    at_rest: impl Fn(&soundcraft_model::Track) -> f32,
+) -> Result<()> {
+    let replaces = |t: &&soundcraft_model::Track| {
+        let lane = t.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty());
+        let moves = |c: &soundcraft_model::Clip| moves_volume(c.range().intersect(&range), lane, t.mixer.volume_db, at_rest(t));
+        lane.is_some() && t.clips().iter().any(|c| c.is_audio() && soundcraft_mix::clip_gain_bypassed(s, c.id) && moves(c))
+    };
+    match tracks.iter().filter_map(|t| s.track(*t)).filter(|t| !plays_volume_line(t)).find(replaces) {
+        Some(t) => Err(bad(
+            cmd,
+            format!(
+                "the volume automation of `{}` is not playing, and it would replace a bypassed clip gain: set the track to Read or end the bypass first",
+                t.name
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether the mode of `t` lets its volume line play.
+fn plays_volume_line(t: &soundcraft_model::Track) -> bool {
+    !matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write)
+}
+
 fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.volume_to_clip_gain", p)?;
     let r = range_param(e, "automation.volume_to_clip_gain", p)?;
     let tracks = tracks_with_clip_gain(e.session(), "automation.volume_to_clip_gain", tracks)?;
+    refuse_unheard_volume(e.session(), "automation.volume_to_clip_gain", &tracks, r, |t| t.mixer.volume_db)?;
     let s = e.session_mut();
+    let bypassed = crate::clip_effects::bypassed_gains(s);
+    let mut heard = Vec::new();
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
         let Some(lane) = tr.lane(&AutoParam::Volume).cloned().filter(|l| !l.points.is_empty()) else { continue };
@@ -2782,10 +2829,22 @@ fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         let lane_cleared = volume_lane_cleared(tr, &lane, r);
         if let Some(pl) = tr.playlist_mut() {
             for c in pl.clips.iter_mut().filter(|c| c.range().overlaps(&r)) {
+                // The volume has to be heard, so a gain that wasn't makes way for it. With none to move, it stays.
+                if bypassed.contains(&c.id) {
+                    if !moves_volume(c.range().intersect(&r), Some(&lane), base, base) {
+                        continue;
+                    }
+                    c.gain_db = 0.0;
+                    c.gain_env.clear();
+                    heard.push(c.id);
+                }
                 bake_volume_into_clip(c, &lane, base, r, lane_cleared);
             }
         }
         reset_volume_lane(tr, &lane, base, r);
+    }
+    for clip in heard {
+        crate::clip_effects::bypass_gain(s, clip, false);
     }
     Ok(json!({}))
 }
@@ -2865,9 +2924,9 @@ pub(super) const CLIP_GAIN_SET_MAX_DB: f32 = 36.0;
 /// Refuses to move the clip gain in `range` to the volume line of a track that doesn't play that line: the gain would
 /// be gone until the track reads its automation.
 pub(super) fn require_volume_line_plays(s: &Session, cmd: &str, tracks: &[TrackId], range: soundcraft_time::Range) -> Result<()> {
-    let gains = |c: &soundcraft_model::Clip| c.is_audio() && c.range().overlaps(&range) && (c.gain_db != 0.0 || !c.gain_env.is_empty());
-    let silent = |t: &&soundcraft_model::Track| matches!(t.mixer.automation_mode, AutomationMode::Off | AutomationMode::Write);
-    match tracks.iter().filter_map(|t| s.track(*t)).filter(silent).find(|t| t.clips().iter().any(gains)) {
+    let has_gain = |c: &soundcraft_model::Clip| (c.gain_db != 0.0 || !c.gain_env.is_empty()) && !soundcraft_mix::clip_gain_bypassed(s, c.id);
+    let gains = |c: &soundcraft_model::Clip| c.is_audio() && c.range().overlaps(&range) && has_gain(c);
+    match tracks.iter().filter_map(|t| s.track(*t)).filter(|t| !plays_volume_line(t)).find(|t| t.clips().iter().any(gains)) {
         Some(t) => Err(bad(
             cmd,
             format!("the volume automation of `{}` is not playing, so it cannot take in the clip gain: set the track to Read first", t.name),
@@ -2879,18 +2938,18 @@ pub(super) fn require_volume_line_plays(s: &Session, cmd: &str, tracks: &[TrackI
 /// Gives audio clips one level in dB where they overlap, for their gain to go to the volume line, which has one value at
 /// a time. Returns what each clip must keep as its own gain line to sound as before, such as the two sides of a
 /// crossfade, or what `fader` has no room for, so that the volume line plays all it gets; none for clips that agree and
-/// fit. Only the clips in `range` change: where one of them overlaps a clip that keeps its gain, the shared level is
-/// 0 dB. A muted clip doesn't count for the others, and keeps only what doesn't fit.
+/// fit. Only the clips that `moves` picks change: where one of them overlaps a clip that keeps its gain, or whose gain is
+/// bypassed, the shared level is 0 dB. A muted clip doesn't count for the others, and keeps only what doesn't fit.
 pub(super) fn share_gain_in_overlaps(
     clips: &mut [&mut soundcraft_model::Clip],
-    range: soundcraft_time::Range,
+    moves: impl Fn(&soundcraft_model::Clip) -> bool,
     fader: &FaderStage,
 ) -> Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)> {
     let (muted, plays): (Vec<usize>, Vec<usize>) =
         (0..clips.len()).filter(|&i| clips.get(i).is_some_and(|c| c.is_audio())).partition(|&i| clips.get(i).is_some_and(|c| c.muted));
-    let mut kept = share_gain_among(clips, plays, range, fader);
+    let mut kept = share_gain_among(clips, plays, &moves, fader);
     for i in muted {
-        kept.extend(share_gain_among(clips, vec![i], range, fader));
+        kept.extend(share_gain_among(clips, vec![i], &moves, fader));
     }
     kept
 }
@@ -2899,7 +2958,7 @@ pub(super) fn share_gain_in_overlaps(
 fn share_gain_among(
     clips: &mut [&mut soundcraft_model::Clip],
     mut order: Vec<usize>,
-    range: soundcraft_time::Range,
+    moves: &impl Fn(&soundcraft_model::Clip) -> bool,
     fader: &FaderStage,
 ) -> Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)> {
     /// The shared level stays this near the loudest clip where the fader has room, so that it never follows one into
@@ -2926,8 +2985,8 @@ fn share_gain_among(
             let set = |(c, env): &(&soundcraft_model::Clip, EnvLookup), at: i64| c.gain_db + env.db(at - c.start);
             let db = |line: &(&soundcraft_model::Clip, EnvLookup), at: i64| set(line, at).min(CLIP_GAIN_MAX_DB);
             let differs = |at: i64| playing.windows(2).any(|w| matches!(w, [a, b] if (db(a, at) - db(b, at)).abs() > 1e-3));
-            let stays = playing.iter().any(|(c, _)| !c.range().overlaps(&range));
-            if stays && playing.iter().any(|(c, _)| c.range().overlaps(&range)) {
+            let stays = playing.iter().any(|(c, _)| !moves(c));
+            if stays && playing.iter().any(|(c, _)| moves(c)) {
                 overlaps.push((from, to, vec![(from, 0.0), (to, 0.0)]));
                 continue;
             }
@@ -2971,7 +3030,7 @@ fn share_gain_among(
     }
     let mut kept = Vec::new();
     for i in order {
-        let Some(c) = clips.get_mut(i).filter(|c| c.range().overlaps(&range)) else { continue };
+        let Some(c) = clips.get_mut(i).filter(|c| moves(c)) else { continue };
         let own = std::mem::take(&mut c.gain_env);
         let env = EnvLookup::new(&own);
         let (mut line, mut rest) = (Vec::new(), Vec::new());
@@ -3033,9 +3092,12 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_with_clip_gain(e.session(), "automation.clip_gain_to_volume", tracks)?;
     require_volume_line_plays(e.session(), "automation.clip_gain_to_volume", &tracks, r)?;
     let s = e.session_mut();
+    // A bypassed gain isn't heard, so it stays with its clip.
+    let bypassed = crate::clip_effects::bypassed_gains(s);
     for t in &tracks {
         let Some(fader) = s.track(*t).map(|tr| FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
+        let lifted = crate::clip_effects::lift_bypassed_gains(tr, &bypassed);
         let base = tr.mixer.volume_db;
         // An existing lane overrides the fader, so the clip gain rides on top of the lane value.
         let old = tr.lane(&AutoParam::Volume).cloned();
@@ -3044,7 +3106,8 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
         let mut pts = Vec::new();
         let mut kept = Vec::new();
         if let Some(pl) = tr.playlist_mut() {
-            kept = share_gain_in_overlaps(&mut pl.clips.iter_mut().collect::<Vec<_>>(), r, &fader);
+            kept =
+                share_gain_in_overlaps(&mut pl.clips.iter_mut().collect::<Vec<_>>(), |c| c.range().overlaps(&r) && !bypassed.contains(&c.id), &fader);
             // Where the clips that play lie: the start of each, and the furthest end up to that one.
             let mut spans: Vec<(i64, i64)> =
                 pl.clips.iter().filter(|c| c.is_audio() && !c.muted && c.range().overlaps(&r)).map(|c| (c.start, c.end())).collect();
@@ -3086,6 +3149,7 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
             lane.set_point(at, v);
         }
         keep_gain_in_overlaps(tr, kept);
+        crate::clip_effects::put_back_gains(tr, lifted);
     }
     Ok(json!({}))
 }
