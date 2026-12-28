@@ -38,6 +38,7 @@ pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
+pub mod menubar;
 pub mod menus;
 pub mod midi_sync;
 pub mod mix_window;
@@ -664,6 +665,10 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// What a test puts in place of making the audio input ready for a record pass.
+#[cfg(test)]
+type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, String>>;
+
 /// A punch whose transport stopped while its input still takes in what the output played up to the
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
@@ -717,6 +722,10 @@ pub struct SoundApp {
     recent_repaint: std::sync::Arc<std::sync::Mutex<Option<(egui::Context, egui::ViewportId)>>>,
     /// The last frame that showed the empty session's hint, to announce it when it comes up.
     start_hint_frame: Option<u64>,
+    /// The in-window menu bar's model as last built (`menubar::show`).
+    menu_model: Option<menubar::ModelCache>,
+    /// The edit commands' state for the runtime as last sent, with what it was built from (`menubar::edit_states`).
+    edit_states: Option<menubar::KeptEditStates>,
     player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
@@ -807,6 +816,9 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// Stands in for opening the audio input and making the take files at the next Record.
+    #[cfg(test)]
+    arm_in_test: Option<ArmInTest>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
     /// The last Stop couldn't read a take back, and its status says what becomes of it.
@@ -868,6 +880,9 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// Whether a fader gesture was last set in the separate Mix window's pass, not in the main window's. A touch that the
+    /// system takes back there ends only a gesture of its own window.
+    pub(crate) fader_gesture_in_mix: bool,
     /// Tracks whose static fader value should remain visible while stopped. Playback clears
     /// these so Read automation takes control again.
     pub(crate) stopped_volume_overrides: mix_window::StoppedLevels<TrackId>,
@@ -916,10 +931,7 @@ pub struct SoundApp {
     host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
-    /// The press that egui holds, or that a pinch took back while its finger rests: where it went down, and that finger.
-    held_press: Option<(egui::Pos2, Option<egui::TouchId>)>,
-    /// The input since that finger was taken back, by the system or to zoom. It waits until egui holds nothing.
-    taken_back: Option<Vec<egui::Event>>,
+    held_press: app::HeldPress,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,
     /// A key/text batch crossed its deadline after [`Self::raw_input_hook`] had already appended it
@@ -974,6 +986,12 @@ pub struct SoundApp {
     /// The folders of the agent whose queued input is still being applied: what that input runs is
     /// the agent's, and stays inside them ([`SoundApp::ui`]).
     agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// The agent's input has not been through a UI pass yet, so `agent_input_roots` stay. After that pass they stay
+    /// only until the next frame has run a menu bar row the input picked (`menubar::take_fired`).
+    agent_input_hold: bool,
+    /// The frame whose UI pass last applied a scripted gesture. A menu bar row it picked runs at the start of the next
+    /// frame, so `control::drain` starts no request in a later pass of this one.
+    gesture_frame: Option<u64>,
     /// A control request (an agent's, or `--control`'s) is running: it may not change who lets
     /// agents in (`ui.agent_settings`).
     remote_request: bool,
