@@ -66,7 +66,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Disk streaming of long sources | ✅ | 🟡 | Recorded, linked and reopened PCM WAV and AIFF files (up to 64 channels), and linked mono PCM MXF, play from disk when they are at the session's rate and hold 2²³ samples or more, all channels together. A test keeps opening and mixing long recordings from loading them whole. Imported files do so from the import on. Compressed files and files at another rate are decoded whole until the saved session is opened again. Not on the web |
 | Track count (Ultimate: 2,048 voices) | ✅ | 🟡 | `cargo xtask bench` measures it: 105 to 145 tracks of the demo song, plugins included, mix in time at best: each buffer of 256 samples at 48 kHz counts with its fastest time of three passes (four runs on Windows, Core i7-8700K, with other builds running, 2026-12-23). 16 mono recordings of 10 minutes open and mix in 94 MiB |
 | Real-time audio thread discipline | ✅ | ✅ | No blocking/allocation in steady state, audio-thread-aware logger. On Windows (WASAPI) and Linux the audio threads ask for real-time priority; on Linux the user must be allowed to have it (`rtprio`) |
-| Freeze / commit to save CPU | ✅ | 🟡 | `track.commit` renders; `track.freeze` only sets a flag (no CPU saved) |
+| Freeze / commit to save CPU | ✅ | ✅ | `track.freeze` plays a track from a render of its clips, instrument and inserts, whose plugins then rest; `track.commit` renders to a new track |
 | GPU-accelerated UI | — | ✅ (wgpu/glow via eframe) | llvmpipe X11 issue #107 |
 
 ## Revision history
@@ -76,6 +76,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | 2026-12-25 | minor | Low Latency Monitoring mutes the software copy of a monitored input when one interface both records and plays |
 | 2026-12-25 | minor | Linux: the audio threads ask for real-time priority too, where the user may have it |
 | 2026-12-24 | minor | MIDI output to external gear: MIDI and instrument tracks play their clips to one port and channel each, with offsets, delay compensation, chase, Stop releases, MIDI-track mute and solo, and All MIDI Notes Off; played on macOS, Windows and Linux; guide in `midi-output.md` |
+| 2026-12-23 | minor | Freeze: a frozen track plays from a render and its plugins rest (#1272) |
 | 2026-12-23 | minor | Disk streaming of long sources: long WAV and AIFF files play from disk, imports included; compressed and converted files remain |
 | 2026-12-23 | minor | `cargo xtask bench` measures track count and memory (#3107); disk streaming of long recordings updated to what is there |
 | 2026-12-23 | minor | Windows (WASAPI): the audio threads ask for real-time priority, so a busy computer causes fewer dropouts (#3144) |
