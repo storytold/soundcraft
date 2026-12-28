@@ -130,6 +130,14 @@ pub(crate) fn separate_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("soundcraft.mix")
 }
 
+/// The input of any window just before its pass, for eframe's `ViewportHooks::raw_input`: eframe doesn't call the app's
+/// `raw_input_hook` for the Mix window of its own, which is an immediate viewport. Leaves the input of other windows alone.
+pub fn separate_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if raw.viewport_id == separate_viewport() {
+        crate::app::mix_raw_input(ctx, raw);
+    }
+}
+
 /// Whether the pass under way is that of a Mix window of its own: a key pressed in it is Mix's.
 pub(crate) fn pass_is_separate(app: &SoundApp) -> bool {
     app.docking_context.as_ref().is_some_and(|ctx| ctx.viewport_id() == separate_viewport())
@@ -1566,6 +1574,7 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
         }
     }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    app.fader_gesture_in_mix = pass_is_separate(app);
 }
 
 /// Mix, Output and Edit controls use the same group movement and undo key. While stopped,

@@ -818,6 +818,9 @@ pub struct SoundApp {
     /// peaks since the previous take. The only reader of the player's meters; windows read this.
     pub(crate) meter_snapshot: soundcraft_playback::MeterSnapshot,
     pub gesture: Option<Gesture>,
+    /// Whether a fader gesture was last set in the separate Mix window's pass, not in the main window's. A touch that the
+    /// system takes back there ends only a gesture of its own window.
+    pub(crate) fader_gesture_in_mix: bool,
     /// Tracks whose static fader value should remain visible while stopped. Playback clears
     /// these so Read automation takes control again.
     pub(crate) stopped_volume_overrides: mix_window::StoppedLevels<TrackId>,
@@ -866,7 +869,6 @@ pub struct SoundApp {
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
     held_press: app::HeldPress,
-    held_press_in_mix: app::HeldPress,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,
     /// A key/text batch crossed its deadline after [`Self::raw_input_hook`] had already appended it

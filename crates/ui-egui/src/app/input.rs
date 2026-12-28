@@ -120,11 +120,15 @@ impl SoundApp {
         self.injected_events = injected;
     }
 
-    /// `raw_input_hook` doesn't run for the separate Mix window. This comes after the last widget of its pass, which has had all input.
+    /// `raw_input_hook` doesn't run for the separate Mix window; [`mix_raw_input`] does that part before its pass. This
+    /// comes after the last widget of the pass: a finger that the hook found taken back ends its drag here, where egui is in
+    /// this window's pass. What came after the cancel waits in the hook until egui holds nothing.
     pub(crate) fn end_mix_pass(&mut self, ctx: &egui::Context) {
-        let on_a_control = self.held_press_in_mix.held.as_ref().is_some_and(|held| !held.free);
-        if self.held_press_in_mix.taken_back(ctx, &mut ctx.input(|i| i.events.clone())) {
-            if on_a_control && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+        let press = mix_press(ctx);
+        let taken_back = lock(&press).taken_back.take();
+        if let Some(on_a_control) = taken_back {
+            // Only a fader that this window's press holds: the mouse can hold one in Edit.
+            if on_a_control && self.fader_gesture_in_mix && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
             ctx.input_mut(|i| i.pointer = Default::default());
@@ -137,8 +141,43 @@ impl SoundApp {
             // The next pass can bring a press. One without input comes before it, in which craft-ui lets go of a panel.
             ctx.request_discard("the system took a finger back");
         }
-        self.held_press_in_mix.waiting = None;
-        self.held_press_in_mix.held = Held::by(ctx);
+        lock(&press).held.held = Held::by(ctx);
+    }
+}
+
+/// What the separate Mix window's input hook and its last widget share: the press that egui holds there, and whether the
+/// system took its finger back since the last [`SoundApp::end_mix_pass`], with whether that press was on a control.
+#[derive(Default)]
+pub(crate) struct MixPress {
+    held: HeldPress,
+    taken_back: Option<bool>,
+}
+
+type SharedMixPress = std::sync::Arc<std::sync::Mutex<MixPress>>;
+
+fn lock(press: &SharedMixPress) -> std::sync::MutexGuard<'_, MixPress> {
+    press.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The Mix window's press, kept in the context: eframe's viewport hook has no way to the app.
+fn mix_press(ctx: &egui::Context) -> SharedMixPress {
+    let id = egui::Id::unique("soundcraft-mix-press");
+    ctx.data_mut(|data| data.get_temp_mut_or_insert_with::<SharedMixPress>(id, Default::default).clone())
+}
+
+/// The Mix window forgets the finger that held something in it, as it closes.
+pub(crate) fn forget_mix_press(ctx: &egui::Context) {
+    *lock(&mix_press(ctx)) = MixPress::default();
+}
+
+/// The Mix window's input before its pass, which has no `raw_input_hook`. A finger that the system takes back ends there
+/// at once, and the input after the cancel waits until egui holds nothing, so that the next finger's press isn't lost.
+pub(crate) fn mix_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let press = mix_press(ctx);
+    let mut press = lock(&press);
+    let on_a_control = press.held.held.as_ref().is_some_and(|held| !held.free);
+    if press.held.taken_back(ctx, &mut raw.events) {
+        press.taken_back = Some(on_a_control || press.taken_back.unwrap_or(false));
     }
 }
 

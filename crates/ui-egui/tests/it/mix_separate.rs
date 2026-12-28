@@ -71,11 +71,14 @@ fn asks_for_focus(output: &egui::FullOutput, window: ViewportId) -> bool {
     output.viewport_output.get(&window).is_some_and(|out| out.commands.contains(&ViewportCommand::Focus))
 }
 
-/// Has `ctx` draw the Mix window as a native one: its pass runs inside the main window's, as eframe's does.
+/// Has `ctx` draw the Mix window as a native one: its pass runs inside the main window's, as eframe's does, after the hook
+/// that eframe gives the input of every window.
 pub(crate) fn native_windows(ctx: &egui::Context) {
     ctx.set_embed_viewports(false);
     egui::Context::set_immediate_viewport_renderer(|ctx, viewport| {
-        let mut output = ctx.run_ui(input(viewport.ids.this, MIX_EVENTS.take()), viewport.viewport_ui_cb);
+        let mut raw = input(viewport.ids.this, MIX_EVENTS.take());
+        mix_window::separate_raw_input(ctx, &mut raw);
+        let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
         output.textures_delta.clear();
         MIX_ASKED.set(MIX_ASKED.get() || asks_for_focus(&output, mix()));
         let nodes = output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
@@ -385,9 +388,12 @@ fn shown(mut output: egui::FullOutput) -> Vec<(String, Pos2)> {
     nodes.iter().filter_map(|(_, node)| Some((node.label()?.to_owned(), middle(node.bounds()?)))).collect()
 }
 
-/// Draws the Mix window as a native one: its pass runs inside the main window's, as eframe's does.
+/// Draws the Mix window as a native one: its pass runs inside the main window's, as eframe's does, after the hook that
+/// eframe gives the input of every window.
 fn native_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
-    SHOWN_IN_MIX.set(shown(ctx.run_ui(input(viewport.ids.this, MIX_EVENTS.take()), viewport.viewport_ui_cb)));
+    let mut raw = input(viewport.ids.this, MIX_EVENTS.take());
+    mix_window::separate_raw_input(ctx, &mut raw);
+    SHOWN_IN_MIX.set(shown(ctx.run_ui(raw, viewport.viewport_ui_cb)));
 }
 
 /// The input of each pass, and which window gets it. The main one shows Edit.
@@ -414,6 +420,15 @@ fn finger_drag(id: u64, from: Pos2, to: Pos2) -> Inputs {
 }
 
 fn tracks_and_panels(commands: &[(&str, serde_json::Value)], inputs: &dyn Fn(&dyn Fn(MainWindow, &str) -> Pos2) -> Inputs) -> [serde_json::Value; 3] {
+    passes(commands, &|_| {}, inputs).0
+}
+
+/// What `tracks_and_panels` ends with, and after each input whether a gesture is held. `before` runs before each input.
+fn passes(
+    commands: &[(&str, serde_json::Value)],
+    before: &dyn Fn(&mut SoundApp),
+    inputs: &dyn Fn(&dyn Fn(MainWindow, &str) -> Pos2) -> Inputs,
+) -> ([serde_json::Value; 3], Vec<bool>) {
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
     ctx.enable_accesskit();
@@ -440,10 +455,13 @@ fn tracks_and_panels(commands: &[(&str, serde_json::Value)], inputs: &dyn Fn(&dy
         let shown = if window == MainWindow::Edit { &in_main } else { &in_mix };
         shown.iter().find(|(shown, _)| shown == label).unwrap_or_else(|| panic!("{label} is shown")).1
     };
+    let mut gestures = Vec::new();
     for input in inputs(&at).into_iter().chain([nothing(), nothing(), nothing()]) {
+        before(&mut app);
         pass(&mut app, input);
+        gestures.push(app.gesture.is_some());
     }
-    [json!(app.engine.session().tracks), json!(app.ui.mix_docking), json!(app.ui.docking)]
+    ([json!(app.engine.session().tracks), json!(app.ui.mix_docking), json!(app.ui.docking)], gestures)
 }
 
 #[test]
@@ -515,4 +533,37 @@ fn touch_writes_no_more_for_a_fader_whose_finger_the_system_takes_back() {
     let lifted = written(TouchPhase::End, false);
     assert_eq!(written(TouchPhase::Cancel, false), lifted, "the next finger holds Snare's Mute");
     assert_eq!(written(TouchPhase::Cancel, true), lifted, "the mouse holds a track in the main window");
+}
+
+/// The next finger's press can come in the input of the cancel: it waits for the pass after, and its tap is not lost.
+#[test]
+fn the_tap_that_comes_with_the_cancel_of_a_finger_the_system_takes_back_still_mutes() {
+    use TouchPhase::{Cancel, End, Start};
+    let muted = |tap: bool| {
+        let [tracks, ..] = tracks_and_panels(&[], &|at| {
+            let (from, to, mute) =
+                (at(MainWindow::Mix, "Insert A for Kick"), at(MainWindow::Mix, "Insert C for Snare"), at(MainWindow::Mix, "Mute for Snare"));
+            let both = [finger(1, Cancel, to), finger(2, Start, mute)].into_iter().flat_map(|(_, events)| events).collect();
+            let tap = if tap { vec![(MainWindow::Mix, both), (MainWindow::Mix, Vec::new()), finger(2, End, mute)] } else { Vec::new() };
+            [finger_drag(1, from, to), tap].concat()
+        });
+        let tracks = serde_json::from_value::<Vec<soundcraft_model::Track>>(tracks).unwrap();
+        tracks.iter().find(|track| track.name == "Snare").unwrap().mixer.mute
+    };
+    assert!(!muted(false), "Snare starts unmuted");
+    assert!(muted(true), "the next finger's tap, which came in the input of the cancel, mutes it");
+}
+
+/// The mouse holds a fader in Edit: a finger that the system takes back on a control in the Mix window leaves it.
+#[test]
+fn a_finger_the_system_takes_back_in_the_mix_window_leaves_a_fader_held_in_edit() {
+    use TouchPhase::{Cancel, Start};
+    let kick = soundcraft_model::TrackId(0);
+    let held = |app: &mut SoundApp| app.gesture = Some(soundcraft_ui_egui::Gesture::Fader { track: kick, start_db: 0.0 });
+    let (_, gestures) = passes(&[], &held, &|at| {
+        let (mute, beside) = (at(MainWindow::Mix, "Mute for Snare"), at(MainWindow::Edit, "Hats track name"));
+        let mouse = (MainWindow::Edit, vec![Event::PointerMoved(beside), button(beside, true)]);
+        vec![mouse, finger(1, Start, mute), finger(1, Cancel, mute), (MainWindow::Mix, Vec::new())]
+    });
+    assert!(gestures[2] && gestures[3], "the cancel and the pass after it: {gestures:?}");
 }
