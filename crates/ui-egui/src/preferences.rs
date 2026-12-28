@@ -319,6 +319,9 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            Self::GlobalMidiOffset => {
+                Some("Play every MIDI and instrument track this many samples later (earlier when negative), on top of its own MIDI Track Offset.")
+            }
             Self::MidiNoteCompensation => Some(
                 "Delay MIDI and instrument tracks' external MIDI output by the audio output latency and the mixer's plug-in delay, so it sounds with the audio.",
             ),
