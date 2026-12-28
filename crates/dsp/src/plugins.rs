@@ -1,6 +1,7 @@
 //! The built-in plugins and their registry.
 
 pub mod auto_pan;
+pub mod captured_amp;
 pub mod cleanq;
 pub mod convolution;
 pub mod drums;
@@ -43,6 +44,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &harmonic::LOFI_INFO,
     &harmonic::RECT_INFO,
     &harmonic::SUB_INFO,
+    &captured_amp::INFO,
     &pitch::PITCH_INFO,
     &utility::SHIFT_INFO,
     &utility::GAIN_INFO,
@@ -81,6 +83,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "lofi" => Box::new(harmonic::LoFi::new()),
         "rectifier" => Box::new(harmonic::Rectifier::new()),
         "subharmonic" => Box::new(harmonic::SubHarmonic::new()),
+        "captured_amp" => Box::new(captured_amp::CapturedAmp::new()),
         "pitch_shifter" => Box::new(pitch::PitchShifter::new()),
         "time_shift" => Box::new(utility::TimeShift::new()),
         "gain" => Box::new(utility::Gain::new()),

@@ -52,6 +52,8 @@ proptest = "1"
 
 # audio
 rustfft = "6"
+# Plays .nam amp captures. MIT, pure Rust, no build script.
+nam-rs = "0.5.1"
 # AAF interchange: Compound File Binary (structured storage) container reader.
 cfb = "0.15"
 # Session bundles (one file holding a session and its audio, for the browser): stored entries only.
