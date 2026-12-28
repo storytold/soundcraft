@@ -67,7 +67,7 @@ fn kind(v: &Value) -> u8 {
 
 /// `good` with the values `picks` points at replaced by edge values, written out and then cut to
 /// `keep` thousandths of its length (all of it from 1000 up).
-fn damaged(good: &Value, picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
+pub fn damaged(good: &Value, picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
     let mut all = Vec::new();
     paths(good, String::new(), &mut all);
     damaged_at(good, &all, picks, keep)
@@ -153,17 +153,17 @@ fn whole_audio_files_are_read_and_heard() {
 }
 
 /// A scratch folder, removed when the guard drops, also when a case fails.
-fn scratch(tag: &str) -> TempDir {
+pub fn scratch(tag: &str) -> TempDir {
     tempfile::Builder::new().prefix(&format!("soundcraft-hostile-{tag}-")).tempdir().unwrap()
 }
 
-fn clip_ids(e: &Engine) -> HashSet<u64> {
+pub fn clip_ids(e: &Engine) -> HashSet<u64> {
     e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| c.id.0).collect()
 }
 
 /// The first 4 s, and 4 s from the start of each clip not in `before`: a damaged start can place
 /// what was brought in far past the first window.
-fn renders_finite(e: &Engine, before: &HashSet<u64>) -> bool {
+pub fn renders_finite(e: &Engine, before: &HashSet<u64>) -> bool {
     renders_finite_for(e, before, 4 * 48_000)
 }
 
@@ -205,7 +205,7 @@ fn track_preset(dir: &Path) -> Value {
 }
 
 /// An autosave folder under `root` left by a crash during a recording, with its take file.
-fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
+pub fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
     let mut e = Engine::default();
     let track = e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
     let take = root.join(io::sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
@@ -222,7 +222,7 @@ fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
     (dir, serde_json::to_value(plan).unwrap(), take, take_bytes)
 }
 
-fn picks() -> impl Strategy<Value = Vec<(u32, u8)>> {
+pub fn picks() -> impl Strategy<Value = Vec<(u32, u8)>> {
     proptest::collection::vec((any::<u32>(), any::<u8>()), 0..5)
 }
 
