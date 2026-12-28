@@ -147,14 +147,24 @@ fn reason_row(why: &str, font: egui::FontId, color: Color32) -> egui::text::Layo
     job
 }
 
-/// Area left for the picture: the rest of the window, never smaller than a sliver.
-fn picture_area(ui: &egui::Ui) -> egui::Vec2 {
-    ui.available_rect_before_wrap().size().max(vec2(64.0, 36.0))
+/// Smallest picture area in the Video window inside the main window, which grows to hold it.
+const WINDOW_MIN_PICTURE: egui::Vec2 = vec2(64.0, 36.0);
+
+/// Area left for the picture: the rest of the window, never smaller than `least`. The separate window passes none: it
+/// can't grow, so a floor would put the foot of the picture, and the timecode, below its edge.
+fn picture_area(ui: &egui::Ui, least: egui::Vec2) -> egui::Vec2 {
+    ui.available_rect_before_wrap().size().max(least)
 }
 
-/// The status text's font and colour, which the reason's own row shares.
+/// The status text's font and colour.
 fn status_style() -> (egui::FontId, Color32) {
     (regular(10.5), Color32::from_gray(150))
+}
+
+/// The reason's own row: its font, the colour it reads in and the backing behind it. Black like the picture, so
+/// the colour stands out (more than 4.5:1) in every theme and in both windows.
+fn reason_style() -> (egui::FontId, Color32, Color32) {
+    (regular(10.5), Color32::from_gray(190), Color32::BLACK)
 }
 
 /// Gives a message painted over the picture to assistive technology, as a label over the picture
@@ -260,27 +270,31 @@ fn status(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, slot: Rect, row_reason
 /// The picture, fitted inside what is left of `ui` at its own aspect, over black. A reason too big to go over it
 /// (see [`message_over_picture`]) gets its own row above it instead, wrapped to the window. `status_shown`: whether
 /// the header's status text is on screen, so that a reason it reads isn't given to assistive technology twice.
+/// `least`: the smallest area the picture may have (see [`picture_area`]).
 /// Returns the area's response and the reason in that row, if any.
-fn surface(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, sense: Sense, status_shown: bool) -> (egui::Response, Option<String>) {
+fn surface(app: &SoundApp, ui: &mut egui::Ui, p: &Picture, sense: Sense, status_shown: bool, least: egui::Vec2) -> (egui::Response, Option<String>) {
     let shown = video_surface(app, p.pic.as_ref(), p.online);
     let timecode = app.ui.video_burn_in.then(|| p.session.format_position(p.pos, TimeFormat::Timecode));
     // Whether the reason fits over the picture is decided on the area before any reason row, and above the
     // burn-in's box when the timecode is on.
     let over_picture = match &shown {
-        Surface::Reason(why) => fits_over_picture(ui.painter(), why, picture_area(ui), p.aspect, timecode.as_deref()),
+        Surface::Reason(why) => fits_over_picture(ui.painter(), why, picture_area(ui, least), p.aspect, timecode.as_deref()),
         _ => None,
     };
     // A reason too big for the picture goes above it, wrapped to the window and cut at [`REASON_ROW_LINES`]. The
     // picture then only gets smaller, so the reason wouldn't fit over it either.
     let row_reason = match &shown {
         Surface::Reason(why) if over_picture.is_none() => {
-            let (font, color) = status_style();
-            ui.add(egui::Label::new(reason_row(why, font, color)).wrap());
+            let (font, color, backing) = reason_style();
+            egui::Frame::NONE.fill(backing).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(egui::Label::new(reason_row(why, font, color)).wrap());
+            });
             Some(why.clone())
         }
         _ => None,
     };
-    let (r, resp) = ui.allocate_exact_size(picture_area(ui), sense);
+    let (r, resp) = ui.allocate_exact_size(picture_area(ui, least), sense);
     // Drawn, not a widget: say what it is.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, crate::localization::text("Video")));
     let painter = ui.painter_at(r);
@@ -323,7 +337,7 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| {
             let slot = header(app, ui);
-            let (_, row_reason) = surface(app, ui, &p, Sense::hover(), slot.width() > 0.0);
+            let (_, row_reason) = surface(app, ui, &p, Sense::hover(), slot.width() > 0.0, WINDOW_MIN_PICTURE);
             status(app, ui, &p, slot, row_reason.as_deref());
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
@@ -466,7 +480,7 @@ fn video_separate(app: &mut SoundApp, ctx: &egui::Context) {
                     .inner
             });
             // Clicks only: not a Tab stop, so the picture never holds the keyboard away from the shortcuts.
-            let (picture, row_reason) = surface(app, ui, &p, Sense::CLICK, slot.is_some_and(|s| s.width() > 0.0));
+            let (picture, row_reason) = surface(app, ui, &p, Sense::CLICK, slot.is_some_and(|s| s.width() > 0.0), egui::Vec2::ZERO);
             if let Some(slot) = slot {
                 status(app, ui, &p, slot, row_reason.as_deref());
             }
