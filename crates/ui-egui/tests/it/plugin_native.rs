@@ -19,6 +19,11 @@ thread_local! {
     /// Where the native window stands, and where it was last moved to.
     static PLACE: Cell<Option<Rect>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Pos2>> = const { Cell::new(None) };
+    /// Where the last native window was asked to open.
+    static STARTED: Cell<Option<Pos2>> = const { Cell::new(None) };
+    /// Whether the native window is minimised, and whether it was asked to come back.
+    static MINIMIZED: Cell<bool> = const { Cell::new(false) };
+    static RESTORED: Cell<bool> = const { Cell::new(false) };
     /// Whether the main window was given the keyboard.
     static MAIN_FOCUSED: Cell<bool> = const { Cell::new(false) };
     /// Whether a native window asked for the keyboard for itself.
@@ -70,10 +75,12 @@ impl Windows {
             let mut raw = input(viewport.ids.this, true, EVENTS.take(), CLOSE.take());
             for info in raw.viewports.values_mut() {
                 info.outer_rect = PLACE.get();
+                (info.minimized, info.occluded) = (Some(MINIMIZED.get()), Some(false));
             }
             // As from a window system, every window's input lists the others.
             raw.viewports.insert(ViewportId::ROOT, ViewportInfo { focused: Some(false), ..Default::default() });
             LEVEL.set(viewport.builder.window_level);
+            STARTED.set(viewport.builder.position);
             let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
             output.textures_delta.clear();
             TAKEN.set(viewport.builder.window_level);
@@ -84,6 +91,9 @@ impl Windows {
             for command in output.viewport_output.values().flat_map(|v| &v.commands) {
                 if let egui::ViewportCommand::OuterPosition(to) = command {
                     MOVED.set(Some(*to));
+                }
+                if *command == egui::ViewportCommand::Minimized(false) {
+                    RESTORED.set(true);
                 }
             }
             let nodes = output.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
@@ -179,6 +189,55 @@ fn a_native_plugin_window_takes_the_transport_keys_and_closes() {
     CLOSE.set(true);
     w.frames(2);
     assert!(w.app.ui.plugin_windows.is_empty(), "and so does its close button");
+}
+
+/// Arrow keys on a slider are one undo step, as they are in a plugin window inside the main one.
+#[test]
+fn arrow_keys_on_a_slider_in_a_native_window_make_one_undo_step() {
+    let mut w = Windows::new();
+    w.open(4);
+    // From "Keep this window" over Bypass and Presets to the first slider.
+    for _ in 0..3 {
+        w.press(Key::Tab);
+    }
+    let threshold = |w: &Windows| w.app.engine.session().track(w.track).unwrap().mixer.inserts[4].as_ref().unwrap().params.get("threshold").copied();
+    let (before, steps) = (threshold(&w), w.app.engine.undo_history().len());
+    for _ in 0..5 {
+        w.press(Key::ArrowRight);
+    }
+    assert_ne!(threshold(&w), before);
+    assert_eq!(w.app.engine.undo_history().len(), steps + 1);
+}
+
+/// The OS gives a minimised window no focus, so a click on an insert brings the window back first.
+#[test]
+fn a_minimised_plugin_window_comes_back_when_it_is_shown_again() {
+    let mut w = Windows::new();
+    w.open(3);
+    assert!(!RESTORED.get());
+    MINIMIZED.set(true);
+    w.open(4);
+    assert!(RESTORED.get());
+}
+
+/// Closed and opened for an insert that had no window yet, the reusable window is where it stood, not where a
+/// minimised one is said to be.
+#[test]
+fn the_reusable_window_opens_where_it_last_stood() {
+    let mut w = Windows::new();
+    let stood = egui::pos2(700.0, 400.0);
+    PLACE.set(Some(Rect::from_min_size(stood, vec2(500.0, 400.0))));
+    w.open(3);
+    MINIMIZED.set(true);
+    PLACE.set(Some(Rect::from_min_size(egui::pos2(-32_000.0, -32_000.0), vec2(160.0, 28.0))));
+    w.frames(2);
+    MINIMIZED.set(false);
+    PLACE.set(None);
+    CLOSE.set(true);
+    w.frames(2);
+    assert!(w.app.ui.plugin_windows.is_empty());
+    w.open(4);
+    assert_eq!(STARTED.get(), Some(stood));
 }
 
 /// Turned off, the open windows go back into the main one.

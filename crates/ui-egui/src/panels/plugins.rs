@@ -85,8 +85,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         if super::plugin_native::on(app, ctx) {
             // CleanQ's editor and a list of many parameters are taller than a window inside the main one opens.
             let tall = match info.view() {
-                Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.y + 40.0,
+                // With the native window's margins, what the editor takes off for a window's title, buttons and margins.
+                Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.y + 68.0,
                 Some(_) => 520.0,
+                // The buttons and the picture of the response above the parameters, with a folder chosen.
+                None if !instrument && ins.plugin == super::impulse_window::REVERB => info.params.len() as f32 * 26.0 + 230.0,
                 None => (info.params.len() as f32 * 26.0 + 60.0).clamp(160.0, 520.0),
             };
             // The title of a native window is not a part of its inside.
@@ -930,19 +933,24 @@ fn preset_menu(
     // Listed only from a real folder the automation roots in force allow.
     let mut names = preset_names(&dir);
     names.sort();
-    for n in &names {
-        if ui.button(n).clicked() {
-            if let Ok(file) = preset_file(&dir, n, false)
-                && let Ok(text) = std::fs::read_to_string(file)
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-            {
-                // An old preset may name other parameters than the plugin has now.
-                let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
-                let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
+    // The menu can't leave its window, and a native one can be small: a long list scrolls, so the name field stays in
+    // reach.
+    let room = (ui.ctx().content_rect().height() - 110.0).max(40.0);
+    egui::ScrollArea::vertical().max_height(room).min_scrolled_height(40.0).show(ui, |ui| {
+        for n in &names {
+            if ui.button(n).clicked() {
+                if let Ok(file) = preset_file(&dir, n, false)
+                    && let Ok(text) = std::fs::read_to_string(file)
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                {
+                    // An old preset may name other parameters than the plugin has now.
+                    let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
+                    let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
+                }
+                ui.close();
             }
-            ui.close();
         }
-    }
+    });
     ui.separator();
     let key = egui::Id::unique(("preset_name", tid.0, slot));
     let draft = ui.ctx().memory(|m| m.data.get_temp::<NameDraft>(key)).filter(|d| d.plugin == info.id);

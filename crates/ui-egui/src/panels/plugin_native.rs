@@ -21,6 +21,8 @@ pub(crate) struct NativeWindows {
     /// Where each slot's window stood when it was last seen, for when it opens again.
     places: Vec<(Slot, Pos2)>,
     made: u64,
+    /// Where the reusable window last stood, whichever slot it showed.
+    reusable_at: Option<Pos2>,
     /// The connected monitors, in the pass after a window that has just opened asked for them.
     monitors: Option<Vec<egui::Rect>>,
     /// The button whose system file dialog waits for these windows to come down, and the main window's pass that
@@ -77,8 +79,9 @@ impl NativeWindows {
         self.open.retain(|w| open.contains(&w.at) || next.is_some_and(|(new, old)| old == w.at && open.contains(&new)));
     }
 
-    /// The window of `at`: its own, the one that showed `replaced`, or a new one near `main`, the main window's corner.
-    fn window(&mut self, at: Slot, replaced: Option<Slot>, main: Option<Pos2>) -> usize {
+    /// The window of `at`: its own, the one that showed `replaced`, or a new one where `at` had one before, else at `from`
+    /// or clear of the open windows there.
+    fn window(&mut self, at: Slot, replaced: Option<Slot>, from: Option<Pos2>) -> usize {
         // The window that showed `replaced` goes first: a kept window of `at` closed in the same pass has left its
         // record behind, which must not take the reusable window's place.
         let swapped = replaced.filter(|old| *old != at).and_then(|old| self.open.iter().find(|w| w.at == old).map(|w| w.id));
@@ -95,7 +98,7 @@ impl NativeWindows {
             return i;
         }
         let seen = self.places.iter().find(|(slot, _)| *slot == at).map(|(_, place)| *place);
-        let start = seen.or_else(|| main.map(|m| self.free_place(m + FIRST)));
+        let start = seen.or_else(|| from.map(|from| self.free_place(from)));
         self.made += 1;
         let id = ViewportId::from_hash_of(("soundcraft.plugin", self.made));
         self.open.push(Native { at, id, start, focused: false, text: false, busy: false, dialog: false, on_screen: false });
@@ -162,7 +165,14 @@ pub(super) fn begin(app: &mut SoundApp, ctx: &Context) {
     }
     if on(app, ctx) {
         app.native_plugins.keep(&app.ui.plugin_windows, app.ui.plugin_window_focus.replaced);
-    } else {
+    } else if !app.native_plugins.open.is_empty() {
+        // On Windows a plugin's own editor belongs to the window it was opened from, and is destroyed with it: it is
+        // closed first, while the plugin still has it.
+        if cfg!(windows)
+            && let Some(p) = app.player()
+        {
+            p.close_editors();
+        }
         app.native_plugins.open.clear();
     }
     app.native_plugins.monitors = if app.native_plugins.wants_monitors() { app.video_window.monitors.take() } else { None };
@@ -178,7 +188,10 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     let at = view.at;
     let replaced = app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at).map(|(_, old)| old);
     let main = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
-    let index = app.native_plugins.window(at, replaced, main);
+    // The reusable window is one window to the user: for a slot that had none yet it opens where it last stood.
+    let reusable = view.role == crate::plugin_windows::Role::Reusable;
+    let last = app.native_plugins.reusable_at.filter(|_| reusable);
+    let index = app.native_plugins.window(at, replaced, last.or(main.map(|m| m + FIRST)));
     let Some((id, start, was_busy, dialog_before)) = app.native_plugins.open.get(index).map(|w| (w.id, w.start, w.busy, w.dialog)) else {
         return true;
     };
@@ -205,6 +218,10 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
         let ctx = ui.ctx().clone();
         // What is to be answered in the main window keeps the keyboard until then.
         if view.focus_into && !covered(app, held) {
+            // The OS gives a minimised window no focus: it comes back first.
+            if ctx.input(|i| i.viewport().visible()) == Some(false) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // With the keyboard, as of the last pass: the macOS menu bar runs its items before the windows draw.
@@ -215,7 +232,9 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
         crate::shortcuts::clipboard_keys(&ctx, &[]);
         // The main window's pass saw only its own pointer: a knob held here is held too.
         app.pointer_down |= ctx.input(|i| i.pointer.any_down());
-        app.end_step_at_new_gesture(&ctx);
+        // And the keys of a control focused here go on with its undo step, as they do in the main window.
+        let drag_ended = app.end_step_at_new_gesture(&ctx);
+        app.wants_keyboard |= keyboard && !drag_ended && crate::framework::widget_has_keyboard(&ctx);
         if ctx.input(|i| i.pointer.any_pressed()) {
             app.end_plugin_turn();
         }
@@ -260,8 +279,14 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
             }
             None => false,
         };
-        if let Some(outer) = outer.filter(|_| !moved) {
-            app.native_plugins.stands(at, pos2(outer.min.x, outer.min.y));
+        // (a minimised window is nowhere: some systems give a place far off the screen)
+        let seen = ctx.input(|i| i.viewport().visible()) != Some(false);
+        if let Some(outer) = outer.filter(|_| seen && !moved) {
+            let place = pos2(outer.min.x, outer.min.y);
+            app.native_plugins.stands(at, place);
+            if reusable {
+                app.native_plugins.reusable_at = Some(place);
+            }
         }
         !(close || escape)
     })
