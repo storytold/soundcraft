@@ -332,11 +332,13 @@ struct Circuit
         const std::unique_ptr<dsp::TubeAmpChain> unit(new (std::nothrow) dsp::TubeAmpChain(left));
         if (!unit) return 1.0f;
         const double level = 0.125 * 1.41421356, push = static_cast<double>(drive * kDriveScale[static_cast<std::size_t>(modeOf(p))]);
-        const int settle = static_cast<int>(0.006 * inner), heard = static_cast<int>(0.010 * inner);
+        // The Culture Vulture's bias moves with the sound for a good while before its level is what it stays.
+        const bool slow = modeOf(p) == 2;
+        const int settle = static_cast<int>((slow ? 0.6 : 0.006) * inner), heard = static_cast<int>((slow ? 0.1 : 0.010) * inner);
         double sum = 0.0, square = 0.0;
         for (int i = 0; i < settle + heard; ++i)
         {
-            const double y = unit->process(level * push * std::sin(6.283185307179586 * 1000.0 * i / inner));
+            const double y = unit->process(level * push * std::sin(6.283185307179586 * (slow ? 220.0 : 1000.0) * i / inner));
             if (i >= settle) { sum += y; square += y * y; }
         }
         const double mean = sum / heard, rms = std::sqrt(std::max(square / heard - mean * mean, 0.0));

@@ -48,11 +48,11 @@ fn distortion(set: &[(&str, f32)]) -> f64 {
 
 #[test]
 fn every_mode_plays_and_the_drive_adds_harmonics() {
-    for mode in 0..MODES.len() {
+    for (mode, name) in MODES.iter().enumerate() {
         let at = |drive: f32| distortion(&[("mode", mode as f32), ("drive", drive)]);
         let (low, high) = (at(0.3), at(2.5));
-        println!("{}: {low:.3} % at 0.3, {high:.3} % at 2.5", MODES[mode]);
-        assert!(high > 0.1 && (mode == 2 || high > low * 1.2), "{}: {low} to {high}", MODES[mode]);
+        println!("{}: {low:.3} % at 0.3, {high:.3} % at 2.5", name);
+        assert!(high > 0.1 && (mode == 2 || high > low * 1.2), "{}: {low} to {high}", name);
     }
 }
 
@@ -142,7 +142,7 @@ fn a_mono_and_a_surround_track_have_it_too() {
 #[test]
 #[ignore = "a measurement: run with --release -- --ignored --nocapture"]
 fn how_much_of_a_core_a_stereo_track_takes() {
-    for mode in 0..MODES.len() {
+    for (mode, name) in MODES.iter().enumerate() {
         for quality in 0..4 {
             let mut v = made(&[("mode", mode as f32), ("quality", quality as f32)], 2);
             let start = std::time::Instant::now();
@@ -155,7 +155,7 @@ fn how_much_of_a_core_a_stereo_track_takes() {
             made(&[("mode", mode as f32), ("quality", quality as f32), ("seed", 5.0)], 2);
             println!(
                 "{} at {}x: {:.0} %, circuit built in {:.0} ms",
-                MODES[mode],
+                name,
                 1 << quality,
                 took.as_secs_f64() * 50.0,
                 built.elapsed().as_secs_f64() * 1e3
@@ -166,12 +166,12 @@ fn how_much_of_a_core_a_stereo_track_takes() {
 
 #[test]
 fn the_level_stays_whatever_the_mode_and_the_drive() {
-    for mode in 0..MODES.len() {
+    for (mode, name) in MODES.iter().enumerate() {
         for drive in [0.3, 1.0, 2.0, 3.0] {
             let x = played(&mut made(&[("mode", mode as f32), ("drive", drive)], 1), 1000.0, 0.125 * std::f64::consts::SQRT_2, 2);
             let db = 20.0 * ((x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt() / 0.125).log10();
-            println!("{} at {drive}: {db:+.2} dB", MODES[mode]);
-            assert!(db.abs() < if mode == 2 { 5.0 } else { 1.0 }, "{} at {drive}: {db:+.1} dB", MODES[mode]);
+            println!("{} at {drive}: {db:+.2} dB", name);
+            assert!(db.abs() < if mode == 2 { 5.0 } else { 1.0 }, "{} at {drive}: {db:+.1} dB", name);
         }
     }
 }
