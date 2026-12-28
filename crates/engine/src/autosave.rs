@@ -514,8 +514,9 @@ pub struct Leftover {
 }
 
 /// Leftover autosaves under `root`, newest first: folders no open session holds, but for empty ones and those whose
-/// session file was saved since, which are deleted. A file counts as saved since when it is at least as new and has
-/// another length; the autosave of a recording always stays.
+/// work is already in their session file, which are deleted. That takes a session file at least as new as the autosave
+/// that holds the same work ([`saved_in`]); a newer time or another length alone isn't enough (#925). The autosave of
+/// a recording always stays.
 pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
@@ -533,8 +534,9 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
             Ok(saved)
                 if recording
                     || origin_saved.is_none_or(|o| saved > o)
-                    // Its time alone doesn't tell: a sync tool or a copy can move that (#925).
-                    || origin.as_ref().is_some_and(|o| !resized_since(Path::new(o), &dir)) =>
+                    // Its time alone doesn't tell: a sync tool or a copy can move that, and another
+                    // copy can save other work (#925).
+                    || origin.as_ref().is_some_and(|o| !saved_in(&dir, o)) =>
             {
                 let name = saved_name(&dir.join(SESSION)).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 out.push(Leftover { dir, name, origin, saved, recording });
@@ -548,11 +550,57 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     out
 }
 
-/// Whether the session file `origin` has another length than the autosave in `dir` recorded for it. A file whose length
-/// can't be told isn't known to have changed.
-fn resized_since(origin: &Path, dir: &Path) -> bool {
-    let recorded = std::fs::read_to_string(dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse::<u64>().ok());
-    recorded.zip(std::fs::metadata(origin).ok()).is_some_and(|(len, now)| len != now.len())
+/// Whether the session file `origin` holds the work autosaved in `dir`: the same document, apart from the view and from
+/// where and how its audio is stored, playing the same audio. Anything that can't be read, opened or matched counts as
+/// not holding it, so the autosave stays.
+fn saved_in(dir: &Path, origin: &str) -> bool {
+    let read = |file: &Path| crate::io::read_session_text(file).ok().and_then(|text| Session::from_json(&text).ok());
+    let session = dir.join(SESSION);
+    let (Some(mut ours), Some(mut theirs)) = (read(&session), read(Path::new(origin))) else { return false };
+    if ours.sources.len() != theirs.sources.len() {
+        return false;
+    }
+    // The autosave's paths open as recovery opens them.
+    let (links, saved_to) = snapshot_links(dir, Some(origin));
+    let home = links.unwrap_or_else(|| session.clone());
+    let mut audio = Vec::new();
+    for (a, b) in ours.sources.iter_mut().zip(&mut theirs.sources) {
+        // Audio the session file doesn't have on disk yet isn't saved in it.
+        if b.unsaved {
+            return false;
+        }
+        let mine = crate::io::stored_path(&a.path, followed_from(&a.path, &home, saved_to.as_deref()));
+        let (Ok(mine), Ok(saved)) = (mine, crate::io::stored_path(&b.path, Path::new(origin))) else { return false };
+        audio.push((mine, saved));
+        // What a save changes in a source when it writes its audio: the audio itself is compared below.
+        for src in [a, b] {
+            src.path.clear();
+            src.unsaved = false;
+            src.format = soundcraft_model::FileFormat::Wav;
+            src.reference.digest = None;
+        }
+    }
+    // The audio last: it can be gigabytes.
+    crate::dirty::same_document(&theirs, &ours) && audio.iter().all(|(a, b)| same_audio(a, b))
+}
+
+/// Whether the audio files `a` and `b` are one file, hold the same bytes or decode to the same audio. False when
+/// either can't be read or decoded.
+fn same_audio(a: &Path, b: &Path) -> bool {
+    if crate::io::same_path(a, b) {
+        return true;
+    }
+    let (Ok(x), Ok(y)) = (crate::io::read_file(a), crate::io::read_file(b)) else { return false };
+    let decoded = |bytes: &[u8], file: &Path| craft_audio::decode(bytes, file.extension().and_then(|e| e.to_str())).ok().map(|(_, buf)| buf);
+    x == y || decoded(&x, a).zip(decoded(&y, b)).is_some_and(|(x, y)| x == y)
+}
+
+/// Whether the session file `left` came from was saved after it was autosaved, so it can hold newer work than the
+/// autosave: its time is at least the autosave's (coarse timestamps can give a later save the same time). False when
+/// it has no session file or that file's time can't be read.
+pub fn origin_saved_after(left: &Leftover) -> bool {
+    let time = left.origin.as_ref().and_then(|o| std::fs::metadata(o).and_then(|m| m.modified()).ok());
+    time.is_some_and(|t| t >= left.saved)
 }
 
 /// The name of the session saved in `file`, read without keeping the rest of it; `None` when the
@@ -2670,5 +2718,37 @@ mod tests {
         // Now what was autosaved is saved.
         crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
         assert!(leftovers(&root).is_empty(), "the session file was saved since");
+    }
+
+    /// A session file replaced after the autosave by other work, of another length (another copy of the song saved it,
+    /// or a sync tool brought another version), doesn't hold the autosaved work: it is still offered.
+    #[test]
+    fn an_origin_replaced_by_other_work_keeps_the_autosave() {
+        let dir = Gone(folder("autosave-replaced-by-other-work"));
+        let path = dir.0.join("Song.scraft");
+        let root = dir.0.join("Autosave");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        record(&mut e, -0.25);
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        backdate(&a.dir.join(SESSION));
+        let recorded = std::fs::read_to_string(a.dir.join(ORIGIN_LEN)).unwrap();
+        drop(a);
+        // Another copy opens the saved file, changes something else and saves over it.
+        let mut other = Engine::default();
+        crate::io::open_session(&mut other, &path).unwrap();
+        let before = other.session_arc();
+        other.session_mut().comments = "notes written in the other copy".into();
+        other.push_undo("Comments", before);
+        crate::io::save_session(&mut other, &path.to_string_lossy()).unwrap();
+        assert_ne!(std::fs::metadata(&path).unwrap().len().to_string(), recorded, "the session file has another length now");
+        let left = leftovers(&root);
+        assert_eq!(left.len(), 1, "the session file holds other work than the autosave");
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        assert_eq!(levels(&r), [0.5, -0.25], "with the autosaved take");
     }
 }
