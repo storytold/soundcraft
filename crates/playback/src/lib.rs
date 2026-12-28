@@ -28,6 +28,16 @@ pub fn loops(range: Range) -> bool {
     range.len() > 64
 }
 
+/// Input width at the selected rate without opening a recording stream: the width the
+/// recorder would open, for the routing menus and new-track defaults.
+pub fn input_channels(cfg: &AudioConfig) -> usize {
+    devices::candidates(cfg, false)
+        .0
+        .into_iter()
+        .find_map(|device| record::input_config(&device, cfg).ok())
+        .map_or(0, |config| usize::from(config.channels()))
+}
+
 mod asked;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod sync_clock;
@@ -497,11 +507,7 @@ impl Player {
     /// Input width at the selected rate without opening a recording stream: the width the
     /// recorder would open, for the routing menus.
     pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
-        devices::candidates(cfg, false)
-            .0
-            .into_iter()
-            .find_map(|device| record::input_config(&device, cfg).ok())
-            .map_or(0, |config| usize::from(config.channels()))
+        input_channels(cfg)
     }
 
     /// How much of each device callback's time the render takes, and how many were late

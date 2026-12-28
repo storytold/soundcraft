@@ -17,7 +17,7 @@ mod playback;
 pub(crate) mod plugin_watch;
 mod plugins;
 
-pub(crate) use audio::{LowLatency, SignalWatch, Stall};
+pub(crate) use audio::{InputWidth, LowLatency, SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use input::{HeldPress, mix_raw_input};
 pub(crate) use midi::MidiPreview;
@@ -67,7 +67,7 @@ impl SoundApp {
             play_end: None,
             punch_reached: false,
             recorder_failed: false,
-            input_width: None,
+            input_width: InputWidth::default(),
             low_latency_said: None,
             stop_note: Vec::new(),
             lost_refusal: None,
@@ -313,7 +313,7 @@ impl SoundApp {
         self.audio_problem = None;
         self.player = None;
         // The next player's input may be another device.
-        self.input_width = None;
+        self.input_width.reset();
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
             player.set_auditions(self.engine.auditions());
@@ -511,10 +511,6 @@ impl SoundApp {
         let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
         if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
-        }
-        // Asked here, once per player and under the same guard, so that no edit waits on the audio system.
-        if !output_pending && self.input_width.is_none() && self.recorder.is_none() {
-            self.input_width = self.player.as_ref().map(|player| player.input_channels(&self.ui.audio));
         }
         self.say_low_latency_monitoring();
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
