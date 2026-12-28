@@ -2751,7 +2751,8 @@ pub struct FadesMade {
 /// clips can play: it is shortened on a side whose clip has too little audio, and both clips fade
 /// over that one span. A boundary where neither clip has any is skipped and left as it is.
 /// Two clips that overlap already, as after a first run, keep their overlap when the selection covers it, and it
-/// grows as far as the selection and the handles allow.
+/// grows towards an end of the selection that lies inside a clip, as far as the handles allow. A selection of whole
+/// clips changes only the shape.
 pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> FadesMade {
     let mut out = FadesMade::default();
     if range.is_empty() {
@@ -2792,8 +2793,8 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         if butted || crossed {
             // `b` keeps starting after `a`: clips with the same start have no order between them, and
             // the crossfade could then be taken for its reverse.
-            let before = b.start - range.start.max(a.start + 1);
-            let after = range.end.min(b.end()) - a.end();
+            let before = if crossed && range.start <= a.start { 0 } else { b.start - range.start.max(a.start + 1) };
+            let after = if crossed && range.end >= b.end() { 0 } else { range.end.min(b.end()) - a.end() };
             let a_handle = handles(&a).0;
             let b_handle = handles(&b).1;
             // Extend each clip into the other's territory using its handles, as far as it stays

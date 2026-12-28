@@ -265,6 +265,27 @@ fn a_crossfade_over_the_whole_second_clip_can_be_made_again() {
     }
 }
 
+/// Whole clips selected in a row, to give their crossfades another shape: each keeps its length.
+#[test]
+fn a_selection_of_whole_clips_changes_only_the_shape_of_their_crossfades() {
+    let (mut e, t, ids) = row(&[(0, 1000), (1000, 2000), (2000, 3000)]);
+    let mut create = |start: i64, end: i64, shape: &str| {
+        e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": start, "end": end, "shape": shape})).unwrap();
+        let clip = |id| e.session().find_clip(id).unwrap().1;
+        assert_eq!(clip(ids[0]).fade_out.shape, clip(ids[1]).fade_in.shape);
+        ([fade_spans(&e, [ids[0], ids[1]]), fade_spans(&e, [ids[1], ids[2]])], clip(ids[2]).fade_in.shape)
+    };
+    create(990, 1010, "linear");
+    let (made, linear) = create(1990, 2010, "linear");
+    let (again, curved) = create(0, 3000, "s-curve");
+    assert_eq!(again, made);
+    assert_ne!(curved, linear);
+    // One that begins inside the first clip makes the first crossfade longer, and leaves the second.
+    let (longer, _) = create(900, 3000, "linear");
+    assert!(longer[0].0.0 < made[0].0.0 && longer[0].0.1 == made[0].0.1, "{longer:?}");
+    assert_eq!(longer[1], made[1]);
+}
+
 /// Fade to Start is about one clip: the crossfade at its start isn't made longer.
 #[test]
 fn fade_to_start_does_not_extend_the_clip_before() {
