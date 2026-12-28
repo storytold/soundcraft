@@ -38,7 +38,8 @@ Choose one folder for everything you download, and the Captured Amp's window lis
    be dropped on the window; a single file dropped there is played, but not put in the folder. A pack gets
    a folder of its own there. Only captures are taken out of it, and nothing
    that is there already is replaced. You can also copy files into the folder yourself and press
-   **Read Folder Again**.
+   **Read Folder Again**. If adding a single file to an external drive is interrupted, a part of it may be
+   left there: delete it from the folder, and add the file again.
 
 The list is sorted by type: pedals, amps, amps with a speaker, and so on. Click one to play it, step
 through them with **Previous Capture** and **Next Capture**, or search by name, pack, make or type.

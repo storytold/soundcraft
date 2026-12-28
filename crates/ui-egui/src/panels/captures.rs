@@ -271,7 +271,8 @@ fn playing<'a>(app: &SoundApp, tid: TrackId, slot: usize, all: &'a [Capture]) ->
         return of.clone().find(|c| c.path == file).or_else(|| only(of.filter(|c| !file.is_absolute() && c.name == source.name)));
     }
     match app.captures.loaded.get(&fingerprint(&insert.preset, insert.state.as_ref()?.as_ref())) {
-        Some(files) => only(of.filter(|c| files.contains(&c.path))),
+        // (the other one need not be in the folder that is listed)
+        Some(files) => of.clone().find(|c| files.len() == 1 && files.contains(&c.path)),
         None => only(of.filter(|c| c.name == insert.preset)),
     }
 }

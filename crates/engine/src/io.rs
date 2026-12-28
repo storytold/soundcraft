@@ -398,7 +398,12 @@ pub(crate) fn replace_own_file(path: &Path, data: &[u8]) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     crate::file_access::check_write(&made).map_err(EngineError::Io)?;
     let old = path.symlink_metadata().ok().filter(std::fs::Metadata::is_file);
-    let written = write_synced(&made, data).and_then(|()| old.map_or(Ok(()), |old| std::fs::set_permissions(&made, old.permissions())));
+    // (before there is anything in it to read)
+    let written = create_new(&made).and_then(|mut file| {
+        old.map_or(Ok(()), |old| std::fs::set_permissions(&made, old.permissions()))?;
+        std::io::Write::write_all(&mut file, data)?;
+        file.sync_all()
+    });
     replace_with(&made, path, written)
 }
 

@@ -617,7 +617,7 @@ fn add_pack(library: &Path, path: &Path) -> Result<Value> {
         match inside {
             None => skipped.push(json!({"name": String::from_utf8_lossy(entry.name_raw()), "reason": "a name that can't be used"})),
             // Notes and pictures stay in the pack, and so does what macOS adds to one.
-            Some(name) if hidden(&name) || name.starts_with("__MACOSX") || !(is_nam(&name) || is_audio(&name)) => {}
+            Some(name) if name.iter().any(|part| hidden(Path::new(part))) || name.starts_with("__MACOSX") || !(is_nam(&name) || is_audio(&name)) => {}
             Some(name) => wanted.push((i, name)),
         }
     }
@@ -630,6 +630,9 @@ fn add_pack(library: &Path, path: &Path) -> Result<Value> {
     let name = pack_name(path);
     if name.eq_ignore_ascii_case(TYPES_FILE) {
         return Err(refuse("has the name of the list of capture types: rename it first"));
+    }
+    if hidden(Path::new(&name)) {
+        return Err(refuse("a hidden pack, which the list leaves out: rename it first"));
     }
     let pack = library.join(name);
     let added = io::in_new_folder(&pack, |making| {
@@ -646,6 +649,8 @@ fn add_pack(library: &Path, path: &Path) -> Result<Value> {
                 return Err(refuse(&format!("{shown} is too large for a capture")));
             }
             left -= data.len() as u64;
+            // (where it ends up may be out of bounds when the pack's folder is not)
+            file_access::check_write(pack.join(&inside)).map_err(EngineError::Io)?;
             io::write_new_file(&making.join(&inside), &data)?;
             added.push(pack.join(inside).to_string_lossy().into_owned());
         }
@@ -815,9 +820,11 @@ mod tests {
             assert!(add().is_err(), "the same pack again");
         }
         // A folder with the list's name would keep the types from being read.
-        let zip = from.path().join(format!("{TYPES_FILE}.zip"));
-        pack(&zip, zip::CompressionMethod::Stored, &[("One.nam", &nam("amp"))]);
-        assert!(run("mix.capture_add", json!({"folder": d.path(), "path": zip})).is_err());
+        for name in [format!("{TYPES_FILE}.zip"), ".Hidden.zip".into()] {
+            let zip = from.path().join(&name);
+            pack(&zip, zip::CompressionMethod::Stored, &[("One.nam", &nam("amp"))]);
+            assert!(run("mix.capture_add", json!({"folder": d.path(), "path": zip})).is_err(), "{name}");
+        }
     }
 
     #[test]
@@ -889,6 +896,11 @@ mod tests {
         let done = add().unwrap();
         assert_eq!((done["added"].as_array().unwrap().len(), done["skipped"].as_array().unwrap().len()), (1, 2));
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+        std::fs::remove_dir_all(library.join("Bad")).unwrap();
+        // Inside the folder that the whole pack is in, but not once that is left out.
+        pack(&zip, zip::CompressionMethod::Stored, &[("Pack/../Next/out.nam", &amp), ("Pack/Good.nam", &amp)]);
+        let done = add();
+        assert!(!library.join("Next").exists() && !d.path().join("Next").exists(), "{done:?}");
         std::fs::remove_dir_all(library.join("Bad")).unwrap();
         // Small in the pack, but larger than any capture once it is out.
         pack(&zip, zip::CompressionMethod::Deflated, &[("Good.nam", &amp), ("Huge.nam", &vec![b' '; super::MAX_FILE_BYTES + 1])]);

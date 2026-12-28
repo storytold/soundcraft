@@ -157,6 +157,12 @@ fn the_capture_that_plays_is_told_from_one_with_the_same_name() {
     h.state_mut().run("edit.undo", json!({})).unwrap();
     h.run_steps(2);
     assert_eq!(marked(&h), [true, false]);
+    // The very same file from elsewhere: nothing tells which of the two plays.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::copy(d.path().join("Combo/Clean.nam"), elsewhere.path().join("Clean.nam")).unwrap();
+    drop_file(&mut h, kick, elsewhere.path().join("Clean.nam"));
+    h.run_steps(2);
+    assert_eq!(marked(&h), [false, false]);
 }
 
 /// What the person's folder holds is not shown to an agent that may not read it, and is there again for the person.
