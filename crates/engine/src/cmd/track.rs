@@ -200,13 +200,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_tracks,
             move_track
         ),
-        cmd!("track.freeze", "Freeze", ["Track"], None, "{tracks?}", has_selection, |e, p| flag(
-            e,
-            p,
+        cmd!(
             "track.freeze",
-            |t, v| t.frozen = v,
-            |t| t.frozen
-        )),
+            "Freeze",
+            ["Track"],
+            None,
+            "{tracks?, value?: bool} (toggles when omitted) — plays the tracks from a render of their clips and plugins; editing those unfreezes them",
+            has_selection,
+            crate::freeze::command
+        ),
         cmd!(
             "track.commit",
             "Commit...",
@@ -1087,6 +1089,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let s = e.session_mut();
+    let gain_bypassed = crate::clip_effects::bypassed_gains(s);
     let folders = summing_folders(s, &tracks);
     let mut out = Vec::new();
     let mut copies = Vec::new();
@@ -1094,6 +1097,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
         nt.id = soundcraft_model::TrackId(s.alloc());
+        nt.frozen = false;
         copies.push((t, nt.id));
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
         if !pl {
@@ -1103,7 +1107,9 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             for p in &mut nt.playlists {
                 for c in &mut p.clips {
+                    let bypassed = gain_bypassed.contains(&c.id);
                     c.id = s.new_clip_id();
+                    crate::clip_effects::bypass_gain(s, c.id, bypassed);
                 }
             }
         }
