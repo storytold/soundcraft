@@ -672,6 +672,8 @@ type ArmInTest = Box<dyn FnOnce() -> Result<Vec<soundcraft_engine::io::Take>, St
 /// A punch whose transport stopped while its input still takes in what the output played up to the
 /// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
 struct TakeTail {
+    /// After the input stops, wait for post-roll to end before placing a large take.
+    defer: bool,
     until: web_time::Instant,
     /// The input frames the take must hold to cover the punch as it is placed, and how long past
     /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).

@@ -41,6 +41,14 @@ pub struct Take {
     pub channels: usize,
 }
 
+impl Recording {
+    /// Whether decoding all armed tracks together would reach the disk streaming threshold.
+    pub fn large_capture(&self, frames: u64) -> bool {
+        let channels = self.takes.iter().fold(0_u64, |n, t| n.saturating_add(t.channels as u64));
+        frames.saturating_mul(channels) >= super::session::stream_min_samples()
+    }
+}
+
 /// The `part`-th file (2, 3, …) of a take whose first file is `first`: a take recorded into
 /// `Vox_01.wav` goes on in `Vox_01-2.wav`, `Vox_01-3.wav` and so on once a file holds
 /// [`take_file_samples`]. The name is the first file's stem with `-part` and `.wav`, in its

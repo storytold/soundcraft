@@ -326,6 +326,9 @@ impl SoundApp {
         self.write_automation();
         if recording {
             self.finish_recording(midi_pass);
+        } else if self.take_tail.as_ref().is_some_and(|tail| tail.defer) {
+            // A short post-roll can finish before the input tail has arrived.
+            let _ = self.poll_take_tail();
         }
         self.sim = None;
         self.play_loop = None;
@@ -737,6 +740,10 @@ impl SoundApp {
 
     /// [`Self::end_capture`] of a pass that played at `speed`, which a Stop has put back already.
     fn end_capture_at(&mut self, speed: f32) -> Option<u64> {
+        self.end_capture_after(speed, std::time::Duration::ZERO, false)
+    }
+
+    fn end_capture_after(&mut self, speed: f32, elapsed: std::time::Duration, post_roll: bool) -> Option<u64> {
         self.follow_record_offset();
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -768,10 +775,28 @@ impl SoundApp {
                     rate,
                 )
             })
-            .flatten();
+            .flatten()
+            .map(|wait| wait.saturating_sub(elapsed))
+            .filter(|wait| !wait.is_zero());
         let frames = audio_punch.then(|| self.punch_frames()).flatten();
         let short = frames.zip(self.recorder.as_ref()).is_some_and(|(needed, r)| r.taken() < needed);
-        if wait.is_some() || short {
+        // Placing a long take while playing decodes the entire file. Keep
+        // the recovery plan until Stop can open it for streaming instead.
+        let defer = post_roll
+            && audio_punch
+            && self.take_plan.as_ref().is_some_and(|plan| {
+                let captured =
+                    self.recorder.as_ref().map_or_else(|| self.engine.transport.position.saturating_sub(plan.start).max(0) as u64, |r| r.taken());
+                plan.large_capture(captured.max(frames.unwrap_or_default()))
+            });
+        if wait.is_some() || short || defer {
+            if defer
+                && wait.is_none()
+                && !short
+                && let Some(r) = &self.recorder
+            {
+                r.stop_capture();
+            }
             // Waiting here would hold the frame: the round trip, and with the record offset at its
             // limit 96 000 samples more (2 s at 48 kHz).
             // The take is finished on a later frame instead (`poll_take_tail`), unchanged.
@@ -780,7 +805,7 @@ impl SoundApp {
             let period = self.recorder.as_ref().and_then(|r| r.input_period()).unwrap_or(DEFAULT_INPUT_PERIOD);
             let grace = (3 * period + device_round_trip(output, input).unwrap_or_default()).min(std::time::Duration::from_secs(1));
             let bound = until.checked_add(grace).unwrap_or(until);
-            self.take_tail = Some(TakeTail { until, frames, bound, end: self.take_end(midi_pass, false) });
+            self.take_tail = Some(TakeTail { until, frames, bound, defer, end: self.take_end(midi_pass, false) });
         } else if let Some(r) = &self.recorder {
             r.stop_capture();
         }
@@ -906,6 +931,12 @@ impl SoundApp {
                 return Some(left.min(TAIL_POLL));
             }
             log::warn!("punch take placed short: the input delivered {taken} of the {needed} frames that cover the punch");
+        }
+        if tail.defer && self.engine.transport.playing {
+            if let Some(r) = &self.recorder {
+                r.stop_capture();
+            }
+            return None;
         }
         self.end_take_tail();
         None
@@ -2082,17 +2113,30 @@ impl SoundApp {
         }
     }
 
+    fn check_post_roll(&mut self) {
+        if self.engine.transport.recording && self.punch.is_some() {
+            let lag = self.player.as_ref().map_or(0, |p| p.heard_lag(self.engine.session().sample_rate.hz()));
+            self.punch_out_for_post_roll(lag);
+        }
+    }
+
     /// A selected pass ends capture at punch-out. Only playback runs through
     /// post-roll. Loop recording has no play end, and a manual pass has no punch.
-    fn punch_out_for_post_roll(&mut self) {
+    fn punch_out_for_post_roll(&mut self, heard_lag: Samples) {
+        // MIDI timestamps follow the output the performer hears. Audio alone
+        // already accounts for the output delay in its input tail.
+        let lag = if self.midi_take_inputs.is_empty() { 0 } else { heard_lag.max(0) };
         if self.engine.transport.recording
             && let (Some(punch), Some(end)) = (self.punch, self.play_end)
             && end > punch.end
-            && self.engine.transport.position >= punch.end
+            && self.engine.transport.position.saturating_sub(lag) >= punch.end
         {
             // Keep the entire planned range and let the normal input tail cover latency.
             self.pass_ended = true;
-            let midi_pass = self.end_capture();
+            let speed = self.pass_speed();
+            let elapsed = std::time::Duration::try_from_secs_f64(lag as f64 / (self.engine.session().sample_rate.as_f64() * f64::from(speed)))
+                .unwrap_or_default();
+            let midi_pass = self.end_capture_after(speed, elapsed, true);
             self.finish_recording(midi_pass);
         }
     }
@@ -2316,7 +2360,7 @@ impl SoundApp {
                 self.stop_play();
             }
         }
-        self.punch_out_for_post_roll();
+        self.check_post_roll();
         if !self.meters_live() {
             for d in self.meters.values_mut() {
                 feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
@@ -4570,6 +4614,19 @@ mod tests {
     }
 
     #[test]
+    fn a_midi_punch_keeps_notes_played_before_the_heard_end_in_post_roll() {
+        let mut app = midi_punch_with_post_roll(96_000);
+        app.engine.transport.position = 384_000;
+        app.punch_out_for_post_roll(4800);
+        assert!(app.engine.transport.recording);
+        play_note(&mut app, 381_600);
+        app.engine.transport.position += 4800;
+        app.punch_out_for_post_roll(4800);
+        assert!(app.is_playing() && !app.engine.transport.recording);
+        assert_eq!(takes(&app), [(192_000, 384_000, 2)]);
+    }
+
+    #[test]
     fn jumping_during_post_roll_cannot_extend_or_repeat_the_midi_take() {
         for jump in [TransportRequest::PlayFrom(192_000), TransportRequest::Locate(192_000)] {
             let mut app = midi_punch_with_post_roll(96_000);
@@ -5352,6 +5409,33 @@ mod tests {
         app.start_play(60_000, None, None);
         app.engine.transport.recording = true;
         (app, track, take)
+    }
+
+    #[test]
+    fn a_long_selected_take_streams_after_post_roll() {
+        let (mut app, track, path) = app_punched_to_60_000("long-post-roll");
+        let frames = 9_000_000;
+        let header = soundcraft_engine::io::take_header(&path, 48_000, 1, frames).unwrap();
+        std::fs::write(&path, &header).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(header.len() as u64 + frames * 4).unwrap();
+        let end = frames as i64;
+        app.punch = Some(Range::new(48_000, end));
+        app.take_plan.as_mut().unwrap().punch = app.punch;
+        app.play_end = Some(end + 6000);
+        app.sim = Some((end, app.play_end, None));
+        app.handle_transport(0.0);
+        assert!(app.is_playing() && !app.engine.transport.recording);
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+        app.handle_transport(0.125);
+        assert!(!app.is_playing());
+        let session = app.engine.session();
+        let clips = session.track(track).unwrap().clips();
+        assert_eq!(clips.len(), 1);
+        assert_eq!((clips[0].start, clips[0].end()), (48_000, end));
+        let source = session.sources.last().unwrap();
+        assert!(soundcraft_mix::streamed(session.pool.get(source.id).unwrap()).is_some());
+        drop(app);
+        let _ = std::fs::remove_file(path);
     }
 
     /// A punch-out or a Stop inside the punch range ends the take there: what the input took in
