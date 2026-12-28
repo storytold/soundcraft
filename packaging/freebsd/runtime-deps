@@ -8,3 +8,4 @@ mesa-libs
 pulseaudio
 vulkan-loader
 wayland
+zenity
