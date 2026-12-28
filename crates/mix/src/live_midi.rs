@@ -76,7 +76,9 @@ use soundcraft_dsp::Plugin;
 use soundcraft_model::{MidiInput, Track, TrackId};
 use std::sync::OnceLock;
 
-/// Most input ports one engine tells apart; later ones still reach tracks that listen to all.
+/// Most input ports one engine tells apart; later ones still reach tracks that listen to all,
+/// except control ports ([`soundcraft_model::is_control_port`]), which the host does
+/// not pass on.
 pub const MAX_MIDI_PORTS: usize = 32;
 
 /// A MIDI channel message from a device, for the next block.

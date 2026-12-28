@@ -33,6 +33,8 @@
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
 use soundcraft_mix::{LiveMidi, MidiPorts, midi_port_bit};
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+use soundcraft_model::is_control_port;
 use soundcraft_time::Samples;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -856,6 +858,15 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
     }
 }
 
+/// Whether no track may take what the port `name`, with the index `index`, sends: a control port
+/// ([`is_control_port`]) past the ports the engine tells apart. Its events would carry no name, so
+/// "all devices" could not leave it out, and no track can choose it: its connection passes
+/// nothing on.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn unheard(name: &str, index: u8) -> bool {
+    index == u8::MAX && is_control_port(name)
+}
+
 /// Whether a connection still delivers: its callback asks under the feed's lock
 /// ([`MidiFeed::receive_while_open`]), and [`MidiFeed::close_port`] says no.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -1042,11 +1053,16 @@ mod backend {
         // Clock, SysEx and active sensing are not used; do not wake up for them.
         input.ignore(Ignore::All);
         let index = feed.ports().assign(name);
+        let unheard = super::unheard(name, index);
         let feed = Arc::clone(feed);
         let gate: Gate = Arc::new(AtomicBool::new(true));
         let open = Arc::clone(&gate);
-        let connection =
-            input.connect(port, "in", move |_, bytes, ()| feed.receive_while_open(&open, index, bytes), ()).map_err(|e| e.to_string())?;
+        let receive = move |_, bytes: &[u8], _: &mut ()| {
+            if !unheard {
+                feed.receive_while_open(&open, index, bytes);
+            }
+        };
+        let connection = input.connect(port, "in", receive, ()).map_err(|e| e.to_string())?;
         Ok((gate, connection))
     }
 }
@@ -1071,6 +1087,20 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A control port past the ports the engine tells apart would reach tracks on all devices.
+    #[test]
+    fn only_a_control_port_without_a_name_is_unheard() {
+        let ports = MidiPorts::default();
+        let (early, late) = ("Early Mackie/HUI", "Late Mackie/HUI");
+        assert!(!unheard(early, ports.assign(early)), "with a name, each track decides");
+        for i in 0..soundcraft_mix::MAX_MIDI_PORTS {
+            ports.assign(&format!("port {i}"));
+        }
+        assert!(unheard(late, ports.assign(late)));
+        assert!(!unheard("Late Keys", ports.assign("Late Keys")), "all devices still takes a keyboard");
+        assert!(!unheard(early, ports.assign(early)), "a name is kept when the port is opened again");
+    }
 
     /// A port that cannot be opened is tried with every scan, and logged when that is news (#1837).
     #[test]
