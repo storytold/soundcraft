@@ -56,7 +56,8 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
         tracks = vec![id];
     }
     let ids: Vec<u64> = tracks.iter().map(|t| t.0).collect();
-    let _ = app.run("edit.select", json!({"tracks": ids}));
+    // Alt names the shown tracks outright; the other clicks widen through active edit groups.
+    let _ = app.run("edit.select", json!({"tracks": ids, "exact": mods.alt}));
 }
 
 // ---- track rows ------------------------------------------------------------------------------
