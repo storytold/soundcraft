@@ -241,6 +241,8 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            freeze: None,
+            freeze_storing: false,
             stems: None,
             imports: import::Imports::default(),
             opening: opening::Opening::default(),
@@ -428,6 +430,7 @@ impl SoundApp {
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             opening::step(self);
+            crate::freeze::step(self, ctx);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);

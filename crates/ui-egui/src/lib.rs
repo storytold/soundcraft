@@ -28,6 +28,7 @@ pub mod edit_window;
 mod export;
 pub mod fonts;
 pub mod framework;
+mod freeze;
 pub mod icons;
 pub mod import;
 pub mod input_quantize;
@@ -1120,6 +1121,10 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    /// The Freeze in progress, rendered a slice per frame, and what it was asked for.
+    pub(crate) freeze: Option<(soundcraft_engine::freeze::FreezeJob, serde_json::Value)>,
+    /// That Freeze is rendered and being stored: the only `track.freeze` that may run beside it.
+    pub(crate) freeze_storing: bool,
     /// The stems bounce that [`Self::bounce`] renders one stem of.
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
