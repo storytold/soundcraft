@@ -1,7 +1,7 @@
 //! Mixer, insert, send and automation commands.
 use super::{
-    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, position_param_raw,
-    range_param, str_param, track_param, tracks_required, validate_automation_target,
+    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, range_param,
+    sample_time_param_raw, str_param, track_param, tracks_required, validate_automation_target,
 };
 
 use super::track::output_path_route;
@@ -2530,7 +2530,7 @@ fn remove_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.remove_point", p)?;
     let cmd = "automation.remove_point";
     let parsed = parsed_lane(p, cmd)?;
-    let at = position_param_raw(e, cmd, p, "at")?.ok_or_else(|| bad(cmd, "`at` required"))?;
+    let at = sample_time_param_raw(e, cmd, p, "at")?.ok_or_else(|| bad(cmd, "`at` required"))?;
     let mut matching_lanes = Vec::new();
     for id in tracks {
         let tr = e.session().track(id).ok_or_else(|| bad(cmd, "no track"))?;
@@ -2669,29 +2669,41 @@ impl<'a> EnvLookup<'a> {
     }
 }
 
-/// Fold the volume `lane` into the gain envelope of clip `c` over the selection `r`.
-fn bake_volume_into_clip(c: &mut soundcraft_model::Clip, lane: &soundcraft_model::AutomationLane, base: f32, r: soundcraft_time::Range) {
+/// Fold the volume `lane` into the gain envelope of clip `c` over the selection `r`. `lane_cleared` says the lane is
+/// cleared over the whole selection (see `volume_lane_cleared`), so no volume is kept outside it.
+fn bake_volume_into_clip(
+    c: &mut soundcraft_model::Clip,
+    lane: &soundcraft_model::AutomationLane,
+    base: f32,
+    r: soundcraft_time::Range,
+    lane_cleared: bool,
+) {
     let delta = |at: i64| lane.value_at(at, base) - base;
-    let sel0 = r.start.max(c.start);
-    let sel1 = r.end.min(c.end());
-    if sel1 <= sel0 {
+    if !c.range().overlaps(&r) {
         return;
     }
     let rel = |at: i64| at - c.start;
     let old_env = std::mem::take(&mut c.gain_env);
+    // The points a trim has hidden beyond an edge take the volume they lie under too, as far as the selection goes: the
+    // lane is reset there, and an edge pulled out again must play what it did. On a side with hidden points the
+    // selection's own edge counts, so the baked level reaches as far as the lane is reset.
+    let first = c.start + old_env.first().map_or(0, |p| p.0.min(0));
+    let last = c.start + old_env.last().map_or(c.length, |p| p.0.max(c.length));
+    let (hidden_before, hidden_after) = (first < c.start, last > c.end());
+    let sel0 = if hidden_before { r.start } else { r.start.max(c.start) };
+    let sel1 = if hidden_after { r.end } else { r.end.min(c.end()) };
+    // The old level returns just outside the selection when the selection ends inside the clip or the points it hides,
+    // and when a side with hidden points has the volume lane left outside the selection: that volume must not count
+    // twice where the edge is pulled out again.
+    let anchor_before = sel0 > first || (hidden_before && !lane_cleared);
+    let anchor_after = sel1 < last || (hidden_after && !lane_cleared);
     let env = EnvLookup::new(&old_env);
     let env_db = |at: i64| env.db(at);
     let rel0 = rel(sel0);
     let rel1 = rel(sel1);
-    // A selection that reaches the clip's end keeps the points an end trim has hidden past it, as one from the clip's
-    // start keeps those a start trim has hidden before it.
-    let hidden_after = old_env.last().is_some_and(|p| p.0 > c.length);
     // Later writes win, so the selection anchors replace any point they land on.
-    let mut pts: Vec<(i64, f32)> =
-        old_env.iter().copied().filter(|&(at, _)| at < rel0.saturating_sub(1) || ((sel1 < c.end() || hidden_after) && at > rel1)).collect();
-    // A selection from the clip's start still anchors the points a start trim has hidden before it, so the new level
-    // at the edge doesn't bend the line they make.
-    if rel0 > 0 || old_env.first().is_some_and(|p| p.0 < 0) {
+    let mut pts: Vec<(i64, f32)> = old_env.iter().copied().filter(|&(at, _)| at < rel0.saturating_sub(1) || (anchor_after && at > rel1)).collect();
+    if anchor_before {
         pts.push((rel0 - 1, env_db(rel0 - 1)));
     }
     pts.push((rel0, env_db(rel0) + delta(sel0)));
@@ -2707,7 +2719,7 @@ fn bake_volume_into_clip(c: &mut soundcraft_model::Clip, lane: &soundcraft_model
         let at = rel(sel1 - 1);
         pts.push((at, env_db(at) + delta(sel1 - 1)));
     }
-    if sel1 < c.end() || hidden_after {
+    if anchor_after {
         pts.push((rel1, env_db(rel1)));
     }
     pts.sort_by_key(|p| p.0);
@@ -2721,12 +2733,16 @@ fn bake_volume_into_clip(c: &mut soundcraft_model::Clip, lane: &soundcraft_model
     c.gain_env = baked;
 }
 
+/// Whether `reset_volume_lane` clears the lane over `r` and leaves no volume outside it. Clearing the lane is only safe
+/// when no audio plays outside the selection; otherwise the held edge values outside would fall back to the fader level.
+fn volume_lane_cleared(tr: &soundcraft_model::Track, lane: &soundcraft_model::AutomationLane, r: soundcraft_time::Range) -> bool {
+    let clips_inside = tr.clips().iter().all(|c| c.start >= r.start && c.end() <= r.end);
+    clips_inside && lane.points.iter().all(|pt| pt.at >= r.start && pt.at < r.end)
+}
+
 /// Clear the volume lane over `r` when the clips all sit inside it, else hold the fader there.
 fn reset_volume_lane(tr: &mut soundcraft_model::Track, lane: &soundcraft_model::AutomationLane, base: f32, r: soundcraft_time::Range) {
-    // Clearing the lane is only safe when no audio plays outside the selection; otherwise the
-    // held edge values outside would fall back to the fader level.
-    let clips_inside = tr.clips().iter().all(|c| c.start >= r.start && c.end() <= r.end);
-    let covers_all = clips_inside && lane.points.iter().all(|pt| pt.at >= r.start && pt.at < r.end);
+    let covers_all = volume_lane_cleared(tr, lane, r);
     let lane_m = tr.lane_mut(&AutoParam::Volume);
     if covers_all {
         lane_m.clear_range(r.start, r.end);
@@ -2763,9 +2779,10 @@ fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(tr) = s.track_mut(*t) else { continue };
         let Some(lane) = tr.lane(&AutoParam::Volume).cloned().filter(|l| !l.points.is_empty()) else { continue };
         let base = tr.mixer.volume_db;
+        let lane_cleared = volume_lane_cleared(tr, &lane, r);
         if let Some(pl) = tr.playlist_mut() {
             for c in pl.clips.iter_mut().filter(|c| c.range().overlaps(&r)) {
-                bake_volume_into_clip(c, &lane, base, r);
+                bake_volume_into_clip(c, &lane, base, r, lane_cleared);
             }
         }
         reset_volume_lane(tr, &lane, base, r);

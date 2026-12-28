@@ -791,6 +791,8 @@ pub struct SoundApp {
     last_midi_sync_error: Option<(String, String)>,
     /// MIDI played during the current record pass.
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
+    /// The bytes of the SysEx messages in `midi_take`.
+    midi_take_sysex: soundcraft_playback::midi::RecordedSysex,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
     /// What the current pass has recorded so far, as the Edit window draws it.

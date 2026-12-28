@@ -82,6 +82,7 @@ impl SoundApp {
             applied_midi_output: None,
             last_midi_sync_error: None,
             midi_take: Vec::new(),
+            midi_take_sysex: Default::default(),
             midi_take_lost: 0,
             midi_preview: Default::default(),
             midi_take_inputs: Vec::new(),

@@ -21,8 +21,8 @@
 //! `F0`, the last ends with `F7`), the way midir's WinMM input does: the crate keeps no message of
 //! its own and sets no size limit, so the receiver joins the pieces, bounds them, and knows when
 //! the first one arrived. An invalid message (`MIM_LONGERROR`) passes nothing on. SoundCraft
-//! opens its ports without SysEx for now (`soundcraft-playback`'s Windows `sys::connect`): it does
-//! not record SysEx yet, and turning it on there comes with the recording of SysEx (#1972).
+//! opens its ports with SysEx (`soundcraft-playback`'s Windows `sys::connect`): its MIDI feed
+//! joins the pieces and applies the budget of the record pass.
 //!
 //! This is one of SoundCraft's isolated `unsafe` crates: `unsafe` is denied crate-wide and
 //! allowed only in the private `ffi` module (the WinMM calls and the callback). The close
