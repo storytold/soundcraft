@@ -64,11 +64,11 @@ fn max_scroll(h: &Harness<'_, SoundApp>) -> f32 {
     h.state().edit_layout.content_h - view_h(h) + 40.0
 }
 
-/// The centre of a Mix strip's name plate: its name is painted centred on it, at the bottom of
+/// The centre of a Mix strip's name plate: its name is painted centred on it, near the bottom of
 /// the strip (the galley's box, not the glyphs, so "T01" and "T08" line up alike).
 fn plate(h: &Harness<'_, SoundApp>, name: &str) -> Option<Pos2> {
     h.output().shapes.iter().find_map(|shape| match &shape.shape {
-        Shape::Text(text) if text.galley.job.text == name && text.pos.y > SIZE.1 - 40.0 => Some(text.pos + text.galley.size() / 2.0),
+        Shape::Text(text) if text.galley.job.text == name && text.pos.y > SIZE.1 - 60.0 => Some(text.pos + text.galley.size() / 2.0),
         _ => None,
     })
 }
@@ -122,15 +122,18 @@ fn from_the_mix_the_clicked_strip_goes_left_and_the_edit_window_follows() {
 }
 
 #[test]
-fn a_track_in_a_closed_folder_scrolls_the_mix_but_not_the_edit_window() {
+fn a_track_in_a_closed_folder_scrolls_neither_window() {
     let mut h = harness(20);
     h.state_mut().run("track.move_to_new_folder", json!({"tracks": ["T08"], "name": "F"})).unwrap();
     h.state_mut().run("track.folder_toggle", json!({"track": "F", "open": false})).unwrap();
     h.state_mut().ui.window = MainWindow::Mix;
     h.run_steps(4);
-    let target = plate(&h, "T08").expect("the Mix shows tracks of a closed folder");
-    right_click(&mut h, target);
-    scroll_into_view(&mut h);
+    assert!(plate(&h, "T08").is_none(), "the Mix leaves out tracks of a closed folder, as the Edit window does");
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    h.state_mut().run("view.scroll_into_view", json!({"track": "T08"})).unwrap();
+    h.run_steps(4);
+    let now = plate(&h, "T01").expect("T01 still on screen").x;
+    assert!((now - first).abs() < 1.0, "the Mix stayed put: T01 at {now}, was at {first}");
 
     h.state_mut().ui.window = MainWindow::Edit;
     h.run_steps(4);
@@ -152,6 +155,87 @@ fn the_command_takes_a_track_by_name_from_the_control_channel() {
     h.run_steps(4);
     assert_eq!(edit_row(&h, "T08")[1], h.state().edit_layout.timeline[1], "the Edit window scrolled too");
     assert!(h.state_mut().run("view.scroll_into_view", json!({"track": "T99"})).is_err());
+}
+
+#[test]
+fn a_video_track_leaves_the_scroll_the_mix_has_waiting() {
+    let mut h = harness(20);
+    h.state_mut().run("track.new", json!({"name": "Picture", "kind": "video"})).unwrap();
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    // The Edit window is on screen, so the Mix holds the request for T08 until it is shown. The video track has no
+    // strip: asking for it must not replace that request.
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    h.state_mut().run("view.scroll_into_view", json!({"track": "T08"})).unwrap();
+    h.state_mut().run("view.scroll_into_view", json!({"track": "Picture"})).unwrap();
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+
+    let now = plate(&h, "T08").expect("T08 on screen").x;
+    assert!((now - first).abs() < 1.0, "T08 is the leftmost strip: at {now}, the first was at {first}");
+}
+
+#[test]
+fn a_new_session_drops_the_scroll_an_offscreen_window_has_waiting() {
+    let mut h = harness(20);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    h.state_mut().run("view.scroll_into_view", json!({"track": "T08"})).unwrap();
+    h.state_mut().run("session.new", json!({"name": "Other", "replace": true})).unwrap();
+    for i in 1..=20 {
+        h.state_mut().run("track.new", json!({"name": format!("N{i:02}")})).unwrap();
+    }
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let now = plate(&h, "N01").expect("the first strip's name").x;
+    assert!((now - first).abs() < 1.0, "the Mix starts at its first strip: N01 at {now}, T01 was at {first}");
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    assert_eq!(h.state().edit_layout.scroll_y, 0.0);
+}
+
+#[test]
+fn undo_drops_the_scroll_an_offscreen_window_has_waiting_for_a_track_it_removes() {
+    let mut h = harness(20);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    h.state_mut().run("track.new", json!({"name": "Extra"})).unwrap();
+    h.state_mut().run("view.scroll_into_view", json!({"track": "Extra"})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    // Undo rolls the id counter back: the next track takes the removed one's id.
+    h.state_mut().run("track.new", json!({"name": "Again"})).unwrap();
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let now = plate(&h, "T01").expect("the first strip's name").x;
+    assert!((now - first).abs() < 1.0, "the Mix stayed at its first strip: T01 at {now}, was at {first}");
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    assert_eq!(h.state().edit_layout.scroll_y, 0.0);
+}
+
+#[test]
+fn undo_of_something_else_leaves_the_scroll_the_mix_has_waiting() {
+    let mut h = harness(20);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    h.state_mut().run("view.scroll_into_view", json!({"track": "T08"})).unwrap();
+    h.state_mut().run("track.rename", json!({"track": "T02", "name": "Other"})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let now = plate(&h, "T08").expect("T08 on screen").x;
+    assert!((now - first).abs() < 1.0, "T08 is the leftmost strip: at {now}, the first was at {first}");
 }
 
 #[test]

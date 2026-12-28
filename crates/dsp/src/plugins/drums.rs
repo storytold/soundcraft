@@ -5,7 +5,7 @@
 
 use std::f32::consts::TAU;
 
-use super::synth::{EventKind, EventQueue, MAX_EVENTS};
+use super::synth::{Event, EventKind, EventQueue, MAX_EVENTS};
 use crate::biquad::{Biquad, FilterType};
 use crate::params::{Params, lin, log, param_plumbing};
 use crate::util::{Rng, Smoother, frames_in, ms_to_samples, sane_channels, sane_sr};
@@ -67,6 +67,8 @@ fn kind_for(note: u8) -> Option<Kind> {
 /// Inharmonic partials (Hz) for the metallic cymbal/hat oscillator bank.
 const METAL: [f32; 6] = [263.0, 400.0, 421.0, 474.0, 587.0, 845.0];
 const VOICES: usize = 24;
+// `active_voices` holds one bit per voice slot.
+const _: () = assert!(VOICES <= u32::BITS as usize);
 const OFF: f32 = 1.0e-4;
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +126,7 @@ pub struct DrumSynth {
     sr: f32,
     ch: usize,
     voices: [DrumVoice; VOICES],
+    active_voices: u32,
     events: EventQueue,
     counter: u64,
     level: Smoother,
@@ -200,8 +203,16 @@ impl DrumSynth {
         for (i, v) in voices.iter_mut().enumerate() {
             *v = DrumVoice::new(0xBEEF + i as u32 * 977);
         }
-        let mut d =
-            Self { p: Params::new(&DRUM_PARAMS), sr: 48_000.0, ch: 0, voices, events: EventQueue::new(), counter: 0, level: Smoother::new(0.5) };
+        let mut d = Self {
+            p: Params::new(&DRUM_PARAMS),
+            sr: 48_000.0,
+            ch: 0,
+            voices,
+            active_voices: 0,
+            events: EventQueue::new(),
+            counter: 0,
+            level: Smoother::new(0.5),
+        };
         d.update();
         d
     }
@@ -239,6 +250,7 @@ impl DrumSynth {
         let seed = dv.rng.next_u32();
         *dv = DrumVoice::new(seed);
         dv.kind = Some(kind);
+        self.active_voices |= 1 << idx;
         dv.vel = f32::from(vel.min(127)) / 127.0;
         dv.age = counter;
         dv.amp = 1.0;
@@ -303,7 +315,12 @@ impl DrumSynth {
         let sr = self.sr;
         let clap_gap = ms_to_samples(11.0, sr).max(1.0) as usize;
         let mut out = 0.0;
-        for v in &mut self.voices {
+        let mut sounding = self.active_voices;
+        // The lowest set bit preserves the original voice summation order.
+        while sounding != 0 {
+            let index = sounding.trailing_zeros() as usize;
+            sounding &= sounding - 1;
+            let Some(v) = self.voices.get_mut(index) else { continue };
             let Some(kind) = v.kind else { continue };
             let y = voice_sample(v, kind, sr, clap_gap);
             v.t += 1;
@@ -313,6 +330,7 @@ impl DrumSynth {
             };
             if !alive {
                 v.kind = None;
+                self.active_voices &= !(1 << index);
             }
             out += y * v.vel;
         }
@@ -335,6 +353,7 @@ impl Plugin for DrumSynth {
         for v in &mut self.voices {
             v.kind = None;
         }
+        self.active_voices = 0;
         self.events.clear();
         self.level.snap();
     }
@@ -342,22 +361,15 @@ impl Plugin for DrumSynth {
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
-        let mut evs = [(0usize, EventKind::AllOff); MAX_EVENTS];
-        let count = {
-            let sorted = self.events.sorted();
-            for (d, s) in evs.iter_mut().zip(sorted) {
-                *d = (s.offset, s.kind);
-            }
-            sorted.len().min(MAX_EVENTS)
-        };
-        self.events.clear();
+        let mut evs = [Event { offset: 0, kind: EventKind::AllOff }; MAX_EVENTS];
+        let count = self.events.take(frames, &mut evs);
         let mut next = 0;
         for n in 0..frames {
-            while next < count {
-                let Some(&(off, kind)) = evs.get(next) else { break };
-                if off > n && n + 1 < frames {
+            while let Some(e) = evs.get(next).filter(|_| next < count) {
+                if e.offset > n {
                     break;
                 }
+                let kind = e.kind;
                 self.apply(kind);
                 next += 1;
             }
@@ -368,8 +380,8 @@ impl Plugin for DrumSynth {
                 }
             }
         }
-        for &(_, kind) in evs.iter().take(count).skip(next) {
-            self.apply(kind);
+        for e in evs.iter().take(count).skip(next) {
+            self.apply(e.kind);
         }
     }
 
@@ -401,5 +413,59 @@ impl DrumSynth {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_sample_against_full_scan(drum: &mut DrumSynth) {
+        let clap_gap = ms_to_samples(11.0, drum.sr).max(1.0) as usize;
+        let mut sample = 0.0;
+        for mut voice in drum.voices {
+            if let Some(kind) = voice.kind {
+                sample += voice_sample(&mut voice, kind, drum.sr, clap_gap) * voice.vel;
+            }
+        }
+        assert_eq!(drum.render().to_bits(), (sample * 0.5).to_bits());
+    }
+
+    #[test]
+    fn drum_tracks_active_slots_through_trigger_choke_steal_and_reset() {
+        let mut drum = DrumSynth::new();
+        drum.prepare(48_000.0, 64, 1);
+        let mut block = [vec![0.0; 64]];
+        drum.note_on(15, 46, 120);
+        drum.process(&mut block, 64);
+        assert!(block[0][..15].iter().all(|&sample| sample == 0.0));
+        assert!(block[0][15..].iter().any(|&sample| sample != 0.0));
+        assert_eq!(drum.active_voices, 1);
+
+        drum.trigger(42, 120);
+        drum.trigger(49, 120);
+        for _ in 0..96 {
+            check_sample_against_full_scan(&mut drum);
+        }
+        for _ in 0..96 {
+            drum.process(&mut block, 64);
+        }
+        assert_eq!(drum.active_voices & 1, 0, "the open hat stopped after the choke");
+        assert_ne!(drum.active_voices, 0, "the cymbal is still sounding");
+        check_sample_against_full_scan(&mut drum);
+
+        for (i, note) in [36, 38, 45, 50].into_iter().cycle().take(VOICES).enumerate() {
+            drum.trigger(note, 96 + i as u8);
+        }
+        assert_eq!(drum.active_voices.count_ones() as usize, VOICES);
+        assert_eq!(drum.voices[2].kind, Some(Kind::Tom(196.0)), "the final hit replaced the oldest cymbal voice");
+        for _ in 0..96 {
+            check_sample_against_full_scan(&mut drum);
+        }
+
+        drum.reset();
+        drum.process(&mut block, 64);
+        assert_eq!(drum.active_voices, 0);
+        assert!(block[0].iter().all(|&sample| sample == 0.0));
     }
 }

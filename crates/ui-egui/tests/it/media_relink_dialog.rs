@@ -1,0 +1,153 @@
+use craft_audio::{AudioBuffer, BitDepth, EncodeFormat, EncodeOptions};
+use egui::{Event, Key, Modifiers, vec2};
+use egui_kittest::{Harness, kittest::Queryable};
+use serde_json::json;
+use soundcraft_engine::{Engine, io};
+use soundcraft_model::SourceId;
+use soundcraft_ui_egui::{Services, SoundApp};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("soundcraft-relink-ui-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn audio(&self, name: &str, level: f32) -> PathBuf {
+        let path = self.0.join(name);
+        let bytes = craft_audio::encode(
+            &AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 64]] },
+            &EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(BitDepth::Float32),
+        )
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn app(path: &std::path::Path) -> (SoundApp, SourceId) {
+    let mut engine = Engine::default();
+    let bytes = std::fs::read(path).unwrap();
+    let result = io::import_audio_bytes(&mut engine, "Lost take.wav", &bytes, None, None, 0).unwrap();
+    let id = SourceId(result["source"].as_u64().unwrap());
+    let mut session = engine.session().clone();
+    session.pool.remove(id);
+    engine.replace_session(session);
+    let selected = path.to_path_buf();
+    let services = Services {
+        pick_open: Some(Box::new(move |purpose, _| {
+            assert_eq!(purpose, "media.relink");
+            Some(selected.clone())
+        })),
+        ..Services::default()
+    };
+    (SoundApp::new(engine, None, services), id)
+}
+
+fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
+    Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    )
+}
+
+fn steps(h: &mut Harness<'_, SoundApp>) {
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+fn enter(h: &mut Harness<'_, SoundApp>) {
+    h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    steps(h);
+    h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+}
+
+#[test]
+fn audio_health_opens_relink_and_browse_restores_media_without_stale_report() {
+    let f = Fixture::new();
+    let path = f.audio("original.wav", 0.25);
+    let (mut app, id) = app(&path);
+    app.ui.show_audio_health = true;
+    let mut h = harness(app);
+    steps(&mut h);
+    h.get_by_label("Relink Audio…").click();
+    steps(&mut h);
+    assert_eq!(h.state().dialogs.open_name(), Some("relink_audio"));
+    h.get_by_label("Browse…").click();
+    steps(&mut h);
+    enter(&mut h);
+    steps(&mut h);
+    assert!(!h.state().engine.session().pool.contains(id));
+    h.get_by_label("I have checked that this is the original audio").click();
+    steps(&mut h);
+    h.get_by_label("Relink Audio").click();
+    steps(&mut h);
+    assert!(h.state().dialogs.open.is_none());
+    assert_eq!(h.state().ui.status, "Audio relinked");
+    assert!(h.state().engine.session().pool.contains(id));
+    assert_eq!(h.state().audio_health_report.as_ref().unwrap().as_ref().unwrap()["issue_count"], 0);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    steps(&mut h);
+    assert!(!h.state().engine.session().pool.contains(id));
+    assert_eq!(h.state().audio_health_report.as_ref().unwrap().as_ref().unwrap()["issue_count"], 1);
+    let _ = h.get_by_label("Relink Audio…");
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    steps(&mut h);
+    assert!(h.state().engine.session().pool.contains(id));
+    assert_eq!(h.state().audio_health_report.as_ref().unwrap().as_ref().unwrap()["issue_count"], 0);
+}
+
+#[test]
+fn recovery_clears_the_previous_choice_and_consent_even_when_source_ids_match() {
+    use soundcraft_engine::autosave::{Autosaver, leftovers};
+    let f = Fixture::new();
+    let (mut first, id) = app(&f.audio("first.wav", 0.25));
+    let (mut second, reused) = app(&f.audio("second.wav", 0.5));
+    assert_eq!(id, reused);
+    second.engine.session_mut().name = "Recovered take".into();
+    second.engine.session_mut().sources[0].path = "missing.wav".into();
+    let root = f.0.join("Recovery");
+    let writer = Autosaver::new(root.clone());
+    writer.write(second.engine.session_arc(), None, None);
+    writer.flush().unwrap();
+    drop(writer);
+    let left = leftovers(&root).pop().unwrap();
+
+    first.ui.show_audio_health = true;
+    let mut h = harness(first);
+    steps(&mut h);
+    h.get_by_label("Relink Audio…").click();
+    steps(&mut h);
+    h.get_by_label("Browse…").click();
+    steps(&mut h);
+    h.get_by_label("I have checked that this is the original audio").click();
+    steps(&mut h);
+    let current = h.state_mut();
+    // A refused recovery leaves the current document and its dialog intact.
+    current.engine.transport.recording = true;
+    current.recover(&left);
+    assert_eq!(current.dialogs.open_name(), Some("relink_audio"));
+    assert!(current.audio_health_report.is_some());
+    current.engine.transport.recording = false;
+    current.recover(&left);
+    assert_eq!(current.engine.session().name, "Recovered take");
+    assert_eq!(current.engine.session().sources[0].id, id);
+    assert!(current.dialogs.open.is_none());
+    assert!(current.audio_health_report.is_none());
+    enter(&mut h);
+    assert!(!h.state().engine.session().pool.contains(id));
+}
