@@ -66,6 +66,12 @@ sending. A new track sends nothing until you choose.
   come back (one cable carried both, say), the reconnected port gets pedal up, All Notes Off and
   All Sound Off on all 16 channels at once. The log records each port opened, lost and
   reconnected.
+- On Windows, when a MIDI input port is plugged in, plugged back or switched on, every MIDI
+  output port is closed while the inputs open again, then reopened: an output port left open
+  would keep the input silent. The notes and sustain pedals they hold are released first, and
+  playing carries on from the play position once they are open again; the log says "closed while
+  the MIDI inputs are opened again". A virtual MIDI driver can also break an open output whenever
+  one of its ports is removed or created: the port is then reconnected as above.
 - When a name is bound to another physical port while it is open (a recalled window
   configuration can do that), the notes and sustain pedals the old port holds are released on it
   before it is closed, then the new port is opened and quieted as above.
