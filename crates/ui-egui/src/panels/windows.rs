@@ -1,7 +1,7 @@
 //! Secondary floating windows (Window menu).
 
-use crate::SoundApp;
 use crate::theme::{Tokens, mono};
+use crate::{RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
@@ -30,6 +30,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_audio_health;
     win(ctx, &mut open, "Session Audio Health", vec2(620.0, 360.0), |ui| {
+        #[cfg(any(unix, windows))]
+        egui::ScrollArea::vertical().id_salt("missing_files").max_height(105.0).show(ui, |ui| {
+            let session = app.engine.session();
+            for src in session.sources.iter().filter(|x| x.media_identity.is_none() && !session.pool.contains(x.id)) {
+                ui.horizontal(|ui| {
+                    if ui.button(crate::localization::text("Relink Audio…")).clicked() {
+                        app.dialogs.set(crate::dialogs::Dialog::RelinkAudio {
+                            source: src.id,
+                            name: format!("{} — {}", src.name, src.path),
+                            path: String::new(),
+                            confirmed: false,
+                            error: String::new(),
+                        });
+                    }
+                    ui.label(format!("{} — {}", src.name, src.path));
+                });
+            }
+        });
         let refresh = ui.button(crate::localization::text("Refresh Report")).clicked();
         if app.audio_health_report.is_none() || refresh {
             app.audio_health_report = Some(app.engine.execute("session.audio_health", &json!({})).map_err(|error| error.to_string()));
@@ -59,7 +77,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
                                     text("clip"),
                                     if issue["active"] == true { "" } else { crate::localization::text(" (alternate playlist)") }
                                 ));
-                                ui.label(text("message"));
+                                ui.label(crate::localization::text(text("message")));
                                 if let Some(path) = issue["path"].as_str() {
                                     ui.label(path);
                                 }
@@ -224,12 +242,16 @@ fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_task_manager;
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
-        match &app.bounce {
-            Some(b) => {
-                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), b.progress() * 100.0));
-                ui.add(egui::ProgressBar::new(b.progress()));
+        match (&app.bounce, &app.freeze) {
+            (_, Some((job, _))) => {
+                ui.label(crate::localized_format!("Freezing {name}", name = job.track_name()));
+                ui.add(egui::ProgressBar::new(job.progress()));
             }
-            None => {
+            (Some(b), None) => {
+                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
+                ui.add(egui::ProgressBar::new(crate::bounce::progress(app)));
+            }
+            (None, None) => {
                 ui.label(crate::localization::text("No background tasks are running."));
             }
         }
@@ -383,72 +405,55 @@ pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitc
 }
 
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
+    super::workspace::follow(app);
     let mut open = app.ui.show_workspace;
     if !open {
         return;
     }
+    super::workspace::follow_input(app, ctx);
     let shown = egui::Window::new(crate::localization::text("Workspace"))
-        .id(egui::Id::unique("Workspace"))
+        .id(super::workspace::window_id())
         .open(&mut open)
-        .default_size(vec2(460.0, 420.0))
+        .default_size(vec2(760.0, 480.0))
+        .min_width(380.0)
         .show(ctx, |ui| {
-            let dir =
-                if app.ui.workspace_dir.is_empty() { std::env::var("HOME").unwrap_or_else(|_| ".".into()) } else { app.ui.workspace_dir.clone() };
-            ui.horizontal(|ui| {
-                if ui.button(crate::localization::text("⬆")).on_hover_text(crate::localization::text("Parent folder")).clicked()
+            let dir = if app.ui.workspace_dir.is_empty() { crate::dialogs::default_dir() } else { app.ui.workspace_dir.clone() };
+            super::workspace::line(ui, |ui| {
+                let up = ui.button(crate::localization::text("⬆")).on_hover_text(crate::localization::text("Parent folder"));
+                up.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Parent folder")));
+                super::workspace::up_button(app, &up);
+                if up.clicked()
                     && let Some(p) = std::path::Path::new(&dir).parent()
                 {
-                    app.ui.workspace_dir = p.to_string_lossy().into_owned();
+                    super::workspace::go_to(app, p.to_string_lossy().into_owned());
                 }
-                ui.label(egui::RichText::new(&dir).small());
+                super::workspace::path_and_search(app, ui, &dir);
             });
-            ui.separator();
-            let found = workspace_entries(ctx, &dir, read_workspace);
-            match found.as_deref() {
-                None => {
-                    ui.label(egui::RichText::new(crate::localization::text("Reading the folder…")).small());
-                }
-                // A folder that is gone or may not be read is not an empty one.
-                Some(Err(_)) => {
-                    let message = crate::localization::text("The folder can't be read.");
-                    let said = ui.label(egui::RichText::new(message).small());
-                    ui.ctx().accesskit_node_builder(said.id, |node| {
-                        node.set_role(egui::accesskit::Role::Status);
-                        node.set_label(message);
-                        node.set_live(egui::accesskit::Live::Polite);
-                    });
-                }
-                Some(Ok(_)) => {}
-            }
-            let entries = found.as_deref().and_then(|found| found.as_ref().ok());
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (path, name, is_dir) in entries.into_iter().flatten().take(2000) {
-                    let label = if *is_dir { format!("📁 {name}") } else { format!("🔊 {name}") };
-                    let r = ui.selectable_label(false, label);
-                    if r.double_clicked() {
-                        if *is_dir {
-                            // The folder is kept as text in the preferences.
-                            match crate::dialogs::unicode(path) {
-                                Ok(p) => app.ui.workspace_dir = p.to_owned(),
-                                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
-                            }
-                        } else {
-                            crate::dialogs::open_path(app, path);
-                        }
-                    }
-                }
-            });
-            ui.label(
-                egui::RichText::new(crate::localization::text("Double-click to import audio/MIDI at the insertion point or open a session.")).small(),
-            );
+            let listing = workspace_entries(ctx, &dir, read_workspace);
+            super::workspace::content(app, ui, &dir, listing);
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_workspace = open;
+    if !open {
+        // Noted at once: a command may open the window again before it is next drawn.
+        super::workspace::after_command(app);
+    }
 }
 
 /// What the Workspace window lists of a folder: the path and the name of each entry, and whether it is a folder.
 /// Names stay paths: a name that is not valid Unicode is shown lossily, and opening it says so.
 type WorkspaceEntries = Vec<(std::path::PathBuf, String, bool)>;
+
+/// What one read of a folder found.
+#[derive(Clone)]
+pub(super) struct WorkspaceListing {
+    /// The same `Arc` as in the listing before, where nothing was added, renamed or taken away.
+    pub entries: Arc<WorkspaceEntries>,
+    /// Why the folder can't be read.
+    pub trouble: Option<String>,
+    /// When it came in (egui's input time), by which one listing is told from the next.
+    pub at: f64,
+}
 
 /// What a read of a folder found: its entries, or why it could not be read.
 type WorkspaceRead = std::io::Result<WorkspaceEntries>;
@@ -476,14 +481,17 @@ fn read_workspace(dir: &str) -> WorkspaceRead {
 /// How long the Workspace window shows a folder as it was read, in seconds, before it reads it again.
 const WORKSPACE_TTL: f64 = 2.0;
 
+/// The entries a read found, and why it found none if the folder can't be read.
+type FolderRead = (Arc<WorkspaceEntries>, Option<String>);
+
 /// The folder the Workspace window shows, kept between frames.
 #[derive(Clone, Default)]
 struct WorkspaceFolder {
     dir: String,
-    /// What its last read found, and when that came in (egui's input time).
-    read: Option<(Arc<WorkspaceRead>, f64)>,
+    /// What it held when it was last read.
+    read: Option<WorkspaceListing>,
     /// The reads that run, of this folder and of those shown before it. Each fills its slot when it is done.
-    reading: Vec<(String, Arc<OnceLock<Arc<WorkspaceRead>>>)>,
+    reading: Vec<(String, Arc<OnceLock<FolderRead>>)>,
     /// The number of the last frame that showed the window.
     frame: u64,
 }
@@ -492,11 +500,7 @@ struct WorkspaceFolder {
 /// the folder changes or the window opens, and again once [`WORKSPACE_TTL`] has passed since the last read came in, so that
 /// a slow drive or a large folder holds up no frame. A folder has one read at a time, however often the window comes back
 /// to it.
-fn workspace_entries(
-    ctx: &egui::Context,
-    dir: &str,
-    read: impl FnOnce(&str) -> WorkspaceRead + Clone + Send + 'static,
-) -> Option<Arc<WorkspaceRead>> {
+fn workspace_entries(ctx: &egui::Context, dir: &str, read: impl FnOnce(&str) -> WorkspaceRead + Clone + Send + 'static) -> Option<WorkspaceListing> {
     let id = egui::Id::unique("workspace_folder");
     let (now, frame) = (ctx.input(|i| i.time), ctx.cumulative_frame_nr());
     let mut folder = ctx.data(|d| d.get_temp::<WorkspaceFolder>(id)).unwrap_or_default();
@@ -509,17 +513,24 @@ fn workspace_entries(
     folder.reading.retain(|(of, slot)| {
         // Looked at once: a read that is done between two looks would be forgotten without being shown.
         let found = slot.get();
-        if let Some(entries) = found.filter(|_| of == dir) {
-            folder.read = Some((Arc::clone(entries), now));
+        if let Some((entries, trouble)) = found.filter(|_| of == dir) {
+            folder.read = Some(WorkspaceListing { entries: Arc::clone(entries), trouble: trouble.clone(), at: now });
         }
         found.is_none()
     });
-    let due = opened || folder.read.as_ref().is_none_or(|(_, at)| now - at > WORKSPACE_TTL);
+    let due = opened || folder.read.as_ref().is_none_or(|last| now - last.at > WORKSPACE_TTL);
     if due && folder.reading.iter().all(|(of, _)| of != dir) {
         let slot = Arc::new(OnceLock::new());
         let (filled, dir, repaint) = (Arc::clone(&slot), dir.to_owned(), ctx.clone());
+        let last = folder.read.as_ref().map(|last| Arc::clone(&last.entries));
         let work = move || {
-            let _ = filled.set(Arc::new(read(&dir)));
+            let (entries, trouble) = match read(&dir) {
+                Ok(entries) => (entries, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            };
+            // Compared here, off the window's thread: a long list that stayed as it was isn't sorted again.
+            let entries = last.filter(|last| **last == entries).unwrap_or_else(|| Arc::new(entries));
+            let _ = filled.set((entries, trouble));
             repaint.request_repaint();
         };
         // Without a thread to spare (the browser has none) it is read on this one.
@@ -530,12 +541,12 @@ fn workspace_entries(
             let began = web_time::Instant::now();
             work();
             let came_in = now + began.elapsed().as_secs_f64();
-            folder.read = slot.get().map(|entries| (Arc::clone(entries), came_in));
+            folder.read = slot.get().cloned().map(|(entries, trouble)| WorkspaceListing { entries, trouble, at: came_in });
         }
     }
-    let entries = folder.read.as_ref().map(|(entries, _)| Arc::clone(entries));
+    let listing = folder.read.clone();
     ctx.data_mut(|d| d.insert_temp(id, folder));
-    entries
+    listing
 }
 
 /// Window Configurations window: capture the current UI state and restore a saved configuration after validating both
@@ -559,7 +570,7 @@ fn configurations(app: &mut SoundApp, ctx: &egui::Context) {
                 if ui.button(format!("{}  {name}", i + 1)).clicked()
                     && let Err(error) = recall_configuration(app, v)
                 {
-                    app.ui.status = crate::localized_format!("Window configuration could not be restored: {error}", error = error);
+                    app.ui.say(crate::localized_format!("Window configuration could not be restored: {error}", error = error));
                 }
                 if crate::widgets::close_button(ui, "Remove configuration").clicked() {
                     app.ui.configurations.remove(i);
@@ -593,9 +604,20 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
+    st.insert_slots = app.ui.insert_slots;
     st.show_frame_time = app.ui.show_frame_time;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
+    // window layout.
+    st.midi_sync = app.ui.midi_sync.clone();
+    // The record offset calibrates this machine's interface, not a window layout.
+    st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
+    st.impulse_folder.clone_from(&app.ui.impulse_folder);
+    // How the Workspace window plays files is a way of working, not part of a layout.
+    st.workspace_volume = app.ui.workspace_volume;
+    st.workspace_loop = app.ui.workspace_loop;
+    st.workspace_auto_play = app.ui.workspace_auto_play;
     // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
     // `ui.set` does.
     st.color_palette_hold = app.ui.color_palette_hold;
@@ -615,6 +637,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
     app.ui = st;
+    super::workspace::after_command(app);
     Ok(())
 }
 
@@ -722,6 +745,7 @@ fn midi_event_text(e: &soundcraft_mix::LiveMidi) -> String {
         0xC0 => format!("program {}, channel {ch}", u16::from(e.data1) + 1),
         0xD0 => format!("aftertouch {}, channel {ch}", e.data1),
         0xE0 => format!("pitch bend {}, channel {ch}", (i32::from(e.data2) << 7 | i32::from(e.data1)) - 8192),
+        0xF0 if e.status == 0xF0 => "System Exclusive (SysEx)".to_string(),
         _ => format!("message {:#04x}", e.status),
     }
 }
@@ -833,7 +857,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         Some((from, draft)) => {
             if draft != from && draft != app.ui.audio {
                 let note = crate::localization::text(REPLACED_EDITS);
-                app.ui.status = note.to_string();
+                app.ui.say_for_sure(note.to_string());
                 ctx.data_mut(|d| d.insert_temp(replaced_id, true));
             }
             app.ui.audio.clone()
@@ -955,6 +979,20 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Latency"));
             ui.label(latency_line(app));
             ui.end_row();
+            ui.label(crate::localization::text("Record offset"));
+            ui.horizontal(|ui| {
+                let mut offset = app.ui.record_offset;
+                let hint = crate::localization::text("Moves recorded takes by this many samples: positive places them later, negative earlier.");
+                let field = ui.add(egui::DragValue::new(&mut offset).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT)).on_hover_text(hint);
+                // Through the command, as `ui.audio_device` and `setup.playback_engine` set it.
+                if field.accessible_name(crate::localization::text("Record offset")).changed()
+                    && let Err(e) = app.run("ui.audio_device", json!({"record_offset": offset}))
+                {
+                    app.ui.status = e;
+                }
+                ui.label(crate::localization::text("samples"));
+            });
+            ui.end_row();
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -965,9 +1003,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.end_row();
         });
         ui.label(
-            egui::RichText::new(crate::localization::text("The mix runs in 512-sample blocks; the buffer size sets the device's own latency."))
-                .small()
-                .color(t.text_dim),
+            egui::RichText::new(crate::localization::text(
+                "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks.",
+            ))
+            .small()
+            .color(t.text_dim),
         );
         let mut dc = app.engine.session().edit.delay_compensation;
         if crate::widgets::checkbox(ui, &mut dc, crate::localization::text("Delay compensation")).changed() {
@@ -986,7 +1026,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         audio_systems(ctx, true, waiting);
     }
     if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
-        app.ui.status = e;
+        app.ui.say(e);
     }
     if open {
         ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));
@@ -1023,17 +1063,27 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
 /// null while the output device has not answered yet: the audio system may be stuck, so it is not
 /// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. `extra_outputs: [{device, first, channels}]` chooses further
-/// output devices (WASAPI): each plays `channels` hardware outputs from `first` (from 0) on; the
-/// open device's `extra_outputs` says how each is doing, and its `outputs` counts all hardware
+/// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
+/// record offset without reopening them. `extra_outputs: [{device, first, channels}]` chooses
+/// further output devices (WASAPI): each plays `channels` hardware outputs from `first` (from 0) on;
+/// the open device's `extra_outputs` says how each is doing, and its `outputs` counts all hardware
 /// outputs (`channels`: its own). Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size
-/// (`input_buffer_note` for the open input), and the `latency` the backend reports for the output
+/// (`input_buffer_note` for the open input), the `latency` the backend reports for the output
 /// and input (`{samples, ms}` each, the typical full-period report of the last half to one second;
-/// null when nothing was reported, the report was zero, or the stream was lost).
+/// null when nothing was reported, the report was zero, or the stream was lost) and the
+/// `record_offset`.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
+    let record_offset = match p.get("record_offset") {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| (-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT).contains(n))
+                .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))?,
+        ),
+    };
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
     for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
@@ -1062,6 +1112,9 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
         json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.main_device_channels, "outputs": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending(), "extra_outputs": pl.extra_outputs()})
     });
+    if let Some(offset) = record_offset {
+        app.ui.record_offset = offset;
+    }
     let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
         "config": app.ui.audio,
@@ -1071,6 +1124,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "input_buffer_note": input_buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         // Not while the output device has not answered: the audio system may be stuck, and
@@ -1157,18 +1211,18 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
     }
 }
 
-/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name and
-/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
-/// both go through [`audio_device_command`]. Delay compensation still goes through the engine
-/// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`: the size it was opened with, or on the
-/// device default the size the open stream runs at, null when it reports none), `buffer_default`
-/// (true when the output is open in Device default mode, with no fixed size chosen), a
-/// `buffer_note` when that is not the chosen size (`input_buffer_note` for the open input), its
-/// sample rate, the reported output and input `latency`, and delay compensation. `applied` is
-/// true only when an audio device is open. `pending` is true while the output device has not
-/// answered yet (as in `ui.audio_device`): `applied: false` then is not final, the device is taken
-/// up when it answers.
+/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name,
+/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list)
+/// and `record_offset` is whole samples within ±96000 (no reopen); all go through
+/// [`audio_device_command`]. Delay compensation still goes through the engine command, and only
+/// after the device change has been accepted. The result is the open device: its name, the buffer
+/// actually in use (`buffer_size`: the size it was opened with, or on the device default the size
+/// the open stream runs at, null when it reports none), `buffer_default` (true when the output is
+/// open in Device default mode, with no fixed size chosen), a `buffer_note` when that is not the
+/// chosen size (`input_buffer_note` for the open input), its sample rate, the reported output and
+/// input `latency`, the `record_offset`, and delay compensation. `applied` is true only when an
+/// audio device is open. `pending` is true while the output device has not answered yet (as in
+/// `ui.audio_device`): `applied: false` then is not final, the device is taken up when it answers.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -1180,6 +1234,9 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     }
     if let Some(buffer) = p.get("buffer_size") {
         audio.insert("buffer_size".to_string(), buffer.clone());
+    }
+    if let Some(offset) = p.get("record_offset") {
+        audio.insert("record_offset".to_string(), offset.clone());
     }
     if !audio.is_empty() {
         audio_device_command(app, &Value::Object(audio))?;
@@ -1212,6 +1269,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
         "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
         "delay_compensation": app.engine.session().edit.delay_compensation,
     }))
 }
@@ -1228,25 +1286,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
-        let busses: Vec<(String, String)> = app.engine.session().busses.iter().map(|b| (b.name.clone(), b.format.label().to_string())).collect();
-        egui::Grid::new("busses").num_columns(3).striped(true).show(ui, |ui| {
-            for (name, fmt) in busses {
-                let key = egui::Id::unique(("bus_name", name.clone()));
-                let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
-                // As wide as an output path's name: a grid cell would otherwise shrink it to a few letters.
-                let field = ui.add_sized([155.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut edit));
-                let r = crate::widgets::named_text_field(field, &crate::localized_format!("Bus name: {name}", name = name));
-                ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
-                if r.lost_focus() && edit != name {
-                    let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
-                }
-                ui.label(fmt);
-                if ui.small_button(crate::localization::text("Delete")).clicked() {
-                    let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_bus", "name": name}));
-                }
-                ui.end_row();
-            }
-        });
+        bus_rows(app, ui);
         if ui.button(crate::localization::text("New Bus")).clicked() {
             let name = crate::mix_window::free_bus_name(app.engine.session());
             let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
@@ -1273,6 +1313,49 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         output_paths(app, ui, channels);
     });
     app.ui.show_io_setup = open;
+}
+
+fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use egui_extras::{Column, TableBuilder};
+
+    let busses: Vec<_> = app.engine.session().busses.iter().map(|bus| (bus.name.clone(), bus.format)).collect();
+    let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
+    let min_name_width = ui.spacing().interact_size.x;
+    TableBuilder::new(ui)
+        .id_salt("busses")
+        .striped(true)
+        .vscroll(false)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::remainder().at_least(min_name_width).clip(true))
+        .column(Column::auto())
+        .column(Column::auto())
+        .body(|mut body| {
+            for (name, format) in busses {
+                body.row(row_height, |mut row| {
+                    row.col(|ui| {
+                        let key = egui::Id::unique(("bus_name", name.clone()));
+                        let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
+                        let response = ui.add(egui::TextEdit::singleline(&mut edit).desired_width(f32::INFINITY));
+                        let response = crate::widgets::named_text_field(response, &crate::localized_format!("Bus name: {name}", name = name));
+                        ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
+                        if response.lost_focus() && edit != name {
+                            let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(format.label());
+                    });
+                    row.col(|ui| {
+                        let delete = ui.small_button(crate::localization::text("Delete"));
+                        let delete_name = crate::localized_format!("Delete bus {name}", name = name);
+                        delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
+                        if delete.clicked() {
+                            let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_bus", "name": name}));
+                        }
+                    });
+                });
+            }
+        });
 }
 
 fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
@@ -1380,8 +1463,13 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                         // Its device was asked for but has not answered yet: it may still be refused.
                         ui.label(crate::localization::text("Opening"));
                     }
-                    if index != 0 && ui.small_button(crate::localization::text("Delete")).clicked() {
-                        let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_output", "name": row_name}));
+                    if index != 0 {
+                        let delete = ui.small_button(crate::localization::text("Delete"));
+                        let delete_name = crate::localized_format!("Delete output {name}", name = row_name);
+                        delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
+                        if delete.clicked() {
+                            let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_output", "name": row_name}));
+                        }
                     }
                 });
                 ui.end_row();
@@ -1496,12 +1584,13 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                         let mut v = get(app, &key, p.default);
                         let before = v;
                         let mut wide = f64::from(v);
-                        crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
+                        let slider = crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
                             .text(p.name)
                             .logarithmic(p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0)
                             .default_value(f64::from(p.default))
                             .show(col);
                         v = wide as f32;
+                        crate::widgets::say_value(&slider, || p.format(v));
                         if (v - before).abs() > f32::EPSILON {
                             let gesture = format!("cfx:{}:{key}", cid.0);
                             // An Alt-click that resets the value is its own undo step, even
@@ -1521,11 +1610,12 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
             let mut g = get(app, "gain", 0.0);
             let before = g;
             let mut wide = f64::from(g);
-            crate::widgets::FineSlider::new(&mut wide, -36.0..=24.0)
+            let slider = crate::widgets::FineSlider::new(&mut wide, -36.0..=24.0)
                 .text(crate::localization::text("Clip effects gain (dB)"))
                 .default_value(0.0)
                 .show(ui);
             g = wide as f32;
+            crate::widgets::say_value(&slider, || format!("{g:.1} dB"));
             if (g - before).abs() > f32::EPSILON {
                 let gesture = format!("cfx:{}:gain", cid.0);
                 // An Alt-click that resets the gain is its own undo step, as on the parameters above.
@@ -1589,6 +1679,42 @@ mod active_plugin_tests {
 mod audio_health_tests {
     use super::*;
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn open_audio_health_refreshes_when_media_catalog_is_enabled() {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let id = engine.session().sources[0].id;
+        engine.session_mut().pool.remove(id);
+        engine.session_mut().sources[0].media_identity =
+            Some(soundcraft_model::MediaIdentity::BroadcastWave(craft_audio::BwfUmid::from_material_uuid([4; 16])));
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.run("window.audio_health", json!({"value": true})).unwrap();
+        let ctx = egui::Context::default();
+        let message = |app: &mut SoundApp| {
+            ctx.run_ui(egui::RawInput::default(), |ui| audio_health(app, ui.ctx())).textures_delta.clear();
+            app.audio_health_report.as_ref().unwrap().as_ref().unwrap()["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|issue| issue["code"] == "unavailable_audio")
+                .unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+        app.run("media.configure", json!({"enabled": true, "folders": []})).unwrap();
+        let enabled = message(&mut app);
+        assert!(!enabled.contains("Enable Media Catalog") && enabled.contains("Scan Media Folders"), "{enabled}");
+        app.run("ui.set", json!({"media_catalog": {"enabled": false, "folders": []}})).unwrap();
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+        app.run("ui.set", json!({"media_catalog": {"enabled": true, "folders": []}})).unwrap();
+        let enabled = message(&mut app);
+        assert!(!enabled.contains("Enable Media Catalog") && enabled.contains("Scan Media Folders"), "{enabled}");
+        app.run("media.configure", json!({"enabled": false, "folders": []})).unwrap();
+        assert!(message(&mut app).contains("Enable Media Catalog"));
+    }
+
     #[test]
     fn window_command_renders_report_and_close_clears_snapshot() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -1607,6 +1733,35 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod io_setup_tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn widening_bus_rows_gives_the_name_editors_the_spare_space() {
+        let names = ["A", "Long Destination - Parallel Guitar Room Return"];
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        for name in names {
+            assert!(app.run("setup.io", json!({"action": "create_bus", "name": name})).is_ok());
+        }
+        let mut harness = Harness::builder().with_size(vec2(420.0, 200.0)).build_ui_state(|ui, app| bus_rows(app, ui), app);
+        harness.run_steps(4);
+        let narrow = names.map(|name| harness.get_by_label(&format!("Bus name: {name}")).rect());
+        harness.set_size(vec2(740.0, 200.0));
+        harness.run_steps(4);
+        let wide = names.map(|name| harness.get_by_label(&format!("Bus name: {name}")).rect());
+        let formats: Vec<_> = harness.get_all_by_label("Stereo").map(|node| node.rect()).collect();
+        let deletes: Vec<_> = names.iter().map(|name| harness.get_by_label(&format!("Delete bus {name}")).rect()).collect();
+        assert_eq!((formats.len(), deletes.len()), (names.len(), names.len()));
+        for i in 0..names.len() {
+            assert!(wide[i].width() > narrow[i].width());
+            assert!(wide[i].right() <= formats[i].left() && formats[i].right() <= deletes[i].left());
+        }
     }
 }
 
@@ -1642,7 +1797,7 @@ mod workspace_tests {
             let input = egui::RawInput { time: Some(time), ..Default::default() };
             let mut output = self.ctx.run_ui(input, |ui| shown = workspace_entries(ui.ctx(), dir, read.clone()));
             output.textures_delta.clear();
-            shown.map(|found| found.as_ref().as_ref().unwrap()[0].1.clone())
+            shown.map(|listing| listing.entries[0].1.clone())
         }
 
         /// A frame at `time` in which the window is closed.
@@ -1688,6 +1843,41 @@ mod workspace_tests {
         frames.until(later, "a", &open, "a 2");
     }
 
+    /// A folder that stayed as it was keeps its list, so that a long one isn't sorted again and again, though its files
+    /// may have changed. One that went away says so.
+    #[test]
+    fn a_folder_that_did_not_change_keeps_its_list_and_one_that_went_away_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Samples");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("Bass.wav"), []).unwrap();
+        let (ctx, mut last) = (egui::Context::default(), 0.0);
+        let mut next = || {
+            let give_up = Instant::now() + Duration::from_secs(60);
+            let time = last + 2.0 * WORKSPACE_TTL;
+            loop {
+                assert!(Instant::now() < give_up, "the folder was not read again");
+                let mut shown = None;
+                let input = egui::RawInput { time: Some(time), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| shown = workspace_entries(ui.ctx(), path.to_str().unwrap(), read_workspace));
+                output.textures_delta.clear();
+                if let Some(listing) = shown.filter(|l| l.at > last) {
+                    last = time;
+                    return listing;
+                }
+                std::thread::yield_now();
+            }
+        };
+        let first = next();
+        let second = next();
+        assert!(second.at > first.at && Arc::ptr_eq(&first.entries, &second.entries));
+        std::fs::write(path.join("Drums.wav"), []).unwrap();
+        assert_eq!(next().entries.len(), 2);
+        std::fs::remove_dir_all(&path).unwrap();
+        let gone = next();
+        assert!(gone.entries.is_empty() && gone.trouble.is_some());
+    }
+
     /// What was found before the window closed may be out of date: it is shown, and the folder is read again at once.
     #[test]
     fn a_reopened_workspace_window_reads_its_folder_again() {
@@ -1724,15 +1914,15 @@ mod workspace_tests {
         }
         let h = window_showing(dir.path());
         let top = |label: &str| h.query_by_label(label).map(|entry| entry.rect().top());
-        assert!(top("📁 Takes").unwrap() < top("🔊 Bass.wav").unwrap());
-        assert_eq!(top("🔊 Notes.txt"), None);
+        assert!(top("Takes, folder").unwrap() < top("Bass.wav").unwrap());
+        assert_eq!(top("Notes.txt"), None);
     }
 
     /// A folder can go away while its row is still listed; opening it then must not show an empty folder.
     #[test]
     fn the_workspace_window_says_when_a_folder_cannot_be_read() {
         let dir = tempfile::tempdir().unwrap();
-        let said = |h: &Harness<'_, SoundApp>| h.query_by_label("The folder can't be read.").is_some();
+        let said = |h: &Harness<'_, SoundApp>| h.query_by_label_contains("This folder can't be read").is_some();
         assert!(!said(&window_showing(dir.path())), "an empty folder can be read");
         assert!(said(&window_showing(&dir.path().join("Gone"))));
     }

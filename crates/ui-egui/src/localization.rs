@@ -1,5 +1,7 @@
 //! Language selection and source-language fallback for UI strings.
 
+#[path = "../locales/de/mod.rs"]
+mod de;
 #[path = "../locales/es/mod.rs"]
 mod es;
 #[path = "../locales/fi/mod.rs"]
@@ -31,13 +33,16 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "de")]
+    German,
     #[serde(rename = "fi")]
     Finnish,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Finnish];
+    pub const ALL: [Self; 7] =
+        [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::German, Self::Finnish];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -47,6 +52,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::German => "de",
             Self::Finnish => "fi",
         }
     }
@@ -59,6 +65,7 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::German => "German",
             Self::Finnish => "Finnish",
         }
     }
@@ -71,7 +78,7 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Finnish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -84,6 +91,7 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::German => de::translate(source).unwrap_or(source),
             Self::Finnish => fi::translate(source).unwrap_or(source),
         }
     }
@@ -109,7 +117,7 @@ pub fn text(source: &str) -> &str {
 /// error templates and their embedded values are carried over: a wrapped message (`{why}`) is
 /// translated too, a fraction takes the language's decimal separator, and names and paths stay as
 /// written. Text that matches no template is returned unchanged, so low-level library errors stay
-/// in English.
+/// in English. A command refused during a pass reads "Stop recording first" in every language.
 pub fn error_text(message: &str) -> String {
     error_text_in(current_language(), message, 0)
 }
@@ -120,13 +128,23 @@ const MAX_ERROR_DEPTH: usize = 4;
 /// else may be a name that only looks like a number: a clip file called `1.2` must not become `1,2`.
 const FRACTION_FIELDS: [&str; 2] = ["ratio", "secs"];
 
+/// The engine's refusal of a command that waits for the take being recorded. It names the command by its id, for scripts.
+fn waits_for_the_take(message: &str) -> bool {
+    message.starts_with('`') && message.ends_with("` is not available: stop recording first")
+}
+
 fn error_text_in(language: Language, message: &str, depth: usize) -> String {
+    // The person needs to know what to do, not which command id was refused.
+    if waits_for_the_take(message) {
+        return language.text("Stop recording first").to_owned();
+    }
     let templates: &[(&str, &str)] = match language {
         Language::English => &[],
         Language::PortugueseBrazil => pt_br::ERROR_TEMPLATES,
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::German => de::ERROR_TEMPLATES,
         Language::Finnish => fi::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
@@ -397,7 +415,8 @@ mod tests {
         }
         assert_eq!(Language::parse(" PT-br "), Some(Language::PortugueseBrazil));
         assert_eq!(Language::parse(" FR "), Some(Language::French));
-        assert_eq!(Language::parse("de"), None);
+        assert_eq!(Language::parse(" DE "), Some(Language::German));
+        assert_eq!(Language::parse("it"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
     }
 
@@ -471,18 +490,33 @@ mod tests {
         }
     }
 
+    /// The refusal the engine really gives, so a change of its wording is noticed here.
+    #[test]
+    fn a_command_refused_during_a_pass_says_what_to_do_without_its_id() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.transport.recording = true;
+        let refused = engine.execute("track.new", &serde_json::json!({})).unwrap_err().to_string();
+        assert!(refused.contains("track.new"), "scripts are told which command it was: {refused}");
+        assert_eq!(error_text(&refused), "Stop recording first");
+        let _scope = enter(Language::French);
+        assert_eq!(error_text(&refused), text("Stop recording first"));
+        assert_ne!(error_text(&refused), "Stop recording first");
+    }
+
     #[test]
     fn engine_errors_are_translated_with_their_values() {
         assert_eq!(error_text("select a clip"), "select a clip");
-        let _scope = enter(Language::PortugueseBrazil);
-        assert_ne!(error_text("select a clip"), "select a clip");
-        assert_ne!(error_text("no track"), "no track");
-        let wrapped = error_text("bad parameters for `track.new`: `name` required");
-        assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
-        assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
-        let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
-        assert!(ratio.contains("12,500"), "{ratio}");
-        assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        for language in [Language::PortugueseBrazil, Language::German] {
+            let _scope = enter(language);
+            assert_ne!(error_text("select a clip"), "select a clip", "{language:?}");
+            assert_ne!(error_text("no track"), "no track", "{language:?}");
+            let wrapped = error_text("bad parameters for `track.new`: `name` required");
+            assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{language:?}: {wrapped}");
+            assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{language:?}: {wrapped}");
+            let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
+            assert!(ratio.contains("12,500"), "{language:?}: {ratio}");
+            assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        }
     }
 
     #[test]
@@ -577,10 +611,11 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 4] = [
+    const CATALOGS: [(&str, &str, Lookup); 5] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+        ("de", include_str!("../locales/de/mod.rs"), super::de::translate),
         ("fi", include_str!("../locales/fi/mod.rs"), super::fi::translate),
     ];
 

@@ -145,9 +145,9 @@ pub fn fixed_keys(id: &str) -> String {
     }
     if let Some(window) = crate::menus::window_command_of(id) {
         return crate::localized_format!(
-            "{command} only stands for the window of {window}: give the keys to that command.",
+            "{command} opens a window: give the keys to `{window}`, which opens it.",
             command = label_of(id),
-            window = label_of(window)
+            window = window
         );
     }
     if needs_value(id) {
@@ -843,6 +843,7 @@ mod tests {
             ("event.midi_ops_window", "window.midi_ops"),
             ("event.midi_rtp", "window.rtp"),
             ("event.beat_detective", "window.beat_detective"),
+            ("engine.history", "window.undo_history"),
         ];
         for (id, window) in twins {
             assert_eq!(crate::menus::window_command_of(id), Some(window), "{id}");
@@ -856,9 +857,13 @@ mod tests {
             assert!(fixed_keys(id).contains("available yet"), "{id}");
         }
         assert_eq!(r, Rebinds::default());
-        // No command the dialog offers is the twin of a menu item that opens a window.
-        for (id, ..) in commands().filter(|c| takes_keys(c.0)) {
-            assert_eq!(crate::menus::window_command_of(id), None, "{id}");
+        // Any other command that takes keys is the one its menu item runs.
+        let items = crate::menus::ui_aliases();
+        for command in soundcraft_engine::command_specs().iter().filter(|c| takes_keys(c.id) && !c.menu.is_empty()) {
+            let item = [command.menu, &[command.label]].concat().join(" > ");
+            let runs = crate::menus::command_for_path(&item, &items);
+            // Its own keys import from a session; the menu item of that name imports an AAF.
+            assert!(runs.as_deref() == Some(command.id) || command.id == "file.import_session_data", "{item} runs {runs:?}, not {}", command.id);
         }
     }
 

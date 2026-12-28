@@ -58,7 +58,7 @@ fn row_name(name: &str, number: Option<usize>) -> String {
 
 /// The rows whose shown name holds `needle` (lower case): a numbered clip matches by its number too.
 fn clip_rows(s: &soundcraft_model::Session, needle: &str, numbers: &std::collections::HashMap<u64, usize>) -> Vec<ClipRow> {
-    let shown = |name: &str| needle.is_empty() || name.to_lowercase().contains(needle);
+    let shown = |name: &str| soundcraft_engine::cmd::name_holds(name, needle);
     // Whole files first (bold), then clips on tracks.
     let sources =
         s.sources.iter().enumerate().filter(|(_, src)| shown(&format!("{} ({}ch)", src.name, src.channels))).map(|(i, _)| ClipRow::Source(i));
@@ -197,6 +197,7 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
             let painter = ui.painter().with_clip_rect(r);
             painter.galley(pos2(left, r.center().y - head.size().y / 2.0), head.clone(), t.text);
             painter.galley(pos2(left + head.size().x, r.center().y - tail.size().y / 2.0), tail, t.text);
+            crate::widgets::show_focus(ui.painter(), r, &resp);
             if resp.clicked() {
                 let _ = app.run("edit.select", if whole { json!({"sources": [id]}) } else { json!({"clips": [id]}) });
             }

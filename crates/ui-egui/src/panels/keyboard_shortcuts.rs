@@ -60,6 +60,10 @@ pub(crate) fn check_state(app: &SoundApp, state: &mut crate::UiState, set: bool)
 /// saved, so it is kept here. Shortcuts the call set (`set`) are a command's change like any other.
 pub(crate) fn put_state(app: &mut SoundApp, mut state: crate::UiState, set: bool) {
     let before = app.ui.shortcut_edit.take();
+    // What screen readers are still to hear isn't saved either, so the state read back lacks it.
+    state.announcement = std::mem::take(&mut app.ui.announcement);
+    state.announcements = app.ui.announcements;
+    state.kept_announcements = std::mem::take(&mut app.ui.kept_announcements);
     // The ones in force until now stay for `change` to replace, so that an open dialog opens again with the new ones.
     let shortcuts = std::mem::replace(&mut state.shortcuts, app.ui.shortcuts.clone());
     app.ui = state;
@@ -103,12 +107,14 @@ pub(crate) fn finish(app: &mut SoundApp) {
     let answer = app.framework_dialogs.take::<HostedShortcuts>();
     if by_agent() && (changed || answer.is_some() && edited(app)) {
         open(app, keymap::on_mac(app));
-        app.ui.status = if changed {
-            text("An agent tried to change a keyboard shortcut. Only you can change them.")
-        } else {
-            text("An agent tried to close Keyboard Shortcuts over your changes. Only you can accept or cancel them.")
-        }
-        .to_owned();
+        app.ui.say(
+            if changed {
+                text("An agent tried to change a keyboard shortcut. Only you can change them.")
+            } else {
+                text("An agent tried to close Keyboard Shortcuts over your changes. Only you can accept or cancel them.")
+            }
+            .to_owned(),
+        );
         return;
     }
     if changed {

@@ -4,8 +4,8 @@ use super::instance::Instance;
 use super::run_loop;
 use super::sizer::{ViewSizer, rect_size};
 use super::{
-    Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
-    STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
+    Arc, AtomicU32, Class, ComPtr, ComWrapper, IAudioProcessorTrait, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex,
+    Ordering, PoisonError, STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
 use soundcraft_dsp::plugin_activity::{Action, note};
 
@@ -102,6 +102,13 @@ impl IPlugFrameTrait for PlugFrame {
         self.sizer.holding(|| {
             let window = self.window.load(Ordering::Relaxed);
             let (pw, ph) = self.sizer.last();
+            // The monitor the editor is on before it grows: the grown window may lie mostly on
+            // a neighbouring one, which must not pull it over.
+            #[cfg(windows)]
+            let work = window::work_area(window);
+            #[cfg(windows)]
+            window::resize_without_moving(window, w, h);
+            #[cfg(not(windows))]
             window::resize(window, w, h);
             // Resizing the window runs its procedure synchronously, which may close the editor: a
             // view taken away meanwhile is not told the size.
@@ -115,9 +122,17 @@ impl IPlugFrameTrait for PlugFrame {
             // Remembered only once the view took it (as for user resizes): a size it refused is
             // offered again by the next user resize to it.
             if answer != sb::kResultOk {
-                // The window goes back to the size the view last took.
+                // The window goes back to the size the view last took. Windows never moved it for
+                // the refused proposal, so the whole bounds stay unchanged.
+                #[cfg(windows)]
+                window::resize_without_moving(window, pw, ph);
+                #[cfg(not(windows))]
                 window::resize(window, pw, ph);
                 return sb::kResultFalse;
+            }
+            #[cfg(windows)]
+            if let Some(work) = work {
+                window::correct_resize_position(window, w, h, work);
             }
             self.sizer.set_last(w, h);
             sb::kResultOk
@@ -131,6 +146,9 @@ pub(super) struct EditorInner {
     pub(super) component: Option<ComPtr<sv::IComponent>>,
     /// `None` once the instance is gone, or without an edit controller.
     pub(super) controller: Option<ComPtr<sv::IEditController>>,
+    /// `None` while the plugin isn't set up (its latency means nothing then), and once the
+    /// instance is gone.
+    pub(super) processor: Option<ComPtr<sv::IAudioProcessor>>,
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
@@ -148,7 +166,7 @@ pub(super) struct EditorInner {
 /// the audio thread while the editor (the edit controller's `IPlugView`) is driven and the state
 /// read from the main thread, which is VST3's own threading model (controller, views and
 /// `getState` on the UI thread). All such calls happen under this lock, and the instance closes
-/// the view and drops the component and controller references under the same lock before it
+/// the view and drops its references to the plugin under the same lock before it
 /// terminates, so a handle never calls into a dead plugin.
 #[derive(Default)]
 pub(crate) struct EditorLink {
@@ -401,15 +419,38 @@ impl EditorLink {
         let mut g = self.lock();
         if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);
-        } else {
-            // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
-            // the transport keeps the queue busy (#1447)
-            if let Some(w) = &g.window {
-                w.service();
-            }
-            if let Some(f) = &g.frame {
-                f.dispatch();
-            }
+        } else if let Some(f) = &g.frame {
+            f.dispatch();
+        }
+    }
+
+    /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
+    /// keeps the message queue busy (#1447). Main thread only.
+    pub fn service_window(&self) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.service();
+        }
+    }
+
+    /// Gives the handles the processor of a plugin that is set up, or takes it back.
+    pub(super) fn set_processor(&self, p: Option<ComPtr<sv::IAudioProcessor>>) {
+        self.lock().processor = p;
+    }
+
+    /// Asks a plugin that is set up for its latency, which the API allows on the main thread while
+    /// the plugin processes. Does nothing on another thread, or once the plugin is gone.
+    pub fn refresh_latency(&self, latency: &AtomicU32) {
+        if !window::on_main_thread() {
+            return;
+        }
+        // Stored under the lock, so an answer from before a new setup can't replace the one after.
+        let g = self.lock();
+        if let Some(p) = &g.processor {
+            // SAFETY: valid processor, set up; the lock keeps it from being deactivated or terminated.
+            latency.store(unsafe { p.getLatencySamples() }, Ordering::Relaxed);
         }
     }
 
@@ -523,7 +564,13 @@ impl EditorLink {
         self.lock().conn.take()
     }
 
-    /// The instance was dropped on another thread. Whether it must wait for the UI thread to be
+    /// Whether the editor has a view or a window now.
+    pub(super) fn has_window(&self) -> bool {
+        let g = self.lock();
+        g.view.is_some() || g.window.is_some()
+    }
+
+    /// The instance was dropped, and may have to wait. Whether it must wait for the UI thread to be
     /// terminated: it was made there, or has its editor there. If so, its handles find it gone from
     /// now on.
     pub(super) fn leave_for_main(&self, made_on_ui: bool) -> bool {
@@ -532,6 +579,7 @@ impl EditorLink {
         let wait = made_on_ui || open;
         if wait {
             g.component = None;
+            g.processor = None;
             g.controller = None;
             g.closing = open;
             if let Some(f) = &g.frame {
@@ -578,6 +626,7 @@ impl EditorLink {
             }
         }
         g.component = None;
+        g.processor = None;
         g.controller = None;
         drop(g);
         // Not under the link's lock: a user resize on the main thread holds the view's lock while

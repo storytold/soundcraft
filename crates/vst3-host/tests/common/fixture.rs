@@ -30,7 +30,7 @@ pub fn fixture_dir() -> &'static Path {
         let bin = dir.join("vendor/Fixture.vst3/Contents").join(folder);
         std::fs::create_dir_all(&bin).unwrap();
         install::build_and_copy(&manifest, &target, lib, &bin.join(exe));
-        assert_eq!(soundcraft_vst3_host::add_search_dir(&dir), 9);
+        assert_eq!(soundcraft_vst3_host::add_search_dir(&dir), 10);
         dir
     })
 }
