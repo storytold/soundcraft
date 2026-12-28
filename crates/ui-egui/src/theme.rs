@@ -894,15 +894,16 @@ pub(crate) fn in_colors<R>(ui: &mut egui::Ui, t: Tokens, draw: impl FnOnce(&mut 
     draw(ui)
 }
 
-/// Runs `draw` with the Dark palette whatever the theme.
+/// Runs `draw` with SoundCraft's own Dark palette whatever the theme.
 pub(crate) fn in_dark<R>(draw: impl FnOnce() -> R) -> R {
-    struct Before(bool);
+    struct Before(bool, Option<Tokens>);
     impl Drop for Before {
         fn drop(&mut self) {
             IN_DARK.set(self.0);
+            OWN.set(self.1);
         }
     }
-    let _before = Before(IN_DARK.replace(true));
+    let _before = Before(IN_DARK.replace(true), OWN.replace(Some(builtin_tokens(Mode::Dark))));
     draw()
 }
 

@@ -276,3 +276,32 @@ fn escape_closes_the_skin_menu_and_gives_its_button_the_focus() {
     assert!(h.query_by_label("Hardware").is_none());
     assert!(h.get_by_label("Skin: Stock").is_focused());
 }
+
+#[test]
+fn the_skin_button_says_it_opens_a_menu() {
+    let (mut h, _) = harness(Look::Stock);
+    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Skin: Stock").accesskit_node().data().is_expanded();
+    assert_eq!(open(&h), Some(false));
+    h.get_by_label("Skin: Stock").click();
+    h.run_steps(3);
+    assert_eq!(open(&h), Some(true));
+}
+
+/// The Skin button is as wide in every look, and the window as wide in every language and after it.
+#[test]
+fn the_top_row_keeps_its_widths_in_every_look_and_language() {
+    let (mut h, track) = harness(Look::Stock);
+    let window = |h: &Harness<'_, SoundApp>| h.ctx.memory(|m| m.area_rect(soundcraft_ui_egui::plugin_windows::window_id((track, SLOT)))).unwrap();
+    let first = window(&h).width().round();
+    for language in ["pt-BR", "zh-Hans", "en"] {
+        h.state_mut().run("ui.language", json!({"language": language})).unwrap();
+        h.run_steps(12);
+        assert_eq!(window(&h).width().round(), first, "{language}");
+    }
+    let widths = Look::ALL.map(|look| {
+        h.state_mut().run("ui.plugin_skin", json!({"plugin": "eq_7band", "skin": look.id()})).unwrap();
+        h.run_steps(6);
+        h.get_by_label(&format!("Skin: {}", look.label())).rect().width().round()
+    });
+    assert!(widths.iter().all(|width| *width == widths[0]), "{widths:?}");
+}

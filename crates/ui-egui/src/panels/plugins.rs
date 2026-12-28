@@ -196,8 +196,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             ctx.global_style_mut(|s| s.visuals.widgets.open.weak_bg_fill = paint);
         }
         let shown = window.show(ctx, |ui| {
-            crate::skin::dress(ui, look, |ui| {
-                let skin = drawn.and_then(|(_, window)| crate::skin::Skin::of(ui, look, window));
+            let skin = drawn.and_then(|(_, window)| crate::skin::Skin::of(ui, look, window));
+            crate::skin::dress(ui, skin.as_ref(), |ui| {
                 if let Some(skin) = &skin {
                     skin.plate(ui);
                 }
@@ -240,7 +240,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
                         let mut presets_label = crate::localization::text("Presets v");
                         // How wide the buttons were the last time they were drawn.
-                        let row_id = window_id(at).with(("top row", look, ins.bypass));
+                        let row_id = window_id(at).with(("top row", look, ins.bypass, crate::localization::current_language().id()));
                         let mut buttons_from = ui.min_rect().right();
                         if drawn.is_some() {
                             presets_label = crate::localization::text("Presets");

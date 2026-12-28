@@ -483,7 +483,7 @@ impl Skin {
         p.image(parts.id, to, uv, Color32::WHITE);
     }
 
-    /// Draws a display's `body` in the colours it has in the look: behind dark glass the dark theme's, whatever the theme.
+    /// Draws a display's `body` in the colours it has in the look: behind dark glass SoundCraft's dark ones, whatever the theme.
     pub fn display<R>(&self, body: impl FnOnce() -> R) -> R {
         if self.flat { body() } else { crate::theme::in_dark(body) }
     }
@@ -619,10 +619,12 @@ pub(crate) fn backdrop(look: Look) -> Option<Color32> {
     (look == Look::Flat).then(|| flat_colors(mode()).window_bg)
 }
 
-/// Draws a window's `body` in the colours of `look`.
-pub(crate) fn dress<R>(ui: &mut Ui, look: Look, body: impl FnOnce(&mut Ui) -> R) -> R {
-    if look != Look::Flat {
-        return body(ui);
+/// Draws a window's `body` in the colours that go with `skin`: the theme's where there is none.
+pub(crate) fn dress<R>(ui: &mut Ui, skin: Option<&Skin>, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let Some(skin) = skin else { return body(ui) };
+    if !skin.flat {
+        // The pictures have SoundCraft's own colours, and words in one the user set may not read on them.
+        return crate::theme::in_colors(ui, crate::theme::builtin_tokens(mode()), body);
     }
     for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
         if let Some(font) = ui.style_mut().text_styles.get_mut(&style) {
@@ -635,6 +637,31 @@ pub(crate) fn dress<R>(ui: &mut Ui, look: Look, body: impl FnOnce(&mut Ui) -> R)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pictures keep their colours whatever the theme, so the words on them do too: in the panels and behind the glass.
+    #[test]
+    fn words_on_the_pictures_keep_their_colour_in_a_theme_of_the_users_own() {
+        let shown = |skin: Option<&Skin>, text: Color32| {
+            let mut seen = None;
+            let theme = Tokens { text, ..crate::theme::builtin_tokens(Mode::Dark) };
+            egui::__run_test_ui(|ui| {
+                crate::theme::in_colors(ui, theme, |ui| {
+                    dress(ui, skin, |ui| {
+                        let words = || Tokens::current().text;
+                        let glass = skin.map_or_else(words, |skin| skin.display(words));
+                        seen = Some([words(), glass, ui.visuals().widgets.inactive.fg_stroke.color]);
+                    });
+                });
+            });
+            seen
+        };
+        let (pale, dark) = (Color32::from_gray(230), Color32::from_gray(24));
+        for hardware in [false, true] {
+            let skin = Skin { hardware, flat: false, light: false, pictures: Vec::new() };
+            assert_eq!(shown(Some(&skin), dark), shown(Some(&skin), pale), "hardware: {hardware}");
+        }
+        assert_ne!(shown(None, dark), shown(None, pale), "without a skin the theme's own colours stay");
+    }
 
     /// A look waits for all its pictures, so one that can't be read would leave its windows in the stock look.
     #[test]

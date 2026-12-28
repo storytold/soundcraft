@@ -126,6 +126,9 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     })
 }
 
+/// The arrow's room after the words of the Skin menu's button. It also holds the gap egui leaves there.
+const ARROW: f32 = 18.0;
+
 /// The Skin menu of a window of `plugin`: a button that says its look and lists the others. Draws nothing for a plugin
 /// without looks. While the menu is open, gives the layer it is on.
 pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str) -> Option<LayerId> {
@@ -133,11 +136,20 @@ pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str) -> Option<Laye
     let skins = &app.ui.plugin_skins;
     let (now, picked) = (skins.of(plugin), skins.picked(plugin));
     let same = crate::localized_format!("Same as Preferences ({skin})", skin = text(skins.preferred().label()));
-    let says = crate::localized_format!("Skin: {skin}", skin = text(now.label()));
+    let says = |look: Look| crate::localized_format!("Skin: {skin}", skin = text(look.label()));
+    // The longest look's words make the button as wide in every look: bold as in the Flat look, or as in the others.
+    let size = egui::TextStyle::Button.resolve(ui.style()).size;
+    let fonts = [crate::theme::bold(size), crate::theme::regular(size)];
+    let long = |look: Look| {
+        let width = |font: &egui::FontId| ui.painter().layout_no_wrap(says(look), font.clone(), egui::Color32::PLACEHOLDER).size().x;
+        fonts.iter().map(width).fold(0.0, f32::max)
+    };
+    let wide = Look::ALL.map(long).into_iter().fold(0.0, f32::max);
+    let wide = (wide + 2.0 * ui.spacing().button_padding.x + ARROW).ceil().max(120.0);
+    let says = says(now);
     let mut chosen = None;
-    // As wide in every look, so what is beside it stays in place; the room after the words is the arrow's.
-    let words = egui::AtomExt::atom_align(egui::RichText::new(format!("{says}     ")), egui::Align2::LEFT_CENTER);
-    let button = egui::Button::new((words, egui::Atom::grow())).min_size(egui::vec2(120.0, 0.0));
+    let words = egui::AtomExt::atom_align(egui::RichText::new(&says), egui::Align2::LEFT_CENTER);
+    let button = egui::Button::new((words, egui::Atom::grow())).min_size(egui::vec2(wide, 0.0));
     let (response, shown) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         ui.weak(crate::localized_format!("For every {plugin}", plugin = text(info.name)));
         let entries = std::iter::once((None, same.as_str())).chain(Look::ALL.map(|look| (Some(look), text(look.label()))));
@@ -151,6 +163,12 @@ pub(crate) fn menu(app: &mut SoundApp, ui: &mut Ui, plugin: &str) -> Option<Laye
     });
     let button = &response;
     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &says));
+    // Read after the menu was shown: a pick that closed it this frame has already said so.
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(button));
+    ui.ctx().accesskit_node_builder(button.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+    });
     let tip = pos2(button.rect.right() - 12.0, button.rect.center().y + 2.0);
     let ink = ui.style().interact(button).fg_stroke.color;
     ui.painter().line(vec![tip + egui::vec2(-4.0, -4.0), tip, tip + egui::vec2(4.0, -4.0)], Stroke::new(1.4, ink));
