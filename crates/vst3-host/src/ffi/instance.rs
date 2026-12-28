@@ -3,9 +3,9 @@ use super::host::HostContext;
 use super::module::Bundle;
 use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChanges};
 use super::{
-    Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
-    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, ManuallyDrop, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND,
-    PoisonError, QUEUE_POINTS, STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
+    Arc, AtomicU64, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait,
+    IMidiMappingTrait, IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, ManuallyDrop, Mutex, Ordering, PARAM_QUEUE_CAP,
+    PITCH_BEND, PoisonError, QUEUE_POINTS, STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
 
 // ---- instances -----------------------------------------------------------------------------
@@ -76,6 +76,8 @@ pub(crate) struct Instance {
     pub(super) controller_initialized: bool,
     pub(super) active: bool,
     pub(super) processing: bool,
+    /// `process` was called since processing started, so the plugin may hold audio.
+    pub(super) processed: bool,
     pub(super) max_frames: usize,
     /// `kRealtime` or `kOffline`, for `setupProcessing` and every `process` call.
     pub(super) process_mode: i32,
@@ -275,6 +277,11 @@ impl Instance {
         self.active
     }
 
+    /// Whether it is in the processing state ([`Instance::start_processing`]).
+    pub fn is_processing(&self) -> bool {
+        self.processing
+    }
+
     /// Offline (`kOffline`: no realtime pressure, e.g. a bounce) or realtime processing, from the
     /// next [`Instance::configure`] on.
     pub fn set_offline(&mut self, offline: bool) {
@@ -456,12 +463,30 @@ impl Instance {
         }
     }
 
-    /// Leaves the processing state (`setProcessing(false)`); the next [`Instance::process`]
-    /// enters it again. The API allows this on the audio thread and means it for what a host
-    /// does at a stop or a jump: plugins drop what they still hold there (delay lines, reverb
-    /// tails), where `setActive(false)` would have them free and allocate their buffers.
+    /// Enters the processing state (`setProcessing(true)`). Plugins may clear their delay lines
+    /// here, which takes time. True when this call entered it: not when it was in that state
+    /// already, isn't active or has no processor.
+    pub fn start_processing(&mut self) -> bool {
+        if !self.active || self.processing {
+            return false;
+        }
+        let Some(p) = self.processor() else { return false };
+        // Many plugins return kNotImplemented here; that is not an error.
+        // SAFETY: valid, active processor.
+        unsafe { p.setProcessing(1) };
+        self.processing = true;
+        self.processed = false;
+        true
+    }
+
+    /// Leaves the processing state (`setProcessing(false)`), unless nothing was processed since it
+    /// was entered: there is nothing to drop then. [`Instance::start_processing`] or the next
+    /// [`Instance::process`] enters it again. The API allows this on the audio thread and means it
+    /// for what a host does at a stop or a jump: plugins drop what they still hold there (delay
+    /// lines, reverb tails), where `setActive(false)` would have them free and allocate their
+    /// buffers.
     pub fn stop_processing(&mut self) {
-        if !self.processing {
+        if !self.processing || !self.processed {
             return;
         }
         if let Some(p) = self.processor() {
@@ -533,12 +558,8 @@ impl Instance {
             return Err(Vst3Error::Process("block larger than the configured size".into()));
         }
         let p = self.processor.clone().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?;
-        if !self.processing {
-            // Many plugins return kNotImplemented here; that is not an error.
-            // SAFETY: valid, active processor.
-            unsafe { p.setProcessing(1) };
-            self.processing = true;
-        }
+        self.start_processing();
+        self.processed = true;
         self.in_params.clear();
         for &(id, v, order) in params.iter().take(PARAM_QUEUE_CAP) {
             self.in_params.set(id, 0, v.clamp(0.0, 1.0), order);
@@ -604,27 +625,77 @@ pub(crate) struct ProcessInput<'a> {
 /// The plugin's [`Instance`]. Dropped on another thread, it waits for the UI thread if it was made there or has its
 /// editor open there: VST3 terminates a plugin there, and what the plugin still has waiting there needs it alive.
 /// Otherwise it goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
+/// One dropped on the UI thread waits too, until its messages have been delivered.
 pub(crate) struct Hosted {
     inst: ManuallyDrop<Instance>,
     /// Made on the UI thread.
     made_on_ui: bool,
 }
 
-/// Let go of on another thread, until the UI thread comes by ([`release_dropped`]).
-static DROPPED: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
+/// The plugins let go of, until the UI thread terminates them ([`release_dropped`]).
+static DROPPED: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
 
-fn dropped() -> std::sync::MutexGuard<'static, Vec<Instance>> {
+/// The most plugins that wait at once, for when many bounces follow each other in one frame. More than one bounce of a
+/// big session uses.
+const MAX_WAITING: usize = 256;
+
+struct Dropped {
+    inst: Instance,
+    /// Dropped in this one of the UI thread's [`ROUNDS`] (0: before the first, so it goes the next time).
+    round: u64,
+}
+
+/// How often the UI thread has come by, once per frame. 0 in a program without a window: no messages are delivered there.
+static ROUNDS: AtomicU64 = AtomicU64::new(0);
+
+fn dropped() -> std::sync::MutexGuard<'static, Vec<Dropped>> {
     DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Lets go of the plugins that were dropped on other threads. UI thread only (no-op elsewhere).
-pub(crate) fn release_dropped() {
+/// Which of the plugins let go of are terminated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// The window's turn, once per frame: those that messages were delivered to since they were let go of.
+    Frame,
+    /// The same ones, between two frames.
+    Ready,
+    /// All of them.
+    All,
+}
+
+/// Whether a plugin of `bundle` that was let go of is still there.
+pub(crate) fn any_waiting(bundle: &Arc<Bundle>) -> bool {
+    dropped().iter().any(|d| Arc::ptr_eq(&d.inst.bundle, bundle))
+}
+
+/// Terminates the plugins of `bundle` that were let go of, when this is the UI thread, to make room for a new one. The
+/// others keep waiting for their messages. Whether there were any.
+pub(crate) fn release_waiting(bundle: &Arc<Bundle>) -> bool {
+    if !super::window::on_main_thread() {
+        return false;
+    }
+    let goes = |d: &Dropped| Arc::ptr_eq(&d.inst.bundle, bundle) && !d.inst.editor.busy();
+    // Not under the lock: a plugin may take its time.
+    let all = std::mem::take(&mut *dropped());
+    let (gone, wait): (Vec<_>, Vec<_>) = all.into_iter().partition(goes);
+    dropped().extend(wait);
+    !gone.is_empty()
+}
+
+/// Terminates the plugins that were let go of and waited for the UI thread. UI thread only (no-op elsewhere).
+pub(crate) fn release_dropped(which: Release) {
     if super::window::on_main_thread() {
+        if which == Release::Frame {
+            ROUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+        let round = ROUNDS.load(Ordering::Relaxed);
         // Not under the lock: a plugin may take its time.
         let gone = std::mem::take(&mut *dropped());
-        // One whose own nested event loop got here goes the next time, once its call returned.
-        let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.editor.busy());
-        dropped().extend(busy);
+        // One let go of in this frame, before this call, has had no messages yet: only the second call after it is past
+        // them for sure. One whose own nested event loop got here goes the next time, once its call returned.
+        let waits = |d: &Dropped| (which != Release::All && d.round > 0 && round < d.round + 2) || d.inst.editor.busy();
+        let (wait, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(waits);
+        dropped().extend(wait);
         drop(gone);
     }
 }
@@ -652,9 +723,21 @@ impl Drop for Hosted {
     fn drop(&mut self) {
         // SAFETY: taken once, here, and `self.inst` is not used again.
         let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
+        // Messages that a plugin posted to a window of its own are delivered between two frames. Those still on their way
+        // to the copy a bounce just used would find it gone, and take the app down.
+        let here = super::window::on_main_thread();
+        let round = ROUNDS.load(Ordering::Relaxed);
+        let waits = !here || (round > 0 && !inst.editor.has_window());
         // (else it goes here and now)
-        if !super::window::on_main_thread() && inst.editor.leave_for_main(self.made_on_ui) {
-            dropped().push(inst);
+        if waits && inst.editor.leave_for_main(self.made_on_ui) {
+            let mut list = dropped();
+            list.push(Dropped { inst, round });
+            // The one that has waited longest goes now, as it did before any waited.
+            let over = here && round > 0 && list.len() > MAX_WAITING;
+            let oldest = over.then(|| list.iter().position(|d| d.round > 0 && !d.inst.editor.busy())).flatten().map(|i| list.remove(i));
+            // Not under the lock: a plugin may take its time.
+            drop(list);
+            drop(oldest);
         }
     }
 }

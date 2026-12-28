@@ -482,6 +482,7 @@ impl Bundle {
             controller_initialized: false,
             active: false,
             processing: false,
+            processed: false,
             max_frames: 0,
             process_mode: sv::ProcessModes_::kRealtime as i32,
             in_params: ComWrapper::new(ParamChanges::new(0, 0)),

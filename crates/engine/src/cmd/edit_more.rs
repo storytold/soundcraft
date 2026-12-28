@@ -871,7 +871,7 @@ fn marker_lane(e: &mut Engine, dir: i64, extend: bool) -> Result<Value> {
 fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.space_clips";
     let ids = clip_ids_param(e, p);
-    let gap = position_param(e, id, p, "gap")?.unwrap_or(0);
+    let gap = super::sample_amount_param(e, id, p, "gap")?.unwrap_or(0);
     let s2s = match str_param(p, "mode") {
         None | Some("end_to_start") => false,
         Some("start_to_start") => true,
@@ -1021,6 +1021,7 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     nc.fade_out.len = scale(c.fade_out.len).clamp(0, nc.length);
     nc.sync_point = scale(c.sync_point).clamp(0, nc.length);
     replace_clip(s, t, c.id, nc);
+    super::more_util::audio_rendered(s, &c, target.len());
     s.edit.selected_clips = vec![c.id];
     Ok(json!({"clip": c.id, "source": src, "ratio": ratio}))
 }

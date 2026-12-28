@@ -91,6 +91,15 @@ impl SoundApp {
             return;
         }
         let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
+        if self.ui.insert_slots == crate::mix_window::InsertLayout::List {
+            // The lists have every slot: they only have to scroll to it.
+            let one = inserted["track"].as_u64();
+            let many = inserted["inserted"].as_array().into_iter().flatten().filter_map(|t| t["track"].as_u64());
+            for track in one.into_iter().chain(many) {
+                self.extra.insert_reveals.ask(TrackId(track), slot);
+            }
+            return;
+        }
         let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
         let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
         let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
@@ -270,7 +279,8 @@ impl SoundApp {
 
     /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the
     /// autosave of a session it replaced (`replacing`; kept when `keep`), or of one a save made
-    /// unneeded, unless a take Stop couldn't read still waits in its plan.
+    /// unneeded, unless a take Stop couldn't read still waits in its plan, or an import that plays
+    /// its original and that Undo or Redo can bring back is not saved yet.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep: bool) {
         // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
         if matches!(id, "session.save" | "session.save_as") {
@@ -281,7 +291,19 @@ impl SoundApp {
             self.release_autosave(keep);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
             self.recovered_by_command = false;
-            self.release_autosave(false);
+            // (an import Redo can bring back may have its autosave's copy as all that is left of it)
+            if !self.engine.plays_unsaved_original() {
+                self.release_autosave(false);
+            }
+        }
+    }
+
+    /// Says what an import or a save that went through could not do.
+    pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
+        let says =
+            matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
+        if let Some(why) = result["warning"].as_str().filter(|_| says) {
+            self.ui.say(crate::localization::error_text(why));
         }
     }
 
@@ -384,7 +406,31 @@ impl SoundApp {
 
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_following(id, params, true)
+        let revision = self.engine.revision;
+        let result = self.run_following(id, params, true);
+        let result = match result {
+            Ok(result) => {
+                // A control request is told what Cancel Take did, not only that it was queued: with
+                // nothing else waiting for the transport, it is carried out here (a keypress waits for the
+                // frame's transport pass as before). Behind other requests it waits for that pass too, and
+                // the reply says so.
+                if id == "transport.cancel_take" && self.remote_request {
+                    if self.engine.transport_requests == [soundcraft_engine::TransportRequest::CancelTake] {
+                        self.engine.transport_requests.clear();
+                        Ok(self.cancel_take_requested())
+                    } else {
+                        Ok(serde_json::json!({"result": "queued", "reason": "other transport requests were waiting; the cancel runs with them"}))
+                    }
+                } else {
+                    Ok(result)
+                }
+            }
+            err => err,
+        };
+        if revision != self.engine.revision {
+            self.audio_health_report = None;
+        }
+        result
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
@@ -398,6 +444,30 @@ impl SoundApp {
             midi_editor::drop_erase_if_changed(self, &before);
         }
         result
+    }
+
+    /// A freeze from a script or an agent, while the window renders another: it would read the
+    /// plugins' states, which the running one no longer compares with.
+    fn refuse_second_freeze(&mut self, id: &str) -> Result<(), String> {
+        if id != "track.freeze" || self.freeze.is_none() || self.freeze_storing {
+            return Ok(());
+        }
+        let refused = crate::localization::text("Finish or cancel the freeze first").to_string();
+        self.ui.say(refused.clone());
+        Err(refused)
+    }
+
+    /// Before a freeze: `params` with the value it sets, and the plugins' states taken.
+    fn ready_to_freeze(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        if id != "track.freeze" || self.freeze_storing {
+            return Ok(params);
+        }
+        let params = soundcraft_engine::freeze::with_value(&self.engine, params);
+        if let Err(e) = self.capture_plugin_states_to_freeze(&params) {
+            self.ui.say(e.clone());
+            return Err(e);
+        }
+        Ok(params)
     }
 
     /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
@@ -439,6 +509,7 @@ impl SoundApp {
         {
             return Err(self.ui.status.clone());
         }
+        self.refuse_second_freeze(id)?;
         if let Some(r) = self.run_recovery(id, &params).or_else(|| menus::run_ui_command(self, id, &params)) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
@@ -475,7 +546,7 @@ impl SoundApp {
         } else {
             self.store_taken_plugin_states(id, &params)?;
         }
-        let mut params = params;
+        let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
@@ -566,6 +637,7 @@ impl SoundApp {
                     }
                 }
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
+                self.say_warning(id, &v);
                 if id == "app.quit" {
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
