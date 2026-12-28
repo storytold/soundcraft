@@ -6,6 +6,8 @@ checks and directory costing. An update uses the existing context's remembered e
 `INSTALLFOLDER` supplied explicitly is never replaced. It is a secure MSI property so the
 chosen folder reaches the elevated installer. Silent machine updates pass `ALLUSERS=1`.
 A cross-context copy is refused; changing context means uninstalling the old copy first.
+New installations require Windows 10 or later. Maintenance of an already installed copy
+remains allowed so repair and uninstall stay available.
 
 App registration follows the selected context. Existing optional shortcuts and file-handler
 choices stay app-owned. No new cleanup operation or model/settings migration is introduced.
