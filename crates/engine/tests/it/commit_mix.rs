@@ -313,3 +313,24 @@ fn a_committed_track_stays_in_its_group() {
     let volume = |name: &str| e.session().tracks.iter().find(|t| t.name == name).unwrap().mixer.volume_db;
     assert_eq!((volume("Band"), volume("Vox.cm")), (-6.0, -6.0));
 }
+
+#[test]
+fn a_slower_track_keeps_a_committed_lookahead_change_in_time() {
+    for (delay, left, right) in [(8.0, 0.0, 8.0), (10.0, 0.0, 8.0), (10.0, 8.0, 0.0)] {
+        let mut before = session(ChannelFormat::Stereo);
+        run(
+            &mut before,
+            &[
+                ("setup.playback_engine", json!({"delay_compensation": true})),
+                ("mix.insert", json!({"track": "Band", "slot": 0, "plugin": "compressor"})),
+                ("automation.set_point", json!({"track": "Band", "param": "plugin:a:lookahead", "at": 0, "value": delay})),
+                ("mix.insert", json!({"track": "Vox", "slot": 1, "plugin": "compressor"})),
+                ("automation.set_point", json!({"track": "Vox", "param": "plugin:b:lookahead", "at": 2047, "value": left})),
+                ("automation.set_point", json!({"track": "Vox", "param": "plugin:b:lookahead", "at": 2048, "value": right})),
+            ],
+        );
+        let mut after = Engine::new(before.session().clone());
+        run(&mut after, &[("track.commit", json!({"tracks": ["Vox"]}))]);
+        assert!(!far_apart_in_blocks(&before, &after, 64), "Band delay {delay}");
+    }
+}

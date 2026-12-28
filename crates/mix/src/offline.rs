@@ -13,14 +13,14 @@ pub const MAX_RENDER_SAMPLES: usize = 1 << 29;
 /// order). The mix's delay-compensation latency is removed, so the result lines up with the
 /// timeline.
 pub fn render_range(s: &Session, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, None, range, block, |_, _| {}).0
+    render_in_memory(s, None, range, block, Alignment::default(), |_, _| {}).0
 }
 
 /// Offline render of one bus over `range` (planar, the bus format's channel count).
 /// The compensation delay written onto the bus is removed (track inserts, and the aux returns
 /// when an aux returns onto it), so the bus lines up with the timeline. An unknown bus is silent.
 pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Vec<f32>> {
-    render_in_memory(s, Some(bus), range, block, |_, _| {}).0
+    render_in_memory(s, Some(bus), range, block, Alignment::default(), |_, _| {}).0
 }
 
 /// The audio, and the plugins that dropped out of it ([`MixEngine::failed_plugins`]).
@@ -30,12 +30,14 @@ fn render_in_memory(
     bus: Option<BusId>,
     range: Range,
     block: usize,
+    alignment: Alignment,
     mut after: impl FnMut(&RangeRender, usize),
 ) -> (Vec<Vec<f32>>, Vec<(TrackId, usize)>) {
     let nch = source_channels(s, bus);
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
     let mut out: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(len)).collect();
     let mut render = RangeRender::new(s, bus, Range::new(range.start, range.start + len as i64), block);
+    render.set_alignment(alignment);
     let mut before = 0;
     while let Some((chunk, n)) = render.next_block(s) {
         for (o, c) in out.iter_mut().zip(chunk) {
@@ -418,10 +420,45 @@ pub struct PreFader {
     pub failed: Vec<(TrackId, usize)>,
 }
 
+/// A slower parallel track still sets the wait after Commit. Reuse that floor for the
+/// isolated render so a changing insert delay uses up that wait before moving the clip.
+fn commit_alignment(s: &Session, track: TrackId, range: Range) -> Alignment {
+    let mut alignment = Alignment::default();
+    use soundcraft_model::TrackPlugins;
+    let changes_delay = |t: &soundcraft_model::Track| {
+        t.automation.iter().any(|lane| {
+            let AutoParam::Plugin { slot, param } = &lane.param else { return false };
+            if !lane.points.windows(2).any(|p| p[0].value != p[1].value) {
+                return false;
+            }
+            t.plugin_at(*slot).is_some_and(|i| {
+                i.active
+                    && !i.bypass
+                    && (super::is_third_party(&i.plugin)
+                        || soundcraft_dsp::create(&i.plugin).is_some_and(|p| p.latency_params().contains(&param.as_str())))
+            })
+        })
+    };
+    if s.edit.delay_compensation && s.track(track).is_some_and(changes_delay) {
+        let mut others = s.clone();
+        for t in &mut others.tracks {
+            t.inactive |= t.id == track
+                || super::is_aux(t)
+                || t.kind == soundcraft_model::TrackKind::Master
+                || (t.instrument.is_none() && t.mixer.inserts.iter().all(Option::is_none));
+        }
+        if others.tracks.iter().any(|t| !t.inactive) {
+            alignment.tracks = Alignment::of(&others, range).tracks;
+        }
+    }
+    alignment
+}
+
 /// Render one track through its inserts (pre-fader) — Commit / Freeze.
 pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
     let mut late: Vec<(Samples, Samples)> = Vec::new();
-    let (mut audio, failed) = render_in_memory(&pre_fader_session(s, track), None, range, 1024, |render, before| {
+    let alignment = commit_alignment(s, track, range);
+    let (mut audio, failed) = render_in_memory(&pre_fader_session(s, track), None, range, 1024, alignment, |render, before| {
         // A block that ends inside the head that is taken off left nothing in the audio.
         if render.done <= render.latency {
             return;
