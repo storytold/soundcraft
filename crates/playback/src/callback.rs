@@ -7,7 +7,7 @@ use super::{
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::ParamAdmission;
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, Parts, PartsMaker, PreparedSendSession, main_first_channel, midi_port_bit, midi_thru};
 use soundcraft_model::{ChannelFormat, TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
@@ -172,14 +172,14 @@ enum PathTransfer {
 pub(crate) struct Publication {
     path: Option<PathChange>,
     retired_path: Option<PreparedPathPdc>,
-    pub(crate) session: Option<Arc<Session>>,
+    pub(crate) session: Option<PreparedSendSession>,
     /// The number the MIDI outputs know the session by.
     generation: u64,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
     auditions: Option<Auditions>,
     gone: Vec<TrackId>,
-    old_session: Option<Arc<Session>>,
+    old_session: Option<PreparedSendSession>,
     old_mix: Option<MixEngine>,
     /// The callback's buffers for another main format, and what they replaced.
     output: Option<(Vec<Vec<f32>>, line::Line)>,
@@ -211,7 +211,7 @@ impl Publication {
     }
 
     fn new(
-        session: Arc<Session>,
+        session: PreparedSendSession,
         generation: u64,
         instances: Vec<PreparedInstance>,
         failed: Vec<(TrackId, usize)>,
@@ -283,7 +283,7 @@ pub(crate) struct AudioState {
     pub(crate) device_buffer_frames: usize,
     rx: Receiver<Cmd>,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) session: Arc<Session>,
+    pub(crate) session: PreparedSendSession,
     session_generation: u64,
     /// The session the last rendered block is of.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -532,7 +532,7 @@ impl AudioState {
             rx,
             shared,
             mix: new_engine(sr),
-            session,
+            session: PreparedSendSession::owned_with_budget(session, 0),
             session_generation: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             rendered: None,
@@ -730,7 +730,7 @@ impl AudioState {
                         self.drop_waiting();
                     }
                     self.fold = fold_gains(&s);
-                    let old = std::mem::replace(&mut self.session, s);
+                    let old = std::mem::replace(&mut self.session, PreparedSendSession::owned_with_budget(s, 0)).into_source();
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
@@ -1449,7 +1449,7 @@ impl AudioState {
         self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
         self.mix.punch = self.punch;
         self.install_render_path();
-        self.mix.render(&self.session, self.next, n, &mut self.pending);
+        self.mix.render_prepared(&self.session, self.next, n, &mut self.pending);
         self.rendered_since_reset = self.playing;
         // The block played the auditions.
         self.mix.audition.clear();
@@ -3059,6 +3059,16 @@ impl Side {
         let key = PreparedPathPdc::session_key(&session);
         let mut path = (self.path_key != Some(key)).then(|| PathChange(PreparedPathPdc::prepare_reusing(&session, BLOCK, self.spare_path.take())));
         let new_plan = path.is_some();
+        // Scan before locking a coalescible slot. The index and its document move together,
+        // including when the callback returns the previous snapshot for control-side disposal.
+        // A stalled callback can leave arbitrarily many sealed edits queued. Bound
+        // the extra indexes to the same window as prepared offers. Overflow edits
+        // still publish their exact snapshot and use the ordinary send reader.
+        let session = if self.publications.len() < soundcraft_mix::MAX_OFFERS {
+            PreparedSendSession::owned(session)
+        } else {
+            PreparedSendSession::owned_with_budget(session, 0)
+        };
         // Keep only the last edit in the most recent pending slot. A rate change, new hosted
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
@@ -3073,7 +3083,7 @@ impl Side {
             && let Ok(mut pending) = slot.try_lock()
             && pending.session.as_ref().is_some_and(|s| s.main_format() == session.main_format())
         {
-            let old = pending.session.replace(Arc::clone(&session));
+            let old = pending.session.replace(session);
             let old_path = path.and_then(|change| pending.path.replace(change));
             pending.generation = self.revision;
             if auditions.is_some() {
@@ -3183,7 +3193,7 @@ impl Side {
     /// it can replace. The parts are made before the slot is taken, so the callback never waits for them.
     fn replace_waiting(
         &mut self,
-        session: &Arc<Session>,
+        session: &PreparedSendSession,
         tracks: &HashSet<TrackId>,
         path: &mut Option<PathChange>,
         auditions: Option<Auditions>,
@@ -3200,7 +3210,7 @@ impl Side {
         let gone = had.difference(tracks).copied().collect();
         let may_retire = self.may_retire.max(self.maker.plugins());
         let ahead = Ahead { path: None, output: None, parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
-        let mut next = Publication::new(Arc::clone(session), self.revision, Vec::new(), Vec::new(), gone, auditions, ahead);
+        let mut next = Publication::new(session.clone(), self.revision, Vec::new(), Vec::new(), gone, auditions, ahead);
         // What it replaces is dropped here, once the slot is free again.
         let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };
         next.auditions = next.auditions.or_else(|| pending.auditions.take());
