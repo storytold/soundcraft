@@ -35,7 +35,8 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 ] {
                     let size = vec2(34.0, 26.0);
                     if cmd == "transport.play" {
-                        crate::toolbar::play_button(app, ui, size);
+                        let face = crate::toolbar::KeyFace { paint: crate::widgets::key_unfocused, off: crate::widgets::key_fill };
+                        crate::toolbar::play_button(app, ui, size, face);
                         continue;
                     }
                     let resp = crate::widgets::icon_button(ui, size, icon, cmd == "transport.record" && app.engine.transport.recording, cmd);
@@ -44,7 +45,13 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     {
                         egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
                     }
-                    if resp.clicked() {
+                    // Rewind and Fast Forward act once when let go, even after a long hold.
+                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") {
+                        crate::widgets::acts_on_release(&resp)
+                    } else {
+                        resp.clicked()
+                    };
+                    if acts {
                         let _ = app.run(cmd, json!({}));
                     }
                 }

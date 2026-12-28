@@ -1,14 +1,14 @@
-//! Step grid on a MIDI clip: set or clear one step of one pitch, and read the grid back.
-//! A step is a note that starts in the step window and is one step long.
-use super::midi::{note_map, seq_mut, seq_ref, sort_notes_by};
+//! Step grid on a MIDI clip: set or clear one step of one pitch, fill or randomize rows, and read the grid back.
+//! Turning a step on adds a note at its start, one step long. A note belongs to the step whose start is nearest.
+use super::midi::{note_map, seq_mut, seq_ref};
 use super::{CommandSpec, always, bad, clip_id};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_midi::Note;
+use soundcraft_midi::{MAX_EVENTS, Note, XorShift};
 use soundcraft_model::ClipId;
 use soundcraft_time::TICKS_PER_QUARTER;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -17,19 +17,176 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Step",
             [],
             None,
-            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps count from the clip start, 0-based, and a partial last step cannot be addressed; idempotent: on adds one note of that pitch, one step long (velocity default 100); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch starting in the step; a call that changes nothing adds no undo step",
+            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps are 0-based and lie on the grid of the song's bars, so step 0 starts at the grid line nearest to the clip start (counted from the bar the clip begins in) and the others follow at even distances, also past a bar the grid doesn't fill, so there two clips can have their steps in different places; a step at either end counts when at least half of it is in the clip; a note belongs to the step whose start is nearest to its own; idempotent: on adds one note of that pitch, one step long (velocity default 100; a step 0 that starts before the clip gets its note at the clip start, shorter by the part before it); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch that belong to the step; a call that changes nothing adds no undo step",
             always,
             step_set
         ),
-        cmd!(query "midi.step_grid", "Read Steps", [], None, "{clip, grid?: as midi.step_set} → {clip, grid, steps: total step count, rows: [{pitch, steps: [{step, velocity}]}]} (only steps that hold a note, so the size follows the note count)", always, step_grid),
+        cmd!(
+            "midi.step_fill",
+            "Fill Steps",
+            [],
+            None,
+            "{clip, pitch: 0..127, every: n | pulses: n, over?: n (with `pulses`, default 16), rotation?: n (default 0), grid?: as midi.step_set} → {pitch, added, removed, notes, note_map}; sets the whole row: `every` turns on every n-th step, `pulses` spreads that many steps as evenly as they fit over each run of `over` steps; both count from the start of the bar step 0 is in, so a clip that begins off the beat is still filled on it, moved right by `rotation`; the other steps turn off; a step that stays on keeps its note",
+            always,
+            step_fill
+        ),
+        cmd!(
+            "midi.step_randomize",
+            "Randomize Steps",
+            [],
+            None,
+            "{clip, pitches?: [0..127] (default: every pitch with a note in the clip), steps?: bool (default true), velocity?: bool (default true), density?: 0..100 (default 50), seed?: n, grid?: as midi.step_set} → {seed, added, removed, updated, notes, note_map}; `steps` turns each step on with a chance of `density` percent and off otherwise, `velocity` gives every step that is on a new velocity; the same seed on the same clip gives the same result, without `seed` a new one is used after every edit",
+            always,
+            step_randomize
+        ),
+        cmd!(query "midi.step_grid", "Read Steps", [], None, "{clip, grid?: as midi.step_set} → {clip, grid, steps: total step count, origin_ticks: where step 0 starts, counted from the clip start (negative: before it), bar_step: steps from the start of its bar to step 0, rows: [{pitch, steps: [{step, velocity}]}]} (only steps that hold a note, so the size follows the note count)", always, step_grid),
     ]
 }
 
-/// A clip's step size in ticks and how many whole steps fit in it.
+/// The steps of a clip. They lie on the grid of the song's bars, not on the clip's start, so a step is on the beat also in
+/// a clip that begins off it. Ticks count from the clip start, as the notes do.
 struct Layout {
     label: String,
     len: i64,
     steps: i64,
+    /// Where step 0 starts: the grid line nearest to the clip start, up to half a step before or after it.
+    origin: i64,
+    /// Steps from the start of its bar to step 0.
+    bar_step: i64,
+    /// The clip's length.
+    span: i64,
+}
+
+impl Layout {
+    /// The step a note that starts at `tick` belongs to: the one whose start is nearest, the earlier of two that are equally
+    /// near. So a pattern whose hits lie one step apart keeps one hit per step, wherever its clip starts. The first and the last
+    /// step also take what lies before and after them in the clip, so every note that sounds is in the grid. None for a
+    /// note outside the clip, which does not sound.
+    fn step_at(&self, tick: i64) -> Option<i64> {
+        if !(0..self.span).contains(&tick) {
+            return None;
+        }
+        let at = tick - self.origin;
+        Some((at + (self.len - 1) / 2).div_euclid(self.len).clamp(0, self.steps - 1))
+    }
+
+    /// Where the note of a step starts and how long it is: the step itself, without the part before the clip.
+    fn note_at(&self, step: i64) -> (i64, i64) {
+        let from = self.origin + step * self.len;
+        (from.max(0), self.len + from.min(0))
+    }
+}
+
+/// What a command does to one step.
+#[derive(Clone, Copy, Default)]
+struct Change {
+    /// Turn the step on or off; `None` leaves it as it is. A step that is already on keeps its note.
+    on: Option<bool>,
+    /// The velocity of a step that is on afterwards: of the note it holds, or of the one added.
+    velocity: Option<u8>,
+}
+
+/// A note being edited, with its index before the edit; `None` for one the edit adds.
+type Tracked = (Option<usize>, Note);
+
+#[derive(Default)]
+struct Counts {
+    added: usize,
+    removed: usize,
+    updated: usize,
+}
+
+/// Apply `change` to the steps `among` of `pitch`. Of several notes a hand edit placed in one step, only the first changes
+/// its velocity; turning the step off removes them all. Of notes that start together the last one counts: it is sent last,
+/// so a synth plays it at its velocity.
+fn change_row(notes: &mut Vec<Tracked>, l: &Layout, pitch: u8, among: std::ops::Range<i64>, change: impl Fn(i64) -> Change) -> Counts {
+    let mut first: HashMap<i64, (usize, i64)> = HashMap::new();
+    for (i, (_, n)) in notes.iter().enumerate().filter(|(_, (_, n))| n.pitch == pitch) {
+        if let Some(step) = l.step_at(n.start) {
+            let held = first.entry(step).or_insert((i, n.start));
+            if n.start <= held.1 {
+                *held = (i, n.start);
+            }
+        }
+    }
+    let mut counts = Counts::default();
+    let mut new = Vec::new();
+    for step in among.clone() {
+        let c = change(step);
+        match first.get(&step).and_then(|(i, _)| notes.get_mut(*i)) {
+            Some((_, n)) if c.on != Some(false) => {
+                if let Some(v) = c.velocity.filter(|v| *v != n.velocity) {
+                    n.velocity = v;
+                    counts.updated += 1;
+                }
+            }
+            None if c.on == Some(true) => {
+                let (start, length) = l.note_at(step);
+                new.push((None, Note { pitch, velocity: c.velocity.unwrap_or(100), release_velocity: 64, channel: 0, start, length }));
+            }
+            _ => {}
+        }
+    }
+    let before = notes.len();
+    notes.retain(|(_, n)| n.pitch != pitch || l.step_at(n.start).is_none_or(|step| !among.contains(&step) || change(step).on != Some(false)));
+    counts.removed = before - notes.len();
+    counts.added = new.len();
+    notes.append(&mut new);
+    counts
+}
+
+/// Run `f` on a copy of the clip's notes and keep it only if it changed something, so a call that changes nothing
+/// leaves no undo step. Returns the counts, the number of notes in the clip and the reply's `note_map`: where every
+/// note went, so the MIDI Editor's selection follows its notes (#2836).
+fn edit_notes(e: &mut Engine, cmd: &str, id: ClipId, f: impl FnOnce(&mut Vec<Tracked>) -> Counts) -> Result<(Counts, usize, Vec<Value>)> {
+    let old = &seq_ref(e, id, cmd)?.notes;
+    let mut new_of = vec![None; old.len()];
+    let mut notes: Vec<Tracked> = old.iter().enumerate().map(|(i, n)| (Some(i), *n)).collect();
+    let counts = f(&mut notes);
+    let total = notes.len();
+    if counts.added + counts.removed + counts.updated == 0 {
+        return Ok((counts, total, Vec::new()));
+    }
+    // As when notes are pasted. A clip that has more already can still lose some.
+    if counts.added > 0 && total > MAX_EVENTS {
+        return Err(bad(cmd, "the clip cannot hold that many notes"));
+    }
+    // `Sequence::sort` also orders by velocity, so of two notes that start together the changed one
+    // could trade places with the other, and the next call would change that one. This sort keeps them in place.
+    notes.sort_by_key(|(_, n)| (n.start, n.pitch));
+    for (now, (was, _)) in notes.iter().enumerate() {
+        if let Some(slot) = was.and_then(|i| new_of.get_mut(i)) {
+            *slot = Some(now);
+        }
+    }
+    seq_mut(e, id, cmd)?.notes = notes.into_iter().map(|(_, n)| n).collect();
+    Ok((counts, total, vec![note_map(id, new_of)]))
+}
+
+fn pitch_param(cmd: &str, p: &Value) -> Result<u8> {
+    p.get("pitch").and_then(midi_byte).ok_or_else(|| bad(cmd, "`pitch` must be 0..127"))
+}
+
+fn midi_byte(v: &Value) -> Option<u8> {
+    v.as_u64().and_then(|v| u8::try_from(v).ok()).filter(|v| *v <= 127)
+}
+
+/// An optional whole number in `range`.
+fn int_param(cmd: &str, p: &Value, key: &str, range: std::ops::RangeInclusive<i64>) -> Result<Option<i64>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_i64().filter(|v| range.contains(v)) {
+            Some(v) => Ok(Some(v)),
+            None => Err(bad(cmd, format!("`{key}` must be {}..{}", range.start(), range.end()))),
+        },
+    }
+}
+
+fn bool_param(cmd: &str, p: &Value, key: &str, default: bool) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 fn layout(e: &Engine, cmd: &str, p: &Value, id: ClipId) -> Result<Layout> {
@@ -46,80 +203,125 @@ fn layout(e: &Engine, cmd: &str, p: &Value, id: ClipId) -> Result<Layout> {
     seq_ref(e, id, cmd)?;
     let s = e.session();
     let clip = s.find_clip(id).map(|(_, c)| c).ok_or_else(|| bad(cmd, "no such clip"))?;
-    // Notes count ticks from the clip start, so the clip's length in steps is measured from there.
-    let span = s.tempo.samples_to_ticks(clip.end(), s.sample_rate).saturating_sub(s.tempo.samples_to_ticks(clip.start, s.sample_rate));
-    let steps = span / len;
-    if steps == 0 {
-        return Err(bad(cmd, "the clip is shorter than one step of this grid"));
+    let start = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+    let span = s.tempo.samples_to_ticks(clip.end(), s.sample_rate).saturating_sub(start);
+    // From the beat and not the bar's number, which a session can renumber past what an i64 holds.
+    let (at, meter) = (s.tempo.bar_beat_at_tick(start), s.tempo.meter_at_tick(start));
+    let into_bar = (at.beat - 1) * meter.ticks_per_beat() + at.tick;
+    // A meter change starts a bar, also where the one before it isn't full.
+    let full = start.saturating_sub(into_bar).saturating_add(meter.ticks_per_bar());
+    let next_bar = s.tempo.meters().iter().map(|m| m.tick).find(|t| *t > start).map_or(full, |t| t.min(full));
+    // The nearest grid line, the earlier of two that are equally near. The next bar starts the grid again.
+    let line = (into_bar + (len - 1) / 2) / len;
+    let to_next = next_bar.saturating_sub(start);
+    let (origin, bar_step) =
+        if to_next <= line * len - into_bar || to_next < into_bar - line * len { (to_next, 0) } else { (line * len - into_bar, line) };
+    let steps = (span - origin + len / 2) / len;
+    // The clip can also cut its only step at both ends.
+    let first = span.min(origin + len) - origin.max(0);
+    if steps <= 0 || first < len / 2 {
+        return Err(bad(cmd, "the clip is too short for a step of this grid"));
     }
-    Ok(Layout { label: format!("1/{denom}"), len, steps })
+    Ok(Layout { label: format!("1/{denom}"), len, steps, origin, bar_step, span })
 }
 
 fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.step_set";
     let id = clip_id(p, CMD)?;
     let l = layout(e, CMD, p, id)?;
-    let pitch = p.get("pitch").and_then(Value::as_i64).filter(|v| (0..=127).contains(v)).ok_or_else(|| bad(CMD, "`pitch` must be 0..127"))? as u8;
+    let pitch = pitch_param(CMD, p)?;
     let step = p
         .get("step")
         .and_then(Value::as_i64)
         .filter(|v| (0..l.steps).contains(v))
         .ok_or_else(|| bad(CMD, format!("`step` must be 0..{} for this clip and grid", l.steps - 1)))?;
     let on = p.get("on").and_then(Value::as_bool).ok_or_else(|| bad(CMD, "`on` (bool) required"))?;
-    let velocity = match p.get("velocity") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_i64().filter(|v| (1..=127).contains(v)).ok_or_else(|| bad(CMD, "`velocity` must be 1..127"))? as u8),
+    let velocity = int_param(CMD, p, "velocity", 1..=127)?.map(|v| v as u8);
+    let (c, total, note_map) = edit_notes(e, CMD, id, |notes| change_row(notes, &l, pitch, step..step + 1, |_| Change { on: Some(on), velocity }))?;
+    Ok(
+        json!({"on": on, "step": step, "pitch": pitch, "added": c.added, "removed": c.removed, "updated": c.updated, "notes": total, "note_map": note_map}),
+    )
+}
+
+/// The most steps a command writes at once.
+const MAX_STEPS: i64 = MAX_EVENTS as i64;
+/// Said when whole rows would hold more notes than a MIDI file may.
+const TOO_MANY: &str = "the clip has too many steps for this: choose fewer pitches, a wider grid or a shorter clip";
+
+fn step_fill(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.step_fill";
+    let id = clip_id(p, CMD)?;
+    let l = layout(e, CMD, p, id)?;
+    let pitch = pitch_param(CMD, p)?;
+    // Not held to the clip's steps: a pattern counts from the bar, so a clip can hold only a part of its run.
+    let over = int_param(CMD, p, "over", 1..=MAX_STEPS)?;
+    let rotation = int_param(CMD, p, "rotation", 0..=MAX_STEPS)?.unwrap_or(0);
+    let run = over.unwrap_or(16);
+    let (pulses, run) = match (int_param(CMD, p, "every", 1..=MAX_STEPS)?, int_param(CMD, p, "pulses", 0..=run)?) {
+        (Some(every), None) if over.is_none() => (1, every),
+        (None, Some(pulses)) => (pulses, run),
+        _ => return Err(bad(CMD, "give either `every`, or `pulses` with an optional `over`")),
     };
-    let (from, to) = (step * l.len, (step + 1) * l.len);
-    let in_step = |n: &Note| n.pitch == pitch && (from..to).contains(&n.start);
-    // Decide on the shared session first: only a real change may touch it, so a no-op leaves no undo step.
-    let held: Vec<Note> = seq_ref(e, id, CMD)?.notes.iter().filter(|n| in_step(n)).copied().collect();
-    // Of notes that start together the last one counts: it is sent last, so a synth plays it at its velocity.
-    let first = held.iter().rev().min_by_key(|n| n.start).copied();
-    let (added, removed, updated) = match (on, first) {
-        (false, _) => (0, held.len(), 0),
-        (true, None) => (1, 0, 0),
-        (true, Some(f)) => (0, 0, usize::from(velocity.is_some_and(|v| v != f.velocity))),
-    };
-    let changes = added + removed + updated > 0;
-    let mut total = seq_ref(e, id, CMD)?.notes.len();
-    let mut note_maps = Vec::new();
-    if changes {
-        let seq = seq_mut(e, id, CMD)?;
-        // Where each note sits once the step is edited, before the sort: a cleared note is gone,
-        // the others keep their order.
-        let mut kept = 0;
-        let kept_of: Vec<Option<usize>> = seq
-            .notes
-            .iter()
-            .map(|n| {
-                (on || !in_step(n)).then(|| {
-                    kept += 1;
-                    kept - 1
-                })
-            })
-            .collect();
-        match (on, first) {
-            (false, _) => seq.notes.retain(|n| !in_step(n)),
-            (true, None) => {
-                seq.notes.push(Note { pitch, velocity: velocity.unwrap_or(100), release_velocity: 64, channel: 0, start: from, length: l.len })
-            }
-            (true, Some(f)) => {
-                // Only the first note's velocity changes; extra notes a hand edit placed in the step stay.
-                if let Some(n) = seq.notes.iter_mut().rfind(|n| **n == f) {
-                    n.velocity = velocity.unwrap_or(n.velocity);
-                }
-            }
-        }
-        // `Sequence::sort` also orders by velocity, so of two notes that start together the changed one
-        // could trade places with the other, and the next call would change that one. This sort keeps them in place.
-        let sorted = sort_notes_by(seq, |n| (n.start, n.pitch));
-        total = seq.notes.len();
-        // Like the other note commands, say where every note went, so the MIDI Editor's selection
-        // follows its notes (#2836).
-        note_maps.push(note_map(id, kept_of.into_iter().map(|k| k.and_then(|k| sorted.get(k).copied()))));
+    if l.steps > MAX_STEPS {
+        return Err(bad(CMD, TOO_MANY));
     }
-    Ok(json!({"on": on, "step": step, "pitch": pitch, "added": added, "removed": removed, "updated": updated, "notes": total, "note_map": note_maps}))
+    // Step i holds a pulse where the running count i * pulses / run goes up: gaps differ by at most one step.
+    let on = |step: i64| (l.bar_step + step - rotation).rem_euclid(run) * pulses % run < pulses;
+    let (c, total, note_map) =
+        edit_notes(e, CMD, id, |notes| change_row(notes, &l, pitch, 0..l.steps, |s| Change { on: Some(on(s)), velocity: None }))?;
+    Ok(json!({"pitch": pitch, "added": c.added, "removed": c.removed, "notes": total, "note_map": note_map}))
+}
+
+fn step_randomize(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.step_randomize";
+    /// The softest velocity it gives: below it a hit is easily lost in a mix.
+    const SOFTEST: f64 = 50.0;
+    let id = clip_id(p, CMD)?;
+    let l = layout(e, CMD, p, id)?;
+    let mut pitches: Vec<u8> = match p.get("pitches") {
+        None | Some(Value::Null) => seq_ref(e, id, CMD)?.notes.iter().filter(|n| l.step_at(n.start).is_some()).map(|n| n.pitch).collect(),
+        Some(v) => {
+            v.as_array().and_then(|a| a.iter().map(midi_byte).collect()).ok_or_else(|| bad(CMD, "`pitches` must be a list of pitches 0..127"))?
+        }
+    };
+    pitches.sort_unstable();
+    pitches.dedup();
+    if pitches.is_empty() {
+        return Err(bad(CMD, "no row to randomize: give at least one pitch in `pitches`, or add a note inside the clip"));
+    }
+    if l.steps.saturating_mul(pitches.len() as i64) > MAX_STEPS {
+        return Err(bad(CMD, TOO_MANY));
+    }
+    let (steps, velocity) = (bool_param(CMD, p, "steps", true)?, bool_param(CMD, p, "velocity", true)?);
+    if !steps && !velocity {
+        return Err(bad(CMD, "nothing to randomize: turn on `steps` or `velocity`"));
+    }
+    let density = int_param(CMD, p, "density", 0..=100)?.unwrap_or(50) as f64 / 100.0;
+    let seed = match p.get("seed") {
+        None | Some(Value::Null) => e.revision,
+        Some(v) => v.as_u64().ok_or_else(|| bad(CMD, "`seed` must be a whole number, 0 or more"))?,
+    };
+    // Neighbouring seeds are spread apart first: the generator's first values from small seeds are alike.
+    let mut rng = XorShift::new(seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut unit = || (rng.next_signed() + 1.0) / 2.0;
+    let (c, total, note_map) = edit_notes(e, CMD, id, |notes| {
+        let mut sum = Counts::default();
+        for pitch in pitches {
+            // Both values are drawn for every step, so `velocity` does not change which steps come on.
+            let drawn: Vec<Change> = (0..l.steps)
+                .map(|_| {
+                    let (chance, v) = (unit(), SOFTEST + unit() * (128.0 - SOFTEST));
+                    Change { on: steps.then_some(chance < density), velocity: velocity.then_some(v as u8) }
+                })
+                .collect();
+            let c = change_row(notes, &l, pitch, 0..l.steps, |s| drawn.get(s as usize).copied().unwrap_or_default());
+            sum.added += c.added;
+            sum.removed += c.removed;
+            sum.updated += c.updated;
+        }
+        sum
+    })?;
+    Ok(json!({"seed": seed, "added": c.added, "removed": c.removed, "updated": c.updated, "notes": total, "note_map": note_map}))
 }
 
 fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -132,8 +334,7 @@ fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     // start together, as in `step_set`.
     let mut rows: BTreeMap<u8, BTreeMap<i64, (i64, u8)>> = BTreeMap::new();
     for n in &seq.notes {
-        let step = n.start / l.len;
-        if n.start >= 0 && step < l.steps {
+        if let Some(step) = l.step_at(n.start) {
             let held = rows.entry(n.pitch).or_default().entry(step).or_insert((n.start, n.velocity));
             if n.start <= held.0 {
                 *held = (n.start, n.velocity);
@@ -144,5 +345,5 @@ fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|(pitch, steps)| json!({"pitch": pitch, "steps": steps.into_iter().map(|(step, (_, velocity))| json!({"step": step, "velocity": velocity})).collect::<Vec<_>>()}))
         .collect();
-    Ok(json!({"clip": id, "grid": l.label, "steps": l.steps, "rows": rows}))
+    Ok(json!({"clip": id, "grid": l.label, "steps": l.steps, "origin_ticks": l.origin, "bar_step": l.bar_step, "rows": rows}))
 }

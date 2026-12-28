@@ -3,7 +3,7 @@
 
 use crate::biquad::{Biquad, FilterType};
 use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
-use crate::util::{DcBlocker, Rng, Smoother, flush, frames_in, sane_channels, sane_sr, time_coef};
+use crate::util::{DcBlocker, Rng, Smoother, Switch, flush, frames_in, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 static SAT_PARAMS: [ParamInfo; 5] = [
@@ -35,7 +35,10 @@ pub struct Saturator {
     bias: Smoother,
     mix: Smoother,
     out: Smoother,
-    tone: f32,
+    /// The low-pass coefficient of Tone; 0 is no filter.
+    tone: Smoother,
+    /// Nothing has played since the last reset, so Tone starts where it is set.
+    fresh: bool,
 }
 
 impl Default for Saturator {
@@ -55,7 +58,8 @@ impl Saturator {
             bias: Smoother::new(0.0),
             mix: Smoother::new(1.0),
             out: Smoother::new(1.0),
-            tone: 0.0,
+            tone: Smoother::new(0.0),
+            fresh: true,
         };
         s.update();
         s
@@ -67,7 +71,7 @@ impl Saturator {
         self.mix.set(self.p.v(3) / 100.0);
         self.out.set(db_to_gain(self.p.v(4)));
         let f = self.p.v(2);
-        self.tone = if f >= 19_999.0 { 0.0 } else { (-std::f32::consts::TAU * f / self.sr).exp() };
+        self.tone.set(if f >= 19_999.0 { 0.0 } else { (-std::f32::consts::TAU * f / self.sr).exp() });
     }
 }
 
@@ -79,7 +83,7 @@ impl Plugin for Saturator {
         let ch = sane_channels(channels);
         self.dc = vec![DcBlocker::new(10.0, self.sr); ch];
         self.lp = vec![0.0; ch];
-        for s in [&mut self.drive, &mut self.bias, &mut self.mix, &mut self.out] {
+        for s in [&mut self.drive, &mut self.bias, &mut self.mix, &mut self.out, &mut self.tone] {
             s.set_time(20.0, self.sr);
         }
         self.update();
@@ -92,13 +96,17 @@ impl Plugin for Saturator {
         for s in [&mut self.drive, &mut self.bias, &mut self.mix, &mut self.out] {
             s.snap();
         }
+        self.fresh = true;
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.dc.len().min(io.len());
         let frames = frames_in(io, frames, ch);
-        let a = self.tone;
+        if frames > 0 && std::mem::take(&mut self.fresh) {
+            self.tone.snap();
+        }
         for n in 0..frames {
+            let a = self.tone.next();
             let g = self.drive.next();
             let b = self.bias.next();
             let m = self.mix.next();
@@ -116,6 +124,9 @@ impl Plugin for Saturator {
                 if a > 0.0 {
                     *lp = flush(y + (*lp - y) * a);
                     y = *lp;
+                } else {
+                    // Where the filter goes on from when Tone comes down from the top.
+                    *lp = flush(y);
                 }
                 *x = (dry * (1.0 - m) + y * m) * o;
             }
@@ -249,9 +260,12 @@ pub static RECT_INFO: PluginInfo = PluginInfo {
 pub struct Rectifier {
     p: Params,
     sr: f32,
-    dc: Vec<DcBlocker>,
+    /// One for each mode, per channel: the modes have different offsets, so a fade before a shared
+    /// one would leave a slow bump.
+    dc: Vec<[DcBlocker; 2]>,
     mix: Smoother,
     out: Smoother,
+    mode: Switch,
 }
 
 impl Default for Rectifier {
@@ -262,7 +276,14 @@ impl Default for Rectifier {
 
 impl Rectifier {
     pub fn new() -> Self {
-        let mut r = Self { p: Params::new(&RECT_PARAMS), sr: 48_000.0, dc: Vec::new(), mix: Smoother::new(1.0), out: Smoother::new(1.0) };
+        let mut r = Self {
+            p: Params::new(&RECT_PARAMS),
+            sr: 48_000.0,
+            dc: Vec::new(),
+            mix: Smoother::new(1.0),
+            out: Smoother::new(1.0),
+            mode: Switch::new(),
+        };
         r.update();
         r
     }
@@ -278,7 +299,8 @@ impl Plugin for Rectifier {
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
-        self.dc = vec![DcBlocker::new(10.0, self.sr); sane_channels(channels)];
+        self.dc = vec![[DcBlocker::new(10.0, self.sr); 2]; sane_channels(channels)];
+        self.mode.prepare(self.sr);
         self.mix.set_time(20.0, self.sr);
         self.out.set_time(20.0, self.sr);
         self.update();
@@ -286,7 +308,8 @@ impl Plugin for Rectifier {
     }
 
     fn reset(&mut self) {
-        self.dc.iter_mut().for_each(DcBlocker::reset);
+        self.dc.iter_mut().flatten().for_each(DcBlocker::reset);
+        self.mode.reset();
         self.mix.snap();
         self.out.snap();
     }
@@ -294,16 +317,19 @@ impl Plugin for Rectifier {
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.dc.len().min(io.len());
         let frames = frames_in(io, frames, ch);
-        let full = self.p.choice(0) == 1;
+        let mode = self.p.choice(0);
         for n in 0..frames {
+            self.mode.follow(mode);
+            let switch = self.mode;
             let m = self.mix.next();
             let o = self.out.next();
             for c in 0..ch {
-                let (Some(buf), Some(dc)) = (io.get_mut(c), self.dc.get_mut(c)) else { continue };
+                let (Some(buf), Some([half, full])) = (io.get_mut(c), self.dc.get_mut(c)) else { continue };
                 let Some(x) = buf.get_mut(n) else { continue };
                 let dry = if x.is_finite() { *x } else { 0.0 };
-                let r = if full { dry.abs() } else { dry.max(0.0) };
-                let wet = dc.process(r);
+                let (half, full) = (half.process(dry.max(0.0)), full.process(dry.abs()));
+                let of = |mode: usize| if mode == 1 { full } else { half };
+                let wet = if switch.fading() { switch.mix(of(switch.from), of(switch.to)) } else { of(switch.to) };
                 *x = (dry * (1.0 - m) + wet * m) * o;
             }
         }

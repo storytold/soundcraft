@@ -1,5 +1,9 @@
 //! Language selection and source-language fallback for UI strings.
 
+#[path = "../locales/cs/mod.rs"]
+mod cs;
+#[path = "../locales/de/mod.rs"]
+mod de;
 #[path = "../locales/es/mod.rs"]
 mod es;
 #[path = "../locales/fi/mod.rs"]
@@ -31,13 +35,18 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "de")]
+    German,
     #[serde(rename = "fi")]
     Finnish,
+    #[serde(rename = "cs")]
+    Czech,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Finnish];
+    pub const ALL: [Self; 8] =
+        [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::German, Self::Finnish, Self::Czech];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -47,7 +56,9 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::German => "de",
             Self::Finnish => "fi",
+            Self::Czech => "cs",
         }
     }
 
@@ -59,7 +70,9 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::German => "German",
             Self::Finnish => "Finnish",
+            Self::Czech => "Czech",
         }
     }
 
@@ -71,7 +84,7 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Finnish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::German | Self::Finnish | Self::Czech => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -84,7 +97,9 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::German => de::translate(source).unwrap_or(source),
             Self::Finnish => fi::translate(source).unwrap_or(source),
+            Self::Czech => cs::translate(source).unwrap_or(source),
         }
     }
 }
@@ -109,7 +124,7 @@ pub fn text(source: &str) -> &str {
 /// error templates and their embedded values are carried over: a wrapped message (`{why}`) is
 /// translated too, a fraction takes the language's decimal separator, and names and paths stay as
 /// written. Text that matches no template is returned unchanged, so low-level library errors stay
-/// in English.
+/// in English. A command refused during a pass reads "Stop recording first" in every language.
 pub fn error_text(message: &str) -> String {
     error_text_in(current_language(), message, 0)
 }
@@ -120,14 +135,25 @@ const MAX_ERROR_DEPTH: usize = 4;
 /// else may be a name that only looks like a number: a clip file called `1.2` must not become `1,2`.
 const FRACTION_FIELDS: [&str; 2] = ["ratio", "secs"];
 
+/// The engine's refusal of a command that waits for the take being recorded. It names the command by its id, for scripts.
+fn waits_for_the_take(message: &str) -> bool {
+    message.starts_with('`') && message.ends_with("` is not available: stop recording first")
+}
+
 fn error_text_in(language: Language, message: &str, depth: usize) -> String {
+    // The person needs to know what to do, not which command id was refused.
+    if waits_for_the_take(message) {
+        return language.text("Stop recording first").to_owned();
+    }
     let templates: &[(&str, &str)] = match language {
         Language::English => &[],
         Language::PortugueseBrazil => pt_br::ERROR_TEMPLATES,
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::German => de::ERROR_TEMPLATES,
         Language::Finnish => fi::ERROR_TEMPLATES,
+        Language::Czech => cs::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -214,10 +240,10 @@ fn match_template(template: &str, message: &str) -> Option<(usize, Vec<(String, 
                     Some(Piece::Literal(next)) => rest.find(next.as_str())?,
                     Some(Piece::Field(_)) => return None,
                 };
-                if end == 0 {
+                let name = name.split(':').next().unwrap_or_default();
+                if end == 0 && (name != "plural" || !matches!(pieces.get(index + 1), Some(Piece::Literal(_)))) {
                     return None;
                 }
-                let name = name.split(':').next().unwrap_or_default();
                 captures.push((name.to_owned(), rest.get(..end)?.to_owned()));
                 pos += end;
             }
@@ -235,6 +261,9 @@ fn fill_captures(language: Language, translation: &str, captures: &[(String, Str
             Piece::Field(field) => {
                 let name = field.split(':').next().unwrap_or_default();
                 match captures.iter().find(|(captured, _)| captured == name) {
+                    // The English error embeds an inflection suffix, not user data. The Czech
+                    // template uses an invariant count phrase, so it must not inherit English "s".
+                    Some((_, value)) if language == Language::Czech && name == "plural" && value == "s" => {}
                     Some((_, value)) if FRACTION_FIELDS.contains(&name) && value.parse::<f64>().is_ok() => {
                         out.push_str(&language.localize_decimal(value));
                     }
@@ -251,10 +280,19 @@ fn fill_captures(language: Language, translation: &str, captures: &[(String, Str
     out
 }
 
-/// Whether the Brazilian Portuguese catalog has an entry for `source`, even an identical one.
+/// Whether the selected catalog has an entry for `source`, even an identical one.
 #[cfg(test)]
-pub(crate) fn has_pt_br_entry(source: &str) -> bool {
-    pt_br::translate(source).is_some()
+pub(crate) fn has_entry(language: Language, source: &str) -> bool {
+    match language {
+        Language::English => true,
+        Language::PortugueseBrazil => pt_br::translate(source).is_some(),
+        Language::French => fr::translate(source).is_some(),
+        Language::Spanish => es::translate(source).is_some(),
+        Language::SimplifiedChinese => zh_hans::translate(source).is_some(),
+        Language::Czech => cs::translate(source).is_some(),
+        Language::German => de::translate(source).is_some(),
+        Language::Finnish => fi::translate(source).is_some(),
+    }
 }
 
 /// Guard that restores the previously active language when dropped.
@@ -397,8 +435,10 @@ mod tests {
         }
         assert_eq!(Language::parse(" PT-br "), Some(Language::PortugueseBrazil));
         assert_eq!(Language::parse(" FR "), Some(Language::French));
-        assert_eq!(Language::parse("de"), None);
+        assert_eq!(Language::parse(" DE "), Some(Language::German));
+        assert_eq!(Language::parse("it"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::parse(" CS "), Some(Language::Czech));
     }
 
     #[test]
@@ -407,7 +447,7 @@ mod tests {
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
-        for language in [Language::French, Language::Spanish] {
+        for language in [Language::French, Language::Spanish, Language::Czech] {
             assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
             assert_eq!(language.text("A source string with no catalog entry"), "A source string with no catalog entry");
         }
@@ -438,6 +478,7 @@ mod tests {
             ("zh-Hans", super::zh_hans::translate as Lookup),
             ("pt-BR", super::pt_br::translate),
             ("es", super::es::translate),
+            ("cs", super::cs::translate),
             ("fi", super::fi::translate),
         ] {
             let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
@@ -471,18 +512,33 @@ mod tests {
         }
     }
 
+    /// The refusal the engine really gives, so a change of its wording is noticed here.
+    #[test]
+    fn a_command_refused_during_a_pass_says_what_to_do_without_its_id() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.transport.recording = true;
+        let refused = engine.execute("track.new", &serde_json::json!({})).unwrap_err().to_string();
+        assert!(refused.contains("track.new"), "scripts are told which command it was: {refused}");
+        assert_eq!(error_text(&refused), "Stop recording first");
+        let _scope = enter(Language::French);
+        assert_eq!(error_text(&refused), text("Stop recording first"));
+        assert_ne!(error_text(&refused), "Stop recording first");
+    }
+
     #[test]
     fn engine_errors_are_translated_with_their_values() {
         assert_eq!(error_text("select a clip"), "select a clip");
-        let _scope = enter(Language::PortugueseBrazil);
-        assert_ne!(error_text("select a clip"), "select a clip");
-        assert_ne!(error_text("no track"), "no track");
-        let wrapped = error_text("bad parameters for `track.new`: `name` required");
-        assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
-        assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
-        let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
-        assert!(ratio.contains("12,500"), "{ratio}");
-        assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        for language in [Language::PortugueseBrazil, Language::German] {
+            let _scope = enter(language);
+            assert_ne!(error_text("select a clip"), "select a clip", "{language:?}");
+            assert_ne!(error_text("no track"), "no track", "{language:?}");
+            let wrapped = error_text("bad parameters for `track.new`: `name` required");
+            assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{language:?}: {wrapped}");
+            assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{language:?}: {wrapped}");
+            let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
+            assert!(ratio.contains("12,500"), "{language:?}: {ratio}");
+            assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        }
     }
 
     #[test]
@@ -577,10 +633,12 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 4] = [
+    const CATALOGS: [(&str, &str, Lookup); 6] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
+        ("cs", include_str!("../locales/cs/mod.rs"), super::cs::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+        ("de", include_str!("../locales/de/mod.rs"), super::de::translate),
         ("fi", include_str!("../locales/fi/mod.rs"), super::fi::translate),
     ];
 
@@ -647,6 +705,9 @@ mod tests {
         let pt = Language::PortugueseBrazil;
         assert_eq!(pt.text("Strip Silence"), "Remover silêncio", "the dialog's action button");
         assert_eq!(pt.text("Strip"), "Canal", "the Channel Strip plug-in's short name keeps its own key");
+        let cs = Language::Czech;
+        assert_eq!(cs.text("Strip Silence"), "Odstranit ticho", "the dialog's action button");
+        assert_eq!(cs.text("Strip"), "Kan. pás", "the Channel Strip plug-in's short name keeps its own key");
     }
 
     /// Scans this crate for every string passed to `text` / `localized_format!`. Returns how many it
@@ -684,13 +745,104 @@ mod tests {
     /// catalog lacks is reported here, not a failure.
     #[test]
     fn source_strings_without_a_translation_are_reported() {
-        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate), ("fi", super::fi::translate)] {
+        for (locale, lookup) in [
+            ("pt-BR", super::pt_br::translate as Lookup),
+            ("zh-Hans", super::zh_hans::translate),
+            ("cs", super::cs::translate),
+            ("fi", super::fi::translate),
+        ] {
             let (found, missing) = scan_source_strings(lookup);
             assert!(missing.len() < found, "{locale}: the scan found {found} strings and the catalog lacks {}", missing.len());
             if !missing.is_empty() {
                 eprintln!("{locale}: {} of {found} strings have no entry and show in English:\n{}", missing.len(), missing.join("\n"));
             }
         }
+    }
+
+    /// The Czech catalog was written against the pt-BR source keys and engine error templates. Rows
+    /// pt-BR has and Czech lacks (or the other way round) are reported, not a failure (AGENTS.md
+    /// rule 16); the Czech templates themselves must keep their placeholders.
+    #[test]
+    fn czech_catalog_keys_and_error_templates_follow_pt_br() {
+        let keys = |text| catalog_entries(text).into_iter().map(|(key, _)| key).collect::<std::collections::BTreeSet<_>>();
+        let (cs_keys, pt_keys) = (keys(include_str!("../locales/cs/mod.rs")), keys(include_str!("../locales/pt-BR/mod.rs")));
+        let only_pt: Vec<_> = pt_keys.difference(&cs_keys).collect();
+        let only_cs: Vec<_> = cs_keys.difference(&pt_keys).collect();
+        if !only_pt.is_empty() || !only_cs.is_empty() {
+            eprintln!("cs: {} pt-BR keys have no Czech row: {only_pt:?}; {} Czech keys are not in pt-BR: {only_cs:?}", only_pt.len(), only_cs.len());
+        }
+        let sources =
+            |templates: &[(&'static str, &'static str)]| templates.iter().map(|(source, _)| *source).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(sources(super::cs::ERROR_TEMPLATES).len(), super::cs::ERROR_TEMPLATES.len(), "duplicate cs error template");
+        let (cs_templates, pt_templates) = (sources(super::cs::ERROR_TEMPLATES), sources(super::pt_br::ERROR_TEMPLATES));
+        let missing: Vec<_> = pt_templates.difference(&cs_templates).collect();
+        if !missing.is_empty() {
+            eprintln!("cs: {} pt-BR error templates have no Czech row: {missing:?}", missing.len());
+        }
+        for (source, translation) in super::cs::ERROR_TEMPLATES {
+            assert_eq!(placeholders(source), placeholders(translation), "cs: {source}");
+        }
+        for language in Language::ALL {
+            assert!(super::has_entry(Language::Czech, language.native_name()), "cs is missing the language name {language:?}");
+        }
+        assert_eq!(Language::Czech.text("Czech"), "Čeština");
+    }
+
+    #[test]
+    fn czech_engine_errors_and_numbers_use_czech_text_and_a_decimal_comma() {
+        let _scope = enter(Language::Czech);
+        assert_ne!(error_text("select a clip"), "select a clip");
+        assert_ne!(error_text("no track"), "no track");
+        let wrapped = error_text("bad parameters for `track.new`: `name` required");
+        assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
+        assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
+        let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
+        assert!(ratio.contains("12,500"), "{ratio}");
+        assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        assert_eq!(format_positional("{:.1} dB", &[Arg::new(&-6.04_f64)]), "-6,0 dB");
+        assert_eq!(Language::Czech.localize_decimal("-1234.50"), "-1234,50");
+    }
+
+    #[test]
+    fn czech_error_counts_do_not_inherit_an_english_plural_suffix() {
+        let _scope = enter(Language::Czech);
+        for (n, plural) in [(1, ""), (3, "s")] {
+            assert_eq!(
+                error_text(&format!("`Kick` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too")),
+                format!("`Kick` používají klipy na časové ose (počet: {n}); pro jejich odebrání zadejte `with_clips: true`")
+            );
+        }
+        // A user-provided name that happens to be "s" must remain unchanged.
+        assert_eq!(error_text("no bus `s`"), "žádná sběrnice `s`");
+        // A decimal-looking name is not a number: it keeps its decimal point.
+        assert_eq!(error_text("no bus `1.2`"), "žádná sběrnice `1.2`");
+    }
+
+    #[test]
+    fn a_decimal_looking_track_name_is_kept_as_typed_in_the_missing_track_error() {
+        for language in [Language::Czech, Language::Spanish, Language::PortugueseBrazil] {
+            let _scope = enter(language);
+            let text = error_text("`a.ptx` has no track named `1.2`");
+            assert_ne!(text, "`a.ptx` has no track named `1.2`", "{language:?} translates the message");
+            assert!(text.contains("`1.2`") && !text.contains("1,2"), "{language:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn only_plural_captures_can_be_empty_before_a_matching_literal() {
+        for field in ["plural", "plural:s"] {
+            let (_, captures) = super::match_template(&format!("clip{{{field}}} on the timeline"), "clip on the timeline").expect("empty plural");
+            assert_eq!(captures, vec![("plural".to_owned(), String::new())]);
+            assert!(super::match_template(&format!("clip{{{field}}} on the timeline"), "clip elsewhere").is_none());
+        }
+        for field in ["name", "name:s", "n", "plurality"] {
+            assert!(super::match_template(&format!("`{{{field}}}` is used"), "`` is used").is_none());
+            assert!(super::match_template(&format!("value: {{{field}}}"), "value: ").is_none());
+        }
+        assert!(super::match_template("clip{plural}", "clip").is_none());
+        // `{plural}` followed by a literal in the middle of the template (the `rest.find` branch)
+        let (_, captures) = super::match_template("clip{plural} on {track}", "clip on Kick").expect("middle literal");
+        assert_eq!(captures, vec![("plural".to_owned(), String::new()), ("track".to_owned(), "Kick".to_owned())]);
     }
 
     #[test]

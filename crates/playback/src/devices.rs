@@ -32,6 +32,9 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// Device buffer in frames.
     pub buffer_size: Option<u32>,
+    /// Further output devices, each with the hardware outputs it plays ([`crate::extra`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_outputs: Vec<crate::extra::ExtraOutput>,
 }
 
 /// One device as the settings window lists it.
@@ -43,6 +46,9 @@ pub struct DeviceInfo {
     pub is_default: bool,
     /// Most channels any usable configuration offers.
     pub max_channels: u16,
+    /// The channel counts it offers.
+    #[serde(skip)]
+    pub channel_counts: Vec<u16>,
     /// Standard rates the device accepts (in a format the streams convert).
     pub sample_rates: Vec<u32>,
     /// The rates (lowest, highest) it accepts, standard or not.
@@ -57,6 +63,12 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    /// How many outputs open for a main mix of `width` channels where only that many are asked for
+    /// (all systems but Core Audio): the most up to `width`, else what the device has.
+    pub fn opened_outputs(&self, width: u16) -> u16 {
+        self.channel_counts.iter().copied().filter(|n| (2..=width.max(2)).contains(n)).max().unwrap_or(self.max_channels)
+    }
+
     /// Standard buffer sizes the device runs with at `rate`: those inside its range (all of them
     /// when the range is unknown) that are not too short for a sound server.
     pub fn buffer_sizes(&self, rate: u32) -> Vec<u32> {
@@ -137,6 +149,42 @@ struct Ident {
 /// The audio system's id for `d` (empty when the system gives none).
 pub(crate) fn device_id(d: &cpal::Device) -> String {
     d.id().map(|id| id.id().to_owned()).unwrap_or_default()
+}
+
+/// Whether the id of `d` stands for one interface: not that of a Core Audio aggregate device, which can take its input
+/// from one and its output from another, nor an ALSA device that doesn't name its card (set up by hand, it can do so too).
+pub(crate) fn one_device(d: &cpal::Device) -> bool {
+    use cpal::traits::DeviceTrait;
+    let kind = d.description().map(|about| about.interface_type()).ok();
+    d.id().is_ok_and(|id| names_one_interface(id.host().name(), id.id(), kind))
+}
+
+fn names_one_interface(host: &str, id: &str, kind: Option<cpal::InterfaceType>) -> bool {
+    kind != Some(cpal::InterfaceType::Aggregate) && (host != "ALSA" || id.contains("CARD="))
+}
+
+/// Whether an output and an input, each a name and an id, are known to run on one clock: one
+/// device both ways, or the two sides of one ALSA card or of one Windows interface (its sides have
+/// ids of their own, and are named "Speakers (Interface)" and "Microphone (Interface)"; Windows
+/// numbers a second interface of that name). `false` also where that can't be told: ALSA's own
+/// "default" and the sound servers can be another card each way.
+pub(crate) fn one_clock(output: (&str, &str), input: (&str, &str)) -> bool {
+    /// What a side belongs to.
+    fn interface<'a>((name, id): (&'a str, &'a str)) -> Option<&'a str> {
+        // Only Windows' own endpoint ids have this.
+        if id.contains("{0.0.") {
+            return name.split_once(" (")?.1.strip_suffix(')').filter(|interface| !interface.is_empty());
+        }
+        id.split_once("CARD=").map(|(_, card)| card.split(',').next().unwrap_or(card))
+    }
+    match (interface(output), interface(input)) {
+        (Some(output), Some(input)) => output == input,
+        (None, None) => {
+            let name = output.1.rsplit(':').next().unwrap_or_default();
+            output.1 == input.1 && !matches!(name, "" | "default" | "sysdefault" | "pipewire" | "pulse")
+        }
+        _ => false,
+    }
 }
 
 /// The name and id of `d`, or `None` when it has no readable name.
@@ -226,7 +274,8 @@ fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> 
     } else {
         d.supported_input_configs().ok()?.filter(|c| format_rank(c.sample_format()).is_some()).collect()
     };
-    let max_channels = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().unwrap_or(0);
+    let channel_counts: Vec<u16> = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).collect();
+    let max_channels = channel_counts.iter().copied().max().unwrap_or(0);
     let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();
     let rate_ranges = ranges.iter().map(|c| (c.min_sample_rate(), c.max_sample_rate())).collect();
     let (mut buffer_min, mut buffer_max) = (None::<u32>, None::<u32>);
@@ -238,7 +287,7 @@ fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> 
     }
     let Ident { name, id } = ident.clone();
     let server = d.id().is_ok_and(|id| behind_server(id.host().name(), id.id()));
-    Some(DeviceInfo { is_default, name, id, max_channels, sample_rates, rate_ranges, buffer_min, buffer_max, server })
+    Some(DeviceInfo { is_default, name, id, max_channels, channel_counts, sample_rates, rate_ranges, buffer_min, buffer_max, server })
 }
 
 /// The output (or input) devices of `host` as the settings window lists them.
@@ -296,26 +345,30 @@ pub fn audio_systems() -> Vec<AudioSystem> {
 /// `HostUnavailable`, `DeviceBusy` and `BackendError` stay log-only until their retry/rebuild
 /// policies exist.
 pub(crate) fn stream_lost(e: &cpal::Error) -> bool {
+    kind_lost(e.kind(), cfg!(any(target_os = "ios", target_os = "android")))
+}
+
+fn kind_lost(kind: cpal::ErrorKind, mobile: bool) -> bool {
     // ErrorKind is non-exhaustive; an equality test avoids a wildcard match arm.
-    let kind = e.kind();
-    kind == cpal::ErrorKind::DeviceNotAvailable || kind == cpal::ErrorKind::StreamInvalidated
+    kind == cpal::ErrorKind::DeviceNotAvailable || (!mobile && kind == cpal::ErrorKind::StreamInvalidated)
 }
 
 /// The device's configuration at `sample_rate` in the best sample format these streams convert.
 /// cpal 0.18 ranks `I24` (and `F64`) above `I16` when it picks a default configuration, so a
 /// default alone can name a format the callbacks do not decode; this looks for the same rate in a
 /// format [`FORMATS`] holds. The exact channel count is preferred; when the device offers none in
-/// a usable format at that rate (for example only an 8-channel F32 stream), the closest available
-/// channel count is used instead. Both callbacks fold or copy channels, so a wider or narrower
-/// device stream is better than falling back to the silent clock. Callers pass a requested count
-/// of at least 2 for output; input may ask for mono.
+/// a usable format at that rate (for example only an 8-channel F32 stream), the fallback takes the
+/// best usable format first, then the closest channel count (more channels break the tie). Both
+/// callbacks fold or copy channels, so a wider or narrower device stream is better than falling
+/// back to the silent clock. Callers pass a requested count of at least 2 for output; input may
+/// ask for mono.
 pub(crate) fn supported_format_config(
     configs: &[cpal::SupportedStreamConfigRange],
     sample_rate: u32,
     channels: u16,
 ) -> Option<cpal::SupportedStreamConfig> {
     let usable = || configs.iter().filter(|c| c.contains_rate(sample_rate)).filter_map(|c| format_rank(c.sample_format()).map(|rank| (rank, c)));
-    // Exact count first, then the nearest count (more channels breaks the tie).
+    // Exact count first; otherwise the best format, then the nearest count (more channels break the tie).
     let exact = usable().filter(|(_, c)| c.channels() == channels).min_by_key(|(rank, _)| *rank);
     let best = exact.or_else(|| {
         usable().min_by_key(|(rank, c)| {
@@ -340,20 +393,139 @@ pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
         })
 }
 
-/// The output (or input) device of `host` that the saved `name` means ([`find_saved`]), else its default device.
-pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
-    let Some(want) = name else { return default_device(host, output) };
+/// The output (or input) device of `host` that the saved `name` means ([`find_saved`]), when it is there.
+pub(crate) fn chosen_device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
+    let want = name?;
     let own = own_default(host, output);
     if own.as_ref().and_then(device_name).as_deref() == Some(want) {
         return own;
     }
     let devices = if output { host.output_devices().ok() } else { host.input_devices().ok() };
-    let found = devices.and_then(|list| find_saved(want, list, ident));
-    if found.is_some() {
-        return found;
+    devices.and_then(|list| find_saved(want, list, ident))
+}
+
+/// At most this many fallback devices are tried, so a machine where nothing opens still starts
+/// promptly (each failed ALSA open can take a moment).
+const MAX_FALLBACKS: usize = 8;
+
+/// Where an ALSA device stands as a fallback for a system default that would not open (lower is
+/// tried first), from its PCM name and its description; `None` for one that is never tried.
+///
+/// The sound servers come first: they share the card with other programs and are what `default`
+/// normally routes to, so PipeWire still plays when `default` goes to a PulseAudio server that
+/// is not running. PipeWire is tried before PulseAudio whatever order ALSA lists them in: where
+/// both exist, `pulse` usually goes through PipeWire anyway, and in #540 it was PulseAudio that
+/// refused. Then each card's own default (`sysdefault:`), which goes through the card's
+/// ALSA configuration (usually software mixing on its main output), cards whose name says HDMI or
+/// DisplayPort last, since a monitor often has no speakers. Nothing else is tried: `null`
+/// discards everything, `default` already failed, raw `hw:`/`plughw:` devices take the card from
+/// every other program, a card's many per-device outputs would crowd out the other cards, and
+/// cpal notes that a plugin device that fails to open can leak descriptors and leave every later
+/// ALSA open failing. `jack` is left out too: opening it can start a JACK server.
+pub(crate) fn fallback_rank(pcm: &str, description: &str) -> Option<u8> {
+    let display = is_display(description);
+    match pcm.split_once(':') {
+        None if pcm == "pipewire" => Some(0),
+        None if pcm == "pulse" => Some(1),
+        Some(("sysdefault", card)) if !card.is_empty() => Some(if display { 3 } else { 2 }),
+        _ => None,
     }
-    log::warn!("audio device `{want}` is not available; using the default");
-    default_device(host, output)
+}
+
+/// True for a card whose name says it drives a monitor (HDMI, DisplayPort): often no speakers,
+/// and never a microphone.
+pub(crate) fn is_display(description: &str) -> bool {
+    let description = description.to_ascii_lowercase();
+    ["hdmi", "displayport"].iter().any(|word| description.contains(word))
+}
+
+/// The devices worth trying, in [`fallback_rank`] order, from `(item, PCM name, description)`;
+/// skips `tried` (the device that already failed) and keeps at most [`MAX_FALLBACKS`]. The order
+/// among equal ranks is the host's.
+pub(crate) fn order_fallbacks<T>(devices: impl IntoIterator<Item = (T, String, String)>, tried: Option<&str>) -> Vec<T> {
+    let mut ranked: Vec<(u8, T)> = devices
+        .into_iter()
+        .filter(|(_, pcm, _)| Some(pcm.as_str()) != tried)
+        .filter_map(|(item, pcm, description)| fallback_rank(&pcm, &description).map(|rank| (rank, item)))
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().take(MAX_FALLBACKS).map(|(_, item)| item).collect()
+}
+
+/// Other devices to try when `default` (the system default output, or input when `output` is
+/// false) will not open. Only ALSA has them: there `default` is a route through a sound server or
+/// plugin that can fail on its own while the card and the other routes still work (#540). Other
+/// systems' defaults are the devices themselves, so elsewhere this is empty. Never used for a
+/// device the user chose: that one either works or the app says it does not, rather than sound
+/// playing or recording somewhere else.
+pub(crate) fn fallback_devices(host: &cpal::Host, default: Option<&cpal::Device>, output: bool) -> Vec<cpal::Device> {
+    if host.id().name() != "ALSA" {
+        return Vec::new();
+    }
+    // On ALSA a device's id is its PCM name (`default`, `pipewire`, `sysdefault:CARD=…`).
+    let pcm = |d: &cpal::Device| d.id().ok().map(|id| id.id().to_owned());
+    let description = |d: &cpal::Device| d.description().ok().map(|desc| desc.name().to_owned()).unwrap_or_default();
+    let tried = default.and_then(pcm);
+    let Ok(devices) = (if output { host.output_devices() } else { host.input_devices() }) else { return Vec::new() };
+    order_fallbacks(
+        devices.filter_map(|d| {
+            let name = pcm(&d)?;
+            let desc = description(&d);
+            // A monitor's card has no microphone: opening it as an input only wastes a try.
+            (output || !is_display(&desc)).then_some((d, name, desc))
+        }),
+        tried.as_deref(),
+    )
+}
+
+/// The candidates in the order to try them, whether no device was chosen (the system default is
+/// wanted, with fallbacks), and how many candidates at the front are not fallbacks: 1 for the
+/// chosen device or the default, 0 when the host has no default (every candidate is then a
+/// fallback, whatever its place in the list). A `chosen` device is the only candidate (the default
+/// and the fallbacks are never looked up). Otherwise the default comes first, then the fallbacks,
+/// which are listed only once the caller gets past the default, so a working default costs no
+/// extra enumeration.
+pub(crate) fn lazy_candidates<D: Clone>(
+    chosen: Option<D>,
+    default: impl FnOnce() -> Option<D>,
+    fallbacks: impl FnOnce(Option<&D>) -> Vec<D>,
+) -> (impl Iterator<Item = D>, bool, usize) {
+    let is_default = chosen.is_none();
+    let first = if is_default { default() } else { chosen };
+    let expected = usize::from(first.is_some());
+    let tried = first.clone();
+    let rest = std::iter::once_with(move || if is_default { fallbacks(tried.as_ref()) } else { Vec::new() }).flatten();
+    (first.into_iter().chain(rest), is_default, expected)
+}
+
+/// The device name `cfg` chooses for output, or for input when `output` is false.
+pub(crate) fn choice(cfg: &AudioConfig, output: bool) -> Option<&str> {
+    if output { cfg.output.as_deref() } else { cfg.input.as_deref() }
+}
+
+/// The output (or input) devices to try for `cfg`, in order, whether the system default is what
+/// is wanted (no device of `cfg` is there) and how many candidates at the front are not fallbacks
+/// ([`lazy_candidates`]): the device `cfg` names when the host has it, else the default then, on
+/// ALSA, the fallbacks [`fallback_devices`] picks.
+pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item = cpal::Device>, bool, usize) {
+    let host = host(cfg);
+    let name = choice(cfg, output);
+    let chosen = chosen_device(&host, name, output);
+    let default = if chosen.is_none() {
+        if let Some(want) = name {
+            log::warn!("audio device `{want}` is not available; using the default");
+        }
+        default_device(&host, output)
+    } else {
+        None
+    };
+    lazy_candidates(chosen, move || default, move |tried| fallback_devices(&host, tried, output))
+}
+
+/// The output device of `host` that the saved `name` means, and no other in its place.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    find_saved(name, host.output_devices().ok()?, ident)
 }
 
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
@@ -494,6 +666,7 @@ mod tests {
             input: None,
             sample_rate: Some(48_000),
             buffer_size: Some(256),
+            extra_outputs: vec![crate::extra::ExtraOutput { device: "Line 3-4".into(), first: 2, channels: 2 }],
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
@@ -542,11 +715,24 @@ mod tests {
 
     /// Only device-not-available and invalidated-stream errors stop playback; other cpal errors are treated as
     /// recoverable.
+    /// cpal's iOS backend raises `StreamInvalidated` for audio-session route changes the app
+    /// causes itself (category change, override, route configuration) while the stream keeps
+    /// running; on mobile only a missing device stops the stream.
+    #[test]
+    fn mobile_keeps_streams_through_invalidation_notices() {
+        assert!(kind_lost(cpal::ErrorKind::DeviceNotAvailable, true));
+        assert!(!kind_lost(cpal::ErrorKind::StreamInvalidated, true));
+        assert!(kind_lost(cpal::ErrorKind::StreamInvalidated, false));
+    }
+
     #[test]
     fn only_a_dead_stream_is_reported() {
         let error = |kind| cpal::Error::with_message(kind, "test");
+        let mobile = cfg!(any(target_os = "ios", target_os = "android"));
         assert!(stream_lost(&error(cpal::ErrorKind::DeviceNotAvailable)));
-        assert!(stream_lost(&error(cpal::ErrorKind::StreamInvalidated)), "the stream must be rebuilt");
+        // The desktop rule (rebuild required) does not hold on mobile, where the
+        // same kind also reports app-caused route changes the stream survives.
+        assert_eq!(stream_lost(&error(cpal::ErrorKind::StreamInvalidated)), !mobile, "the stream must be rebuilt on desktop");
         for kind in [
             cpal::ErrorKind::DeviceChanged,
             cpal::ErrorKind::DeviceBusy,
@@ -572,6 +758,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: Some(64),
@@ -604,6 +791,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![],
             rate_ranges: vec![],
             buffer_min: Some(1),
@@ -633,6 +821,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![],
             rate_ranges,
             buffer_min: None,
@@ -670,8 +859,108 @@ mod tests {
         assert_eq!(host(&cfg).id(), cpal::default_host().id());
         // No device with this name exists: the default (or none, on a machine without audio).
         let h = cpal::default_host();
-        let fallback = device(&h, Some("No Such Device 1234"), true).as_ref().and_then(device_name);
+        assert!(chosen_device(&h, Some("No Such Device 1234"), true).is_none());
+        let fallback = default_device(&h, true).as_ref().and_then(device_name);
         assert_eq!(fallback, h.default_output_device().as_ref().and_then(device_name));
+    }
+
+    /// #540: when ALSA's `default` will not open (it routes to a PulseAudio server that is not
+    /// running), the sound servers are tried first, then each card's own default, a card named
+    /// HDMI last; `default` itself, `null`, `jack`, plugin and per-device hardware outputs never.
+    #[test]
+    fn a_failed_default_falls_back_to_a_sound_server_then_a_card() {
+        // As cpal 0.18 lists ALSA outputs: the PCM hints, then `hw:` and `plughw:` per card device
+        // by card index (the same devices the hints already name by card id).
+        let listed = [
+            ("null", "Discard all samples (playback) or generate zero samples (capture)"),
+            ("pipewire", "PipeWire Sound Server"),
+            ("default", "Default ALSA Output (currently PipeWire Media Server)"),
+            ("jack", "JACK Audio Connection Kit"),
+            ("lavrate", "Rate Converter Plugin Using Libav/FFmpeg Library"),
+            ("sysdefault:CARD=NVidia", "HDA NVidia, HDMI 0"),
+            ("hdmi:CARD=NVidia,DEV=0", "HDA NVidia, HDMI 0"),
+            ("sysdefault:CARD=PCH", "HDA Intel PCH, ALC3246 Analog"),
+            ("front:CARD=PCH,DEV=0", "HDA Intel PCH, ALC3246 Analog"),
+            ("dmix:CARD=PCH,DEV=0", "HDA Intel PCH, ALC3246 Analog"),
+            ("pulse", "PulseAudio Sound Server"),
+            ("hw:CARD=PCH,DEV=0", "HDA Intel PCH, ALC3246 Analog"),
+            ("plughw:CARD=PCH,DEV=0", "HDA Intel PCH, ALC3246 Analog"),
+            ("hw:CARD=0,DEV=0", "HDA Intel PCH, ALC3246 Analog"),
+            ("plughw:CARD=0,DEV=0", "HDA Intel PCH, ALC3246 Analog"),
+        ];
+        let list = || listed.iter().map(|(pcm, desc)| (*pcm, (*pcm).to_owned(), (*desc).to_owned()));
+        assert_eq!(order_fallbacks(list(), Some("default")), ["pipewire", "pulse", "sysdefault:CARD=PCH", "sysdefault:CARD=NVidia"]);
+        // The output that already failed is not tried again.
+        assert!(!order_fallbacks(list(), Some("pipewire")).contains(&"pipewire"));
+        // PipeWire comes before PulseAudio even when ALSA lists `pulse` first.
+        let reversed = || listed.iter().rev().map(|(pcm, desc)| (*pcm, (*pcm).to_owned(), (*desc).to_owned()));
+        assert_eq!(order_fallbacks(reversed(), Some("default")), ["pipewire", "pulse", "sysdefault:CARD=PCH", "sysdefault:CARD=NVidia"]);
+    }
+
+    #[test]
+    fn fallbacks_are_capped_and_never_include_unsafe_names() {
+        let many = (0..20).map(|i| (i, format!("sysdefault:CARD={i}"), String::new()));
+        assert_eq!(order_fallbacks(many, None).len(), MAX_FALLBACKS);
+        for name in ["null", "default", "jack", "pipewire:x", "sysdefault", "sysdefault:", "hw:CARD=0,DEV=0", "plughw:CARD=0,DEV=0", "oss", ""] {
+            assert_eq!(fallback_rank(name, ""), None, "{name:?} must not be tried");
+        }
+        assert!(fallback_rank("sysdefault:CARD=A", "Card, DisplayPort 1") > fallback_rank("sysdefault:CARD=B", "Card, Analog"));
+    }
+
+    /// A device the user chose is the only candidate: the default and the fallbacks are never
+    /// looked up, so a chosen device that fails leaves the player silent rather than playing (or
+    /// recording) somewhere else.
+    #[test]
+    fn a_chosen_device_gets_no_fallback() {
+        let (looked_default, looked_fallbacks) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        let (list, is_default, expected) = lazy_candidates(
+            Some("USB interface"),
+            || {
+                looked_default.set(true);
+                Some("default")
+            },
+            |_| {
+                looked_fallbacks.set(true);
+                vec!["pipewire"]
+            },
+        );
+        assert!(!is_default);
+        assert_eq!(expected, 1);
+        assert_eq!(list.collect::<Vec<_>>(), ["USB interface"]);
+        assert!(!looked_default.get() && !looked_fallbacks.get());
+    }
+
+    /// Without a chosen device: the default first, then the fallbacks, which are only listed when
+    /// the caller gets past the default, and are told which device already failed.
+    #[test]
+    fn the_default_comes_first_and_the_fallbacks_are_listed_lazily() {
+        let looked = std::cell::Cell::new(false);
+        let (mut list, is_default, expected) = lazy_candidates(
+            None,
+            || Some("default"),
+            |tried: Option<&&str>| {
+                looked.set(true);
+                assert_eq!(tried, Some(&"default"));
+                vec!["pipewire", "sysdefault:CARD=PCH"]
+            },
+        );
+        assert!(is_default);
+        assert_eq!(expected, 1);
+        assert_eq!(list.next(), Some("default"));
+        assert!(!looked.get(), "the fallbacks are listed only after the default");
+        assert_eq!(list.collect::<Vec<_>>(), ["pipewire", "sysdefault:CARD=PCH"]);
+        // No default at all: only the fallbacks, none of them the expected device.
+        let (list, is_default, expected) = lazy_candidates(
+            None,
+            || None,
+            |tried: Option<&&str>| {
+                assert_eq!(tried, None);
+                vec!["pipewire"]
+            },
+        );
+        assert!(is_default);
+        assert_eq!(expected, 0);
+        assert_eq!(list.collect::<Vec<_>>(), ["pipewire"]);
     }
 
     /// The names a list of `(name, id)` devices goes by, beside a default of its own.
@@ -726,6 +1015,34 @@ mod tests {
         }
     }
 
+    /// Low Latency Monitoring leaves an input to the interface only when that interface plays as well.
+    #[test]
+    fn only_a_device_known_to_be_the_same_shares_a_clock() {
+        let ids = |output, input| one_clock(("", output), ("", input));
+        assert!(ids("hw:CARD=USB,DEV=0", "hw:CARD=USB,DEV=0"));
+        assert!(ids("sysdefault:CARD=USB", "plughw:CARD=USB,DEV=0"));
+        assert!(ids("AppleUSBAudioEngine:1", "AppleUSBAudioEngine:1"));
+        assert!(!ids("hw:CARD=USB,DEV=0", "hw:CARD=USB2,DEV=0"));
+        assert!(!ids("AppleUSBAudioEngine:1", "BuiltInMicrophoneDevice"));
+        for unsaid in ["", "default", "pipewire", "pulse"] {
+            assert!(!ids(unsaid, unsaid), "{unsaid}");
+        }
+        let windows = |output, input| one_clock((output, "{0.0.0.00000000}.{a}"), (input, "{0.0.1.00000000}.{b}"));
+        assert!(windows("Speakers (Interface (4 in))", "Line In (Interface (4 in))"));
+        assert!(!windows("Speakers (Interface)", "Microphone (2- Interface)"));
+        assert!(!windows("Speakers (Interface)", "Microphone (Webcam)"));
+        assert!(!windows("Speakers", "Speakers"), "no interface is named");
+    }
+
+    #[test]
+    fn an_id_can_stand_for_several_interfaces() {
+        let one = |host, id, kind| names_one_interface(host, id, Some(kind));
+        assert!(one("CoreAudio", "AppleUSBAudioEngine:1", cpal::InterfaceType::Usb));
+        assert!(!one("CoreAudio", "Desk", cpal::InterfaceType::Aggregate));
+        assert!(one("ALSA", "hw:CARD=USB,DEV=0", cpal::InterfaceType::Unknown));
+        assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
+    }
+
     /// Two devices of one name: the window says which one is open, not which one was chosen.
     #[test]
     fn the_open_device_is_told_from_another_of_its_name() {
@@ -741,6 +1058,7 @@ mod tests {
             id: id.into(),
             is_default: false,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: None,
