@@ -1996,7 +1996,7 @@ mod bounce_publication_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ltc.wav");
         let bytes = b"completed export";
-        let (tmp, f) = new_beside(&path).unwrap();
+        let (tmp, f) = new_beside_read_write(&path).unwrap();
         let mut staged = tempfile::NamedTempFile::from_parts(f, tempfile::TempPath::try_from_path(tmp).unwrap());
         std::io::Write::write_all(staged.as_file_mut(), bytes).unwrap();
         staged.as_file().sync_all().unwrap();
@@ -3894,9 +3894,9 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 ///
 /// Where the volume has no exclusive publication (some FAT-family volumes on Unix), the staged
 /// bytes are copied into a destination opened exclusively instead. That fallback exposes the final
-/// name while it copies; if the copy fails the command reports the error and the incomplete file is
-/// left there because another writer may have taken the name meanwhile. Choose another destination
-/// or deliberately replace it once no copy is running.
+/// name while it copies; if the copy fails the command reports the error and leaves the partial file
+/// there. Another writer may have taken that name in the meantime, so retry with a fresh path rather
+/// than removing or replacing the file unless you have verified it is still the incomplete export.
 pub(crate) fn write_file_new(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write_file(path, bytes);
@@ -3921,7 +3921,7 @@ pub(crate) fn write_file_new(path: &str, bytes: &[u8]) -> Result<()> {
 #[cfg(any(unix, windows))]
 fn write_new_resolved(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
-    let (tmp, f) = new_beside(file)?;
+    let (tmp, f) = new_beside_read_write(file)?;
     let tmp = match tempfile::TempPath::try_from_path(&tmp) {
         Ok(tmp) => tmp,
         Err(err) => {
@@ -4092,12 +4092,23 @@ fn replace_resolved(
 /// Makes the file that is written beside `file` to take its place, under the first of [`temp_names`]
 /// nothing holds yet: an entry already there, even a link, is never opened or removed.
 fn new_beside(file: &Path) -> Result<(PathBuf, std::fs::File)> {
+    new_beside_with(file, false)
+}
+
+/// [`new_beside`] for a new export that the Unix no-replace fallback may copy from this same handle.
+#[cfg(any(unix, windows))]
+fn new_beside_read_write(file: &Path) -> Result<(PathBuf, std::fs::File)> {
+    new_beside_with(file, true)
+}
+
+fn new_beside_with(file: &Path, readable: bool) -> Result<(PathBuf, std::fs::File)> {
     for tmp in temp_names(file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
         let mut options = std::fs::OpenOptions::new();
-        // Readable as well as writable: the Unix no-replace fallback copies a newly staged export
-        // from this same handle.
-        options.read(true).write(true).create_new(true);
+        if readable {
+            options.read(true);
+        }
+        options.write(true).create_new(true);
         // The file being replaced may be private: the new one starts private and only takes the
         // old file's permissions before anything is written to it.
         #[cfg(unix)]
