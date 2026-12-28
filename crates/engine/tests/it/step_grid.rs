@@ -1940,3 +1940,93 @@ fn a_row_set_in_a_swung_clip_goes_back_without_swing() {
         assert!(starts(&mut e, clip, 36).iter().any(|t| *t > 8 * S), "{change}: a repeat was hidden");
     }
 }
+
+fn add_note(e: &mut Engine, clip: u64, start: i64, length: i64) {
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": start, "length_ticks": length})).unwrap();
+}
+
+fn places(e: &mut Engine, clip: u64) -> Vec<(i64, i64)> {
+    notes(e, clip).iter().map(|n| (n["start"].as_i64().unwrap(), n["length"].as_i64().unwrap())).collect()
+}
+
+/// The notes after the row changed in a clip with a swing and the swing was taken off are those of a clip without one.
+#[test]
+fn a_row_change_keeps_what_the_swing_moved() {
+    for (amount, before, (start, length), change) in [
+        // Beside a step of a wide row.
+        (50, Some(json!({"length": 4, "step_size": "1/4"})), (S, S), json!({"length": 2})),
+        // Shorter than its step, ending on the grid and not.
+        (50, None, (S, S / 2), json!({"length": 3})),
+        (75, None, (S, 60), json!({"length": 3})),
+    ] {
+        let play = |amount: i64| {
+            let (mut e, clip) = fixture();
+            before.iter().for_each(|b| drop(row(&mut e, clip, b.clone())));
+            add_note(&mut e, clip, start, length);
+            swing(&mut e, clip, amount);
+            row(&mut e, clip, change.clone());
+            let swung = places(&mut e, clip);
+            swing(&mut e, clip, 0);
+            (swung, places(&mut e, clip))
+        };
+        let (_, straight) = play(0);
+        let (swung, back) = play(amount);
+        assert_ne!(swung, straight, "{change} at {amount} %");
+        assert_eq!(back, straight, "{change} at {amount} %");
+    }
+}
+
+#[test]
+fn a_row_change_in_a_clip_moved_off_the_grid_keeps_what_the_swing_moved() {
+    let (mut e, clip) = fixture();
+    row(&mut e, clip, json!({"length": 4}));
+    set(&mut e, clip, 36, 1, true);
+    let straight = places(&mut e, clip);
+    swing(&mut e, clip, 50);
+    // 10 ticks later.
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().start = 250;
+    row(&mut e, clip, json!({"length": 8}));
+    swing(&mut e, clip, 0);
+    assert_eq!(places(&mut e, clip), straight);
+}
+
+#[test]
+fn a_row_leaves_notes_placed_by_hand_as_late_as_the_swing() {
+    // 75 % is a 1/64.
+    let (mut e, clip) = fixture();
+    swing(&mut e, clip, 75);
+    add_note(&mut e, clip, 0, 60);
+    add_note(&mut e, clip, 60, 60);
+    add_note(&mut e, clip, S + 60, 60);
+    row(&mut e, clip, json!({"length": 4}));
+    let late = |e: &mut Engine| starts(e, clip, 36).into_iter().filter(|t| [60, S + 60].contains(t)).collect::<Vec<_>>();
+    assert_eq!(late(&mut e), [60, S + 60]);
+    swing(&mut e, clip, 0);
+    assert_eq!(late(&mut e), [60, S + 60]);
+}
+
+#[test]
+fn the_same_row_again_adds_no_undo_step() {
+    let (mut e, clip) = three_step_row();
+    set(&mut e, clip, 36, 1, true);
+    swing(&mut e, clip, 50);
+    let swung = starts(&mut e, clip, 36);
+    row(&mut e, clip, json!({"length": 3}));
+    assert_eq!(starts(&mut e, clip, 36), swung);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(starts(&mut e, clip, 36), swung, "the undo takes the swing back, not the row that changed nothing");
+}
+
+#[test]
+fn notes_a_trimmed_end_hides_go_back_after_the_swing_was_set_to_zero_twice() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 1, true);
+    set(&mut e, clip, 36, 13, true);
+    swing(&mut e, clip, 100);
+    trim(&mut e, clip, "end", CLIP_LEN / 2);
+    swing(&mut e, clip, 0);
+    swing(&mut e, clip, 0);
+    trim(&mut e, clip, "end", CLIP_LEN);
+    swing(&mut e, clip, 0);
+    assert_eq!(starts(&mut e, clip, 36), [S, 13 * S]);
+}

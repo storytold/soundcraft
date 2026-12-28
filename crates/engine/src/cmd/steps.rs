@@ -120,23 +120,30 @@ impl Layout {
         }
     }
 
-    /// The clip step `n` starts on, straight or as late as the swing, if it starts on one.
-    fn on_step(&self, n: &Note) -> Option<i64> {
-        self.step_at(n.start).filter(|step| n.start == self.start_at(*step, 0) || n.start == self.origin + step * self.len + self.swing)
+    /// The clip step that starts at `tick` without swing, if one does.
+    fn on_step(&self, tick: i64) -> Option<i64> {
+        self.step_at(tick).filter(|step| tick == self.start_at(*step, 0))
+    }
+
+    /// Ticks from the start of the bar step 0 is in to `tick`.
+    fn from_bar(&self, tick: i64) -> i64 {
+        tick.saturating_sub(self.origin).saturating_add(self.bar_step * self.len)
     }
 
     /// Whether the swing makes `step` start late.
     fn swings(&self, step: i64, swing: i64) -> bool {
-        let line = self.origin + step * self.len;
-        swing > 0 && off_beat((self.bar_step + step) * self.len) && (line + swing < self.span || line >= self.span)
+        off_beat((self.bar_step + step) * self.len) && self.fits_late(self.origin + step * self.len, swing)
     }
 
-    /// What the clip remembers of `n`, the note of a swung `step`. One that ends on the grid keeps its end without swing.
+    /// Whether a note of `line` that starts `swing` ticks late stays on its side of the clip's end.
+    fn fits_late(&self, line: i64, swing: i64) -> bool {
+        swing > 0 && (line.saturating_add(swing) < self.span || line >= self.span)
+    }
+
+    /// What the clip remembers of `n`, which [`Layout::note_at`] placed on a swung `step`: it ends with the step.
     fn swung(&self, step: i64, n: &Note) -> SwungNote {
         let line = self.origin + step * self.len;
         let orig_start = self.start_at(step, 0);
-        let end = n.start.saturating_add(n.length);
-        let keeps_end = end.saturating_sub(self.origin).rem_euclid(SHORTEST_SWUNG) == 0;
         SwungNote {
             id: 0,
             channel: n.channel,
@@ -144,10 +151,10 @@ impl Layout {
             cur_start: n.start,
             cur_len: n.length,
             line,
-            clamped_start: step == 0 && line < 0,
+            clamped_start: line < 0,
             orig_start,
-            orig_len: if keeps_end { end - orig_start } else { n.length },
-            keeps_end,
+            orig_len: n.start.saturating_add(n.length) - orig_start,
+            keeps_end: true,
         }
     }
 
@@ -252,6 +259,65 @@ fn change_row(notes: &mut Vec<Tracked>, l: &Layout, pitch: u8, among: std::ops::
     counts.added = new.len();
     notes.append(&mut new);
     counts
+}
+
+/// A note of a row as it is without swing.
+struct Straight {
+    note: Note,
+    /// How far it starts from the sixteenth it belongs to, for one the swing moves when that is an off-beat.
+    beside: Option<i64>,
+    /// Whether the clip remembers that it keeps its end; `None` for a note the swing has not moved.
+    keeps_end: Option<bool>,
+}
+
+impl Straight {
+    fn of(l: &Layout, n: &Note, entry: Option<&SwungNote>) -> Straight {
+        match entry {
+            Some(w) => Straight {
+                note: Note { start: w.orig_start, length: w.orig_len, ..*n },
+                beside: Some((l.from_bar(w.line) + SIXTEENTH / 2).rem_euclid(SIXTEENTH) - SIXTEENTH / 2),
+                keeps_end: Some(w.keeps_end),
+            },
+            None => Straight { note: *n, beside: l.on_step(n.start).map(|_| 0), keeps_end: None },
+        }
+    }
+
+    /// The note that plays on `step` of `new` as this one does on step `from` of `old`, and what the clip remembers of it
+    /// when the swing moves it.
+    fn moved(&self, old: &Layout, from: i64, new: &Layout, step: i64) -> (Note, Option<SwungNote>) {
+        let n = self.note;
+        let (old_line, step_line) = (old.origin + from * old.len, new.origin + step * new.len);
+        // A note beside its step keeps its distance, as far as it stays that step's.
+        let distance = if old.on_step(n.start).is_some() { 0 } else { (n.start - old_line).clamp(-((new.len - 1) / 2), new.len / 2) };
+        let line = step_line + distance;
+        let orig_start = line.max(0);
+        // A note one step long stays one step long.
+        let whole = n.start.saturating_add(n.length) == old_line + old.len;
+        let orig_len = if whole { step_line + new.len - orig_start } else { n.length };
+        let straight = Note { start: orig_start, length: orig_len, ..n };
+        if !new.fits_late(line, new.swing) || !self.beside.is_some_and(|by| off_beat(new.from_bar(line) - by)) {
+            return (straight, None);
+        }
+        let start = line.saturating_add(new.swing).max(0);
+        let end = orig_start.saturating_add(orig_len);
+        // As in `step_swing`: one that ends on the grid keeps its end.
+        let on_grid = || end.saturating_sub(new.origin).rem_euclid(SHORTEST_SWUNG) == 0 && end > start;
+        let keeps_end = whole || self.keeps_end.unwrap_or_else(on_grid);
+        let note = Note { start, length: if keeps_end && end > start { end - start } else { orig_len }, ..n };
+        let entry = SwungNote {
+            id: 0,
+            channel: n.channel,
+            pitch: n.pitch,
+            cur_start: note.start,
+            cur_len: note.length,
+            line,
+            clamped_start: line < 0,
+            orig_start,
+            orig_len,
+            keeps_end,
+        };
+        (note, Some(entry))
+    }
 }
 
 /// Run `f` on a copy of the clip's notes and keep it only if it changed something, so a call that changes nothing
@@ -723,7 +789,14 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
             return Err(bad(CMD, TOO_MANY_SWUNG));
         }
     } else if percent == 0 {
-        set_swing_state(e.session_mut(), id, &SwingState::default());
+        // Nothing sounding is late any more. What the clip's end hides stays remembered.
+        let still = SwingState {
+            notes: new_entries.into_iter().flatten().collect(),
+            ctrls: old_state.ctrls.iter().filter(|c| hidden.contains(&c.note)).cloned().collect(),
+        };
+        if still != old_state {
+            set_swing_state(e.session_mut(), id, &still);
+        }
     }
     let key = step_swing_key(id);
     let kept = (percent > 0).then_some(percent as f64);
@@ -795,15 +868,24 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
         new.reach_hidden(seq.iter(), pitch);
     }
     new.row = Some(length);
+    let before = swing_state(e.session(), id).unwrap_or_default();
+    let key = |n: &Note| (n.channel, n.start, n.length);
+    let entry_key = |w: &SwungNote| (w.channel, w.cur_start, w.cur_len);
+    let remembered: HashMap<_, &SwungNote> = before.notes.iter().filter(|w| w.pitch == pitch).map(|w| (entry_key(w), w)).collect();
     // In a row every note that sounds belongs to a step. In an ordinary row only one that starts on a step is taken up.
-    let step_of = |n: &Note| if existing { old.step_at(n.start) } else { old.on_step(n) };
-    let mut held: BTreeMap<i64, Vec<Note>> = BTreeMap::new();
+    let step_of = |n: &Note| {
+        old.step_at(n.start)?;
+        let start = remembered.get(&key(n)).map_or(n.start, |w| w.orig_start);
+        if existing { old.step_at(start) } else { old.on_step(start) }
+    };
+    let mut held: BTreeMap<i64, Vec<Straight>> = BTreeMap::new();
+    let mut in_row = HashSet::new();
     for n in seq.iter().filter(|n| n.pitch == pitch) {
         if let Some(step) = step_of(n) {
-            held.entry(step).or_default().push(*n);
+            held.entry(step).or_default().push(Straight::of(&old, n, remembered.get(&key(n)).copied()));
+            in_row.insert(key(n));
         }
     }
-    let in_row: HashSet<(u8, i64, i64)> = held.values().flatten().map(|n| (n.channel, n.start, n.length)).collect();
     // For each step number of a row, the first clip step that holds a note, one the clip shows before a hidden one.
     let mut firsts: HashMap<i64, i64> = HashMap::new();
     // A first step that the clip start cuts holds its note at the start, wherever its step is: a full one comes first.
@@ -841,24 +923,12 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         for step in 0..new.steps {
             let Some((from, pattern)) = pattern(step) else { continue };
-            let (old_line, line) = (old.origin + from * old.len, new.origin + step * new.len);
             for n in pattern {
-                let start = if old.on_step(n).is_some() {
-                    new.start_at(step, new.swing)
-                } else {
-                    // A note beside its step keeps its distance, as far as it stays that step's.
-                    (line + (n.start - old_line).clamp(-((new.len - 1) / 2), new.len / 2)).max(0)
-                };
-                // A note one step long stays one step long.
-                let whole = n.start.saturating_add(n.length) == old_line + old.len;
-                let length = if whole { line + new.len - start } else { n.length };
-                if stay.contains(&(n.channel, start)) {
+                let (note, entry) = n.moved(&old, from, &new, step);
+                if stay.contains(&(note.channel, note.start)) {
                     continue;
                 }
-                let note = Note { start, length, ..*n };
-                if old.on_step(n).is_some() && new.swings(step, new.swing) {
-                    swung.push(new.swung(step, &note));
-                }
+                swung.extend(entry);
                 // A note that is as it was keeps its place in the MIDI Editor's selection.
                 match were.get_mut(&place(&note)).and_then(Vec::pop) {
                     Some(was) => rest.push(was),
@@ -875,23 +945,21 @@ fn step_row(e: &mut Engine, p: &Value) -> Result<Value> {
     })?;
     // The clip forgets where the notes of the row were and remembers the new ones. One that stayed keeps its entry, which its
     // aftertouch belongs to.
-    let mut state = swing_state(e.session(), id).unwrap_or_default();
-    let mut next_id = state.notes.iter().map(|n| n.id).max().unwrap_or(0).saturating_add(1);
-    let (mut were, mut kept): (Vec<_>, Vec<_>) =
-        state.notes.into_iter().partition(|n| n.pitch == pitch && in_row.contains(&(n.channel, n.cur_start, n.cur_len)));
+    let mut next_id = before.notes.iter().map(|n| n.id).max().unwrap_or(0).saturating_add(1);
+    let (mut were, mut kept): (Vec<_>, Vec<_>) = before.notes.iter().cloned().partition(|w| w.pitch == pitch && in_row.contains(&entry_key(w)));
     for n in swung {
-        let same = |w: &SwungNote| (w.channel, w.cur_start, w.cur_len, w.line) == (n.channel, n.cur_start, n.cur_len, n.line);
-        if let Some(i) = were.iter().position(same) {
+        if let Some(i) = were.iter().position(|w| *w == SwungNote { id: w.id, ..n.clone() }) {
             kept.push(were.swap_remove(i));
         } else {
             kept.push(SwungNote { id: next_id, ..n });
             next_id = next_id.saturating_add(1);
         }
     }
+    kept.sort_by_key(|n| n.id);
     let ids: HashSet<u64> = kept.iter().map(|n| n.id).collect();
-    state.ctrls.retain(|c| ids.contains(&c.note));
-    state.notes = kept;
-    if !set_swing_state(e.session_mut(), id, &state) {
+    let ctrls = before.ctrls.iter().filter(|c| ids.contains(&c.note)).cloned().collect();
+    let state = SwingState { notes: kept, ctrls };
+    if state != before && !set_swing_state(e.session_mut(), id, &state) {
         return Err(bad(CMD, TOO_MANY_SWUNG));
     }
     if setting != Some((length, width)) {
