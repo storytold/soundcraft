@@ -417,6 +417,28 @@ impl SoundApp {
         }
     }
 
+    /// Goes to `at`. When that is the marker a command went to, it stays in view: a stop just before
+    /// may have scrolled back to where playback was.
+    fn locate_showing(&mut self, at: Samples, marker_shown: Option<Samples>) {
+        self.locate(at);
+        if marker_shown == Some(at) && !self.is_playing() {
+            self.scroll_into_view(at, 0.25);
+        }
+    }
+
+    /// Scrolls the timeline to show `at`, unless it is in view already. `lead` is how much of the
+    /// view stays before it: 0.0 puts it at the left edge.
+    pub(super) fn scroll_into_view(&mut self, at: Samples, lead: f64) {
+        let at = at.max(0);
+        let z = &self.engine.session().edit.zoom;
+        let width = f64::from(self.edit_layout.timeline[2] - self.edit_layout.timeline[0]).max(0.0);
+        let shown = width * z.samples_per_px.max(0.01);
+        if at < z.scroll || at >= z.scroll.saturating_add(shown as Samples) {
+            let to = at.saturating_sub((shown * lead) as Samples).max(0);
+            let _ = self.engine.execute("view.scroll", &json!({ "to": to }));
+        }
+    }
+
     /// Start a record pass, into `asked` when the Record was asked with another selection than
     /// the edit selection now (a Return to Zero after it moved that), else the edit selection.
     pub(crate) fn start_recording(&mut self, asked: Option<Range>) {
@@ -2048,6 +2070,8 @@ impl SoundApp {
         self.note_pass_leaving();
         // The pass's lanes end where the playhead leaves, as at a locate.
         self.leave_pass(self.engine.transport.position);
+        // In the departed ride's own undo step, as at a locate.
+        self.engine.end_merge();
         // A punch still in its tail takes in what was played up to its punch-out
         // until the tail ends: after the jump the input would hear `at` instead
         // and put it into the end of the punch. Finish it first, as a new pass
@@ -2280,6 +2304,7 @@ impl SoundApp {
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
         // cancels those asked for before it, as it would have had they gone out first.
         let mut auditions = Vec::new();
+        let marker_shown = self.marker_shown.take();
         while let Some(r) = reqs.next() {
             let cuts = self.audition_cuts();
             let moved_stopped = r.moves_playhead() && !self.is_playing();
@@ -2383,7 +2408,7 @@ impl SoundApp {
                 // Recording goes on: the selection the command moved applies after Stop.
                 TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
-                    self.locate(at);
+                    self.locate_showing(at, marker_shown);
                 }
                 // Rewind or Fast Forward that ends a pass stops a step away from the press.
                 TransportRequest::Step(at) => self.locate_then_stop(at, false, cue_after),

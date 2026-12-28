@@ -973,6 +973,9 @@ pub struct SoundApp {
     /// next draws, so a window not on screen catches up when it is shown. A window has a request only for a track
     /// it has a row or strip for, and a replaced session drops both.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
+    /// The marker a command just went to and brought into view, until its jump is made: a Stop before it may scroll
+    /// the view back first.
+    pub(crate) marker_shown: Option<soundcraft_time::Samples>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
     /// The strips the Mix window is narrowed to.
     pub(crate) mix_find: mix_window::MixFind,
