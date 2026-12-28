@@ -6,7 +6,7 @@ use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
 use serde_json::json;
 use soundcraft_engine::TransportRequest;
 use soundcraft_model::ClipContent;
-use soundcraft_ui_egui::{Services, SoundApp, shortcuts};
+use soundcraft_ui_egui::{Services, SoundApp, dialogs::Dialog, menus, shortcuts};
 
 const MAC_CMD: Modifiers = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
 const PC_CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
@@ -31,6 +31,49 @@ fn rig(os: OperatingSystem) -> (egui::Context, SoundApp) {
 
 fn start(app: &SoundApp) -> i64 {
     app.engine.session().edit.selection.start
+}
+
+#[test]
+fn go_to_end_uses_option_return_on_mac_and_ctrl_enter_elsewhere() {
+    for (os, cmd) in OSES {
+        let (ctx, mut app) = rig(os);
+        let end = app.engine.session().content_end();
+        let (go, other) = if os == OperatingSystem::Mac { (Modifiers::ALT, Modifiers::CTRL) } else { (cmd, Modifiers::ALT) };
+        app.run("transport.locate", json!({"at": 1})).unwrap();
+        for mods in [other, Modifiers { shift: true, ..go }] {
+            press(&ctx, &mut app, Key::Enter, mods);
+            assert_eq!(start(&app), 1, "{os:?}");
+        }
+        press(&ctx, &mut app, Key::Enter, go);
+        assert_eq!(start(&app), end, "{os:?}");
+        app.run("transport.locate", json!({"at": 1})).unwrap();
+        press(&ctx, &mut app, Key::End, Modifiers::NONE);
+        assert_eq!(start(&app), end, "{os:?}");
+        press(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert!(matches!(app.dialogs.open, Some(Dialog::MemoryLocation(_))), "{os:?}");
+    }
+}
+
+#[test]
+fn control_n_toggles_insertion_only_on_mac_and_leaves_new_session_available() {
+    let shortcut = menus::shortcut_for("options.insertion_follows_playback").unwrap();
+    for (os, cmd) in OSES {
+        let (ctx, mut app) = rig(os);
+        let mac = os == OperatingSystem::Mac;
+        assert_eq!(shortcuts::shortcut_label(&shortcut, mac), if mac { "Ctrl+N" } else { "" });
+        app.run("options.keyboard_focus", json!({"focus": "none"})).unwrap();
+        let follows = app.engine.session().edit.insertion_follows_playback;
+        press(&ctx, &mut app, Key::N, Modifiers::NONE);
+        assert_eq!(app.engine.session().edit.insertion_follows_playback, follows, "{os:?}");
+        if mac {
+            press(&ctx, &mut app, Key::N, Modifiers::CTRL);
+            assert_eq!(app.engine.session().edit.insertion_follows_playback, !follows);
+        }
+        let before_new = app.engine.session().edit.insertion_follows_playback;
+        press(&ctx, &mut app, Key::N, cmd);
+        assert!(matches!(app.dialogs.open, Some(Dialog::NewSession { .. })), "{os:?}");
+        assert_eq!(app.engine.session().edit.insertion_follows_playback, before_new, "{os:?}");
+    }
 }
 
 #[test]
@@ -86,7 +129,11 @@ fn commands_focus_nudges_matches_the_selections_plays_and_redoes() {
         press(&ctx, &mut app, Key::CloseBracket, Modifiers::NONE);
         assert_eq!(
             app.engine.transport_requests,
-            [TransportRequest::PlaySelection, TransportRequest::Locate(48_000), TransportRequest::Play],
+            [
+                TransportRequest::PlaySelection,
+                TransportRequest::Locate(48_000),
+                TransportRequest::PlayRange(soundcraft_time::Range::new(48_000, 96_000))
+            ],
             "{os:?}"
         );
     }
@@ -351,6 +398,21 @@ fn a_host_cmd_shift_period_turns_all_notes_off_and_does_not_nudge() {
         app.engine.transport_requests.clear();
         host_pass(&ctx, &mut app, host_chord(os, cmd, Key::Period, Key::Period));
         assert_eq!(app.engine.transport_requests, [TransportRequest::AllNotesOff], "{os:?}");
+        assert_eq!(start(&app), 48_000, "{os:?}: the chord nudged the selection");
+    }
+}
+
+/// Cmd+. (Ctrl+. off macOS) cancels the record take, also under Commands Keyboard
+/// Focus, where a bare `.` nudges.
+#[test]
+fn cmd_period_cancels_the_take_and_does_not_nudge() {
+    for (os, cmd) in OSES {
+        let (ctx, mut app) = rig(os);
+        app.run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
+        app.engine.transport_requests.clear();
+        press(&ctx, &mut app, Key::Period, cmd);
+        assert_eq!(app.engine.transport_requests, [TransportRequest::CancelTake], "{os:?}");
         assert_eq!(start(&app), 48_000, "{os:?}: the chord nudged the selection");
     }
 }

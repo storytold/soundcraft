@@ -2,17 +2,17 @@
 //! device, what Windows says about its formats, and the exclusive output stream.
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{self, Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use soundcraft_dsp::Plugin;
 use soundcraft_model::Session;
 use soundcraft_wasapi_host::{StreamError, WaveFormat, Width};
 
-use crate::callback::{AudioState, Fault, Side};
+use crate::callback::{AudioState, Fault};
 use crate::devices::{self, WasapiMode};
 use crate::record::InputInfo;
-use crate::{AudioConfig, Cmd, OutputStream, Player, Shared};
+use crate::{AudioConfig, Cmd, Held, OpenOutput, ReturnedOnDrop, Shared, Tried, load};
 
 /// The WASAPI endpoint ID of a cpal device (`IMMDevice::GetId`).
 pub(crate) fn endpoint_id(device: &cpal::Device) -> Result<String, String> {
@@ -33,31 +33,28 @@ pub(crate) fn read_formats(device: &cpal::Device, input: &mut InputInfo) {
     }
 }
 
-/// The player on the output endpoint `cfg` chooses, opened in WASAPI exclusive mode as wide as the
-/// main output plays (the fewest channels the driver takes that hold it; `cfg`'s rate, else the
-/// session's, first) at `cfg`'s buffer size (the period; see `soundcraft_wasapi_host::period`). The player reports the buffer the stream really
-/// runs at, so a buffer the driver raised gets the Playback Engine's note. When the device
-/// refuses, or the chosen device is missing, the player runs the silent clock and `open_error`
-/// says why; it never falls back to shared mode or to the default device.
-pub(crate) fn open_player(
-    host: &cpal::Host,
-    shared: Arc<Shared>,
-    session: &Arc<Session>,
-    cfg: &AudioConfig,
-    new_side: impl Fn(Receiver<Vec<Box<dyn Plugin>>>) -> Mutex<Side>,
-) -> Player {
+/// Open the output endpoint `cfg` chooses in WASAPI exclusive mode as wide as the main output
+/// plays (the fewest channels the driver takes that hold it; `cfg`'s rate, else the session's,
+/// first) at `cfg`'s buffer size (the period; see `soundcraft_wasapi_host::period`). The player
+/// reports the buffer the stream really runs at, so a buffer the driver raised gets the Playback
+/// Engine's note. When the device refuses, or the chosen device is missing, returns
+/// `Tried::ExclusiveFailed` so the player runs the silent clock and `open_error` says why; it never
+/// falls back to shared mode or to the default device.
+pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let rate = cfg.sample_rate.unwrap_or_else(|| session.sample_rate.hz());
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
+    let (back, returned) = mpsc::channel();
     let fault = Arc::new(Fault::default());
+    let load = Arc::new(load::LoadMeter::new(Some("WASAPI")));
     // Only the chosen device: a missing one is not replaced by the default (see `devices::choose`).
-    let opened = match devices::chosen_device(host, cfg.output.as_deref(), true, true) {
-        Ok(Some(device)) => open_stream(&device, (rate, cfg.buffer_size), (rx, gtx), &shared, session, &fault),
+    let opened = match devices::exclusive_device(host, cfg.output.as_deref(), true) {
+        Ok(Some(device)) => open_stream(&device, (rate, cfg.buffer_size), (rx, gtx, back), &shared, session, &fault),
         Ok(None) => Err("no output device".to_string()),
         Err(e) => Err(e),
     };
     match opened {
-        Ok((stream, name)) => {
+        Ok((stream, name, id)) => {
             let (f, frames, pace) = (stream.format(), stream.buffer_frames(), stream.pace_note());
             let chosen = cfg.buffer_size.map_or("default".to_string(), |n| n.to_string());
             log::info!(
@@ -66,27 +63,32 @@ pub(crate) fn open_player(
                 f.channels,
                 f.sample.describe()
             );
-            Player {
+            let stream = Arc::new(stream);
+            let counter = Arc::clone(&stream);
+            let skipped_passes = Some(Arc::new(move |take: bool| if take { counter.take_buffer_errors() } else { counter.buffer_errors() })
+                as Arc<dyn Fn(bool) -> u64 + Send + Sync>);
+            let stream: Held = Box::new(stream);
+            let config = cpal::StreamConfig {
+                channels: f.channels,
+                sample_rate: f.rate,
+                buffer_size: cfg.buffer_size.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed),
+            };
+            Tried::Opened(Box::new(OpenOutput {
                 shared,
-                fault,
-                watch: Mutex::new(None),
+                stream,
+                returned,
                 tx,
-                side: new_side(grx),
-                _stream: Some(OutputStream::Exclusive { _stream: stream }),
-                device_name: name,
-                device_rate: f.rate,
-                device_channels: f.channels,
-                // The buffer asked for and the one the stream runs at: when the driver raised it
-                // (the minimum period, a refused period), the Playback Engine says so.
-                device_buffer: cfg.buffer_size,
+                grx,
+                fault,
+                load,
+                name,
+                id,
+                config,
                 // Exclusive mode has no upper limit to report: the minimum and default periods
                 // are logged at the open.
-                device_buffer_range: None,
-                device_buffer_running: Some(frames),
-                silent: false,
+                buffer_range: None,
+                running: Some(frames),
                 wasapi_mode: Some(WasapiMode::Exclusive),
-                open_error: None,
-                // The output did not keep up at the period it first opened at (#1963).
                 exclusive_pace: pace.map(|n| crate::PaceNote {
                     slow_frames: n.slow_frames,
                     event_interval_hns: n.event_interval_hns,
@@ -94,16 +96,12 @@ pub(crate) fn open_player(
                     running: n.running,
                     keeps_up: n.keeps_up,
                 }),
-            }
+                skipped_passes,
+            }))
         }
         Err(e) => {
             log::warn!("WASAPI exclusive output: {e}; using a silent clock");
-            let (tx, rx) = channel();
-            let (gtx, grx) = channel();
-            let mut p = Player::silent_clock_with(shared, tx, rx, Arc::clone(session), new_side(grx), gtx);
-            p.wasapi_mode = Some(WasapiMode::Exclusive);
-            p.open_error = Some(e);
-            p
+            Tried::ExclusiveFailed(e)
         }
     }
 }
@@ -113,20 +111,32 @@ pub(crate) fn open_player(
 fn open_stream(
     device: &cpal::Device,
     (rate, buffer): (u32, Option<u32>),
-    (rx, gtx): (Receiver<Cmd>, std::sync::mpsc::Sender<Vec<Box<dyn Plugin>>>),
+    (rx, gtx, back): (Receiver<Cmd>, std::sync::mpsc::Sender<Vec<Box<dyn Plugin>>>, std::sync::mpsc::Sender<AudioState>),
     shared: &Arc<Shared>,
     session: &Arc<Session>,
     fault: &Arc<Fault>,
-) -> Result<(soundcraft_wasapi_host::Stream, String), String> {
+) -> Result<(soundcraft_wasapi_host::Stream, String, String), String> {
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
-    let id = endpoint_id(device)?;
+    let id = devices::device_id(device);
+    let endpoint = endpoint_id(device)?;
     let (sh, sess, failed, gone) = (Arc::clone(shared), Arc::clone(session), Arc::clone(fault), Arc::clone(fault));
     // As wide as the mix plays (the main output's channels, at least stereo), as the shared-mode
     // output opens: the callback writes only those, so wider would only take more of the driver.
     let width = Width::Fewest(u16::try_from(soundcraft_mix::main_channels(session)).unwrap_or(2).max(2));
     let make = move |f: &WaveFormat| {
-        let state = AudioState::new(rx, Arc::clone(&sh), sess, f64::from(f.rate), gtx);
-        crate::callback::render_callback(state, failed, f64::from(f.rate))
+        let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&sh), sess, f64::from(f.rate), gtx), back);
+        let shared = Arc::clone(&sh);
+        let state = Mutex::new(state);
+        move |out: &mut [f32], channels: usize| {
+            crate::mark_audio_thread();
+            let started = std::time::Instant::now();
+            let channels = channels.max(1);
+            let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(st) = guard.state() {
+                crate::callback::guarded_block(&failed, &shared, out, |d| st.fill(d, channels));
+            }
+            failed.note_callback(started.elapsed(), out.len() / channels, f64::from(f.rate));
+        }
     };
     let on_error = move |e: StreamError| {
         // The stream thread has ended: only a reconnect brings the output back.
@@ -134,6 +144,6 @@ fn open_stream(
         log::warn!("audio stream error: {} (device gone: {})", e.message, e.gone);
     };
     let req = soundcraft_wasapi_host::Request::exclusive(Some(rate), buffer).with_width(width);
-    let stream = soundcraft_wasapi_host::open_render(&id, req, make, on_error).map_err(|e| e.to_string())?;
-    Ok((stream, name))
+    let stream = soundcraft_wasapi_host::open_render(&endpoint, req, make, on_error).map_err(|e| e.to_string())?;
+    Ok((stream, name, id))
 }
