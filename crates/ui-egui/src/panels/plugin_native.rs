@@ -154,7 +154,8 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
     ctx.show_viewport_immediate(id, builder, |ui, _| {
         ui.set_style(ui.ctx().global_style());
         let ctx = ui.ctx().clone();
-        if view.focus_into {
+        // A dialog in the main window keeps the keyboard until it is answered.
+        if view.focus_into && !held && !crate::mix_window::dialog_in_main(app) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // With the keyboard, as of the last pass: the macOS menu bar runs its items before the windows draw.

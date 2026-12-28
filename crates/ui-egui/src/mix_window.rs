@@ -78,6 +78,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         let keyboard = ui.ctx().viewport_id() == id && ui.input(|i| i.viewport().focused) == Some(true);
         let last_pass = keyboard.then(|| ui.data(|d| d.get_temp::<bool>(seen))).flatten();
         let dialog = last_pass.unwrap_or_else(|| dialog_in_main(app));
+        // Before the shortcuts take them.
+        let keys = keys_pressed(ui.ctx());
         // Embedded viewports share the root pass, which already dispatched clipboard chords and shortcuts.
         // Only a native viewport has its own event stream and needs its own conversion.
         if class != egui::ViewportClass::EmbeddedWindow {
@@ -102,7 +104,6 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // A dialog asked for here opens in the main window, and has the keyboard until it is answered.
         let dialog_now = dialog_in_main(app);
         if !dialog && dialog_now {
-            let keys = app.docking_context.as_ref().map_or_else(Vec::new, keys_pressed);
             bring_forward_after(app, crate::MainWindow::Edit, keys, true);
         }
         ui.data_mut(|d| d.insert_temp(seen, dialog_now));

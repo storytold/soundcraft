@@ -20,6 +20,8 @@ thread_local! {
     static MOVED: Cell<Option<Pos2>> = const { Cell::new(None) };
     /// Whether the main window was given the keyboard.
     static MAIN_FOCUSED: Cell<bool> = const { Cell::new(false) };
+    /// Whether a native window asked for the keyboard for itself.
+    static PLUGIN_FOCUSED: Cell<bool> = const { Cell::new(false) };
     /// Whether the main window shows an egui modal, and the level the last native window asked for.
     static MODAL: Cell<bool> = const { Cell::new(false) };
     static LEVEL: Cell<Option<egui::WindowLevel>> = const { Cell::new(None) };
@@ -66,6 +68,9 @@ impl Windows {
             let mut output = ctx.run_ui(raw, viewport.viewport_ui_cb);
             output.textures_delta.clear();
             see_main_focus(&output);
+            if output.viewport_output.get(&viewport.ids.this).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus)) {
+                PLUGIN_FOCUSED.set(true);
+            }
             for command in output.viewport_output.values().flat_map(|v| &v.commands) {
                 if let egui::ViewportCommand::OuterPosition(to) = command {
                     MOVED.set(Some(*to));
@@ -334,6 +339,20 @@ fn a_native_plugin_window_leaves_a_dialog_in_the_main_window_uncovered() {
     w.app.ui.show_preferences = false;
     w.frames(2);
     assert_eq!(LEVEL.get(), Some(egui::WindowLevel::AlwaysOnTop));
+}
+
+/// Showing a plugin window that is open already raises it, but not while a dialog in the main window has the keyboard.
+#[test]
+fn a_plugin_window_shown_again_leaves_the_keyboard_to_a_dialog() {
+    let mut w = Windows::new();
+    w.open(4);
+    PLUGIN_FOCUSED.set(false);
+    w.app.ui.show_preferences = true;
+    w.open(4);
+    assert!(!PLUGIN_FOCUSED.get());
+    w.app.ui.show_preferences = false;
+    w.open(4);
+    assert!(PLUGIN_FOCUSED.get());
 }
 
 /// The main window gets the keyboard for a dialog only while the dialog is up: Search closed with the key still down leaves it.
