@@ -505,14 +505,15 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
                 && !matches!(d, Dialog::MemoryLocation(_))
             {
                 // Browse on the template row: the app's file picker answers it.
-                if let Some(request) = form.pick_path()
-                    && let Some(pick) = &app.services.pick_open
-                    && let Some(path) = pick(key, &[SESSION_EXTENSION])
-                {
+                let tag = app.dialogs.file_tag("template");
+                if form.pick_path().is_some() {
+                    app.services.ask(&tag, crate::Pick::Open(key.to_owned()));
+                }
+                if let Some(path) = app.services.take(&tag) {
                     // A name that is not valid Unicode would reach the field as a lossy rendering, naming another
                     // file: keep the field as it was and say why in the status line.
                     match super::unicode(&path) {
-                        Ok(_) => form.answer_path(request.key, path),
+                        Ok(_) => form.answer_path(TEMPLATE, path),
                         Err(e) => {
                             let said = crate::localization::error_text(&e.to_string());
                             let template = form.fields().text(TEMPLATE).unwrap_or("").trim().to_owned();

@@ -223,9 +223,10 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
                 explicit.record = false;
             }
         }
-        if let Some(pick) = &app.services.pick_folder
-            && ui.button(text("Add Media Folder…")).clicked()
-            && let Some(folder) = pick(Path::new(""))
+        if app.services.pick_folder.is_some() && ui.button(text("Add Media Folder…")).clicked() {
+            app.services.ask("media", crate::Pick::Folder(Default::default()));
+        }
+        if let Some(folder) = app.services.take("media")
             && !media.folders.contains(&folder)
         {
             media.folders.push(folder);
