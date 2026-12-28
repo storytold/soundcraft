@@ -810,6 +810,68 @@ fn seek_chase_restores_the_program_bank_before_later_bank_selects() {
 }
 
 #[test]
+fn restoring_after_live_input_ends_on_the_clips_values_of_other_channels() {
+    use soundcraft_midi::{CtrlEvent, Sequence};
+    for leave_record in [false, true] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.instrument = Some(Insert::new("clap:test.channels"));
+        tr.mixer.record_arm = true;
+        // A clip sets the volume and the pitch bend on channel 2; the live device moves both.
+        let ctrls = vec![
+            CtrlEvent { tick: 0, channel: 1, kind: CtrlKind::Cc(7), value: 40 },
+            CtrlEvent { tick: 0, channel: 1, kind: CtrlKind::PitchBend, value: 1000 },
+            CtrlEvent { tick: 0, channel: 1, kind: CtrlKind::Cc(0), value: 5 },
+            CtrlEvent { tick: 0, channel: 1, kind: CtrlKind::Program, value: 24 },
+            // Channel 3 was reset by the clip after its bend: only the mod wheel after it counts.
+            CtrlEvent { tick: 0, channel: 2, kind: CtrlKind::PitchBend, value: 500 },
+            CtrlEvent { tick: 1, channel: 2, kind: CtrlKind::Cc(121), value: 0 },
+            CtrlEvent { tick: 2, channel: 2, kind: CtrlKind::Cc(1), value: 30 },
+        ];
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(clip, "other channel", 0, 48_000, Sequence { notes: vec![], ctrls }));
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance {
+            track: t,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.channels".into(),
+            ch: 2,
+            plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+        }]);
+        live_block(&mut eng, &s, 0, &[(0, 0xB0, 7, 60), (0, 0xE0, 0, 0x7F)]);
+        heard.lock().unwrap().clear();
+        if leave_record {
+            s.track_mut(t).unwrap().mixer.record_arm = false;
+            render_block(&mut eng, &s, 512);
+            heard.lock().unwrap().clear();
+            render_block(&mut eng, &s, 1024);
+        } else {
+            eng.midi_lost = midi_port_bit(0);
+            render_block(&mut eng, &s, 512);
+            eng.midi_lost = 0;
+        }
+        let events: Vec<[u8; 3]> = heard.lock().unwrap().iter().filter(|(offset, _)| *offset == 0).map(|(_, message)| *message).collect();
+        let at = |message: [u8; 3]| events.iter().rposition(|event| *event == message);
+        assert_eq!(events.iter().filter(|message| message[1] == 121).count(), 1, "only channel 1 is reset: {events:?}");
+        assert!(at([0xB0, 121, 0]).is_some(), "{events:?}");
+        let volume = events.iter().rposition(|message| message[0] & 0xF0 == 0xB0 && message[1] == 7).unwrap();
+        assert_eq!(events[volume], [0xB1, 7, 40], "the clip's volume must be the last one sent: {events:?}");
+        assert!(at([0xB0, 7, 100]).unwrap() < volume, "the owed default goes before the clip's values: {events:?}");
+        let bend = events.iter().rposition(|message| message[0] & 0xF0 == 0xE0).unwrap();
+        assert_eq!(events[bend], [0xE1, 104, 71], "the clip's bend must be the last one sent: {events:?}");
+        assert!(at([0xB2, 1, 30]).is_some(), "{events:?}");
+        assert!(
+            events.iter().all(|message| message[0] & 0x0F != 2 || message[0] == 0xB2 && message[1] == 1),
+            "a value the reset cleared came back: {events:?}"
+        );
+        assert!(events.iter().all(|message| !matches!(message[0], 0xC1) && !(message[0] == 0xB1 && message[1] == 0)), "a patch changed: {events:?}");
+    }
+}
+
+#[test]
 fn seek_chase_respects_same_tick_reset_order() {
     use soundcraft_midi::{CtrlEvent, Sequence};
     for bend_after_reset in [false, true] {

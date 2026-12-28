@@ -219,10 +219,12 @@ impl Instance {
     }
 
     /// The parameter each MIDI controller drives (`IMidiMapping`), indexed by channel then VST3's
-    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. Main thread only.
+    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. A channel for which the
+    /// plug-in maps nothing at all takes channel 1's row, so an instrument that answers for channel 1
+    /// only still gets the controllers of clips on other channels. Main thread only.
     pub fn midi_mapping(&self) -> Vec<Option<u32>> {
         let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else { return Vec::new() };
-        (0..16i16)
+        let mut map: Vec<Option<u32>> = (0..16i16)
             .flat_map(|channel| (0..=PITCH_BEND).map(move |n| (channel, n)))
             .map(|(channel, n)| {
                 let mut id: sv::ParamID = 0;
@@ -230,7 +232,15 @@ impl Instance {
                 // SAFETY: valid mapping interface on the main thread; `id` is a local.
                 ok(unsafe { m.getMidiControllerAssignment(0, channel, n, &mut id) }).then_some(id)
             })
-            .collect()
+            .collect();
+        let stride = PITCH_BEND + 1;
+        let first: Vec<Option<u32>> = map.iter().take(stride).copied().collect();
+        for row in map.chunks_mut(stride).skip(1) {
+            if row.iter().all(Option::is_none) {
+                row.copy_from_slice(&first);
+            }
+        }
+        map
     }
 
     pub fn value_text(&self, id: u32, normalized: f64) -> Option<String> {

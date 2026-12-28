@@ -328,8 +328,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         let channels = if std::mem::take(&mut strip.chase) { u16::MAX } else { u16::from(restore_live) };
         let mut chased = channels != 0;
         if chased {
-            let from_clips = chase_controllers(s, t, pos, inst, &mut strip.chase_events, channels);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, channels, &mut strip.live);
         }
         // Live sources that went away (a port that lost input, an input the track no longer
         // listens to) let go first, before anything of this block reaches the instrument. The
@@ -341,8 +340,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // start of the block keeps its new value.
         strip.live.begin_block();
         if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
-            let from_clips = chase_controllers(s, t, pos, inst, &mut strip.chase_events, 1);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            chase_controllers(s, t, pos, inst, &mut strip.chase_events, 1, &mut strip.live);
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }

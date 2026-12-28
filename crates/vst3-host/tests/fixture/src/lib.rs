@@ -11,6 +11,8 @@
 //!   its edit controller). No audio input, one stereo output, one event input; every output
 //!   sample is the velocity of the held note (sample-accurate), 0 when none. Poly pressure, and
 //!   MIDI CC 7 through `IMidiMapping` (hidden parameter 1), set it to their value too.
+//! - "Fixture Synth Channel 1" (`Instrument|Synth`): the same instrument, but `IMidiMapping`
+//!   answers for channel 1 only, as many plug-ins do.
 //! - "Fixture Wide 16x64", "Fixture Wide 32 buses", "Fixture Wide 65 buses", "Fixture Wide 65
 //!   channels" (`Fx`): effects advertising wide layouts (16 buses of 64 channels, 32 and 65 buses
 //!   of 2 channels, one bus of 65 channels per direction), through `getBusInfo` only. `process` writes 1.0 into every channel
@@ -38,6 +40,7 @@ const WIDE16_CID: TUID = uid(0x5C0A1D03, 0x11112222, 0x33334444, 0x55556666);
 const WIDE65B_CID: TUID = uid(0x5C0A1D04, 0x11112222, 0x33334444, 0x55556666);
 const WIDE65_CID: TUID = uid(0x5C0A1D05, 0x11112222, 0x33334444, 0x55556666);
 const WIDE32_CID: TUID = uid(0x5C0A1D06, 0x11112222, 0x33334444, 0x55556666);
+const SYNTH_CH1_CID: TUID = uid(0x5C0A1D07, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -433,6 +436,8 @@ struct Synth {
     level: AtomicU32,
     /// Packed channel/key of the one test voice, or MAX when no key is held.
     active_note: AtomicU32,
+    /// `IMidiMapping` answers for channel 1 only.
+    first_channel_only: bool,
     _live: Live,
 }
 
@@ -445,7 +450,8 @@ const VOLUME_PARAM: ParamID = 1;
 
 impl IMidiMappingTrait for Synth {
     unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
-        if bus == 0 && (0..16).contains(&channel) && ctrl == 7 {
+        let channels = if self.first_channel_only { 0..1 } else { 0..16 };
+        if bus == 0 && channels.contains(&channel) && ctrl == 7 {
             unsafe { *id = VOLUME_PARAM + channel as u32 };
             kResultOk
         } else {
@@ -755,7 +761,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 7] = [
+const CLASSES: [(TUID, &str, &str, &str); 8] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -763,6 +769,7 @@ const CLASSES: [(TUID, &str, &str, &str); 7] = [
     (WIDE32_CID, "Audio Module Class", "Fixture Wide 32 buses", "Fx"),
     (WIDE65B_CID, "Audio Module Class", "Fixture Wide 65 buses", "Fx"),
     (WIDE65_CID, "Audio Module Class", "Fixture Wide 65 channels", "Fx"),
+    (SYNTH_CH1_CID, "Audio Module Class", "Fixture Synth Channel 1", "Instrument|Synth"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -803,9 +810,14 @@ impl IPluginFactoryTrait for Factory {
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
-        } else if cid == SYNTH_CID {
-            ComWrapper::new(Synth { level: AtomicU32::new(0), active_note: AtomicU32::new(u32::MAX), _live: Live::new(&OBJECTS) })
-                .to_com_ptr::<FUnknown>()
+        } else if cid == SYNTH_CID || cid == SYNTH_CH1_CID {
+            ComWrapper::new(Synth {
+                level: AtomicU32::new(0),
+                active_note: AtomicU32::new(u32::MAX),
+                first_channel_only: cid == SYNTH_CH1_CID,
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))

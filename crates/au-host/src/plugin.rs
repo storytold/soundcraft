@@ -4,7 +4,7 @@ use crate::ffi::Instance;
 use soundcraft_dsp::{Plugin, PluginInfo, Transport};
 
 /// Most MIDI events queued between two blocks (extra events are dropped).
-const EVENT_CAP: usize = 4096;
+const EVENT_CAP: usize = 8192;
 /// Most channels a host strip may ask for.
 const MAX_CHANNELS: usize = 64;
 

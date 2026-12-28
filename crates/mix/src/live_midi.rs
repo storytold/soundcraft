@@ -42,7 +42,12 @@
 //! the clips nor a source that is still there gives it a value, the instrument is sent the value
 //! MIDI names as the default (volume 100, pan in the middle): a device that turned the volume
 //! down to nothing and was unplugged does not leave the track silent. Other controllers the
-//! reset leaves alone have no default to go back to, and stay.
+//! reset leaves alone have no default to go back to, and stay. The default goes out right after
+//! the reset and before the clips' values, and only when the clips give the first channel no
+//! value: a hosted instrument that shares its controllers across channels ends on what a clip on
+//! another channel set. That is why such a restore also sends the clips' latest pitch bend,
+//! channel pressure and ordinary controllers of the other channels again (not their program
+//! changes, bank selects or channel mode messages).
 //!
 //! [`MAX_LIVE_CTRLS`] such values are kept; past that the oldest is forgotten. The strip still
 //! knows which ports and channels it forgot a value of: when one of them goes away the
@@ -441,11 +446,12 @@ impl LiveNotes {
         }
     }
 
-    /// After the controllers of the instrument's first channel, where live input plays, were reset
-    /// and set from the clips (`from_clips`: the controllers the clips gave a value, bit `n` for
-    /// CC `n`): the volume and the pan that a
-    /// live source which is gone had set go back to MIDI's defaults, unless the clips or a live
-    /// source that is still there say otherwise. See "Controllers" in the module text.
+    /// After the controllers of the instrument's first channel, where live input plays, were reset,
+    /// and before the clips' values are sent (`from_clips`: the controllers the clips give a value
+    /// on that channel, bit `n` for CC `n`): the volume and the pan that a live source which is
+    /// gone had set go back to MIDI's defaults, unless the clips or a live source that is still
+    /// there say otherwise. The clips' values follow, so a receiver that shares them across
+    /// channels ends on the clips' value. See "Controllers" in the module text.
     pub(crate) fn restore_defaults(&mut self, from_clips: u128, inst: &mut dyn Plugin) {
         let owed = std::mem::take(&mut self.defaults_owed);
         let live = self.ctrls.iter().filter(|c| c.msg.status != 0).fold(0, |m, c| m | kept_by_reset(&c.msg));
