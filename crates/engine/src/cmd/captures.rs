@@ -646,12 +646,21 @@ fn add_pack(library: &Path, path: &Path) -> Result<Value> {
             // The size a pack states is not to be trusted: what comes out is counted.
             entry.take(limit + 1).read_to_end(&mut data).map_err(|e| refuse(&format!("{shown} can't be unpacked: {e}")))?;
             if data.len() as u64 > limit {
-                return Err(refuse(&format!("{shown} is too large for a capture")));
+                return Err(refuse(&if limit < most(name) {
+                    format!("the captures in it are more than {} GB in all; unpack it and add the ones you want", MAX_PACK_BYTES >> 30)
+                } else {
+                    format!("{shown} is too large for a capture")
+                }));
             }
             left -= data.len() as u64;
             // (where it ends up may be out of bounds when the pack's folder is not)
             file_access::check_write(pack.join(&inside)).map_err(EngineError::Io)?;
-            io::write_new_file(&making.join(&inside), &data)?;
+            let to = making.join(&inside);
+            // (names that differ only in case, or in how an accent is written, are one name on some drives)
+            if to.symlink_metadata().is_ok() {
+                return Err(refuse(&format!("holds another file whose name is the same as {shown} on this drive; unpack it and rename one of them")));
+            }
+            io::write_new_file(&to, &data)?;
             added.push(pack.join(inside).to_string_lossy().into_owned());
         }
         Ok(added)
@@ -905,6 +914,10 @@ mod tests {
         // Small in the pack, but larger than any capture once it is out.
         pack(&zip, zip::CompressionMethod::Deflated, &[("Good.nam", &amp), ("Huge.nam", &vec![b' '; super::MAX_FILE_BYTES + 1])]);
         assert!(add().unwrap_err().contains("too large"));
+        // Two that come out as one file: the message names it, not the folder that is being made.
+        pack(&zip, zip::CompressionMethod::Stored, &[("One.nam", &amp), ("a/../One.nam", &amp)]);
+        let refused = add().unwrap_err();
+        assert!(refused.contains("One.nam") && !refused.contains(".partial"), "{refused}");
         std::fs::write(&zip, b"PK\x03\x04 nothing more").unwrap();
         add().unwrap_err();
         assert_eq!(std::fs::read_dir(&library).unwrap().count(), 0);
