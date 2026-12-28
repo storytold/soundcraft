@@ -29,8 +29,33 @@ struct GroupFile {
     /// Source id (as written) → audio file path relative to the group file.
     audio: BTreeMap<u64, String>,
     /// The clips, by id (as written), whose clip gain is bypassed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "bounded_ids")]
     gain_bypassed: Vec<ClipId>,
+}
+
+/// Reads a list of clip ids, refusing it as soon as it holds more than [`MAX_CLIPS`], so a file can't make the reader
+/// build a list longer than that. A list of exactly [`MAX_CLIPS`] is read.
+fn bounded_ids<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<ClipId>, D::Error> {
+    struct Bounded;
+    impl<'de> serde::de::Visitor<'de> for Bounded {
+        type Value = Vec<ClipId>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "a list of at most {MAX_CLIPS} clip ids")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut ids = Vec::new();
+            while let Some(id) = seq.next_element::<ClipId>()? {
+                if ids.len() == MAX_CLIPS {
+                    return Err(serde::de::Error::custom("clip group file has too many clips"));
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        }
+    }
+    d.deserialize_seq(Bounded)
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.
@@ -154,7 +179,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
         return Err(EngineError::BadParams(id.into(), "not a SoundCraft clip group file".into()));
     }
     let clips = file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>();
-    if clips > MAX_CLIPS || file.audio.len() > MAX_CLIPS || file.gain_bypassed.len() > MAX_CLIPS {
+    if clips > MAX_CLIPS || file.audio.len() > MAX_CLIPS {
         return Err(EngineError::BadParams(id.into(), "clip group file has too many clips".into()));
     }
     // Only audio and MIDI clips are imported, so a lane that has none takes no track.
