@@ -4,10 +4,10 @@ use super::samples;
 use crate::{Result, aaf::bad};
 use craft_aaf::time::Tick;
 pub(super) use soundcraft_interchange::level::{COARSE_DB, MAX_DB, MIN_DB};
-use soundcraft_interchange::level::{decibels, draw};
+use soundcraft_interchange::level::{decibels, draw_bounded};
 use std::collections::HashMap;
 
-/// The most line points the import reads and makes for one track's edits.
+/// One allowance per preview or import, in point visits and subdivision attempts.
 const MAX_WORK: usize = 10_000_000;
 
 /// The gain line of a clip that an edit plays, wholly or in part.
@@ -41,8 +41,7 @@ pub(super) struct Level {
     pub limited: bool,
 }
 
-/// Works out the levels of one track's edits. Edits can share a nested clip's line, so each line is
-/// checked and sorted once.
+/// One request in file order. Skipping tracks at import can only leave more work available.
 #[derive(Default)]
 pub(super) struct Levels {
     /// By where the line's points are. `None` has an impossible gain.
@@ -50,7 +49,27 @@ pub(super) struct Levels {
     work: usize,
 }
 
+/// Copy and validate each point, and allow a sorting pass per binary level.
+fn preparation(n: usize) -> usize {
+    n.saturating_mul(2 + (usize::BITS - n.saturating_sub(1).leading_zeros()) as usize)
+}
+
+// Refuse the track instead of silently changing its mix. Static gains need no budget.
+fn charge(work: &mut usize, cost: usize) -> Result<()> {
+    *work = work.saturating_add(cost);
+    if *work > MAX_WORK {
+        return Err(bad("too much clip gain work in this request; select fewer tracks"));
+    }
+    Ok(())
+}
+
 impl Levels {
+    /// Only edits on this track share the sorted copies. Drop them but keep the
+    /// work spent, including work on tracks later refused for other reasons.
+    pub(super) fn begin_track(&mut self) {
+        self.lines = HashMap::new();
+    }
+
     /// The level of an edit with these gains. It is `exact` long, or `len` samples at `rate`.
     pub(super) fn level(&mut self, gain: f64, line: Option<&Line>, exact: Tick, len: i64, rate: u32) -> Result<Level> {
         if !possible(gain) {
@@ -67,11 +86,15 @@ impl Levels {
         let Some(line) = line.filter(|l| !l.points.is_empty()) else {
             return Ok(fixed(level, Kept::Whole));
         };
-        let points = self.lines.entry(line.points.as_ptr()).or_insert_with(|| {
-            let mut points: Vec<_> = line.points.iter().map(|(t, g)| (t.0, *g)).collect();
-            points.sort_by_key(|p| p.0);
-            points.iter().all(|p| possible(p.1)).then_some(points)
-        });
+        let points = match self.lines.entry(line.points.as_ptr()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                charge(&mut self.work, preparation(line.points.len()))?;
+                let mut points: Vec<_> = line.points.iter().map(|(t, g)| (t.0, *g)).collect();
+                points.sort_by_key(|p| p.0);
+                entry.insert(points.iter().all(|p| possible(p.1)).then_some(points))
+            }
+        };
         let Some(points) = points else {
             return Ok(fixed(level, Kept::Bypassed));
         };
@@ -79,16 +102,12 @@ impl Levels {
         let first = points.partition_point(|p| p.0 <= begins);
         let last = points.partition_point(|p| p.0 < ends).max(first);
         let inside = points.get(first..last).unwrap_or_default();
-        self.work = self.work.saturating_add(inside.len()).saturating_add(1);
-        if self.work > MAX_WORK {
-            return Err(bad("too many clip gain points on the track"));
-        }
         let starts = (0, between(points, first, begins, line.linear) * gain);
         let stops = (len, between(points, last, ends, line.linear) * gain);
         let inside = inside.iter().map(|(t, g)| (samples(Tick(t.saturating_sub(begins)), rate).clamp(0, len), *g * gain));
-        let mut pieces = 0;
-        let drawn = draw(std::iter::once(starts).chain(inside).chain([stops]), line.linear, &mut pieces);
-        self.work = self.work.saturating_add(pieces);
+        let mut drawing = 0;
+        let drawn = draw_bounded(std::iter::once(starts).chain(inside).chain([stops]), line.linear, &mut drawing, MAX_WORK.saturating_sub(self.work));
+        charge(&mut self.work, drawing)?;
         // Without a line only the static gain counts.
         let Some(drawn) = drawn else { return Ok(fixed(level, Kept::Bypassed)) };
         level.kept = if drawn.coarse { Kept::Coarse } else { Kept::Whole };
@@ -98,7 +117,7 @@ impl Levels {
         if let Some(flat) = flat {
             level.db = flat as f32;
         } else {
-            self.work = self.work.saturating_add(drawn.line.len());
+            charge(&mut self.work, drawn.line.len())?;
             level.line = drawn.line.into_iter().map(|(at, db)| (at, db as f32)).collect();
         }
         Ok(level)
@@ -243,18 +262,43 @@ mod tests {
     }
 
     #[test]
+    fn a_short_ramp_spends_even_the_subdivisions_that_round_to_the_same_sample() {
+        let points = [(Tick::ZERO, 0.0), (at(2), 1.0)];
+        let line = Line { begins: Tick::ZERO, linear: true, points: &points };
+        let mut levels = Levels { work: MAX_WORK - preparation(points.len()) - 10, ..Default::default() };
+        assert!(levels.level(1.0, Some(&line), at(2), 2, RATE).is_err());
+        assert!(levels.level(0.5, None, at(2), 2, RATE).is_ok());
+    }
+
+    #[test]
+    fn a_reused_line_is_prepared_once_but_even_the_last_edit_pays_for_its_output() {
+        let points = [(Tick::ZERO, 1.0), (at(4), 0.5)];
+        let line = Line { begins: Tick::ZERO, linear: false, points: &points };
+        let mut levels = Levels::default();
+        let first = levels.level(1.0, Some(&line), at(8), 8, RATE).unwrap();
+        assert!(!first.line.is_empty());
+        let cached = levels.work - preparation(points.len());
+        levels.work = MAX_WORK - cached;
+        assert_eq!(levels.level(1.0, Some(&line), at(8), 8, RATE).unwrap().line, first.line);
+        assert_eq!(levels.work, MAX_WORK);
+        levels.work = MAX_WORK - cached + 1;
+        assert!(levels.level(1.0, Some(&line), at(8), 8, RATE).is_err());
+    }
+
+    #[test]
     fn enormous_gains_cost_no_more_than_the_range_they_are_held_to() {
         let points: Vec<_> = (0..1_000).map(|i| (at(i * 48), if i % 2 == 0 { 1e100 } else { 1e300 })).collect();
         let line = Line { begins: Tick::ZERO, linear: true, points: &points };
         let mut levels = Levels::default();
         let l = levels.level(1.0, Some(&line), at(48_000), 48_000, RATE).unwrap();
         assert!(l.limited && l.line.is_empty() && l.db == MAX_DB as f32);
-        let quiet = levels.work;
+        let quiet = levels.work - preparation(points.len());
         assert!(quiet < 2_000, "{quiet}");
         // Swings inside the range count as they are drawn.
+        let before = levels.work;
         let points: Vec<_> = (0..1_000).map(|i| (at(i * 48), if i % 2 == 0 { 0.0 } else { 1.0 })).collect();
         levels.level(1.0, Some(&Line { begins: Tick::ZERO, linear: true, points: &points }), at(48_000), 48_000, RATE).unwrap();
-        assert!(levels.work > quiet + 3_000, "{}", levels.work);
+        assert!(levels.work - before - preparation(points.len()) > 3_000, "{}", levels.work);
     }
 
     #[test]

@@ -2016,6 +2016,38 @@ fn approximation_notices_appear_only_for_the_transitions_and_gain_lines_a_file_h
     assert_eq!(twice, ((false, false), (true, true)), "one line of two is not");
 }
 
+/// Each track uses just the start of a nested clip, but preparing its line
+/// still visits all its points. Together the tracks exceed one request's limit.
+#[test]
+fn embedded_gain_work_is_shared_across_tracks_in_preview_and_import() {
+    use craft_aaf::model::{CKind, CTrack, Document, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let mut nested = f.source("Inner", 48000, true);
+    (nested.embedded, nested.nested) = (None, Some(0));
+    let points = (0..2048).map(|i| (Tick::from_units(i, 2048), 0.5)).collect();
+    let inner = sound_composition("Inner", FrameRate::FPS_25, vec![with_gain(cut(0, 0, 25), Gain::Varying { linear: true, points })]);
+    let mut top = sound_composition("Reel", FrameRate::FPS_25, vec![cut(1, 0, 1)]);
+    for number in 2..=401 {
+        let source = if number == 401 { 0 } else { 1 };
+        top.tracks.push(CTrack { kind: CKind::Sound, name: format!("A{number}"), number, channels: 1, items: vec![cut(source, 0, 1)] });
+    }
+    f.write(&Document { compositions: vec![top], nested: vec![inner], sources: vec![f.source("Audio", 48000, true), nested] });
+    let mut e = existing();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let tracks = p["tracks"].as_array().unwrap();
+    assert_eq!(tracks[0]["importable"], true, "{}", tracks[0]);
+    assert_eq!(tracks[399]["importable"], false, "{}", tracks[399]);
+    assert_eq!(tracks[400]["importable"], true);
+    let params = |selected: Vec<usize>| json!({"plan":p["plan"], "media_dir":f.dir, "selected":selected});
+    let before = e.session().to_json().unwrap();
+    let error = e.execute("file.import_aaf", &params((0..400).collect())).unwrap_err().to_string();
+    assert!(error.contains("clip gain") && error.contains(tracks[399]["problem"].as_str().unwrap()), "{error}");
+    assert_eq!(e.session().to_json().unwrap(), before);
+    e.execute("file.import_aaf", &params(vec![0, 400])).unwrap();
+    assert_eq!(e.session().tracks.len(), 3);
+}
+
 /// A file that shares nested compositions among many clips previews promptly: the reader shares a
 /// nested composition among every clip that uses it, so the embedded-media check must not walk
 /// every path (20 clips per level over 8 levels is 20^8 of them).
