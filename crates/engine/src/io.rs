@@ -45,7 +45,7 @@ pub use import::{
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, stamp_at_rate};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, response_at_rate, stamp_at_rate};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
@@ -57,8 +57,8 @@ pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span, place_recording,
-    record_folder, take_file_samples, take_header, take_into, take_part,
+    PlacedRecording, Recording, Take, add_loop_playlists, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span,
+    place_recording, record_folder, take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
@@ -928,7 +928,7 @@ fn bounce_error(message: &str) -> EngineError {
 /// progress. The file appears at its path only once complete; a bounce that fails, or is dropped
 /// unfinished, leaves any older file there alone.
 pub struct Bounce {
-    session: Arc<Session>,
+    session: soundcraft_mix::PreparedSendSession,
     destination: PathBuf,
     requested_path: PathBuf,
     replace: bool,
@@ -1108,7 +1108,7 @@ impl Bounce {
             meter.set_channel_weight(c, soundcraft_mix::loudness_weight(*sp));
         }
         Ok(Bounce {
-            session: s,
+            session: soundcraft_mix::PreparedSendSession::owned(s),
             destination: path,
             requested_path,
             replace: false,
@@ -1229,10 +1229,10 @@ impl Bounce {
 
     fn render_blocks(&mut self, mut more: impl FnMut() -> bool, live: Option<&Engine>) -> Result<Option<Bounced>> {
         loop {
-            match self.render.next_block(&self.session) {
+            match self.render.next_block_prepared(&self.session) {
                 Some((chunk, n)) => {
                     fill(&mut self.block, chunk, n, self.fold, if self.conversion.is_some() { 1.0 } else { self.gain });
-                    if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
+                    if soundcraft_mix::read_failures_since(self.session.source(), self.render.rendered(), &self.reads) > 0 {
                         return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.destination.display())));
                     }
                     self.done += n;
@@ -1274,12 +1274,12 @@ impl Bounce {
                     self.done = 0;
                     self.delivered_at = 0;
                     self.measuring = false;
-                    self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
+                    self.render = soundcraft_mix::RangeRender::new(self.session.source(), self.bus, self.range, 1024);
                     self.render.set_alignment(self.alignment.clone());
                     if self.conversion.is_some() {
                         self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
                             self.block.len(),
-                            self.session.sample_rate.hz(),
+                            self.session.source().sample_rate.hz(),
                             self.sample_rate.hz(),
                         ));
                     }
@@ -2045,15 +2045,12 @@ fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: Samp
     let render_channels = match bus {
         Some(id) => s.bus(id).ok_or_else(|| bounce_error("unknown bounce bus"))?.format.channels(),
         None => {
-            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_CHANNELS) {
-                return Err(bounce_error("bounce rendering supports at most 16 channels"));
+            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_MAIN_CHANNELS) {
+                return Err(bounce_error("the main output carries at most 16 channels; bounce a bus of this format instead"));
             }
             soundcraft_mix::main_channels(s)
         }
     };
-    if !(1..=soundcraft_mix::MAX_CHANNELS).contains(&render_channels) {
-        return Err(bounce_error("bounce rendering supports at most 16 channels"));
-    }
     let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
     let channels = if fold && render_channels > 2 { 2 } else { render_channels };
     // The resampler's own length, so the planned count is the one it delivers.
@@ -4988,6 +4985,17 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
     .map_err(|error| EngineError::Io(error.to_string()))
 }
 
+/// Whether a record pass would record audio: [`plan_takes`] makes a take for a record-enabled,
+/// active audio track. Any other kind keeps its record button (a basic folder's may come from a
+/// session file) but records no audio, so it does not make the pass an audio one.
+pub fn records_audio(e: &Engine) -> bool {
+    e.session().tracks.iter().any(records_audio_on)
+}
+
+fn records_audio_on(t: &soundcraft_model::Track) -> bool {
+    t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive
+}
+
 /// The zero-based input channel the take of `t` starts at: the one its hardware input route names, else 0.
 fn input_start(t: &soundcraft_model::Track) -> usize {
     match &t.mixer.input {
@@ -5004,7 +5012,7 @@ pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, 
     e.session()
         .tracks
         .iter()
-        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive && t.mixer.input != soundcraft_model::Route::None)
+        .filter(|t| records_audio_on(t) && t.mixer.input != soundcraft_model::Route::None)
         .map(|t| (t.name.clone(), input_start(t).saturating_add(t.channels())))
         .find(|(_, needed)| *needed > input_channels)
 }
@@ -5028,7 +5036,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
-    for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
+    for t in s.tracks.iter().filter(|t| records_audio_on(t)) {
         let first = input_start(t);
         let inputs = if t.mixer.input == soundcraft_model::Route::None {
             vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
@@ -7480,8 +7488,8 @@ mod loudness_tests {
                 assert!(b.step(|| false).unwrap().is_none());
             }
             if let Some(amp) = louder {
-                b.session = Arc::new(tone_session(amp));
-                b.render = soundcraft_mix::RangeRender::new(&b.session, None, b.range, 1024);
+                b.session = soundcraft_mix::PreparedSendSession::owned(Arc::new(tone_session(amp)));
+                b.render = soundcraft_mix::RangeRender::new(b.session.source(), None, b.range, 1024);
             }
             b.run().unwrap()
         };

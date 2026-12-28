@@ -264,13 +264,17 @@ default; pass `tempo_map: false` to keep the session's. Its result's `tempo_map_
 the session's tempo or meter map was replaced. The tempo and meter changes land at the file's own
 positions, counted from the start of the session, whatever `at` is; only the clips move to `at`.
 
+Use `execute` with `{"command":"event.add_key_change","params":{"key":"A minor","at":48000}}`
+to set or replace a key signature at a position. Both detail levels of `inspect_session` return
+`key_signatures`, with each entry's `at` position in samples and its `key` name.
+
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
 - Headless, nothing plays or records: `transport.play`, `transport.record` and the other commands that
   start either fail and say they need the open window. `bounce_mix` renders without it.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
-- Tracks by name or id; clips by id.
+- Tracks by name or id; clips by id. `tracks` and `clips` take a list, also for a single one; `track` and `clip` take one. A value of another type is refused: it never means the selection. `null` for `tracks`, `clips` or `clip` is the same as leaving it out. The command then acts on the selection, unless it has a default of its own: `mix.insert` takes the first selected track, `track.group_modify` keeps the group's members and `file.export_midi` writes all MIDI and instrument tracks, for example. For `mix.insert` and `mix.insert_bypass`, `tracks` can also be `"selected"` or `"all"`.
 - Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.
 - Use `mix.plugin_presets` to find the preset files of the VST3 or Audio Unit plugin in a slot, and `mix.load_plugin_preset` to load one. Both read only inside the read roots: to use the presets installed on the computer, give each of their folders as one more `--automation-read-root` (on macOS `~/Library/Audio/Presets` for your own and `/Library/Audio/Presets` for shared ones); the list says which folders it skipped. CLAP presets aren't supported yet. For the built-in Captured Amp (`captured_amp`) the same two commands list and load `.nam` files.
 - `mix.insert`, `mix.insert_param`, `mix.insert_params`, `mix.instrument` and `mix.instrument_param` accept a parameter value as a number or as text. A number is the stored value (`value` in `mix.plugin_params`). Text is read in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. `"29"` for 29 ms on a plugin that stores 0.028), or a built-in's display (e.g. `"-3 dB"`, `"1.2 kHz"`). Text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works).

@@ -6,6 +6,294 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 
+fn expected_timeline_clip_label(s: &Session, clip: &Clip, kind: &str) -> String {
+    let format = s.edit.main_counter;
+    let start = s.format_position(clip.start, format);
+    let length = soundcraft_time::format_length(clip.start, clip.length, format, s.sample_rate, &s.tempo, s.frame_rate);
+    format!("{}, {kind}, Start: {start}, Length: {length}", clip.name)
+}
+
+/// The number of list items whose label contains `part`. Other panels may name the same clip.
+fn timeline_items(h: &Harness<'_, SoundApp>, part: &str) -> usize {
+    use egui_kittest::kittest::NodeT;
+    h.query_all_by_label_contains(part).filter(|n| n.accesskit_node().role() == Role::ListItem).count()
+}
+
+#[test]
+fn the_demo_timeline_exposes_only_visible_settled_clips_with_their_selection() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let (audio_id, audio, midi_id, midi) = {
+        let s = h.state().engine.session();
+        let audio = s.track_by_name("Kick").unwrap();
+        let midi = s.track_by_name("Keys").unwrap();
+        (audio.id, audio.clips()[0].clone(), midi.id, midi.clips()[0].clone())
+    };
+    {
+        let s = h.state_mut().engine.session_mut();
+        let mut offscreen = audio.clone();
+        offscreen.id = s.new_clip_id();
+        offscreen.start = 100_000_000;
+        offscreen.name = "Offscreen demo clip".into();
+        s.track_mut(audio_id).unwrap().playlist_mut().unwrap().clips.push(offscreen);
+        s.edit.selected_clips.clear();
+        s.edit.selected_tracks = vec![midi_id];
+        s.edit.selection = midi.range();
+        s.edit.main_counter = TimeFormat::Samples;
+    }
+    h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    h.run_steps(2);
+
+    let tl = timeline(&h);
+    let s = h.state().engine.session();
+    let row_for = |id| row(&h, row_ids(&h).iter().position(|row_id| *row_id == id).unwrap());
+    let audio_lane = lane_rect(s, s.track(audio_id).unwrap(), row_for(audio_id), tl);
+    let midi_lane = lane_rect(s, s.track(midi_id).unwrap(), row_for(midi_id), tl);
+    let audio_bounds = super::clips::clip_rect(s, tl, audio_lane, &audio).intersect(tl);
+    let midi_painted = super::clips::clip_rect(s, tl, midi_lane, &midi);
+    assert!(midi_painted.right() > tl.right(), "the MIDI fixture must cross the viewport edge");
+    let (audio_label, midi_label) = (expected_timeline_clip_label(s, &audio, "Audio"), expected_timeline_clip_label(s, &midi, "MIDI"));
+    let a = h.query_by_role_and_label(Role::ListItem, &audio_label).unwrap();
+    let m = h.query_by_role_and_label(Role::ListItem, &midi_label).unwrap();
+    let (audio_node, midi_node) = (a.accesskit_node(), m.accesskit_node());
+    assert_eq!(a.rect(), audio_bounds);
+    assert_eq!(m.rect(), midi_painted.intersect(tl));
+    assert_eq!((audio_node.is_selected(), midi_node.is_selected()), (Some(false), Some(true)));
+    assert!(audio_node.is_read_only() && midi_node.is_read_only());
+    assert!(!audio_node.is_focused() && !midi_node.is_focused());
+    assert_eq!(timeline_items(&h, "Offscreen demo clip"), 0);
+    let (audio_node_id, midi_node_id) = (audio_node.id(), midi_node.id());
+    assert_ne!(audio_node_id, midi_node_id);
+
+    // The clip list is passive: an ordinary Grabber click still hits the underlying timeline.
+    click(&mut h, audio_bounds.center());
+    h.run_steps(2);
+    assert!(h.state().engine.session().edit.selected_clips.contains(&audio.id));
+    let a = h.query_by_role_and_label(Role::ListItem, &audio_label).unwrap().accesskit_node();
+    let m = h.query_by_role_and_label(Role::ListItem, &midi_label).unwrap().accesskit_node();
+    assert_eq!((a.id(), m.id()), (audio_node_id, midi_node_id));
+    assert_eq!((a.is_selected(), m.is_selected()), (Some(true), Some(false)));
+}
+
+#[test]
+fn a_settled_timeline_clip_describes_mute_and_both_lock_states() {
+    use egui::accesskit::Action;
+    use egui_kittest::kittest::NodeT;
+
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    let session = h.state().engine.session();
+    let clip = &session.track_by_name("Kick").unwrap().clips()[0];
+    let id = clip.id;
+    let label = expected_timeline_clip_label(session, clip, "Audio");
+    let original = h.get_by_role_and_label(Role::ListItem, &label).accesskit_node().id();
+    for (muted, edit_locked, time_locked, expected) in [
+        (false, false, false, None),
+        (true, false, false, Some("Mute")),
+        (false, true, false, Some("Edit locked")),
+        (false, false, true, Some("Time locked")),
+        (false, true, true, Some("Edit locked, Time locked")),
+        (true, true, true, Some("Mute, Edit locked, Time locked")),
+        (false, false, false, None),
+    ] {
+        let clip = h.state_mut().engine.session_mut().find_clip_mut(id).unwrap();
+        clip.muted = muted;
+        clip.edit_locked = edit_locked;
+        clip.time_locked = time_locked;
+        h.run_steps(2);
+        let item = h.get_by_role_and_label(Role::ListItem, &label);
+        let node = item.accesskit_node();
+        assert_eq!(node.id(), original);
+        assert_eq!(node.description().as_deref(), expected);
+        assert!(node.is_read_only());
+        assert!(!node.is_focused() && !node.data().supports_action(Action::Focus));
+        assert!(!node.data().supports_action(Action::Click));
+    }
+
+    crate::fonts::add_bundled_han_for_test(&h.ctx);
+    for (language, translated_mute) in
+        [(crate::localization::Language::PortugueseBrazil, "Silenciar"), (crate::localization::Language::SimplifiedChinese, "\u{9759}\u{97f3}")]
+    {
+        let localized_label = {
+            let session = h.state().engine.session();
+            let clip = &session.track_by_name("Kick").unwrap().clips()[0];
+            let format = session.edit.main_counter;
+            let start = session.format_position(clip.start, format);
+            let length = soundcraft_time::format_length(clip.start, clip.length, format, session.sample_rate, &session.tempo, session.frame_rate);
+            format!("{}, {}, {}: {}, {}: {}", clip.name, language.text("Audio"), language.text("Start"), start, language.text("Length"), length)
+        };
+        h.state_mut().ui.language = language;
+        let clip = h.state_mut().engine.session_mut().find_clip_mut(id).unwrap();
+        clip.muted = true;
+        clip.edit_locked = true;
+        clip.time_locked = true;
+        h.run_steps(2);
+        let items = h.query_all_by_role_and_label(Role::ListItem, &localized_label).collect::<Vec<_>>();
+        assert_eq!(items.len(), 1, "the localized Kick clip label is unique");
+        let item = items.into_iter().next().unwrap();
+        let node = item.accesskit_node();
+        let expected = format!("{}, {}, {}", language.text("Mute"), language.text("Edit locked"), language.text("Time locked"));
+        assert_eq!(node.description().as_deref(), Some(expected.as_str()));
+        assert_eq!(node.id(), original);
+        assert_eq!(language.text("Mute"), translated_mute);
+        assert_ne!(translated_mute, "Mute");
+        assert!(node.is_read_only());
+        assert!(!node.is_focused() && !node.data().supports_action(Action::Focus));
+        assert!(!node.data().supports_action(Action::Click));
+    }
+}
+
+#[test]
+fn the_timeline_exposes_one_clipped_node_for_a_settled_video_clip() {
+    use egui_kittest::kittest::NodeT;
+    use soundcraft_model::{ChannelFormat, SourceId, VideoSource};
+
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let (track, video, audio_track, audio) = {
+        let s = engine.session_mut();
+        s.edit.main_counter = TimeFormat::Samples;
+        // Hats starts at bar zero and is visible at the tight zoom used for the video clip.
+        let hats = s.track_by_name("Hats").unwrap();
+        let (audio_track, audio) = (hats.id, hats.clips()[0].clone());
+        let track = s.add_track(TrackKind::Video, ChannelFormat::Mono, Some("Picture"));
+        let index = s.tracks.iter().position(|row| row.id == track).unwrap();
+        s.tracks[..=index].rotate_right(1);
+        let source = SourceId(s.alloc());
+        // Synthetic clip metadata only. The offline track does not request thumbnails.
+        s.videos.push(VideoSource {
+            id: source,
+            name: "synthetic.mov".into(),
+            path: "synthetic.mov".into(),
+            width: 64,
+            height: 48,
+            frame_rate: 24.0,
+            duration: 60.0,
+            codec: "h264".into(),
+            offline: None,
+        });
+        let video = Clip::video(s.new_clip_id(), "Visible picture clip", source, 0, 24_000, 960_000);
+        let offscreen = Clip::video(s.new_clip_id(), "Offscreen picture clip", source, 0, 100_000_000, 24_000);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.extend([video.clone(), offscreen]);
+        s.edit.selected_clips.clear();
+        s.edit.selected_tracks.clear();
+        s.edit.selection = Range::new(0, 0);
+        (track, video, audio_track, audio)
+    };
+    engine.execute("video.online", &json!({"value": false})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 400})).unwrap();
+    engine.execute("view.scroll", &json!({"to": 0})).unwrap();
+    let mut h = harness_with(engine);
+
+    let tl = timeline(&h);
+    let s = h.state().engine.session();
+    let row_for = |id| row(&h, row_ids(&h).iter().position(|row_id| *row_id == id).unwrap());
+    let lane = lane_rect(s, s.track(track).unwrap(), row_for(track), tl);
+    let audio_lane = lane_rect(s, s.track(audio_track).unwrap(), row_for(audio_track), tl);
+    let painted = super::clips::clip_rect(s, tl, lane, &video);
+    assert!(painted.right() > tl.right(), "the video fixture must cross the viewport edge");
+    let label = expected_timeline_clip_label(s, &video, "Video");
+    let audio_bounds = super::clips::clip_rect(s, tl, audio_lane, &audio).intersect(tl);
+    assert!(audio_bounds.is_positive(), "the audio control must overlap the viewport");
+    let audio_label = expected_timeline_clip_label(s, &audio, "Audio");
+    let node = h.query_by_role_and_label(Role::ListItem, &label).unwrap();
+    let list = node.parent().unwrap().accesskit_node();
+    let neighbor = h.query_by_role_and_label(Role::ListItem, &audio_label).unwrap();
+    assert_eq!(list.role(), Role::List);
+    assert_ne!(list.id(), neighbor.parent().unwrap().accesskit_node().id());
+    assert_eq!(neighbor.rect(), audio_bounds);
+    assert_eq!(node.rect(), painted.intersect(tl));
+    assert_eq!(timeline_items(&h, "Visible picture clip"), 1);
+    assert_eq!(timeline_items(&h, "Offscreen picture clip"), 0);
+    let node = node.accesskit_node();
+    assert!(node.is_read_only() && !node.is_focused());
+    assert_eq!(node.is_selected(), Some(false));
+    let node_id = node.id();
+
+    h.state_mut().run("edit.select", json!({"clips": [video.id.0]})).unwrap();
+    h.run_steps(2);
+    let selected = h.query_by_role_and_label(Role::ListItem, &label).unwrap().accesskit_node();
+    assert_eq!((selected.id(), selected.is_selected()), (node_id, Some(true)));
+
+    // The trim preview has the same clip ID but must not announce unsettled bounds or length.
+    let from = pos2(painted.left() + 2.0, painted.center().y);
+    let to = from + vec2(60.0, 0.0);
+    hold_drag(&mut h, from, to);
+    let s = h.state().engine.session();
+    let preview = super::clips::trim_drag_preview(s, &video, h.state().gesture.as_ref()).expect("video trim must produce a preview");
+    assert!(preview.start > video.start);
+    assert_eq!(s.find_clip(video.id).unwrap().1, &video);
+    assert_eq!(timeline_items(&h, "Visible picture clip"), 0);
+
+    h.drop_at(to);
+    h.run_steps(2);
+    let s = h.state().engine.session();
+    let settled = s.find_clip(video.id).unwrap().1;
+    assert_eq!(settled, &preview);
+    let new_label = expected_timeline_clip_label(s, settled, "Video");
+    let node = h.query_by_role_and_label(Role::ListItem, &new_label).unwrap();
+    assert_eq!(node.accesskit_node().id(), node_id);
+    assert_eq!(node.rect(), super::clips::clip_rect(s, tl, lane, settled).intersect(tl));
+    assert_eq!(timeline_items(&h, "Visible picture clip"), 1);
+}
+
+#[test]
+fn alternate_playlist_clips_stay_in_their_own_accessible_lane() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let track = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.playlist_duplicate", &json!({"track": track.0, "name": "Duplicate Kick take"})).unwrap();
+    engine.session_mut().track_mut(track).unwrap().playlists[0].clips[0].muted = true;
+    let (main_name, alt_name, clip_label) = {
+        let s = engine.session();
+        let t = s.track(track).unwrap();
+        let active = t.playlist().unwrap();
+        let alternate = &t.playlists[0];
+        let label = expected_timeline_clip_label(s, &active.clips[0], "Audio");
+        assert_eq!(label, expected_timeline_clip_label(s, &alternate.clips[0], "Audio"));
+        assert_ne!(active.name, alternate.name);
+        (active.name.clone(), alternate.name.clone(), label)
+    };
+    let mut h = harness_with(engine);
+    let waveform_ids = |h: &Harness<'_, SoundApp>| {
+        let main = h.query_by_role_and_label(Role::ListItem, &clip_label).unwrap();
+        let lane = main.parent().unwrap().accesskit_node();
+        assert_eq!(lane.role(), Role::List);
+        assert!(lane.label().is_none(), "the waveform lane keeps its passive unnamed list");
+        assert!(h.query_by_role_and_label(Role::List, &main_name).is_none());
+        assert!(h.query_by_role_and_label(Role::List, &alt_name).is_none());
+        (lane.id(), main.accesskit_node().id())
+    };
+    let before = waveform_ids(&h);
+    h.state_mut().run("track.view", json!({"track": track.0, "view": "playlists"})).unwrap();
+    h.run_steps(2);
+
+    let playlist_ids = |h: &Harness<'_, SoundApp>| {
+        let main_lane = h.query_by_role_and_label(Role::List, &main_name).unwrap();
+        let alt_lane = h.query_by_role_and_label(Role::List, &alt_name).unwrap();
+        let main = main_lane.query_by_role_and_label(Role::ListItem, &clip_label).unwrap();
+        let alternate = alt_lane.query_by_role_and_label(Role::ListItem, &clip_label).unwrap();
+        let main_ids = (main_lane.accesskit_node().id(), main.accesskit_node().id());
+        let alt_ids = (alt_lane.accesskit_node().id(), alternate.accesskit_node().id());
+        assert_ne!(main_ids.0, alt_ids.0);
+        assert_ne!(main_ids.1, alt_ids.1);
+        assert!(main_lane.rect().bottom() <= alt_lane.rect().top());
+        assert!(alt_lane.rect().contains_rect(alternate.rect()));
+        assert_eq!(alternate.accesskit_node().description().as_deref(), Some("Mute"));
+        (main_ids, alt_ids)
+    };
+    let named_ids = playlist_ids(&h);
+    assert_eq!(named_ids.0, before);
+    h.run_steps(2);
+    assert_eq!(playlist_ids(&h), named_ids);
+
+    h.state_mut().run("track.view", json!({"track": track.0, "view": "waveform"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(waveform_ids(&h), before);
+}
+
 /// A trim cannot snap to the clip's own old boundary in Clips/Markers mode.
 #[test]
 fn clips_markers_trim_ignores_the_trimmed_clip() {
@@ -386,6 +674,149 @@ fn hold_clears_when_playhead_returns_or_transport_stops() {
     );
 }
 
+#[test]
+fn continuous_scroll_tracks_centered_playhead_and_pauses_on_manual_pan() {
+    // 1000 px wide at 100 samples/px -> half-window is 50_000 samples.
+    assert_eq!(centered_scroll(10_000, 1000.0, 100.0), 0);
+    assert_eq!(centered_scroll(200_000, 1000.0, 100.0), 150_000);
+
+    // Stopped: Continuous does not auto-scroll.
+    let base = FollowFrame {
+        playing: false,
+        mode_follow: true,
+        playhead_visible: true,
+        cur: 0,
+        last_scroll: 0,
+        last_follow_to: None,
+        hold: false,
+        pos: 200_000,
+    };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, base, 1000.0, 100.0), (false, None));
+
+    // Playing: continuously centres the playhead.
+    let playing = FollowFrame { playing: true, ..base };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, playing, 1000.0, 100.0), (false, Some(150_000)));
+
+    // Manual pan away during playback pauses Continuous follow.
+    let panned = FollowFrame { cur: 300_000, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 201_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, panned, 1000.0, 100.0), (true, None));
+
+    // A pan of a pixel or two is a pan too, however slowly the playhead moves: it is not overwritten.
+    let nudged = FollowFrame { cur: 150_100, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, nudged, 1000.0, 100.0), (true, None));
+
+    // A zoom moved the view off the centre: the caller reports it as seen (`last_scroll == cur`),
+    // so it is not a pan and the playhead is centred again.
+    let zoomed = FollowFrame { cur: 160_000, last_scroll: 160_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, zoomed, 1000.0, 50.0), (false, Some(175_000)));
+
+    // ... but a hold from an earlier pan stays.
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, FollowFrame { hold: true, ..zoomed }, 1000.0, 50.0), (true, None));
+}
+
+/// A pinch or Cmd+scroll during playback moves the view off the playhead: Continuous scrolling centres it
+/// again, and a pan after it still pauses the follow.
+#[test]
+fn a_pointer_zoom_while_playing_leaves_continuous_scrolling_on() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let tl = timeline(&h);
+    let centred = |h: &Harness<SoundApp>| {
+        let x = x_of(h.state().engine.session(), tl, h.state().position());
+        (x - tl.center().x).abs() < 2.0
+    };
+    assert!(centred(&h), "centred before the zoom");
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let away = pos2(tl.min.x + 100.0, row(&h, 0).center().y);
+    h.hover_at(away);
+    h.event(egui::Event::Zoom(2.0));
+    h.run_steps(3);
+    let zoom = h.state().engine.session().edit.zoom;
+    assert!(zoom.samples_per_px < 100.0, "zoomed in");
+    assert!(!h.state().edit_layout.follow_hold, "a zoom is no pan");
+    assert!(centred(&h), "the playhead is centred again after the zoom (scroll was {scroll})");
+    h.run_steps(3);
+    assert!(centred(&h), "and it keeps following");
+    scroll_by(&mut h, -30.0);
+    h.run_steps(2);
+    assert!(h.state().edit_layout.follow_hold, "a pan pauses the follow");
+}
+
+/// A pan pauses Continuous scrolling; it takes over again, without a jump, once the playhead has caught up with
+/// the middle of the window from its left. After a pan back in time it stays paused.
+#[test]
+fn continuous_scrolling_resumes_when_the_playhead_catches_up_with_the_middle() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let tl = timeline(&h);
+    let x_of_playhead = |h: &Harness<SoundApp>| x_of(h.state().engine.session(), tl, h.state().position());
+    let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
+    let held = |h: &Harness<SoundApp>| h.state().edit_layout.follow_hold;
+    // The playhead moves with the app clock: freeze it, then one 60 Hz frame at a time.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    let tick = |h: &mut Harness<SoundApp>| {
+        h.state_mut().advance_test_clock(std::time::Duration::from_micros(16_667));
+        h.step();
+    };
+
+    // Panned ahead of the playhead: paused, the playhead left of the middle and in view.
+    scroll_by(&mut h, 50.0);
+    assert!(held(&h), "a pan pauses the follow");
+    assert!(
+        x_of_playhead(&h) < tl.center().x - 10.0 && x_of_playhead(&h) > tl.min.x,
+        "the playhead is left of the middle: {} in {tl:?}",
+        x_of_playhead(&h)
+    );
+    let panned = scroll(&h);
+
+    // It catches up with the middle: the follow takes over, and the view does not jump.
+    let mut steps = 0;
+    while held(&h) && steps < 40 {
+        assert_eq!(scroll(&h), panned, "paused, the view stays");
+        tick(&mut h);
+        steps += 1;
+    }
+    assert!(steps > 1 && !held(&h), "resumed once the playhead reached the middle ({steps} steps)");
+    assert!((x_of_playhead(&h) - tl.center().x).abs() < 2.0, "centred again");
+    assert!(scroll(&h) - panned < 2_000, "no jump: {panned} -> {}", scroll(&h));
+    (0..4).for_each(|_| tick(&mut h));
+    assert!((x_of_playhead(&h) - tl.center().x).abs() < 2.0, "and it keeps following");
+
+    // Panned back in time: the playhead is right of the middle, and the follow stays paused.
+    scroll_by(&mut h, -50.0);
+    assert!(held(&h), "a pan back pauses the follow");
+    let panned = scroll(&h);
+    (0..10).for_each(|_| tick(&mut h));
+    assert!(held(&h) && scroll(&h) == panned, "it stays paused until the view passes the playhead again");
+}
+
+#[test]
+fn continuous_scrolling_moves_timeline_continuously_during_playback() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let scroll_1 = h.state().engine.session().edit.zoom.scroll;
+    let pos_1 = h.state().position();
+    let tl = timeline(&h);
+    let x_1 = x_of(h.state().engine.session(), tl, pos_1);
+    assert!((x_1 - tl.center().x).abs() < 2.0, "continuous mode should hold playhead centred: x={x_1}, center={}", tl.center().x);
+
+    h.run_steps(6);
+    let scroll_2 = h.state().engine.session().edit.zoom.scroll;
+    let pos_2 = h.state().position();
+    let x_2 = x_of(h.state().engine.session(), tl, pos_2);
+    assert!(pos_2 > pos_1 && scroll_2 > scroll_1, "timeline should scroll continuously right-to-left: scroll {scroll_1} -> {scroll_2}");
+    assert!((x_2 - tl.center().x).abs() < 2.0, "playhead stays centred as timeline scrolls: x={x_2}, center={}", tl.center().x);
+}
+
 /// Cancel Zoom Toggle with Zoom Toggle already off keeps the scroll position a pending toggle-off restores.
 #[test]
 fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
@@ -394,6 +825,125 @@ fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
     let v = app.run("view.zoom_toggle_cancel", json!({})).unwrap();
     assert_eq!(v["canceled"], json!(false));
     assert_eq!(app.edit_layout.zoom_back, Some(120.0));
+}
+
+/// #1250: each track header has a track height button that lists the presets and sets the height.
+#[test]
+fn the_track_height_button_sets_the_tracks_height() {
+    let mut h = harness(2);
+    h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+    let before = h.state().engine.session().tracks[1].height;
+    assert_ne!(before, TrackHeight::Large);
+    let id = h.state().engine.session().tracks[0].id;
+    let name = h.state().engine.session().tracks[0].name.clone();
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    assert!(h.query_by_label("extreme").is_some(), "the presets are listed");
+    assert!(h.query_by_label("Fit to Window").is_some(), "Fit to Window is listed");
+    h.get_by_label("large").click();
+    h.run_steps(8);
+    let s = h.state().engine.session();
+    assert_eq!(s.track(id).map(|t| t.height), Some(TrackHeight::Large));
+    assert_eq!(s.tracks[1].height, before, "only the clicked track changes");
+}
+
+/// The height button's menu takes the selection and the modifiers held over it: a selected track
+/// brings the selection, Alt every shown track, Alt+Shift every selected one.
+#[test]
+fn the_track_height_menu_reaches_the_selection_and_modifier_targets() {
+    let alt_shift = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+    // (modifiers, selected tracks, tracks that change), clicking track 0's button; track 3 is hidden.
+    let cases: [(egui::Modifiers, &[usize], &[usize]); 3] =
+        [(egui::Modifiers::NONE, &[0, 1], &[0, 1]), (egui::Modifiers::ALT, &[], &[0, 1, 2]), (alt_shift, &[1, 3], &[0, 1, 3])];
+    for (mods, selected, changed) in cases {
+        let mut h = harness(4);
+        let s = h.state_mut().engine.session_mut();
+        s.tracks[3].hidden = true;
+        s.edit.selected_tracks = selected.iter().map(|&i| s.tracks[i].id).collect();
+        let name = s.tracks[0].name.clone();
+        h.run_steps(4);
+        h.get_by_label(&format!("Track height for {name}")).click();
+        h.run_steps(8);
+        h.get_by_label("large").click_modifiers(mods);
+        h.run_steps(8);
+        let large: Vec<usize> = (0..4).filter(|&i| h.state().engine.session().tracks[i].height == TrackHeight::Large).collect();
+        assert_eq!(large, changed, "{mods:?} with {selected:?} selected");
+    }
+}
+
+/// #1250: Fit to Window sizes the targeted track(s) to the Edit window's track area, and the menu
+/// marks Fit to Window when Zoom Toggle is showing the track at a fitted height.
+#[test]
+fn the_track_height_button_fits_tracks_to_the_window() {
+    let cases: [(egui::Modifiers, &[usize], &[usize]); 3] =
+        [(egui::Modifiers::NONE, &[], &[0]), (egui::Modifiers::NONE, &[0, 1], &[0, 1]), (egui::Modifiers::ALT, &[], &[0, 1, 2])];
+    for (mods, selected, changed) in cases {
+        let mut h = harness(4);
+        let s = h.state_mut().engine.session_mut();
+        s.tracks[3].hidden = true;
+        let before: Vec<TrackHeight> = s.tracks.iter().map(|t| t.height).collect();
+        s.edit.selected_tracks = selected.iter().map(|&i| s.tracks[i].id).collect();
+        let name = s.tracks[0].name.clone();
+        h.run_steps(4);
+        let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+        let want = ((view_h - changed.len() as f32 * super::layout::GUTTER) / changed.len() as f32).floor();
+        h.get_by_label(&format!("Track height for {name}")).click();
+        h.run_steps(8);
+        h.get_by_label("Fit to Window").click_modifiers(mods);
+        h.run_steps(8);
+        let s = h.state().engine.session();
+        for (i, &prev) in before.iter().enumerate() {
+            if changed.contains(&i) {
+                assert_eq!(s.tracks[i].height, TrackHeight::Fit(want as u16), "track {i} fits with {mods:?} and {selected:?} selected");
+            } else {
+                assert_eq!(s.tracks[i].height, prev, "track {i} unchanged with {mods:?} and {selected:?} selected");
+            }
+        }
+        if mods.is_none() && selected.is_empty() {
+            h.get_by_label(&format!("Track height for {name}")).click();
+            h.run_steps(8);
+            assert_eq!(h.get_by_label("Fit to Window").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        }
+    }
+
+    let mut h = harness(2);
+    let id = h.state().engine.session().tracks[0].id;
+    let name = h.state().engine.session().tracks[0].name.clone();
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![id];
+    h.run_steps(4);
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": 1000.0, "height_px": 500.0})).unwrap();
+    h.run_steps(4);
+    assert!(matches!(h.state().engine.shown_height(&h.state().engine.session().tracks[0]), TrackHeight::Fit(_)));
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    assert_eq!(h.get_by_label("Fit to Window").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_ne!(h.get_by_label("medium").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+}
+
+/// Fit to Window with a row left out between two targets leaves room for that row, and the view
+/// scrolls to the first fitted track, so both targets fit the track area together.
+#[test]
+fn fit_to_window_with_a_row_between_the_targets_fits_them_in_the_view() {
+    let mut h = harness(4);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.selected_tracks = vec![s.tracks[1].id, s.tracks[3].id];
+    let (ids, name) = ([s.tracks[0].id, s.tracks[1].id, s.tracks[2].id, s.tracks[3].id], s.tracks[1].name.clone());
+    h.run_steps(4);
+    let view_h = super::track_area(h.state().engine.session(), super::layout::rect(h.state().edit_layout.body)).height();
+    h.get_by_label(&format!("Track height for {name}")).click();
+    h.run_steps(8);
+    h.get_by_label("Fit to Window").click();
+    h.run_steps(8);
+    let e = &h.state().engine;
+    let s = e.session();
+    for id in [ids[1], ids[3]] {
+        assert!(matches!(s.track(id).map(|t| t.height), Some(TrackHeight::Fit(_))), "{id:?} is fitted");
+    }
+    let row = |i: usize| super::layout::track_height(e, s.track(ids[i]).unwrap());
+    let span = row(1) + row(2) + row(3) + 2.0 * super::layout::GUTTER;
+    assert!(span <= view_h, "both targets and the row between take {span} of the {view_h} the track area has");
+    assert!(span > view_h - 3.0 * super::layout::GUTTER, "and fill it: {span} of {view_h}");
+    assert_eq!(h.state().edit_layout.scroll_y, row(0) + super::layout::GUTTER, "the first fitted track is at the top of the view");
 }
 
 fn harness(n: usize) -> Harness<'static, SoundApp> {
@@ -831,6 +1381,45 @@ fn shift_and_cmd_click_on_track_names_extend_the_selection() {
         let want: Vec<TrackId> = want.into_iter().map(|k| ids[k]).collect();
         assert_eq!(h.state().engine.session().edit.selected_tracks, want, "row {i} clicked with {mods:?}");
     }
+}
+
+/// #1493: Alt-click on a track name selects every track, and on a selected track's name none, as in Pro Tools.
+#[test]
+fn alt_click_on_a_track_name_selects_or_deselects_every_track() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    let alt = egui::Modifiers::ALT;
+    let name = |h: &Harness<SoundApp>, i: usize| row(h, i).min + vec2(60.0, 10.0);
+    let at = name(&h, 1);
+    click_with(&mut h, at, egui::Modifiers::NONE);
+    let at = name(&h, 2);
+    click_with(&mut h, at, alt);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, ids, "Alt-click on an unselected name selects every track");
+    let at = name(&h, 0);
+    click_with(&mut h, at, alt);
+    assert!(h.state().engine.session().edit.selected_tracks.is_empty(), "Alt-click on a selected name deselects every track");
+}
+
+/// Alt-click selects the tracks the window shows only: a hidden member of an active edit group stays unselected,
+/// while a plain click still selects the whole group.
+#[test]
+fn alt_click_on_a_track_name_leaves_hidden_edit_group_members_unselected() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 3})).unwrap();
+    let all: Vec<u64> = engine.session().tracks.iter().map(|t| t.id.0).collect();
+    engine.execute("track.group", &json!({"tracks": [all[0], all[2]], "name": "Pair", "edit": true})).unwrap();
+    engine.execute("track.hide", &json!({"tracks": [all[2]], "hidden": true})).unwrap();
+    let mut h = harness_with(engine);
+    let shown = row_ids(&h);
+    assert_eq!(shown, [TrackId(all[0]), TrackId(all[1])], "the grouped third track is hidden");
+    let first = row(&h, 0).min + vec2(60.0, 10.0);
+    let second = row(&h, 1).min + vec2(60.0, 10.0);
+    click_with(&mut h, first, egui::Modifiers::NONE);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, [TrackId(all[0]), TrackId(all[2])], "a plain click still selects the edit group");
+    click_with(&mut h, second, egui::Modifiers::ALT);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, shown, "Alt-click selects the shown tracks only");
+    click_with(&mut h, first, egui::Modifiers::ALT);
+    assert!(h.state().engine.session().edit.selected_tracks.is_empty(), "Alt-click on a selected name deselects every track");
 }
 
 /// #1254: double-clicking a track's colour strip selects the track and opens the Color Palette;
@@ -4826,6 +5415,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             record_offset: 0,
             rate: 48_000,
             takes: Vec::new(),
+            new_playlists: false,
         });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");

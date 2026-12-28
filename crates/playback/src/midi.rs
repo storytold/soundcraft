@@ -2429,7 +2429,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_virtual_device_is_found_heard_and_followed_when_it_goes_away() {
-        use midir::os::unix::VirtualOutput;
+        use midir::ext::VirtualOutput;
         use std::time::{Duration, Instant};
         let name = format!("soundcraft-test-{}", std::process::id());
         let device = midir::MidiOutput::new("SoundCraft test device").ok().and_then(|o| o.create_virtual(&name).ok());

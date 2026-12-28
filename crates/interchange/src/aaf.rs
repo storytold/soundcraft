@@ -25,8 +25,11 @@
 //! # Untrusted input
 //! The AAF is hostile input. Every walk is bounded:
 //! - structured storage (FAT, mini FAT, DIFAT and directory chains, directory tree) is parsed by
-//!   `cfb`, which rejects a sector pointed to twice, a chain that returns to its start and a
-//!   loop in the directory tree; we additionally cap the directory at [`MAX_DIRECTORY_ENTRIES`];
+//!   `cfb`, which opens in its permissive mode: a sector pointed to twice is repaired (the
+//!   second pointer ends its chain) and a FAT longer than the file is truncated, while a chain
+//!   that returns to its start and a loop in the directory tree are rejected; we additionally
+//!   cap the directory at [`MAX_DIRECTORY_ENTRIES`], and the walks below stay bounded whatever
+//!   the repaired chains hold;
 //! - each stream we read is capped at 32 MiB, so no property or index can exceed it; the object
 //!   cache retains at most 128 MiB of property streams and shares payloads when objects are cloned;
 //! - collections (mobs, slots, components, set/vector entries) are capped at [`MAX_ITEMS`], reject
