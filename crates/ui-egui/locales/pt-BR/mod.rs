@@ -2268,7 +2268,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` deve ser um número inteiro de 0 a {max}",
     "`{k}` must be text" => "`{k}` deve ser texto",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` é um plugin hospedado; o AudioSuite só executa plugins internos (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` não tem uma pista chamada `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` não tem uma pista chamada `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` não tem o parâmetro `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` não é um instrumento",
     "`{name}` has more than a day of clips to scan" => "`{name}` tem mais de um dia de clipes para analisar",

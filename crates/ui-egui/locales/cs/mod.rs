@@ -2251,7 +2251,7 @@ error_templates! {
     "`{k}` must be a whole number from 0 to {max}" => "`{k}` musí být celé číslo od 0 do {max}",
     "`{k}` must be text" => "`{k}` musí být text",
     "`{name}` is a hosted plugin; AudioSuite runs built-in plugins only (engine.plugins)" => "`{name}` je hostovaný plug-in; AudioSuite spouští pouze vestavěné plug-iny (engine.plugins)",
-    "`{path}` has no track named `{n}`" => "`{path}` neobsahuje stopu s názvem `{n}`",
+    "`{path}` has no track named `{name}`" => "`{path}` neobsahuje stopu s názvem `{name}`",
     "`{plugin}` has no parameter `{k}`" => "`{plugin}` nemá parametr `{k}`",
     "`{plugin}` is not an instrument" => "`{plugin}` není nástroj",
     "`{name}` has more than a day of clips to scan" => "`{name}` má klipy o celkové délce přes 24 hodin",

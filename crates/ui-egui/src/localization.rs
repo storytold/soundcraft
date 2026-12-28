@@ -738,6 +738,16 @@ mod tests {
     }
 
     #[test]
+    fn a_decimal_looking_track_name_is_kept_as_typed_in_the_missing_track_error() {
+        for language in [Language::Czech, Language::Spanish, Language::PortugueseBrazil] {
+            let _scope = enter(language);
+            let text = error_text("`a.ptx` has no track named `1.2`");
+            assert_ne!(text, "`a.ptx` has no track named `1.2`", "{language:?} translates the message");
+            assert!(text.contains("`1.2`") && !text.contains("1,2"), "{language:?}: {text}");
+        }
+    }
+
+    #[test]
     fn only_plural_captures_can_be_empty_before_a_matching_literal() {
         for field in ["plural", "plural:s"] {
             let (_, captures) = super::match_template(&format!("clip{{{field}}} on the timeline"), "clip on the timeline").expect("empty plural");
