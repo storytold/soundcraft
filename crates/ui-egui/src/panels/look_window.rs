@@ -614,6 +614,22 @@ mod tests {
         assert_eq!(app.ui.custom_look, ours);
     }
 
+    #[test]
+    fn a_color_being_typed_does_not_reach_colors_that_ui_set_puts_in_force() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let panel = (DraftMode::Dark, ColorToken::SurfacePanel.path());
+        app.extra.look.drafts.insert(panel, "#123456".into());
+        // Colours that stay as they are leave the field alone.
+        app.run("ui.set", json!({"custom_look": app.ui.custom_look.clone()})).unwrap();
+        assert!(app.extra.look.drafts.contains_key(&panel));
+        let mut other = app.ui.custom_look.clone();
+        other.set(Mode::Dark, ColorToken::AccentSolid, Some(egui::Color32::from_rgb(1, 2, 3)));
+        app.run("ui.set", json!({"custom_look": other})).unwrap();
+        assert!(app.extra.look.drafts.is_empty());
+    }
+
     /// The app with the window open, and the palette held by the caller for the whole test: other tests change the mode.
     fn customization_window(mut app: SoundApp) -> Harness<'static, SoundApp> {
         app.extra.show_ui_customization = true;

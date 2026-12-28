@@ -323,10 +323,14 @@ fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"id": chosen_look(app), "looks": looks}))
 }
 
-/// `ui.set`: new colours that come without the look they are from are the user's own.
-pub(crate) fn check_state(app: &SoundApp, new: &mut crate::UiState, look_named: bool) {
-    if !look_named && new.custom_look != app.ui.custom_look {
-        new.look_id = None;
+/// `ui.set`: new colours that come without the look they are from are the user's own. A colour still being typed was
+/// meant for the colours it replaces, so it is dropped as `ui.theme.look` drops it.
+pub(crate) fn check_state(app: &mut SoundApp, new: &mut crate::UiState, look_named: bool) {
+    if new.custom_look != app.ui.custom_look {
+        crate::panels::look_window::drop_drafts(app);
+        if !look_named {
+            new.look_id = None;
+        }
     }
 }
 
