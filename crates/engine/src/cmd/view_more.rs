@@ -50,7 +50,9 @@ impl TransportSection {
     }
 
     fn toggle(self, engine: &mut Engine, params: &Value, id: &str) -> Result<Value> {
-        // The dispatcher can defer availability checks to the command when a request names targets.
+        // Expanded refuses Counters and MIDI Controls whatever `value` says; the compact choice
+        // changes only after Expanded is off. The dispatcher can defer availability checks to the
+        // command when a request names targets.
         self.available(engine).map_err(|reason| EngineError::Disabled(id.to_owned(), reason))?;
         let edit = &engine.session().edit;
         let visible = self.visible(edit);
@@ -77,7 +79,7 @@ impl TransportSection {
 macro_rules! transport_view {
     ($id:literal, $label:literal, $section:ident) => {
         cmd!(
-            noundo $id, $label, ["View", "Transport"], None, "{value?: bool} (toggles when omitted)",
+            noundo $id, $label, ["View", "Transport"], None, "{value?: bool} (toggles when omitted); refused for Counters and MIDI Controls while Expanded is on, even with a value",
             |e| TransportSection::$section.available(e),
             |e, p| TransportSection::$section.toggle(e, p, $id)
         )
