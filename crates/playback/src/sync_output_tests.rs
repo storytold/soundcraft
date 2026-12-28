@@ -555,9 +555,13 @@ fn parked_worker_shuts_down_without_a_new_audio_block() {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let shutdown = drop_within(output, Duration::from_millis(100));
-    assert!(shutdown < Duration::from_millis(100), "Output::drop took {shutdown:?}");
+    drop_within(output, IDLE_WORKER_BOUND);
 }
+
+/// The longest a test waits for a worker that is parked with no timeout. A wake that was
+/// lost leaves it parked for good, so any finite bound catches it; this one is long enough
+/// that a loaded machine that schedules the thread late does not fail the test.
+const IDLE_WORKER_BOUND: Duration = Duration::from_secs(5);
 
 /// Drop `output` on a helper thread, so a shutdown that never wakes the worker fails
 /// the test at `bound` instead of hanging it in `join`.
@@ -1316,13 +1320,12 @@ fn parked_worker_handles_control_and_shutdown_without_a_new_audio_block() {
     }
     let wake = output.waker();
     wake();
-    let limit = Instant::now() + Duration::from_millis(100);
+    let limit = Instant::now() + IDLE_WORKER_BOUND;
     while output.pending_wake.load(Relaxed) {
         assert!(Instant::now() < limit, "input control failed to wake the parked worker");
         std::thread::yield_now();
     }
-    let shutdown = drop_within(output, Duration::from_millis(100));
-    assert!(shutdown < Duration::from_millis(100), "Output::drop took {shutdown:?}");
+    drop_within(output, IDLE_WORKER_BOUND);
 }
 
 #[test]
@@ -1619,7 +1622,9 @@ fn connected_worker_accepts_control_and_shuts_down_while_a_future_message_is_pen
     std::thread::sleep(Duration::from_millis(225));
     let elapsed = Instant::now();
     tx.send(beats(vec![("controller".into(), 0)], false)).unwrap();
-    let bound = Duration::from_millis(100);
+    // A worker that sleeps until the pending message is due (2 s after it was queued) misses
+    // this bound; a loaded machine that schedules the thread late does not.
+    let bound = Duration::from_secs(1);
     assert_eq!(devices.recv_timeout(bound).unwrap(), "controller");
     let control = elapsed.elapsed();
     std::thread::sleep(Duration::from_millis(225));
@@ -1628,7 +1633,6 @@ fn connected_worker_accepts_control_and_shuts_down_while_a_future_message_is_pen
     output.worker.replace((control_tx, worker));
     let shutdown = drop_within(output, bound);
     eprintln!("control={control:?} shutdown={shutdown:?}");
-    assert!(shutdown < bound, "Output::drop took {shutdown:?}");
 }
 
 #[test]
