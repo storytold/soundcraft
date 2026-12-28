@@ -10,7 +10,8 @@ impl SoundApp {
         // Quantize can re-sort notes, so the piano roll's selection must follow them.
         let quant_selection = (id == "event.quantize").then(|| NoteSelection::before(self, &params)).flatten();
         // A note added to the editor's clip sorts in among the others, so the selected indices would name other notes.
-        let added_selection = (id == "midi.note_add").then(|| NoteSelection::unchanged(self, &params)).flatten();
+        // Any command may turn out to add one; Undo and Redo reconcile the selection themselves.
+        let held_selection = (!matches!(id, "edit.undo" | "edit.redo")).then(|| NoteSelection::unchanged(self)).flatten();
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -34,7 +35,7 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
-                if let Some(selection) = quant_selection.or(added_selection) {
+                if let Some(selection) = quant_selection.or_else(|| held_selection.filter(|selection| selection.gained_notes(self))) {
                     selection.after(self);
                 }
                 self.dialogs.session_changed(self.engine.session());
@@ -184,9 +185,9 @@ impl NoteSelection {
         Some(Self { clip, notes: projected.iter().enumerate().map(|(i, note)| (note_key(note), selected.contains(&i))).collect() })
     }
 
-    /// The piano roll's selection, when `params` name its clip: for a command that adds notes and leaves the others as they are.
-    fn unchanged(app: &SoundApp, params: &Value) -> Option<Self> {
-        let clip = app.midi.clip.filter(|clip| params.get("clip").and_then(Value::as_u64) == Some(clip.0))?;
+    /// The piano roll's selection as the notes are now: for a command that adds notes and leaves the others as they are.
+    fn unchanged(app: &SoundApp) -> Option<Self> {
+        let clip = app.midi.clip?;
         if app.midi.selected.is_empty() {
             return None;
         }
@@ -194,6 +195,14 @@ impl NoteSelection {
         let ClipContent::Midi { sequence } = &c.content else { return None };
         let selected: HashSet<usize> = app.midi.selected.iter().copied().collect();
         Some(Self { clip, notes: sequence.notes.iter().enumerate().map(|(i, note)| (note_key(note), selected.contains(&i))).collect() })
+    }
+
+    /// Whether the clip now has more notes than are held here.
+    fn gained_notes(&self, app: &SoundApp) -> bool {
+        app.engine
+            .session()
+            .find_clip(self.clip)
+            .is_some_and(|(_, c)| matches!(&c.content, ClipContent::Midi { sequence } if sequence.notes.len() > self.notes.len()))
     }
 
     /// Points the piano roll's selection at the selected notes' places in the sorted clip. A gesture begun on the

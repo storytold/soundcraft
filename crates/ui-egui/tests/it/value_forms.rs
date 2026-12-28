@@ -576,25 +576,39 @@ fn quantize_keeps_the_piano_roll_selection_on_its_notes_for_an_explicit_whole_cl
 
 #[test]
 fn quantize_after_a_note_is_added_ahead_of_the_selected_one_moves_the_selected_note() {
-    let mut clip = None;
-    let mut h = harness(|app| {
-        let a = off_grid_clip(app, &[260, 340]);
-        app.run("edit.select", serde_json::json!({"clips": [a.0]})).unwrap();
-        app.ui.show_midi_editor = true;
-        clip = Some(a);
-    });
-    let id = clip.unwrap();
-    let before = notes(h.state(), id);
-    // The second note is selected; a note stepped in ahead of it shifts its index.
-    h.state_mut().midi.selected = vec![1];
-    h.state_mut().run("midi.note_add", serde_json::json!({"clip": id.0, "pitch": 80, "start_ticks": 100})).unwrap();
-    assert_eq!(h.state().midi.selected, [2], "the selection follows its note");
-    menus::invoke_menu(h.state_mut(), "event.quantize", "Event > Quantize");
-    h.run_steps(2);
-    press(&mut h, Key::Enter);
-    let after = notes(h.state(), id);
-    assert!(after.contains(&(before[1].0, 240)), "the selected note moved onto the grid: {after:?}");
-    assert!(after.contains(&before[0]) && after.contains(&(80, 100)), "the other notes stayed: {after:?}");
+    // Every command that puts a note into a clip that is already there.
+    for command in ["midi.note_add", "event.step_input", "event.midi_note", "edit.paste_merge_midi"] {
+        let mut clips = Vec::new();
+        let mut h = harness(|app| {
+            let source = off_grid_clip(app, &[100]);
+            let a = off_grid_clip(app, &[260, 340]);
+            app.run("edit.select", serde_json::json!({"clips": [source.0]})).unwrap();
+            app.run("edit.copy", serde_json::json!({})).unwrap();
+            app.run("edit.select", serde_json::json!({"clips": [a.0]})).unwrap();
+            app.ui.show_midi_editor = true;
+            clips = vec![a];
+        });
+        let id = clips[0];
+        let (track, at) = h.state().engine.session().find_clip(id).map(|(track, c)| (track, c.start)).expect("the clip");
+        let params = match command {
+            "event.step_input" => serde_json::json!({"track": track.0, "pitch": 80}),
+            "edit.paste_merge_midi" => serde_json::json!({"tracks": [track.0], "at": at}),
+            _ => serde_json::json!({"clip": id.0, "pitch": 80, "start_ticks": 100}),
+        };
+        let before = notes(h.state(), id);
+        // The second note is selected; a note put in ahead of it shifts its index.
+        h.state_mut().midi.selected = vec![1];
+        h.state_mut().run(command, params).unwrap();
+        let added = notes(h.state(), id);
+        assert_eq!(added.len(), before.len() + 1, "{command} added a note: {added:?}");
+        assert_eq!(h.state().midi.selected, [2], "{command}: the selection follows its note");
+        menus::invoke_menu(h.state_mut(), "event.quantize", "Event > Quantize");
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        let after = notes(h.state(), id);
+        assert!(after.contains(&(before[1].0, 240)), "{command}: the selected note moved onto the grid: {after:?}");
+        assert!(after.contains(&before[0]) && after.contains(&added[0]), "{command}: the other notes stayed: {after:?}");
+    }
 }
 
 #[test]

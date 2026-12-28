@@ -20,8 +20,9 @@ The dialog and MIDI Operations act on the notes selected in the piano roll
 when the roll is in front, shows the clip, and that clip is the only clip the
 selection resolves to; the dialog and the window name the target. In every
 other case they act on the selected clips, and the dialog refuses to run when
-none is selected. After Quantize re-sorts a clip, the selection follows its
-notes.
+none is selected. The piano roll selection stays on its notes when Quantize
+re-sorts a clip, and when a command such as Step Input or Merge MIDI adds notes
+to it.
 
 The `event.quantize` command accepts the same options as percentages,
 except `offset_ticks`, which is a signed tick count. Omitted options retain
