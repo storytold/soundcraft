@@ -1,7 +1,7 @@
 //! Local send playback: sample-exact mono-to-stereo pan and stepped ordinary-bus mute.
 //! No document mutation, allocation, locks or persistent cursor survive a callback/seek.
 
-use super::MAX_CHANNELS;
+use super::PANNED_CHANNELS;
 use super::pan::Matrix;
 use soundcraft_dsp::pan::{PanLaw, gains};
 use soundcraft_model::{AutoParam, AutomationPoint, Track};
@@ -222,10 +222,10 @@ pub(super) fn apply_gated(
     mut mute: Reader<'_>,
 ) {
     let clock = pos.into();
-    let mut taps = [[(0usize, 0.0f32); MAX_CHANNELS]; MAX_CHANNELS];
-    let mut counts = [0usize; MAX_CHANNELS];
+    let mut taps = [[(0usize, 0.0f32); PANNED_CHANNELS]; PANNED_CHANNELS];
+    let mut counts = [0usize; PANNED_CHANNELS];
     for (d, (taps, count)) in taps.iter_mut().zip(counts.iter_mut()).enumerate().take(dst.len()) {
-        for (s, row) in matrix.iter().enumerate().take(src.len().min(MAX_CHANNELS)) {
+        for (s, row) in matrix.iter().enumerate().take(src.len().min(PANNED_CHANNELS)) {
             let g = row.get(d).copied().unwrap_or(0.0);
             if g != 0.0
                 && let Some(tap) = taps.get_mut(*count)
@@ -239,13 +239,19 @@ pub(super) fn apply_gated(
         if mute.value(clock.at(i)) >= 0.5 {
             continue;
         }
-        for (d, channel) in dst.iter_mut().enumerate().take(MAX_CHANNELS) {
+        for (d, channel) in dst.iter_mut().enumerate().take(PANNED_CHANNELS) {
             let Some(out) = channel.get_mut(i) else { continue };
             let mut acc = 0.0;
             for &(s, g) in taps.get(d).and_then(|t| counts.get(d).and_then(|n| t.get(..*n))).unwrap_or(&[]) {
                 acc += src.get(s).and_then(|c| c.get(i)).copied().unwrap_or(0.0) * gain * g;
             }
             *out += acc;
+        }
+        for c in matrix.straight() {
+            let (Some(from), Some(to)) = (src.get(c), dst.get_mut(c)) else { break };
+            if let (Some(from), Some(to)) = (from.get(i), to.get_mut(i)) {
+                *to += from * gain;
+            }
         }
     }
 }
@@ -291,7 +297,7 @@ mod tests {
         let t = track(&[(i64::MIN, 0.0), (i64::MAX, 1.0)], true);
         let r = Reader::for_send(&t, AutoParam::SendMute, 0, i64::MAX - 1).unwrap();
         let mut dst = vec![vec![0.0; 1]];
-        let mut matrix = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
+        let mut matrix = Matrix::SILENT;
         matrix[0][0] = 1.0;
         apply_gated(&[vec![0.25; 2]], 0..4, &mut dst, &matrix, 1.0, i64::MAX - 1, r);
         assert_eq!(dst, vec![vec![0.25]]);
@@ -315,10 +321,22 @@ mod tests {
         let t = track(&[(0, 0.0), (30, 1.0), (40, 0.0)], true);
         let clock = Clock::new(45, 25);
         let reader = Reader::for_send(&t, AutoParam::SendMute, 0, clock.at(0)).unwrap();
-        let mut matrix = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
+        let mut matrix = Matrix::SILENT;
         matrix[0][0] = 1.0;
         let mut destination = vec![vec![0.0; 25]];
         apply_gated(&[vec![0.25; 25]], 0..25, &mut destination, &matrix, 1.0, clock, reader);
         assert_eq!(destination[0], (0..25).map(|frame| if (10..20).contains(&frame) { 0.0 } else { 0.25 }).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_gate_reaches_the_channels_past_the_panned_ones() {
+        let t = track(&[(0, 0.0), (10, 1.0)], true);
+        let clock = Clock::new(0, 0);
+        let reader = Reader::for_send(&t, AutoParam::SendMute, 0, 0).unwrap();
+        let mut out = vec![vec![0.0; 20]; 25];
+        apply_gated(&vec![vec![0.25; 20]; 25], 0..20, &mut out, &crate::pan::identity_matrix(25), 1.0, clock, reader);
+        for (c, channel) in out.iter().enumerate() {
+            assert!(channel[..10].iter().all(|x| *x == 0.25) && channel[10..].iter().all(|x| *x == 0.0), "channel {}: {channel:?}", c + 1);
+        }
     }
 }

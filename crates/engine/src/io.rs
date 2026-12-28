@@ -1071,12 +1071,7 @@ impl Bounce {
         let BounceDelivery { sample_rate, normalize, fold_stereo } = delivery;
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         check_replaceable(path)?;
-        let bad = |message: &str| EngineError::BadParams("file.bounce_mix".into(), message.into());
-        // Literal ranges can bypass the command parser. Do not allow an invalid window to
-        // become a zero-length render or leave no headroom for the render's latency tail.
-        if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
-            return Err(bad("the bounce range is outside the supported timeline or has its end before its start"));
-        }
+        check_bounce_window("file.bounce_mix", r)?;
         let (source_frames, frames, channels) = bounce_plan(&s, r, fold_stereo, bus, sample_rate)?;
         let (fmt, layout_channels, fold) = bounce_layout(&s, bus, fold_stereo);
         if layout_channels != channels {
@@ -1765,6 +1760,28 @@ mod bounce_publication_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"the old");
     }
 
+    /// A copy kept for the very file under the name still guards it, as one an older version makes while it writes the
+    /// file just put there. One kept for another file is removed, but not while a save holds the file under the name:
+    /// that save may be putting its own copy there.
+    #[test]
+    fn only_a_copy_kept_for_another_file_is_discarded() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vox.json");
+        std::fs::write(&path, b"new").unwrap();
+        let now = std::fs::metadata(&path).unwrap();
+        for (ino, kept) in [(now.ino(), true), (now.ino().wrapping_add(1), false)] {
+            std::fs::write(saving_backup(&path), encode_saving_copy(now.dev(), ino, b"old", b"new")).unwrap();
+            discard_saving_copy(&path).unwrap();
+            assert_eq!(saving_backup(&path).exists(), kept);
+        }
+        let save = std::fs::File::open(&path).unwrap();
+        save.try_lock().unwrap();
+        std::fs::write(saving_backup(&path), encode_saving_copy(now.dev(), now.ino().wrapping_add(1), b"old", b"new")).unwrap();
+        discard_saving_copy(&path).unwrap();
+        assert!(saving_backup(&path).exists());
+    }
+
     /// An export that writes other files first learns beforehand what the in-place writer refuses:
     /// a file it may not read, a copy beside it that is no copy of a save. Nothing is changed.
     #[test]
@@ -1993,6 +2010,18 @@ impl std::io::Seek for Out {
 
 const MAX_BOUNCE_SECS: f64 = 4.0 * 3600.0;
 
+// A literal range can bypass the command parser. A parsed start plus length
+// can also exceed the timeline even when each value is in bounds.
+fn check_bounce_window(command: &str, r: Range) -> Result<()> {
+    if r.start < -soundcraft_time::MAX_POSITION || r.end > soundcraft_time::MAX_POSITION || r.end < r.start {
+        return Err(EngineError::BadParams(
+            command.into(),
+            "the bounce range is outside the supported timeline or has its end before its start".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: SampleRate) -> Result<(usize, usize, usize)> {
     if rate == s.sample_rate {
         // The original streaming constructor also permits an empty render. Keep its behavior
@@ -2016,15 +2045,12 @@ fn bounce_plan(s: &Session, r: Range, fold: bool, bus: Option<BusId>, rate: Samp
     let render_channels = match bus {
         Some(id) => s.bus(id).ok_or_else(|| bounce_error("unknown bounce bus"))?.format.channels(),
         None => {
-            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_CHANNELS) {
-                return Err(bounce_error("bounce rendering supports at most 16 channels"));
+            if s.outputs.first().is_some_and(|output| output.format.channels() > soundcraft_mix::MAX_MAIN_CHANNELS) {
+                return Err(bounce_error("the main output carries at most 16 channels; bounce a bus of this format instead"));
             }
             soundcraft_mix::main_channels(s)
         }
     };
-    if !(1..=soundcraft_mix::MAX_CHANNELS).contains(&render_channels) {
-        return Err(bounce_error("bounce rendering supports at most 16 channels"));
-    }
     let source_frames = usize::try_from(length).map_err(|_| bounce_error("bounce source length exceeds platform limits"))?;
     let channels = if fold && render_channels > 2 { 2 } else { render_channels };
     // The resampler's own length, so the planned count is the one it delivers.
@@ -2229,6 +2255,7 @@ impl StemBounce {
     /// One stem per audio, instrument and MIDI track that isn't inactive, into `dir`. A muted one gets a stem only when
     /// the mix still plays its pre-fader sends.
     pub fn new(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Self> {
+        check_bounce_window(BOUNCE_STEMS_ID, r)?;
         let s = e.session();
         if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
             return Err(EngineError::BadParams(BOUNCE_STEMS_ID.into(), "bounces are limited to 4 hours".into()));
@@ -3790,13 +3817,18 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// fails (a full disk, a drive that went away) leaves the old file whole (#2144). A file that
 /// can't be replaced that way is refused.
 ///
-/// On Linux and Windows the new file is written beside the old one and takes its place, so the
-/// old file is never written where it is. On macOS and the BSDs it is written where it is
+/// On Linux, macOS and Windows the new file is written beside the old one and takes its place, so
+/// the old file is never written where it is; the disk needs room for the new one beside it. If the
+/// app stops mid-export the old file is whole, and what was written so far stays beside it under a
+/// `.part` name, which later exports step over. On the BSDs the file is written where it is
 /// ([`write_in_place`]) with its old contents kept beside it meanwhile: a write that fails puts
 /// them back at once, but if that fails too (the error then names the copy) or the app stops
 /// mid-export, the file stays cut short, with the copy beside it, until the next export to that
 /// name puts the old contents back first. Nothing reopens an export the way a preset is reopened.
 /// The copy holds the old and the new contents, so the disk needs room for both beside the file.
+///
+/// On macOS a file that may be written but not replaced is refused: one whose access list or folder
+/// forbids deleting it, or one that can't be read, since what it carries is read from it.
 ///
 /// On Windows the swap needs the old file free to be renamed: a program that holds it open
 /// without sharing deletion blocks the export (the old file stays), where writing in place only
@@ -3828,14 +3860,14 @@ pub(crate) fn check_export_target(path: &str) -> Result<()> {
     if replaced.is_some() {
         // Where a file is replaced in place, what that refuses is checked: it needs the file open for
         // reading and writing, and a copy an interrupted save left beside it to be one that save kept.
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
         check_in_place_target(&path)?;
-        #[cfg(not(all(unix, not(target_os = "linux"))))]
+        #[cfg(not(all(unix, not(any(target_os = "linux", target_os = "macos")))))]
         let held = Held::open(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
-        // Linux puts a new file in its place, which must be able to take what the old one has. That is tried
+        // Linux and macOS put a new file in its place, which must be able to take what the old one has. That is tried
         // on one, made as the writer makes its own and removed again: whether an owner, group or access list
         // can be given depends on the folder and the volume as much as on the account.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let (tmp, new) = new_beside(&path)?;
             let kept = keep_permissions(&new, &path, Some(&held));
@@ -3895,11 +3927,11 @@ fn export_target(path: &str) -> Result<(PathBuf, Option<std::fs::Metadata>)> {
 /// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
 /// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
 /// is refused. A file it replaces keeps its permissions: on Unix its owner, group and mode (a new file is
-/// created private), and on Linux its access control list and security label; on Windows its
-/// access list and attributes, which there may mean writing it where it is ([`write_over`]).
-/// If they can't be kept, the old file stays. Other Unix systems keep
-/// access lists where no safe interface reaches them, so there a file is replaced in place by
-/// [`write_in_place`], which keeps it the same file.
+/// created private), on Linux its access control list and security label, and on macOS its access
+/// list, extended attributes, flags and creation date; on Windows its access list and attributes,
+/// which there may mean writing it where it is ([`write_over`]). If they can't be kept, the old file
+/// stays. The BSDs keep access lists where no safe interface reaches them, so there a file is
+/// replaced in place by [`write_in_place`], which keeps it the same file.
 pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return write_file(path, bytes);
@@ -3937,11 +3969,11 @@ fn replace_resolved(
     read_checked: bool,
     write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<()> {
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     if replaced.is_some() {
         return if read_checked { write_in_place(file, bytes, write) } else { write_in_place_unread(file, bytes, write) };
     }
-    #[cfg(not(all(unix, not(target_os = "linux"))))]
+    #[cfg(not(all(unix, not(any(target_os = "linux", target_os = "macos")))))]
     let _ = read_checked;
     let held = match replaced {
         Some(_) => Some(Held::open(file).map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?),
@@ -4016,15 +4048,20 @@ impl Held {
     /// Opens `file` for writing without changing it: a folder that takes new files is not leave
     /// to replace a file in it that this user may not write.
     fn open(file: &Path) -> std::io::Result<Held> {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
         let named = std::fs::symlink_metadata(file)?;
-        let opened = std::fs::OpenOptions::new().write(true).open(file)?.metadata()?;
+        #[cfg(target_os = "macos")]
+        refuse_locked(&named)?;
+        // Without waiting: a FIFO put under the name since it was looked at would wait here for a reader.
+        let opened = std::fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(file)?.metadata()?;
         if !opened.is_file() || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
             return Err(std::io::Error::other("not a regular file"));
         }
         if opened.nlink() > 1 {
             return Err(hard_link_export_error());
         }
+        #[cfg(target_os = "macos")]
+        refuse_undeletable(file)?;
         Ok(Held(opened, access_rules(file)?))
     }
 
@@ -4036,6 +4073,33 @@ impl Held {
             // One person's access can be taken off the list with the mode staying as it was.
             && access_rules(file)? == self.1;
         if same { Ok(()) } else { Err(changed_meanwhile()) }
+    }
+}
+
+/// Refuses a file that is locked in the Finder: the system's own answer to opening one for writing is
+/// "Operation not permitted", which doesn't say why.
+#[cfg(target_os = "macos")]
+fn refuse_locked(found: &std::fs::Metadata) -> std::io::Result<()> {
+    // `UF_IMMUTABLE` and `SF_IMMUTABLE` of `<sys/stat.h>`: locked by its owner, or by the system.
+    const LOCKED: u32 = 0x0002 | 0x0002_0000;
+    if std::os::macos::fs::MetadataExt::st_flags(found) & LOCKED != 0 {
+        return Err(std::io::Error::other("the file is locked; unlock it to replace it"));
+    }
+    Ok(())
+}
+
+/// Refuses a file this user may write but not delete, by its access list or its folder's: the swap
+/// needs that leave. Asked before anything is made beside it, since the new file takes on the same
+/// list and could then not be removed again either.
+#[cfg(target_os = "macos")]
+fn refuse_undeletable(file: &Path) -> std::io::Result<()> {
+    use rustix::io::Errno;
+    // `_DELETE_OK` of `<sys/unistd.h>`: the question the system asks itself when a file is renamed over this one.
+    match rustix::fs::access(file, rustix::fs::Access::from_bits_retain(1 << 12)) {
+        Err(Errno::ACCESS | Errno::PERM) => Err(std::io::Error::other(
+            "you may change this file but not replace it, because its access list or its folder forbids deleting it; choose a new path",
+        )),
+        asked => Ok(asked?),
     }
 }
 
@@ -4244,7 +4308,8 @@ fn swap_in(
 }
 
 /// Gives the file [`write_file_replacing`] writes the owner, group and mode of the file `old` it
-/// replaces, and on Linux its access control list and security label. Where the owner can't be given
+/// replaces, on Linux its access control list and security label, and on macOS all else it carries
+/// ([`take_on`]). Where the owner can't be given
 /// (only root can give a file away), the new file is this account's, as after a session save. If the
 /// group can't be given while the old group had more access than everyone else, the save fails and
 /// the old file stays: that access would be lost or go to another group. A group with no more access
@@ -4256,6 +4321,9 @@ fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let Some(Held(held, rules)) = replaced else { return Ok(()) };
     let mode = held.mode() & 0o777;
+    // First: the copy it makes also gives the new file a group, which need not be the old one's.
+    #[cfg(target_os = "macos")]
+    take_on(file, old, held)?;
     let ours = file.metadata()?;
     // Another account's file gets its owner back where this account may give files away. Where it may not,
     // the new file is this account's, as after a session save, with the old group and mode.
@@ -4273,6 +4341,80 @@ fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -
 
 #[cfg(not(unix))]
 fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&Held>) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Gives the new, still empty `file` what `old` carries besides its bytes and its mode: access list,
+/// extended attributes (the Finder's tags among them), flags and creation date. No safe call reads or
+/// sets an access list, so the system copies the whole file: [`std::fs::copy`] onto a file that
+/// exists brings everything along. (Onto a free name it makes a clone, which leaves the list behind.)
+/// Both files are named by their open handles, so nothing put under their names meanwhile is
+/// touched. `old` is read from its end, so none of its bytes come along: there may be no room for
+/// them. As on any file made there, the entries the folder hands down are on the new file's list as
+/// well. Entries the old file was handed down by another folder, which it was moved out of, are lost:
+/// the system doesn't copy those, and no safe call shows that they are there.
+///
+/// The copy sets the mode first and the list last. So all goes by way of a file without a name, which
+/// is made private in between: `file` stays private until it has the whole list, and the caller gives
+/// it the mode after that. The copy also hands on the group, so on APFS and Mac OS Extended that file is
+/// made in `old`'s folder, where it starts with the group a new file there gets. Elsewhere macOS may keep
+/// attributes in a second file it finds by the first one's name, as it does on FAT and exFAT, and that
+/// file has no name by then: it is made in the system's temporary folder, and gives `file` the group of
+/// that folder. Its name is removed before anything is copied to it, or nothing is.
+#[cfg(target_os = "macos")]
+fn take_on(file: &std::fs::File, old: &Path, held: &std::fs::Metadata) -> std::io::Result<()> {
+    use rustix::fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr};
+    use rustix::io::Errno;
+    use std::io::Seek as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::macos::fs::FileTimesExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    const QUARANTINE: &str = "com.apple.quarantine";
+    let folder = old.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Without waiting for a writer, should a FIFO have taken the name: it is refused below.
+    let mut old = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(old)?;
+    let found = old.metadata()?;
+    if (found.dev(), found.ino()) != (held.dev(), held.ino()) {
+        return Err(changed_meanwhile());
+    }
+    old.seek(std::io::SeekFrom::End(0))?;
+    let copy = |from: &std::fs::File, to: &std::fs::File| -> std::io::Result<()> {
+        std::fs::copy(format!("/dev/fd/{}", from.as_raw_fd()), format!("/dev/fd/{}", to.as_raw_fd()))?;
+        // The bytes of a file the system keeps compressed are among its attributes, and came along.
+        to.set_len(0)?;
+        (&mut &*to).rewind()
+    };
+    let volume = rustix::fs::fstatfs(&old)?.f_fstypename.map(|c| c.to_ne_bytes()[0]);
+    let scratch = if volume.starts_with(b"apfs\0") || volume.starts_with(b"hfs\0") {
+        tempfile::NamedTempFile::new_in(folder)?
+    } else {
+        tempfile::NamedTempFile::new()?
+    };
+    // Not `tempfile_in` or `tempfile`, which say nothing when they can't remove the name.
+    let (nameless, name) = scratch.into_parts();
+    name.close()?;
+    copy(&old, &nameless)?;
+    nameless.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    copy(&nameless, file)?;
+    // The one attribute the system doesn't copy as it is: it may put a quarantine mark of its own on a new
+    // file. The new file gets the old one's, or none if that had none.
+    let mut mark = [0u8; 4096];
+    let kept = match fgetxattr(&old, QUARANTINE, &mut mark[..]) {
+        Ok(len) => fsetxattr(file, QUARANTINE, &mark[..len], XattrFlags::empty()),
+        Err(Errno::NOATTR) => fremovexattr(file, QUARANTINE),
+        Err(err) => Err(err),
+    };
+    match kept {
+        Ok(()) | Err(Errno::NOATTR | Errno::NOTSUP) => {}
+        Err(err) => return Err(err.into()),
+    }
+    // The copy brings the old date of the last change, which would stay on a file nothing is written to, and a
+    // creation date no later than that. A volume that keeps no creation date is no reason to refuse the save.
+    let mut times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+    if let Ok(created) = held.created() {
+        times = times.set_created(created);
+    }
+    let _ = file.set_times(times);
     Ok(())
 }
 
@@ -4295,8 +4437,30 @@ fn access_rules(file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
     ACCESS_RULES.into_iter().map(rule).collect()
 }
 
+/// No safe call reads an access list on macOS. Changing it moves the file's time of last change,
+/// which stands for it here, so a change to anything else about the file counts too. A volume that
+/// keeps whole seconds (Mac OS Extended) gives two changes made in one second the same time, so where
+/// the file was last changed in the second that is now running, that second is waited out before the
+/// time is taken: a later change then moves it. On a network volume that time says nothing: the server
+/// may still move it for a file just written.
+#[cfg(target_os = "macos")]
+fn access_rules(file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
+    use std::os::unix::fs::MetadataExt as _;
+    // `MNT_LOCAL` of `<sys/mount.h>`.
+    if rustix::fs::statfs(file)?.f_flags & 0x1000 == 0 {
+        return Ok(Vec::new());
+    }
+    let mut now = std::fs::symlink_metadata(file)?;
+    let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    if now.ctime_nsec() == 0 && u64::try_from(now.ctime()) == Ok(clock.as_secs()) {
+        std::thread::sleep(std::time::Duration::from_secs(1) - std::time::Duration::from_nanos(clock.subsec_nanos().into()));
+        now = std::fs::symlink_metadata(file)?;
+    }
+    Ok(vec![Some(format!("{}.{}", now.ctime(), now.ctime_nsec()).into_bytes())])
+}
+
 /// Other Unix systems replace a file in place, so it is never compared with an earlier look at it.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn access_rules(_file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
     Ok(Vec::new())
 }
@@ -4367,8 +4531,9 @@ fn keep_other_attributes(file: &std::fs::File, old: &Path, rules: &[&str]) -> st
     Ok(())
 }
 
-/// Other Unix systems replace a file in place ([`write_in_place`]), so it keeps its access rules
-/// and only a new file, which has none to copy, comes here.
+/// On macOS [`take_on`] has given the new file its access list. Other Unix systems replace a file in
+/// place ([`write_in_place`]), so it keeps its access rules and only a new file, which has none to
+/// copy, comes here.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn keep_access_rules(_file: &std::fs::File, _old: &Path, _rules: &[Option<Vec<u8>>], _same_group: bool) -> std::io::Result<()> {
     Ok(())
@@ -4384,7 +4549,7 @@ fn keep_access_rules(_file: &std::fs::File, _old: &Path, _rules: &[Option<Vec<u8
 /// the copy is kept and the error names it. The file is locked while it is written, so two saves
 /// of it can't mix, and it ends at the last byte written. `write` puts the new bytes in the opened
 /// file.
-#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
 pub(crate) fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
     // The old contents are read to keep a copy of them, so reading the file must be allowed too.
     crate::file_access::check_read(file).map_err(EngineError::Io)?;
@@ -4394,7 +4559,7 @@ pub(crate) fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std:
 /// Opens `file` for [`write_in_place_unread`], which reads and writes it. As a file replaced whole
 /// is checked ([`Held`]): only this one regular file is written, never another name of it through
 /// a hard link (#1359).
-#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
 fn open_in_place(file: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::MetadataExt as _;
     let f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
@@ -4411,7 +4576,7 @@ fn open_in_place(file: &Path) -> std::io::Result<std::fs::File> {
 /// Whether [`write_in_place_unread`] gets as far as writing `file`: what it refuses before it
 /// changes anything. Changes nothing, not even a copy an interrupted save left, which only a save
 /// puts back or removes.
-#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
 fn check_in_place_target(file: &Path) -> Result<()> {
     let failed = |err: std::io::Error| EngineError::Io(format!("{}: {err}", file.display()));
     let target = open_in_place(file).and_then(|f| f.metadata()).map_err(failed)?;
@@ -4426,7 +4591,7 @@ fn check_in_place_target(file: &Path) -> Result<()> {
 
 /// [`write_in_place`] for a caller that only writes the file (an export): it need not be allowed
 /// to read it. The old contents are still read here to keep the copy, and go nowhere else.
-#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
 fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
     use std::io::{Read as _, Seek as _, Write as _};
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -4502,7 +4667,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
 /// writes the file. It exists only while a save runs, or after one stopped partway.
 #[cfg(unix)]
 fn saving_backup(file: &Path) -> PathBuf {
-    name_beside(file, ".old-while-saving")
+    name_beside(render::LONGEST_NAME, file, ".old-while-saving")
 }
 
 /// `path`, or the file it links to: a save writes through a link at the name it is given.
@@ -4520,7 +4685,7 @@ const SAVING_COPY_MAGIC: &[u8] = b"soundcraft copy while saving 1\n";
 
 /// A copy [`write_in_place`] keeps: which file it is for (device and inode, as a save in place keeps
 /// them), then the file's old contents and the new ones being written.
-#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
 fn encode_saving_copy(dev: u64, ino: u64, old: &[u8], new: &[u8]) -> Vec<u8> {
     let mut record = SAVING_COPY_MAGIC.to_vec();
     record.extend_from_slice(format!("{dev} {ino} {} {}\n", old.len(), new.len()).as_bytes());
@@ -4581,16 +4746,36 @@ pub fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
 }
 
 /// Removes a copy [`write_in_place`] left beside `file` once that file has been replaced by another
-/// or is gone, so the copy is never written over the new one.
+/// or is gone, so the copy is never written over the new one. `file` is locked meanwhile, as a save
+/// in place locks it, so no such save puts its own copy under the name between the look and the
+/// removal. The copy stays while another holds that lock, and where `file` can't be opened to take it.
 #[cfg(unix)]
 fn discard_saving_copy(file: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let _lock = match std::fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(file) {
+        Ok(target) => match target.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            // Where the file system has no locks, the copy is settled anyway, as a save goes ahead.
+            Ok(()) | Err(std::fs::TryLockError::Error(_)) => Some(FileLock { file: target }),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Ok(()),
+    };
     let backup = saving_backup(file);
     match std::fs::symlink_metadata(&backup) {
-        Ok(m) if m.is_file() && std::os::unix::fs::MetadataExt::nlink(&m) <= 1 => {
+        Ok(m) if m.is_file() && m.nlink() <= 1 => {
             // Only a copy this save made is removed: a file of the user's that has this name is left alone.
-            let is_copy =
-                crate::file_access::check_read(&backup).is_ok() && std::fs::read(&backup).is_ok_and(|record| decode_saving_copy(&record).is_some());
-            if !is_copy {
+            let record = crate::file_access::check_read(&backup).ok().and_then(|()| std::fs::read(&backup).ok());
+            let Some((dev, ino, ..)) = record.as_deref().and_then(decode_saving_copy) else {
+                return Ok(());
+            };
+            // A copy for the very file under the name still guards it: an older version, which writes in place, can
+            // be writing the file just swapped in. It stays too if that can't be told.
+            let guards = match std::fs::symlink_metadata(file) {
+                Ok(now) => (now.dev(), now.ino()) == (dev, ino),
+                Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+            };
+            if guards {
                 return Ok(());
             }
             crate::file_access::check_write(&backup).map_err(EngineError::Io)?;
@@ -4730,9 +4915,11 @@ pub(crate) mod access_for_tests {
 }
 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
+/// They leave two bytes free: on a disk with no place for a file's attributes, macOS keeps them in
+/// a second file named "._" and the first one's name.
 pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     let (file, pid) = (file.to_path_buf(), std::process::id());
-    (0..8).map(move |n| name_beside(&file, &format!(".{pid}-{n}.part")))
+    (0..8).map(move |n| name_beside(render::LONGEST_NAME - "._".len(), &file, &format!(".{pid}-{n}.part")))
 }
 
 /// "~" and 16 digits that tell a name cut short from others that start the same: FNV-1a over all of its bytes, so the
@@ -4752,9 +4939,10 @@ fn name_mark(name: &[u8]) -> String {
 /// doesn't, the name before the number still tells the files apart. That holds only for a name
 /// of valid UTF-8 that stays whole in front of the number. Any other name (one cut short, or with
 /// bytes that are no text) gets its number from its exact bytes, as a long name does, since
-/// what is left of it in front of the number can't tell it from another.
-fn name_beside(file: &Path, ending: &str) -> PathBuf {
-    let room = render::LONGEST_NAME.saturating_sub(ending.len());
+/// what is left of it in front of the number can't tell it from another. The name is `longest`
+/// bytes at most.
+fn name_beside(longest: usize, file: &Path, ending: &str) -> PathBuf {
+    let room = longest.saturating_sub(ending.len());
     // Capital digits count too: some disks take both spellings for one name.
     let ends_as_shortened = |name: &OsStr| {
         let end = name.as_encoded_bytes().last_chunk::<17>();
@@ -4765,7 +4953,8 @@ fn name_beside(file: &Path, ending: &str) -> PathBuf {
             // The name stays whole in front of the number (the mark is "~" and 16 digits) only when it leaves room for it.
             let whole = name.len().saturating_add(1 + 16) <= room;
             let spelled = match name.to_str() {
-                Some(text) if whole => fold_case(text).into(),
+                // Not `fold_case`: a copy left by an older version is looked for by the name it gave.
+                Some(text) if whole => text.to_lowercase().into(),
                 _ => name.to_os_string(),
             };
             let mark = name_mark(spelled.as_encoded_bytes());
@@ -4969,10 +5158,11 @@ fn file_name(path: &str) -> Option<String> {
     path.rsplit(['/', '\\']).next().map(fold_case)
 }
 
-/// A file name as take names are compared: lowercased on every system, as the folder may be on a
-/// volume that ignores case whatever the system. Where case matters, that only skips a free name.
+/// A file name as take names are compared: lowercased and in its composed Unicode form (NFC) on every system, as the
+/// folder may be on a volume that ignores case, or, as on a Mac, finds a file by either form of its name (`한` as one
+/// character or as its three letters), whatever the system. Where they matter, that only skips a free name.
 fn fold_case(name: &str) -> String {
-    name.to_lowercase()
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&name.to_lowercase()).into_owned()
 }
 
 /// Whether `names` (a folder's file names) hold a later part ([`take_part`]: `Vox_02-2.wav`,
@@ -6107,7 +6297,7 @@ mod export_replacement_tests {
     }
     /// A file that already has the name the new file would be written under is not this
     /// export's: it is left as it is, and the export goes through another name.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn an_export_does_not_touch_a_file_that_has_its_temporary_name() {
         let dir = scratch("temp-taken");
@@ -6119,6 +6309,47 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's");
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing else is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The old file is whole while the new one is written, and stays so when the app stops in the
+    /// middle (here: a panic, after which nothing is cleaned up). The next export goes through
+    /// beside what that one left.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn an_export_that_stops_halfway_leaves_the_old_file_whole() {
+        use std::io::Write as _;
+        let dir = scratch("stopped");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"long old contents").unwrap();
+        let found = std::fs::metadata(&path).unwrap();
+        let stopped = std::panic::catch_unwind(|| {
+            replace_resolved(&path, Some(&found), b"half of the new", false, |file, bytes| {
+                file.write_all(&bytes[..bytes.len() / 2])?;
+                panic!("the app quit during the export")
+            })
+        });
+        assert!(stopped.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"long old contents");
+        write_file(path.to_str().unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| *p != path).collect();
+        assert!(matches!(&left[..], [part] if part.extension().is_some_and(|e| e == "part")), "{left:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A name typed with other capitals, or with its accents spelled the other way, is the file that is there to a
+    /// disk that takes both for one: that file is replaced, and no second one appears.
+    #[test]
+    fn an_export_under_another_spelling_of_the_name_replaces_the_one_file() {
+        let dir = scratch("spelling");
+        for (there, typed) in [("Kick.mid", "KICK.MID"), ("To\u{308}ne.mid", "T\u{f6}ne.mid")] {
+            std::fs::write(dir.join(there), b"old").unwrap();
+            if dir.join(typed).exists() {
+                write_file(dir.join(typed).to_str().unwrap(), b"new").unwrap();
+                assert_eq!(std::fs::read(dir.join(there)).unwrap(), b"new");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            }
+            std::fs::remove_file(dir.join(there)).unwrap();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// A name near the longest a file system takes leaves no room for the temporary file's ending,
@@ -6139,6 +6370,16 @@ mod export_replacement_tests {
             std::fs::remove_file(&path).unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A file with a long name can carry attributes on a disk where macOS keeps them in a second file, "._" and the
+    /// name: the file that is to take them on has a name that leaves as much room.
+    #[test]
+    fn the_temporary_name_of_a_long_one_leaves_room_for_the_attributes_file() {
+        for name in ["a".repeat(241), "a".repeat(253), "音".repeat(84)] {
+            for temp in temp_names(Path::new(&name)) {
+                assert!("._".len() + temp.as_os_str().len() <= 255, "{temp:?}");
+            }
+        }
     }
     /// A file whose name is what another's is cut short to is told apart from it: saving it leaves
     /// the copy an interrupted save of the other one kept, so that one can still be put back.
@@ -6172,7 +6413,7 @@ mod export_replacement_tests {
     /// the two names stay apart.
     #[test]
     fn the_copy_of_a_name_like_a_shortened_one_is_found_by_its_other_spelling() {
-        let beside = |name: &str| name_beside(Path::new(name), ".old-while-saving").to_str().unwrap().to_string();
+        let beside = |name: &str| name_beside(render::LONGEST_NAME, Path::new(name), ".old-while-saving").to_str().unwrap().to_string();
         let (small, capitals) = (beside("vöx~0123456789abcdef"), beside("VÖX~0123456789ABCDEF"));
         assert_eq!(small.to_lowercase(), capitals.to_lowercase());
         assert_ne!(small, capitals);
@@ -6182,7 +6423,7 @@ mod export_replacement_tests {
     /// are no text) get numbers from their exact bytes, so two files never share a copy's name.
     #[test]
     fn names_the_cut_or_the_text_cannot_tell_apart_get_their_own_copy_names() {
-        let beside = |name: &OsStr| name_beside(Path::new(name), ".old-while-saving");
+        let beside = |name: &OsStr| name_beside(render::LONGEST_NAME, Path::new(name), ".old-while-saving");
         let cut = |tail: &str| beside(OsStr::new(&format!("{}~{tail}", "a".repeat(220))));
         assert_ne!(cut("0123456789abcdef"), cut("0123456789ABCDEF"));
         #[cfg(unix)]
@@ -6275,7 +6516,7 @@ mod export_replacement_tests {
     /// Access taken away from the file while its export is being written is not given back by
     /// the new file, which was made with the mode the old one had: nothing is replaced. (Where a
     /// file is written in place it stays the same file, and there is nothing to undo.)
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_export_does_not_undo_a_mode_changed_while_it_was_written() {
         let dir = scratch("mode-changed");
@@ -6359,7 +6600,7 @@ mod export_replacement_tests {
     }
     /// A file replaced by another while its export is being written is not replaced again: the
     /// export was for the file found at the start.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn an_export_does_not_replace_a_file_put_there_while_it_was_written() {
         let dir = scratch("file-changed");
@@ -6572,8 +6813,7 @@ mod export_replacement_tests {
         assert_eq!(get(&path), "kept");
         std::fs::remove_dir_all(dir).unwrap();
     }
-    /// macOS: an access-control entry on the old file is still on it after an export, which
-    /// writes the file where it is.
+    /// macOS: an access-control entry of the old file is on the one that takes its place.
     #[cfg(target_os = "macos")]
     #[test]
     fn export_replacement_keeps_the_macos_access_control_list() {
@@ -6591,6 +6831,183 @@ mod export_replacement_tests {
         write_file(path.to_str().unwrap(), b"new").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert!(listed(&path).contains("everyone allow read"), "{}", listed(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Runs a macOS tool on `path`; false when it fails.
+    #[cfg(target_os = "macos")]
+    fn tool(line: &[&str], path: &Path) -> bool {
+        std::process::Command::new(line[0]).args(&line[1..]).arg(path).status().is_ok_and(|s| s.success())
+    }
+    /// The extended attributes of `path` and the entries of its access list, a line each.
+    #[cfg(target_os = "macos")]
+    fn carried(path: &Path) -> Vec<String> {
+        let lines = |line: &[&str]| {
+            let out = std::process::Command::new(line[0]).args(&line[1..]).arg(path).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        lines(&["xattr", "-l"]).into_iter().chain(lines(&["ls", "-lde"]).into_iter().skip(1)).collect()
+    }
+    /// macOS: the new file has the old one's access list, attributes (a tag, the quarantine mark), flags and creation
+    /// date before a byte is written to it, and starts empty: none of the old bytes are ever in it, not even those of
+    /// a file the system keeps compressed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_new_file_has_all_the_old_one_carries_but_its_bytes() {
+        use std::io::{Seek as _, Write as _};
+        use std::os::macos::fs::{FileTimesExt as _, MetadataExt as _};
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("macos-carried");
+        let (plain, packed) = (dir.join("plain.txt"), dir.join("packed.txt"));
+        std::fs::write(&plain, "old contents ".repeat(20_000)).unwrap();
+        assert!(tool(&["ditto", "--hfsCompression", plain.to_str().unwrap()], &packed));
+        for path in [&plain, &packed] {
+            for line in [
+                &["chmod", "+a", "everyone deny execute"][..],
+                &["chmod", "+a", "_www allow read"],
+                &["xattr", "-w", "com.apple.metadata:_kMDItemUserTags", "a tag"],
+                &["xattr", "-w", "com.apple.quarantine", "0081;5f000000;Test;"],
+                &["chflags", "hidden"],
+            ] {
+                assert!(tool(line, path), "{line:?}");
+            }
+            let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            std::fs::File::open(path).unwrap().set_times(std::fs::FileTimes::new().set_created(long_ago).set_modified(long_ago)).unwrap();
+            let (before, found) = (carried(path), std::fs::metadata(path).unwrap());
+            assert!(before.len() >= 4, "{before:?}");
+            // It stays private until the caller gives it the mode, when it has the whole list.
+            let (tmp, part) = new_beside(path).unwrap();
+            take_on(&part, path, &found).unwrap();
+            assert_eq!((part.metadata().unwrap().mode() & 0o777, part.metadata().unwrap().len()), (0o600, 0));
+            assert!(part.metadata().unwrap().modified().unwrap() > found.modified().unwrap(), "it changes now, also if nothing is written to it");
+            assert_eq!(carried(&tmp), before);
+            std::fs::remove_file(&tmp).unwrap();
+            replace_resolved(path, Some(&found), b"new", false, |file, bytes| {
+                assert_eq!((file.metadata()?.len(), file.stream_position()?), (0, 0));
+                assert_eq!(carried(&temp_names(path).next().unwrap()), before);
+                file.write_all(bytes)
+            })
+            .unwrap();
+            let now = std::fs::metadata(path).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"new");
+            assert_eq!(carried(path), before);
+            assert_ne!(now.st_ino(), found.st_ino(), "it is a new file");
+            // Compressed is what its bytes were (`UF_COMPRESSED`), not what it is.
+            assert_eq!(now.st_flags(), found.st_flags() & !0x20);
+            assert_eq!(now.created().unwrap(), long_ago);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// macOS: an old file of a group this user isn't in. In a folder of that group the new file starts with it and keeps
+    /// it. In a folder of another group it can't have it: if the old group may do more than everyone else, the export is
+    /// refused, also when asked beforehand, and the old file stays. If not, the new file has the folder's group, the old
+    /// mode and all else the old file carries.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_of_another_group_is_replaced_only_if_that_group_has_no_more_access() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = scratch("macos-other-group");
+        // What is made in a folder has its group, and few users are in that of /tmp. Moving a file keeps its group.
+        let shared = Path::new("/tmp").join(format!("sc-other-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&shared);
+        std::fs::create_dir(&shared).unwrap();
+        let (made, probe) = (shared.join("made"), dir.join("probe"));
+        std::fs::write(&probe, b"").unwrap();
+        let theirs = std::fs::metadata(&shared).unwrap().gid();
+        if std::fs::metadata(&probe).unwrap().gid() == theirs || std::os::unix::fs::chown(&probe, None, Some(theirs)).is_ok() {
+            eprintln!("this user is in the group of /tmp; skipping");
+            let _ = (std::fs::remove_dir_all(shared), std::fs::remove_dir_all(dir));
+            return;
+        }
+        std::fs::remove_file(&probe).unwrap();
+        for (folder, mode) in [(&dir, 0o664), (&dir, 0o644), (&shared, 0o664), (&shared, 0o644)] {
+            let path = folder.join("existing.mid");
+            std::fs::write(&made, b"old contents").unwrap();
+            std::fs::rename(&made, &path).unwrap();
+            assert!(
+                tool(&["chmod", "+a", "_www allow read"], &path) && tool(&["xattr", "-w", "com.apple.metadata:_kMDItemUserTags", "a tag"], &path)
+            );
+            let (before, name) = (carried(&path), path.to_str().unwrap());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            if folder == &dir && mode == 0o664 {
+                for refused in [check_export_target(name), write_file(name, b"new")] {
+                    assert!(refused.is_err_and(|e| e.to_string().contains(GROUP_NOT_KEPT)), "{name}");
+                    assert_eq!((std::fs::read(&path).unwrap().as_slice(), std::fs::metadata(&path).unwrap().gid()), (&b"old contents"[..], theirs));
+                    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1, "nothing is left beside it");
+                }
+            } else {
+                check_export_target(name).unwrap();
+                write_file(name, b"new").unwrap();
+                let now = std::fs::metadata(&path).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), b"new");
+                assert_eq!((carried(&path), now.mode() & 0o777), (before, mode), "{name}");
+                assert_eq!(now.gid() == theirs, folder == &shared, "{name}");
+                assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1, "no temporary file is left");
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+        let _ = (std::fs::remove_dir_all(shared), std::fs::remove_dir_all(dir));
+    }
+    /// macOS: a quarantine mark the system puts on the new file doesn't stay when the old one had none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_new_file_is_not_quarantined_when_the_old_one_was_not() {
+        let dir = scratch("macos-quarantine");
+        let (path, new) = (dir.join("existing.mid"), dir.join("new.part"));
+        std::fs::write(&path, b"old").unwrap();
+        let file = std::fs::File::create(&new).unwrap();
+        assert!(tool(&["xattr", "-w", "com.apple.quarantine", "0081;5f000000;Test;"], &new));
+        keep_permissions(&file, &path, Some(&Held::open(&path).unwrap())).unwrap();
+        assert_eq!(carried(&new), carried(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// macOS: a file that can't be replaced whole is refused, with the reason and before anything is
+    /// made beside it: one that is locked, one whose access list forbids deleting it (the new file
+    /// would have that list too, and could not be taken away again), and one that can't be read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_can_be_written_but_not_replaced_is_refused_with_the_reason() {
+        let dir = scratch("macos-refused");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"old contents").unwrap();
+        for (set, undo, reason) in [
+            (&["chflags", "uchg"][..], &["chflags", "nouchg"][..], "locked"),
+            (&["chmod", "+a", "everyone deny delete"], &["chmod", "-N"], "forbids deleting it"),
+            (&["chmod", "200"], &["chmod", "600"], "denied"),
+        ] {
+            assert!(tool(set, &path), "{set:?}");
+            // Root reads a file whatever its mode: there is nothing to refuse.
+            let refused = reason != "denied" || std::fs::File::open(&path).is_err();
+            let asked = if refused { check_export_target(path.to_str().unwrap()) } else { Ok(()) };
+            let result = if refused { write_file(path.to_str().unwrap(), b"new") } else { Ok(()) };
+            let left = std::fs::read_dir(&dir).unwrap().count();
+            assert!(tool(undo, &path), "{undo:?}");
+            for result in [asked, result] {
+                assert!(!refused || result.is_err_and(|e| e.to_string().contains(reason)), "{set:?}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), b"old contents");
+            assert_eq!(left, 1, "nothing is left beside it: {set:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// macOS: one person's access taken off the list while the export is written, which leaves the mode as it was, is
+    /// not given back by the new file.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_export_does_not_undo_a_macos_access_list_changed_while_it_was_written() {
+        let dir = scratch("macos-acl-changed");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"old").unwrap();
+        assert!(tool(&["chmod", "+a", "_www allow read"], &path));
+        let found = std::fs::metadata(&path).unwrap();
+        let result = replace_resolved(&path, Some(&found), b"new", false, |file, bytes| {
+            assert!(tool(&["chmod", "-a", "_www allow read"], &path));
+            std::io::Write::write_all(file, bytes)
+        });
+        assert!(result.is_err_and(|e| e.to_string().contains("changed while the new one was being written")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(!carried(&path).iter().any(|line| line.contains("_www")), "{:?}", carried(&path));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// Windows: an access-control entry of the old file's own (not inherited from the folder) is
@@ -6741,7 +7158,7 @@ mod export_replacement_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Saving in place, as macOS and FreeBSD replace a preset, keeps the same file. A write that
+    /// Saving in place, as FreeBSD replaces a preset, keeps the same file. A write that
     /// fails halfway puts the old contents back and leaves nothing beside the preset. It runs on
     /// every Unix so Linux CI covers it.
     #[cfg(unix)]
@@ -6770,9 +7187,9 @@ mod export_replacement_tests {
     }
 
     /// A user's file named like the copy an interrupted save keeps is not that copy: saving a preset,
-    /// new or replaced, leaves it alone. Where a replacement is written in place (Unix other than
-    /// Linux), that file is in the way of the copy such a save keeps, so replacing the preset is
-    /// refused, naming it, and both files stay as they were.
+    /// new or replaced, leaves it alone. Where a replacement is written in place (the BSDs), that
+    /// file is in the way of the copy such a save keeps, so replacing the preset is refused, naming
+    /// it, and both files stay as they were.
     #[test]
     fn saving_keeps_a_users_file_named_like_the_saving_copy() {
         let dir = scratch("users-copy-name");
@@ -6781,7 +7198,7 @@ mod export_replacement_tests {
         std::fs::write(&theirs, b"my own notes").unwrap();
         write_file_replacing(file.to_str().unwrap(), b"first").unwrap();
         let second = write_file_replacing(file.to_str().unwrap(), b"second");
-        if cfg!(all(unix, not(target_os = "linux"))) {
+        if cfg!(all(unix, not(any(target_os = "linux", target_os = "macos")))) {
             let err = second.expect_err("a replacement in place is refused while the user's file holds the copy's name").to_string();
             assert!(err.contains("old-while-saving"), "the refusal names the file in the way: {err}");
             assert_eq!(std::fs::read(&file).unwrap(), b"first", "the preset was not touched");

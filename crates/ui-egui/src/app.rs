@@ -1,7 +1,7 @@
 use super::services::Services;
 use super::state::MainWindow;
 use super::{
-    ControlRequest, Engine, Gesture, HashMap, HashSet, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId,
+    ControlRequest, Engine, Gesture, HashMap, HashSet, METER_BARS, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId,
     TransportRequest, Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus,
     midi_editor, mix_window, opening, ops_windows, palette, panels, plugin_crash, preferences, recovery, sampler_window, score_editor, shortcuts,
     theme, updates_ui, video_track, video_window, windows,
@@ -57,6 +57,7 @@ impl SoundApp {
             player: None,
             recorder: None,
             record_start: 0,
+            drawing_separate_mix: false,
             record_heard_lag: 0,
             punch: None,
             selection_cued: false,
@@ -773,7 +774,8 @@ impl SoundApp {
         }
         // Here, not in logic(): a covered or minimized window runs only logic(), with no vsync to pace it.
         if self.meters_live() {
-            let hz = if self.ui.window == MainWindow::Mix { 60 } else { 30 };
+            let smooth_scroll = self.is_playing() && self.engine.session().edit.scrolling == "continuous";
+            let hz = if self.ui.window == MainWindow::Mix || smooth_scroll { 60 } else { 30 };
             ctx.request_repaint_after(std::time::Duration::from_millis(1000 / hz));
         } else if self.main_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));

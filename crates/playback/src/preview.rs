@@ -303,13 +303,16 @@ impl PreviewOut {
     }
 }
 
-/// A decoded block as left and right, each speaker of `format` at the level a fold-down gives it.
+/// A decoded block as left and right, each speaker of `format` at the level a fold-down gives it. Ambisonics has no
+/// speakers: its first channel, which hears all around, plays on both sides.
 /// Samples that aren't numbers are silent.
 fn fold(block: &[Vec<f32>], format: ChannelFormat) -> [Vec<f32>; 2] {
     let frames = block.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = [vec![0.0; frames], vec![0.0; frames]];
-    for (channel, speaker) in block.iter().zip(format.speakers()) {
-        let (l, r) = itu_stereo_fold(*speaker);
+    let speakers = format.speakers();
+    let around = std::f32::consts::FRAC_1_SQRT_2;
+    let gains = speakers.iter().map(|speaker| itu_stereo_fold(*speaker)).chain(speakers.is_empty().then_some((around, around)));
+    for (channel, (l, r)) in block.iter().zip(gains) {
         for (side, gain) in out.iter_mut().zip([l, r]) {
             if gain != 0.0 {
                 for (o, x) in side.iter_mut().zip(channel) {
@@ -629,6 +632,15 @@ mod tests {
         out.mix(&ring, &mut buf, 2);
         assert!(buf[0] > 0.45 && buf.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).all(|w| w[0] - w[1] < 0.01), "no jump");
         assert!(buf[8191] < 1e-3, "{}", buf[8191]);
+    }
+
+    #[test]
+    fn an_ambisonics_file_plays_its_first_channel_on_both_sides() {
+        let block: Vec<Vec<f32>> = (0..25).map(|c| vec![if c == 0 { 0.5 } else { -1.0 }; 4]).collect();
+        let format = ChannelFormat::Ambisonics(4);
+        let sides = fold(&block, format);
+        assert!(sides.iter().flatten().all(|x| *x > 0.0), "{sides:?}");
+        assert_eq!(sides.to_vec(), soundcraft_mix::fold_down_stereo(format, &block), "as loud as a bounce folded down to stereo");
     }
 
     #[test]

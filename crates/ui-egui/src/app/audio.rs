@@ -1,4 +1,4 @@
-use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
 type StoredStates = std::collections::BTreeMap<(soundcraft_model::TrackId, usize), Option<Vec<u8>>>;
@@ -988,14 +988,20 @@ fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
 }
 
 /// Fold one reading into a strip's meter. `peak` is the stereo pair (a mono strip repeats its one
-/// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`.
+/// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`,
+/// and the last bar takes the loudest of the channels that have none of their own.
 pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
     // Instant attack, ~26 dB/s release, 2 s peak hold.
     let fall = 10f32.powf(-26.0 * dt / 20.0);
     // Each channel times its own hold, so activity on one channel cannot keep another's hold up.
     let channels = d.level.iter_mut().zip(&mut d.hold).zip(&mut d.hold_age).enumerate();
     for (c, ((lvl, hold), age)) in channels {
-        let v = if c < 2 { peak.get(c) } else { peaks.get(c) }.copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let of = match c {
+            0 | 1 => peak.get(c..=c),
+            _ if c + 1 == METER_BARS => peaks.get(c..),
+            _ => peaks.get(c..=c),
+        };
+        let v = of.unwrap_or_default().iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max);
         let nv = if v >= *lvl { v } else { (*lvl * fall).max(v) };
         *lvl = if nv < 1e-5 { 0.0 } else { nv };
         if v >= *hold {
@@ -1046,6 +1052,17 @@ mod tests {
         let c = d.level.get(2).copied().unwrap_or_default();
         assert!(c > 0.0 && c < 0.3, "C falls, not drops: {c}");
         assert_eq!(d.hold.get(2).copied(), Some(0.3));
+    }
+
+    #[test]
+    fn a_strip_with_more_channels_than_bars_shows_the_rest_on_its_last_bar() {
+        let mut d = MeterDisplay::default();
+        let mut peaks = [0.1; 64];
+        peaks[40] = 1.0;
+        feed_meter(&mut d, [0.1, 0.1], &peaks, 0.0, 0.05);
+        assert_eq!(d.level.last(), Some(&1.0));
+        assert!(d.clip, "a clip on a channel without a bar lights the clip light");
+        assert!(d.level.iter().rev().skip(1).all(|v| *v == 0.1));
     }
 
     #[test]

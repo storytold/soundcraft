@@ -386,6 +386,149 @@ fn hold_clears_when_playhead_returns_or_transport_stops() {
     );
 }
 
+#[test]
+fn continuous_scroll_tracks_centered_playhead_and_pauses_on_manual_pan() {
+    // 1000 px wide at 100 samples/px -> half-window is 50_000 samples.
+    assert_eq!(centered_scroll(10_000, 1000.0, 100.0), 0);
+    assert_eq!(centered_scroll(200_000, 1000.0, 100.0), 150_000);
+
+    // Stopped: Continuous does not auto-scroll.
+    let base = FollowFrame {
+        playing: false,
+        mode_follow: true,
+        playhead_visible: true,
+        cur: 0,
+        last_scroll: 0,
+        last_follow_to: None,
+        hold: false,
+        pos: 200_000,
+    };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, base, 1000.0, 100.0), (false, None));
+
+    // Playing: continuously centres the playhead.
+    let playing = FollowFrame { playing: true, ..base };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, playing, 1000.0, 100.0), (false, Some(150_000)));
+
+    // Manual pan away during playback pauses Continuous follow.
+    let panned = FollowFrame { cur: 300_000, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 201_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, panned, 1000.0, 100.0), (true, None));
+
+    // A pan of a pixel or two is a pan too, however slowly the playhead moves: it is not overwritten.
+    let nudged = FollowFrame { cur: 150_100, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, nudged, 1000.0, 100.0), (true, None));
+
+    // A zoom moved the view off the centre: the caller reports it as seen (`last_scroll == cur`),
+    // so it is not a pan and the playhead is centred again.
+    let zoomed = FollowFrame { cur: 160_000, last_scroll: 160_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, zoomed, 1000.0, 50.0), (false, Some(175_000)));
+
+    // ... but a hold from an earlier pan stays.
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, FollowFrame { hold: true, ..zoomed }, 1000.0, 50.0), (true, None));
+}
+
+/// A pinch or Cmd+scroll during playback moves the view off the playhead: Continuous scrolling centres it
+/// again, and a pan after it still pauses the follow.
+#[test]
+fn a_pointer_zoom_while_playing_leaves_continuous_scrolling_on() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let tl = timeline(&h);
+    let centred = |h: &Harness<SoundApp>| {
+        let x = x_of(h.state().engine.session(), tl, h.state().position());
+        (x - tl.center().x).abs() < 2.0
+    };
+    assert!(centred(&h), "centred before the zoom");
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let away = pos2(tl.min.x + 100.0, row(&h, 0).center().y);
+    h.hover_at(away);
+    h.event(egui::Event::Zoom(2.0));
+    h.run_steps(3);
+    let zoom = h.state().engine.session().edit.zoom;
+    assert!(zoom.samples_per_px < 100.0, "zoomed in");
+    assert!(!h.state().edit_layout.follow_hold, "a zoom is no pan");
+    assert!(centred(&h), "the playhead is centred again after the zoom (scroll was {scroll})");
+    h.run_steps(3);
+    assert!(centred(&h), "and it keeps following");
+    scroll_by(&mut h, -30.0);
+    h.run_steps(2);
+    assert!(h.state().edit_layout.follow_hold, "a pan pauses the follow");
+}
+
+/// A pan pauses Continuous scrolling; it takes over again, without a jump, once the playhead has caught up with
+/// the middle of the window from its left. After a pan back in time it stays paused.
+#[test]
+fn continuous_scrolling_resumes_when_the_playhead_catches_up_with_the_middle() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let tl = timeline(&h);
+    let x_of_playhead = |h: &Harness<SoundApp>| x_of(h.state().engine.session(), tl, h.state().position());
+    let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
+    let held = |h: &Harness<SoundApp>| h.state().edit_layout.follow_hold;
+    // The playhead moves with the app clock: freeze it, then one 60 Hz frame at a time.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    let tick = |h: &mut Harness<SoundApp>| {
+        h.state_mut().advance_test_clock(std::time::Duration::from_micros(16_667));
+        h.step();
+    };
+
+    // Panned ahead of the playhead: paused, the playhead left of the middle and in view.
+    scroll_by(&mut h, 50.0);
+    assert!(held(&h), "a pan pauses the follow");
+    assert!(
+        x_of_playhead(&h) < tl.center().x - 10.0 && x_of_playhead(&h) > tl.min.x,
+        "the playhead is left of the middle: {} in {tl:?}",
+        x_of_playhead(&h)
+    );
+    let panned = scroll(&h);
+
+    // It catches up with the middle: the follow takes over, and the view does not jump.
+    let mut steps = 0;
+    while held(&h) && steps < 40 {
+        assert_eq!(scroll(&h), panned, "paused, the view stays");
+        tick(&mut h);
+        steps += 1;
+    }
+    assert!(steps > 1 && !held(&h), "resumed once the playhead reached the middle ({steps} steps)");
+    assert!((x_of_playhead(&h) - tl.center().x).abs() < 2.0, "centred again");
+    assert!(scroll(&h) - panned < 2_000, "no jump: {panned} -> {}", scroll(&h));
+    (0..4).for_each(|_| tick(&mut h));
+    assert!((x_of_playhead(&h) - tl.center().x).abs() < 2.0, "and it keeps following");
+
+    // Panned back in time: the playhead is right of the middle, and the follow stays paused.
+    scroll_by(&mut h, -50.0);
+    assert!(held(&h), "a pan back pauses the follow");
+    let panned = scroll(&h);
+    (0..10).for_each(|_| tick(&mut h));
+    assert!(held(&h) && scroll(&h) == panned, "it stays paused until the view passes the playhead again");
+}
+
+#[test]
+fn continuous_scrolling_moves_timeline_continuously_during_playback() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let scroll_1 = h.state().engine.session().edit.zoom.scroll;
+    let pos_1 = h.state().position();
+    let tl = timeline(&h);
+    let x_1 = x_of(h.state().engine.session(), tl, pos_1);
+    assert!((x_1 - tl.center().x).abs() < 2.0, "continuous mode should hold playhead centred: x={x_1}, center={}", tl.center().x);
+
+    h.run_steps(6);
+    let scroll_2 = h.state().engine.session().edit.zoom.scroll;
+    let pos_2 = h.state().position();
+    let x_2 = x_of(h.state().engine.session(), tl, pos_2);
+    assert!(pos_2 > pos_1 && scroll_2 > scroll_1, "timeline should scroll continuously right-to-left: scroll {scroll_1} -> {scroll_2}");
+    assert!((x_2 - tl.center().x).abs() < 2.0, "playhead stays centred as timeline scrolls: x={x_2}, center={}", tl.center().x);
+}
+
 /// Cancel Zoom Toggle with Zoom Toggle already off keeps the scroll position a pending toggle-off restores.
 #[test]
 fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {
@@ -995,6 +1138,182 @@ fn trim_tool_keeps_the_selected_clip_and_range_together() {
         assert_eq!(restored.edit.selection, clip.range());
         assert_eq!(restored.edit.timeline_selection, clip.range());
         assert_eq!(restored.edit.selected_clips, [clip.id]);
+    }
+}
+
+#[test]
+fn trim_cursor_distinguishes_full_source_edges_from_trimmed_edges() {
+    use craft_audio::AudioBuffer;
+    use egui::CursorIcon;
+    use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
+
+    let mut engine = soundcraft_engine::Engine::default();
+    let s = engine.session_mut();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.0; 96_000]] };
+    let source = soundcraft_engine::io::add_source(s, "Source", audio, None, FileFormat::Wav);
+    let id = s.new_clip_id();
+    soundcraft_engine::edit::place_clip(s, track, Clip::audio(id, "Source", source, 0, 48_000, 96_000));
+    s.edit.zoom.samples_per_px = 480.0;
+    engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    let mut h = harness_with(engine);
+
+    // Check the overlay before egui drains the layer at the end of the frame.
+    h.ctx.on_end_pass(
+        "trim direction",
+        std::sync::Arc::new(|ui| {
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("trim_direction"));
+            let drawn = ui.ctx().graphics(|g| g.get(layer).is_some_and(|shapes| !shapes.is_empty()));
+            let one_way = ui.ctx().output(|o| matches!(o.cursor_icon, CursorIcon::ResizeEast | CursorIcon::ResizeWest));
+            assert_eq!(drawn, cfg!(target_os = "windows") && one_way);
+        }),
+    );
+
+    let cursors = |h: &mut Harness<SoundApp>| {
+        let s = h.state().engine.session();
+        let tl = timeline(h);
+        let (track, clip) = s.find_clip(id).unwrap();
+        let lane = lane_rect(s, s.track(track).unwrap(), row(h, 0), tl);
+        let y = lane.min.y + lane.height() * 0.75;
+        let edges = [pos2(x_of(s, tl, clip.start) + 2.0, y), pos2(x_of(s, tl, clip.end()) - 2.0, y)];
+        edges.map(|edge| {
+            h.hover_at(edge);
+            h.step();
+            h.output().platform_output.cursor_icon
+        })
+    };
+    assert_eq!(cursors(&mut h), [CursorIcon::ResizeEast, CursorIcon::ResizeWest]);
+
+    // The explicit Trim tool uses the nearer edge even outside the six-point hit areas.
+    let lane = row(&h, 0);
+    let y = lane.min.y + lane.height() * 0.75;
+    for (x, cursor, label) in [
+        (clip_x(&h, 48000) + 20.0, CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (clip_x(&h, 144000) - 20.0, CursorIcon::ResizeWest, "Trim the end to the left only"),
+    ] {
+        h.hover_at(pos2(x, y));
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor);
+        assert!(h.query_by_label(label).is_some());
+    }
+
+    // On a six-point-wide clip the two edge hit areas overlap.
+    h.state_mut().engine.session_mut().edit.zoom.samples_per_px = 16_000.0;
+    h.run_steps(2);
+    assert_eq!(cursors(&mut h), [CursorIcon::ResizeEast, CursorIcon::ResizeWest]);
+
+    h.state_mut().engine.session_mut().edit.zoom.samples_per_px = 480.0;
+    h.state_mut().engine.execute("edit.trim_clip", &json!({"clip": id.0, "start": 72000, "end": 120000})).unwrap();
+    h.run_steps(2);
+    assert_eq!(cursors(&mut h), [CursorIcon::ResizeHorizontal; 2]);
+}
+
+#[test]
+fn shuffle_trim_feedback_respects_the_pointer_limit_at_sample_zero() {
+    use egui::CursorIcon;
+
+    let (mut h, a, _) = trim_harness("shuffle", 96_000);
+    let y = row(&h, 0).center().y;
+    h.hover_at(pos2(clip_x(&h, 48_000) + 2.0, y));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeHorizontal);
+    assert!(h.query_by_label("Trim the start in either direction").is_some());
+
+    // There is still a second of audio before the clip, but the pointer cannot reach it.
+    h.state_mut().engine.session_mut().find_clip_mut(a).unwrap().start = 0;
+    h.run_steps(2);
+    let from = pos2(clip_x(&h, 0) + 2.0, y);
+    h.hover_at(from);
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeEast);
+    assert!(h.query_by_label("Trim the start to the right only").is_some());
+    hold_drag(&mut h, from, from - vec2(20.0, 0.0));
+    assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { clip, to: 0, .. }) if clip == a));
+}
+
+#[test]
+fn trim_feedback_does_not_offer_to_shorten_a_one_sample_clip() {
+    use egui::CursorIcon;
+
+    let (mut h, a, _) = trim_harness("slip", 1);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.zoom.samples_per_px = 0.25;
+    s.edit.zoom.scroll = 48_000 - 32;
+    for (offset, length, cursor, label) in [
+        (0, 1, CursorIcon::NotAllowed, "Cannot trim the start"),
+        (1, 1, CursorIcon::ResizeWest, "Trim the start to the left only"),
+        (0, 2, CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (1, 2, CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
+    ] {
+        *h.state_mut().engine.session_mut().find_clip_mut(a).unwrap() = Clip::audio(a, "A", soundcraft_model::SourceId(900), offset, 48_000, length);
+        h.run_steps(2);
+        h.hover_at(pos2(clip_x(&h, 48_000) + 1.0, row(&h, 0).center().y));
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor, "{label}");
+        assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+}
+
+#[test]
+fn trim_feedback_at_the_minimum_length_respects_the_next_clip() {
+    use egui::CursorIcon;
+
+    let (mut h, a, b) = trim_harness("slip", 1);
+    let s = h.state_mut().engine.session_mut();
+    let end = s.find_clip(a).unwrap().1.end();
+    let feedback = |s: &Session| super::input::trim_feedback(s, s.find_clip(a).unwrap().1, false);
+    assert_eq!(ops::trimmed_clip(s, a, None, Some(end - 1), false).unwrap().end(), end);
+    assert_eq!(feedback(s), Some((CursorIcon::ResizeEast, "Trim the end to the right only")));
+
+    s.find_clip_mut(b).unwrap().start = end;
+    assert_eq!(ops::trimmed_clip(s, a, None, Some(end + 1), false).unwrap().end(), end);
+    assert_eq!(feedback(s), Some((CursorIcon::NotAllowed, "Cannot trim the end")));
+}
+
+#[test]
+fn trim_feedback_says_an_edit_locked_clip_cannot_be_trimmed() {
+    use egui::CursorIcon;
+
+    let (mut h, a, _) = trim_harness("slip", 48_000);
+    h.state_mut().engine.session_mut().find_clip_mut(a).unwrap().edit_locked = true;
+    h.run_steps(2);
+    let y = row(&h, 0).center().y;
+    for (x, label) in [(clip_x(&h, 48_000) + 2.0, "Cannot trim the start"), (clip_x(&h, 96_000) - 2.0, "Cannot trim the end")] {
+        h.hover_at(pos2(x, y));
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::NotAllowed, "{label}");
+        assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+}
+
+#[test]
+fn trim_feedback_follows_neighbour_limits_and_the_active_drag() {
+    use egui::CursorIcon;
+    use egui_kittest::kittest::NodeT;
+
+    for (mode, cursor, label) in [
+        ("slip", CursorIcon::ResizeWest, "Trim the end to the left only"),
+        ("shuffle", CursorIcon::ResizeHorizontal, "Trim the end in either direction"),
+    ] {
+        let (mut h, a, _) = trim_harness(mode, 96_000);
+        let clip = h.state().engine.session().find_clip(a).unwrap().1.clone();
+        let y = row(&h, 0).center().y;
+        let from = pos2(clip_x(&h, clip.end()) - 2.0, y);
+        let to = pos2(clip_x(&h, clip.start) + 2.0, y);
+        h.hover_at(from);
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor, "{mode}");
+        {
+            let hint = h.get_by_label(label);
+            assert_eq!(hint.accesskit_node().role(), Role::Status);
+            assert_eq!(hint.accesskit_node().live(), egui::accesskit::Live::Polite);
+        }
+        hold_drag(&mut h, from, to);
+        assert!(matches!(h.state().gesture, Some(Gesture::TrimEnd { clip, .. }) if clip == a));
+        assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeHorizontal);
+        assert!(h.query_by_label(label).is_none());
+        assert!(h.query_by_label_contains("Trim the start").is_none());
     }
 }
 

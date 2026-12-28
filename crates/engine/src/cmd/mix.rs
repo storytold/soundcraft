@@ -144,6 +144,15 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_bypass
         ),
         cmd!(
+            "mix.insert_active",
+            "Make Insert Active or Inactive",
+            [],
+            None,
+            "{track? | tracks?: [one track] (absent: the first selected track), slot, value?: bool (absent: the other state)}. One track at a time. An inactive plugin keeps its place, settings and automation, but isn't run and adds no latency. Its bypass state is kept beside it",
+            has_selection,
+            insert_active
+        ),
+        cmd!(
             "mix.insert_param",
             "Set Plugin Parameter",
             [],
@@ -157,7 +166,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Plugin Parameters",
             [],
             None,
-            "{track?, slot: 0..9 | a..j | \"instrument\", params: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}, preset?: name}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Every key is resolved before anything is stored. Unknown keys, invalid values and two keys that resolve to the same id are errors; nothing is stored if any key fails.",
+            "{track?, slot: 0..9 | a..j | \"instrument\", params: {key: id (a numeric id as its decimal string, e.g. \"1575\": JSON keys are strings), or name (case-insensitive; ids win): value}, preset?: name}. value: number (the stored value, as `value` in mix.plugin_params), or text in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text (e.g. \"29\" for 29 ms where the stored value is 0.028), or a built-in's display (e.g. \"-3 dB\", \"1.2 kHz\"); text that needs the plugin's own parsing uses the live instance when the app has that plugin loaded in the slot, and otherwise (CLI, MCP without the app) instantiates it temporarily; the desktop app, and an MCP connection to it (`soundcraft-cli mcp --connect`), never loads a plugin just to read text and refuses it until the plugin runs in the slot (right after an insert it does not yet; a number always works). Every key is resolved before anything is stored. Unknown keys, invalid values and two keys that resolve to the same id are errors; nothing is stored if any key fails. `preset` names the settings in the insert; a Captured Amp that plays a file keeps the file's name.",
             has_selection,
             insert_params
         ),
@@ -279,7 +288,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Automation",
             [],
             None,
-            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, length?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept). Without start, end or length, a track the edit selection is on is cleared within the selected time, if there is any; otherwise the whole lane is cleared.",
             has_selection,
             clear_lane
         ),
@@ -1770,6 +1779,32 @@ fn bypass_plan(s: &Session, tracks: &[TrackId], slots: &[usize], value: Option<b
     (plan, requested)
 }
 
+/// Makes the plugin in one slot of one track inactive, or active again.
+fn insert_active(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "mix.insert_active";
+    if p.get("track").is_some() && p.get("tracks").is_some() {
+        return Err(bad(cmd, "pass `track` or `tracks`, not both"));
+    }
+    if p.get("tracks").is_some_and(|t| !t.is_array()) {
+        return Err(bad(cmd, "`tracks` must be a list of one track"));
+    }
+    let tracks = tracks_required(e, cmd, p)?;
+    if p.get("tracks").is_some() && tracks.len() > 1 {
+        return Err(bad(cmd, "takes one track at a time"));
+    }
+    let track = *tracks.first().ok_or_else(|| bad(cmd, "no track"))?;
+    let slot = slot_of(p, "slot", INSERT_SLOTS).ok_or_else(|| slot_error(cmd, INSERT_SLOTS))?;
+    let value = match p.get("value") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "`value` must be true or false")),
+    };
+    let ins = e.session_mut().track_mut(track).and_then(|t| t.mixer.inserts.get_mut(slot)).and_then(Option::as_mut);
+    let ins = ins.ok_or_else(|| bad(cmd, "empty slot"))?;
+    ins.active = value.unwrap_or(!ins.active);
+    Ok(json!({"track": track, "slot": slot, "active": ins.active}))
+}
+
 /// Bypass the plugins in `slots` on `tracks` as one change: `value` sets them all alike, and no
 /// `value` flips each on its own, so a chain of mixed states swaps them. Empty slots are skipped.
 /// Linked group partners follow, and every plugin changes once (see the body).
@@ -1875,9 +1910,17 @@ fn link_plugin_controls(
                 }
             }
             if let Some(p) = preset {
-                i.preset = p.to_string();
+                name_settings(i, p);
             }
         }
+    }
+}
+
+/// Names the values an insert's knobs have. One that plays a file goes by the file's name: the knobs don't change what
+/// it plays.
+fn name_settings(ins: &mut Insert, preset: &str) {
+    if ins.state.is_none() || !soundcraft_dsp::keeps_file(&ins.plugin) {
+        ins.preset = preset.to_string();
     }
 }
 
@@ -1896,8 +1939,8 @@ pub(super) fn linked_plugin_tracks(s: &Session, t: TrackId, slot: usize, plugin:
 fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = track_plugin_slot(e, p, "mix.insert_params")?;
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
-    let preset = str_param(p, "preset").map(str::to_string);
     let ins = plugin_ref(e.session(), t, slot, "mix.insert_params")?.clone();
+    let preset = str_param(p, "preset").map(str::to_string);
     let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", format!("unknown plugin `{}`", ins.plugin)))?;
     // Keys first, including duplicates, so a later failure cannot store an earlier value.
     let bound = bind_param_values("mix.insert_params", info, &obj)?;
@@ -1920,7 +1963,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let Some(name) = &preset {
-        ins.preset = name.clone();
+        name_settings(ins, name);
     }
     let plugin = ins.plugin.clone();
     // Naming a preset without setting values (a save) stays on this insert: a linked member may hold
@@ -2500,7 +2543,9 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, cmd, p)?;
     let parsed = if str_param(p, "param").is_some() { Some(parsed_lane(p, cmd)?) } else { None };
     let r = range_param(e, cmd, p)?;
-    let (a, b) = if r.is_empty() { (i64::MIN, i64::MAX) } else { (r.start, r.end) };
+    // The edit selection says nothing about a track it isn't on: that one is cleared whole.
+    let ranged = ["start", "end", "length"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+    let selected = e.session().edit.selected_tracks.clone();
     let lanes: Vec<(TrackId, Option<AutoParam>)> = match &parsed {
         Some(param) => {
             let mut out = Vec::with_capacity(tracks.len());
@@ -2520,6 +2565,7 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut n = 0;
     for (t, param) in &lanes {
+        let (a, b) = if r.is_empty() || !(ranged || selected.contains(t)) { (i64::MIN, i64::MAX) } else { (r.start, r.end) };
         if let Some(tr) = s.track_mut(*t) {
             for l in &mut tr.automation {
                 if param.as_ref().is_none_or(|x| x == &l.param) {

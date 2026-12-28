@@ -1249,9 +1249,14 @@ fn controllers_play_at_their_offsets_and_are_chased_after_a_seek() {
     eng.set_external_instances(true);
     eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ears".into(), ch: 2, plugin: Box::new(ears) }]);
     render_block(&mut eng, &s, 0);
-    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (100, [0xB0, 64, 127])]);
+    let resets: Vec<_> = (0..16u8).map(|channel| (0, [0xB0 | channel, 121, 0])).collect();
+    let mut first = resets.clone();
+    first.push((100, [0xB0, 64, 127]));
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), first);
     render_block(&mut eng, &s, 36_000);
-    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 64, 127]), (0, [0xE0, 0, 0])]);
+    let mut chased = resets;
+    chased.extend([(0, [0xB0, 64, 127]), (0, [0xE0, 0, 0])]);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), chased);
     render_block(&mut eng, &s, 36_512);
     assert!(heard.lock().unwrap().is_empty());
 }
@@ -1259,6 +1264,365 @@ fn controllers_play_at_their_offsets_and_are_chased_after_a_seek() {
 struct Keys {
     inner: Box<dyn Plugin>,
     heard: Arc<std::sync::Mutex<Vec<(u8, u8)>>>,
+}
+
+struct ChannelEars(Arc<std::sync::Mutex<Vec<(usize, [u8; 3])>>>);
+
+impl Plugin for ChannelEars {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        soundcraft_dsp::create("gain").unwrap().info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, _: f32) -> bool {
+        false
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        None
+    }
+    fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+    fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
+        self.midi(offset, [0x90, note, velocity]);
+    }
+    fn note_off(&mut self, offset: usize, note: u8) {
+        self.midi(offset, [0x80, note, 0]);
+    }
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        self.midi(offset, [0x90 | channel, note, velocity]);
+    }
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
+        self.midi(offset, [0x80 | channel, note, 0]);
+    }
+    fn midi(&mut self, offset: usize, message: [u8; 3]) {
+        self.0.lock().unwrap().push((offset, message));
+    }
+}
+
+#[test]
+fn midi_channels_reach_notes_controllers_and_seek_chase() {
+    use soundcraft_midi::{CtrlEvent, Note, Sequence};
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.channels"));
+    let seq = Sequence {
+        notes: vec![
+            Note { channel: 0, pitch: 60, velocity: 90, release_velocity: 64, start: 0, length: 4 },
+            Note { channel: 9, pitch: 60, velocity: 100, release_velocity: 64, start: 0, length: 8 },
+        ],
+        ctrls: vec![
+            CtrlEvent { tick: 0, channel: 0, kind: CtrlKind::Cc(7), value: 100 },
+            CtrlEvent { tick: 0, channel: 9, kind: CtrlKind::Cc(7), value: 20 },
+            CtrlEvent { tick: 1, channel: 9, kind: CtrlKind::PitchBend, value: 8191 },
+        ],
+        ..Default::default()
+    };
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "channels", 0, 48_000, seq));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.channels".into(),
+        ch: 2,
+        plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+    }]);
+    render_block(&mut eng, &s, 0);
+    let first = std::mem::take(&mut *heard.lock().unwrap());
+    assert!(first.contains(&(0, [0x90, 60, 90])));
+    assert!(first.contains(&(0, [0x99, 60, 100])), "channel-10 note-on lost: {first:?}");
+    assert!(first.contains(&(100, [0x80, 60, 0])));
+    assert!(first.contains(&(200, [0x89, 60, 0])), "same-pitch note-off lost its channel: {first:?}");
+    assert!(first.contains(&(0, [0xB9, 7, 20])));
+    assert!(first.contains(&(25, [0xE9, 127, 127])));
+    render_block(&mut eng, &s, 36_000);
+    let chased = std::mem::take(&mut *heard.lock().unwrap());
+    assert!(chased.contains(&(0, [0xB0, 7, 100])), "channel-1 chase was overwritten: {chased:?}");
+    assert!(chased.contains(&(0, [0xB9, 7, 20])));
+    assert!(chased.contains(&(0, [0xE9, 127, 127])));
+}
+
+#[test]
+fn live_channel_one_does_not_hold_a_hosted_clip_note_on_channel_ten() {
+    use soundcraft_midi::{Note, Sequence};
+
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let clip = s.new_clip_id();
+    let t = s.track_mut(track).unwrap();
+    t.instrument = Some(Insert::new("clap:test.channels"));
+    t.mixer.record_arm = true;
+    let sequence = Sequence {
+        notes: vec![Note { channel: 9, pitch: 60, velocity: 127, release_velocity: 64, start: 0, length: 24 }],
+        ctrls: vec![],
+        ..Default::default()
+    };
+    t.playlist_mut().unwrap().clips.push(Clip::midi(clip, "channel 10", 0, 48_000, sequence));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance {
+        track,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.channels".into(),
+        ch: 2,
+        plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+    }]);
+    live_block(&mut eng, &s, 0, &[(0, 0x91, 60, 100)]);
+    let first = std::mem::take(&mut *heard.lock().unwrap());
+    assert!(first.contains(&(0, [0x99, 60, 127])));
+    assert!(first.contains(&(0, [0x90, 60, 100])));
+    live_block(&mut eng, &s, 512, &[]);
+    assert!(heard.lock().unwrap().contains(&(88, [0x89, 60, 0])));
+}
+
+#[test]
+fn seek_chase_replays_controllers_around_the_recorded_reset() {
+    use soundcraft_midi::{CtrlEvent, Note, Sequence};
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.channels"));
+    let ctrl = |channel, tick, kind, value| CtrlEvent { channel, tick, kind, value };
+    let sequence = Sequence {
+        notes: vec![Note { channel: 9, pitch: 60, velocity: 100, release_velocity: 64, start: 4, length: 4 }],
+        ctrls: vec![
+            ctrl(0, 1, CtrlKind::PitchBend, 1000),
+            ctrl(9, 1, CtrlKind::PitchBend, 8191),
+            ctrl(9, 1, CtrlKind::ChannelPressure, 100),
+            ctrl(9, 1, CtrlKind::Cc(1), 90),
+            ctrl(9, 1, CtrlKind::Cc(2), 100),
+            ctrl(9, 1, CtrlKind::Cc(64), 0),
+            ctrl(9, 1, CtrlKind::Cc(7), 80),
+            ctrl(9, 1, CtrlKind::Cc(10), 40),
+            ctrl(9, 1, CtrlKind::Cc(0), 1),
+            ctrl(9, 1, CtrlKind::Program, 24),
+            ctrl(9, 2, CtrlKind::Cc(121), 0),
+            ctrl(9, 3, CtrlKind::Cc(11), 70),
+            ctrl(0, 3, CtrlKind::Cc(64), 127),
+            ctrl(0, 3, CtrlKind::Program, 42),
+        ],
+        ..Default::default()
+    };
+    let clip = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(clip, "reset", 0, 48_000, sequence));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.channels".into(),
+        ch: 2,
+        plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+    }]);
+    render_block(&mut eng, &s, 0);
+    heard.lock().unwrap().clear();
+    render_block(&mut eng, &s, 90);
+    let events = heard.lock().unwrap();
+    let position = |message| events.iter().position(|event| *event == (0, message)).unwrap();
+    let reset = events.iter().rposition(|event| *event == (0, [0xB9, 121, 0])).unwrap();
+    for message in [[0xE9, 127, 127], [0xD9, 100, 0], [0xB9, 1, 90], [0xB9, 2, 100]] {
+        assert!(position(message) < reset, "controller must reach the receiver before the recorded reset: {events:?}");
+    }
+    assert!(position([0xB9, 64, 0]) < position([0xB0, 64, 127]));
+    assert!(position([0xC9, 24, 0]) < position([0xC0, 42, 0]));
+    for message in [[0xE0, 104, 71], [0xB9, 7, 80], [0xB9, 10, 40], [0xB9, 0, 1], [0xC9, 24, 0], [0xB9, 11, 70]] {
+        assert!(events.contains(&(0, message)), "persistent, other-channel or post-reset state missing: {message:?}");
+    }
+    assert!(events.contains(&(10, [0x99, 60, 100])), "note after the seek lost its channel");
+    let expression = events.iter().fold(127, |value, (_, message)| match *message {
+        [0xB9, 121, _] => 127,
+        [0xB9, 11, next] => next,
+        _ => value,
+    });
+    assert_eq!(expression, 70, "a historical reset overwrote the post-reset expression");
+}
+
+#[test]
+fn clip_note_last_in_sample_order_is_released_when_playback_ends() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let id = s.new_clip_id();
+    let t = s.track_mut(track).unwrap();
+    t.instrument = Some(Insert::new("clap:test.channels"));
+    t.mixer.record_arm = true;
+    let note = |start, length| Note { channel: 9, pitch: 60, velocity: 127, release_velocity: 64, start, length };
+    let sequence = Sequence { notes: vec![note(8, 30), note(1, 2)], ctrls: vec![], ..Default::default() };
+    t.playlist_mut().unwrap().clips.push(Clip::midi(id, "overlap", 0, 48_000, sequence));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance {
+        track,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.channels".into(),
+        ch: 2,
+        plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+    }]);
+    render_block(&mut eng, &s, 0);
+    let first = std::mem::take(&mut *heard.lock().unwrap());
+    assert!(first.contains(&(200, [0x99, 60, 127])));
+    assert!(first.contains(&(75, [0x89, 60, 0])));
+    eng.monitor_only = true;
+    render_block(&mut eng, &s, 512);
+    let stopped = std::mem::take(&mut *heard.lock().unwrap());
+    assert_eq!(stopped.iter().filter(|&&event| event == (0, [0x89, 60, 0])).count(), 1);
+
+    eng.monitor_only = false;
+    render_block(&mut eng, &s, 0);
+    eng.reset();
+    heard.lock().unwrap().clear();
+    eng.monitor_only = true;
+    render_block(&mut eng, &s, 512);
+    assert!(!heard.lock().unwrap().contains(&(0, [0x89, 60, 0])), "reset already releases the note");
+}
+
+#[test]
+fn seek_chase_restores_the_program_bank_before_later_bank_selects() {
+    use soundcraft_midi::{CtrlEvent, Sequence};
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let id = s.new_clip_id();
+    let t = s.track_mut(track).unwrap();
+    t.instrument = Some(Insert::new("clap:test.channels"));
+    let ctrl = |tick, kind, value| CtrlEvent { channel: 9, tick, kind, value };
+    // The later MSB arrives first in traversal, and the later LSB shares the program's tick.
+    let ctrls = vec![
+        ctrl(3, CtrlKind::Cc(0), 4),
+        ctrl(1, CtrlKind::Cc(0), 2),
+        ctrl(1, CtrlKind::Cc(32), 3),
+        ctrl(2, CtrlKind::Program, 24),
+        ctrl(2, CtrlKind::Cc(32), 5),
+    ];
+    t.playlist_mut().unwrap().clips.push(Clip::midi(id, "bank", 0, 48_000, Sequence { notes: vec![], ctrls, ..Default::default() }));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance {
+        track,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.channels".into(),
+        ch: 2,
+        plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+    }]);
+    render_block(&mut eng, &s, 100);
+    let events = heard.lock().unwrap();
+    let bank: Vec<_> = events
+        .iter()
+        .filter_map(|&(time, msg)| match msg {
+            [0xB9, 0 | 32, _] | [0xC9, _, _] if time == 0 => Some(msg),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bank, [[0xB9, 0, 2], [0xB9, 32, 3], [0xC9, 24, 0], [0xB9, 32, 5], [0xB9, 0, 4]]);
+}
+
+#[test]
+fn restoring_after_live_input_ends_on_the_clips_values_of_other_channels() {
+    use soundcraft_midi::{CtrlEvent, Sequence};
+    for leave_record in [false, true] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(t).unwrap();
+        tr.instrument = Some(Insert::new("clap:test.channels"));
+        tr.mixer.record_arm = true;
+        // A clip sets the volume and the pitch bend on channel 2; the live device moves both.
+        let ctrls = vec![
+            CtrlEvent { tick: 0, channel: 1, kind: CtrlKind::Cc(7), value: 40 },
+            CtrlEvent { tick: 0, channel: 1, kind: CtrlKind::PitchBend, value: 1000 },
+            CtrlEvent { tick: 0, channel: 1, kind: CtrlKind::Cc(0), value: 5 },
+            CtrlEvent { tick: 0, channel: 1, kind: CtrlKind::Program, value: 24 },
+            // Channel 3 was reset by the clip after its bend: only the mod wheel after it counts.
+            CtrlEvent { tick: 0, channel: 2, kind: CtrlKind::PitchBend, value: 500 },
+            CtrlEvent { tick: 1, channel: 2, kind: CtrlKind::Cc(121), value: 0 },
+            CtrlEvent { tick: 2, channel: 2, kind: CtrlKind::Cc(1), value: 30 },
+        ];
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(
+            clip,
+            "other channel",
+            0,
+            48_000,
+            Sequence { notes: vec![], ctrls, ..Default::default() },
+        ));
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance {
+            track: t,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.channels".into(),
+            ch: 2,
+            plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+        }]);
+        live_block(&mut eng, &s, 0, &[(0, 0xB0, 7, 60), (0, 0xE0, 0, 0x7F)]);
+        heard.lock().unwrap().clear();
+        if leave_record {
+            s.track_mut(t).unwrap().mixer.record_arm = false;
+            render_block(&mut eng, &s, 512);
+            heard.lock().unwrap().clear();
+            render_block(&mut eng, &s, 1024);
+        } else {
+            eng.midi_lost = midi_port_bit(0);
+            render_block(&mut eng, &s, 512);
+            eng.midi_lost = 0;
+        }
+        let events: Vec<[u8; 3]> = heard.lock().unwrap().iter().filter(|(offset, _)| *offset == 0).map(|(_, message)| *message).collect();
+        let at = |message: [u8; 3]| events.iter().rposition(|event| *event == message);
+        assert_eq!(events.iter().filter(|message| message[1] == 121).count(), 1, "only channel 1 is reset: {events:?}");
+        assert!(at([0xB0, 121, 0]).is_some(), "{events:?}");
+        let volume = events.iter().rposition(|message| message[0] & 0xF0 == 0xB0 && message[1] == 7).unwrap();
+        assert_eq!(events[volume], [0xB1, 7, 40], "the clip's volume must be the last one sent: {events:?}");
+        assert!(at([0xB0, 7, 100]).unwrap() < volume, "the owed default goes before the clip's values: {events:?}");
+        let bend = events.iter().rposition(|message| message[0] & 0xF0 == 0xE0).unwrap();
+        assert_eq!(events[bend], [0xE1, 104, 71], "the clip's bend must be the last one sent: {events:?}");
+        assert!(at([0xB2, 1, 30]).is_some(), "{events:?}");
+        assert!(
+            events.iter().all(|message| message[0] & 0x0F != 2 || message[0] == 0xB2 && message[1] == 1),
+            "a value the reset cleared came back: {events:?}"
+        );
+        assert!(events.iter().all(|message| !matches!(message[0], 0xC1) && !(message[0] == 0xB1 && message[1] == 0)), "a patch changed: {events:?}");
+    }
+}
+
+#[test]
+fn seek_chase_respects_same_tick_reset_order() {
+    use soundcraft_midi::{CtrlEvent, Sequence};
+    for bend_after_reset in [false, true] {
+        let bend = CtrlEvent { tick: 1, channel: 9, kind: CtrlKind::PitchBend, value: 1000 };
+        let reset = CtrlEvent { tick: 1, channel: 9, kind: CtrlKind::Cc(121), value: 0 };
+        let ctrls = if bend_after_reset { vec![reset, bend] } else { vec![bend, reset] };
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.channels"));
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(
+            clip,
+            "reset order",
+            0,
+            48_000,
+            Sequence { notes: vec![], ctrls, ..Default::default() },
+        ));
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance {
+            track: t,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.channels".into(),
+            ch: 2,
+            plugin: Box::new(ChannelEars(Arc::clone(&heard))),
+        }]);
+        render_block(&mut eng, &s, 0);
+        heard.lock().unwrap().clear();
+        render_block(&mut eng, &s, 90);
+        let events = heard.lock().unwrap();
+        let bend = events.iter().position(|event| *event == (0, [0xE9, 104, 71])).unwrap();
+        let reset = events.iter().rposition(|event| *event == (0, [0xB9, 121, 0])).unwrap();
+        assert_eq!(bend > reset, bend_after_reset, "same-tick event order lost: {events:?}");
+    }
 }
 
 impl Plugin for Keys {
@@ -1345,7 +1709,8 @@ impl Plugin for Wire {
         self.push(offset, [0x80, note, 0]);
     }
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
-        if msg != [0xB0, 121, 0] {
+        // The start resets every channel's controllers, which the clip walk does not report.
+        if !(msg[0] & 0xF0 == 0xB0 && msg[1..] == [121, 0]) {
             self.push(offset, msg);
         }
     }
@@ -3610,7 +3975,7 @@ fn playback_keeps_its_render_buffers_where_they_are() {
             assert_eq!(places(&eng), before, "a reset clears in place");
         }
         eng.render(&s, b * 512, 512, &mut out);
-        most_held = most_held.max(eng.strips[&inst].held.len());
+        most_held = most_held.max(eng.strips[&inst].held.iter().map(|notes| notes.count_ones() as usize).sum());
         assert_eq!(places(&eng), before, "block {b}");
     }
     assert_eq!(most_held, 12, "the notes sounded after the first blocks");
@@ -4194,6 +4559,60 @@ fn surround_upmix_and_downmix_between_layouts() {
 }
 
 #[test]
+fn every_channel_of_a_higher_order_ambisonics_track_reaches_its_bus() {
+    for order in 1..=7 {
+        let format = ChannelFormat::Ambisonics(order);
+        let (mut s, t) = multichannel_session(format, ChannelFormat::Stereo, 2000);
+        let (direct, sent) = (s.add_bus("Direct", format), s.add_bus("Sent", format));
+        let mixer = &mut s.track_mut(t).unwrap().mixer;
+        mixer.output = Route::Bus(direct);
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(sent));
+        send.level_db = 0.0;
+        mixer.sends[0] = Some(send);
+        for bus in [direct, sent] {
+            let out = render_bus(&s, bus, Range::new(0, 2000), 512);
+            assert_eq!(out.len(), format.channels());
+            for (c, ch) in out.iter().enumerate() {
+                let want = 0.1 * (c + 1) as f32 + (100 % 7) as f32 * 1e-3;
+                assert!((ch[100] - want).abs() < 1e-5, "order {order}, channel {}: {} is not {want}", c + 1, ch[100]);
+            }
+        }
+    }
+}
+
+/// Through a bus into an aux, out of a named output path, and into another order: the channels both ends have go
+/// straight through, and no others appear.
+#[test]
+fn higher_order_ambisonics_keeps_its_channels_through_an_aux_an_output_path_and_another_order() {
+    let level = |c: usize| 0.1 * (c + 1) as f32 + (100 % 7) as f32 * 1e-3;
+    for (from, to) in [(4, 4), (7, 7), (4, 7), (7, 4)] {
+        let (from, to) = (ChannelFormat::Ambisonics(from), ChannelFormat::Ambisonics(to));
+        let (mut s, t) = multichannel_session(from, ChannelFormat::Stereo, 2000);
+        s.outputs.push(soundcraft_model::OutputPath { name: "Dome".into(), first_channel: 2, format: to });
+        let (sent, back) = (s.add_bus("Sent", from), s.add_bus("Back", to));
+        s.track_mut(t).unwrap().mixer.output = Route::Bus(sent);
+        for output in [Route::Bus(back), Route::Hardware("Dome".into())] {
+            let aux = s.add_track(TrackKind::Aux, from, None);
+            let mixer = &mut s.track_mut(aux).unwrap().mixer;
+            mixer.input = Route::Bus(sent);
+            mixer.output = output;
+        }
+        let bus = render_bus(&s, back, Range::new(0, 2000), 512);
+        let mut mix = MixEngine::new(48_000.0, 512);
+        mix.set_hardware_channels(2 + to.channels());
+        mix.render(&s, 0, 512, &mut vec![vec![0.0f32; 512]; 2]);
+        let path = mix.hardware_output().get(2..).unwrap();
+        for (what, out) in [("bus", &bus[..]), ("output path", path)] {
+            assert_eq!(out.len(), to.channels());
+            for (c, ch) in out.iter().enumerate() {
+                let want = if c < from.channels() { level(c) } else { 0.0 };
+                assert!((ch[100] - want).abs() < 1e-5, "{from:?} to {to:?}, {what}, channel {}: {} is not {want}", c + 1, ch[100]);
+            }
+        }
+    }
+}
+
+#[test]
 fn apply_matrix_span_matches_the_plain_per_sample_sum() {
     let src: Vec<Vec<f32>> = (0..3).map(|c| (0..300).map(|i| ((i * 7 + c * 13) % 23) as f32 * 0.037 - 0.4).collect()).collect();
     let short = vec![src[0].clone(), src[1][..150].to_vec(), src[2].clone()];
@@ -4201,7 +4620,7 @@ fn apply_matrix_span_matches_the_plain_per_sample_sum() {
         vec![vec![(0, 0, 0.7)], vec![(0, 0, 0.7), (1, 1, -0.3)], vec![(0, 0, 0.6), (1, 0, 0.45), (1, 1, 1.0)]];
     layouts.push(vec![(0, 0, 0.5), (1, 0, 0.25), (2, 0, 0.125), (2, 1, 0.9)]);
     for taps in &layouts {
-        let mut m = [[0.0f32; MAX_CHANNELS]; MAX_CHANNELS];
+        let mut m = pan::Matrix::SILENT;
         for &(s, d, g) in taps {
             m[s][d] = g;
         }
@@ -6434,15 +6853,15 @@ fn live_controllers_bend_aftertouch_and_program_reach_the_instrument_at_their_of
         ev(9_999, 0xB0, 7, 100),   // an offset past the block lands on its last sample
     ]);
     render_block(&mut eng, &s, 0);
-    let want = vec![
-        (0, [0xB0, 121, 0]), // the first block's controller reset
+    let mut want: Vec<_> = (0..16u8).map(|channel| (0, [0xB0 | channel, 121, 0])).collect();
+    want.extend([
         (10, [0xB0, 1, 90]),
         (200, [0xE0, 0x7F, 0x7F]),
         (300, [0xD0, 55, 0]),
         (301, [0xA0, 60, 70]),
         (400, [0xC0, 0x7F, 0]),
         (511, [0xB0, 7, 100]),
-    ];
+    ]);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), want);
     // Out of record: the controllers go back to what the clips say (a reset; there are none).
     // The reset leaves the volume the device set, so that goes back to MIDI's default.
@@ -8640,6 +9059,35 @@ fn a_replaced_sample_goes_back_with_the_parts() {
         old = mix.strips.get(&t).unwrap().sample_source.as_ref().map(Arc::downgrade);
         assert_eq!(old.is_some(), sample.is_some());
     }
+}
+
+/// An aux that is made inactive takes its plugins out of the mix, so the mix no longer waits for them: it is heard as
+/// in a session that was opened with the aux inactive. Made active again, it is waited for again.
+#[test]
+fn an_aux_made_inactive_no_longer_delays_the_mix() {
+    let (mut s, _) = session_with_dc(0.5, 9_600);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mut late = Insert::new("compressor");
+    late.params.insert("lookahead".into(), 5.0);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(late);
+    // What the mix reports, and where its first sound is.
+    let heard = |mixer: &mut MixEngine, s: &Session| {
+        let mut out = vec![vec![0.0; 64]; 2];
+        let mut left = Vec::new();
+        for block in 0..40 {
+            mixer.render(s, block * 64, 64, &mut out);
+            left.extend_from_slice(&out[0]);
+        }
+        (mixer.latency, left.iter().position(|x| x.abs() > 0.01))
+    };
+    let mut mixer = MixEngine::new(48_000.0, 64);
+    let active = heard(&mut mixer, &s);
+    s.track_mut(aux).unwrap().inactive = true;
+    let opened = heard(&mut MixEngine::new(48_000.0, 64), &s);
+    assert!(active.0 > opened.0, "the plugin is waited for while its aux plays: {active:?}, {opened:?}");
+    assert_eq!(heard(&mut mixer, &s), opened);
+    s.track_mut(aux).unwrap().inactive = false;
+    assert_eq!(heard(&mut mixer, &s).0, active.0);
 }
 
 #[test]

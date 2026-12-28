@@ -101,6 +101,7 @@ mod panic_probe {
 pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip::{elastic_ratio, selected_gain_is_bypassed};
 pub use clip_more::is_looped;
+pub use event::humanize_preview;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS, identify_start_tick};
 pub use file::{bounce_job, stems_job};
 pub(crate) use impulse_library::Run as ImpulseRun;
@@ -112,6 +113,7 @@ pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
 };
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
+pub use query::name_holds;
 
 pub(crate) use edit::remember_selection;
 pub(crate) use mix::{LinkedMoves, current_value};
