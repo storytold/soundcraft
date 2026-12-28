@@ -4891,13 +4891,33 @@ pub fn may_create_take_folder(e: &Engine, id: TrackId) -> bool {
     !allocation(e.session(), id).is_some_and(|p| p.is_absolute())
 }
 
+/// Check the drive observed when this absolute destination was selected.
+/// Never probe a path supplied by a mount hint in a session file.
+fn allocation_online(s: &Session, track: TrackId, folder: &Path) -> bool {
+    if !folder.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use crate::cmd::more_util::text;
+        let key = format!("disk.track.{}", track.0);
+        let key = if text(&s.edit, &key).is_some() { &key } else { "disk.root" };
+        if let Some(expected) = text(&s.edit, &format!("{key}.mount")) {
+            return mount_of(folder).as_deref() == Some(Path::new(&expected));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (s, track);
+    true
+}
+
 /// Create only session-relative folders. An absent absolute destination may
 /// be a disconnected drive, so neither this step nor the recorder creates it.
 pub fn prepare_take_folder(e: &Engine, track: TrackId, path: &Path) -> Result<()> {
     let folder = path.parent().ok_or_else(|| EngineError::Io("missing recording folder".into()))?;
     crate::file_access::check_write(folder).map_err(EngineError::Io)?;
     if !may_create_take_folder(e, track) {
-        if !folder.is_dir() {
+        if !allocation_online(e.session(), track, folder) {
             return Err(EngineError::Io(format!("{}: recording folder is unavailable", folder.display())));
         }
     } else if e.path.is_some() {
@@ -4935,7 +4955,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
             validate_allocation(path)?;
             let dest = dir.join(path);
             crate::file_access::check_write(&dest).map_err(EngineError::Io)?;
-            if path.is_absolute() && !dest.is_dir() {
+            if path.is_absolute() && !allocation_online(s, t.id, &dest) {
                 return Err(EngineError::Io(format!("{}: recording folder is unavailable: {}", t.name, dest.display())));
             }
             dest

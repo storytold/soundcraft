@@ -1131,6 +1131,33 @@ mod record_tests {
         assert_eq!(e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), [(100, 48), (148, 24)]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_allocation_on_an_absent_mount_refuses_the_folder_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Drive");
+        std::fs::create_dir(&folder).unwrap();
+        let mut e = Engine::default();
+        let track = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("setup.disk_allocation", &json!({"path": folder})).unwrap();
+        let planned = plan_takes(&e, dir.path(), 1).unwrap();
+        // The session last saw a volume mounted on this directory. The empty
+        // directory itself is still writable, but now lives on its parent's disk.
+        let flags = &mut e.session_mut().edit.flags;
+        flags.retain(|f| !f.starts_with("disk.root.mount="));
+        flags.insert(format!("disk.root.mount={}", folder.display()));
+        let error = plan_takes(&e, dir.path(), 1).unwrap_err().to_string();
+        assert!(error.contains("Vox") && error.contains("Drive"), "{error}");
+        assert!(crate::io::prepare_take_folder(&e, track, &planned[0].2).is_err());
+        assert!(std::fs::read_dir(&folder).unwrap().next().is_none());
+        e.execute("setup.disk_allocation", &json!({"track":track.0,"path":folder})).unwrap();
+        assert!(plan_takes(&e, dir.path(), 1).is_ok(), "a track override uses its own drive");
+        e.execute("setup.disk_allocation", &json!({"track":track.0,"path":null})).unwrap();
+        assert!(plan_takes(&e, dir.path(), 1).is_err());
+        e.execute("setup.disk_allocation", &json!({"path":folder})).unwrap();
+        assert!(plan_takes(&e, dir.path(), 1).is_ok(), "reselection accepts the current drive");
+    }
+
     #[test]
     fn unavailable_allocated_folder_refuses_the_whole_recording_plan() {
         let dir = std::env::temp_dir().join(format!("soundcraft-offline-allocation-{}", std::process::id()));

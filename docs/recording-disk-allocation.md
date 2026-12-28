@@ -26,8 +26,12 @@ Allocation edits affect the next recording. A first Save gathers relative
 takes out of temporary storage. Other allocated recordings stay linked.
 Automation confined to write roots binds a relative destination to its full path
 when set, using the session folder or, before first Save, the working directory.
-That directory must exist when recording starts. Folder existence alone cannot
-detect another volume mounted at the same location. Keep that drive
+That directory must exist when recording starts. On Unix, choosing an absolute
+folder on a mounted drive records its mount point. If the drive goes away
+and leaves a writable folder behind, recording is refused. Choose the folder
+again to accept a new location. Older settings without a remembered mount
+only check the folder. Another drive mounted at the identical mount point
+cannot be distinguished. Keep that drive
 available when reopening a session or recovering a recording. A relative setting
 selects the folder for future recordings. Moving the session does not move
 previous recordings or change their links.

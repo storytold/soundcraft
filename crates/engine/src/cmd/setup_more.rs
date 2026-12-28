@@ -301,9 +301,18 @@ fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let key = t.map_or_else(|| "disk.root".to_string(), |t| format!("disk.track.{}", t.0));
         let prefix = format!("{key}=");
+        let mount_prefix = format!("{key}.mount=");
         let flags = &mut e.session_mut().edit.flags;
-        flags.retain(|f| !f.starts_with(&prefix));
+        flags.retain(|f| !f.starts_with(&prefix) && !f.starts_with(&mount_prefix));
         if !path.is_empty() {
+            // An unplugged drive can leave a writable directory at the same path.
+            #[cfg(unix)]
+            if Path::new(&path).is_absolute()
+                && let Some(mount) = crate::io::mount_of(Path::new(&path))
+                && let Some(mount) = mount.to_str()
+            {
+                flags.insert(format!("{mount_prefix}{mount}"));
+            }
             flags.insert(format!("{prefix}{path}"));
         }
     }
