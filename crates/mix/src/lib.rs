@@ -388,6 +388,13 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
 /// any: the session's latency can then change in a playing block without allocating, and
 /// so can delay compensation and a send's pre-fader switch. A track that is left out of
 /// the blocks forgets what it played before.
+/// A solo mutes some tracks: one is on, in Solo In Place. In AFL and PFL nothing is muted by it, so a
+/// frozen aux or routing folder goes on playing its render (in SIP it plays live while a solo is on:
+/// the solo has to reach what feeds it).
+fn solo_mutes_some(s: &Session) -> bool {
+    any_solo(s) && listen::listen_mode(s).is_none()
+}
+
 fn reserve_delays(strip: &mut Strip, t: &Track, ch: usize, mb: usize) {
     if !is_live(t) {
         strip.forget_delay();
@@ -803,7 +810,7 @@ impl MixEngine {
     pub(crate) fn settle_inserts(&mut self, s: &Session, heard: &HashSet<TrackId>, pos: Samples, seconds: f64) -> bool {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
-        let solo = any_solo(s);
+        let solo = solo_mutes_some(s);
         let mut changed = false;
         for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
             if let Some(strip) = self.strips.get_mut(&t.id).filter(|st| !freeze::plays_frozen(s, t, st, false, solo)) {
@@ -1140,7 +1147,7 @@ impl MixEngine {
         let solo_ramp = switched.then(|| (1.0 / (self.sample_rate * SOLO_MUTE_SECS), 1.0 / (self.sample_rate * SOLO_UNMUTE_SECS)));
         let blk = Block { pos, start, frames, soloed_out: false, pre_tap, solo_ramp };
         let armed_input = self.armed_input(pos, frames);
-        self.pick_frozen(s, any_solo(s), pos);
+        self.pick_frozen(s, solo_mutes_some(s), pos);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.

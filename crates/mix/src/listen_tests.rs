@@ -1081,11 +1081,11 @@ fn afl_and_pfl_of_a_frozen_track_hear_its_render() {
     }
 }
 
-/// A frozen routing folder soloed with its member in it: heard once, by the folder's output (the
-/// folder plays live while anything is soloed, as the solo needs).
+/// A frozen routing folder soloed with its member in it: heard once, by the folder's output. Nothing
+/// is muted in AFL/PFL, so the folder plays its render there, as without a solo; the member is not
+/// heard again on its own.
 #[test]
 fn a_frozen_routing_folder_soloed_is_heard_once() {
-    let centre = gains(0.0, PanLaw::Minus3).0;
     for mode in ["afl", "pfl"] {
         let mut s = phones_session(mode);
         let bus = s.add_bus("Rf", ChannelFormat::Stereo);
@@ -1097,33 +1097,72 @@ fn a_frozen_routing_folder_soloed_is_heard_once() {
         (m.mixer.output, m.folder) = (Route::Bus(bus), Some(rf));
         freeze_onto(&mut s, rf, 0.05, 2);
         let (_, physical) = render(&mut device(4), &s, 0, 4);
-        let want = 0.5 * centre * if mode == "afl" { db_to_gain(-6.0) } else { 1.0 };
-        assert!(close(settled(&physical[2]), want), "{mode}: {} against {want}", settled(&physical[2]));
+        let want = 0.05 * if mode == "afl" { db_to_gain(-6.0) } else { 1.0 };
+        assert!(close(settled(&physical[2]), want), "{mode}: {} against the render's {want}", settled(&physical[2]));
     }
 }
 
-/// The first solo of a frozen track takes no memory.
+/// In AFL and PFL a solo mutes nothing, so a frozen aux goes on playing its render: soloing an
+/// unrelated track leaves the main mix as it was.
+#[test]
+fn a_solo_in_afl_leaves_a_frozen_aux_on_its_render() {
+    for mode in ["afl", "pfl"] {
+        let mut s = phones_session(mode);
+        let bus = s.add_bus("Fx", ChannelFormat::Stereo);
+        let a = dc_track(&mut s, 0.5, 0.0);
+        s.track_mut(a).unwrap().mixer.output = Route::Bus(bus);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let x = s.track_mut(aux).unwrap();
+        (x.mixer.input, x.mixer.inserts[0]) = (Route::Bus(bus), Some(lookahead()));
+        freeze_onto(&mut s, aux, 0.05, 2);
+        let other = dc_track(&mut s, 0.0, 0.0);
+        let mut eng = device(4);
+        let (plain, _) = render(&mut eng, &s, 0, 8);
+        s.track_mut(other).unwrap().mixer.solo = true;
+        let (soloed, _) = render(&mut eng, &s, 8 * BLOCK, 8);
+        assert!(close(settled(&plain[0]), 0.05), "{mode}: {} before the solo", settled(&plain[0]));
+        assert!(soloed[0].iter().all(|x| close(*x, 0.05)), "{mode}: the main mix moved while soloed, to {}", settled(&soloed[0]));
+    }
+}
+
+/// The first solo of a frozen track, and of a frozen aux, takes no memory: from SIP with no solo,
+/// behind a latent track, straight into AFL or PFL with the solo on.
 #[test]
 fn the_first_solo_of_a_frozen_track_takes_no_memory() {
     for mode in ["afl", "pfl"] {
-        let mut s = phones_session(mode);
-        let a = dc_track(&mut s, 0.5, 0.0);
-        dc_track(&mut s, 0.25, 0.0);
-        freeze_onto(&mut s, a, 0.3, 1);
-        let mut eng = device(4);
-        render(&mut eng, &s, 0, 3);
-        let before = (super::tests::places(&eng), eng.listen.places());
-        s.track_mut(a).unwrap().mixer.solo = true;
-        let (_, physical) = render(&mut eng, &s, 3 * BLOCK, 3);
-        assert!(settled(&physical[2]) > 0.1, "{mode}: heard");
-        assert_eq!((super::tests::places(&eng), eng.listen.places()), before, "{mode}: the first solo grew a buffer");
+        for aux in [false, true] {
+            let mut s = phones_session("sip");
+            let a = if aux {
+                let bus = s.add_bus("Fx", ChannelFormat::Stereo);
+                let src = dc_track(&mut s, 0.5, 0.0);
+                s.track_mut(src).unwrap().mixer.output = Route::Bus(bus);
+                let x = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+                s.track_mut(x).unwrap().mixer.input = Route::Bus(bus);
+                freeze_onto(&mut s, x, 0.3, 2);
+                x
+            } else {
+                let a = dc_track(&mut s, 0.5, 0.0);
+                freeze_onto(&mut s, a, 0.3, 1);
+                a
+            };
+            let late = dc_track(&mut s, 0.25, 0.0);
+            s.track_mut(late).unwrap().mixer.inserts[0] = Some(lookahead());
+            let mut eng = device(4);
+            render(&mut eng, &s, 0, 3);
+            let before = (super::tests::places(&eng), eng.listen.places());
+            s.edit.solo_mode = mode.into();
+            s.track_mut(a).unwrap().mixer.solo = true;
+            let (_, physical) = render(&mut eng, &s, 3 * BLOCK, 3);
+            assert!(settled(&physical[2]) > 0.1, "{mode} aux {aux}: heard");
+            assert_eq!((super::tests::places(&eng), eng.listen.places()), before, "{mode} aux {aux}: the first solo grew a buffer");
+        }
     }
 }
 
-/// Freezing and unfreezing a soloed track while it plays, behind a latent track so its alignment
-/// matters: the path neither steps nor doubles, in AFL and PFL.
+/// A track whose render is what it plays live, frozen and unfrozen while soloed and playing: the path
+/// neither steps nor doubles, in AFL and PFL.
 #[test]
-fn freezing_and_unfreezing_a_soloed_track_while_playing_never_steps_or_doubles() {
+fn freezing_and_unfreezing_a_soloed_track_neither_steps_nor_doubles() {
     for mode in ["afl", "pfl"] {
         let mut s = phones_session(mode);
         let a = dc_track(&mut s, 0.5, 0.0);
