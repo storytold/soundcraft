@@ -219,6 +219,9 @@ impl Plugin for Guitar {
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.channels.min(io.len());
+        if ch == 0 {
+            return;
+        }
         let frames = frames_in(io, frames, ch);
         #[cfg(not(target_arch = "wasm32"))]
         {

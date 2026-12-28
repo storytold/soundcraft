@@ -168,3 +168,25 @@ fn what_is_no_rig_is_refused() {
     (0..rig::MOST).for_each(|_| assert!(full.add(AMP, 99).is_some()));
     assert!(full.add(AMP, 0).is_none() && Rig::default().add("none", 0).is_none());
 }
+
+#[test]
+#[ignore = "measures"]
+fn cost() {
+    let x = strings(RATE * 4);
+    let time = |rig: &Rig| {
+        let mut g = made(Some(&rig.text()), 2);
+        let t = std::time::Instant::now();
+        played(&mut g, &x, 2);
+        t.elapsed().as_secs_f64() / 4.0 * 100.0
+    };
+    for r in &RIGS {
+        println!("{:16} {:.1} %", r.name, time(&r.rig()));
+    }
+    if let Ok(path) = std::env::var("NAM") {
+        let mut rig = one(NAM_AMP, &[]);
+        rig.nodes[0].files = vec![path];
+        println!("NAM {:.1} %", time(&rig));
+        let y = played(&mut made(Some(&rig.text()), 1), &x, 1);
+        println!("{:.1} dB", db(&y[0]));
+    }
+}
