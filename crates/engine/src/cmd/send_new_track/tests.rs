@@ -1,6 +1,9 @@
 use super::*;
 use soundcraft_model::{ChannelFormat, Session, Track};
 
+/// The length of the test tone, in samples.
+const TONE_LEN: usize = 4096;
+
 /// An engine with mono audio tracks "Gtr" and "Bass" and a Master Fader, in that order.
 fn engine() -> Engine {
     let mut s = Session::default();
@@ -66,24 +69,33 @@ fn without_choices_it_makes_an_aux_in_the_first_free_send() {
     assert!(matches!(send_target(&e, "Gtr", 0), Some(Route::Bus(b)) if Some(b) == e.session().bus_by_name("Verb").map(|v| v.id)));
 }
 
-/// The peak of the main mix while "Gtr" plays a tone that reaches it only through send A, at
-/// 0 dB, to a `kind` track this command makes.
-fn peak_through_a_new_track(kind: &str) -> f32 {
+/// An engine as [`engine`], where "Gtr" plays a tone and its dry output goes nowhere, so the
+/// tone reaches the main mix only through a send.
+fn engine_with_tone() -> Engine {
     use craft_audio::AudioBuffer;
     use soundcraft_model::{Clip, SourceAudio, SourceId};
-    use soundcraft_time::Range;
     use std::sync::Arc;
     let mut e = engine();
-    let n = 4096;
-    let tone: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07).sin() * 0.5).collect();
+    let tone: Vec<f32> = (0..TONE_LEN).map(|i| (i as f32 * 0.07).sin() * 0.5).collect();
     let s = e.session_mut();
     s.pool.insert(SourceId(1), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
     let clip = s.new_clip_id();
     let gtr = s.tracks.iter_mut().find(|t| t.name == "Gtr").unwrap();
-    gtr.playlist_mut().unwrap().clips.push(Clip::audio(clip, "tone", SourceId(1), 0, 0, n as i64));
+    gtr.playlist_mut().unwrap().clips.push(Clip::audio(clip, "tone", SourceId(1), 0, 0, TONE_LEN as i64));
     gtr.mixer.output = Route::None;
-    let peak =
-        |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, n as i64), 512).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+    e
+}
+
+/// The peak of the main mix over the tone.
+fn peak(e: &Engine) -> f32 {
+    let range = soundcraft_time::Range::new(0, TONE_LEN as i64);
+    soundcraft_mix::render_range(e.session(), range, 512).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()))
+}
+
+/// The peak of the main mix while "Gtr" plays a tone that reaches it only through send A, at
+/// 0 dB, to a `kind` track this command makes.
+fn peak_through_a_new_track(kind: &str) -> f32 {
+    let mut e = engine_with_tone();
     assert_eq!(peak(&e), 0.0, "without the send, nothing reaches the main mix");
     if e.execute(CMD, &json!({"track": "Gtr", "slot": 0, "kind": kind, "name": "Return"})).is_ok() {
         e.execute("mix.send", &json!({"track": "Gtr", "slot": 0, "bus": "Return", "level_db": 0.0})).unwrap();
@@ -220,6 +232,34 @@ fn next_to_a_track_in_a_folder_is_inside_that_folder() {
     e.execute(CMD, &json!({"track": "Band", "name": "Stem"})).unwrap();
     assert_eq!(order(&e), ["Band", "Gtr", "FX", "Bass", "Stem", "Main Out"]);
     assert_eq!(track(&e, "Stem").folder, None);
+}
+
+/// "Gtr" plays through a routing folder's bus, and so must the track its send makes: muting the
+/// folder silences both.
+#[test]
+fn a_new_track_in_a_routing_folder_plays_through_the_folder() {
+    let mut e = engine_with_tone();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["Gtr"], "name": "Band"})).unwrap();
+    e.execute(CMD, &json!({"track": "Gtr", "slot": 0, "name": "Return"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Gtr", "slot": 0, "bus": "Return", "level_db": 0.0})).unwrap();
+    assert_eq!(track(&e, "Return").mixer.output, track(&e, "Band").mixer.input, "it plays into the folder's bus");
+    assert!(peak(&e) > 0.0, "and is heard through the folder");
+    e.session_mut().tracks.iter_mut().find(|t| t.name == "Band").unwrap().mixer.mute = true;
+    assert_eq!(peak(&e), 0.0, "muting the folder silences it");
+}
+
+/// Routing reads some names as Main or no route, ahead of a bus of that name: the new track and
+/// its bus are numbered, so picking the name later still finds the new bus.
+#[test]
+fn a_name_that_routing_reads_as_something_else_is_numbered() {
+    for typed in ["Master", "main", "Out 1-2", "None", "No Input", "no output"] {
+        let mut e = engine();
+        let out = e.execute(CMD, &json!({"track": "Gtr", "name": typed})).unwrap();
+        let name = out["name"].as_str().unwrap().to_string();
+        let input = track(&e, &name).mixer.input.clone();
+        e.execute("track.output", &json!({"tracks": ["Bass"], "output": name})).unwrap();
+        assert_eq!(track(&e, "Bass").mixer.output, input, "{typed} became {name}");
+    }
 }
 
 /// As in Pro Tools, a Master Fader has no sends, and the mixer never plays one: the command

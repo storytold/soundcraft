@@ -607,7 +607,7 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
 }
 
-fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
+pub(super) fn folder_bus(s: &Session, folder: TrackId) -> Option<Route> {
     s.track(folder).map(|folder| folder.mixer.input.clone()).filter(|route| matches!(route, Route::Bus(_)))
 }
 

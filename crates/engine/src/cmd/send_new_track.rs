@@ -32,11 +32,13 @@ fn send_new_track(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "a Master Fader has no sends; choose another track"));
     }
     let explicit = super::mix::optional_slot(p, CMD, SEND_SLOTS)?;
-    // Only an Aux Input plays the bus on its input; any other track would drop the send's audio.
+    // Only an Aux Input is made: a folder's input sums its own tracks, and the other kinds would
+    // drop the send's audio.
     let kind = match text(p, "kind")? {
         None => TrackKind::Aux,
         Some(k) => match TrackKind::from_id(k) {
             Some(TrackKind::Aux) => TrackKind::Aux,
+            Some(TrackKind::Folder) => return Err(bad(CMD, "a folder's input sums its own tracks; use aux")),
             Some(_) => return Err(bad(CMD, format!("a `{k}` track doesn't play the bus a send feeds; use aux"))),
             None => return Err(bad(CMD, format!("unknown kind `{k}`"))),
         },
@@ -88,13 +90,16 @@ fn text<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>> {
 }
 
 /// The name the new track `track` and its bus share, as in Pro Tools: `base` (the track's name), or
-/// `base 2`, `base 3`… when a bus or another track already has it. Names compare without case, as
-/// `Session::bus_by_name` does, so neither name can resolve to an older track or bus. The number
+/// `base 2`, `base 3`… when a bus or another track already has it, or routing reads it as Main or
+/// no route ("Master", "None"…). Names compare without case, as `Session::bus_by_name` does, so
+/// neither name can resolve to an older track or bus, or past the new bus. The number
 /// fits within [`MAX_NAME_CHARS`], cutting `base` for it: a session read back cuts longer names,
 /// and the cut name could then match the older one.
 fn shared_name(s: &Session, track: TrackId, base: &str) -> String {
     let taken = |name: &str| {
-        s.busses.iter().any(|b| b.name.eq_ignore_ascii_case(name)) || s.tracks.iter().any(|t| t.id != track && t.name.eq_ignore_ascii_case(name))
+        matches!(super::track::parse_route(s, name), Route::Main | Route::None)
+            || s.busses.iter().any(|b| b.name.eq_ignore_ascii_case(name))
+            || s.tracks.iter().any(|t| t.id != track && t.name.eq_ignore_ascii_case(name))
     };
     // Each number gives a different name, and only so many are taken, so one is free.
     (1..=s.busses.len().saturating_add(s.tracks.len()).saturating_add(2))
@@ -109,7 +114,8 @@ fn shared_name(s: &Session, track: TrackId, base: &str) -> String {
 }
 
 /// Moves `track` to just below `source`, and below the tracks inside `source` when it is a folder,
-/// into the folder `source` is in. Nothing goes below a Master Fader.
+/// into the folder `source` is in, playing through that folder's bus if it has one. Nothing goes
+/// below a Master Fader.
 fn place_after(s: &mut Session, track: TrackId, source: TrackId) {
     let Some(from) = s.track_index(track) else { return };
     let mut moved = s.tracks.remove(from);
@@ -120,6 +126,12 @@ fn place_after(s: &mut Session, track: TrackId, source: TrackId) {
     }
     let first_master = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
     moved.folder = folder;
+    // As `track.move_to_folder` does, so the folder's mute, fader and inserts reach the new track.
+    if moved.mixer.output == Route::Main
+        && let Some(bus) = folder.and_then(|f| super::track::folder_bus(s, f))
+    {
+        moved.mixer.output = bus;
+    }
     s.tracks.insert(at.min(first_master), moved);
 }
 

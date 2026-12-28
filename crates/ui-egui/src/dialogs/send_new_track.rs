@@ -5,7 +5,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_model::{ChannelFormat, TrackId, TrackKind};
 
-/// The kinds of track a send can feed: the ones whose strip plays the bus on its input. Pro Tools
+/// The kinds of track a send can make: Aux Input, whose strip plays the bus on its input. Pro Tools
 /// also offers Audio and Instrument tracks, which don't play a bus input here (`mix.send_new_track`).
 const KINDS: [TrackKind; 1] = [TrackKind::Aux];
 
