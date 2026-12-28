@@ -1556,14 +1556,17 @@ mod audio_input_tests {
         let mut width = super::InputWidth::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
         let calls_first = Arc::clone(&calls);
         assert_eq!(
             width.get_or_probe(&cfg, move |_| {
                 calls_first.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
                 release_rx.recv().unwrap()
             }),
             None
         );
+        started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         // A second request while the first is stalled returns immediately without spawning another thread.
         let calls_second = Arc::clone(&calls);
         assert_eq!(
