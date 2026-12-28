@@ -2,7 +2,7 @@ use egui::emath::GuiRounding as _;
 
 use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
 use super::tracks::{
-    FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
+    FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_menu, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
 };
 use super::{
     Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
@@ -114,7 +114,7 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     }
 }
 
-/// The strip's round options button and the automation-lane toggle.
+/// The strip's round options button, the track height button and the automation-lane toggle.
 fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) {
     let id = track.id;
     let h = strip_r.height();
@@ -142,6 +142,34 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(open);
     });
+    if h >= 40.0 {
+        let hr = at(3.0, 15.0, 9.0, 9.0);
+        let hresp = ui.interact(hr, ui.scope_id().with(("height", id.0)), Sense::click());
+        let name = crate::localized_format!("Track height for {name}", name = track.name);
+        hresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
+        ui.painter().rect_filled(hr, 1.5, shade(strip, if hresp.hovered() { 0.6 } else { 0.45 }));
+        let (c, stroke) = (hr.center(), Stroke::new(1.0, ink));
+        let (top, bottom) = (hr.min.y + 1.5, hr.max.y - 1.5);
+        ui.painter().line_segment([pos2(c.x, top), pos2(c.x, bottom)], stroke);
+        for (tip, back) in [(top, top + 2.0), (bottom, bottom - 2.0)] {
+            ui.painter().line_segment([pos2(c.x - 2.0, back), pos2(c.x, tip)], stroke);
+            ui.painter().line_segment([pos2(c.x + 2.0, back), pos2(c.x, tip)], stroke);
+        }
+        if hresp.has_focus() {
+            ui.painter().rect_stroke(hr.expand(1.0), 2.0, Stroke::new(1.5, focus_ring_on(&[strip], &Tokens::current())), StrokeKind::Inside);
+        }
+        let hresp = hresp.on_hover_text(crate::localization::text("Track height"));
+        let open = egui::Popup::menu(&hresp)
+            .show(|ui| {
+                let selected = app.engine.session().edit.selected_tracks.clone();
+                height_menu(app, ui, id, &selected);
+            })
+            .is_some();
+        hresp.ctx.accesskit_node_builder(hresp.id, |node| {
+            node.set_has_popup(egui::accesskit::HasPopup::Menu);
+            node.set_expanded(open);
+        });
+    }
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
