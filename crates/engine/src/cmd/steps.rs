@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::{CtrlKind, MAX_EVENTS, Note, XorShift};
 use soundcraft_model::ClipId;
 use soundcraft_time::TICKS_PER_QUARTER;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Step Swing",
             [],
             None,
-            "{clip, amount: 0..100} → {swing, moved, note_map}; delays every second sixteenth, counted from the start of the bar the clip begins in, at 100 by a third of a sixteenth (as `swing` in event.quantize); moves the notes that start on those sixteenths and notes previously swung by Step Swing or step_set, and steps set later land there too; works in a clip too short for a step of the grid; a swung note keeps its original end-handling mode (keeping its end when it originally ended on a 1/32 line and its length otherwise) and its aftertouch ownership and timing across swing changes, so swinging back restores both; notes placed elsewhere by hand stay, including one that starts exactly as late as the present swing",
+            "{clip, amount: 0..100} → {swing, moved, note_map}; delays every second sixteenth, counted from the start of the bar the clip begins in, at 100 by a third of a sixteenth (as `swing` in event.quantize); moves the notes that start on those sixteenths and notes previously swung by Step Swing or step_set, and steps set later land there too; works in a clip too short for a step of the grid; a swung note keeps its original end-handling mode (keeping its end when it originally ended on a 1/32 line and its length otherwise) and its aftertouch ownership and timing across swing changes, so swinging back restores both; a swung note stays known through a transpose, a pitch or length edit, a start trim and a copy of part of its clip, and one a hand moves is placed by hand; notes placed elsewhere by hand stay, including one that starts exactly as late as the present swing, and so do notes the clip's end hides and aftertouch no swung note had; refused, with nothing changed, when more notes moved than the clip can remember",
             always,
             step_swing
         ),
@@ -291,16 +291,20 @@ fn layout_of(e: &Engine, cmd: &str, p: &Value, id: ClipId, needs_step: bool) -> 
     Ok(Layout { label: format!("1/{denom}"), len, steps, origin, bar_step, span, percent, swing })
 }
 
-/// Keeps `SwingState` consistent when step commands add swung notes or remove notes.
-fn sync_step_swing_state(e: &mut Engine, id: ClipId, l: &Layout, c: &Counts) {
+/// Said when the notes a swing moved are too many for the clip to remember where they were.
+const TOO_MANY_SWUNG: &str = "the clip has too many swung notes to restore later: choose fewer pitches, a wider grid or a shorter clip";
+
+/// Keeps `SwingState` consistent when step commands add swung notes or remove notes. An error when the state cannot be
+/// kept, which takes the command's edit back: the notes would stay late for good.
+fn sync_step_swing_state(e: &mut Engine, cmd: &str, id: ClipId, l: &Layout, c: &Counts) -> Result<()> {
     if c.added_swung.is_empty() && c.removed == 0 {
-        return;
+        return Ok(());
     }
     let Some(mut state) = swing_state(e.session(), id).or_else(|| (!c.added_swung.is_empty()).then(SwingState::default)) else {
-        return;
+        return Ok(());
     };
     if c.removed > 0
-        && let Ok(seq) = seq_ref(e, id, "midi.step_set")
+        && let Ok(seq) = seq_ref(e, id, cmd)
     {
         let mut counts: HashMap<(u8, u8, i64, i64), usize> = HashMap::new();
         for n in &seq.notes {
@@ -338,7 +342,7 @@ fn sync_step_swing_state(e: &mut Engine, id: ClipId, l: &Layout, c: &Counts) {
         });
         next_id = next_id.saturating_add(1);
     }
-    set_swing_state(e.session_mut(), id, &state);
+    if set_swing_state(e.session_mut(), id, &state) { Ok(()) } else { Err(bad(cmd, TOO_MANY_SWUNG)) }
 }
 
 fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -354,7 +358,7 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
     let on = p.get("on").and_then(Value::as_bool).ok_or_else(|| bad(CMD, "`on` (bool) required"))?;
     let velocity = int_param(CMD, p, "velocity", 1..=127)?.map(|v| v as u8);
     let (c, total, note_map) = edit_notes(e, CMD, id, |notes| change_row(notes, &l, pitch, step..step + 1, |_| Change { on: Some(on), velocity }))?;
-    sync_step_swing_state(e, id, &l, &c);
+    sync_step_swing_state(e, CMD, id, &l, &c)?;
     Ok(
         json!({"on": on, "step": step, "pitch": pitch, "added": c.added, "removed": c.removed, "updated": c.updated, "notes": total, "note_map": note_map}),
     )
@@ -386,7 +390,7 @@ fn step_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let on = |step: i64| (l.bar_step + step - rotation).rem_euclid(run) * pulses % run < pulses;
     let (c, total, note_map) =
         edit_notes(e, CMD, id, |notes| change_row(notes, &l, pitch, 0..l.steps, |s| Change { on: Some(on(s)), velocity: None }))?;
-    sync_step_swing_state(e, id, &l, &c);
+    sync_step_swing_state(e, CMD, id, &l, &c)?;
     Ok(json!({"pitch": pitch, "added": c.added, "removed": c.removed, "notes": total, "note_map": note_map}))
 }
 
@@ -440,7 +444,7 @@ fn step_randomize(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         sum
     })?;
-    sync_step_swing_state(e, id, &l, &c);
+    sync_step_swing_state(e, CMD, id, &l, &c)?;
     Ok(json!({"seed": seed, "added": c.added, "removed": c.removed, "updated": c.updated, "notes": total, "note_map": note_map}))
 }
 
@@ -459,18 +463,29 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let (mut before, mut after) = (Vec::new(), Vec::new());
     let mut keeps_end: Vec<bool> = Vec::new();
+    let mut fresh: Vec<bool> = Vec::new();
+    let mut hidden: BTreeSet<u64> = BTreeSet::new();
     let mut new_entries: Vec<Option<SwungNote>> = Vec::new();
     let mut note_orig_starts: Vec<Option<i64>> = Vec::new();
     let mut old_id_to_idx: HashMap<u64, usize> = HashMap::new();
     let (c, _, note_map) = edit_notes(e, CMD, id, |notes| {
         before = notes.iter().map(|(_, n)| *n).collect();
         keeps_end = vec![false; notes.len()];
+        fresh = vec![false; notes.len()];
         new_entries = vec![None; notes.len()];
         note_orig_starts = vec![None; notes.len()];
         let mut counts = Counts::default();
         for (i, (_, n)) in notes.iter_mut().enumerate() {
             let tracked = note_pool.get_mut(&(n.channel, n.pitch, n.start, n.length)).and_then(VecDeque::pop_front);
             if let Some(mut entry) = tracked {
+                // A note the clip hides stays where it is, and what is remembered of it stays too.
+                if !(0..l.span).contains(&n.start) {
+                    hidden.insert(entry.id);
+                    if let Some(slot) = new_entries.get_mut(i) {
+                        *slot = Some(entry);
+                    }
+                    continue;
+                }
                 let step = l.nearest(entry.orig_start);
                 let on_off_beat =
                     l.start_at(step, 0) == entry.orig_start && off_beat((l.bar_step + step) * l.len) && entry.line.saturating_add(new) < l.span;
@@ -522,6 +537,9 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
             next_id = next_id.saturating_add(1);
             if let Some(slot) = keeps_end.get_mut(i) {
                 *slot = keeps;
+            }
+            if let Some(slot) = fresh.get_mut(i) {
+                *slot = true;
             }
             if let Some(slot) = note_orig_starts.get_mut(i) {
                 *slot = Some(orig_start);
@@ -577,15 +595,14 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
                 *slot = Some((sc.orig_tick, sc.follows));
             }
         }
-        let outcomes = pressure_follows_swing(ctrls, &before, &after, &keeps_end, &tracked_owners, &target_ticks);
+        let outcomes = pressure_follows_swing(ctrls, &before, &after, (&keeps_end, &fresh), &tracked_owners, &target_ticks);
         let mut new_state = SwingState { notes: new_entries.iter().filter_map(Clone::clone).collect(), ctrls: Vec::new() };
         for (k, (ctrl, outcome)) in ctrls.iter().zip(outcomes).enumerate() {
             let (CtrlKind::PolyPressure(key), Some((note_idx, moved_with_owner))) = (ctrl.kind, outcome) else { continue };
             let Some(Some(note_e)) = new_entries.get(note_idx) else { continue };
             let was = old_ticks.get(k).copied().unwrap_or(ctrl.tick);
-            let note_moved = before.get(note_idx).zip(after.get(note_idx)).is_some_and(|(o, n)| o.start != n.start);
+            // Where a move was held back by another note, the event keeps what it was recorded with: the next call decides again.
             let (orig_tick, follows) = match old_ctrl_info.get(k).and_then(|v| *v) {
-                Some((_, true)) if !moved_with_owner && note_moved => (ctrl.tick, false),
                 Some((orig, follows)) => (orig, follows),
                 None => (was, moved_with_owner),
             };
@@ -599,8 +616,11 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
                 follows,
             });
         }
+        new_state.ctrls.extend(old_state.ctrls.iter().filter(|c| hidden.contains(&c.note)).cloned());
         ctrls.sort_by_key(|c| c.tick);
-        set_swing_state(e.session_mut(), id, &new_state);
+        if !set_swing_state(e.session_mut(), id, &new_state) {
+            return Err(bad(CMD, TOO_MANY_SWUNG));
+        }
     } else if percent == 0 {
         set_swing_state(e.session_mut(), id, &SwingState::default());
     }

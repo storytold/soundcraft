@@ -652,8 +652,9 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         && let Some(h) = s.find_clip_mut(first)
                     {
                         h.trim_start_to(pos);
-                        ops::rebase_midi_start(h, first_start, ops::TimeCtx { tempo: &tempo, sr });
+                        let cut = ops::rebase_midi_start(h, first_start, ops::TimeCtx { tempo: &tempo, sr });
                         let earlier = tempo.samples_to_ticks(first_start, sr) - tempo.samples_to_ticks(h.start, sr);
+                        crate::clip_effects::cut_swing_start(s, first, cut);
                         // Restore Performance counts from the clip's start as well.
                         if let Some(kept) = s.midi_originals.get_mut(&first.0) {
                             kept.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(earlier));
@@ -974,7 +975,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         }
         // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
         let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
-        crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(placed));
+        crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(placed), r.start);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }

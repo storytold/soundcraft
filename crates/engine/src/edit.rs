@@ -421,12 +421,14 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
     Some((left, right))
 }
 
-/// Trim a MIDI clip's start: drop notes before the new start and re-anchor the rest.
-pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) {
+/// Trim a MIDI clip's start: drop notes before the new start and re-anchor the rest. Returns the ticks the notes moved
+/// earlier by (0 for a clip without notes), for what the session keeps by their ticks: the swing state of the clip, which
+/// [`crate::clip_effects::cut_swing_start`] counts from the new start.
+pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) -> i64 {
     let delta = t.ticks(clip.start) - t.ticks(old_start);
     if let ClipContent::Midi { sequence } = &mut clip.content {
         if delta == 0 {
-            return;
+            return 0;
         }
         sequence.notes.retain(|n| n.start >= delta);
         sequence.ctrls.retain(|c| c.tick >= delta);
@@ -440,7 +442,9 @@ pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<
         for e in &mut sequence.sysex {
             e.tick -= delta;
         }
+        return delta;
     }
+    0
 }
 
 /// Kept performances (`Session::midi_originals`), by clip id. Ticks count from the clip's start. What a start trim
@@ -636,6 +640,17 @@ fn trim_performance(performances: &mut Performances, clip: &Clip, start: Samples
         played.sysex.iter_mut().for_each(|e| e.tick = e.tick.saturating_sub(delta));
         played.sort();
     }
+}
+
+/// Counts the swing state of MIDI clip `id` of the session from the new start of a trim that cuts its start at `cut`,
+/// before that trim is put in place.
+pub(crate) fn trim_kept_swing(s: &mut Session, id: ClipId, cut: Samples) {
+    let t = TimeCtx::of(s);
+    let Some(delta) = s.find_clip(id).filter(|(_, c)| matches!(c.content, ClipContent::Midi { .. })).map(|(_, c)| t.ticks(cut) - t.ticks(c.start))
+    else {
+        return;
+    };
+    crate::clip_effects::cut_swing_start(s, id, delta);
 }
 
 /// [`trim_performance`] for clip `id` of the session, before the trim that cuts its start at `cut` is put in place.
@@ -1589,6 +1604,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
         return 0;
     };
     let mut n = 0;
+    let mut cut = Vec::new();
     for c in &mut pl.clips {
         // Locked clips keep their extent, like they don't move for nudge.
         if locked(c) {
@@ -1600,13 +1616,16 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
             let old = c.start;
             trim_performance(&mut performances, c, i.start, tc);
             trim_start(c, i.start);
-            rebase_midi_start(c, old, tc);
+            cut.push((c.id, rebase_midi_start(c, old, tc)));
             c.trim_end_to(i.end);
             n += 1;
         }
     }
     pl.sort();
     s.midi_originals = performances;
+    for (id, delta) in cut {
+        crate::clip_effects::cut_swing_start(s, id, delta);
+    }
     n
 }
 
@@ -1620,6 +1639,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         return 0;
     };
     let mut n = 0;
+    let mut cut = Vec::new();
     for c in &mut pl.clips {
         if locked(c) {
             continue;
@@ -1628,11 +1648,14 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
             let old = c.start;
             trim_performance(&mut performances, c, at, tc);
             trim_start(c, at);
-            rebase_midi_start(c, old, tc);
+            cut.push((c.id, rebase_midi_start(c, old, tc)));
             n += 1;
         }
     }
     s.midi_originals = performances;
+    for (id, delta) in cut {
+        crate::clip_effects::cut_swing_start(s, id, delta);
+    }
     n
 }
 
@@ -2698,6 +2721,7 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
     let (track, old_start, old_end) = s.find_clip(id).map(|(t, c)| (t, c.start, c.end()))?;
     let (c, cut) = trimmed_with(s, id, start, end, shuffle, &[])?;
     trim_kept_performance(s, id, cut);
+    trim_kept_swing(s, id, cut);
     let pl = s.track_mut(track).and_then(|t| t.playlist_mut())?;
     *pl.clip_mut(id)? = c.clone();
     pl.sort();

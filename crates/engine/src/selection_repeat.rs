@@ -988,6 +988,11 @@ pub(crate) fn run(e: &mut Engine, p: &Value, kind: Kind) -> Result<Value> {
     s.edit.values.retain(|key, _| !removed_entry(key));
     s.edit.flags.retain(|key| !removed_entry(key));
     s.midi_originals.retain(|id, _| !plan.removed.contains(&ClipId(*id)));
+    // A clip that keeps its id has the swing state of its piece in place of the one it had.
+    for id in &plan.rebased_swing {
+        let prefix = crate::clip_effects::step_swing_state_prefix(ClipId(*id));
+        s.edit.flags.retain(|key| !key.starts_with(&prefix));
+    }
     s.edit.values.extend(plan.values);
     s.edit.flags.extend(plan.flags);
     s.midi_originals.extend(plan.performances);

@@ -340,7 +340,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
-                crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
+                crate::clip_effects::share_copy(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()), r.start);
                 Ok(json!({"clips": ids}))
             }
         ),

@@ -5,9 +5,10 @@
 //! The Step Sequencer's swing of a clip is kept beside it in the same way, as `midi.step_swing.<clip>`, and goes along.
 
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ClipId, Session, Track};
+use soundcraft_midi::{CtrlEvent, CtrlKind, Note};
+use soundcraft_model::{ClipContent, ClipId, Session, Track};
 use soundcraft_time::Samples;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Max serialized bytes accepted for one clip's `SwingState` flag.
@@ -112,6 +113,50 @@ impl SwingState {
             .collect();
         SwingState { notes, ctrls }
     }
+
+    /// The state of a MIDI clip whose first `delta` ticks were cut off its start, so that its notes count from the new
+    /// start (a negative `delta` is a start moved earlier). Whatever the cut took out of the clip goes too.
+    pub(crate) fn cut_start(&self, delta: i64) -> SwingState {
+        self.slice(|tick| (tick >= delta).then(|| tick.saturating_sub(delta)), delta)
+    }
+
+    /// Follows an edit that changed notes and aftertouch in place: `notes` and `ctrls` hold each one as it was and as it
+    /// is. A note that now starts elsewhere or sits on another channel was placed by hand, so it leaves the state with its
+    /// aftertouch. One that kept its start keeps its entry under the new key, and a new length is the one it keeps.
+    /// Aftertouch that moved to another key or channel keeps its entry as well.
+    pub(crate) fn follow(&mut self, notes: &[(Note, Note)], ctrls: &[(CtrlEvent, CtrlEvent)]) {
+        let mut pool: HashMap<(u8, u8, i64, i64), VecDeque<usize>> = HashMap::new();
+        for (i, n) in self.notes.iter().enumerate() {
+            pool.entry((n.channel, n.pitch, n.cur_start, n.cur_len)).or_default().push_back(i);
+        }
+        let mut ctrl_pool: HashMap<(u8, u8, i64, i32), VecDeque<usize>> = HashMap::new();
+        for (i, c) in self.ctrls.iter().enumerate() {
+            ctrl_pool.entry((c.channel, c.key, c.cur_tick, c.value)).or_default().push_back(i);
+        }
+        let mut gone = BTreeSet::new();
+        for (was, now) in notes {
+            let Some(i) = pool.get_mut(&(was.channel, was.pitch, was.start, was.length)).and_then(VecDeque::pop_front) else { continue };
+            let Some(entry) = self.notes.get_mut(i) else { continue };
+            if (now.start, now.channel) != (was.start, was.channel) {
+                gone.insert(entry.id);
+                continue;
+            }
+            entry.pitch = now.pitch;
+            if now.length != was.length {
+                // It keeps the length it was given, whatever the original note did at its end.
+                (entry.cur_len, entry.orig_len, entry.keeps_end) = (now.length, now.length, false);
+            }
+        }
+        for (was, now) in ctrls {
+            let (CtrlKind::PolyPressure(from), CtrlKind::PolyPressure(to)) = (was.kind, now.kind) else { continue };
+            let Some(i) = ctrl_pool.get_mut(&(was.channel, from, was.tick, was.value)).and_then(VecDeque::pop_front) else { continue };
+            if let Some(sc) = self.ctrls.get_mut(i) {
+                (sc.channel, sc.key, sc.cur_tick) = (now.channel, to, now.tick);
+            }
+        }
+        self.notes.retain(|n| !gone.contains(&n.id));
+        self.ctrls.retain(|c| !gone.contains(&c.note));
+    }
 }
 
 /// The Clip Effects of one clip, whether its clip gain is bypassed, and its step swing.
@@ -144,6 +189,20 @@ impl ClipEffects {
             step_swing_state,
             gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, clip),
         }
+    }
+
+    /// Those of the part of `clip` from `from` on, as a copy of that range has them: a MIDI clip whose start the copy cuts
+    /// off counts its notes from the new start, and so does its swing state.
+    pub(crate) fn of_copy(s: &Session, clip: ClipId, from: Samples) -> ClipEffects {
+        let mut effects = ClipEffects::of(s, clip);
+        let source = s.tracks.iter().flat_map(|t| &t.playlists).flat_map(|pl| &pl.clips).find(|c| c.id == clip);
+        if let Some(c) = source.filter(|c| from > c.start && matches!(c.content, ClipContent::Midi { .. })) {
+            let ticks = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
+            let delta = ticks(from).saturating_sub(ticks(c.start));
+            effects.step_swing_state =
+                effects.step_swing_state.as_deref().and_then(SwingState::decode).and_then(|state| state.cut_start(delta).encode());
+        }
+        effects
     }
 
     /// Gives them to `clip`, a new one.
@@ -193,11 +252,17 @@ pub(crate) fn swing_state(s: &Session, clip: ClipId) -> Option<SwingState> {
     raw_swing_state(s, clip).and_then(|raw| SwingState::decode(&raw))
 }
 
-pub(crate) fn set_swing_state(s: &mut Session, clip: ClipId, state: &SwingState) {
+/// Keeps `state` as the swing state of `clip` in place of the one it had. False when the state has notes but is too
+/// large to keep: the clip then has none, and a command that needs to restore its notes later refuses ([`SwingState::encode`]).
+pub(crate) fn set_swing_state(s: &mut Session, clip: ClipId, state: &SwingState) -> bool {
     let prefix = step_swing_state_prefix(clip);
     s.edit.flags.retain(|key| !key.starts_with(&prefix));
-    if let Some(encoded) = state.encode() {
-        s.edit.flags.insert(format!("{prefix}{encoded}"));
+    match state.encode() {
+        Some(encoded) => {
+            s.edit.flags.insert(format!("{prefix}{encoded}"));
+            true
+        }
+        None => state.notes.is_empty(),
     }
 }
 
@@ -280,9 +345,48 @@ pub(crate) fn id_for_copy(s: &mut Session, clip: ClipId) -> ClipId {
     copy
 }
 
+/// The id for a copy of the material of `clip` from `from` on, which gets the Clip Effects as [`share_copy`] gives them.
+pub(crate) fn id_for_part(s: &mut Session, clip: ClipId, from: Samples) -> ClipId {
+    let copy = s.new_clip_id();
+    share_copy(s, [(clip, copy)], from);
+    copy
+}
+
 /// Gives each new clip, the second of a pair, the Clip Effects of the clip it was made from, the first.
 pub(crate) fn share(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, ClipId)>) {
     for (clip, new) in pairs {
         ClipEffects::of(s, clip).give(s, new);
+    }
+}
+
+/// [`share`] for new clips made from the material of the clips of `pairs` from `from` on ([`ClipEffects::of_copy`]).
+pub(crate) fn share_copy(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, ClipId)>, from: Samples) {
+    for (clip, new) in pairs {
+        ClipEffects::of_copy(s, clip, from).give(s, new);
+    }
+}
+
+/// Keeps the swing state of a MIDI clip in step with an edit that changed its notes and aftertouch in place: `before`
+/// and `after` hold them as they were and as they are, each list in the same order ([`SwingState::follow`]).
+pub(crate) fn follow_swing(s: &mut Session, clip: ClipId, before: (&[Note], &[Note]), ctrls: (&[CtrlEvent], &[CtrlEvent])) {
+    let same = |a: &Note, b: &Note| (a.channel, a.pitch, a.start, a.length) == (b.channel, b.pitch, b.start, b.length);
+    let notes: Vec<(Note, Note)> = before.0.iter().zip(before.1).filter(|(a, b)| !same(a, b)).map(|(a, b)| (*a, *b)).collect();
+    if notes.is_empty() {
+        return;
+    }
+    let Some(mut state) = swing_state(s, clip) else { return };
+    let ctrls: Vec<(CtrlEvent, CtrlEvent)> =
+        ctrls.0.iter().zip(ctrls.1).filter(|(a, b)| (a.channel, a.tick, a.kind) != (b.channel, b.tick, b.kind)).map(|(a, b)| (*a, *b)).collect();
+    state.follow(&notes, &ctrls);
+    set_swing_state(s, clip, &state);
+}
+
+/// Counts the swing state of a MIDI clip from its new start after a trim cut `delta` ticks off it.
+pub(crate) fn cut_swing_start(s: &mut Session, clip: ClipId, delta: i64) {
+    if delta == 0 {
+        return;
+    }
+    if let Some(state) = swing_state(s, clip) {
+        set_swing_state(s, clip, &state.cut_start(delta));
     }
 }

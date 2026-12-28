@@ -583,7 +583,10 @@ fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
         let mut after = before.clone();
         soundcraft_midi::ops::transpose(&mut after, st as i32);
+        let ctrls_before = sequence.ctrls.clone();
         super::midi::pressure_transposes(&mut sequence.ctrls, &before, &after, st);
+        let ctrls_after = sequence.ctrls.clone();
+        crate::clip_effects::follow_swing(e.session_mut(), id, (&before, &after), (&ctrls_before, &ctrls_after));
     }
     Ok(reply)
 }

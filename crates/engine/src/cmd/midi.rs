@@ -534,8 +534,12 @@ fn note_edit(e: &mut Engine, p: &Value) -> Result<Value> {
         n.velocity = v.clamp(1, 127) as u8;
     }
     let edited = *n;
+    let ctrls_before = seq.ctrls.clone();
     pressure_follows(&mut seq.ctrls, &before, &seq.notes, false);
+    let (after, ctrls_after) = (seq.notes.clone(), seq.ctrls.clone());
     let new_of = sort_tracked(seq);
+    // The notes Step Swing moved are known by what they are now: the edit changes that too.
+    crate::clip_effects::follow_swing(e.session_mut(), id, (&before, &after), (&ctrls_before, &ctrls_after));
     Ok(json!({"note": edited, "index": new_of.get(idx), "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
 }
 
@@ -895,13 +899,16 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
 }
 
 /// [`pressure_follows`] for Step Swing: `keeps_end[i]` marks notes whose end stays fixed (so their untracked pressure keeps
-/// its time), while `tracked_owners[k]` and `target_ticks[k]` supply the recorded owner note index and destination tick for
-/// events already tracked by Step Swing. Returns, per control event, its owner note index and whether it moved with it.
+/// its time), and `fresh[i]` those it moves for the first time (the two slices are one argument). Only the pressure of a
+/// note moved for the first time is given to it by where it sounds; that of one it moved before is known by
+/// `tracked_owners[k]` and `target_ticks[k]`, which supply the recorded owner note index and destination tick for events
+/// already tracked by Step Swing, and any other event of it stays: the note may sound over it only since it moved.
+/// Returns, per control event, its owner note index and whether it moved with it.
 pub(super) fn pressure_follows_swing(
     ctrls: &mut [soundcraft_midi::CtrlEvent],
     before: &[Note],
     after: &[Note],
-    keeps_end: &[bool],
+    (keeps_end, fresh): (&[bool], &[bool]),
     tracked_owners: &[Option<usize>],
     target_ticks: &[Option<i64>],
 ) -> Vec<Option<(usize, bool)>> {
@@ -956,6 +963,10 @@ pub(super) fn pressure_follows_swing(
             places.push(None);
             continue;
         };
+        if !fresh.get(owner.index).copied().unwrap_or(false) {
+            places.push(None);
+            continue;
+        }
         if let Some(slot) = owners_out.get_mut(k) {
             *slot = Some(owner.index);
         }
