@@ -287,19 +287,20 @@ impl Recorder {
         let mut stream = Err("no buffer size to try".to_string());
         for buffer_size in crate::devices::buffer_attempts(asked, default) {
             config.buffer_size = buffer_size;
-            match build(config) {
+            // An attempt ends the loop once its stream has started, as for the output: a size that
+            // builds but will not start leaves the next size to try.
+            match build(config).map_err(|e| e.to_string()).and_then(|s| s.play().map(|()| s).map_err(|e| e.to_string())) {
                 Ok(s) => {
                     stream = Ok(s);
                     break;
                 }
                 Err(e) => {
                     log::warn!("cannot open the input with buffer {buffer_size:?}: {e}");
-                    stream = Err(e.to_string());
+                    stream = Err(e);
                 }
             }
         }
         let stream = stream?;
-        stream.play().map_err(|e| e.to_string())?;
         let seen = (0, Instant::now());
         Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
     }
