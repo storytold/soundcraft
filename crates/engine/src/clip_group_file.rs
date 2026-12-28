@@ -48,6 +48,12 @@ struct Beside {
     /// The Step Sequencer's rows with their own length and step width, as `<pitch>.<setting>`.
     #[serde(default)]
     step_rows: BTreeMap<String, f64>,
+    /// Per-note and aftertouch provenance for Step Swing.
+    #[serde(default)]
+    step_swing_state: Option<String>,
+    /// Whether its clip gain is bypassed.
+    #[serde(default)]
+    gain_bypassed: bool,
     /// The performance that Restore Performance goes back to.
     #[serde(default)]
     performance: Option<soundcraft_midi::Sequence>,
@@ -99,6 +105,8 @@ impl Beside {
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
             step_swing: s.edit.values.get(&step_swing_key(c.id)).copied(),
             step_rows: ClipEffects::of(s, c.id).step_rows.into_iter().collect(),
+            step_swing_state: crate::clip_effects::raw_swing_state(s, c.id),
+            gain_bypassed: soundcraft_mix::clip_gain_bypassed(s, c.id),
             performance: s.midi_originals.get(&c.id.0).cloned(),
             ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
         }
@@ -130,6 +138,12 @@ impl Beside {
         };
         let rows = self.step_rows.into_iter().filter(|(setting, _)| of_a_row(setting));
         s.edit.values.extend(rows.map(|(setting, value)| (format!("{}{setting}", step_row_prefix(clip)), value)));
+        if let Some(state) = self.step_swing_state.and_then(|raw| crate::clip_effects::SwingState::decode(&raw)) {
+            crate::clip_effects::set_swing_state(s, clip, &state);
+        }
+        if self.gain_bypassed {
+            crate::clip_effects::bypass_gain(s, clip, true);
+        }
         if let Some(sequence) = self.performance {
             // From a file, so it gets the same bounds as the notes of a clip.
             let mut held = Clip { content: ClipContent::Midi { sequence }, ..c.clone() };

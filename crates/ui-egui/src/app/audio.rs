@@ -1,4 +1,4 @@
-use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use super::{Engine, METER_BARS, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
 
 /// The state each plugin slot of a session holds (`None` for a slot with none).
 type StoredStates = std::collections::BTreeMap<(soundcraft_model::TrackId, usize), Option<Vec<u8>>>;
@@ -52,11 +52,27 @@ impl SoundApp {
         Ok(())
     }
 
-    /// Open the input device once (for recording and input monitoring) and feed the player.
-    pub(super) fn ensure_input(&mut self) {
+    /// Open the input device once (for recording, input monitoring and the tuner) and feed the player.
+    pub(crate) fn ensure_input(&mut self) {
+        // A test that stands in for the input opens no real one.
+        #[cfg(test)]
+        if self.arm_in_test.is_some() {
+            return;
+        }
+        let wanted = wants_audio_input(self.engine.session());
+        // A track or a take doesn't inherit what only the tuner met: it tries an input that did not open again, and
+        // opens the devices anew instead of keeping a fallback microphone.
+        if wanted && std::mem::take(&mut self.tuner_only_input) {
+            self.recorder_failed = false;
+            if self.recorder.as_ref().is_some_and(|r| r.fell_back) {
+                self.recorder = None;
+            }
+        }
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
+        // With no track or take asking, it is the tuner that does.
+        (self.tuner_opened_input, self.tuner_only_input) = (!wanted, !wanted);
         match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
             Ok(r) => {
                 if let Some(p) = &self.player {
@@ -69,6 +85,25 @@ impl SoundApp {
                 self.recorder_failed = true;
                 self.say_audio_problem(crate::localized_format!("No audio input: {e}", e = e), false);
             }
+        }
+    }
+
+    /// The tuner is closed: closes the input too, unless a track or a take uses it. One opened for the tuner closes
+    /// once they are done with it.
+    pub(crate) fn release_tuner_input(&mut self) {
+        let Some(r) = &self.recorder else {
+            self.tuner_opened_input = false;
+            // A failure only the tuner met is forgotten with it.
+            if std::mem::take(&mut self.tuner_only_input) {
+                self.recorder_failed = false;
+            }
+            return;
+        };
+        // True only as it closes: an input that is open for another reason isn't the tuner's to close later.
+        let listened = r.tune(None);
+        if (listened || self.tuner_opened_input) && !self.recording_audio() && self.take_tail.is_none() && !wants_audio_input(self.engine.session()) {
+            self.recorder = None;
+            (self.tuner_opened_input, self.tuner_only_input) = (false, false);
         }
     }
 
@@ -130,7 +165,16 @@ impl SoundApp {
     /// Stop the transport, keeping a take in progress, when the audio output fails.
     pub(super) fn watch_output(&mut self) {
         let Some(p) = &self.player else { return };
-        let Some(trouble) = p.trouble() else { return };
+        let Some(trouble) = p.trouble() else {
+            // Once the main output is lost, that is what the status line says.
+            if p.output_works()
+                && let Some(silent) = crate::panels::more_outputs::trouble(&p.extra_trouble())
+            {
+                let said = self.after_take_notice(silent);
+                self.ui.say(said);
+            }
+            return;
+        };
         let name = p.device_name.clone();
         self.output_failed(trouble, &name);
     }
@@ -155,6 +199,13 @@ impl SoundApp {
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if recording || playing {
             self.stop_play_unasked();
+        }
+        // The callback no longer renders or publishes, so a Stop (this one, or one pressed just
+        // before the failure was seen) never comes back to the MIDI output worker as a stopped
+        // block. The worker ends held notes on its own half a second after the audio stops
+        // coming; All MIDI Notes Off goes to it directly as well, for a failure seen sooner.
+        if let Some(p) = &self.player {
+            p.midi_output_panic();
         }
         // What is said below goes by the take as it is placed, and stays: a punch's tail ends first.
         self.settle_take_tail();
@@ -679,18 +730,29 @@ impl SoundApp {
         }
     }
 
-    /// Takes `said` out of the status line, if it still shows it. Low Latency Monitoring's own note
-    /// after it stays: that is still so.
+    /// Takes `said` out of the status line, if it still shows it. What [`Self::note_after`] finds behind it stays: that is
+    /// still so.
     fn take_back(&mut self, said: &str) {
         if let Some(note) = self.note_after(said) {
             self.ui.status = note.to_string();
         }
     }
 
-    /// While the status line still shows `said`: Low Latency Monitoring's own note after it, or nothing.
+    /// While the status line still shows `said`: what was put behind it, or nothing. That is what is said about the
+    /// session's plugins, Low Latency Monitoring's own note, or both.
     pub(super) fn note_after(&self, said: &str) -> Option<&str> {
-        let note = self.ui.status.strip_prefix(said)?.trim_start();
-        (note.is_empty() || self.low_latency_said.as_ref().is_some_and(|l| l.note() == note)).then_some(note)
+        let behind = self.ui.status.strip_prefix(said)?.trim_start_matches(['.', ' ']);
+        let plugins = self.document_command_status.as_deref().and_then(|told| behind.strip_prefix(told));
+        let note = plugins.unwrap_or(behind).trim_start();
+        (note.is_empty() || self.low_latency_said.as_ref().is_some_and(|l| l.note() == note)).then_some(behind)
+    }
+
+    /// The status line without Low Latency Monitoring's own note at its end, and that note, empty if it isn't there.
+    pub(super) fn before_note(&self) -> (&str, &str) {
+        let note = self.low_latency_said.as_ref().map(LowLatency::note);
+        let said = note.and_then(|note| self.ui.status.strip_suffix(note.as_str())).map_or(self.ui.status.len(), str::len);
+        let (said, note) = self.ui.status.split_at(said);
+        (said.trim_end(), note)
     }
 
     /// Say what the open input delivers, from what its stream measured
@@ -874,7 +936,9 @@ impl SoundApp {
 /// `whole_take` names (exact zeros from the take's first frame to its last) unless a placed clip
 /// holds a signal from that input, and those whose every sample in the placed clips `ids` is
 /// exactly zero, though the take around them was not (a punch keeps its range, not the pre- and
-/// post-roll). An input with a clip that plays from its file is named only by `whole_take`, since
+/// post-roll). A loop recording keeps every pass, not just the clip on the playlist: a track with
+/// numbered takes in `takes` (`PlacedRecording::take_sources`) is judged by all of them instead of
+/// by its clips. An input with a clip that plays from its file is named only by `whole_take`, since
 /// the session holds none of that clip's samples. `inputs` are each track's take's device
 /// channels, file channel `k` being input `k` (see `Recorder::take_inputs`); channels past the
 /// device's `channels` (a track with no input) are left out, as they record silence by design, and so
@@ -882,6 +946,7 @@ impl SoundApp {
 pub(super) fn silent_where_kept(
     s: &soundcraft_model::Session,
     ids: &[soundcraft_model::ClipId],
+    takes: &[(soundcraft_model::TrackId, soundcraft_model::SourceId)],
     inputs: &[(soundcraft_model::TrackId, Vec<usize>)],
     channels: usize,
     whole_take: Vec<usize>,
@@ -894,11 +959,17 @@ pub(super) fn silent_where_kept(
     // passes on each armed track.
     let wanted: std::collections::HashSet<_> = ids.iter().copied().collect();
     let found = s.tracks.iter().flat_map(|t| t.playlists.iter().flat_map(|p| &p.clips).filter(|c| wanted.contains(&c.id)).map(move |c| (t.id, c)));
-    for (track, clip) in found {
-        let soundcraft_model::ClipContent::Audio { source, offset } = &clip.content else { continue };
-        let (Some(audio), Some((_, recorded))) = (s.pool.get(*source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
-        let from = usize::try_from(*offset).unwrap_or(0);
-        let to = from.saturating_add(usize::try_from(clip.length).unwrap_or(0));
+    let placed = found.filter(|(track, _)| !takes.iter().any(|(t, _)| t == track)).filter_map(|(track, clip)| match &clip.content {
+        soundcraft_model::ClipContent::Audio { source, offset } => {
+            let from = usize::try_from(*offset).unwrap_or(0);
+            Some((track, *source, from, from.saturating_add(usize::try_from(clip.length).unwrap_or(0))))
+        }
+        _ => None,
+    });
+    // A numbered take's file holds just what the take keeps.
+    let numbered = takes.iter().map(|&(track, source)| (track, source, 0, usize::MAX));
+    for (track, source, from, to) in placed.chain(numbered) {
+        let (Some(audio), Some((_, recorded))) = (s.pool.get(source), inputs.iter().find(|(t, _)| *t == track)) else { continue };
         for (samples, &input) in audio.buffer.channels.iter().zip(recorded).filter(|(_, input)| **input < channels) {
             // A long take plays from its file and the pool holds none of its samples, so there may be a signal in it: only
             // `whole_take`, from the take writer, can name its input, not another clip of the same take that is silent.
@@ -976,14 +1047,20 @@ fn one_driver_per_process(cfg: &soundcraft_playback::AudioConfig) -> bool {
 }
 
 /// Fold one reading into a strip's meter. `peak` is the stereo pair (a mono strip repeats its one
-/// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`.
+/// channel), `peaks` every channel of the strip: channels from the third on read from `peaks`,
+/// and the last bar takes the loudest of the channels that have none of their own.
 pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr: f32, dt: f32) {
     // Instant attack, ~26 dB/s release, 2 s peak hold.
     let fall = 10f32.powf(-26.0 * dt / 20.0);
     // Each channel times its own hold, so activity on one channel cannot keep another's hold up.
     let channels = d.level.iter_mut().zip(&mut d.hold).zip(&mut d.hold_age).enumerate();
     for (c, ((lvl, hold), age)) in channels {
-        let v = if c < 2 { peak.get(c) } else { peaks.get(c) }.copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let of = match c {
+            0 | 1 => peak.get(c..=c),
+            _ if c + 1 == METER_BARS => peaks.get(c..),
+            _ => peaks.get(c..=c),
+        };
+        let v = of.unwrap_or_default().iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max);
         let nv = if v >= *lvl { v } else { (*lvl * fall).max(v) };
         *lvl = if nv < 1e-5 { 0.0 } else { nv };
         if v >= *hold {
@@ -1003,7 +1080,69 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
 
 #[cfg(test)]
 mod tests {
-    use super::{MeterDisplay, feed_meter};
+    use super::{LowLatency, MeterDisplay, OutputTrouble, Trouble, feed_meter};
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+
+    /// Puts a plugin that isn't installed on a track, with a player that can't start it.
+    fn add_a_missing_plugin(app: &mut crate::SoundApp) {
+        let track = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        app.engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:no.such.plugin"));
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+    }
+
+    const NOT_LOADED: &str = "clap:no.such.plugin on Vox isn't installed or didn't load, so the session plays without it.";
+
+    /// The frame in which a device fails as it did before may be the one that names the plugins of a session.
+    #[test]
+    fn a_device_that_fails_again_is_named_before_the_plugins_that_do_not_play() {
+        let fails: [fn(&mut crate::SoundApp); 2] =
+            [|app| app.input_failed(Trouble::Device("“Mic” is unavailable".into())), |app| app.output_failed(OutputTrouble::Gone, "Speakers")];
+        for fail in fails {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            fail(&mut app);
+            app.tell_plugin_trouble();
+            let warning = app.ui.status.clone();
+            add_a_missing_plugin(&mut app);
+            fail(&mut app);
+            app.tell_plugin_trouble();
+            let both = format!("{warning} {NOT_LOADED}");
+            assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str()), (both.as_str(), both.as_str()));
+        }
+    }
+
+    /// MIDI news still doesn't replace what is said about a device with the plugins named behind it, and they stay named
+    /// once the device is back.
+    #[test]
+    fn what_is_said_about_a_device_holds_with_the_plugins_that_do_not_play_after_it() {
+        for problem in ["The audio stopped.", "No audio input: busy"] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.say_audio_problem(problem.into(), false);
+            add_a_missing_plugin(&mut app);
+            app.tell_plugin_trouble();
+            assert!(app.ui.status.ends_with(NOT_LOADED) && app.shows_audio_problem(), "{}", app.ui.status);
+            let note = LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }.note();
+            app.show_low_latency_monitoring(Some(LowLatency { direct: true, output: "UFX".into(), input: "UFX".into() }));
+            assert!(app.ui.status.ends_with(&note) && app.shows_audio_problem(), "{}", app.ui.status);
+            app.take_back(problem);
+            assert_eq!(app.ui.status, format!("{NOT_LOADED} {note}"));
+        }
+    }
+
+    /// Low Latency Monitoring's note stands behind them if it is said in the same frame.
+    #[test]
+    fn what_was_said_about_the_plugins_goes_with_their_session_from_in_front_of_the_low_latency_note() {
+        for before in ["", "Opened Song."] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            add_a_missing_plugin(&mut app);
+            app.ui.say(before.into());
+            app.tell_plugin_trouble();
+            app.show_low_latency_monitoring(Some(LowLatency { direct: false, output: "Speakers".into(), input: "UFX".into() }));
+            let said = app.ui.status.clone();
+            app.document_replaced();
+            assert!(said.contains(NOT_LOADED), "{said}");
+            assert_eq!(app.ui.status, said.replace(NOT_LOADED, "").replace("  ", " ").trim_start());
+        }
+    }
 
     /// A save can leave out something of its own too, such as an import whose file is gone.
     #[test]
@@ -1034,6 +1173,17 @@ mod tests {
         let c = d.level.get(2).copied().unwrap_or_default();
         assert!(c > 0.0 && c < 0.3, "C falls, not drops: {c}");
         assert_eq!(d.hold.get(2).copied(), Some(0.3));
+    }
+
+    #[test]
+    fn a_strip_with_more_channels_than_bars_shows_the_rest_on_its_last_bar() {
+        let mut d = MeterDisplay::default();
+        let mut peaks = [0.1; 64];
+        peaks[40] = 1.0;
+        feed_meter(&mut d, [0.1, 0.1], &peaks, 0.0, 0.05);
+        assert_eq!(d.level.last(), Some(&1.0));
+        assert!(d.clip, "a clip on a channel without a bar lights the clip light");
+        assert!(d.level.iter().rev().skip(1).all(|v| *v == 0.1));
     }
 
     #[test]
@@ -1133,9 +1283,11 @@ impl LowLatency {
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
 /// record-enabled or input-monitored, or an aux or folder that plays a hardware input. A MIDI or
 /// instrument track listens to MIDI devices, so arming one does not open an audio device or
-/// complain that there is none.
+/// complain that there is none. A basic folder has no audio path, so a Record or Input Monitor
+/// flag a session file left on one opens nothing either.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+    let records = |t: &soundcraft_model::Track| !t.kind.is_midi() && t.kind != soundcraft_model::TrackKind::BasicFolder;
+    s.tracks.iter().any(|t| records(t) && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
 }
 
 /// An output that stopped asking for audio, until a device choice: reported, then reopened by
@@ -1368,6 +1520,22 @@ mod audio_input_tests {
         s.track_mut(vox).unwrap().mixer.input_monitor = false;
         s.track_mut(vox).unwrap().mixer.record_arm = true;
         assert!(wants_audio_input(&s));
+    }
+
+    /// A basic folder has no audio path: Record or Input Monitor left on one (as a session file
+    /// may) does not open the audio input, while its armed audio member still does.
+    #[test]
+    fn an_armed_or_monitored_basic_folder_does_not_ask_for_the_audio_input() {
+        let mut s = Session::default();
+        let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+        let kick = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Kick"));
+        s.track_mut(kick).unwrap().folder = Some(drums);
+        let folder = s.track_mut(drums).unwrap();
+        folder.mixer.record_arm = true;
+        folder.mixer.input_monitor = true;
+        assert!(!wants_audio_input(&s), "an armed, monitored basic folder records and hears nothing");
+        s.track_mut(kick).unwrap().mixer.record_arm = true;
+        assert!(wants_audio_input(&s), "its armed audio member still opens the input");
     }
 
     #[test]
@@ -1613,7 +1781,28 @@ mod signal_tests {
                 s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(take);
                 ids.push(clip);
             }
-            assert_eq!(super::silent_where_kept(&s, &ids, &[(track, vec![4])], 12, whole_take), named);
+            assert_eq!(super::silent_where_kept(&s, &ids, &[], &[(track, vec![4])], 12, whole_take), named);
+        }
+    }
+
+    /// A loop recording keeps every pass as a take, so a signal in an earlier one counts, though the
+    /// clip on the playlist, the last pass, is silent. An input silent in every take is named.
+    #[test]
+    fn a_loop_recording_judges_an_input_by_all_its_takes() {
+        for (first, named) in [(0.5, vec![]), (0.0, vec![4])] {
+            let mut s = soundcraft_model::Session::default();
+            let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+            let mut takes = Vec::new();
+            for (value, id) in [(first, 902), (0.0, 903)] {
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![value; 100]] };
+                let source = soundcraft_model::SourceId(id);
+                s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+                takes.push((track, source));
+            }
+            let clip = s.new_clip_id();
+            let last = soundcraft_model::Clip::audio(clip, "Take", soundcraft_model::SourceId(903), 0, 0, 100);
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(last);
+            assert_eq!(super::silent_where_kept(&s, &[clip], &takes, &[(track, vec![4])], 12, Vec::new()), named);
         }
     }
 

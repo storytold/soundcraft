@@ -12,10 +12,49 @@ fn id_of(name: &str) -> String {
 }
 
 #[test]
+fn channel_ten_notes_and_controllers_reach_their_vst3_channel() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.note_on_channel(10, 9, 60, 127);
+    p.process(&mut io, 64);
+    assert_eq!(io[0][9], 0.0);
+    assert_eq!(io[0][10], 10.0, "fixture encodes channel + note velocity");
+    p.midi(20, [0xB9, 7, 64]);
+    p.process(&mut io, 64);
+    assert!((io[0][20] - (9.0 + 64.0 / 127.0)).abs() < 1e-6, "CC7 must use channel 10's mapping");
+    p.note_off_channel(12, 0, 60);
+    p.process(&mut io, 64);
+    assert!((io[0][12] - (9.0 + 64.0 / 127.0)).abs() < 1e-6, "channel-1 release must leave the channel-10 note sounding");
+    p.note_off_channel(22, 9, 61);
+    p.process(&mut io, 64);
+    assert!((io[0][22] - (9.0 + 64.0 / 127.0)).abs() < 1e-6, "a different pitch must not release the held key");
+    p.note_off_channel(30, 9, 60);
+    p.process(&mut io, 64);
+    assert_eq!(io[0][30], 0.0);
+    p.note_on_channel(0, 9, 60, 127);
+    p.process(&mut io, 64);
+    p.reset();
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|v| *v == 0.0));
+}
+
+#[test]
+fn a_controller_on_channel_two_reaches_an_instrument_that_maps_channel_one_only() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth Channel 1")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.midi(20, [0xB1, 7, 64]);
+    p.process(&mut io, 64);
+    assert!((io[0][20] - 64.0 / 127.0).abs() < 1e-6, "CC7 on channel 2 must use channel 1's mapping, got {}", io[0][20]);
+    assert_eq!(io[0][19], 0.0);
+}
+
+#[test]
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 10, "{found:?}");
+    assert_eq!(found.len(), 11, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -559,6 +598,71 @@ fn reset_drops_what_an_effect_still_holds() {
     let mut io = vec![vec![0.5f32; 64]; 2];
     p.process(&mut io, 64);
     assert!(io[0][1] > 0.1);
+}
+
+/// Started while the transport stands still, a plugin has nothing left to start in the first block
+/// after Play, whose own reset must not undo it (#4065).
+#[test]
+fn a_plugin_started_ahead_does_not_start_again_in_the_first_block() {
+    let mut p = fixture_gain();
+    block(&mut p);
+    take_fixture_calls();
+    p.reset();
+    assert!(p.start_ahead());
+    assert_eq!(take_fixture_calls(), ["setProcessing(false)", "setProcessing(true)"]);
+    assert!(!p.start_ahead(), "it runs already");
+    p.reset();
+    block(&mut p);
+    let calls = take_fixture_calls();
+    assert!(!calls.iter().any(|c| c.starts_with("setProcessing")), "{calls:?}");
+    // It has processed again, so a reset drops what it holds.
+    p.reset();
+    assert_eq!(take_fixture_calls(), ["setProcessing(false)"]);
+}
+
+#[test]
+fn queued_notes_are_released_in_playback_order_on_seek_and_reset() {
+    for arrival in [[200, 25, 75], [25, 75, 200]] {
+        for reset in [false, true] {
+            let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+            p.prepare(48_000.0, 64, 2);
+            let mut io = vec![vec![0.0f32; 256]; 2];
+            for offset in arrival {
+                if offset == 75 {
+                    p.note_off_channel(offset, 9, 60);
+                } else {
+                    p.note_on_channel(offset, 9, 60, 127);
+                }
+            }
+            p.process(&mut io, 256);
+            assert_eq!(io[0][25], 10.0);
+            assert_eq!(io[0][75], 0.0);
+            assert_eq!(io[0][200], 10.0);
+            if reset {
+                p.reset();
+            } else {
+                p.all_notes_off();
+            }
+            p.process(&mut io, 256);
+            assert!(io[0].iter().all(|&sample| sample == 0.0), "arrival {arrival:?}, reset {reset}");
+        }
+    }
+}
+
+#[test]
+fn reset_releases_a_sounding_voice_with_a_full_pending_queue() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.note_on_channel(0, 9, 60, 127);
+    p.process(&mut io, 64);
+    assert_eq!(io[0][63], 10.0);
+    for offset in 0..8192 {
+        p.note_off_channel(offset, 0, (offset % 128) as u8);
+    }
+    p.reset();
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|&sample| sample == 0.0));
 }
 
 #[test]
