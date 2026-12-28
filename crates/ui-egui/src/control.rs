@@ -355,7 +355,7 @@ fn queue_reply(app: &mut SoundApp, req: &ControlRequest, events: Vec<egui::Event
 /// the gesture changed the UI.
 pub(crate) struct GestureAck {
     remaining: usize,
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     reply: Option<Sender<Value>>,
     response: Value,
 }
@@ -363,7 +363,7 @@ pub(crate) struct GestureAck {
 /// A `ui.key` request whose reply waits for the framework's injected input to run: the runtime owns the key's path
 /// (it takes keys such as Escape out of egui's event list), so only its own idle signal says the key was delivered.
 pub(crate) struct InjectedAck {
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     reply: Option<Sender<Value>>,
     response: Value,
 }
@@ -425,6 +425,8 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
                 let _ = tx.send(err("synthetic input was not delivered"));
             }
         }
+        // No UI pass will apply it: its agent's folders need not wait for one (`SoundApp::end_agent_input`).
+        app.agent_input_hold &= gesture_pending(app);
     }
     if !app.gesture_acks.iter().any(|ack| now >= ack.deadline) {
         return;
@@ -465,31 +467,41 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = tx.send(err("synthetic input was not delivered"));
         }
     }
+    app.agent_input_hold &= gesture_pending(app);
 }
 
-fn ok(v: Value) -> Value {
+pub(crate) fn ok(v: Value) -> Value {
     json!({"ok": true, "result": v})
 }
 
-fn err(e: impl std::fmt::Display) -> Value {
+pub(crate) fn err(e: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": e.to_string()})
 }
 
-/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered, or a
-/// take is about to end, so later requests observe its result. A request its sender gave up on is dropped without
-/// running. A panicking handler still gets one error reply.
+/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered, a stems
+/// bounce is running, or a take is about to end, so later requests observe its result. A request its sender gave up on
+/// is dropped without running. A panicking handler still gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(agents) = app.agents.as_mut() {
         agents.sync(&WindowHost::of(ctx));
     }
+    // A repeated pass of the frame that applied a gesture: a menu bar row the gesture picked runs only at the start of
+    // the next frame (`menubar::take_fired`), and a request must see what it did.
+    if app.gesture_frame == Some(ctx.cumulative_frame_nr()) {
+        ctx.request_repaint();
+        return;
+    }
     let rx = app.control_rx.take();
     let mut n = 0;
     loop {
         // Do not let a request behind an undelivered gesture observe or mutate the state the
-        // gesture is about to change. The request stays in the bounded transport queue.
-        if gesture_pending(app) {
+        // gesture is about to change. The request stays in the bounded transport queue. The same goes for a menu bar
+        // row an agent's applied input may have picked, which runs in that agent's folders at the start of the next
+        // frame (`SoundApp::end_agent_input`): a request in a later pass of this frame would replace them.
+        // Nor one behind a stems bounce, which answers when its last file is written.
+        if gesture_pending(app) || app.stems.is_some() || (app.agent_input_roots.is_some() && !app.agent_input_hold) {
             break;
         }
         // A Stop, or whatever else ends the take, runs after the drain. What follows it waits for the next frame, so a
@@ -548,6 +560,8 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     app.remote_request = false;
     if agent_roots.is_some() && gesture_pending(app) {
         app.agent_input_roots = agent_roots;
+        // Until a UI pass has applied the input (`release_agent_input`) or it expired (`expire_gestures`).
+        app.agent_input_hold = true;
     }
     match outcome {
         Ok(Some(v)) => {
@@ -628,6 +642,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            if id == soundcraft_engine::io::BOUNCE_STEMS_ID {
+                return crate::bounce::start_stems(app, &params, req.reply.clone()).err().map(err);
+            }
             match app.run(id, params.clone()) {
                 Ok(v) if id == "app.quit" => ok(quit_unasked(app, &params, v)),
                 Ok(v) => ok(v),
@@ -670,6 +687,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
+                    // The output cannot play until the device is reopened.
+                    "lost": player.lost(),
                     // The device has not answered yet; the silent clock runs until it does.
                     "pending": player.output_pending(),
                     "input": input,
@@ -767,6 +786,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.scroll" => {
             let line = p.get("unit").and_then(Value::as_str) == Some("line");
             let unit = if line { egui::MouseWheelUnit::Line } else { egui::MouseWheelUnit::Point };
+            // Each line event is a notch of the wheel, so lines go one by one unless the script says otherwise.
+            let steps = if line && p.get("steps").is_none() { f("dx").abs().max(f("dy").abs()).ceil().clamp(1.0, 200.0) as u64 } else { steps };
             let d = |k: &str| f(k).clamp(-100_000.0, 100_000.0) / steps as f32;
             let (delta, modifiers) = (egui::vec2(d("dx"), d("dy")), mods(p));
             let source = if line { egui::MouseWheelSource::Wheel } else { egui::MouseWheelSource::Trackpad };

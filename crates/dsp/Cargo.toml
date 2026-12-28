@@ -12,6 +12,7 @@ craft-audio-dsp.workspace = true
 serde.workspace = true
 log.workspace = true
 rustfft.workspace = true
+nam-rs.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
