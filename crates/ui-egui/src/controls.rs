@@ -204,10 +204,11 @@ impl Widget for Action {
         }
         // Plain labels use the theme's normal face. A rich label already has
         // a layout, so let Craft handle the button and paint that layout once.
-        let formatted = ui.is_enabled() && !matches!(&self.label, WidgetText::Text(_));
+        let formatted = !matches!(&self.label, WidgetText::Text(_));
         let label = self.label.text().to_owned();
         let face = if self.small { TextStyle::Small } else { TextStyle::Button };
-        let text = self.label.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, face);
+        let styled = if formatted && !ui.is_enabled() { self.label.color(ui.visuals().weak_text_color()) } else { self.label };
+        let text = styled.into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, face);
         let mut size = text.size() + 2. * pad;
         if !self.small {
             size.y = size.y.max(ui.spacing().interact_size.y);
@@ -234,6 +235,11 @@ impl Widget for Action {
         // scrolling. Keep one full-size focus stop even outside its clip.
         if in_menu && !menu {
             let response = ui.interact(rect, id, egui::Sense::click());
+            if response.enabled()
+                && let Some(rows) = ui.stack().iter().find_map(|s| s.info.tags.get_downcast::<PickerRows>("picker_rows"))
+            {
+                rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((response.clone(), self.selected == Some(true)));
+            }
             response.widget_info(|| match self.selected {
                 Some(selected) => egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label),
                 None => egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label),
@@ -325,6 +331,8 @@ impl Widget for Action {
         }
     }
 }
+type PickerRows = std::sync::Arc<std::sync::Mutex<Vec<(Response, bool)>>>;
+
 /// Craft draws the picker. The host popup shares the dialog's input pass,
 /// so the dialog can also handle the Escape that dismisses the list.
 pub struct Picker {
@@ -392,8 +400,21 @@ impl Picker {
             .popup(craft_ui::contract::PopupKind::Listbox)
             .expanded(egui::Popup::is_id_open(ui.ctx(), list))
             .show_at(ui, rect);
-        let activated = button.clicked() || button.response.clicked();
+        let keyed = button.response.enabled()
+            && button.response.has_focus()
+            && ui.input_mut(|input| {
+                input.events.iter().any(
+                |event| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed:true, repeat:false, modifiers, .. } if modifiers.is_none()),
+            ) && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            });
+        let activated = button.clicked() || button.response.clicked() || keyed;
         let response = button.response;
+        // The first popup pass can be invisible while it measures the list.
+        // Defer the focus handoff until an enabled row has registered.
+        let focus_pending = list.with("focus_pending");
+        if activated && !egui::Popup::is_id_open(ui.ctx(), list) {
+            ui.data_mut(|d| d.insert_temp(focus_pending, true));
+        }
         let height = ui.spacing().combo_height;
         let inner = egui::Popup::menu(&response)
             .open_memory(activated.then_some(egui::SetOpenCommand::Toggle))
@@ -407,7 +428,31 @@ impl Picker {
                     .max_height(height)
                     .show(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
-                        contents(ui)
+                        let rows = PickerRows::default();
+                        let scope = egui::UiStackInfo::default().with_tag_value("picker_rows", rows.clone());
+                        let result = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(scope), contents).inner;
+                        let rows = rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let target = if !rows.is_empty() && ui.data_mut(|d| d.remove_temp::<bool>(focus_pending)).unwrap_or(false) {
+                            rows.iter().find(|(_, selected)| *selected).or_else(|| rows.first())
+                        } else if let Some(i) = rows.iter().position(|(row, _)| row.has_focus()) {
+                            let step = ui.input_mut(|input| {
+                                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                    1
+                                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                    -1
+                                } else {
+                                    0
+                                }
+                            });
+                            if step == 0 { None } else { rows.get(i.saturating_add_signed(step).min(rows.len() - 1)) }
+                        } else {
+                            None
+                        };
+                        if let Some((row, _)) = target {
+                            ui.memory_mut(|m| m.request_focus_with_filter(row.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+                            row.scroll_to_me(None);
+                        }
+                        result
                     })
                     .inner
             })
@@ -422,6 +467,44 @@ impl Picker {
         });
         egui::InnerResponse { response, inner }
     }
+}
+
+#[test]
+fn picker_moves_focus_and_activates_the_focused_choice() {
+    let ctx = egui::Context::default();
+    let mut current = 1;
+    let mut rows = Vec::new();
+    let mut frame = |key: Option<egui::Key>, focus: bool| {
+        let events = key
+            .into_iter()
+            .map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE })
+            .collect();
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            rows.clear();
+            let result = Picker::new("pick").selected_text("test").show_ui(ui, |ui| {
+                for (i, name) in ["one", "two", "three"].into_iter().enumerate() {
+                    rows.push(ui.choose(&mut current, i, name).id);
+                }
+            });
+            if focus {
+                result.response.request_focus();
+            }
+        });
+        out.textures_delta.clear();
+        let focused = ctx.memory(|m| m.focused());
+        (rows.iter().position(|id| Some(*id) == focused), current)
+    };
+    frame(None, true);
+    frame(Some(egui::Key::Enter), false);
+    let opened = frame(None, false);
+    assert_eq!(opened.0, Some(1), "{opened:?}");
+    let down = frame(Some(egui::Key::ArrowDown), false);
+    assert_eq!(down.0, Some(2), "{down:?}");
+    let up = frame(Some(egui::Key::ArrowUp), false);
+    assert_eq!(up.0, Some(1), "{up:?}");
+    frame(Some(egui::Key::ArrowUp), false);
+    let activated = frame(Some(egui::Key::Enter), false);
+    assert_eq!(activated.1, 0, "{activated:?}");
 }
 
 mod number;
