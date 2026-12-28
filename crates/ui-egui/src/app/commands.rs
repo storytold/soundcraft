@@ -298,12 +298,20 @@ impl SoundApp {
         }
     }
 
-    /// Says what an import or a save that went through could not do.
+    /// Says what an import or a save that went through could not do, and what an I/O Setup edit did
+    /// beyond what was asked (its note, kept for [`Self::follow_audition_path`]).
     pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
         let says =
             matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
         if let Some(why) = result["warning"].as_str().filter(|_| says) {
             self.ui.say(crate::localization::error_text(why));
+        }
+        // What an I/O Setup edit did beyond what was asked, from the window, the control channel or
+        // an agent alike: deleting the Audition Path's output sets No Output.
+        if let Some(note) = result["note"].as_str().filter(|_| id == "setup.io") {
+            let note = crate::localization::text(note).to_string();
+            self.workspace.audition_note = Some(note.clone());
+            self.ui.say(note);
         }
     }
 

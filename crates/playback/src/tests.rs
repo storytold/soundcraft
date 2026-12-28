@@ -7960,6 +7960,198 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
 }
 
+/// A stopped audio thread on `outputs`, a tone held in the preview ring for it: left 0.5, right 0.25.
+fn previewing(outputs: &[(&str, u16, soundcraft_model::ChannelFormat)]) -> (Arc<Shared>, AudioState, Sender<Cmd>, soundcraft_model::Session) {
+    let s = soundcraft_model::Session {
+        outputs: outputs
+            .iter()
+            .map(|(name, first_channel, format)| soundcraft_model::OutputPath {
+                name: (*name).into(),
+                first_channel: *first_channel,
+                format: *format,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let shared = Shared::new();
+    let (tx, rx) = channel();
+    let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s.clone()), 48_000.0, channel().0);
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    (shared, st, tx, s)
+}
+
+/// What each of a 4-channel device's channels played of the last of `frames` frames.
+fn heard_on_four(audio: &mut AudioState, frames: usize) -> [f32; 4] {
+    let mut out = vec![0.0; 4 * frames];
+    audio.fill(&mut out, 4);
+    out.as_chunks::<4>().0.last().copied().unwrap_or_default()
+}
+
+#[test]
+fn a_preview_plays_where_the_main_path_is_after_it_moved() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (_, mut audio, _, _) = previewing(&[("Main", 2, Stereo)]);
+    let heard = heard_on_four(&mut audio, 64);
+    assert_eq!(heard, [0.0, 0.0, 0.5, 0.25], "on channels 3-4 with the main mix, not 1-2");
+}
+
+#[test]
+fn a_preview_plays_on_the_audition_path_and_the_main_path_where_it_does_not_fit() {
+    use soundcraft_model::ChannelFormat::{Mono, Stereo};
+    let paths = [("Out 1-2", 0, Stereo), ("Phones", 2, Stereo), ("Talk", 3, Mono), ("Far", 6, Stereo)];
+    for (named, expected) in [("phones", [0.0, 0.0, 0.5, 0.25]), ("Talk", [0.0, 0.0, 0.0, 0.375]), ("Far", [0.5, 0.25, 0.0, 0.0])] {
+        let (shared, _, _, mut s) = previewing(&paths);
+        s.edit.flags.insert(format!("{}={named}", soundcraft_mix::AUDITION_PATH_KEY));
+        let (tx, rx) = channel();
+        drop(tx);
+        let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        assert_eq!(heard_on_four(&mut audio, 64), expected, "{named}");
+    }
+}
+
+#[test]
+fn a_preview_on_the_main_path_follows_the_master_fader_and_one_elsewhere_does_not() {
+    use soundcraft_model::{ChannelFormat::Stereo, TrackKind};
+    let (shared, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    let master = s.add_track(TrackKind::Master, Stereo, None);
+    s.track_mut(master).unwrap().mixer.volume_db = -6.0;
+    publish(&mut side, &tx, s.clone());
+    let [l, ..] = heard_on_four(&mut audio, 4096);
+    let half = soundcraft_dsp::db_to_gain(-6.0) * 0.5;
+    assert!((l - half).abs() < 1e-3, "{l}: the master fader sets its level");
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    publish(&mut side, &tx, s);
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let heard = heard_on_four(&mut audio, 4096);
+    assert!((heard[2] - 0.5).abs() < 1e-3 && heard[0] == 0.0, "{heard:?}: no master fader on another path");
+}
+
+/// While stopped, the main mix reads a master fader's volume automation where the transport
+/// stands, and a preview on the main path does too.
+#[test]
+fn a_preview_on_the_main_path_follows_the_master_faders_automation_where_the_transport_stands() {
+    use soundcraft_model::{AutoParam, ChannelFormat::Stereo, TrackKind};
+    let (_, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    let master = s.add_track(TrackKind::Master, Stereo, None);
+    let lane = s.track_mut(master).unwrap().lane_mut(&AutoParam::Volume);
+    lane.set_point(0, 0.0);
+    lane.set_point(96_000, -40.0);
+    publish(&mut side, &tx, s);
+    // Stopped halfway along the lane: -20 dB there, 0 dB at the start.
+    tx.send(Cmd::Locate(48_000)).unwrap();
+    let [l, ..] = heard_on_four(&mut audio, 4096);
+    let expected = soundcraft_dsp::db_to_gain(-20.0) * 0.5;
+    assert!((l - expected).abs() < 1e-3, "{l}: the lane where the transport stands, not the fader's 0 dB or the lane's start");
+}
+
+/// The device reopened narrower: a preview that begins then plays where the main path is on
+/// it, not on a path the device no longer has.
+#[test]
+fn a_preview_follows_a_change_of_the_devices_width() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (shared, _, _, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    let (tx, rx) = channel();
+    drop(tx);
+    let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.0, 0.0, 0.5, 0.25]);
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let mut stereo = vec![0.0; 2 * 64];
+    audio.fill(&mut stereo, 2);
+    assert_eq!(stereo[stereo.len() - 2..], [0.5, 0.25]);
+}
+
+/// Previews are refused while the transport rolls, but one the callback still holds when it
+/// starts (a Play racing a preview) is added to the session's mix where it is aimed: at half
+/// speed the session plays slower, the preview doesn't, and every sample is a number in range.
+#[test]
+fn a_preview_held_while_the_session_plays_at_half_speed_adds_on_its_own_path() {
+    use soundcraft_model::{ChannelFormat, OutputPath};
+    // How many frames the session's spike lasts on 1-2, and the preview on 3-4, at `speed`.
+    let run = |speed: u32| {
+        let (shared, mut audio, tx, _) = spike_session(0);
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut session = (*audio.session).clone();
+        session.outputs.push(OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        session.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+        publish(&mut side, &tx, session);
+        shared.speed.store(speed, Ordering::Relaxed);
+        let ramp: Vec<f32> = (0..4096u16).map(|i| f32::from(i) / 8192.0).collect();
+        shared.preview.hold(&[ramp.clone(), ramp]);
+        let mut frames = vec![0.0; 4 * 512];
+        audio.fill(&mut frames, 4);
+        let frames = frames.as_chunks::<4>().0.to_vec();
+        assert!(frames.iter().all(|f| f.iter().all(|x| x.is_finite() && x.abs() <= 1.0)));
+        let preview: Vec<f32> = frames.iter().map(|f| f[2]).collect();
+        assert!(preview.windows(2).all(|w| (w[1] - w[0] - 1.0 / 8192.0).abs() < 1e-6), "the preview a sample a frame, at {speed}");
+        assert!(frames.iter().all(|f| f[3] == f[2]), "on its own path");
+        frames.iter().filter(|f| f[0] > 0.3).count()
+    };
+    let (full, half) = (run(1000), run(500));
+    assert!(full > 0 && half == 2 * full, "the session's spike lasts {full} frames at full speed, {half} at half");
+}
+
+/// With the Audition Path set to No Output a preview is heard nowhere, and one already playing
+/// stays where it began.
+#[test]
+fn a_preview_with_no_output_is_heard_nowhere() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (shared, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.5, 0.25, 0.0, 0.0]);
+    s.edit.flags.insert(format!("{}={}", soundcraft_mix::AUDITION_PATH_KEY, soundcraft_mix::AUDITION_NONE));
+    publish(&mut side, &tx, s);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.5, 0.25, 0.0, 0.0], "the one under way plays on");
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let mut out = vec![0.0; 4 * 2048];
+    audio.fill(&mut out, 4);
+    let frames = out.as_chunks::<4>().0;
+    assert!(frames.windows(2).all(|w| (w[0][0] - w[1][0]).abs() < 0.05 && (w[0][1] - w[1][1]).abs() < 0.05), "what dies away of it, with no click");
+    assert_eq!(frames[2047], [0.0; 4], "then nothing, anywhere");
+}
+
+/// A preview heard nowhere has nowhere to jump from: choosing a path while it plays makes it
+/// heard there at once, rather than at the next preview.
+#[test]
+fn a_preview_heard_nowhere_is_heard_as_soon_as_a_path_is_chosen() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (_, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    s.edit.flags.insert(format!("{}={}", soundcraft_mix::AUDITION_PATH_KEY, soundcraft_mix::AUDITION_NONE));
+    publish(&mut side, &tx, s.clone());
+    assert_eq!(heard_on_four(&mut audio, 64), [0.0; 4]);
+    s.edit.flags.retain(|f| !f.starts_with(soundcraft_mix::AUDITION_PATH_KEY));
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    publish(&mut side, &tx, s);
+    let mut out = vec![0.0; 4 * 4096];
+    audio.fill(&mut out, 4);
+    let frames = out.as_chunks::<4>().0;
+    assert!(frames.iter().all(|f| f[0] == 0.0 && f[1] == 0.0), "nothing on 1-2");
+    assert!(frames.windows(2).all(|w| (w[1][2] - w[0][2]).abs() < 0.05 && (w[1][3] - w[0][3]).abs() < 0.05), "it fades in, with no click");
+    assert!(frames[0][2] < 0.05, "{:?}: from silence", frames[0]);
+    assert!((frames[2048][2] - 0.5).abs() < 1e-3 && (frames[2048][3] - 0.25).abs() < 1e-3, "{:?}: at its level", frames[2048]);
+}
+
+#[test]
+fn a_preview_stays_where_it_began_and_the_next_one_takes_the_new_path() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (shared, mut audio, tx, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    let mut side = Side::new(48_000.0, channel().1);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.5, 0.25, 0.0, 0.0]);
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    publish(&mut side, &tx, s);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.5, 0.25, 0.0, 0.0], "no jump while it plays");
+    shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+    let mut out = vec![0.0; 4 * 1024];
+    audio.fill(&mut out, 4);
+    let frames = out.as_chunks::<4>().0;
+    assert!(frames[0][0] > 0.4 && frames[0][2] == 0.5, "{:?}: the last dies away where it played, the next starts on its path", frames[0]);
+    assert!(frames.windows(2).all(|w| (w[0][0] - w[1][0]).abs() < 0.05), "no click on the old channels");
+    assert_eq!(frames[1023], [0.0, 0.0, 0.5, 0.25]);
+}
+
 fn pdc_session(right: Vec<f32>) -> (Session, TrackId, TrackId, soundcraft_model::BusId) {
     use craft_audio::AudioBuffer;
     use soundcraft_model::{ChannelFormat, Clip, Insert, Route, SourceAudio, SourceId, TrackKind};

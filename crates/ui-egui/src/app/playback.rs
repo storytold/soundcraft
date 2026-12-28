@@ -92,6 +92,15 @@ fn previewing(path: &std::path::Path) -> String {
     crate::localized_format!("Previewing {name}", name = crate::panels::workspace::file_name(path))
 }
 
+/// The status line for the preview of `path`: one `unheard` (No Output) says nothing is heard.
+fn previewing_line(path: &std::path::Path, unheard: bool) -> String {
+    if unheard {
+        crate::localized_format!("Previewing {name} (Audition Path: No Output, nothing is heard)", name = crate::panels::workspace::file_name(path))
+    } else {
+        previewing(path)
+    }
+}
+
 /// Whether a request ends a preview asked for before it. Not Record, which may not start.
 fn ends_preview(r: &TransportRequest) -> bool {
     use TransportRequest as R;
@@ -2027,7 +2036,10 @@ impl SoundApp {
         self.set_preview_sound(p);
         match p.preview(at, move |wanted| source.decoder(wanted)) {
             Ok(()) => {
-                self.ui.say(previewing(&path));
+                // Played on no output: said, so it isn't taken for a silent file.
+                let unheard = soundcraft_mix::audition_off(self.engine.session());
+                self.ui.say(previewing_line(&path, unheard));
+                self.workspace.previewing_unheard = unheard;
                 self.workspace.previewing = Some(path);
                 self.workspace.downloading = downloads;
             }
@@ -2058,7 +2070,9 @@ impl SoundApp {
         if let Some(p) = &self.player {
             self.set_preview_sound(p);
         }
-        if self.player.as_ref().is_some_and(|p| p.preview_status().is_some()) {
+        let running = self.player.as_ref().is_some_and(|p| p.preview_status().is_some());
+        self.follow_audition_path(running);
+        if running {
             return;
         }
         let Some(path) = self.workspace.previewing.take() else { return };
@@ -2075,10 +2089,42 @@ impl SoundApp {
         }
     }
 
-    /// Says `message` in place of the line about the preview of `path`; a newer line stays.
+    /// Says `message` in place of the line about the preview of `path`, in either form; a newer
+    /// line stays.
     fn say_after_preview(&mut self, path: &std::path::Path, message: &str) {
-        if self.ui.status == previewing(path) {
+        self.workspace.previewing_unheard = false;
+        if self.ui.status == previewing_line(path, false) || self.ui.status == previewing_line(path, true) {
             self.ui.say(message.to_owned());
+        }
+    }
+
+    /// Keeps the status line true when the Audition Path changes, by a command or by Undo or Redo,
+    /// and says nothing otherwise. A preview `running` heard nowhere is heard once a path is chosen
+    /// (it fades in there), and its line says so; one heard keeps its path, and its line. A note an
+    /// I/O Setup edit said (No Output, its path deleted) stays while it holds; once a path is
+    /// chosen again, as by Undo, it gives way to the preview's line, or goes.
+    fn follow_audition_path(&mut self, running: bool) {
+        let session = self.engine.session();
+        let now = soundcraft_mix::path_setting(session, soundcraft_mix::AUDITION_PATH_KEY);
+        let off = soundcraft_mix::audition_off(session);
+        // A note kept while a path is chosen no longer holds, also where the setting is back to the
+        // one last seen (a delete and its Undo between two passes).
+        let stale_note = self.workspace.audition_note.is_some() && !off;
+        if self.workspace.audition_seen.as_ref().map(Option::as_deref) == Some(now) && !stale_note {
+            return;
+        }
+        self.workspace.audition_seen = Some(now.map(str::to_owned));
+        if off {
+            return;
+        }
+        let showing_note = self.workspace.audition_note.take().is_some_and(|note| self.ui.status == note);
+        let was_unheard = std::mem::take(&mut self.workspace.previewing_unheard);
+        match self.workspace.previewing.clone().filter(|_| running) {
+            Some(path) if showing_note || (was_unheard && self.ui.status == previewing_line(&path, true)) => {
+                self.ui.say(previewing_line(&path, false));
+            }
+            None if showing_note => self.ui.status.clear(),
+            _ => {}
         }
     }
 

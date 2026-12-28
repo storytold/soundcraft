@@ -374,6 +374,8 @@ pub(crate) struct AudioState {
     audition_cut: usize,
     /// Adds the file being listened to, after the session's mix.
     preview: crate::preview::PreviewOut,
+    /// Where a preview would play on a device of so many channels, worked out once per session.
+    preview_target: Option<(usize, soundcraft_mix::PreviewTarget)>,
     /// For each port (by the place of its bit in `midi_lost`), the time up to which its losses
     /// were dealt with at their mark in the queue: the port's flag for the same loss, seen a
     /// callback later, is not a second loss.
@@ -570,6 +572,7 @@ impl AudioState {
             audition_from: 0,
             audition_cut: 0,
             preview: crate::preview::PreviewOut::default(),
+            preview_target: None,
             midi_loss_seen: [i64::MIN; 64],
             midi_flag_seen: [i64::MIN; 64],
             midi_speed: 1.0,
@@ -720,6 +723,7 @@ impl AudioState {
                     }
                     self.fold = fold_gains(&s);
                     let old = std::mem::replace(&mut self.session, s);
+                    self.preview_target = None;
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
@@ -844,6 +848,7 @@ impl AudioState {
         // Put displaced resources in the control-owned slot *before* any plugin call.
         // If a plugin panics during sync, unwinding leaves these resources with the slot.
         publication.old_session = Some(std::mem::replace(&mut self.session, session));
+        self.preview_target = None;
         if rate_changed {
             let mix = publication.mix.take().unwrap_or_else(|| {
                 #[cfg(test)]
@@ -1591,7 +1596,19 @@ impl AudioState {
     /// Fill an interleaved device buffer.
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
         self.fill_session(out, channels);
-        self.preview.mix(&self.shared.preview, out, channels);
+        // Where a preview that begins now plays, and at what level on the main path: from the
+        // session this fill played, so the two always agree. The master faders are read where the
+        // main mix reads them, at the block it renders next (where the transport stands).
+        let target = match self.preview_target {
+            Some((known, target)) if known == channels => target,
+            _ => {
+                let target = soundcraft_mix::preview_target(&self.session, channels);
+                self.preview_target = Some((channels, target));
+                target
+            }
+        };
+        let aim = crate::preview::Aim { target, main_gain: soundcraft_mix::main_fader_gain(&self.session, self.next) };
+        self.preview.mix(&self.shared.preview, out, channels, aim);
     }
 
     /// The session's part of it: silence while nothing plays or is monitored.

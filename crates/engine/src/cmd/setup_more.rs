@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_output|set_output|rename_output|delete_output|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: device outputs (default_outputs)} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master, and it cannot be deleted",
+            "{action?: list|create_bus|rename_bus|delete_bus|create_output|set_output|rename_output|delete_output|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: device outputs (default_outputs)} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master, and it cannot be deleted. A reply may carry a note saying what the edit did beyond what was asked (delete_output of the Audition Path's output sets No Output)",
             always,
             io_setup
         ),
@@ -391,6 +391,8 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Ok(io_state(e.session()));
     }
+    // Said to the user with the result: what the edit did beyond what was asked.
+    let mut note = None;
     let mut emptied = Vec::new();
     let s = e.session_mut();
     match action {
@@ -461,26 +463,37 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(id, "the main output path cannot be deleted"));
             }
             let path = s.outputs.remove(index);
+            let heard = !soundcraft_mix::audition_off(s);
             // The track outputs and sends on the deleted path are reset to No Output.
             rename_output_routes(s, &path.name, None);
+            if heard && soundcraft_mix::audition_off(s) {
+                note = Some(super::audition_path::DELETED_NOTE);
+            }
         }
         other => return Err(bad(id, format!("unknown action `{other}`"))),
     }
-    let state = io_state(s);
+    let mut state = io_state(s);
+    if let Some(note) = note {
+        state["note"] = json!(note);
+    }
     for (t, slot) in emptied {
         e.replace_send(t, slot);
     }
     Ok(state)
 }
 
-/// Whether a track output or send uses the output path `name`.
+/// Whether a track output or send, or a setting such as the Audition Path, uses the output path `name`.
 fn output_in_use(s: &Session, name: &str) -> bool {
     let uses = |route: &Route| matches!(route, Route::Hardware(path) if path.eq_ignore_ascii_case(name));
     s.tracks.iter().any(|t| uses(&t.mixer.output) || t.mixer.sends.iter().flatten().any(|send| uses(&send.target)))
+        || super::path_settings::name(s, name)
 }
 
-/// Point every track output and send on the output path `old` at `new`, or at no output.
+/// Point every track output and send on the output path `old` at `new`, or at no output, and a
+/// setting such as the Audition Path at `new`, or at what it becomes when its path is deleted (No
+/// Output for the Audition Path).
 fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
+    super::path_settings::rename(s, old, new);
     for t in &mut s.tracks {
         let routes = std::iter::once(&mut t.mixer.output).chain(t.mixer.sends.iter_mut().flatten().map(|send| &mut send.target));
         for route in routes {

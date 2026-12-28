@@ -264,10 +264,15 @@ Windows included) and comes forward with it.
 
 File preview: `file.preview_audio {"path":"/samples/kick.wav"}` plays an audio file that is not in
 the session, as the Workspace window's Preview button does. `at`, in seconds, starts it further in, as
-a click on the waveform there does; past the file's end it starts from the beginning. It goes straight to the output, past
-the session's mix, at the Workspace window's Volume, and changes nothing in the session, its undo history or the
+a click on the waveform there does; past the file's end it starts from the beginning. It plays on the Audition Path
+(`setup.audition_path`: the main path by default, any output path, or No Output; a path that doesn't fit the
+device, or a name no output path has, as a session file can hold, plays it on the main path instead), past the session's mix,
+at the Workspace window's Volume (and, on the main path, the master faders' level), and changes nothing in the session, its undo history or the
 transport. `file.preview_stop {}` ends it, and so do playback, Stop and another preview; it is
-refused while the transport runs. The reply is `{path, sent}`. Without an audio device, as in
+refused while the transport runs. The reply is `{path, sent, audible}`. With the Audition Path set to No Output a
+sent preview is not heard: `audible` is false, `reason` is `audition_path_none` and `message` says where to
+choose a path (`audible` is about the moment it is sent: one heard nowhere fades in on a path chosen while
+it plays, and one under way keeps its path when No Output is chosen). Without an audio device, as in
 `soundcraft-cli run` and a headless MCP session, `sent` is false and `reason` is
 `no_audio_output`; so it is once the device has stopped, until it is reconnected, and while it has
 stopped asking for audio. The file is read after the reply, so a long one holds nothing up (where

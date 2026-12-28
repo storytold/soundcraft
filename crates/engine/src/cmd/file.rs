@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preview Audio File",
             [],
             None,
-            "{path, at?, download?: true (false leaves a file kept online, as in OneDrive or iCloud, alone)} — plays an audio file that is not in the session, from second `at` of it on, without importing it; playback, `file.preview_stop` or another preview ends it",
+            "{path, at?, download?: true (false leaves a file kept online, as in OneDrive or iCloud, alone)} — plays an audio file that is not in the session, from second `at` of it on, without importing it, on the Audition Path (`setup.audition_path`); playback, `file.preview_stop` or another preview ends it. Replies {path, sent, audible}: with the Audition Path set to No Output a sent preview is not heard (audible false, reason audition_path_none, message)",
             always,
             preview_audio
         ),
@@ -701,7 +701,13 @@ fn preview_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     let source = source.downloading(download);
     // A stalled output plays nothing either, until it asks for audio again.
     let heard = e.live_audio && !e.output_stalled;
-    let mut reply = json!({"path": path, "sent": heard});
+    let mut reply = json!({"path": path, "sent": heard, "audible": heard});
+    if heard && soundcraft_mix::audition_off(e.session()) {
+        // Played as asked, on no output: said, not taken for being heard.
+        reply["audible"] = json!(false);
+        reply["reason"] = json!("audition_path_none");
+        reply["message"] = json!(super::audition_path::SILENT_PREVIEWS);
+    }
     if heard {
         e.preview = Some(source);
         // Only the newest is played: the host takes one file for one request.

@@ -1299,6 +1299,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         lfe_lowpass_row(app, ui, main);
         let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
         output_paths(app, ui, channels);
+        super::io_listen_paths::audition_row(app, ui, channels);
     });
     app.ui.show_io_setup = open;
 }
@@ -1462,9 +1463,11 @@ fn io_error_id() -> egui::Id {
 /// Run an I/O Setup edit. A refusal is said in the window until an edit succeeds, and in the
 /// status line, without the command's name, so the window itself says what to correct. It is
 /// announced as well: focus stays in the field just left, away from the message.
-fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
+pub(super) fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {
+        // (A note in the result, such as the Audition Path set to No Output, is said with every
+        // command's result: `SoundApp::say_warning`.)
         Ok(_) => ctx.data_mut(|data| data.remove::<String>(io_error_id())),
         Err(error) => {
             let text = crate::localization::error_text(plain_error(error));

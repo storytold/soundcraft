@@ -47,6 +47,14 @@ pub struct WorkspacePanel {
     pub(crate) previewing: Option<PathBuf>,
     /// Whether that may download it when it is kept online: Auto Play may not.
     pub(crate) downloading: bool,
+    /// That preview is heard nowhere: it began with No Output and no path was chosen since.
+    pub(crate) previewing_unheard: bool,
+    /// The Audition Path setting as last seen, to notice a change from anywhere (a command, Undo,
+    /// another session).
+    pub(crate) audition_seen: Option<Option<String>>,
+    /// The note an I/O Setup edit last said about the Audition Path, kept on the status line while
+    /// it holds.
+    pub(crate) audition_note: Option<String>,
     /// What the list is searched for.
     search: String,
     /// When the listing shown came in.
@@ -504,7 +512,13 @@ fn play_or_stop(app: &mut SoundApp, ui: &mut Ui, audio: Option<&Path>) {
     let button = ui.add_enabled(why.is_none(), framed(text("Preview")));
     if let Some(why) = why {
         button.on_disabled_hover_text(why);
-    } else if button.on_hover_text(text("Listen to the chosen file without importing it")).clicked()
+    } else if button
+        .on_hover_text(text(if soundcraft_mix::audition_off(app.engine.session()) {
+            "The Audition Path is No Output: nothing is heard. Choose one in Setup › I/O."
+        } else {
+            "Listen to the chosen file without importing it"
+        }))
+        .clicked()
         && let Some(path) = audio
     {
         preview(app, path, 0.0);
