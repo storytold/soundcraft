@@ -375,6 +375,27 @@ fn search_closed_before_its_key_is_up_leaves_the_keyboard_in_the_plugin_window()
     assert!(!MAIN_FOCUSED.get());
 }
 
+/// The main window's dialog gets the Escape pressed in a native plugin window over it, once, with the main window's next input.
+#[test]
+fn escape_in_a_native_plugin_window_reaches_a_dialog_in_the_main_window() {
+    let mut w = Windows::new();
+    w.open(4);
+    let escapes = |w: &mut Windows| {
+        let mut raw = input(ViewportId::ROOT, false, Vec::new(), false);
+        w.app.raw_input_hook(&w.ctx, &mut raw);
+        raw.events.iter().filter(|e| matches!(e, Event::Key { key: Key::Escape, pressed: true, .. })).count()
+    };
+    w.press(Key::Escape);
+    assert_eq!(escapes(&mut w), 0, "nothing is up: the window takes it and closes");
+    w.open(4);
+    w.app.ui.show_preferences = true;
+    w.frames(2);
+    w.press(Key::Escape);
+    w.only();
+    assert_eq!(escapes(&mut w), 1, "the dialog gets it");
+    assert_eq!(escapes(&mut w), 0, "once");
+}
+
 /// Where no native windows are possible the setting can't be turned on, but it can be turned off.
 #[test]
 fn separate_plugin_windows_can_be_turned_off_where_none_are_possible() {

@@ -859,6 +859,9 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// The window to bring to the front next, while Mix has a window of its own.
     pub(crate) forward: Option<mix_window::Forward>,
+    /// An Escape pressed in a native plugin window that the main window's dialog is to take: the next input of the
+    /// main window gets it, as that window sees only its own keys.
+    pub(crate) escape_for_main: bool,
     /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
     /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
     /// and the macOS menu bar needs to. Counts only while Mix is in its own window.

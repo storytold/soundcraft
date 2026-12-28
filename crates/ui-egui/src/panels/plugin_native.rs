@@ -176,9 +176,14 @@ pub(super) fn show(app: &mut SoundApp, ctx: &Context, view: &Contents<'_>, title
             crate::shortcuts::handle(app, &ctx);
             (app.dialogs.focus_elsewhere, app.dialogs.focus_before) = main_focus;
         }
-        // What is up in the main window takes Escape first, as it does from a plugin window in there.
+        // What is up in the main window takes Escape first, as it does from a plugin window in there: the main window
+        // gets this one with its next input, since it sees only its own keys.
         let covered = held || crate::mix_window::dialog_in_main(app) || !app.plugin_crash_notices.is_empty();
-        let escape = !was_busy && !covered && crate::framework::escape_pressed(&ctx);
+        let escape = !was_busy && crate::framework::escape_pressed(&ctx);
+        if escape && covered {
+            app.escape_for_main = true;
+        }
+        let escape = escape && !covered;
         egui::Frame::NONE.fill(ui.visuals().window_fill).inner_margin(MARGIN).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             // The modal's layer is the main window's: it does not reach the controls here, which would still edit the session.

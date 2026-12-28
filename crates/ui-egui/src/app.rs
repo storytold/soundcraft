@@ -123,6 +123,7 @@ impl SoundApp {
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             forward: None,
+            escape_for_main: false,
             text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
             native_plugins: Default::default(),
