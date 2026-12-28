@@ -160,7 +160,7 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
 pub(crate) type PublicationSlot = Mutex<Publication>;
 
 pub(crate) struct Publication {
-    session: Option<Arc<Session>>,
+    pub(crate) session: Option<Arc<Session>>,
     /// The number the MIDI outputs know the session by.
     generation: u64,
     instances: Vec<PreparedInstance>,
@@ -2268,6 +2268,23 @@ pub(crate) struct Side {
     /// Saves keep the refused settings until the live ones change. The comparison follows the plugin's
     /// own changes on first opening and on closing an unchanged editor (see [`Refused`]).
     pub(crate) refused: HashMap<(TrackId, usize), Refused>,
+    /// Instances whose editor was opened, or that hear a MIDI input: only there can someone have
+    /// changed what they hold without the session knowing.
+    pub(crate) touched: HashSet<(TrackId, usize)>,
+    /// The touched ones [`Side::take_settled`] gave since they were last touched, and how many more
+    /// times it gives them while their state can't be read.
+    settled: HashMap<(TrackId, usize), u8>,
+    /// The tracks a freeze in the session last prepared holds the sound of: the frozen ones and
+    /// what feeds them.
+    pub(crate) frozen: HashSet<TrackId>,
+    /// The tracks that play a MIDI input: its controllers and program changes reach the plugins.
+    plays_input: HashSet<TrackId>,
+    /// The tracks that no longer do in the session last sent. Until the audio thread has that one it
+    /// can still play them the input (see [`Side::take_settled`]).
+    leaving_input: HashSet<TrackId>,
+    /// What plugins on frozen tracks held just before they were first touched, and right after their
+    /// window opened.
+    untouched: PluginStates,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     #[cfg(test)]
     old_sessions: Option<Receiver<Arc<Session>>>,
@@ -2375,6 +2392,12 @@ impl Side {
             heard: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashMap::new(),
+            touched: HashSet::new(),
+            settled: HashMap::new(),
+            frozen: HashSet::new(),
+            plays_input: HashSet::new(),
+            leaving_input: HashSet::new(),
+            untouched: Vec::new(),
             garbage,
             #[cfg(test)]
             old_sessions: None,
@@ -2460,10 +2483,35 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.touched.remove(&key);
+        self.settled.remove(&key);
+        self.untouched.retain(|(t, slot, _)| (*t, *slot) != key);
         self.heard.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
         }
+    }
+}
+
+/// How often a plugin whose window was closed is asked for its state when it doesn't give it.
+const SETTLED_READS: u8 = 5;
+
+/// Notes what the plugin at `key` holds, before it is touched for the first time, when a freeze holds its sound.
+fn note_untouched(
+    key: (TrackId, usize),
+    frozen: &HashSet<TrackId>,
+    touched: &HashSet<(TrackId, usize)>,
+    refused: &HashMap<(TrackId, usize), Refused>,
+    states: &mut BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
+    untouched: &mut PluginStates,
+) {
+    if frozen.contains(&key.0)
+        && !touched.contains(&key)
+        && !refused.contains_key(&key)
+        && let Some(state) = states.get_mut(&key).and_then(|r| r.save_state())
+        && untouched.last().is_none_or(|(t, slot, was)| (*t, *slot) != key || *was != state)
+    {
+        untouched.push((key.0, key.1, state));
     }
 }
 
@@ -2675,7 +2723,13 @@ impl Side {
     }
 
     pub(crate) fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.capture_states_of_checked(slots).0
+        let read = self.capture_states_of_checked(slots).0;
+        for (t, slot, _) in &read {
+            if let Some(left) = self.settled.get_mut(&(*t, *slot)) {
+                *left = 0;
+            }
+        }
+        read
     }
 
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
@@ -2715,7 +2769,14 @@ impl Side {
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
         let was_open = e.is_open();
+        // Opening it to have a look must not count as a change.
+        note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
         e.open()?;
+        // Some plugins write their settings differently from then on. Nobody can have changed anything
+        // in the window yet. Closing it is no such moment: a preset picked there may still be loading.
+        note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
+        self.touched.insert(key);
+        self.settled.remove(&key);
         // Not every plugin says when its state changes, so a later state is compared with this one.
         let mut first_open = false;
         if let Some(Refused::Unopened(ids)) = self.refused.get(&key) {
@@ -2763,6 +2824,58 @@ impl Side {
         }
     }
 
+    /// See [`Side::untouched`]. Each is given once.
+    pub(crate) fn take_untouched(&mut self) -> PluginStates {
+        std::mem::take(&mut self.untouched)
+    }
+
+    /// The session has taken what every plugin but the `unread` ones holds, to render `tracks`: an
+    /// editor that is closed changes them no more. The plugins of every other track may still change:
+    /// another freeze can hold their sound, or come back with Undo.
+    pub(crate) fn forget_touched(&mut self, tracks: &[TrackId], unread: &[(TrackId, usize)]) {
+        self.note_adopted();
+        let mut touched = std::mem::take(&mut self.touched);
+        touched.retain(|k| !tracks.contains(&k.0) || unread.contains(k) || self.hears_input(k.0) || self.editors.get(k).is_some_and(|e| e.is_open()));
+        self.touched = touched;
+    }
+
+    /// Whether the audio thread can still play a MIDI input through this track.
+    fn hears_input(&self, track: TrackId) -> bool {
+        self.plays_input.contains(&track) || self.leaving_input.contains(&track)
+    }
+
+    /// Once the audio thread has every session it was sent, no track is left that only the one before played an input.
+    fn note_adopted(&mut self) {
+        if !self.leaving_input.is_empty() && self.publications.iter().all(|p| p.try_lock().is_ok_and(|p| p.session.is_none())) {
+            self.leaving_input.clear();
+        }
+    }
+
+    /// The touched plugins a freeze holds the sound of that nobody can change any more: the editor
+    /// was closed, or the track no longer plays its MIDI input, also on the audio thread. Not every plugin says that its
+    /// state changed, so theirs is read then. Each is given until it was read, a few times at most.
+    pub(crate) fn take_settled(&mut self) -> Vec<(TrackId, usize)> {
+        self.note_adopted();
+        let can_change = |k: &(TrackId, usize)| self.hears_input(k.0) || self.editors.get(k).is_some_and(|e| e.is_open());
+        let left = |k: &(TrackId, usize)| self.settled.get(k).copied().unwrap_or(SETTLED_READS);
+        let due: Vec<_> = self.touched.iter().filter(|k| self.frozen.contains(&k.0) && left(k) > 0 && !can_change(k)).copied().collect();
+        for k in &due {
+            let left = self.settled.entry(*k).or_insert(SETTLED_READS);
+            *left = left.saturating_sub(1);
+        }
+        due
+    }
+
+    /// The plugins of the tracks that play a MIDI input can be changed from it.
+    fn touch_from_input(&mut self) {
+        self.settled.retain(|k, _| !self.plays_input.contains(&k.0));
+        let heard: Vec<_> = self.states.keys().filter(|k| self.plays_input.contains(&k.0) && !self.touched.contains(k)).copied().collect();
+        for key in heard {
+            note_untouched(key, &self.frozen, &self.touched, &self.refused, &mut self.states, &mut self.untouched);
+            self.touched.insert(key);
+        }
+    }
+
     /// The slots the last `prepare` could not make a new instance of the plugin they run for.
     #[cfg(test)]
     pub(crate) fn take_failed(&mut self) -> Vec<(TrackId, usize)> {
@@ -2797,6 +2910,9 @@ impl Side {
     pub(crate) fn publish_session(&mut self, tx: &Sender<Cmd>, session: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
         self.collect_garbage();
         let mut plan = self.plan(&session, gens);
+        // Before the audio thread can have the session: from then on a MIDI input it arms changes the
+        // plugins, and what they held until now is read here. Freezing and arming are plain edits too.
+        self.note_frozen(plan.frozen.clone(), plan.plays_input.clone());
         let tracks = session.tracks.iter().map(|t| t.id).collect();
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
         // Keep only the last edit in the most recent pending slot. A rate change, new hosted
@@ -2918,6 +3034,12 @@ impl Side {
         })
     }
 
+    /// What the new plugins of `s` held when they were planned, before anything is sent.
+    #[cfg(test)]
+    pub(crate) fn held_when_planned(&mut self, s: &Session) -> Vec<Option<Vec<u8>>> {
+        self.plan(s, &StateGenerations::new()).handles.into_iter().map(|h| h.held).collect()
+    }
+
     /// The tests exercise the same plan and install path without a running audio peer.
     #[cfg(test)]
     pub(crate) fn prepare(&mut self, s: &Session, gens: &StateGenerations) -> Vec<PreparedInstance> {
@@ -2956,7 +3078,11 @@ impl Side {
     fn plan(&mut self, s: &Session, gens: &StateGenerations) -> PreparedSlots {
         let rate = s.sample_rate.as_f64() as f32;
         let same_rate = (rate - self.rate).abs() <= 0.5;
-        let mut plan = PreparedSlots { rate, keep: HashSet::new(), handles: Vec::new(), instances: Vec::new(), failed: Vec::new() };
+        let frozen = s.tracks.iter().filter(|t| t.frozen).flat_map(|t| std::iter::once(t.id).chain(soundcraft_mix::freeze_feeds(s, t.id))).collect();
+        let midi = |t: &&soundcraft_model::Track| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi);
+        let plays_input = s.tracks.iter().filter(midi).filter(|t| soundcraft_mix::midi_thru(t)).map(|t| t.id).collect();
+        let mut plan =
+            PreparedSlots { rate, keep: HashSet::new(), handles: Vec::new(), instances: Vec::new(), failed: Vec::new(), frozen, plays_input };
         let specs = soundcraft_mix::instance_specs(s);
         // A rate change makes every instance anew, so there is nothing live to read settings from.
         let (specs, stored) = if same_rate { self.with_live_settings(specs, gens) } else { (specs, HashMap::new()) };
@@ -2990,6 +3116,7 @@ impl Side {
                 id: spec.id.clone(),
                 ch: spec.ch,
                 generation,
+                held: None,
                 impulse: impulse.map(Arc::downgrade),
                 editor: None,
                 state: None,
@@ -3005,8 +3132,17 @@ impl Side {
                     play_stored_params(&mut *plugin, s, &spec);
                     slot.refused = Some(Refused::Unopened(plugin.info().params.iter().map(|p| p.id).collect()));
                 }
+                // Its first block can take a second or more (it starts threads, or fills its
+                // buffers). An insert has that while the transport is stopped, but an instrument is
+                // first heard in the middle of playback, and so is all of a frozen track.
+                if spec.slot == soundcraft_mix::INSTRUMENT_SLOT || plan.frozen.contains(&spec.track) {
+                    soundcraft_mix::start_instance(plugin.as_mut(), spec.ch, BLOCK);
+                }
                 slot.editor = plugin.editor();
                 slot.state = plugin.state_reader();
+                if !refused_state && plan.frozen.contains(&spec.track) && plan.plays_input.contains(&spec.track) {
+                    slot.held = slot.state.as_mut().and_then(|r| r.save_state());
+                }
                 plan.instances.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
             }
             plan.handles.push(slot);
@@ -3035,7 +3171,21 @@ impl Side {
             if let Some(refused) = slot.refused {
                 self.refused.insert(slot.key, refused);
             }
+            if let Some(held) = slot.held {
+                self.untouched.push((slot.key.0, slot.key.1, held));
+                self.touched.insert(slot.key);
+            }
         }
+        self.note_frozen(plan.frozen, plan.plays_input);
+    }
+
+    /// The session just sent has these frozen tracks, and these that play a MIDI input.
+    fn note_frozen(&mut self, frozen: HashSet<TrackId>, plays_input: HashSet<TrackId>) {
+        self.frozen = frozen;
+        self.leaving_input.extend(self.plays_input.iter().copied());
+        self.leaving_input.retain(|t| !plays_input.contains(t));
+        self.plays_input = plays_input;
+        self.touch_from_input();
     }
 }
 
@@ -3045,6 +3195,10 @@ struct PreparedSlots {
     handles: Vec<PreparedSlot>,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
+    /// See [`Side::frozen`].
+    frozen: HashSet<TrackId>,
+    /// See [`Side::plays_input`].
+    plays_input: HashSet<TrackId>,
 }
 
 struct PreparedSlot {
@@ -3052,6 +3206,8 @@ struct PreparedSlot {
     id: String,
     ch: usize,
     generation: u64,
+    /// What a plugin that a MIDI input can change from the start held before that, on a frozen track.
+    held: Option<Vec<u8>>,
     impulse: Option<Weak<soundcraft_model::SourceAudio>>,
     editor: Option<Box<dyn PluginEditor>>,
     state: Option<Box<dyn PluginStateReader>>,

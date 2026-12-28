@@ -242,12 +242,16 @@ fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_task_manager;
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
-        match &app.bounce {
-            Some(b) => {
+        match (&app.bounce, &app.freeze) {
+            (_, Some((job, _))) => {
+                ui.label(crate::localized_format!("Freezing {name}", name = job.track_name()));
+                ui.add(egui::ProgressBar::new(job.progress()));
+            }
+            (Some(b), None) => {
                 ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
                 ui.add(egui::ProgressBar::new(crate::bounce::progress(app)));
             }
-            None => {
+            (None, None) => {
                 ui.label(crate::localization::text("No background tasks are running."));
             }
         }
