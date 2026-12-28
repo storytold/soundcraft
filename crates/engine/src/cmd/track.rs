@@ -1073,6 +1073,14 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     // would end an active undo-merge gesture even when the route is then refused.
     let mut r = parse_route(e.session(), &v);
     let mut new_bus = None;
+    // An output path is matched without regard to case; store its configured spelling so that
+    // renaming the path (which rewrites only tracks holding the exact old name) still finds the track.
+    if !input
+        && let Route::Hardware(name) = &r
+        && let Some(o) = e.session().outputs.iter().find(|o| o.name.eq_ignore_ascii_case(name))
+    {
+        r = Route::Hardware(o.name.clone());
+    }
     if let Route::Hardware(name) = &r {
         // Only a route the session exposes may be assigned: a numbered input or MIDI selector
         // input for inputs, an I/O-setup output path for outputs. Anything else is either an
@@ -1178,6 +1186,20 @@ mod tests {
         let t = e.session().track(soundcraft_model::TrackId(id)).unwrap();
         assert_eq!((t.mixer.input.clone(), t.mixer.output.clone()), (Route::Hardware("In 7-8".into()), Route::Hardware("ADAT 3-4".into())));
         assert_eq!(e.session().busses.len(), 1, "no extra bus was made");
+    }
+
+    /// An output path typed in another case is stored under its configured name, so a rename of
+    /// the path carries the track along.
+    #[test]
+    fn an_output_path_typed_in_another_case_is_stored_as_configured() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Gtr", "kind": "audio", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.session_mut().outputs.push(soundcraft_model::OutputPath { name: "ADAT 3-4".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        e.execute("track.output", &json!({"tracks": [id], "output": "adat 3-4"})).unwrap();
+        let out = |e: &Engine| e.session().track(soundcraft_model::TrackId(id)).unwrap().mixer.output.clone();
+        assert_eq!(out(&e), Route::Hardware("ADAT 3-4".into()));
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "ADAT 3-4", "new_name": "ADAT 5-6"})).unwrap();
+        assert_eq!(out(&e), Route::Hardware("ADAT 5-6".into()));
     }
 
     #[test]
