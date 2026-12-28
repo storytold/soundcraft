@@ -437,8 +437,9 @@ fn look_picker(app: &mut SoundApp, ui: &mut egui::Ui) {
     });
     // One set only: changing a ready-made look and then choosing another replaces the colours kept before.
     list.response.on_hover_text(text("Custom is the last set of colors of your own."));
+    // Colours of your own that are offered back stay as shown: one typed for the look in force would replace them first.
     if let Some((id, name)) = chosen
-        && commit_drafts(app, ui.ctx())
+        && ((id == "custom" && current != Some(id)) || commit_drafts(app, ui.ctx()))
     {
         let result = app.run("ui.theme.look", json!({"id": id}));
         report(app, ui.ctx(), result, &crate::localized_format!("Look: {}", name));
@@ -694,8 +695,10 @@ mod tests {
         assert_eq!(h.state().ui.custom_look, *nord, "choosing a look puts its colors in force");
         choose(&mut h, "SoundCraft");
         assert_eq!(h.state().ui.custom_look, Default::default());
+        // Typed for SoundCraft's look and not entered.
+        h.state_mut().extra.look.drafts.insert((DraftMode::Dark, ColorToken::SurfacePanel.path()), "#123456".into());
         choose(&mut h, "Custom");
-        assert_eq!(h.state().ui.custom_look, ours);
+        assert_eq!(h.state().ui.custom_look, ours, "a color typed for another look does not replace yours");
         choose(&mut h, "Graphite");
         h.state_mut().run("ui.theme.reset", json!({"mode": "dark"})).unwrap();
         h.run_steps(3);
