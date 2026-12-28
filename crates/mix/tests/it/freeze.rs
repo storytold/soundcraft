@@ -355,6 +355,7 @@ fn only_changes_that_were_rendered_make_a_freeze_stale() {
             true,
             true,
         ),
+        (&|s: &mut Session| s.edit.set_flag(&format!("clip_gain.bypass.{}", clip.0), true), false, false),
         (&|s: &mut Session| s.track_mut(vox).unwrap().automation[0].set_point(9, -1.0), true, false),
         (&|s: &mut Session| s.track_mut(vox).unwrap().automation[1].set_point(9, -1.0), false, false),
     ]

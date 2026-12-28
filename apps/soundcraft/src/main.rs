@@ -54,6 +54,17 @@ struct App(
     #[cfg(windows)] Option<overdue::Overdue>,
 );
 
+/// eframe's hook for the Mix window's input, where macOS has its own, in its menu code.
+#[cfg(not(target_os = "macos"))]
+struct MixWindowInput;
+
+#[cfg(not(target_os = "macos"))]
+impl eframe::ViewportHooks for MixWindowInput {
+    fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        soundcraft_ui_egui::mix_window::separate_raw_input(ctx, raw);
+    }
+}
+
 /// Adds `notice` after what the status line says and has screen readers hear the whole line.
 fn say_notice(ui: &mut UiState, notice: &str) {
     let line = if ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", ui.status) };
@@ -569,6 +580,11 @@ fn main() -> eframe::Result {
     #[cfg(target_os = "macos")]
     {
         options.viewport_hooks = Some(other_viewports.clone());
+    }
+    // Elsewhere the Mix window's input has the app's say about a finger that the system takes back (Wayland).
+    #[cfg(not(target_os = "macos"))]
+    {
+        options.viewport_hooks = Some(std::sync::Arc::new(MixWindowInput));
     }
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
