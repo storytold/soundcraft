@@ -259,11 +259,14 @@ fn kind_switches(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     ui.horizontal(|ui| {
         let size = vec2(((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(24.0), 20.0);
+        // The tip is also the button's name for screen readers, so it starts with the translated label the button shows.
+        let files = crate::localization::text("Files");
+        let clips = crate::localization::text("Clips");
         for (on, label, tip) in [
-            (&mut app.ui.clip_list_files, "Files", "Files: show whole audio files in the Clip List"),
-            (&mut app.ui.clip_list_clips, "Clips", "Clips: show the clips on tracks in the Clip List"),
+            (&mut app.ui.clip_list_files, files, crate::localized_format!("{label}: show whole audio files in the Clip List", label = files)),
+            (&mut app.ui.clip_list_clips, clips, crate::localized_format!("{label}: show the clips on tracks in the Clip List", label = clips)),
         ] {
-            let resp = crate::widgets::text_toggle(ui, size, crate::localization::text(label), *on, t.accent, crate::localization::text(tip));
+            let resp = crate::widgets::text_toggle(ui, size, label, *on, t.accent, &tip);
             if *on {
                 // Colour must not be the only signal. The bar takes the ink the label has, which reads on the accent.
                 let bar = Rect::from_center_size(resp.rect.center_bottom() - vec2(0.0, 2.5), vec2(size.x - 8.0, 2.0));
