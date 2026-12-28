@@ -19,9 +19,11 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if bg.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
+    // A nested track's strip sits right of its folder bands; its click area and buttons go with it.
+    let strip = strip_rect(app.engine.session(), track, head);
     // On its menus (track view, voice, automation) and between its controls, a double click goes to the track's strip in the
     // mixer, as its mixer button does.
-    if (bg.double_clicked() || double_clicked_menus(ui, head)) && track.kind != TrackKind::Video {
+    if (bg.double_clicked() || double_clicked_menus(ui, head, strip)) && track.kind != TrackKind::Video {
         egui::Popup::close_all(ui.ctx());
         if !app.engine.session().edit.selected_tracks.contains(&id) {
             click_track(app, id, egui::Modifiers::NONE, in_edit_window);
@@ -31,8 +33,6 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     // What its menu opens gives the focus back to the name plate, because the background can't take it.
     let name = ui.scope_id().with(("name", id.0));
     bg.context_menu(|ui| track_context_menu(app, ui, id, name));
-    // A nested track's strip sits right of its folder bands; its click area and buttons go with it.
-    let strip = strip_rect(app.engine.session(), track, head);
     color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, head);
     strip_buttons(app, ui, track, strip);
@@ -65,14 +65,14 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
 
 /// Whether the rows of menus under the header's buttons were double-clicked: the first click opens the menu there, the second
 /// closes it. The freeze key is left out.
-fn double_clicked_menus(ui: &Ui, head: Rect) -> bool {
+fn double_clicked_menus(ui: &Ui, head: Rect, strip: Rect) -> bool {
     let twice = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     let Some(at) = ui.input(|i| i.pointer.interact_pos()).filter(|at| twice && head.contains(*at) && ui.clip_rect().contains(*at)) else {
         return false;
     };
     let d = at - head.min;
-    let menus = (37.0..76.0).contains(&d.y) && d.x >= 15.0 && d.x < HEADER_W - METER_W;
-    let freeze = d.y >= 57.0 && d.x < 30.0;
+    let menus = (37.0..76.0).contains(&d.y) && at.x >= strip.max.x && d.x < HEADER_W - METER_W;
+    let freeze = d.y >= 57.0 && at.x < strip.max.x + 16.0;
     menus && !freeze && ui.ctx().layer_id_at(at) == Some(ui.layer_id())
 }
 

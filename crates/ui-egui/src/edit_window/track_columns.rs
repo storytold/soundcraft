@@ -209,8 +209,8 @@ mod tests {
             app,
         );
         h.run_steps(5);
-        h.get_by_label("Input Trim, Vox");
-        assert!(h.query_by_label("Input Trim, Bass").is_none() && h.query_by_label("Transpose, Vox").is_none());
+        h.get_by_label("Preamp of Vox");
+        assert!(h.query_by_label("Preamp of Bass").is_none() && h.query_by_label("Transpose, Vox").is_none());
         h.get_by_label("Transpose, Bass");
         h.get_by_label("New marker on this track, Vox").click();
         h.run_steps(4);

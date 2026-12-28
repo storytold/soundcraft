@@ -104,6 +104,18 @@ fn a_change_of_circuit_while_it_plays_makes_no_click() {
 }
 
 #[test]
+fn a_render_starts_with_the_circuit_it_is_set_to() {
+    let play = |v: &mut Valvra| {
+        let mut io = vec![(0..480).map(|i| sine(i, 220.0, 0.1)).collect::<Vec<_>>()];
+        v.process(&mut io, 480);
+        io.remove(0)
+    };
+    let mut late = made(&[], 1);
+    assert!(late.set_param("mode", 1.0) && late.set_param("quality", 1.0));
+    assert_eq!(play(&mut late), play(&mut made(&[("mode", 1.0), ("quality", 1.0)], 1)));
+}
+
+#[test]
 fn bad_sounds_do_not_stay_in_it() {
     let mut v = made(&[], 2);
     let mut io = vec![vec![f32::NAN; 480], vec![f32::INFINITY; 480]];

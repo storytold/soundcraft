@@ -152,8 +152,7 @@ fn every_page_draws_and_names_its_controls() {
     named(&h, "pads");
     press(&mut h, "Edit This Pad");
     // Down the page of the editor, card after card.
-    let mut wanted =
-        vec!["Export as WAV...", "Session Tempo", "Zoom to Part", "MIDI Learn", "Fade-out", "Band on", "Bits", "Import a Response..."];
+    let mut wanted = vec!["Export as WAV...", "Session Tempo", "Zoom to Part", "MIDI Learn", "Fade-out", "Band on", "Bits", "Import a Response..."];
     let middle = pos2(850.0, 700.0);
     for _ in 0..60 {
         named(&h, "editor");

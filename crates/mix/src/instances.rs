@@ -50,9 +50,10 @@ pub fn param_text_on_this_thread(id: &str) -> bool {
 
 /// Whether an insert's instance is made off the audio thread in realtime use: a hosted third-party
 /// plugin, or the IR Reverb, which plans its transforms when it is made and works a response out
-/// when it is given one (far longer than an audio block), and frees all of that when it goes.
+/// when it is given one (far longer than an audio block), and frees all of that when it goes; or the
+/// preamp, whose circuit takes as long to build.
 pub fn made_outside(ins: &Insert) -> bool {
-    is_third_party(&ins.plugin) || ins.plugin == soundcraft_dsp::plugins::convolution::INFO.id
+    is_third_party(&ins.plugin) || [soundcraft_dsp::plugins::convolution::INFO.id, soundcraft_dsp::plugins::valvra::ID].contains(&ins.plugin.as_str())
 }
 
 /// A plugin instance a session needs that is made off the audio thread in realtime use: which
@@ -156,6 +157,15 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
         return Some(NewInstance { plugin, refused_state: false });
     }
     let mut made = create_instance_for(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch, false, spec.keyed)?;
+    if spec.id == soundcraft_dsp::plugins::valvra::ID
+        && let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref())
+    {
+        // It is made ready for its settings, not for the defaults and then for them.
+        for (id, value) in &ins.params {
+            made.plugin.set_param(id, *value);
+        }
+        made.plugin.prepare(sample_rate, max_block, spec.ch);
+    }
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));

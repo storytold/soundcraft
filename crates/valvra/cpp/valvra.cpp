@@ -3,7 +3,7 @@
 //
 // Differences: the look-ahead limiter, the expansion rack and the oversampling only delay the sound while they are in use (a
 // preamp has no delay to spare), the neural layer, the dither and the A/B slots are left out, the seed is given, a circuit is
-// built away from the audio thread, and the level can be kept the same whatever the circuit and the drive.
+// built away from the audio thread, a track that is silent stays silent, and the level can be kept the same whatever the circuit and the drive.
 
 #include "TubeAmpChain.h"
 #include "ExpansionRack.h"
@@ -476,9 +476,13 @@ struct OrionValvra
     Ramp drive, inTrim, outGain, mix, match, even, realism, rackAmount, rackMix, delta;
     Fade fade { Fade::None };
     int fadeAt { 0 }, fadeLength { 480 }, sinceChange { 0 }, safety { 0 };
-    bool pending { false };
+    // Whether nothing has played since it was made ready.
+    bool pending { false }, fresh { true };
     int warmupAsked { 0 };
     uint64_t rng { 1 };
+    // How long nothing has come in, and how open it is: a track that is silent adds no hum to the mix.
+    int quiet { 1 << 24 };
+    float open { 0.0f };
     double humL { 0.0 }, humR { 0.0 };
     OrionValvraMeters meters {};
 
@@ -571,6 +575,9 @@ struct OrionValvra
         humR = static_cast<double>((rng >> 16) & 0xFFFF) / 65535.0 * 6.283185307179586;
         meters = {};
         meters.inputDb = meters.inputPeakDb = meters.outputDb = meters.outputPeakDb = -120.0f;
+        fresh = true;
+        quiet = 1 << 24;
+        open = 0.0f;
     }
 
     // Not while `work` may run.
@@ -665,6 +672,15 @@ struct OrionValvra
     {
         if (!prepared || frames <= 0) return;
         const NoDenormals quick;
+        if (fresh && pending && here)
+        {
+            // Set after it was made ready: a render starts with the circuit it is to have.
+            pending = false;
+            turn.store(kNone, std::memory_order_relaxed);
+            put(*now, rest, kept().of(want, sr), want);
+            reset();
+        }
+        fresh = false;
         if (warmupAsked != 0)
         {
             warmupAsked = 0;
@@ -731,6 +747,11 @@ struct OrionValvra
             r *= evened;
             if (usesRack(now->p)) rack.processStereo(l, R ? r : l, l, r);
 
+            quiet = std::max(std::abs(inL), std::abs(inR)) > 1.0e-5f ? 0 : std::min(quiet + 1, 1 << 24);
+            // At once open, so that no attack is softened.
+            if (quiet < static_cast<int>(0.4 * sr)) open = 1.0f;
+            else if ((open -= open * static_cast<float>(1.0 / (0.15 * sr))) < 1.0e-5f) open = 0.0f;
+
             const double mixL = (1.0 - wetPart) * heldL + wetPart * l, mixR = R ? (1.0 - wetPart) * heldR + wetPart * r : 0.0;
             // Measured as it is before the level is evened out: what `Analyze Match` needs.
             const double plain = evened > 0.0 ? 1.0 / evened : 1.0;
@@ -743,7 +764,7 @@ struct OrionValvra
                 yR += (static_cast<float>(r) - heldR - yR) * diff;
             }
             if (real > 1.0e-6f) leak(real * wetPart, yL, R ? &yR : nullptr);
-            const float g = faded();
+            const float g = faded() * open;
             yL *= g;
             yR *= g;
             if (fade != Fade::None) safety = static_cast<int>(0.05 * sr);
