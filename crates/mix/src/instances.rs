@@ -136,14 +136,32 @@ pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_blo
 }
 
 /// The instance `spec` asks for, for session `s`: [`create_instance`], and then the impulse response
-/// the spec names, worked out here. For the control thread.
+/// the spec names, worked out here, with the settings of its insert. For the control thread.
 pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, max_block: usize) -> Option<NewInstance> {
     let mut made = create_instance(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch)?;
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
+        // It takes over while the track plays: it starts at its settings. On the way there from the
+        // defaults, a reverb at Mix 100 % would let the dry track through.
+        if let Some(ins) = s.track(spec.track).and_then(|t| t.mixer.inserts.get(spec.slot)?.as_ref()) {
+            for (id, value) in &ins.params {
+                made.plugin.set_param(id, *value);
+            }
+            made.plugin.reset();
+        }
     }
     Some(made)
+}
+
+/// Runs a new, prepared instance for one silent block, so what it does only when it starts is done
+/// before the audio thread has it. Built-in plugins need none of this. Allocates.
+pub fn start_instance(plugin: &mut dyn Plugin, ch: usize, max_block: usize) {
+    if is_third_party(plugin.info().id) {
+        plugin.process(&mut vec![vec![0.0; max_block]; ch.max(1)], max_block);
+        // What it reported there is no edit, and its start still lies ahead.
+        plugin.forget_start();
+    }
 }
 
 /// [`create_instance`] for an engine that renders offline (`offline`) or in realtime: the plugin
