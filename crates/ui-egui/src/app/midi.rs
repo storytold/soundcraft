@@ -13,7 +13,9 @@ use soundcraft_playback::midi::{MidiInputs, RetroMidi};
 /// [`soundcraft_engine::io::MAX_RETRO_EVENTS`] events, the oldest leaving first (counted as lost).
 /// A record pass empties it, and so do Retrospective Record once it made a clip from it and a new
 /// document; punching out while the transport plays on starts it over from there, and so does a
-/// clip made while it still plays.
+/// clip made while it still plays, except round a loop: the next clip covers the loop again and
+/// would replace this one, so the buffer keeps what is in it (until Stop, or what is played next
+/// is in the next clip too), and a Retrospective Record with nothing played since adds nothing.
 ///
 /// When the audio engine fills it ([`Self::filled_by_engine`]), the engine marks where it applied the
 /// Play and the Stop, and where the loop went round. What arrives before the Play's mark was played before the playback began
@@ -50,6 +52,10 @@ pub(crate) struct RetroBuffer {
     moving: Vec<(u64, Samples, Option<Range>)>,
     /// The audio engine's mark of the Stop of this playback came in: nothing of it follows.
     stop_seen: bool,
+    /// A clip was made of what is in the buffer while the playback went on round its loop, and
+    /// nothing was played since: the buffer keeps it, so that the next clip over the loop holds
+    /// that too instead of replacing it.
+    made: bool,
 }
 
 impl RetroBuffer {
@@ -218,6 +224,7 @@ impl RetroBuffer {
                 continue;
             }
             self.events.push_back(*e);
+            self.made = false;
             self.trim();
         }
     }
@@ -233,10 +240,12 @@ impl RetroBuffer {
         self.awaiting = None;
         self.moving.clear();
         self.stop_seen = false;
+        self.made = false;
     }
 
+    /// Nothing to make a clip of: nothing was played, or all of it is in a clip already.
     pub(crate) fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.events.is_empty() || self.made
     }
 }
 
@@ -564,12 +573,19 @@ impl SoundApp {
             // The playback goes on (no Stop yet): what is played after the clip is the next
             // one's, from the playhead on, as after a punch-out.
             let goes_on = !self.engine.transport.recording && !self.retro.stop_seen && matches!(self.retro.pass, Some((_, None)));
-            // Moves whose marks are still to come go on waiting in the buffer that starts over.
-            let moving = std::mem::take(&mut self.retro.moving);
-            self.retro.clear();
-            if goes_on {
-                self.restart_retro_at_playhead();
-                self.retro.moving = moving;
+            // Round its loop, the next clip covers the loop again, and would replace this one: the
+            // buffer keeps what is in it, so that the next clip holds that and what is played on.
+            let at = self.engine.transport.position;
+            if goes_on && self.playback_running() && self.retro.looped.is_some() && self.play_loop.is_some_and(|l| at >= l.start) {
+                self.retro.made = true;
+            } else {
+                // Moves whose marks are still to come go on waiting in the buffer that starts over.
+                let moving = std::mem::take(&mut self.retro.moving);
+                self.retro.clear();
+                if goes_on {
+                    self.restart_retro_at_playhead();
+                    self.retro.moving = moving;
+                }
             }
             self.ui.status = if lost > 0 {
                 crate::localized_format!("Retrospective Record: {n} clip(s); some of what was played was lost", n = take.clips.len())
@@ -1133,6 +1149,30 @@ mod tests {
             let r = app.run("event.retrospective_record", json!({})).unwrap();
             assert_eq!(r["recorded"], 1);
             assert_eq!(clips(&app, keys), [(0, 48_000, vec![(960, 240)]), (48_000, 48_000, vec![(960, 240)])]);
+        }
+
+        #[test]
+        fn a_clip_made_while_a_loop_plays_is_not_replaced_by_the_next_one() {
+            let (mut app, keys, _) = app();
+            let l = soundcraft_time::Range::new(96_000, 192_000);
+            app.retro.begin(96_000, Some(l));
+            app.play_loop = Some(l);
+            app.engine.transport.playing = true;
+            app.retro.keep(&[ev(100_000, 0x90, 60, 100), ev(106_000, 0x80, 60, 0)]);
+            app.engine.transport.position = 110_000;
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 1);
+            // Nothing was played since: it adds nothing.
+            assert_eq!(app.run("event.retrospective_record", json!({})).unwrap()["recorded"], 0);
+            // Played on in a later round: the next clip holds both phrases.
+            app.retro.keep(&[ev(120_000, 0x90, 64, 100), ev(126_000, 0x80, 64, 0)]);
+            app.engine.transport.position = 130_000;
+            app.stop_play();
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 2);
+            assert_eq!(clips(&app, keys), [(96_000, 96_000, vec![(160, 240), (960, 240)])]);
+            // A third one, after Stop, adds nothing.
+            assert_eq!(app.run("event.retrospective_record", json!({})).unwrap()["recorded"], 0);
         }
 
         #[test]
