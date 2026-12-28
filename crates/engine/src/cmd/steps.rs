@@ -472,9 +472,9 @@ fn step_swing(e: &mut Engine, p: &Value) -> Result<Value> {
                     }
                     continue;
                 }
-                let step = l.nearest(entry.orig_start);
-                let on_off_beat =
-                    l.start_at(step, 0) == entry.orig_start && off_beat((l.bar_step + step) * l.len) && entry.line.saturating_add(new) < l.span;
+                // The nearest step decides, not an exact line: a clip moved a little off the grid keeps its swing.
+                let step = l.nearest(entry.line);
+                let on_off_beat = off_beat((l.bar_step + step) * l.len) && entry.line.saturating_add(new) < l.span;
                 let delay = if on_off_beat { new } else { 0 };
                 let start = if entry.clamped_start { entry.line.saturating_add(delay).max(0) } else { entry.line.saturating_add(delay) };
                 let orig_end = entry.orig_start.saturating_add(entry.orig_len);

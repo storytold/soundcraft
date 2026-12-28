@@ -1003,6 +1003,28 @@ fn swing_still_takes_hold_of_the_notes_of_a_clip_that_was_moved() {
     assert_eq!(notes(&mut e, clip), straight);
 }
 
+/// Moved a little off the grid, either way, the clip still swings its swung notes, by the new amount.
+#[test]
+fn the_swing_of_a_clip_moved_off_the_grid_can_be_changed() {
+    // 475 samples are 19 ticks.
+    for (from, to) in [(0, 475), (12_000, 11_525)] {
+        let (mut e, clip) = fixture_at(from, 48_000);
+        e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 1})).unwrap();
+        let straight = notes(&mut e, clip);
+        swing(&mut e, clip, 100);
+        let swung = notes(&mut e, clip);
+        swing(&mut e, clip, 50);
+        let half = notes(&mut e, clip);
+        e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().start = to;
+        swing(&mut e, clip, 100);
+        assert_eq!(notes(&mut e, clip), swung, "moved to {to}");
+        swing(&mut e, clip, 50);
+        assert_eq!(notes(&mut e, clip), half, "moved to {to}");
+        swing(&mut e, clip, 0);
+        assert_eq!(notes(&mut e, clip), straight, "moved to {to}");
+    }
+}
+
 /// Moved by a sixteenth, the clip keeps its swung thirty-seconds as steps of their own, also where the next line is nearer.
 #[test]
 fn swung_thirty_seconds_stay_their_own_steps_after_a_move_by_a_sixteenth() {
