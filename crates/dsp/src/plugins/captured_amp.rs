@@ -13,7 +13,7 @@ use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, param_plumbing, toggle};
 use crate::util::{Smoother, frames_in, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
-use nam_rs::{Model, NamModel};
+use nam_rs::{Model, ModelConfig, NamModel};
 
 static PARAMS: [ParamInfo; 6] = [
     lin("input", "Input", -24.0, 36.0, 0.0, Unit::Db),
@@ -54,13 +54,30 @@ const CHUNK: usize = 256;
 /// The sample rates a file may be for.
 const RATES: std::ops::RangeInclusive<f64> = 8_000.0..=384_000.0;
 
+/// The sample rate of a file that doesn't say.
+const USUAL_RATE: f64 = 48_000.0;
+
 /// The zero crossings on each side of the conversion's low-pass, counted at the lower of its two rates.
 const CROSSINGS: f64 = 16.0;
 /// The steps between two samples that the low-pass is worked out for. What lies between them is interpolated.
 const PHASES: usize = 512;
 
 /// A file that can be played.
-pub struct Capture(NamModel);
+pub struct Capture {
+    file: NamModel,
+    rate: f64,
+    /// How loud the file says it is, in dB. Asking the file for it allocates, so that is done once.
+    loudness: Option<f32>,
+}
+
+/// The sample rate that `file` says it is for, or that a file inside it says. -1 stands for one that isn't known.
+fn stated_rate(file: &NamModel) -> Option<f64> {
+    file.sample_rate.filter(|rate| *rate != -1.0).or_else(|| match &file.config {
+        ModelConfig::Slimmable(c) => c.submodels.iter().find_map(|m| stated_rate(&m.model)),
+        ModelConfig::Sequential(c) => c.models.iter().find_map(stated_rate),
+        _ => None,
+    })
+}
 
 impl Capture {
     /// Reads a `.nam` file, or says why it can't be played.
@@ -69,11 +86,13 @@ impl Capture {
             return Err(format!("larger than {} MB", MAX_FILE_BYTES >> 20));
         }
         let file = NamModel::from_slice(data).map_err(|e| e.to_string())?;
-        if !RATES.contains(&file.expected_sample_rate()) {
-            return Err(format!("made for a sample rate of {} Hz", file.expected_sample_rate()));
+        let rate = stated_rate(&file).unwrap_or(USUAL_RATE);
+        if !RATES.contains(&rate) {
+            return Err(format!("made for a sample rate of {rate} Hz"));
         }
         Model::from_nam(&file).map_err(|e| e.to_string())?;
-        Ok(Self(file))
+        let loudness = file.loudness().filter(|db| db.is_finite());
+        Ok(Self { file, rate, loudness })
     }
 }
 
@@ -280,7 +299,7 @@ impl CapturedAmp {
     }
 
     fn update(&mut self) {
-        let loudness = self.file.as_ref().and_then(|f| f.0.loudness()).filter(|db| db.is_finite());
+        let loudness = self.file.as_ref().and_then(|f| f.loudness);
         let matched = if self.p.on(5) { loudness.map_or(0.0, |db| (MATCHED_DB - db).clamp(-MOST_DB, MOST_DB)) } else { 0.0 };
         self.input.set(db_to_gain(self.p.v(0)));
         self.output.set(db_to_gain(self.p.v(4) + matched));
@@ -307,8 +326,8 @@ impl CapturedAmp {
     /// Makes a network for each channel. Allocates: never called from `process`.
     fn rebuild(&mut self) {
         self.channels.clear();
-        let Some(Capture(file)) = &self.file else { return };
-        let (session, own) = (f64::from(self.sr), file.expected_sample_rate());
+        let Some(Capture { file, rate: own, .. }) = &self.file else { return };
+        let (session, own) = (f64::from(self.sr), *own);
         self.rates = ((session - own).abs() > 0.5).then(|| Rates::new(session, own));
         self.room = Vec::with_capacity(self.rates.as_ref().map_or(0, |r| (CHUNK as f64 * r.ratio).ceil() as usize + 2));
         // The file was tried when it was read.
@@ -399,7 +418,6 @@ impl Plugin for CapturedAmp {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -444,6 +462,23 @@ mod tests {
                 assert!(worst < 0.01, "{session} Hz, file {file} Hz, blocks of {block}: off by {worst}");
             }
         }
+    }
+
+    /// A file that doesn't know its rate is for 48 kHz, unless one inside it says another.
+    #[test]
+    fn a_file_without_a_rate_goes_by_what_is_inside_it() {
+        let container = |own: &str, inner: f64| {
+            let inner = String::from_utf8_lossy(&wire(inner, 1.0)).into_owned();
+            format!(
+                r#"{{"version":"0.7.0","architecture":"SlimmableContainer","config":{{"submodels":[{{"max_value":1.0,"model":{inner}}}]}},"weights":[]{own}}}"#
+            )
+        };
+        for own in ["", r#","sample_rate":-1"#] {
+            assert_eq!(amp(container(own, 96_000.0).as_bytes(), 96_000.0).latency(), 0);
+            assert!(amp(container(own, 96_000.0).as_bytes(), 48_000.0).latency() > 0);
+            assert_eq!(amp(container(own, -1.0).as_bytes(), 48_000.0).latency(), 0);
+        }
+        assert_eq!(amp(&wire(-1.0, 1.0), 48_000.0).latency(), 0);
     }
 
     /// Each tone knob turns its own part of the sound up and down.
