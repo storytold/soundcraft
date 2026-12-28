@@ -71,8 +71,8 @@ and noise produce no frames.
 - On Unix volumes where a new file cannot be published atomically without replacing an existing
   name (some FAT-family volumes), a new export is copied into an exclusively created destination
   instead. If that copy fails, the command reports the error and may leave an incomplete file at
-  the destination; if another writer removes or replaces the destination while the copy runs, the
-  command also reports an error instead of success. Retry with a different path; only remove or
+  the destination; if another writer removes, replaces or shortens the destination while the copy
+  runs, the command also reports an error instead of success. Retry with a different path; only remove or
   replace the existing file after checking that it is still your incomplete export, since another
   writer may have taken the name meanwhile.
 - There is no live LTC input, output routing or chase yet.

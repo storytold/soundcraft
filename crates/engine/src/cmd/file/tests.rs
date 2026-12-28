@@ -2842,6 +2842,10 @@ fn stripe_ltc_refuses_to_replace_session_media_or_the_open_session() {
     assert!(format!("{err}").contains("used by session media"), "{err}");
     assert!(format!("{err}").contains("file.stripe_ltc"), "{err}");
     assert_eq!(std::fs::read(&media).unwrap(), original, "the clip's audio was changed");
+    // The write step rechecks too, in case the destination changed while the file was encoded.
+    let err = write_ltc_file(&e, "file.stripe_ltc", media.to_str().unwrap(), b"replacement", true).unwrap_err();
+    assert!(format!("{err}").contains("used by session media"), "{err}");
+    assert_eq!(std::fs::read(&media).unwrap(), original, "the clip's audio was changed at the write step");
 
     // A linked recording outside the session folder.
     let linked = dir.join("Linked.wav");

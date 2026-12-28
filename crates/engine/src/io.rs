@@ -1713,6 +1713,9 @@ fn copy_new_file(source: &mut impl std::io::Read, path: &Path, len: u64, private
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("staged {what} length changed")));
         }
         output.sync_all()?;
+        if output.metadata()?.len() != len {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("{what} length changed while it was copied")));
+        }
         check_copied_destination(&output, path)
     })();
     copied.map_err(|err| std::io::Error::new(err.kind(), format!("{what} copy failed; the new destination may be incomplete or changed: {err}")))
@@ -2088,6 +2091,40 @@ mod bounce_publication_tests {
         let err = copy_new_file(&mut source, &path, bytes.len() as u64, true, "export").unwrap_err();
         assert!(err.to_string().contains("disappeared while it was being copied"), "{err}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn exclusive_export_copy_reports_a_destination_shortened_during_copy() {
+        struct Shortened {
+            path: std::path::PathBuf,
+            bytes: &'static [u8],
+            at: usize,
+            shortened: bool,
+        }
+        impl std::io::Read for Shortened {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let left = &self.bytes[self.at..];
+                if left.is_empty() {
+                    if !self.shortened {
+                        self.shortened = true;
+                        let file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+                        file.set_len(2)?;
+                    }
+                    return Ok(0);
+                }
+                let n = left.len().min(buf.len());
+                buf[..n].copy_from_slice(&left[..n]);
+                self.at += n;
+                Ok(n)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ltc.wav");
+        let bytes = b"completed export";
+        let mut source = Shortened { path: path.clone(), bytes, at: 0, shortened: false };
+        let err = copy_new_file(&mut source, &path, bytes.len() as u64, true, "export").unwrap_err();
+        assert!(err.to_string().contains("length changed while it was copied"), "{err}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 2);
     }
 }
 

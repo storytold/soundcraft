@@ -454,11 +454,7 @@ fn stripe_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     let buffer = craft_audio::AudioBuffer { sample_rate: sample_rate.hz(), channels: vec![samples] };
     let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Int24);
     let bytes = craft_audio::encode(&buffer, &options).map_err(|err| EngineError::Io(err.to_string()))?;
-    if replace {
-        crate::io::write_file(&path, &bytes)?;
-    } else {
-        crate::io::write_file_new(&path, &bytes)?;
-    }
+    write_ltc_file(e, id, &path, &bytes, replace)?;
     e.wrote_other_session(std::path::Path::new(&path));
     Ok(json!({
         "path": path,
@@ -471,6 +467,13 @@ fn stripe_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
         "start": start.format(rate),
         "level_db": level_db,
     }))
+}
+
+/// Write the encoded LTC bytes after rechecking the destination: encoding can take a while, and
+/// another process may have retargeted the path at session media or the open session meanwhile.
+fn write_ltc_file(e: &Engine, id: &str, path: &str, bytes: &[u8], replace: bool) -> Result<()> {
+    crate::io::preflight_export_destination(e, id, std::path::Path::new(path), replace)?;
+    if replace { crate::io::write_file(path, bytes) } else { crate::io::write_file_new(path, bytes) }
 }
 
 fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
